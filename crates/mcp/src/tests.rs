@@ -9263,6 +9263,34 @@ fn core_server() -> Server {
     Server::new(Box::new(Headless::new(app_session()))).with_options(crate::Options { core_tools: true, ..Default::default() })
 }
 
+/// A fillet too large is refused at once, saying where its size will be, also in a batch that is
+/// put back; `inspect_design` then gives it.
+#[test]
+fn a_refused_fillet_s_size_is_read_with_inspect_design() {
+    let round = json!({"edges": [[0, 0, 5], [14, 0, 5], [0, 6, 5], [14, 6, 5]], "radius": 3.5});
+    let first = json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0]}});
+    for (name, args) in [
+        ("call_command", json!({"id": "solid.fillet", "params": round})),
+        ("batch", json!({"commands": [first, {"command": "solid.fillet", "params": round}]})),
+    ] {
+        let mut s = core_server();
+        tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 14, "width": 6, "height": 10}}));
+        let said = raw_tool(&mut s, name, args).to_string();
+        assert!(said.contains("looking for the largest size that fits: document.inspect"), "{name}: {said}");
+        let mut error = String::new();
+        for _ in 0..6000 {
+            let refused = tool(&mut s, "inspect_design", json!({"measure": false}))["refused"].clone();
+            assert_eq!(refused["command"], "solid.fillet", "{name}: {refused}");
+            error = refused["error"].as_str().unwrap().to_owned();
+            if !error.contains("looking for") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(error.contains("3 mm"), "{name}: {error}");
+    }
+}
+
 /// The core listing has the command search and call pair and the session tools, nothing else;
 /// every other tool still answers by name, and the full listing has the pair too.
 #[test]

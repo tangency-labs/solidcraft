@@ -1,0 +1,1 @@
+blend: a blend whose result only failed the check for a curve with too tight a bend has that curve healed within its tolerance, so it builds at the first tolerance and not only at a looser one, or not at all

@@ -705,11 +705,18 @@ fn pieces(
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
-                if cleared {
-                    for f in seams_under_end(k, b, e, at, edges)? {
-                        if !out.faces.contains(&f) {
-                            out.faces.push(f);
+                if cleared || !SEAMS_TO_CLEAR.with(std::cell::Cell::get) {
+                    match seams_under_end(k, b, e, at, edges) {
+                        Ok(under) if cleared => {
+                            for f in under {
+                                if !out.faces.contains(&f) {
+                                    out.faces.push(f);
+                                }
+                            }
                         }
+                        Ok(under) if under.is_empty() => {}
+                        Err(e) if cleared || e.is_cancelled() => return Err(e),
+                        Ok(_) | Err(_) => SEAMS_TO_CLEAR.with(|c| c.set(true)),
                     }
                 }
                 let (splits, points) = splits_beside(k, b, e, at, edges, r)?;
@@ -856,10 +863,11 @@ fn pieces(
                 ball |= matches!(kind, Some(SurfaceKind::Sphere(_)));
                 cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
             }
+            let to_clear = !ball && split.is_none() && cones;
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                (cleared && split.is_none() && cones)
+                (cleared && to_clear)
                     || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
                     || (length == PieceLength::AnyConcave
@@ -877,6 +885,9 @@ fn pieces(
                         )?)
             };
             if !short {
+                if to_clear {
+                    SEAMS_TO_CLEAR.with(|c| c.set(true));
+                }
                 continue;
             }
             if let Some(split) = split {
@@ -1863,6 +1874,28 @@ fn seams_cleared() -> bool {
     SEAMS_CLEARED.with(std::cell::Cell::get)
 }
 
+std::thread_local! {
+    /// A chain on this thread left a seam that [`with_seams_cleared`] would take it off
+    /// ([`noting_seams_to_clear`]).
+    static SEAMS_TO_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, and whether a chain it blends on this thread was left on a seam that
+/// [`with_seams_cleared`] takes it off. Where none was, `f` run with the seams cleared does the
+/// same, step for step.
+pub fn noting_seams_to_clear<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAMS_TO_CLEAR.with(|c| c.set(before || c.get()));
+        }
+    }
+    let _restore = Restore(SEAMS_TO_CLEAR.with(|c| c.replace(false)));
+    let made = f();
+    (made, SEAMS_TO_CLEAR.with(std::cell::Cell::get))
+}
+
 /// `f`, with the chains it blends on this thread taken off a cylinder's or cone's seam that
 /// splits them or lies under their ends, however long the pieces (module docs, "A chamfer that
 /// does not hold its setback across a seam").
@@ -2498,6 +2531,11 @@ mod tests {
                 .is_empty(),
             "r = 2.0 crosses the cylinder seam and must not trigger seam turning"
         );
+        // no cone's seam splits the chain: with the seams cleared it is taken as it was
+        let (_, to_clear) = noting_seams_to_clear(|| {
+            short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[2.0], PieceLength::Short)
+        });
+        assert!(!to_clear, "nothing to clear on a sphere and a cylinder");
 
         // Above r = 3.724875 the seam is seen from geometry alone: left where it is on a blend's
         // first try, taken off the chain on its second.

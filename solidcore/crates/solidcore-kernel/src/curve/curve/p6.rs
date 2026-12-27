@@ -642,6 +642,40 @@ impl Curve {
         })
     }
 
+    /// Not upstream: the box of the whole ellipse a 3D ellipse or circle lies on, read off its
+    /// centre, axes and radii alone; `None` for every other curve and for values that are not
+    /// finite. It holds `interval_hull_box`'s box over any interval, which also asks
+    /// for the control points of the piece there and so costs many times as much: what is
+    /// apart from this box (`boxes_apart`) is apart from that one.
+    #[must_use]
+    pub fn whole_ellipse_box(&self) -> Option<(Point3, Point3)> {
+        let CurveKind::Ellipse(e) = self.kind() else {
+            return None;
+        };
+        if self.dim() != 3 {
+            return None;
+        }
+        let pos = e.position();
+        let o = pos.origin();
+        let x = pos.x_axis();
+        let y = pos.y_axis();
+        let rx = e.x_radius().abs();
+        let ry = e.y_radius().abs();
+        if ![o.x, o.y, o.z, x.x, x.y, x.z, y.x, y.y, y.z, rx, ry]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let ex = rx * x.x.abs() + ry * y.x.abs();
+        let ey = rx * x.y.abs() + ry * y.y.abs();
+        let ez = rx * x.z.abs() + ry * y.z.abs();
+        Some((
+            Point3::new(o.x - ex, o.y - ey, o.z - ez),
+            Point3::new(o.x + ex, o.y + ey, o.z + ez),
+        ))
+    }
+
     /// Axis-aligned bounding box guaranteed to contain every point of `self` over
     /// `interval`, computed in `O(log n + p)` from the curve's exact endpoints, active
     /// B-spline control points, or analytic ellipse axes. Returns `None` for curve kinds
@@ -680,24 +714,8 @@ impl Curve {
                     add(cp.to_euclid());
                 }
             }
-            CurveKind::Ellipse(e) if self.dim() == 3 => {
-                let pos = e.position();
-                let o = pos.origin();
-                let x = pos.x_axis();
-                let y = pos.y_axis();
-                let rx = e.x_radius().abs();
-                let ry = e.y_radius().abs();
-                if ![o.x, o.y, o.z, x.x, x.y, x.z, y.x, y.y, y.z, rx, ry]
-                    .iter()
-                    .all(|v| v.is_finite())
-                {
-                    return None;
-                }
-                let ex = rx * x.x.abs() + ry * y.x.abs();
-                let ey = rx * x.y.abs() + ry * y.y.abs();
-                let ez = rx * x.z.abs() + ry * y.z.abs();
-                lo = Point3::new(o.x - ex, o.y - ey, o.z - ez);
-                hi = Point3::new(o.x + ex, o.y + ey, o.z + ez);
+            CurveKind::Ellipse(_) if self.dim() == 3 => {
+                (lo, hi) = self.whole_ellipse_box()?;
                 // An arc lies in its whole ellipse's box and in the hull of its piece's
                 // control points over `interval` too, so in what the two share. Without the
                 // piece, a short arc of a large circle (a gear's tooth tip on its outer
@@ -3342,5 +3360,47 @@ mod tests {
         // The whole circle keeps its whole box.
         let (w_lo, w_hi) = circle.interval_hull_box(&k, &natural).unwrap();
         assert!((w_hi.x - w_lo.x - 76.0).abs() < 1e-9 && (w_hi.y - w_lo.y - 76.0).abs() < 1e-9);
+    }
+
+    /// The box of the whole ellipse, asked first because it is the cheap one, holds the box of
+    /// each of its arcs, so what is apart from it is apart from the arc: also for an ellipse
+    /// whose axes are turned against the coordinates. A line has no such box.
+    #[test]
+    fn the_whole_ellipses_box_holds_the_box_of_each_arc() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let turned = Axis2Placement::new(
+            Point3::new(40.0, -7.0, 3.0),
+            Vec3::new(1.0, 1.0, 0.5),
+            Vec3::new(-1.0, 1.0, 0.0),
+        );
+        for place in [Axis2Placement::IDENTITY, turned] {
+            let circle =
+                Curve::from(Ellipse::create_canonical_circle(&k, &place, 4.0, None, None).unwrap());
+            let natural = circle.natural_interval();
+            let (lo, hi) = circle.whole_ellipse_box().unwrap();
+            for i in 0..8 {
+                let from = natural.min() + natural.length() * f64::from(i) / 8.0;
+                let arc = Extent1d::from_min_max(from, from + natural.length() / 8.0);
+                let (a_lo, a_hi) = circle.interval_hull_box(&k, &arc).unwrap();
+                assert!(lo.x <= a_lo.x && lo.y <= a_lo.y && lo.z <= a_lo.z);
+                assert!(a_hi.x <= hi.x && a_hi.y <= hi.y && a_hi.z <= hi.z);
+                for t in [arc.min(), arc.mid(), arc.max()] {
+                    let p = circle.evaluate_point(&k, t).unwrap();
+                    assert!(
+                        !boxes_apart(lo, hi, p, p, 0.0),
+                        "{p:?} outside {lo:?} {hi:?}"
+                    );
+                }
+            }
+        }
+        let line = Curve::from(crate::curve::line::Line::from_points(
+            Vec3::ZERO,
+            Vec3::X,
+            3,
+        ));
+        assert!(line.whole_ellipse_box().is_none());
     }
 }

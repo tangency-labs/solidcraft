@@ -20,7 +20,9 @@
 //! squareness is compared at [`SQUARE`].
 
 use crate::blend::chamfer_side::outward;
+use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::CurveKind;
 use crate::eval::Frame;
 use crate::geom::vector2d::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -878,6 +880,60 @@ pub struct CarriedLoop {
 /// How close two unit normals' dot product comes to 1 for the faces to lie on one plane.
 const SAME_PLANE: f64 = 1e-9;
 
+/// Whether each of `faces` is a strip beside the loop `edges` no wider than the smallest size a
+/// fillet builds (eight times the tolerance of the body or of the loop's edges): of a round carried
+/// on over it, a fin that thin along the walls is all that would be kept (two cylinders one on the
+/// other, a micrometre out of line). The strip's two sides are compared both ways at
+/// [`FOOT_SAMPLES`] places of each edge, and only where every edge is a line or an arc, which do not
+/// part between them.
+///
+/// # Errors
+/// Those of the topology reads and the curves' evaluation.
+fn a_hair_wide(k: &Kernel, b: &Brep, faces: &[FaceId], edges: &[EdgeId]) -> Result<bool> {
+    let mut tolerance = b.tolerance();
+    for &e in edges {
+        tolerance = tolerance.max(edge::tolerance(b, e)?);
+    }
+    // (a hair over: a width that is this one to rounding counts)
+    let least = SUPPORTED_TOLERANCES * tolerance * (1.0 + 1e-6);
+    let beside = |of: &[EdgeId], other: &[EdgeId]| -> Result<bool> {
+        for &e in of {
+            let Some(curve) = b.edge(e)?.curve.as_ref() else {
+                return Ok(false);
+            };
+            if !matches!(curve.kind(), CurveKind::Line(_) | CurveKind::Ellipse(_)) {
+                return Ok(false);
+            }
+            let span = edge::interval(b, e)?;
+            for i in 0..=FOOT_SAMPLES {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f64 / FOOT_SAMPLES as f64;
+                let p = curve.evaluate_point(k, span.evaluate(t))?;
+                let mut near = false;
+                for &g in other {
+                    near = near
+                        || crate::query::edge::closest_point(k, b, g, p)?
+                            .is_some_and(|c| c.distance <= least);
+                }
+                if !near {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    for &f in faces {
+        let (own, across): (Vec<EdgeId>, Vec<EdgeId>) = face_p4::edges(b, f, None, false, None)?
+            .into_iter()
+            .partition(|e| edges.contains(e));
+        if own.is_empty() || across.is_empty() || !beside(&across, &own)? || !beside(&own, &across)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Where a round of the edges `edges` (a closed loop round a boss's foot), reaching `reach`
 /// from them, can be built with the flat face it rolls on carried on behind its plane: every
 /// edge has a use on a planar face of one plane (a coplanar cut can split the face, and a small
@@ -992,6 +1048,12 @@ pub fn carried_loop(
     }
     if faces.is_empty() {
         return Ok(None);
+    }
+    // what cannot be read of their width is no reason to give up
+    match a_hair_wide(k, b, &faces, &edges) {
+        Ok(true) => return Ok(None),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => {}
     }
     faces.sort_unstable();
     let pick = if normal.x.abs() < 0.9 {

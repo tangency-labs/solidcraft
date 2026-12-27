@@ -466,8 +466,13 @@ pub(super) fn graph_gk(
     // (the QP's certificate), the sector conditions are unmet at every degree, and the
     // search stops. Else the least degree whose fill is certified, or 9's.
     let probe_only = probe.as_ref().is_some_and(|p| !p.fill);
-    let mut degrees: Vec<usize> = vec![9];
-    if !probe_only {
+    // (not the fork: the one an equal corner is certified at, alone)
+    let known = probe
+        .as_ref()
+        .and_then(|p| p.degree)
+        .filter(|d| !probe_only && (nc..=9).contains(d));
+    let mut degrees: Vec<usize> = vec![known.unwrap_or(9)];
+    if !probe_only && known.is_none() {
         degrees.extend(nc..9);
     }
     let attempt = |d: usize,

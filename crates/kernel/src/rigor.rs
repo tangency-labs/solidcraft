@@ -5,13 +5,51 @@
 //! ([`with_fast_blend_faces`]). The thread's state is kernel-api's, so every build has it.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, worded_by_rigor,
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, rigor_to_hand_on, worded_by_rigor,
 };
 pub use solidcraft_kernel_api::{Certainty, Rigor};
 
 use solidcraft_kernel_api::OpKind;
 
 use crate::{Which, which};
+
+/// A watch over whether work asks for its [`Rigor`], from [`ProofsWatch::begin`] on.
+#[derive(Debug)]
+pub struct ProofsWatch {
+    /// [`solidcraft_kernel_api::rigor::rigor_asked`] as it began.
+    app: u64,
+    /// The kernel's own watch.
+    kernel: u64,
+}
+
+impl ProofsWatch {
+    #[must_use]
+    pub fn begin() -> Self {
+        let app = solidcraft_kernel_api::rigor::rigor_asked();
+        let kernel = match which(OpKind::Runtime) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => solidcraft_kernel_solidcore::rigor::proofs_watch(),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => 0,
+        };
+        Self { app, kernel }
+    }
+
+    /// Whether a step since then may depend on the rigor. `false` only where none asked, on any
+    /// thread: the same work at the other rigor then takes the same steps to the same end. Other
+    /// work running meanwhile can only make it `true`.
+    #[must_use]
+    pub fn asked(&self) -> bool {
+        solidcraft_kernel_api::rigor::rigor_asked() != self.app
+            || match which(OpKind::Runtime) {
+                #[cfg(feature = "solidcore")]
+                Which::Solidcore => solidcraft_kernel_solidcore::rigor::proofs_asked_since(self.kernel),
+                // (the stub's work reads no rigor)
+                #[cfg(not(feature = "solidcore"))]
+                Which::Stub => self.kernel != 0,
+            }
+    }
+}
 
 /// Runs `f` with this thread's kernel work at `rigor`, restoring the thread's own afterwards, also
 /// when `f` panics; each kernel the router reaches is told the rigor

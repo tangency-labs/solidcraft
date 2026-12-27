@@ -88,6 +88,8 @@ pub(crate) struct Counts {
     pub run_on_intersects: usize,
     pub tight_boxes: usize,
     pub blends: usize,
+    /// Chamfers the kernel was asked for, whatever their second size (`blends` counts rounds).
+    pub chamfers: usize,
     pub fit_searches: usize,
     pub classifications: usize,
     pub hole_points: usize,
@@ -175,6 +177,7 @@ thread_local! {
             run_on_intersects: 0,
             tight_boxes: 0,
             blends: 0,
+            chamfers: 0,
             fit_searches: 0,
             classifications: 0,
             hole_points: 0,
@@ -410,6 +413,7 @@ pub(crate) fn add(delta: Counts) {
         run_on_intersects,
         tight_boxes,
         blends,
+        chamfers,
         fit_searches,
         classifications,
         hole_points,
@@ -470,6 +474,7 @@ pub(crate) fn add(delta: Counts) {
         c.run_on_intersects += run_on_intersects;
         c.tight_boxes += tight_boxes;
         c.blends += blends;
+        c.chamfers += chamfers;
         c.fit_searches += fit_searches;
         c.classifications += classifications;
         c.hole_points += hole_points;
@@ -6770,6 +6775,38 @@ fn blend_picks_sample_each_body_once_and_find_the_edges_nearest_edge_finds() {
     }
 }
 
+/// A blend on the model's only body takes that body without sampling its edges, wherever its picks
+/// lie; beside a second body its picks still find theirs by their edges.
+#[test]
+fn a_blend_on_the_only_body_samples_no_edge_to_find_it() {
+    let rounded = |boxes: &[f64]| {
+        let mut doc = Document::new("lone round");
+        for x in boxes {
+            let block =
+                serde_json::json!({"type": "box", "corner": [x, 0, 0], "length": "40", "width": "40", "height": "10", "operation": "new_body"});
+            doc.add_feature(serde_json::from_value(block).unwrap(), None).unwrap();
+        }
+        let round = serde_json::json!({"type": "fillet", "edges": [[20, 0, 10]], "radius": "2"});
+        doc.add_feature(serde_json::from_value(round).unwrap(), None).unwrap();
+        let mut model = Model::new();
+        let work = counted(|| model.evaluate(&doc));
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        (model, work)
+    };
+    let (alone, work) = rounded(&[0.0]);
+    assert_eq!((work.pick_samplings, work.edge_searches), (0, 0), "{work:?}");
+    let (beside, work) = rounded(&[0.0, 60.0]);
+    assert!(work.pick_samplings > 0, "{work:?}");
+    let volume = |m: &Model| m.state().bodies[0].measure().unwrap().volume;
+    assert_eq!(volume(&alone).to_bits(), volume(&beside).to_bits());
+
+    let far = [Vec3::new(500.0, 500.0, 500.0)];
+    assert_eq!(super::blend_target(&alone.state(), &None, &far).ok(), Some(0));
+    assert_eq!(super::blend_candidates(&alone.state(), &far), Some(vec![0]));
+    assert!(super::blend_target(&beside.state(), &None, &far).is_err());
+    assert_eq!(super::blend_candidates(&beside.state(), &far), None);
+}
+
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a
 /// slab touching the plate's bottom face: the plate's and slab's volumes and the work.
 fn plate_hole_among_bodies(others: usize, under: bool) -> (f64, Option<f64>, Counts) {
@@ -8428,7 +8465,9 @@ fn the_round_of_every_edge_of_a_cube_holed_along_each_axis_builds() {
     assert!((removed - 19.73339).abs() < 0.02, "{removed}");
 }
 
-/// A round the kernel refuses naming SMLib's largest fitting radius reports that size directly
+/// A round too large is refused without a size; asked to name it ([`Model::set_names_sizes`]), the
+/// model takes no refusal without one for its answer, but evaluates the round again: a round the
+/// kernel refuses naming SMLib's largest fitting radius reports that size directly
 /// without searching by retrying builds (#10849), and applying that reported radius builds.
 #[test]
 fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
@@ -8440,6 +8479,12 @@ fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
     model.evaluate(&doc);
     let body = model.state().bodies[0].body.clone();
     let fillet = round_of_every_edge(&mut doc, &body, "6");
+    let work = counted(|| model.evaluate(&doc));
+    let r = model.result(fillet);
+    let error = r.and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+    assert_eq!((r.and_then(FeatureResult::largest_fit), work.blends), (None, 1), "{error}");
+    model.set_names_sizes(true);
     let work = counted(|| model.evaluate(&doc));
     let r = model.result(fillet);
     let error = r.and_then(|r| r.error.clone()).unwrap_or_default();
@@ -8497,6 +8542,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
+    model.set_names_sizes(true);
     let work = counted(|| model.evaluate(&doc));
     let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
     // solidcore's own refusal (the adapter's hollow check is gone), naming the radius its
@@ -8570,6 +8616,41 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
     };
     let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
     assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
+    // the same for chamfers of twelve edges, equal and by two distances, that leave nothing of the box
+    let every_edge_chamfer = |distance2: Option<&str>, overflow| {
+        let mut doc = Document::new("a box");
+        block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let body = model.state().bodies[0].body.clone();
+        let kind = FeatureKind::Chamfer {
+            edges: every_edge(&body).into_iter().map(Position).collect(),
+            distance: "30".into(),
+            distance2: distance2.map(Into::into),
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: true,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let chamfer = doc.add_feature(kind, None).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(chamfer).and_then(|r| r.error.clone());
+        assert!(error.is_some(), "chamfers of 30 on a box of 10 are refused");
+        (work.chamfers, error)
+    };
+    for distance2 in [None, Some("40")] {
+        let kept = every_edge_chamfer(distance2, crate::FilletOverflow::KeepEdges);
+        assert!(kept.0 > 0, "the kernel was asked");
+        assert_eq!(kept, every_edge_chamfer(distance2, crate::FilletOverflow::RollPast), "twelve edges: cut past, once");
+        // With "Certify geometry" off the refusal is the same. (How often it was built is not held
+        // here: a test beside this one that asks for the setting brings the certified run back.)
+        let fast = kernel::rigor::following_designs(|| every_edge_chamfer(distance2, crate::FilletOverflow::RollPast));
+        assert_eq!(fast.1, kept.1);
+        assert!(kept.0 <= fast.0 && fast.0 <= 2 * kept.0, "{} of {}", fast.0, kept.0);
+    }
     let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
     assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
     assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
@@ -22668,5 +22749,25 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
             let salt = if side != 0 && !suppressed && !rolled_back { super::exact_face_lookup_salt() } else { 0 };
             assert_eq!(now, old ^ salt, "side {side}, suppressed {suppressed}, rolled back {rolled_back}");
         }
+    }
+}
+
+/// A named pick clear of its edge's ends is taken as it is without meshing the body; one at an
+/// end moves to the middle of the edge.
+#[test]
+fn a_pick_clear_of_its_edges_ends_makes_no_mesh() {
+    let block = kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let body = ModelBody::new("Block".into(), block, 1);
+    let lines = body.body.edge_polylines(0.01).unwrap();
+    let ends = |line: &[Vec3]| (*line.first().unwrap(), *line.last().unwrap());
+    for (edge, line) in lines.iter().enumerate() {
+        let (a, b) = ends(line);
+        let p = a + (b - a) * 0.25;
+        assert_eq!(super::off_the_ends(&body, edge, p), p);
+    }
+    assert!(body.mesh.get().is_none(), "the body was meshed");
+    for (edge, line) in lines.iter().enumerate() {
+        let (a, b) = ends(line);
+        assert!(super::off_the_ends(&body, edge, a).dist(a + (b - a) * 0.5) < 1e-9);
     }
 }

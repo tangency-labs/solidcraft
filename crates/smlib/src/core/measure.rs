@@ -46,6 +46,11 @@ pub(crate) fn clearly_encloses_volume(body: &Body) -> Result<bool> {
     ops_as("clearly_encloses_volume", &[("brep", body)], measure_error, || body.clearly_encloses_volume())
 }
 
+/// The volume the body encloses to a hundredth of its box either way ([`Body::volume_range`]).
+pub(crate) fn volume_range(body: &Body) -> Result<Option<[f64; 2]>> {
+    ops_as("volume_range", &[("brep", body)], measure_error, || body.volume_range())
+}
+
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
 pub(crate) fn area(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let accuracy = accuracy(relative_accuracy)?;
@@ -246,6 +251,12 @@ pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> 
     };
     let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
+}
+
+/// Tells the check memo that [`check`] of `body` at every test is known to pass
+/// ([`Body::note_checked`]).
+pub(crate) fn note_checked(body: &Body) -> Result<()> {
+    crate::stop::unstoppable(|| ops_as("note_checked", &[("brep", body)], refused, || body.note_checked(solidcore_ops::check::CheckLevel::All)))
 }
 
 /// [`check`]'s tests of faces `faces` with their loops and edges `edges` with their vertices

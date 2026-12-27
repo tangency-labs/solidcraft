@@ -70,6 +70,21 @@ fn a_band_big_enough_to_share_solves_as_the_one_factored_alone() {
 
 /// The substitution by rows is the one by columns, bit for bit, and it solves the equations.
 #[test]
+fn a_solution_has_no_backward_error_and_a_moved_one_has_it() {
+    let (n, bw) = (60, 9);
+    let rhs: Vec<f64> = (0..n).map(|i| ((i * 37) % 101) as f64 - 50.0).collect();
+    let made = band(n, bw, 5);
+    let mut x = band(n, bw, 5).solve(rhs.clone()).unwrap();
+    assert!(made.backward_error(&x, &rhs) < 1e-14);
+    x[7] *= 1.0 + 1e-6;
+    let moved = made.backward_error(&x, &rhs);
+    assert!(moved > 1e-9 && moved < 1e-5, "{moved:e}");
+    assert_eq!(made.backward_error(&x[1..], &rhs), f64::INFINITY);
+    x[7] = f64::NAN;
+    assert_eq!(made.backward_error(&x, &rhs), f64::INFINITY);
+}
+
+#[test]
 fn a_substitution_takes_every_subtraction_in_column_order() {
     for (n, bw) in [(1, 0), (5, 9), (40, 1), (203, 37)] {
         let b: Vec<f64> = (0..n).map(|i| ((i * 37) % 101) as f64 - 50.0).collect();

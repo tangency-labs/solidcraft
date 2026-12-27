@@ -1,0 +1,1 @@
+blend: a corner set back beside a curved face that is no cylinder, cone, sphere or torus, or left open there, has its curve on that face; it was a flat curve in space beside it

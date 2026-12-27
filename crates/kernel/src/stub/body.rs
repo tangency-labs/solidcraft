@@ -496,6 +496,19 @@ impl Body {
         refused("the edges of the body as polylines")
     }
 
+    /// One edge's polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal.
+    pub fn edge_polyline(&self, _edge: usize, _tol: f64) -> Result<Option<Vec<Vec3>>> {
+        refused("an edge of the body as a polyline")
+    }
+
+    /// The middle of an edge, from its polyline: no body here gives one to ask about.
+    pub fn edge_mid_on_line(&self, _edge: usize, _points: &[Vec3]) -> Vec3 {
+        Vec3::ZERO
+    }
+
     /// Where the line through `through` along `direction` meets face `face_index`.
     ///
     /// # Errors

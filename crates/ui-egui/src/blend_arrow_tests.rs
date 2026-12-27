@@ -646,13 +646,15 @@ fn an_unchanged_snapped_chamfer_drag_takes_focus_from_the_other_distance() {
 /// the radius and the size the preview names as the largest that fits unchanged by one more frame.
 /// A refused preview can name a larger size than the next one does, and a slow worker only answers
 /// a frame later, so one frame after the drag may show an earlier answer. Bounded, so a preview
-/// that never settles fails the test instead of hanging it.
+/// that never settles fails the test instead of hanging it. The size comes after the refusal, once
+/// the radius has stood still.
 fn settle_blend_preview(h: &mut Harness) {
     let mut last = None;
-    for _ in 0..60 {
+    for _ in 0..200 {
+        h.app.preview.wait_for_size();
         h.frames_after_preview(1);
         let now = (value(h).to_bits(), h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm).map(f64::to_bits));
-        if !h.app.preview.busy && last == Some(now) {
+        if !h.app.preview.busy && !h.app.preview.sizing() && last == Some(now) {
             return;
         }
         last = Some(now);

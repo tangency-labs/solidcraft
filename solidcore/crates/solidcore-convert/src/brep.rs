@@ -292,7 +292,23 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    ordered(build(k, record, trusted, bare, &[], true)?)
+    to_kernel_with_bare_uses_unchecked(k, record, trusted, bare, &[])
+}
+
+/// [`to_kernel_with_bare_uses`] of a record whose blend faces `unchecked` were built with "Certify
+/// geometry" off, as [`to_kernel_unchecked`] takes them.
+///
+/// # Errors
+///
+/// As both.
+pub fn to_kernel_with_bare_uses_unchecked(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+    bare: &[(u32, u32, u32)],
+    unchecked: &[usize],
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, bare, unchecked, true)?)
 }
 
 /// The body, and its record order unless the healer changed its topology. The kernel makes

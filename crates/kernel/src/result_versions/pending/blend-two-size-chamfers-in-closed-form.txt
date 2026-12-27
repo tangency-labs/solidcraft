@@ -1,0 +1,1 @@
+blend: a chamfer by two distances or by an angle on whole circular rims and round a rounded outline is built in closed form

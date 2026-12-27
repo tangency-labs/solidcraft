@@ -4188,9 +4188,8 @@ fn rough_volume(k: &Kernel, b: &mut QueryTopology<'_>, bbox: &Extent3d) -> Resul
 /// The share of its box a body's rough volume must pass for [`brep_clearly_encloses_volume`].
 const CLEARLY_ENCLOSES: f64 = 1e-2;
 
-/// [`brep_clearly_encloses_volume`], in the box the kernel's queries take (never smaller than the
-/// body's own).
-fn clearly_encloses(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<bool> {
+/// [`brep_volume_range`], in the box the kernel's queries take (never smaller than the body's own).
+fn volume_range(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<Option<[f64; 2]>> {
     no_unsure_region(b)?;
     let bbox = match b {
         QueryTopology::Mutable(b) => {
@@ -4202,12 +4201,41 @@ fn clearly_encloses(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<bool> {
     };
     // A measure integrates a moved copy of such a body and makes nothing on the body itself.
     if far_from_origin(&bbox) {
-        return Ok(false);
+        return Ok(None);
     }
     let volume = rough_volume(k, b, &bbox)?;
     let size = bbox.size();
     let around = size.x * size.y * size.z;
-    Ok(volume.is_finite() && around > 0.0 && volume > CLEARLY_ENCLOSES * around)
+    let off = CLEARLY_ENCLOSES * around;
+    let sure = volume.is_finite() && around > 0.0 && off.is_finite();
+    Ok(sure.then_some([volume - off, volume + off]))
+}
+
+/// Whether a [`brep_volume_range`] is all above zero.
+fn clearly_positive(range: Option<[f64; 2]>) -> bool {
+    range.is_some_and(|[least, _]| least > 0.0)
+}
+
+/// Not upstream: the volume `b` encloses to a hundredth of its box either way, least and greatest,
+/// worked out cheaply: its volume to its faces' own trims, the gaps between faces and edges that
+/// leaves out taken as far less than that (as [`brep_clearly_encloses_volume`] takes them, whose
+/// answer this is where the least is above zero). `None` for a body far from the origin. It makes
+/// on `b` what [`brep_clearly_encloses_volume`] makes.
+///
+/// # Errors
+/// Those of [`brep_clearly_encloses_volume`].
+pub fn brep_volume_range(k: &Kernel, b: &mut Brep) -> Result<Option<[f64; 2]>> {
+    volume_range(k, &mut QueryTopology::Mutable(b.into()))
+}
+
+/// [`brep_volume_range`] of a B-rep read only, whose UV trim curves exist: the same answer, and
+/// nothing is made on `b`.
+///
+/// # Errors
+/// Those of [`brep_clearly_encloses_volume_prepared`].
+pub fn brep_volume_range_prepared(k: &Kernel, b: &Brep) -> Result<Option<[f64; 2]>> {
+    require_uv_trims(b, None)?;
+    volume_range(k, &mut QueryTopology::Prepared(b))
 }
 
 /// Not upstream: whether `b` surely encloses a positive volume, decided cheaply: its volume to
@@ -4221,7 +4249,7 @@ fn clearly_encloses(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<bool> {
 /// [`SolidError::UnsureRegion`] for a body with a region the kernel is unsure of; those of the
 /// integration.
 pub fn brep_clearly_encloses_volume(k: &Kernel, b: &mut Brep) -> Result<bool> {
-    clearly_encloses(k, &mut QueryTopology::Mutable(b.into()))
+    Ok(clearly_positive(brep_volume_range(k, b)?))
 }
 
 /// [`brep_clearly_encloses_volume`] of a B-rep read only, whose UV trim curves exist: the same
@@ -4231,8 +4259,7 @@ pub fn brep_clearly_encloses_volume(k: &Kernel, b: &mut Brep) -> Result<bool> {
 /// Those of [`brep_clearly_encloses_volume`]; [`SolidError::PreparationRequired`] where an edge
 /// use of a face has no UV trim curve.
 pub fn brep_clearly_encloses_volume_prepared(k: &Kernel, b: &Brep) -> Result<bool> {
-    require_uv_trims(b, None)?;
-    clearly_encloses(k, &mut QueryTopology::Prepared(b))
+    Ok(clearly_positive(brep_volume_range_prepared(k, b)?))
 }
 
 /// [`brep_volume`] without per-entity mass attributes. Attributes on `b` are
@@ -6501,6 +6528,12 @@ mod tests {
             let rough =
                 rough_volume(&k, &mut QueryTopology::Mutable((&mut b).into()), &bbox).unwrap();
             assert!((rough - want).abs() < 1e-3 * want, "{rough} for {want}");
+            // the range holds the volume, a hundredth of the box either way
+            let size = bbox.size();
+            let off = 1e-2 * size.x * size.y * size.z;
+            let range = brep_volume_range_prepared(&k, &b).unwrap();
+            assert_eq!(range, Some([rough - off, rough + off]));
+            assert!(range.is_some_and(|[least, most]| least < want && want < most));
         }
     }
 

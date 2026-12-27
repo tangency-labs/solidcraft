@@ -4333,8 +4333,11 @@ fn a_turned_stepped_mill_with_rounded_rims_reads_back() {
     matches("the same, read back", &read, volume, area);
 }
 
-/// A tube with its outer rim rounded by a fillet still has its bore: along a bent path it is
-/// refused by name, not built without the bore's track.
+/// A tube (radii 3 and 1, height 6) with its outer rim rounded by a fillet `r` still has its bore,
+/// and along a bent path it sweeps what [`a_hollow_tool_cuts_its_bores_track_too`] says: the wall
+/// behind the bore cuts what the bore leaves, so every slice of outer radius `R` sweeps the whole
+/// stadium `2RL + πR²`. Over the round's height `∫R = 5r/2 + πr²/4` and
+/// `∫R² = 25r/4 + 5πr²/4 + 2r³/3`.
 #[test]
 fn a_tube_with_a_filleted_rim_keeps_its_bore() {
     all_fixes();
@@ -4351,12 +4354,23 @@ fn a_tube_with_a_filleted_rim_keeps_its_bore() {
                 if frame.origin[2].abs() < 1e-9 && (radius - 3.0).abs() < 1e-9)
         })
         .unwrap();
-    blend(&tube, Blend::Round, &[rim], &[0.5], &[], Corners::Filled).unwrap();
-    let (path, _) = corner_path();
-    let r = swept_volume_along_curve(&tube, &path);
-    assert!(
-        matches!(r, Err(Error::Unsupported(why)) if why.contains("bore")),
-        "{r:?}"
+    let r = 0.5;
+    blend(&tube, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+    let quarter = PI * r * r / 4.0;
+    let first = 3.0 * 5.5 + 2.5 * r + quarter;
+    let second = 9.0 * 5.5 + 6.25 * r + 5.0 * quarter + 2.0 * r * r * r / 3.0;
+    let left = tube.volume(1e-10).unwrap();
+    let want = PI * (second - 6.0);
+    assert!((left - want).abs() <= 1e-6 * want, "{left}, not {want}");
+    let (path, length) = corner_path();
+    let round = FRAC_PI_2 * r;
+    matches(
+        "the tube along the corner path",
+        &swept_volume_along_curve(&tube, &path).unwrap(),
+        2.0 * length * first + PI * second,
+        2.0 * length * (3.0 + 2.5 + 5.5 + round)
+            + PI * (9.0 + 6.25)
+            + TAU * (3.0 * 5.5 + 2.5 * round + r * r),
     );
 }
 

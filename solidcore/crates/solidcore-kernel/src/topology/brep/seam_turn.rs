@@ -630,6 +630,36 @@ pub fn swept_ruling_split(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<
     ruling_split(k, b, e, &[])
 }
 
+/// Whether edge `e` is the seam of the one face it bounds: on both sides of it that face, on a cone
+/// or cylinder a whole turn round, and its ends on the ruling where that turn starts and ends.
+///
+/// # Errors
+/// Those of the topology lookups.
+pub fn is_own_seam(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    let (&[f], (Some(s), Some(z))) = (faces.as_slice(), edge::start_end_vertices(b, e)?) else {
+        return Ok(false);
+    };
+    let Some(SurfaceKind::Cone(cone)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(false);
+    };
+    let turn = cone.rev().anal_uv_domain.u_interval();
+    if s == z || turn.length() < 360.0 {
+        return Ok(false);
+    }
+    let position = cone.rev().position();
+    let (sin, cos) = det::sin_cos(turn.min().to_radians());
+    let ruling = position.x_axis() * cos + position.y_axis() * sin;
+    for v in [s, z] {
+        let d = vertex::point(b, v)? - position.origin();
+        let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+        if !(d.dot(ruling) > within && d.dot(position.z_axis().cross(ruling)).abs() <= within) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Closed 360-degree cone or cylinder `surface` turned about its axis so its seam lies in the
 /// middle of the widest angular gap between all vertices of `faces` (and the old seam angle),
 /// placing the new seam maximally far from every existing vertex and corner when the faces or

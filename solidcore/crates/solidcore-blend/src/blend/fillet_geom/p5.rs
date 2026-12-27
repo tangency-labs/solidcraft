@@ -1548,20 +1548,29 @@ impl FilletBrep {
             let mut dir = target.vertex(fv)?.point - other_pnt;
 
             // find the surface/surface intersection curve knowing only 1 end-point
-            let result = srf_srf_intersection(
+            let ahead = self.take_crossing(
                 k,
-                self,
-                Some(other_fv),
-                None,
-                Some(&mut dir),
-                None,
-                &surface1,
-                &surface2,
-                approx_tol,
-                ang_tol,
-                true,
-                None,
+                curr_edge,
+                [g1, g2],
+                super::crossings_ahead::key(other_pnt, dir, approx_tol, ang_tol),
             );
+            let result = match ahead {
+                Some(curves) => Ok(curves),
+                None => srf_srf_intersection(
+                    k,
+                    self,
+                    Some(other_fv),
+                    None,
+                    Some(&mut dir),
+                    None,
+                    &surface1,
+                    &surface2,
+                    approx_tol,
+                    ang_tol,
+                    true,
+                    None,
+                ),
+            };
             let curves = match result {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(SrfSrfCurves {
@@ -1957,11 +1966,11 @@ impl FilletBrep {
             let uv2 = uv_curve2.ok_or_else(|| broken_link(OP_CROSS, CLOSED_NO_SECOND_UV))?;
             self.set_uv(mate, Some(Curve::from(uv2)))?;
             let g1 = g1.ok_or_else(|| broken_link(OP_CROSS, CLOSED_NO_GEOM))?;
-            self.geom_mut(g1)?.add_side_fillet_edgeuse(mate);
+            self.add_side_edgeuse(g1, mate)?;
         }
 
         if let Some(g1) = g1 {
-            self.geom_mut(g1)?.add_side_fillet_edgeuse(prim);
+            self.add_side_edgeuse(g1, prim)?;
         }
 
         // See if we need to add side curve for the other solver
@@ -2004,7 +2013,7 @@ impl FilletBrep {
                 }
             };
             self.set_uv(mate, trim)?;
-            self.geom_mut(g2)?.add_side_fillet_edgeuse(mate);
+            self.add_side_edgeuse(g2, mate)?;
         } else if g2.is_none() {
             self.rolled_piece_side_curve(k, mate, g1, start_fv, end_fv, resolve)?;
         }
@@ -2610,7 +2619,7 @@ impl FilletBrep {
         }
 
         // connect the sideFilletEdge to the FilletSurfaceFace
-        self.geom_mut(g1)?.add_side_fillet_edgeuse(prim);
+        self.add_side_edgeuse(g1, prim)?;
         Ok(())
     }
 

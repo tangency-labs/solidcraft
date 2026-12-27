@@ -133,6 +133,45 @@ impl Band {
             }
         }
     }
+    /// How far `x` is from solving `A·x = b`, for the matrix as it was added, not yet factored:
+    /// the most, over the equations, that is left of one as a share of the sizes of its terms
+    /// (Oettli and Prager's backward error: `x` solves exactly a system whose entries each differ
+    /// from this one's by at most that share). Infinite where a number is not finite or the
+    /// lengths are not the matrix's.
+    pub fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
+        if x.len() != self.n || b.len() != self.n {
+            return f64::INFINITY;
+        }
+        // (left of each equation, and the size of its terms)
+        let mut sums: Vec<(f64, f64)> = b.iter().map(|b| (*b, b.abs())).collect();
+        for (r, row) in self.a.chunks_exact(self.bw + 1).enumerate() {
+            let xr = x.get(r).copied().unwrap_or(0.0);
+            for (k, a) in row.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                let Some(xs) = x.get(r + k) else { break };
+                let mut take = |at: usize, term: f64| {
+                    if let Some((left, size)) = sums.get_mut(at) {
+                        *left -= term;
+                        *size += term.abs();
+                    }
+                };
+                take(r, a * xs);
+                if k > 0 {
+                    take(r + k, a * xr);
+                }
+            }
+        }
+        let mut worst = 0.0_f64;
+        for (left, size) in sums {
+            if !(left.is_finite() && size.is_finite()) {
+                return f64::INFINITY;
+            }
+            if size > 0.0 {
+                worst = worst.max(left.abs() / size);
+            }
+        }
+        worst
+    }
+
     /// Solve `A·x = b` by banded Cholesky factorisation `A = Uᵀ·U`; an error when `A` is not
     /// positive definite.
     pub fn solve(self, b: Vec<f64>) -> Result<Vec<f64>> {

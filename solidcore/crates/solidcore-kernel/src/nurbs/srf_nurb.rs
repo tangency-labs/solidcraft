@@ -830,6 +830,51 @@ fn univariate_second<const N: usize>(
     Ok((ku, d0, d1, d2))
 }
 
+/// [`KnotVector::basis_eval_into`] for a degree `p < N`, the same arithmetic in the same order
+/// on tables of `N`; `None` for a larger degree and wherever that evaluation fails.
+fn basis_small<const N: usize>(
+    knots: &KnotVector<'_>,
+    p: usize,
+    u: f64,
+    side: Side,
+) -> Option<(usize, [f64; N])> {
+    if p >= N {
+        return None;
+    }
+    let uk = knots.knots();
+    let end = knots.last_index().checked_sub(p)?;
+    let mut n = [0.0_f64; N];
+    if u == *uk.get(p)? && *uk.first()? == u {
+        *n.first_mut()? = 1.0;
+        return Some((p, n));
+    }
+    if u == *uk.get(end)? && *uk.last()? == u {
+        *n.get_mut(p)? = 1.0;
+        return Some((end.checked_sub(1)?, n));
+    }
+    let span = knots.find_span(p, u, side).ok()?;
+    let (mut left, mut right) = ([0.0_f64; N], [0.0_f64; N]);
+    *n.first_mut()? = 1.0;
+    for k in 1..=p {
+        *left.get_mut(k)? = u - uk.get((span + 1).checked_sub(k)?)?;
+        *right.get_mut(k)? = uk.get(span + k)? - u;
+        let mut saved = 0.0;
+        for l in 0..k {
+            let (r, lf) = (*right.get(l + 1)?, *left.get(k - l)?);
+            let delta = r + lf;
+            if delta < 1e-24 {
+                return None;
+            }
+            let slot = n.get_mut(l)?;
+            let temp = *slot;
+            *slot = saved + temp * (r / delta);
+            saved = temp * (lf / delta);
+        }
+        *n.get_mut(k)? = saved;
+    }
+    Some((span, n))
+}
+
 // ---- specialised point helpers ----------------------------------------------------
 
 /// `NI_VectorBlendCPt_specialized`: `b += alpha * a` with `z` / `w` dropped by the
@@ -1358,6 +1403,49 @@ impl Surface {
     ///
     /// Errors with the errors of [`KnotVector::basis_eval`].
     pub fn eval(&self, u: f64, v: f64, ufl: Side, vfl: Side) -> Result<Vec3> {
+        // small degrees on small tables: the same sums in the same order, so the same bits
+        // (`eval_on_small_tables_is_the_general_one_bit_for_bit`)
+        let (pu, qu) = self.degrees();
+        let degree = pu.max(qu);
+        let small = if degree < DEG2_NP {
+            self.eval_span::<DEG2_NP>(u, v, ufl, vfl)
+        } else if degree < TINY_NP {
+            self.eval_span::<TINY_NP>(u, v, ufl, vfl)
+        } else if degree < SMALL_NP {
+            self.eval_span::<SMALL_NP>(u, v, ufl, vfl)
+        } else {
+            None
+        };
+        match small {
+            Some(point) => Ok(point),
+            None => self.eval_any_degree(u, v, ufl, vfl),
+        }
+    }
+
+    /// [`Self::eval`] for degrees below `N`; `None` where it does not answer, for
+    /// [`Self::eval_any_degree`] to answer or to say what is wrong.
+    fn eval_span<const N: usize>(&self, u: f64, v: f64, ufl: Side, vfl: Side) -> Option<Vec3> {
+        let p00 = self.cpt(0, 0).ok()?;
+        let (no_z, no_w) = (p00.z == NOZ, p00.w == NOW);
+        let (pu, qu) = self.degrees();
+        let (knu, knv) = self.knot_vectors().ok()?;
+        let (u_span, nu) = basis_small::<N>(&knu, pu, u, ufl)?;
+        let (v_span, nv) = basis_small::<N>(&knv, qu, v, vfl)?;
+        let (first_u, first_v) = (u_span.checked_sub(pu)?, v_span.checked_sub(qu)?);
+        let mut sw = CPoint::ZERO;
+        for (i, a) in nu.iter().enumerate().take(pu + 1) {
+            let row = self.row(first_u + i).ok()?.get(first_v..=first_v + qu)?;
+            let mut tw = CPoint::ZERO;
+            for (b, c) in nv.iter().zip(row) {
+                blend_spec(no_z, no_w, *b, *c, &mut tw);
+            }
+            blend_spec(no_z, no_w, *a, tw, &mut sw);
+        }
+        Some(to_euclid_spec(no_z, no_w, sw))
+    }
+
+    /// [`Self::eval`] for every degree.
+    fn eval_any_degree(&self, u: f64, v: f64, ufl: Side, vfl: Side) -> Result<Vec3> {
         const OP: &str = "nurbs::srf_nurb::Surface::eval";
         let p00 = self.cpt(0, 0)?;
         let pnoz = p00.z == NOZ;
@@ -3767,6 +3855,64 @@ mod tests {
             })
             .collect();
         Surface::new(net, p, q, knots(p, n), knots(q, m)).unwrap()
+    }
+
+    /// A point worked out on small tables is the general evaluation's to the last bit, for
+    /// every degree they serve and one they do not, rational or not, on clamped knots, on a knot
+    /// repeated up to the degree and on unclamped ones: inside, at the knots from both sides, at
+    /// the ends and past them.
+    #[test]
+    fn eval_on_small_tables_is_the_general_one_bit_for_bit() {
+        let mut surfaces = vec![bilinear(), flat()];
+        for (p, q) in [(1, 2), (2, 2), (3, 3), (3, 1), (5, 4), (7, 3), (8, 2)] {
+            for rational in [false, true] {
+                surfaces.push(spline(p, q, p + 3, q + 2, rational));
+            }
+        }
+        let net = |n: usize| -> Vec<Vec<CPoint>> {
+            let at = |i: usize, j: usize| {
+                let (x, y) = (i as f64, j as f64);
+                CPoint::new(
+                    x,
+                    y,
+                    det::sin(x * 0.9 + y * 0.4),
+                    1.0 + 0.2 * (i % 2) as f64,
+                )
+            };
+            (0..n).map(|i| (0..n).map(|j| at(i, j)).collect()).collect()
+        };
+        let half = 0.5;
+        let repeated = vec![0.0, 0.0, 0.0, 0.0, half, half, half, 1.0, 1.0, 1.0, 1.0];
+        surfaces.push(Surface::new(net(7), 3, 3, repeated.clone(), repeated).unwrap());
+        let open: Vec<f64> = (0..9).map(|i| f64::from(i - 3) / 2.0).collect();
+        surfaces.push(Surface::new(net(5), 3, 3, open.clone(), open).unwrap());
+
+        let mut served = 0;
+        for (at, s) in surfaces.iter().enumerate() {
+            let mut us = vec![-0.25, 0.0, 0.1, 0.37, 0.5, 0.93, 1.0, 1.25];
+            let mut vs = us.clone();
+            us.extend_from_slice(s.u_knots());
+            vs.extend_from_slice(s.v_knots());
+            for &u in &us {
+                for &v in &vs {
+                    for side in [Side::Left, Side::Right] {
+                        let bits =
+                            |r: Result<Vec3>| r.ok().map(|p| [p.x, p.y, p.z].map(f64::to_bits));
+                        assert_eq!(
+                            bits(s.eval(u, v, side, side)),
+                            bits(s.eval_any_degree(u, v, side, side)),
+                            "surface {at} at ({u}, {v})"
+                        );
+                        let small = s.eval_span::<SMALL_NP>(u, v, side, side);
+                        served += usize::from(small.is_some());
+                    }
+                }
+            }
+        }
+        assert!(
+            served > 1000,
+            "the small tables answered only {served} times"
+        );
     }
 
     /// Scratch width four holds cubic basis functions; it does not request

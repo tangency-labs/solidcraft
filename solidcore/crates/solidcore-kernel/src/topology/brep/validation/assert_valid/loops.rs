@@ -61,7 +61,7 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
 
     // not upstream: the geometric tests of a loop whose face's neighbourhood passed them on
     // a body before are skipped ([`crate::geom::check_memo`]); the structural ones run
-    let geo = !crate::geom::check_memo::loop_clean(k, l);
+    let geo = !cx.given.loop_(k, l);
 
     // 0: Loop and the objects it attaches to need to share common contexts
     let primary = b.loop_(l)?.loopuse;
@@ -212,7 +212,7 @@ pub(super) fn loopuse(
     // 5: a Loopuse should form a closed loop in 3d (owned by the primary loopuse); not
     // upstream: skipped for a loop whose face's neighbourhood passed it on a body before
     if let Some(l) = record.loop_ {
-        if b.loop_(l)?.loopuse == Some(lu) && !crate::geom::check_memo::loop_clean(k, l) {
+        if b.loop_(l)?.loopuse == Some(lu) && !cx.given.loop_(k, l) {
             let closed = tlu::is_closed_3d(k, b, lu, true)?;
             let message = if closed.closed {
                 String::new()

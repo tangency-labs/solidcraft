@@ -19,18 +19,21 @@ use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::object::ObjectRef;
+use solidcore::geom::tol;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::topology::brep::mirror::mirror;
 use solidcore::topology::brep::p10::{
     make_topology_from_data, project_and_trim, MakeTopologyOptions, ProjectAndTrimOptions,
     ProjectEnv, TopologyEnv, TrimType,
 };
 use solidcore::topology::brep::p2::ArenaNotifyState;
-use solidcore::topology::brep::p3::{api_brep_copy, topology_ref};
+use solidcore::topology::brep::p3::{api_brep_copy, new_brep, topology_ref};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep_cache::CacheObject;
@@ -166,6 +169,64 @@ fn fillet_session_on_keyed_copy_checks_valid() {
     let analytic = 6000.0 - (1.0 - PI / 4.0) * 4.0 * 30.0;
     assert_volume(&k, &mut c, analytic, "fillet session");
     assert_checks_valid(&mut k, &mut c, "fillet session");
+}
+
+/// The same round on a copy another kernel mirrored: the mirror leaves the copy's faces owned
+/// under that kernel's serial for it, whichever B-rep of the session (the copy, the pseudo B-rep,
+/// the fillet's) the second kernel gives the same serial. The edge is one of the copy's face 0:
+/// the fillet's B-rep has a face 0 too, and only the faces a rail or an end cuts are looked up.
+#[test]
+fn a_keyed_copy_mirrored_on_another_kernel_is_filleted_whatever_its_serial_was() {
+    let mut first = Kernel::default();
+    let a = create_box(&mut first, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let issue = |k: &mut Kernel| new_brep(k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+    for _ in 0..8 {
+        issue(&mut first);
+    }
+    let plane = Axis2Placement::new(Vec3::new(15.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+    for back in 0..6 {
+        let mut c = copy(&mut first, &a, 1);
+        mirror(&mut first, &mut c, &plane).unwrap();
+        let old = c.notify_serial().unwrap();
+        for (id, face) in c.faces().iter() {
+            let owner = face.surface.as_ref().unwrap().owner();
+            assert_eq!(owner, Some(topology_ref(old, EntityRef::Face(id))));
+        }
+        let first_face = solidcore::topology::FaceId::from_index(0);
+        let e = c
+            .edges()
+            .ids()
+            .find(|&e| edge::faces(&c, e, None).unwrap().contains(&first_face))
+            .unwrap();
+        let length = {
+            let (s, t) = edge::start_end_vertices(&c, e).unwrap();
+            let p = vertex::point(&c, s.unwrap()).unwrap();
+            p.distance(vertex::point(&c, t.unwrap()).unwrap())
+        };
+        // the session's B-reps take the serials from `old - back` on
+        let mut second = Kernel::default();
+        for _ in 1..old - back {
+            issue(&mut second);
+        }
+        {
+            let mut s = FilletSession::new(&mut second, &mut c).unwrap();
+            s.prepare_constant_radius_edges(&mut second, &[e], 2.0, 1, 1, 1.0)
+                .unwrap();
+            s.create_corners(&second, None).unwrap();
+            if let Err(error) = s.do_filleting(&mut second, None) {
+                panic!("the old serial is the session's number {back}: {error}");
+            }
+        }
+        stitch_and_orient(&mut second, &mut c, &StitchAndOrientOptions::default()).unwrap();
+        let analytic = 6000.0 - (1.0 - PI / 4.0) * 4.0 * length;
+        assert_volume(
+            &second,
+            &mut c,
+            analytic,
+            "fillet session on another kernel",
+        );
+        assert_checks_valid(&mut second, &mut c, "fillet session on another kernel");
+    }
 }
 
 /// `fillet_edges` (`SmApiFilletEdges`) of a 10 mm keyed copy's edge, r1:

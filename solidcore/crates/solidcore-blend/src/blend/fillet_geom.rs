@@ -6,6 +6,7 @@
 //! The file is split into parts (the port's unit plan, units `blend.fillet_geom_p1` ..
 //! `blend.fillet_geom_p6`); each part is a submodule.
 
+mod crossings_ahead;
 pub mod p1;
 pub mod p2;
 pub mod p3;

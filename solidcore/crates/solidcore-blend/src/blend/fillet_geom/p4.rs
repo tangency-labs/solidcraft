@@ -844,6 +844,7 @@ pub fn create_uv_curve_on_face(
     approx_tol: f64,
     mut on_face: Option<(&mut Brep, FaceId)>,
 ) -> Result<UvCurves> {
+    crate::profile::profile_scope!(k, "blend::corner::section_trim");
     // init output
     let mut out = UvCurves::default();
 
@@ -996,6 +997,22 @@ pub fn create_uv_curve_on_face(
 
     // Param tolerance
     let param_tol = (uv_domain.size().max_dimension() + 1.0) * EFF_ZERO;
+
+    // (not upstream) a round's end section between its rails: the drops below miss an end that
+    // rounds to just past the domain, and then search the whole surface for it
+    if on_face.is_none() {
+        let ends = [start_pnt, end_pnt];
+        if let Some([start, end]) =
+            cylinder_section(k, surface, &uv_domain, ends, dropping_tol, approx_tol)?
+        {
+            out.uv_curve1 = Some(Curve::from(BSplineCurve::create_line_segment(
+                2,
+                p3(cleanup_noise(start)),
+                p3(cleanup_noise(end)),
+            )?));
+            return Ok(out);
+        }
+    }
 
     // the solutions name pSurface (SmFilletGeom.cpp:4461-4504), see UvSurfaceHandle
     let handle = UvSurfaceHandle(surface.natural_uv_domain_with_nurb(k)?);
@@ -1339,6 +1356,79 @@ pub fn create_uv_curve_on_face(
 
     // all done
     Ok(out)
+}
+
+/// Not upstream: the UV ends of a section across the turn of the cylinder `surface`, each of its
+/// `ends` on one of the two rulings that bound the turn. A ruling is a line run at an even pace,
+/// so the foot on it is written down; the surface's own point there must be within `tol` of the
+/// end. `None` for any other surface or section, and where an end is within `apart` of both
+/// rulings (a closed turn), so that it may have a second foot: the caller searches.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn cylinder_section(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    ends: [Point3; 2],
+    tol: f64,
+    apart: f64,
+) -> Result<Option<[Point2; 2]>> {
+    if !matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder()) {
+        return Ok(None);
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    for along_u in [false, true] {
+        let ([from, to], [low, high]) = if along_u {
+            ([lo.x, hi.x], [lo.y, hi.y])
+        } else {
+            ([lo.y, hi.y], [lo.x, hi.x])
+        };
+        let uv = |side: f64, along: f64| {
+            if along_u {
+                Point2::new(along, side)
+            } else {
+                Point2::new(side, along)
+            }
+        };
+        let foot = |side: f64, p: Point3| -> Result<(Point2, f64)> {
+            let start = surface.evaluate_point(k, uv(side, from))?;
+            let run = surface.evaluate_point(k, uv(side, to))? - start;
+            let share = (p - start).dot(run) / run.dot(run);
+            // (no run: these sides are closed circles, and the distance says so)
+            let share = if share.is_finite() {
+                share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let at = uv(side, from + (to - from) * share);
+            Ok((at, surface.evaluate_point(k, at)?.distance(p)))
+        };
+        let mut feet = [None; 2];
+        for (slot, p) in feet.iter_mut().zip(ends) {
+            let ((on_low, off_low), (on_high, off_high)) = (foot(low, p)?, foot(high, p)?);
+            *slot = if off_low <= tol && off_high > apart {
+                Some((false, on_low))
+            } else if off_high <= tol && off_low > apart {
+                Some((true, on_high))
+            } else {
+                None
+            };
+        }
+        if let [Some((start_high, start)), Some((end_high, end))] = feet {
+            let slant = if along_u {
+                start.x - end.x
+            } else {
+                start.y - end.y
+            };
+            // (a slanted section is the plane's cut, made by the caller)
+            if start_high != end_high && slant.abs() <= 0.01 * (to - from) {
+                return Ok(Some([start, end]));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A degenerate side of a surface's domain: its constant parameter and value.
@@ -1736,12 +1826,11 @@ impl FilletBrep {
                     Some(EntityRef::Edgeuse(mate)),
                 )
             })?;
-            let (Some(fillet_surface1), Some(fillet_surface2)) = (
-                self.geom(g1)?.fillet_surface(None)?,
-                self.geom(g2)?.fillet_surface(None)?,
-            ) else {
+            if self.geom(g1)?.fillet_surface(None)?.is_none()
+                || self.geom(g2)?.fillet_surface(None)?.is_none()
+            {
                 return Ok(()); // Fillet surfaces have not yet been computed
-            };
+            }
             // The solvers are dereferenced only past the surface test (upstream
             // fetches the pointers before it but does not use them)
             let (_, fs1) =
@@ -1763,20 +1852,34 @@ impl FilletBrep {
             let mut dir = filleted_pnt - other_pnt;
             let skip_two_pnts_intersection = true;
 
-            let result = srf_srf_intersection(
+            let ahead = self.take_crossing(
                 k,
-                self,
-                Some(other_fv),
-                None,
-                Some(&mut dir),
-                None,
-                fillet_surface1,
-                fillet_surface2,
-                approx_tol,
-                ang_tol,
-                skip_two_pnts_intersection,
-                None,
+                curr_edge,
+                [g1, g2],
+                super::crossings_ahead::key(other_pnt, dir, approx_tol, ang_tol),
             );
+            let result = match (
+                ahead,
+                self.geom(g1)?.fillet_surface(None)?,
+                self.geom(g2)?.fillet_surface(None)?,
+            ) {
+                (Some(curves), _, _) => Ok(curves),
+                (None, Some(fillet_surface1), Some(fillet_surface2)) => srf_srf_intersection(
+                    k,
+                    self,
+                    Some(other_fv),
+                    None,
+                    Some(&mut dir),
+                    None,
+                    fillet_surface1,
+                    fillet_surface2,
+                    approx_tol,
+                    ang_tol,
+                    skip_two_pnts_intersection,
+                    None,
+                ),
+                _ => return Ok(()),
+            };
             let (mut new_3d_curve, uv_curve1, uv_curve2) = match result {
                 Ok(SrfSrfCurves {
                     curve_3d: Some(c),
@@ -3526,6 +3629,59 @@ mod tests {
         // the caller's surface, not the kernel's fault
         assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert!(!e.is_defect());
+    }
+
+    #[test]
+    fn a_cylinders_section_between_its_rails_is_the_searched_one() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let k = kernel();
+        let quarter = crate::surface::cone::Cone::create_canonical_bounded_cylinder(
+            &k,
+            &Axis2Placement::IDENTITY,
+            3.0,
+            0.0,
+            90.0,
+            40.0,
+        )
+        .unwrap();
+        let srf = Surface::from(quarter);
+        let dom = srf.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |u: f64, v: f64| srf.evaluate_point(&k, dom.evaluate(u, v)).unwrap();
+        let section = |ends| cylinder_section(&k, &srf, &dom, ends, 1e-9, 1e-6).unwrap();
+        for along in [0.0, 0.3, 1.0] {
+            for ends in [
+                [at(0.0, along), at(1.0, along)],
+                [at(1.0, along), at(0.0, along)],
+            ] {
+                for (uv, p) in section(ends).unwrap().into_iter().zip(ends) {
+                    let found = srf
+                        .global_point_solve(
+                            &k,
+                            Some(UvSurfaceHandle(dom)),
+                            &dom,
+                            SolverOperation::Minimize,
+                            p,
+                            1e-6,
+                            None,
+                            SolutionRequested::Single,
+                        )
+                        .unwrap();
+                    let searched = solution_uv(&found, 0, OP_UV).unwrap();
+                    let foot = srf.evaluate_point(&k, uv).unwrap();
+                    assert!(foot.distance(p) < 1e-9);
+                    assert!(foot.distance(srf.evaluate_point(&k, searched).unwrap()) < 1e-6);
+                }
+            }
+        }
+        // slanted, short of a rail, along one rail and off the surface: left to the search
+        for ends in [
+            [at(0.0, 0.2), at(1.0, 0.6)],
+            [at(0.0, 0.3), at(0.5, 0.3)],
+            [at(0.0, 0.3), at(0.0, 0.3)],
+            [at(0.0, 0.3) * 1.01, at(1.0, 0.3)],
+        ] {
+            assert!(section(ends).is_none());
+        }
     }
 
     /// #2403: a curve from a patch's pole (a ball's triangle, the pole its `v = min` side)

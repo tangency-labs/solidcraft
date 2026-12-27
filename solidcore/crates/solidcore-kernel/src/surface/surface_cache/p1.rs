@@ -146,6 +146,7 @@
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::content::{ContentId, Digest};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
@@ -2337,6 +2338,64 @@ impl BaseTreeMemo {
     }
 }
 
+/// The most tree nodes [`ContentBaseTrees`] holds over all its trees: a node and its bicubic
+/// patch take about 1 KB, so about 32 MB.
+const CONTENT_TREE_NODES: usize = 1 << 15;
+
+/// Not upstream: the decompositions [`BaseTreeMemo`] keeps on a surface, kept in the kernel by
+/// the surface's content instead ([`SurfaceCache::content_tree_id`]). A copy of a body, and a
+/// body read back from its record, has new surfaces with empty memos: a blend's stitch, each
+/// check of its result and the next blend of the same body each built the same tree of the same
+/// wall for one ray. Shared between kernels as the other content memos
+/// ([`crate::kernel::SharedMemos`]): the digest holds every input of the build, so a hit is what
+/// a build makes, whoever filled it. Emptied when it is full; a tree larger than all of it is
+/// not kept.
+#[derive(Default)]
+pub(crate) struct ContentBaseTrees {
+    trees: std::collections::HashMap<ContentId, std::sync::Arc<BaseTreeParts>>,
+    /// The nodes of all of `trees`.
+    nodes: usize,
+}
+
+impl core::fmt::Debug for ContentBaseTrees {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "ContentBaseTrees({} trees, {} nodes)",
+            self.trees.len(),
+            self.nodes
+        )
+    }
+}
+
+impl ContentBaseTrees {
+    fn get(&self, id: ContentId) -> Option<std::sync::Arc<BaseTreeParts>> {
+        self.trees.get(&id).cloned()
+    }
+
+    fn put(&mut self, id: ContentId, parts: std::sync::Arc<BaseTreeParts>) {
+        let nodes = parts.tree.nodes().len();
+        // (another kernel may have kept the same tree meanwhile)
+        if nodes > CONTENT_TREE_NODES || self.trees.contains_key(&id) {
+            return;
+        }
+        if self.nodes.saturating_add(nodes) > CONTENT_TREE_NODES {
+            self.trees.clear();
+            self.nodes = 0;
+        }
+        self.nodes = self.nodes.saturating_add(nodes);
+        self.trees.insert(id, parts);
+    }
+}
+
+/// The kernel's [`ContentBaseTrees`].
+fn content_trees(k: &Kernel) -> std::sync::MutexGuard<'_, ContentBaseTrees> {
+    k.caches
+        .base_trees
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Whether `surface`'s polar box is kept in its [`PolarMemo`]: B-spline, plane, cone,
 /// sphere and torus surfaces build it from their own value (their net, their own
 /// `EvaluateNormal`), as their continuity and boundary memos; the other kinds hold
@@ -2350,6 +2409,18 @@ fn polar_memo_kind(surface: &Surface) -> bool {
             | SurfaceKind::Sphere(_)
             | SurfaceKind::Torus(_)
     )
+}
+
+/// [`Kernel::uncertified`] for the key of what is kept of `surface`, noted as asked
+/// ([`crate::kernel::note_proofs_asked`]) only where building it can depend on the setting: a net
+/// that stands for a definition. The other kinds [`polar_memo_kind`] names are built from their own
+/// value, by steps that never ask.
+fn uncertified_in_key(k: &Kernel, surface: &Surface) -> bool {
+    if polar_memo_kind(surface) && surface.procedural_definition().is_none() {
+        k.uncertified_unnoted()
+    } else {
+        k.uncertified()
+    }
 }
 
 /// The state bits of a [`SurfaceCache`] that `GlobalPointSolve`'s fast-drop face test
@@ -2689,36 +2760,86 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     }
 
     /// [`SurfaceCache::build_tree`] for a derived cache (`BuildTree(&sBezierBlock)`), the
-    /// tree taken from the surface's [`BaseTreeMemo`] when it keeps the one this build
-    /// would make.
+    /// tree taken from the surface's [`BaseTreeMemo`], or from the kernel's
+    /// [`ContentBaseTrees`], when it keeps the one this build would make.
     ///
     /// # Errors
     ///
     /// Those of [`SurfaceCache::build_tree`].
     pub(crate) fn build_tree_for_derived_cache(&mut self, k: &Kernel) -> Result<()> {
-        let key = self.base_tree_key(k);
-        let kept = key
-            .as_ref()
-            .and_then(|(key, _)| self.surface.base_tree_memo().get(key));
-        if let (Some((_, handle)), Some(BaseTreeKept::Parts(parts))) = (&key, &kept) {
+        let Some((key, handle)) = self.base_tree_key(k) else {
+            k.work_counters.add_derived_cache_tree_build();
+            return self.build_tree(k, true);
+        };
+        let mut kept = self.surface.base_tree_memo().get(&key);
+        let mut content = None;
+        if !matches!(kept, Some(BaseTreeKept::Parts(_))) {
+            content = self.content_tree_id(k);
+            if let Some(parts) = content.and_then(|id| content_trees(k).get(id)) {
+                // (kept on the surface too, whose next cache then needs no digest)
+                let parts = BaseTreeKept::Parts(parts);
+                self.surface.base_tree_memo().put(&key, parts.clone());
+                kept = Some(parts);
+            }
+        }
+        if let Some(BaseTreeKept::Parts(parts)) = &kept {
             // the build polls; a kept tree answers a cancelled kernel no more than it does
             k.check_cancelled(OP_BASE_TREE)?;
-            return self.restore_base_tree(parts, *handle);
+            return self.restore_base_tree(parts, handle);
         }
         k.work_counters.add_derived_cache_tree_build();
         self.build_tree(k, true)?;
-        if let Some((key, handle)) = key {
-            // (the first build under a key is noted, the second kept)
-            let parts = if kept.is_some() {
-                self.base_tree_parts(handle)?
-            } else {
-                None
-            };
-            self.surface
-                .base_tree_memo()
-                .put(&key, parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts));
+        // (the first build under a key is noted, the second kept; one with a content id is kept
+        // at once, as its next use is on another surface)
+        let parts = if kept.is_some() || content.is_some() {
+            self.base_tree_parts(handle)?
+        } else {
+            None
+        };
+        if let (Some(id), Some(parts)) = (content, &parts) {
+            content_trees(k).put(id, std::sync::Arc::clone(parts));
         }
+        self.surface
+            .base_tree_memo()
+            .put(&key, parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts));
         Ok(())
+    }
+
+    /// The name of this cache's base tree in the kernel's [`ContentBaseTrees`], for a cache with
+    /// a [`BaseTreeKey`]: the digest of the surface's content and of that key's fields, bit for
+    /// bit, but for two the build does not read: which face the surface reaches (that it reaches
+    /// one is asked here; the face's tolerance is in the key) and the Boolean flag, which defers
+    /// a build ([`crate::surface::surface::p1`]) but which no evaluation reads
+    /// ([`crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean`]).
+    ///
+    /// `None` for a surface of no face (it is not copied with a body), for every kind but a
+    /// B-spline (the analytic ones build a few nodes), for a surface with no digest, and under a
+    /// token that counts its polls: a hit polls once where a build polls at every node, and what
+    /// an earlier call left here must not move the point where a work budget runs out.
+    fn content_tree_id(&self, k: &Kernel) -> Option<ContentId> {
+        let SurfaceKind::BSpline(net) = self.surface.kind() else {
+            return None;
+        };
+        if self.surface.reached_face().is_none()
+            || k.cancel_token()
+                .is_some_and(crate::kernel::CancelToken::requires_work_polls)
+        {
+            return None;
+        }
+        let mut d = Digest::new();
+        d.tag(0xBA5E);
+        crate::curve::curve::p5::CurveMemoKey::of_kernel_outside_boolean(k)?
+            .with_owner_zone_tol(self.surface.owner_zone_tol_3d())
+            .write_debug(k, &mut d);
+        d.f64(k.blend_net_tolerance.get());
+        d.bool(uncertified_in_key(k, &self.surface));
+        d.hashed(&self.base_tree_scalars().bits());
+        d.bool(self.surface.procedural_definition().is_some());
+        d.bool(self.surface.net_is_fitted());
+        d.bool(net.is_out_of_bounds_enabled());
+        d.bool(net.continues_past_domain());
+        d.hashed(&self.surface.content_id()?);
+        Some(d.finish())
     }
 
     /// The key of this cache's base tree in its surface's [`BaseTreeMemo`], with the
@@ -2752,7 +2873,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         let inputs: LazyPolarInputs = (
             kernel,
             k.blend_net_tolerance.get().to_bits(),
-            k.uncertified(),
+            uncertified_in_key(k, &self.surface),
         );
         Some((
             (
@@ -3650,8 +3771,10 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             // (not upstream, T-3586: a box built before for this node under these kernel
             // inputs, kept until the cache changes, [`LazyPolarBoxes`]; the memo off: built
             // each time)
-            let inputs = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)
-                .map(|key| (key, k.blend_net_tolerance.get().to_bits(), k.uncertified()));
+            let inputs = crate::curve::curve::p5::CurveMemoKey::of_kernel(k).map(|key| {
+                let uncertified = uncertified_in_key(k, &self.surface);
+                (key, k.blend_net_tolerance.get().to_bits(), uncertified)
+            });
             let Some(inputs) = inputs else {
                 match self.build_polar_box_unstored(k, node, None) {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -3789,8 +3912,11 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             .then(|| crate::curve::curve::p5::CurveMemoKey::of_kernel(k))
             .flatten()
             .map(|key| {
-                let inputs: LazyPolarInputs =
-                    (key, k.blend_net_tolerance.get().to_bits(), k.uncertified());
+                let inputs: LazyPolarInputs = (
+                    key,
+                    k.blend_net_tolerance.get().to_bits(),
+                    uncertified_in_key(k, surface),
+                );
                 let at: PolarMemoKey = (
                     [
                         domain.min().x.to_bits(),

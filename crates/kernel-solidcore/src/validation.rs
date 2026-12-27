@@ -144,6 +144,12 @@ pub(crate) fn skipped() -> bool {
     })
 }
 
+/// Whether what the steps of the feature make is checked at its end, and refused where the check
+/// fails ([`Validation::EachFeature`]).
+pub(crate) fn checked_at_the_end() -> bool {
+    CURRENT.with(|c| matches!(c.borrow().as_deref(), Some(Scope { mode: Validation::EachFeature, .. })))
+}
+
 /// A step whose check was left to the end of its feature: kept with the body decoded from it (and
 /// only for that body's record) until [`check_kept`] or [`detach_kept`] takes it, so the check at
 /// the end names the step and any operand that already failed the check.
@@ -323,6 +329,8 @@ fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<D
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
+    #[cfg(test)]
+    CHECKS_MADE.with(|n| n.set(n.get() + 1));
     let check = if stitched { brep.check_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
     check.map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
@@ -393,6 +401,15 @@ pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
     known_check(body)
 }
 
+/// Whether the check known of `body` passed and is the one [`check_decoded`] would make of its record
+/// on this thread. That imports the record naming no unchecked face, so a certifying thread proves
+/// each blend net and offset sheet again, which the check known did not where the body has unchecked
+/// faces. With "Certify geometry" off it proves none: it marks each as unchecked with the bound it
+/// states, as the import naming them does, and checks the same body.
+pub(crate) fn passed_as_decoded(body: &Body) -> bool {
+    (body.placing.fast.is_empty() || !solidcore_ops::session::proves()) && known_now(body).is_some_and(|c| c.is_valid())
+}
+
 /// Whether `body`'s record is valid by construction ([`Known::constructed`]), unless the work is
 /// stopped: a blend takes it as a pass for its input (`crate::blend_smlib`).
 pub(crate) fn constructed_now(body: &Body) -> bool {
@@ -407,6 +424,8 @@ fn known_or_checked(body: &Body, check: impl FnOnce() -> Result<solidcraft_smlib
     if let Some(known) = known_now(body) {
         return Ok(DecodedCheck::of(known));
     }
+    #[cfg(test)]
+    CHECKS_MADE.with(|n| n.set(n.get() + 1));
     let check = check()?;
     know(body, |k| k.check = Some(check.clone()));
     Ok(DecodedCheck::of(check))
@@ -1109,6 +1128,10 @@ fn ran(failure: Option<CheckFailure>) -> Checked {
 thread_local! {
     /// For tests: the checks [`check_kept`] and [`KeptCheck::run`] judged on this thread ([`verdict`]).
     static VERDICTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests: the whole checks made on this thread ([`check_decoded`], [`known_or_checked`],
+    /// [`KeptCheck::run`]); a blend's judge makes its own, which solidcore-ops counts
+    /// ([`solidcore_ops::body::results_judged`]).
+    static CHECKS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1168,6 +1191,9 @@ pub fn failing_check(body: &Body) -> Result<Checked> {
 pub(crate) struct Known {
     /// SMLib's check of the body ([`failing_check`]).
     pub(crate) check: Option<solidcraft_smlib::CheckReport>,
+    /// [`Known::check`] is a pass kept from an earlier run (`crate::step_in`'s import store): no
+    /// kernel here has met the body, so [`Body::smlib`] tells the check memo when it makes the form.
+    pub(crate) passed_before: bool,
     /// The stitch that made the body passed its own check of it (`Brep::check_stitched`, at the
     /// stitch's scope, on the body as the stitch made it, before its export): read only by
     /// [`check_kept`], the check of a body kept at a feature's end, which takes that verdict.
@@ -1381,12 +1407,17 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
     if body.is_mesh() {
         return KeptCheck(Kept::Nothing, stop);
     }
+    // A body its stitch passed as made is kept on the stitch's verdict, as in [`check_kept`].
+    if body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed) {
+        return KeptCheck(Kept::Nothing, stop);
+    }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         let step = Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target };
         return KeptCheck(if u.proved { Kept::Proved(Box::new(step)) } else { step }, stop);
     }
-    // Another kernel's body does not change: its kernel checks it when the check runs.
-    if body.held_body().is_some() {
+    // Another kernel's body does not change: its kernel checks it when the check runs. One whose check
+    // is known already (a size a search tried) is not copied to make it again, as in [`check_kept`].
+    if body.held_body().is_some() || known_check(body).is_some() {
         return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
     KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
@@ -1410,13 +1441,13 @@ impl Kept {
                 Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
                 step => step.run(),
             },
-            Kept::Copy(copy) => verdict(
-                "SMLib",
-                None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
-                &[],
-                None,
-            ),
+            Kept::Copy(copy) => {
+                let copy = (*copy)?;
+                #[cfg(test)]
+                CHECKS_MADE.with(|n| n.set(n.get() + 1));
+                let check = copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e));
+                verdict("SMLib", None, check, &[], None)
+            }
         }
     }
 }
@@ -1535,6 +1566,23 @@ mod tests {
         assert_eq!(VERDICTS.get(), before + 1, "the slot's solid is checked");
     }
 
+    /// A fillet with curvature-continuous corners is sewn, and its stitch checks it: the feature's
+    /// end takes that verdict, detached or not, and checks nothing again.
+    #[test]
+    fn a_body_its_stitch_passed_is_not_checked_again_at_the_features_end() {
+        use solidcore_record::Vec3;
+        let cube = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, 0.0, 5.0)];
+        let (made, _) = validating(Validation::EachFeature, || crate::fillet_g2_corners(&cube, &edges, 1.0, &[]));
+        let made = made.unwrap();
+        assert!(made.unchecked.is_none() && made.known.lock().unwrap().stitch_passed, "the stitch passed it");
+        let before = VERDICTS.get();
+        detach_kept(&made).run().unwrap();
+        check_kept(&made).unwrap();
+        assert_eq!(VERDICTS.get(), before);
+        assert_eq!(failing_check(&made).unwrap(), Checked::Passed);
+    }
+
     /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body
     /// and its clones, so [`failing_check`] and a later end-of-feature check of the same record
     /// take it instead of checking again; a verdict known first is what the end-of-feature check
@@ -1564,6 +1612,136 @@ mod tests {
             k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
         });
         assert!(matches!(check_imported("SMLib", &other), Ok(DecodedCheck::Refused(t)) if t.contains("known")));
+    }
+
+    /// The form and the check a blend's judge made of its result are the kept body's: known as the
+    /// blend returns, whether the check is left to the feature's end or made at the step, for a
+    /// round on a straight edge, on a cylinder's rim and on the top rim of a loft through three
+    /// ellipses (a round between a freeform wall and a flat cap). They answer as the record
+    /// imported again does: the same check, and the same enclosed volume (what a fillet reads of
+    /// its result to see that it is not inside out).
+    #[test]
+    fn a_blends_judge_checks_the_body_kept_once() {
+        use crate::rigor::Rigor;
+        use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        // quarter conics, as a sketch's ellipse goes to the loft
+        let ellipse = |a: f64, b: f64| {
+            let at = |x: f64, y: f64| Vec2::new(x * a, y * b);
+            let quarters = [
+                ((1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                ((0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)),
+                ((-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0)),
+                ((0.0, -1.0), (1.0, -1.0), (1.0, 0.0)),
+            ];
+            let arc =
+                |&(s, k, e): &((f64, f64), (f64, f64), (f64, f64))| Seg2::Conic { a: at(s.0, s.1), apex: at(k.0, k.1), b: at(e.0, e.1), w: diagonal };
+            Loop2 { segs: quarters.iter().map(arc).collect() }
+        };
+        let station = |z: f64, a: f64, b: f64| (Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, ellipse(a, b));
+        let cube = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let drum = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+        let loft = crate::loft(&[station(0.0, 30.0, 20.0), station(25.0, 38.0, 28.0), station(50.0, 32.0, 24.0)]).unwrap();
+        for (name, part, edge, radius) in [
+            ("edge", cube, Vec3::new(10.0, 5.0, 10.0), 1.0),
+            ("rim", drum, Vec3::new(5.0 * diagonal, 5.0 * diagonal, 10.0), 1.0),
+            ("loft rim", loft, Vec3::new(32.0 * diagonal, 24.0 * diagonal, 50.0), 4.0),
+        ] {
+            // a fillet of a feature with its end, and a size tried by a search (each checked as it is
+            // built), "Certify geometry" on and off: one whole check each, the judge's
+            for (mode, rigor, more) in [
+                (Validation::EachFeature, Rigor::Certified, 0.01),
+                (Validation::EachFeature, Rigor::Fast, 0.02),
+                (Validation::EachStep, Rigor::Certified, 0.03),
+                (Validation::EachStep, Rigor::Fast, 0.04),
+            ] {
+                // (a size of its own: none is a fillet kept from before)
+                let radius = radius + more;
+                let made = || (CHECKS_MADE.get(), solidcore_ops::body::results_judged());
+                let before = made();
+                let (round, kept) = crate::rigor::with_rigor(rigor, || {
+                    let round = validating(mode, || crate::fillet(&part, &[edge], radius)).0.unwrap();
+                    let kept = detach_kept(&round).run();
+                    (round, kept)
+                });
+                assert!(kept.is_ok(), "{name}, {mode:?}, {rigor:?}: {kept:?}");
+                assert_eq!(made(), (before.0, before.1 + 1), "{name}, {mode:?}, {rigor:?}: the checks made");
+                if rigor == Rigor::Fast {
+                    // what the step's own check would find, made on the same thread: the very same
+                    let step = || solidcraft_smlib::Brep::from_record(round.record(), true).unwrap().check_owned(CheckLevel::All).unwrap();
+                    assert_eq!(Some(crate::rigor::with_rigor(rigor, step)), known_check(&round), "{name}, {mode:?}");
+                    assert!(crate::rigor::with_rigor(rigor, || passed_as_decoded(&round)), "{name}, {mode:?}");
+                    // a certifying thread proves the faces first: the pass does not stand for that
+                    assert_eq!(passed_as_decoded(&round), round.unchecked_faces().is_empty(), "{name}, {mode:?}");
+                    assert!(name != "loft rim" || !round.unchecked_faces().is_empty(), "{mode:?}: its round is not proved");
+                }
+            }
+            for mode in [Validation::EachFeature, Validation::EachStep] {
+                let (round, _) = validating(mode, || crate::fillet(&part, &[edge], radius));
+                let round = round.unwrap();
+                let known = known_check(&round);
+                assert!(known.as_ref().is_some_and(|c| c.is_valid()), "{name}, {mode:?}: the judge's check is the kept body's");
+                assert!(round.smlib.holds(), "{name}, {mode:?}: and so is its form");
+                assert!(detach_kept(&round).run().is_ok(), "{name}, {mode:?}");
+                let (kept, again) = (round.smlib().unwrap(), round.smlib_import().unwrap());
+                assert_eq!(again.clearly_encloses_volume().unwrap(), kept.clearly_encloses_volume().unwrap(), "{name}, {mode:?}");
+                let (v, w) = (again.volume(1e-6).unwrap(), kept.volume(1e-6).unwrap());
+                assert!((v - w).abs() <= 1e-9 * v, "{name}, {mode:?}: {v} {w}");
+                assert_eq!(Some(again.check_owned(CheckLevel::All).unwrap()), known, "{name}, {mode:?}");
+            }
+        }
+    }
+
+    /// A fillet made with "Certify geometry" on, of a body whose first round was made with it off: the
+    /// judge's pass leaves that round unproved, so a step checked as it is made is checked again, and
+    /// that check proves the round or refuses the step. The round stays named as unproved on the body,
+    /// as its own fillet left it. With the setting off again nothing is proved, nor checked twice.
+    #[test]
+    fn a_certified_fillet_proves_the_unproved_round_it_carries() {
+        use crate::rigor::{Certainty, Rigor, with_rigor};
+        use solidcore_record::Vec3;
+        let post = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = crate::cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = crate::boolean(&post, &arm, crate::BoolOp::Union).unwrap().unwrap();
+        // the arm's foot, a quartic edge, then the post's top rim, clear of it
+        let first = with_rigor(Rigor::Fast, || crate::fillet(&tee, &[Vec3::new(4.0, 0.0, 13.0)], 1.0)).unwrap();
+        let unproved = first.unchecked_faces().len();
+        assert!(unproved > 0, "the first round is not proved");
+        let rim = [Vec3::new(-5.0, 0.0, 20.0)];
+        let second = |rigor: Rigor, mode: Validation| {
+            let made = || (CHECKS_MADE.get(), solidcore_ops::body::results_judged());
+            let before = made();
+            let round = with_rigor(rigor, || validating(mode, || crate::fillet(&first, &rim, 1.0)).0);
+            let after = made();
+            (round, after.0 - before.0, after.1 - before.1)
+        };
+
+        // left to the feature's end no step's check runs: the body to ask what that check finds
+        let (left, checks, judged) = second(Rigor::Certified, Validation::EachFeature);
+        let left = left.unwrap();
+        assert_eq!((checks, judged), (0, 1));
+        assert_eq!(left.unchecked_faces().len(), unproved, "the round carried, and none of the new one");
+        assert!(!passed_as_decoded(&left), "the judge did not prove the round");
+        let proof = left.prove(None).unwrap();
+        assert_eq!(proof.faces.len(), unproved);
+        let proved = proof.faces.iter().all(|(_, c)| *c == Certainty::Proved);
+        let decoded = solidcraft_smlib::Brep::from_record(left.record(), true);
+        assert_eq!(decoded.is_ok(), proved, "the step's import takes the round only proved: {:?}", decoded.as_ref().err());
+        if let Ok(form) = decoded {
+            assert!(form.unchecked_faces(&solidcraft_smlib::history::Order::default()).unwrap().is_empty(), "and then as proved");
+        }
+
+        let (round, checks, judged) = second(Rigor::Certified, Validation::EachStep);
+        assert_eq!(round.is_ok(), proved, "{:?}", round.as_ref().err());
+        // (a round not proved is refused as the step's check imports it, before it counts)
+        if let Ok(round) = round {
+            assert_eq!((checks, judged), (1, 1), "the judge's check, then the step's own");
+            assert_eq!(round.unchecked_faces(), left.unchecked_faces(), "named as before");
+        }
+
+        let (round, checks, judged) = second(Rigor::Fast, Validation::EachStep);
+        assert!(round.unwrap().unchecked_faces().len() >= unproved);
+        assert_eq!((checks, judged), (0, 1));
     }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed

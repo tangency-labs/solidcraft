@@ -1218,6 +1218,7 @@ fn create_uv_trim_curve_fitted(
     opt_drop_curve_fail: Option<&mut DropCurveFail<ObjectHandle>>,
     fit: Option<f64>,
 ) -> Result<CreatedUvTrimCurve> {
+    crate::profile::profile_scope!(k, "topology::edgeuse::make_trim");
     k.work_counters.add_uv_trim_build();
     // (a drop kept in the memo leaves no failure record: only a call that keeps none uses it)
     let memo_ok = opt_drop_curve_fail.is_none();
@@ -2369,6 +2370,7 @@ fn brute_force(
     let mut max_dist = 0.0_f64;
     let mut max_dev = 0.0_f64;
 
+    crate::profile::profile_scope!(k, "drop::points");
     // locals for GlobalPointSolve
     let mut points: Vec<Point3> = Vec::new();
     let mut params: Vec<f64> = Vec::new();
@@ -2748,7 +2750,9 @@ const COMPACT_SPAN_SHARE: f64 = 1e-3;
 /// body). `created` is kept as it is where it has no such span, where the check passes it
 /// (every other trim is unchanged to the bit), where the drop leaves no room under the
 /// tolerance, where the refit does not take the trim (`refit_trace`'s `None`) and where the
-/// refit is refused by the check as well: no trim is refused here that was not before.
+/// refit is refused by the check as well: no trim is refused here that was not before. In the
+/// last three cases the edge is dropped once more ([`redrop_at_breaks`]), and that trim taken where
+/// the check passes it.
 ///
 /// # Errors
 ///
@@ -2769,9 +2773,6 @@ fn compact_refused_trim(
         return Ok(created);
     };
     let room = 0.5 * b.edge(e)?.tolerance - created.max_dist_to_surf;
-    if !(room.is_finite() && room > 0.0) {
-        return Ok(created);
-    }
     let Some(fu) = faceuse(b, eu)? else {
         return Ok(created);
     };
@@ -2805,13 +2806,30 @@ fn compact_refused_trim(
     if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?.unwrap_or(true) {
         return Ok(created);
     }
+    if !(room.is_finite() && room > 0.0) {
+        // no room to stray from this drop. One that ends its spans on the face's breaks strays
+        // from the edge on its own account, and is held to the same half of its tolerance
+        if let Some(again) = redrop_at_breaks(k, b, e, f, &created)? {
+            if matches!(again.curve.kind(), CurveKind::BSpline(trim) if passes(trim)?) {
+                return Ok(again);
+            }
+        }
+        return Ok(created);
+    }
+    crate::profile::profile_scope!(k, "topology::edgeuse::compact_trim");
+    // (with the `attempts` feature: the room, the floor, the bounds of the two replacements, and
+    // the knots of the drop's spans under the floor)
+    let tried = crate::attempts::begin("edgeuse.compact_trim");
+    let mut collapsed_within = None;
     let members = [TraceMember::OnSurface(&created.curve, surface)];
     // the drop's runs under the floor collapsed as they are first: where they are all the
     // check refuses, the drop's shape is kept everywhere else
     if let Some(c) = ignored(collapse_trace(k, &members, room, floor))?.flatten() {
         if let (Some(curve), Some(&bound)) = (c.curves.first(), c.bounds.first()) {
+            collapsed_within = Some(bound);
             if let CurveKind::BSpline(collapsed) = curve.kind() {
                 if bound.is_finite() && bound <= room && passes(collapsed)? {
+                    tried.built();
                     return Ok(CreatedUvTrimCurve {
                         curve: curve.clone(),
                         max_dist_to_surf: created.max_dist_to_surf + bound,
@@ -2821,8 +2839,17 @@ fn compact_refused_trim(
             }
         }
     }
+    let redropped = || -> Result<Option<CreatedUvTrimCurve>> {
+        let Some(again) = redrop_at_breaks(k, b, e, f, &created)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(trim) = again.curve.kind() else {
+            return Ok(None);
+        };
+        Ok(if passes(trim)? { Some(again) } else { None })
+    };
     let Some(fit) = ignored(refit_trace(k, &members, room, floor))?.flatten() else {
-        return Ok(created);
+        return Ok(redropped()?.unwrap_or(created));
     };
     let (Some(curve), Some(&bound)) = (fit.curves.into_iter().next(), fit.bounds.first()) else {
         return Ok(created);
@@ -2831,13 +2858,79 @@ fn compact_refused_trim(
         return Ok(created);
     };
     if !bound.is_finite() || bound > room || !passes(compact)? {
-        return Ok(created);
+        let short: Vec<(f64, f64)> = knots
+            .iter()
+            .zip(knots.iter().skip(1))
+            .filter(|(a, b)| *b - *a < floor)
+            .map(|(a, b)| (*a, *b))
+            .take(12)
+            .collect();
+        tried.failed(&(room, floor, collapsed_within, bound, short));
+        return Ok(redropped()?.unwrap_or(created));
     }
+    tried.built();
     Ok(CreatedUvTrimCurve {
         curve,
         max_dist_to_surf: created.max_dist_to_surf + bound,
         max_deviation: created.max_deviation,
     })
+}
+
+/// Not upstream: edge `e` dropped once more on face `f` in place of the refused trim `created`,
+/// every break of the face's surface ending a span
+/// ([`Surface::drop_curve_at_breaks`](crate::surface::surface::Surface)). `None` where that is not
+/// one trim over the same parameters, within half the edge's tolerance (it then raises nothing).
+///
+/// # Errors
+///
+/// The unported and cancelled statuses of the drop; [`SolidError::NotFound`] for a dangling id.
+fn redrop_at_breaks(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    f: FaceId,
+    created: &CreatedUvTrimCurve,
+) -> Result<Option<CreatedUvTrimCurve>> {
+    let (edge, face) = (b.edge(e)?, b.face(f)?);
+    let (Some(curve), Some(surface)) = (edge.curve.as_ref(), face.surface.as_ref()) else {
+        return Ok(None);
+    };
+    // as `CreateUVTrimCurve`: on copies, the surface without its face, so that nothing is
+    // trimmed to the face's boundaries
+    let mut surface = surface.clone_for_evaluation()?;
+    let _ = surface.set_owner(None::<ObjectRef>);
+    let mut curve = curve.clone_for_evaluation()?;
+    curve.set_owner_zone_tol_3d(Some(edge.tolerance));
+    let Some(mut out) = ignored(surface.drop_curve_at_breaks(
+        k,
+        &face.uv_domain,
+        &curve,
+        &edge.interval,
+        edge.tolerance,
+    ))?
+    else {
+        return Ok(None);
+    };
+    let (Some(trim), true) = (out.uv_curves.pop(), out.uv_curves.is_empty()) else {
+        return Ok(None);
+    };
+    let (had, has) = (created.curve.natural_interval(), trim.natural_interval());
+    let (drop, along) = (out.max_drop_to_surf, out.max_approx_dev);
+    let distance = crate::geom::vector3d::sqrt(drop * drop + along * along);
+    if !are_same(had.min(), has.min())
+        || !are_same(had.max(), has.max())
+        || distance.is_nan()
+        || distance > 0.5 * edge.tolerance
+    {
+        return Ok(None);
+    }
+    // the two outputs as `finish` leaves them
+    let apart = created.max_deviation.is_some();
+    Ok(Some(CreatedUvTrimCurve {
+        curve: Curve::from(trim),
+        max_dist_to_surf: if apart { drop } else { distance },
+        max_deviation: apart.then_some(along),
+    }))
 }
 
 /// Not upstream (tangency-labs/solidcore#3399): `created`, the new trim of `eu`, or the same
@@ -3051,6 +3144,7 @@ pub fn trim_raise_distance(
     trim: &Curve,
     upstream: f64,
 ) -> Result<f64> {
+    crate::profile::profile_scope!(k, "topology::edgeuse::trim_raise");
     // (`SetUVTrimCurve` raises only a tolerance below twice the distance)
     let Some(e) = edge(b, eu)? else {
         return Ok(upstream);
@@ -3352,16 +3446,13 @@ fn sampled_trim_gap_parts(
     if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
         return Ok(None);
     }
-    let mut along = 0.0_f64;
-    for t in trim_gap_parameters(k, curve, trim, &ivl)? {
-        k.check_cancelled(OP)?;
-        match sampled_gap_at(k, &surface, curve, trim, &ivl, t) {
-            Ok(d) if d.is_finite() => along = along.max(d),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            // (a distance not finite, or an evaluation that failed: not sampled)
-            Ok(_) | Err(_) => return Ok(None),
-        }
-    }
+    let ts = trim_gap_parameters(k, curve, trim, &ivl)?;
+    let Some(along) = farthest_sample(k, &surface, &ts, |k, t| {
+        sampled_gap_at(k, &surface, curve, trim, &ivl, t)
+    })?
+    else {
+        return Ok(None);
+    };
     // (and the trim's ends from the curve's, at the same parameters: the samples above see how
     // far the trim's image lies from the curve, not whether it reaches the curve's ends; an image
     // that starts and ends at the curve's ends and stays near it all along passes near every
@@ -3437,16 +3528,60 @@ fn sampled_same_parameter_gap(
     if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
         return Ok(None);
     }
-    let mut most = 0.0_f64;
-    for t in trim_gap_parameters(k, curve, trim, ivl)? {
-        k.check_cancelled(OP)?;
-        match same_parameter_gap_at(k, surface, curve, trim, t) {
-            Ok(d) if d.is_finite() => most = most.max(d),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Ok(_) | Err(_) => return Ok(None),
+    let ts = trim_gap_parameters(k, curve, trim, ivl)?;
+    farthest_sample(k, surface, &ts, |k, t| {
+        same_parameter_gap_at(k, surface, curve, trim, t)
+    })
+}
+
+/// How many samples a part of [`farthest_sample`] takes: at about 50 us a station solve, well over
+/// what handing a part to another thread costs.
+const SAMPLES_TOGETHER: usize = 32;
+
+/// Not upstream: the largest of `gap` at the parameters `ts`; `None` where one is not finite or
+/// fails (not sampled). On a surface evaluated from its definition every sample is a station solve,
+/// and the samples are taken beside each other: each is a function of its parameter alone, and the
+/// largest, or the first in order that ends the sampling, is what one after another gives.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn farthest_sample(
+    k: &Kernel,
+    surface: &Surface,
+    ts: &[f64],
+    gap: impl Fn(&Kernel, f64) -> Result<f64> + Sync,
+) -> Result<Option<f64>> {
+    let farthest = |k: &Kernel, ts: &[f64]| -> Result<Option<f64>> {
+        let mut most = 0.0_f64;
+        for &t in ts {
+            k.check_cancelled(OP)?;
+            match gap(k, t) {
+                Ok(d) if d.is_finite() => most = most.max(d),
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(_) | Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(most))
+    };
+    if surface.procedural_definition().is_some() && !crate::beside::declines(k) {
+        let parts: Vec<&[f64]> = ts.chunks(SAMPLES_TOGETHER).collect();
+        let made = crate::beside::work_beside(k, parts.len(), |wk, i| {
+            parts.get(i).map(|ts| farthest(wk, ts))
+        });
+        if let Some(made) = made {
+            let mut most = 0.0_f64;
+            for (part, counted) in made {
+                k.work_counters.add_counted(&counted);
+                match part.transpose()?.flatten() {
+                    Some(d) => most = most.max(d),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(most));
         }
     }
-    Ok(Some(most))
+    farthest(k, ts)
 }
 
 /// Not upstream: the distance between the trim's point on `surface` and the curve's point at the
@@ -6823,6 +6958,38 @@ mod tests {
             let raise = trim_raise_distance(&k, &mut b, *eu, trim, 1.0).unwrap();
             assert!(raise > 0.0 && raise < 1.0, "lowered, got {raise:e}");
         }
+    }
+
+    /// Samples on a round's definition taken beside each other give the largest one, to the bit, that
+    /// one after another gives, and none where one of them is not finite.
+    #[test]
+    fn samples_beside_each_other_find_the_same_farthest() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(round);
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let ts: Vec<f64> = (0..200).map(|i| f64::from(i) / 199.0).collect();
+        let gap = |k: &Kernel, t: f64| -> Result<f64> {
+            let uv = Point2::new(lo.x + t * (hi.x - lo.x), 0.5 * (lo.y + hi.y));
+            Ok(round.evaluate_point(k, uv)?.length())
+        };
+        let broken = |k: &Kernel, t: f64| -> Result<f64> {
+            if t > 0.5 {
+                return Ok(f64::NAN);
+            }
+            gap(k, t)
+        };
+        let beside = farthest_sample(&k, &round, &ts, gap).unwrap().unwrap();
+        assert!(farthest_sample(&k, &round, &ts, broken).unwrap().is_none());
+        // (a thread marked as a worker shares nothing out)
+        let (alone, none) = crate::beside::among_workers(|| {
+            (
+                farthest_sample(&k, &round, &ts, gap).unwrap().unwrap(),
+                farthest_sample(&k, &round, &ts, broken).unwrap(),
+            )
+        });
+        assert_eq!(beside.to_bits(), alone.to_bits());
+        assert!(none.is_none());
     }
 
     /// "Certify geometry" off: the same edges are lowered as with the proof, to twice their

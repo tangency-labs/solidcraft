@@ -1,0 +1,1 @@
+offset: a round's end section is found where its rails cross the end face's edges a little off the section, so a round blended again there can be built as it was

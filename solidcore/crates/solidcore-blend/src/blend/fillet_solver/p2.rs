@@ -2881,6 +2881,26 @@ impl FilletSolver {
                 wrap_closed_directions(k, &base, &mut intervals, &mut periodicities, 2 * rail)?;
             }
         }
+        // (not upstream) between two solved sections the caller knows where the law's parameter
+        // starts too: the search of the whole edge curve below is for a point without one, and
+        // for a solve that does not converge from it
+        if let Some((_, t)) = ops.solver_mut().section_start.take() {
+            let found = super::p3::section_from_law(
+                ops,
+                k,
+                [uv1, uv2],
+                t,
+                &intervals,
+                &periodicities,
+                [plane_normal, plane_orig],
+            )?;
+            if let Some(x) = found {
+                super::p3::store_section(&x, 0, 2, tsect)?;
+                ops.solver_mut().stamp_station_weights(k, tsect)?;
+                return Ok(true);
+            }
+        }
+
         let mut guess_t = vec![uv1.x, uv1.y, uv2.x, uv2.y];
 
         let do_surf2_calcs = false; // Don't do surface2 calculations
@@ -2889,21 +2909,26 @@ impl FilletSolver {
         let rail_index = 0; // rail index for pSurface1
 
         // given current inputs - place a good guess for upcoming solve in sGuessT
-        let mut surface1 = take_surface(ops.solver(), 0)?;
-        let loaded = ops.load_initial_values(
-            k,
-            brep,
-            do_surf2_calcs,
-            rail_index,
-            &mut surface1,
-            surf1_index,
-            &mut intervals,
-            &mut periodicities,
-            &mut guess_t,
-        );
-        put_surface(ops.solver_mut(), 0, surface1)?;
-        // lSurf2Index is an in/out argument: a solver may move it
-        let surf2_index = loaded?.map_or(surf2_index, |l| l.surface2_index);
+        // (not upstream: a constant radius loads nothing here, as in `step_solve`)
+        let surf2_index = if ops.constant_radii().is_some() {
+            surf2_index
+        } else {
+            let mut surface1 = take_surface(ops.solver(), 0)?;
+            let loaded = ops.load_initial_values(
+                k,
+                brep,
+                do_surf2_calcs,
+                rail_index,
+                &mut surface1,
+                surf1_index,
+                &mut intervals,
+                &mut periodicities,
+                &mut guess_t,
+            );
+            put_surface(ops.solver_mut(), 0, surface1)?;
+            // lSurf2Index is an in/out argument: a solver may move it
+            loaded?.map_or(surf2_index, |l| l.surface2_index)
+        };
 
         // get plane equation for given PlanePt and PlaneNormal
         let plane_d = -plane_orig.dot(plane_normal);

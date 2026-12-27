@@ -1182,9 +1182,14 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // window's own commands do: it settles the checks that have ended and does not wait for the
     // rest, so it can answer before the SMLib checks of its last features end (a check that then
     // refuses a feature fails it as it does for a command from the window).
+    // It reads the size that fits a refused fillet or chamfer later (`tick_blend_sizes`); a window's
+    // own command says nothing of one, as its window looks for it.
+    app.session.set_answers_sizes(true);
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return in_chat_turn(app, req, run);
+        let out = in_chat_turn(app, req, run);
+        app.session.set_answers_sizes(false);
+        return out;
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
@@ -1206,6 +1211,7 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     }
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
+    app.session.set_answers_sizes(false);
     out
 }
 
@@ -2834,6 +2840,9 @@ pub(crate) fn handle_background_slot(
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
+    // No frame ticks a tab in the background: its requests do.
+    session.set_answers_sizes(true);
+    session.tick_blend_sizes(Some(std::time::Duration::ZERO));
     // Links an app-only model brings into a background tab are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
@@ -2855,6 +2864,8 @@ pub(crate) fn handle_background_slot(
         crate::linked_source::remember_links_brought_in(&before, &session.doc.links, &scope);
     }
     session.set_background_checks(background);
+    session.tick_blend_sizes(Some(std::time::Duration::ZERO));
+    session.set_answers_sizes(false);
     reply
 }
 

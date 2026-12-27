@@ -1593,6 +1593,77 @@ mod tests {
         assert_eq!(format!("{kept:?}"), third);
     }
 
+    /// The surface of a copied body's face starts from the tree the first body's built, under
+    /// any kernel sharing the memos and in a stitch or outside one, and it is the tree a build
+    /// makes. Another net, another face tolerance and a counted token each build their own.
+    #[test]
+    fn a_copied_faces_surface_takes_its_base_tree_from_the_kernel() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        // a new surface each time, as a copied or a read body has: no memo in common
+        let wall = |bump: f64, face: u64, tolerance: f64| {
+            let net = (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let (x, y) = (f64::from(i), f64::from(j));
+                            CPoint::new(x, y, bump * x * x - 0.2 * x * y, NOW)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(net, 3, 3, knots.clone(), knots).unwrap();
+            let mut surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            surface.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(face),
+            }));
+            surface.set_owner_zone_tol_3d(Some(tolerance));
+            surface
+        };
+        let tree = |k: &Kernel, surface: &Surface| {
+            let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+            let options = SurfaceCacheOptions {
+                chord_height_tolerance: 0.05,
+                ang_tol_rad: 0.3,
+                ..SurfaceCacheOptions::default()
+            };
+            let copy = surface.clone_for_evaluation().unwrap();
+            let mut cache = SurfaceCache::<i64>::new(copy, domain, options);
+            cache.set_surface_handle(Some(7));
+            let before = k.work_counters.derived_cache_tree_builds();
+            cache.build_tree_for_derived_cache(k).unwrap();
+            assert!(cache.tree().is_some_and(|t| t.nodes().len() > 1));
+            let built = k.work_counters.derived_cache_tree_builds() - before;
+            (built, format!("{:?} {:?}", cache.tree(), cache.patches()))
+        };
+        let k = Kernel::default();
+        let first = tree(&k, &wall(0.3, 5, 1e-5));
+        assert_eq!(first.0, 1);
+        assert_eq!(tree(&k, &wall(0.3, 6, 1e-5)), (0, first.1.clone()));
+        let mut other = Kernel::default();
+        other.share_memos(&k.shared_memos());
+        other.context.set_doing_boolean(true);
+        assert_eq!(tree(&other, &wall(0.3, 7, 1e-5)), (0, first.1.clone()));
+        // no memo at all: the tree the hits gave is the one a build makes
+        let plain = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        assert_eq!(tree(&plain, &wall(0.3, 5, 1e-5)), (1, first.1.clone()));
+
+        let bumped = tree(&k, &wall(0.4, 5, 1e-5));
+        assert_eq!(bumped.0, 1);
+        assert_ne!(bumped.1, first.1);
+        assert_eq!(tree(&k, &wall(0.3, 5, 2e-5)).0, 1);
+        let mut counting = Kernel::default();
+        counting.share_memos(&k.shared_memos());
+        counting.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert_eq!(tree(&counting, &wall(0.3, 8, 1e-5)), (1, first.1));
+    }
+
     fn translated_plane(x: f64) -> Surface {
         let net = [0.0, 1.0]
             .into_iter()

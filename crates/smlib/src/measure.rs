@@ -76,6 +76,26 @@ impl Brep {
         core::clearly_encloses_volume(self.core())
     }
 
+    /// Whether [`Brep::check`] is certain to refuse the body, for an edge's tolerance: read from the
+    /// tolerances alone. `false` says nothing.
+    pub fn edge_too_loose(&self) -> bool {
+        self.core().edge_too_loose().unwrap_or(false)
+    }
+
+    /// Whether an edge [`Brep::check`] is certain to refuse the body for is one it refuses `input`
+    /// for, unmoved: any right result of the same change to `input` keeps it, and is refused too.
+    /// `false` says nothing.
+    pub fn keeps_a_loose_edge_of(&self, input: &Brep) -> bool {
+        self.core().keeps_a_loose_edge_of(input.core()).unwrap_or(false)
+    }
+
+    /// The volume the body encloses to a hundredth of its box either way, least and greatest, at
+    /// [`Brep::clearly_encloses_volume`]'s work and leaving on the body what that leaves. `None`
+    /// where the body is too far from the origin to tell.
+    pub fn volume_range(&self) -> Result<Option<[f64; 2]>> {
+        core::volume_range(self.core())
+    }
+
     /// The exact axis-aligned box, least corner then greatest: the extrema of every vertex, edge
     /// and face on its exact curve or surface, not grown by tolerances or control hulls.
     pub fn bounds(&self) -> Result<([f64; 3], [f64; 3])> {

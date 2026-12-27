@@ -114,9 +114,8 @@ struct FaceEval {
     side: f64,
 }
 
-/// Each face's evaluator, or `None` where its surface does not evaluate or no shell uses it. A
-/// face's side is the one its first shell uses it on.
-fn face_evals(record: &Brep) -> Vec<Option<FaceEval>> {
+/// The side each face's first shell uses it on, `None` for a face no shell uses.
+fn sides(record: &Brep) -> Vec<Option<bool>> {
     let mut forward: Vec<Option<bool>> = vec![None; record.faces.len()];
     for shell in &record.shells {
         if let Shell::Faces { faces, .. } = shell {
@@ -127,15 +126,70 @@ fn face_evals(record: &Brep) -> Vec<Option<FaceEval>> {
             }
         }
     }
-    record
-        .faces
-        .iter()
-        .zip(forward)
-        .map(|(face, forward)| {
-            let surface = ExactSurface::new(face.parameters()).ok()?;
-            Some(FaceEval { surface, side: if forward? { 1.0 } else { -1.0 } })
-        })
-        .collect()
+    forward
+}
+
+/// `face`'s evaluator, or `None` where its surface does not evaluate or no shell uses it.
+fn face_eval(face: &solidcore_record::brep::Face, forward: Option<bool>) -> Option<FaceEval> {
+    let surface = ExactSurface::new(face.parameters()).ok()?;
+    Some(FaceEval { surface, side: if forward? { 1.0 } else { -1.0 } })
+}
+
+/// Each face's evaluator ([`face_eval`]). A face's side is the one its first shell uses it on.
+fn face_evals(record: &Brep) -> Vec<Option<FaceEval>> {
+    record.faces.iter().zip(sides(record)).map(|(face, forward)| face_eval(face, forward)).collect()
+}
+
+/// How far (radians) from tangent two faces are seen to be a crease by every test that calls faces
+/// tangent within [`ANGLE`].
+const SURELY: f64 = 4.0 * ANGLE;
+
+/// At `part` of the way along edge `e`: its two faces' outward normals, and the direction from the
+/// edge into the second face. A face lies to the left of its loop seen from its surface's normal.
+fn across(record: &Brep, sides: &[Option<bool>], e: usize, part: f64) -> Option<([Vec3; 2], Vec3)> {
+    let edge = record.edges.get(e)?;
+    let [a, b] = edge.uses.as_slice() else { return None };
+    let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * part;
+    let at = |u: &solidcore_record::brep::EdgeUseRef| {
+        let face = record.faces.get(u.face as usize)?;
+        let Loop::Edges { edges } = face.loops.get(u.r#loop as usize)? else { return None };
+        let used = edges.get(u.position as usize).filter(|used| used.edge as usize == e)?;
+        let eval = face_eval(face, *sides.get(u.face as usize)?)?;
+        let normal = station(&eval, solidcore_ops::pcurve::eval(&used.pcurve, t)?)??.normal;
+        Some((normal, eval.side, used.forward))
+    };
+    let ((na, ..), (nb, side, forward)) = (at(a)?, at(b)?);
+    let along = ExactCurve::read(edge.parameters()).ok()?.derivs(t)?.1.normalized()?;
+    Some(([na, nb], (nb * side).cross(if forward { along } else { along * -1.0 })))
+}
+
+/// Whether each of `edges` is a crease its faces' normals show, and so not smooth to the kernel: they
+/// differ by more than [`SURELY`], and are not folded back on each other, where a blend's own test
+/// looks (0.34 of the way along, from either end). One such place rules out faces tangent all
+/// along the edge. `false` says nothing. For a body whose record is its own.
+pub(crate) fn surely_creased(body: &Body, edges: &[usize]) -> Vec<bool> {
+    let unknown = || vec![false; edges.len()];
+    if body.is_mesh() || body.held_body().is_some() {
+        return unknown();
+    }
+    let Ok(record) = crate::native::shared_brep_record(body) else { return unknown() };
+    let sides = sides(&record);
+    let creased = |e: usize, part: f64| {
+        across(&record, &sides, e, part)
+            .is_some_and(|([a, b], _)| (SURELY..std::f64::consts::PI - SURELY).contains(&a.cross(b).len().det_atan2(a.dot(b))))
+    };
+    edges.iter().map(|&e| creased(e, 0.34) && creased(e, 0.66)).collect()
+}
+
+/// Whether the faces of edge `e` show it convex by more than [`SURELY`] at 6/11 of the way along, one
+/// of the ten places the kernel's concavity test looks from either end: an edge convex at one of them
+/// is not concave to it. `false` says nothing. For a body whose record is its own.
+pub(crate) fn surely_convex(body: &Body, e: usize) -> bool {
+    if body.is_mesh() || body.held_body().is_some() {
+        return false;
+    }
+    let Ok(record) = crate::native::shared_brep_record(body) else { return false };
+    across(&record, &sides(&record), e, 6.0 / 11.0).is_some_and(|([a, _], into)| into.dot(a) < -SURELY)
 }
 
 /// A face at a station: its point, outward unit normal, first and second derivatives, and a
@@ -417,6 +471,23 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A box with a round hole and a round: its edges are creases but the round's two sides, convex
+    /// but the foot of a step.
+    #[test]
+    fn creases_and_convex_edges_are_seen_and_a_round_s_sides_and_a_foot_are_not() {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let block = crate::box_solid(at(0.0, 0.0, 0.0), at(20.0, 20.0, 10.0)).unwrap();
+        let step = crate::box_solid(at(0.0, 0.0, 10.0), at(10.0, 20.0, 15.0)).unwrap();
+        let pin = crate::cylinder(at(15.0, 10.0, -1.0), at(0.0, 0.0, 1.0), 2.0, 12.0).unwrap();
+        let part = crate::boolean(&block, &step, crate::BoolOp::Union).unwrap().unwrap();
+        let part = crate::boolean(&part, &pin, crate::BoolOp::Cut).unwrap().unwrap();
+        let part = crate::fillet(&part, &[at(20.0, 0.0, 5.0)], 2.0).unwrap();
+        let picks = [at(10.0, 5.0, 10.0), at(13.0, 10.0, 10.0), at(5.0, 0.0, 15.0), at(18.0, 0.0, 5.0)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&part, &picks).unwrap();
+        assert_eq!(surely_creased(&part, &edges), [true, true, true, false]);
+        assert_eq!(edges.iter().map(|&e| surely_convex(&part, e)).collect::<Vec<_>>(), [false, true, true, false]);
+    }
     use cad_geom::det::DetMath;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};

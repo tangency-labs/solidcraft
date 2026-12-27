@@ -348,6 +348,15 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     h.app.run("parameters.change", json!({"name": "width", "expression": "5 mm"})).unwrap();
     h.settle();
     let fillet = h.app.session.doc.find_feature("Fillet1").unwrap().id;
+    // a round too large says in its tooltip that its size is looked for, until that is there
+    h.app.session.tick_blend_sizes(None);
+    if h.app.session.size_is_sought(fillet) {
+        let tail = crate::timeline::feature_tip(&h.app, fillet).unwrap().tail;
+        assert_eq!(tail, crate::tr!("ui.blend_finding_size"));
+    }
+    while h.app.session.tick_blend_sizes(Some(std::time::Duration::ZERO)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let tip = crate::timeline::feature_tip(&h.app, fillet).unwrap();
     let error = tip.error.clone().unwrap();
     // Copy Error Message still copies it as plain text.

@@ -937,13 +937,30 @@ fn ball_fits_beside(
 }
 
 /// Whether `wall` stands square to the plane of unit normal `normal`: its normals are proved
-/// ([`normal_angle_past`]) to stay everywhere within an angle of a right one to `normal` that,
-/// over `reach`, comes to the face's own tolerance.
+/// to stay everywhere within an angle of a right one to `normal` that, over `reach`, comes to the
+/// face's own tolerance: by its rulings ([`ruling_tilt`]) or else piece by piece
+/// ([`normal_angle_past`]).
+///
+/// Every ruling of a wall ruled along `normal` is a positive sum of its net's rungs, each within
+/// the tilt of `normal` and all pointing the same way, so it lies within the tilt too, and the
+/// wall's normal, square to its ruling, within the tilt of a right angle. The pieces cannot show
+/// that where two knots are close (the 1.2e-4 mm between two breaks of a wavy wall): there the
+/// normal's length is that of the strip and its rounding that of the coordinates, on every piece.
 fn square_to(k: &Kernel, b: &mut Brep, wall: FaceId, normal: Vec3, reach: f64) -> Result<bool> {
     let Some(side) = face2::faceuses(b, wall)?.0 else {
         return Ok(false);
     };
-    let past = 0.5 * PI + face2::tolerance(b, wall)? / reach;
+    let within = face2::tolerance(b, wall)? / reach;
+    if let Some(surface) = face2::surface(b, wall)? {
+        // (the angle of a sine at most `MAX_TILT` is the sine to rounding)
+        if ignored(ruling_tilt(surface, normal))?
+            .flatten()
+            .is_some_and(|tilt| within.is_finite() && up(tilt, 4) <= within)
+        {
+            return Ok(true);
+        }
+    }
+    let past = 0.5 * PI + within;
     for way in [normal, -normal] {
         if normal_angle_past(k, b, wall, side, way, past)? != Some(NormalPast::Nowhere) {
             return Ok(false);

@@ -65,6 +65,10 @@ pub(super) fn plan(
     {
         return Ok(None);
     }
+    // a fill lies past the end of a straight chamfer
+    if super::few_rims::all_close(body, order, edges) {
+        return Ok(None);
+    }
     let failed = crate::session::failed_so_far();
     match plan_on_copy(body, order, edges, &each) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),

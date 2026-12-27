@@ -702,6 +702,72 @@ fn a_box_is_two_triangles_a_face() {
     }
 }
 
+/// A plan made with a memo is the plan made without one, to the bit (`{:?}` tells the sign of a
+/// zero), whatever the memo saw before; planned again, a body's faces are found, and a face that
+/// changed or another tolerance is not.
+#[test]
+fn a_plan_reusing_faces_is_the_plan_made_afresh() {
+    let memo = crate::FaceMemo::new();
+    let missed = || memo.missed.load(std::sync::atomic::Ordering::Relaxed);
+    let names = ["box_40x30x20", "box_with_hole", "box_with_filleted_top", "cylinder_with_cross_hole", "plate_990_with_small_hole", "torus_22_4", "sphere_r12", "issue_35859_whole_cone"];
+    let (mut faces, mut planned_again) = (0, 0);
+    for again in [false, true] {
+        for name in names {
+            // (not every one of these was frozen with its size)
+            let b = crate::fixtures::fixture(name);
+            let size = size::extent(&b);
+            for t in [crate::MeshTolerance::display_of(size), crate::MeshTolerance::chord(size * 2e-3)] {
+                let before = missed();
+                let (Ok(want), Ok(got)) = (plan(&b, &t, size), plan_reusing(&b, &t, size, &memo)) else { panic!("{name}: plans") };
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{name} at {t:?}");
+                if again {
+                    faces += b.faces.len();
+                    planned_again += missed() - before;
+                }
+            }
+        }
+    }
+    // (a face named in the stats, or asking for a side to be split, is planned each time)
+    assert!(4 * planned_again <= faces, "{planned_again} of {faces} faces planned again");
+    let name = "box_with_hole";
+    let b = crate::fixtures::fixture(name);
+    let size = size::extent(&b);
+    let t = crate::MeshTolerance::display_of(size);
+    let planned = |b: &brep::Brep, t: &crate::MeshTolerance| {
+        let before = missed();
+        let (Ok(want), Ok(got)) = (plan(b, t, size), plan_reusing(b, t, size, &memo)) else { panic!("{name}: plans") };
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        missed() - before
+    };
+    assert_eq!(planned(&b, &t), 0, "nothing changed");
+    // A vertex on no face, as any change to a body, moves its extent: the flat faces are found.
+    let mut other = b.clone();
+    other.vertices.push(b.vertices[0].clone());
+    assert_ne!(size::extent(&other).to_bits(), size::extent(&b).to_bits());
+    let flat = b.faces.iter().filter(|f| matches!(f.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })).count();
+    let again = planned(&other, &t);
+    assert!(flat >= 6 && again <= b.faces.len() - flat, "{again} of {} faces planned again, {flat} flat", b.faces.len());
+    // One face used from its other side: that face alone.
+    let mut turned = b.clone();
+    let Some(Shell::Faces { faces, .. }) = turned.shells.first_mut() else { panic!("a shell of faces") };
+    faces[0].forward = !faces[0].forward;
+    assert_eq!(planned(&turned, &t), 1);
+    assert!(planned(&b, &crate::MeshTolerance { chord: t.chord * (1.0 + f64::EPSILON), ..t }) >= b.faces.len(), "another tolerance, however near");
+}
+
+/// A trim moved by a hair is another face: the plans of [`circle_holes_touching`] at shifts down to
+/// a few doubles, made with one memo, are those made afresh.
+#[test]
+fn a_face_whose_trim_moved_a_hair_is_planned_again() {
+    let memo = crate::FaceMemo::new();
+    let t = crate::MeshTolerance::display(5e-4);
+    for shift in [0.0, -0.75 * f64::EPSILON, -1e-12, -1e-9, 1e-12] {
+        let b = circle_holes_touching(shift);
+        let (want, got) = (plan(&b, &t, 1.0).unwrap(), plan_reusing(&b, &t, 1.0, &memo).unwrap());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "shift {shift:e}");
+    }
+}
+
 /// SolidCraft's coil from SMLib, its lower half (`793-coil-split-by-a-plane-across-its-axis`), at
 /// the display and export tolerances: the triangle counts pin the planner, and no face is named
 /// over its tolerance. Its longest side is a fifth of its extent over its vertices and its edges' points

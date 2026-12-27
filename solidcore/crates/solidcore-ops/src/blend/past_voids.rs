@@ -280,6 +280,10 @@ pub(super) fn blend_past_voids(
     if each.len() != 1 && each.len() != edges.len() {
         return Ok(None);
     }
+    // the space around the part and its material: no void, told without a copy and its record
+    if crate::session::read_locked(body, |b| b.regions().len()) <= 2 {
+        return Ok(None);
+    }
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)

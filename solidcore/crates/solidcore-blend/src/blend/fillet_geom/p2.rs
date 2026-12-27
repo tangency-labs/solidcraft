@@ -1179,6 +1179,21 @@ fn g2_rail_rail_curve(
     )
 }
 
+/// The parameters of the point of `surf` over `domain` nearest `point`, where its base is a
+/// plane: an offset moves a plane along its normal, so the foot keeps the base's parameters, and
+/// the axes are square, so clamping the projection to the box gives its one nearest point.
+/// `None` on any other base.
+fn flat_foot(
+    surf: &crate::surface::offset_surface::OffsetSurface,
+    domain: &Extent2d,
+    point: Point3,
+) -> Option<Point2> {
+    let SurfaceKind::Plane(plane) = surf.base_surface().kind() else {
+        return None;
+    };
+    Some(domain.clamp_point(plane.project_point_to_uv_domain(point)))
+}
+
 /// The point and the tangent `set_back_dist` along edge `e` from the filleted vertex
 /// `cp_vertex` (`CalcSetBackVert`'s walk along the edge's curve).
 ///
@@ -4503,6 +4518,7 @@ impl FilletBrep {
         depth: usize,
     ) -> Result<()> {
         const OP: &str = OP_RAIL_EU;
+        crate::profile::profile_scope!(k, "blend::geom::rail_meets_side_edge");
         let corner = self
             .fillet_vertex(v)?
             .fillet_corner()
@@ -6140,6 +6156,10 @@ impl FilletBrep {
         let closest = |surf: &crate::surface::offset_surface::OffsetSurface,
                        domain: &Extent2d|
          -> Result<Point2> {
+            crate::profile::profile_scope!(k, "blend::corner::setback_foot");
+            if let Some(foot) = flat_foot(surf, domain, plane_orig) {
+                return Ok(foot);
+            }
             let surf = Surface::from(surf.clone());
             // the solutions name the surface (`this` of `GlobalPointSolve`), as upstream's
             // do: `IdenticalSolutions` merges near-duplicates within `1e-4` of its domain
@@ -6233,7 +6253,8 @@ impl FilletBrep {
     /// rail/rail interpolation edge between its two fillet vertices, tangent to the
     /// incoming rails: in 3D on a planar original face, when a vertex is not a mate or
     /// when a rail has no UV curve (then lifted, reparametrised by arc length and
-    /// dropped again), else in the face's UV space (lifted to 3D). The edge gets the 3D
+    /// dropped again; so is, not upstream, a setback corner's on a curved face), else in
+    /// the face's UV space (lifted to 3D). The edge gets the 3D
     /// curve, its mate edge use the UV curve. With a corner, the corner's cross-section
     /// solver picks the continuity, and a concave `NxN` corner may replace the curve by a
     /// cubic rail/rail interpolant. At a corner with an ease (the fork's, `e74bbd3`) the
@@ -6412,6 +6433,16 @@ impl FilletBrep {
         {
             // planar face, or the special 4x2 concave cases
             create_crv_on_3d = true;
+        }
+        // Not upstream: a setback corner's curve runs between a mate and a setback vertex, so
+        // it is made in 3D on every face. Off a curved one it leaves the face (by 0.02 beside a
+        // loft's wall, twice what an edge's tolerance may be), and no patch along it is tangent
+        // to the face: there it is put on the face
+        if !is_plane {
+            for fv in [start_fv, end_fv] {
+                project_and_lift |=
+                    self.fillet_vertex(fv)?.fillet_vertex_type() == FilletVertexType::Setback;
+            }
         }
 
         // Get "incoming" rail-curve parameter at start vertex
@@ -7781,6 +7812,47 @@ mod tests {
         let mut p = Plane::from_normal(Point3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, 1.0));
         p.make_nurb().unwrap();
         Surface::from(p)
+    }
+
+    #[test]
+    fn a_flat_foot_is_the_searched_one() {
+        let k = Kernel::default();
+        let offset = crate::surface::offset_surface::OffsetSurface::new(
+            &k,
+            2.5,
+            bilinear(1.0),
+            false,
+            crate::surface::offset_surface::SS_UNKNOWN,
+        )
+        .unwrap();
+        let domain = offset.natural_uv_domain_with_nurb(&k).unwrap();
+        let general = Surface::from(offset.clone());
+        // one point over the domain's inside, one past its corner
+        for at in [domain.evaluate(0.3, 0.6), domain.evaluate(1.5, -0.25)] {
+            let point = Point3::new(at.x, at.y, 7.0);
+            let foot = flat_foot(&offset, &domain, point).unwrap();
+            let searched = general
+                .global_point_solve(
+                    &k,
+                    Some(SurfaceHandle(&general)),
+                    &domain,
+                    SolverOperation::Minimize,
+                    point,
+                    1e-6,
+                    None,
+                    SolutionRequested::All,
+                )
+                .unwrap();
+            let [found] = searched.as_slice() else {
+                panic!("{} feet", searched.len());
+            };
+            let found = Point2::new(found.start.param(0).unwrap(), found.start.param(1).unwrap());
+            let apart = general
+                .evaluate_point(&k, foot)
+                .unwrap()
+                .distance(general.evaluate_point(&k, found).unwrap());
+            assert!(apart < 1e-6, "{apart:e}");
+        }
     }
 
     #[test]

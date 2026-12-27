@@ -24,10 +24,13 @@
 
 use std::collections::BTreeSet;
 
-use solidcore::blend::consume::{plan, take_slits_out, Consume};
+use solidcore::blend::consume::{
+    ball_fits, ball_on, larger_ball, plan, swallows_one_set, take_slits_out, Consume,
+};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::blend::run_out::RunOut;
 use solidcore::topology::edge;
+use solidcore::topology::face::p2::interior_line_samples;
 
 use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, Prism, SplitEnds};
 use crate::history::FaceOrigin;
@@ -56,7 +59,18 @@ pub(super) fn blend_consuming_faces(
     let Some(&size) = each.first() else {
         return Ok(None);
     };
-    if each.iter().any(|&r| r != size) || kind != Blend::Round {
+    // (a face is swallowed between two picked edges: one alone has no plan, and the body is not
+    // copied to say so)
+    if each.iter().any(|&r| r != size) || kind != Blend::Round || edges.len() < 2 {
+        return Ok(None);
+    }
+    // the heal takes one set of faces out: asked of the body itself, before it is copied
+    let one_set = crate::session::read_locked(body, |b| {
+        let list = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let picked: Option<Vec<_>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        picked.map_or(Ok(true), |picked| swallows_one_set(b, &picked, size))
+    });
+    if matches!(one_set, Ok(false)) {
         return Ok(None);
     }
     let (snapshot, copied_order, seen) = if let Some(o) = order {
@@ -82,6 +96,7 @@ pub(super) fn blend_consuming_faces(
     })??;
     let Some(Consume {
         swallowed,
+        rimmed,
         beyond,
         answer,
         kept,
@@ -102,6 +117,9 @@ pub(super) fn blend_consuming_faces(
     let (Some(swallowed), Some(beyond), Some(answer)) = (swallowed, beyond, answer) else {
         return Ok(None);
     };
+    if rimmed && a_ball_rests_on_one(&snapshot, &record_order, &swallowed, size)? {
+        return Ok(None);
+    }
     let (healed, history) =
         match crate::trim::remove_extending_neighbours(&snapshot, &record_order, &swallowed) {
             Ok(Some(healed)) => healed,
@@ -252,6 +270,67 @@ pub(super) fn blend_consuming_faces(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Which of a face's interior samples (20 lines across it one way, then 20 the other, each at its
+/// middle) [`a_ball_rests_on_one`] tries, in eighths of their list: the middle line each way, and
+/// the lines halfway to the sides. The face's one internal point lies on the first line inside it,
+/// a 21st of its width from its side, where a ball meets the face beyond.
+const TRIED_EIGHTHS: [usize; 6] = [2, 6, 1, 3, 5, 7];
+
+/// Whether a ball a little larger than the round's (radius `size`) lies in `body` and touches one
+/// of `faces` inside it: that face is not swallowed. Taking it out adds material over it, and the
+/// round leaves all a ball of its radius reaches within the part, so some of what was added over
+/// that point stays, outside the part as it was. `false` says nothing. On a copy: the answers
+/// leave trims on the body they are asked of.
+///
+/// # Errors
+/// A cancellation and the session running out of fuel; any other failure is no answer.
+pub(super) fn a_ball_rests_on_one(
+    body: &Body,
+    order: &crate::Order,
+    faces: &[usize],
+    size: f64,
+) -> Result<bool> {
+    let (copy, order) = body.copy_with_order(order)?;
+    let all: Vec<usize> = (0..order.faces.len()).collect();
+    let radius = larger_ball(size);
+    for &f in faces {
+        let rests = || -> Result<bool> {
+            let Some(&id) = order.faces.get(f) else {
+                return Ok(false);
+            };
+            let samples = with_body("a_ball_rests_on_one", &copy, |k, b| {
+                Ok(Ok::<_, Error>(interior_line_samples(k, b, id, 0.5)?))
+            })??;
+            let mut at: Vec<usize> = Vec::new();
+            for eighths in TRIED_EIGHTHS {
+                let i = samples.len() * eighths / 8;
+                if !at.contains(&i) {
+                    at.push(i);
+                }
+            }
+            let points: Vec<(usize, [f64; 3])> = at
+                .iter()
+                .filter_map(|&i| samples.get(i))
+                .map(|p| (f, [p.x, p.y, p.z]))
+                .collect();
+            let normals = copy.face_normals_at_points(&order, &points)?;
+            let centres: Vec<[f64; 3]> = points
+                .iter()
+                .zip(normals)
+                .filter_map(|(&(_, p), out)| Some(ball_on(p, out?.value, radius)))
+                .collect();
+            let near = copy.closest_to_points(&order, &all, &centres)?;
+            Ok(near.iter().flatten().any(|n| ball_fits(n.distance, radius)))
+        };
+        match rests() {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(true) => return Ok(true),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The volume of what the round `own` of an edge of `before` takes off it, over the edge's length,

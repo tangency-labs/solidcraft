@@ -65,12 +65,20 @@ const OP: &str = "intersect::surface_intersector::tangent_tracer";
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
 
+/// How many of them one worker takes at a time ([`TangentTracer::probe_beside`]): a solve or two
+/// is too little work to hand over alone.
+const PROBE_SHARE: usize = 3;
+
 /// The most surface evaluations a tracer keeps ([`TangentTracer::eval`]); past it the
 /// evaluations it has are still answered and new ones are not kept.
 const EVALS_KEPT: usize = 1 << 16;
 
 /// The surface evaluations a tracer made, by surface and the bits of `(u, v)`.
 type Evals = HashMap<(usize, u64, u64), Option<TcSrfEval>>;
+
+/// What a probe finds in one direction: the way to the contact, and whether it lies along the
+/// direction.
+type ProbeHit = Option<(Vec3, bool)>;
 
 fn oob() -> SolidError {
     SolidError::invalid_input(OP, "index out of range")
@@ -1184,46 +1192,144 @@ impl<'a> TangentTracer<'a> {
         r: f64,
         hits: &mut Vec<Vec3>,
     ) -> Result<bool> {
-        let n = p.n;
         hits.clear();
         // whether the contact found in each direction lies along it
         let mut along = [false; PROBE_DIRS as usize];
-        let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
+        let mut ahead = self.probe_beside(k, p, e1, e2, r).map(Vec::into_iter);
         for (jj, along_jj) in (0..PROBE_DIRS).zip(along.iter_mut()) {
-            let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
-            let d = e1 * det::cos(th) + e2 * det::sin(th);
-            let Some(duv) = self.drop_dir(k, &p.x, d)? else {
-                continue;
+            let found = match ahead.as_mut().and_then(Iterator::next) {
+                Some(found) => found?,
+                None => self.probe_dir(k, p, e1, e2, r, jj)?,
             };
-            let mut xg = [
-                p.x[0] + r * duv[0],
-                p.x[1] + r * duv[1],
-                p.x[2] + r * duv[2],
-                p.x[3] + r * duv[3],
-            ];
-            let q_pt = p.p + d * r;
-            let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
-                continue;
-            };
-            let off = len(q.p - q_pt);
-            if off > 0.35 * r {
-                continue;
+            if let Some((hit, on)) = found {
+                *along_jj = on;
+                hits.push(hit);
             }
-            // a point where the surfaces are only within tolerance of each other is on
-            // no crossing to continue along (#18930)
-            if !self.tangent && self.meets(k, &q.x)? == Some(false) {
-                continue;
-            }
-            let h = q.p - p.p;
-            let h_t = h - n * n.dot(h);
-            *along_jj = h_t.dot(d) > cos_half_step * len(h_t);
-            hits.push(unit(h));
         }
         Ok(along
             .iter()
             .zip(along.iter().cycle().skip(1))
             .zip(along.iter().cycle().skip(2))
             .any(|((&a, &b), &c)| a && b && c))
+    }
+
+    /// Direction `jj` of [`Self::probe_pass`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the solve.
+    fn probe_dir(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+        jj: i32,
+    ) -> Result<ProbeHit> {
+        let n = p.n;
+        let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
+        let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
+        let d = e1 * det::cos(th) + e2 * det::sin(th);
+        let Some(duv) = self.drop_dir(k, &p.x, d)? else {
+            return Ok(None);
+        };
+        let mut xg = [
+            p.x[0] + r * duv[0],
+            p.x[1] + r * duv[1],
+            p.x[2] + r * duv[2],
+            p.x[3] + r * duv[3],
+        ];
+        let q_pt = p.p + d * r;
+        let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
+            return Ok(None);
+        };
+        let off = len(q.p - q_pt);
+        if off > 0.35 * r {
+            return Ok(None);
+        }
+        // a point where the surfaces are only within tolerance of each other is on
+        // no crossing to continue along (#18930)
+        if !self.tangent && self.meets(k, &q.x)? == Some(false) {
+            return Ok(None);
+        }
+        let h = q.p - p.p;
+        let h_t = h - n * n.dot(h);
+        Ok(Some((unit(h), h_t.dot(d) > cos_half_step * len(h_t))))
+    }
+
+    /// Not the fork's: every direction of a pass ([`Self::probe_dir`]) worked out on threads
+    /// beside each other ([`crate::beside::work_beside`]), in direction order. A direction's
+    /// answer depends only on `p` and on what the tracer is set to, which each worker's tracer
+    /// takes over, and an evaluation only on the surface and the point, so the answers are those
+    /// of working the directions out one after another, bit for bit. The evaluations made are
+    /// kept as this tracer's own. `None` where the caller works the directions out itself.
+    fn probe_beside(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+    ) -> Option<Vec<Result<ProbeHit>>> {
+        if crate::beside::declines(k) {
+            return None;
+        }
+        // every direction starts from the evaluations at `p`
+        let [u1, v1, u2, v2] = p.x;
+        let mut centre = Evals::new();
+        for (s, u, v) in [(0, u1, v1), (1, u2, v2)] {
+            // (one that fails fails again, and is reported, in the first direction)
+            let e = self.eval(k, s, u, v).ok()?;
+            centre.insert((s, u.to_bits(), v.to_bits()), e);
+        }
+        let (surfaces, domains) = (self.surfaces, self.domains);
+        let (tol, size, l) = (self.tol, self.size, self.l);
+        let (sign, tangent) = (self.sign, self.tangent);
+        let (fix2, higher_order) = (self.fix2.get(), self.higher_order.get());
+        let shares = (PROBE_DIRS as usize).div_ceil(PROBE_SHARE);
+        let made = crate::beside::work_beside(k, shares, |wk, i| {
+            let tr = TangentTracer {
+                surfaces,
+                domains,
+                tol,
+                size,
+                l,
+                sign,
+                tangent,
+                fix2: Cell::new(fix2),
+                higher_order: Cell::new(higher_order),
+                evals: Rc::new(RefCell::new(centre.clone())),
+            };
+            let found: Vec<Result<ProbeHit>> = (0..PROBE_DIRS)
+                .skip(i * PROBE_SHARE)
+                .take(PROBE_SHARE)
+                .map(|jj| tr.probe_dir(wk, p, e1, e2, r, jj))
+                .collect();
+            (found, tr.evals.take())
+        })?;
+        let mut hits = Vec::with_capacity(PROBE_DIRS as usize);
+        let mut evals = self.evals.borrow_mut();
+        for ((found, theirs), counted) in made {
+            k.work_counters.add_counted(&counted);
+            hits.extend(found);
+            for (key, e) in theirs {
+                if evals.len() < EVALS_KEPT {
+                    evals.insert(key, e);
+                }
+            }
+        }
+        Some(hits)
+    }
+
+    /// Not the fork's: whether a tangential curve through `from` ends there, `t` its direction on
+    /// from it: on a domain's boundary, heading out ([`Self::march`] stops there).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] from the evaluations.
+    pub(crate) fn ends_at(&self, k: &Kernel, from: &TcPt, t: Vec3) -> Result<bool> {
+        Ok(self.step(k, from, t, 2e-3 * self.size)?.0 == 3)
     }
 
     /// Not the fork's (#33606): whether the contact around `p`, where every direction reads as
@@ -1783,6 +1889,62 @@ mod tests {
         assert!(len(p.p - Vec3::new(0.0, 0.0, -1.0)) < 1e-6, "{:?}", p.p);
         let mut dirs = Vec::new();
         assert_eq!(tr.probe(&k, &p, &mut dirs).unwrap(), 0);
+    }
+
+    /// The directions of a probe worked out beside each other are, bit for bit and in order,
+    /// those worked out one after another, in both modes: a line of contact (a quartic on its
+    /// plane, a cylinder-like strip), a coincident region and a crossing.
+    #[test]
+    fn a_probe_worked_out_beside_is_the_probe_worked_out_alone() {
+        let k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return; // one core: there is no other way to work it out
+        }
+        let plane = plane_at(0.0, 0.0);
+        let quartic = strip(
+            4,
+            &[-1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            &[1.0, -1.0, 1.0, -1.0, 1.0],
+        );
+        let parabola = strip(2, &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], &[1.0, -1.0, 1.0]);
+        let mut found = 0;
+        for s in [&quartic, &parabola, &flat_strip(0.6, [1.0, 1.0])] {
+            let doms = [s, &plane].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            for tangent in [true, false] {
+                let tracer = || {
+                    let mut tr = TangentTracer::new([s, &plane], doms, 1e-6, 2.0);
+                    tr.tangent = tangent;
+                    tr
+                };
+                let mut x = [0.0, 0.5, 0.0, 0.0];
+                let free = (SolveMode::Free, Vec3::ZERO);
+                let p = tracer()
+                    .solve(&k, &mut x, free.0, free.1, free.1, None, 0.0)
+                    .unwrap()
+                    .expect("they meet at the origin");
+                let (e1, e2) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+                let bits =
+                    |hit: ProbeHit| hit.map(|(h, on)| ([h.x, h.y, h.z].map(f64::to_bits), on));
+                let tr = tracer();
+                let alone: Vec<_> = (0..PROBE_DIRS)
+                    .map(|jj| bits(tr.probe_dir(&k, &p, e1, e2, 4e-3, jj).unwrap()))
+                    .collect();
+                // (another test's call may hold the workers)
+                let beside = loop {
+                    if let Some(made) = tracer().probe_beside(&k, &p, e1, e2, 4e-3) {
+                        break made;
+                    }
+                    std::thread::yield_now();
+                };
+                let beside: Vec<_> = beside.into_iter().map(|h| bits(h.unwrap())).collect();
+                assert_eq!(alone, beside, "tangent {tangent}");
+                found += alone.iter().flatten().count();
+            }
+        }
+        assert!(
+            found > 0,
+            "no direction found a contact, so nothing was compared"
+        );
     }
 
     /// A bilinear patch over `[cx - 1, cx + 1] x [cy - 1, cy + 1]` at height

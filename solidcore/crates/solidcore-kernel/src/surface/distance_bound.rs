@@ -30,6 +30,7 @@ use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::knots::BEZIER_POLL_MASK;
@@ -978,6 +979,220 @@ impl BezierPatches {
         };
         Piece::new(h, err, 0, rectangle(knots, part))
     }
+}
+
+/// The most quarterings one [`FaceHull::is_clear_of`] spends: past them the answer is "not proved",
+/// and the caller asks another way.
+const CLEAR_SPLITS: usize = 32;
+
+/// The most knot rectangles of a surface [`FaceHull::of`] takes: past them the decomposition
+/// costs more than the solves it saves.
+const MOST_RECTANGLES: usize = 4 * MAX_PATCHES;
+
+/// A face's surface over the face's UV box as Bézier pieces, a box about each, to prove that a
+/// segment or a triangle stays off the face ([`Self::is_clear_of`]) for many of them.
+#[derive(Debug, Clone)]
+pub struct FaceHull {
+    pieces: Vec<(Piece, Extent3d)>,
+    /// The slack every distance from the pieces is to lose ([`BezierPatches::pieces_about`]).
+    slack: f64,
+}
+
+impl FaceHull {
+    /// The pieces of `surface` over `uv_box`, the UV box of the face. `None` where they are not
+    /// known to hold the face: the surfaces [`surface_solve_distance_lower_bound`] refuses, and
+    /// one of too many patches.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the NURBS form and of its patches.
+    pub fn of(k: &Kernel, surface: &Surface, uv_box: &Extent2d) -> Result<Option<Self>> {
+        let mut surface = surface;
+        for _ in 0..crate::surface::surface::p2::MAX_GEOMETRY_NESTING {
+            surface = match surface.kind() {
+                SurfaceKind::CurveBounded(boundary) => boundary.basis(),
+                SurfaceKind::Step(step) => {
+                    let Some(base) = step.surface() else {
+                        return Ok(None);
+                    };
+                    if matches!(
+                        base.geometry().kind(),
+                        SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                            | SurfaceKind::SurfOfRevolution(_)
+                            | SurfaceKind::SurfOfExtrusion(_)
+                    ) {
+                        return Ok(None);
+                    }
+                    base
+                }
+                _ => return Self::of_form(k, surface, uv_box),
+            };
+        }
+        Ok(None)
+    }
+
+    fn of_form(k: &Kernel, surface: &Surface, uv_box: &Extent2d) -> Result<Option<Self>> {
+        let Some(form) = as_b_spline(k, surface)? else {
+            return Ok(None);
+        };
+        let rectangles = form
+            .gw_nurb()
+            .map_or(usize::MAX, |n| n.u_knots().len() * n.v_knots().len());
+        if rectangles > MOST_RECTANGLES {
+            return Ok(None);
+        }
+        let patches = BezierPatches::of(k, surface)?;
+        // (a UV box past the patches' range: the whole surface holds the face as well)
+        let (pieces, slack) = match patches.pieces_about(Some(uv_box), Point3::ZERO) {
+            Ok(pieces) => pieces,
+            Err(_) => patches.pieces_about(None, Point3::ZERO)?,
+        };
+        let corner = |c: [f64; 3]| Point3::new(c[0], c[1], c[2]);
+        let mut boxed = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let (lo, hi) = piece.widened_box()?;
+            boxed.push((piece, Extent3d::from_points(corner(lo), corner(hi))));
+        }
+        Ok((!boxed.is_empty()).then_some(Self {
+            pieces: boxed,
+            slack,
+        }))
+    }
+
+    /// Whether the hull of `points` (a segment's two, a triangle's three) is proved to stay
+    /// farther than `clear` from the face: a plane parts it by that much from the control points
+    /// of each piece, or of each of the piece's quarters. `false` where that is not proved.
+    ///
+    /// # Errors
+    ///
+    /// Those of the quarters' boxes.
+    pub fn is_clear_of(&self, points: &[Point3], clear: f64) -> Result<bool> {
+        let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        let want = clear + self.slack;
+        let Some(&first) = points.first() else {
+            return Ok(false);
+        };
+        if !(points.iter().all(finite) && want.is_finite() && clear >= 0.0) {
+            return Ok(false);
+        }
+        let mut hull = Extent3d::from_points(first, first);
+        for &p in points {
+            hull.add_point(p);
+        }
+        let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let mut splits = 0;
+        for (piece, bbox) in &self.pieces {
+            if bbox.are_disjoint(&hull, want) {
+                continue;
+            }
+            let mut left = match parted(piece, &points, want)? {
+                Some(true) => continue,
+                Some(false) => return Ok(false),
+                None => vec![piece.clone()],
+            };
+            while let Some(piece) = left.pop() {
+                splits += 1;
+                if splits > CLEAR_SPLITS {
+                    return Ok(false);
+                }
+                for quarter in piece.quarters()? {
+                    match parted(&quarter, &points, want)? {
+                        Some(true) => {}
+                        Some(false) => return Ok(false),
+                        None => left.push(quarter),
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn minus3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// Whether a plane parts `piece` by more than `want` from all of `points`: `Some(true)` where one
+/// of the two tried does, `Some(false)` where the piece's centre lies within `want` of the
+/// points' sides, so that none can, `None` where neither is found.
+fn parted(piece: &Piece, points: &[[f64; 3]], want: f64) -> Result<Option<bool>> {
+    let [x, y, z, w] = &piece.h;
+    let at = |u: f64, v: f64| {
+        let weight = w.eval(u, v);
+        [
+            x.eval(u, v) / weight,
+            y.eval(u, v) / weight,
+            z.eval(u, v) / weight,
+        ]
+    };
+    // the piece's own normal, by its corners' diagonals
+    let (a, b) = (
+        minus3(at(1.0, 1.0), at(0.0, 0.0)),
+        minus3(at(1.0, 0.0), at(0.0, 1.0)),
+    );
+    let normal = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    if parts_along(piece, points, want, normal)? {
+        return Ok(Some(true));
+    }
+    // the way from the points' sides to the piece's centre
+    let (centre, _) = piece.centre();
+    let mut nearest: Option<(f64, [f64; 3])> = None;
+    for (i, &p) in points.iter().enumerate() {
+        let q = points.get(i + 1).copied().unwrap_or(p);
+        let along = minus3(q, p);
+        let from = minus3(centre, p);
+        let length2 = dot3(along, along);
+        let t = if length2 > 0.0 {
+            (dot3(from, along) / length2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let way = minus3(from, along.map(|v| t * v));
+        let distance2 = dot3(way, way);
+        if nearest.is_none_or(|(d, _)| distance2 < d) {
+            nearest = Some((distance2, way));
+        }
+    }
+    let Some((distance2, way)) = nearest else {
+        return Ok(None);
+    };
+    if distance2.sqrt() < want {
+        return Ok(Some(false));
+    }
+    Ok(parts_along(piece, points, want, way)?.then_some(true))
+}
+
+/// Whether the plane square to `n` parts `piece`'s hull by more than `want` from all of `points`:
+/// the least and largest `x . n` of each, the piece's with its error
+/// ([`Piece::extent_along`]), the points' within `gamma_3 |x| |n|`, the test's own rounding
+/// within `gamma_8`.
+fn parts_along(piece: &Piece, points: &[[f64; 3]], want: f64, n: [f64; 3]) -> Result<bool> {
+    let length = dot3(n, n).sqrt();
+    if !(length > 0.0 && length.is_finite()) {
+        return Ok(false);
+    }
+    let n = n.map(|v| v / length);
+    let (lo, hi) = piece.extent_along(n)?;
+    let (mut least, mut most, mut size) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for &p in points {
+        let d = dot3(p, n);
+        least = least.min(d);
+        most = most.max(d);
+        size = p.iter().fold(size, |m, v| m.max(v.abs()));
+    }
+    let gap = (want + gamma(3) * 3.0 * size) * (1.0 + gamma(8))
+        + gamma(8) * (size + lo.abs().max(hi.abs()));
+    Ok(lo - most > gap || least - hi > gap)
 }
 
 /// The whole of a patch's `[0, 1]^2`, as `[a0, a1, b0, b1]`.
@@ -2417,6 +2632,30 @@ mod tests {
         let d = surface_distance_lower_bound(&k, &s, Some(&tiny), p, 0.0).unwrap();
         // the surface over the tiny box is within its size of `at`: no nearer than 1e-3 less it
         assert!(d <= 1e-3 + 1e-12, "{d}");
+    }
+
+    /// Inside a ball of radius 5 a segment and a triangle are clear of its sphere up to their
+    /// farthest corner's distance; one that comes nearer, touches or crosses it is not.
+    #[test]
+    fn a_hull_is_clear_of_a_sphere_only_away_from_it() {
+        let mut k = Kernel::default();
+        let b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        let faces = brep_p1::faces(&b, None).unwrap();
+        let clear_of = |points: &[Point3], clear: f64| {
+            faces.iter().all(|&f| {
+                let face = b.face(f).unwrap();
+                let hull = FaceHull::of(&k, face.surface.as_ref().unwrap(), &face.uv_domain);
+                hull.unwrap().unwrap().is_clear_of(points, clear).unwrap()
+            })
+        };
+        let p = Point3::new;
+        assert!(clear_of(&[p(-2.0, 0.5, 0.0), p(2.0, 0.0, 1.0)], 1e-3));
+        let triangle = [p(4.0, 0.0, 0.0), p(0.0, 4.0, 0.0), p(0.0, 0.0, 4.0)];
+        assert!(clear_of(&triangle, 0.3));
+        assert!(clear_of(&[p(6.0, -3.0, 0.0), p(6.0, 3.0, 0.0)], 0.5));
+        assert!(!clear_of(&[p(4.0, 0.0, 0.0), p(0.0, 4.0, 0.0)], 1.1));
+        assert!(!clear_of(&[p(0.0, 0.0, 0.0), p(7.0, 1.0, 0.0)], 1e-3));
+        assert!(!clear_of(&[p(5.0, -3.0, 0.0), p(5.0, 3.0, 0.0)], 1e-3));
     }
 
     /// Coefficients 0 and 4 within 1 can be 1 and 3: the quotient is off by a third, exactly.

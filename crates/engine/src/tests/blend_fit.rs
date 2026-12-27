@@ -73,6 +73,7 @@ fn chamfer_that_fits_still_builds() {
 #[test]
 fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"length": 100, "width": 3, "height": 180}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 150, "corner": [35, -1, 15], "operation": "cut"}));
     let edge = json!([[50, 0, 165]]);
@@ -158,6 +159,7 @@ fn a_chamfer_over_two_bodies_leaves_the_fast_runs_blend_failure_to_its_certified
 #[test]
 fn a_round_past_a_full_round_is_refused_naming_the_largest_that_fits_and_its_edge() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0]}));
     let uprights = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
     for r in [3.001, 3.5] {
@@ -175,6 +177,7 @@ fn a_round_past_a_full_round_is_refused_naming_the_largest_that_fits_and_its_edg
 #[test]
 fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"length": 40, "width": 4, "height": 20}));
     let edges = json!([[20, 0, 20], [20, 4, 20]]);
     let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 3})).unwrap_err().to_string();
@@ -199,6 +202,7 @@ fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
 fn chamfering_a_plate_and_a_hole_by_its_round_corner_too_far_names_the_largest_that_fits() {
     for neighbour in [[-8.5, -11.0], [-17.0, -5.5]] {
         let mut s = Session::default();
+        s.model.set_names_sizes(true);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
         run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-21.1, -15.1], "p1": [21.1, 15.1], "radius": 4}));
         let mut edges = vec![json!([0, -15.1, 4]), json!([21.1, 0, 4]), json!([0, 15.1, 4]), json!([-21.1, 0, 4])];
@@ -236,6 +240,7 @@ fn oversized_fillet_reports_smlib_fit_size_that_applies_cleanly() {
     // 14 x 6 x 10 bar, four upright edges: SMLib reports 3 mm directly, and applying 3 mm builds
     // the full round cleanly.
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0]}));
     let uprights = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
     let err = s.execute("solid.fillet", &json!({"edges": uprights, "radius": 3.5})).unwrap_err();
@@ -250,6 +255,7 @@ fn oversized_fillet_reports_smlib_fit_size_that_applies_cleanly() {
     // 80 x 15 x 20 bar, two upright edges on the 15 mm end: SMLib reports the open-margin fit
     // size just below 7.5 mm directly, and applying it builds cleanly.
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"length": 80, "width": 15, "height": 20}));
     let end_edges = json!([[80, 0, 10], [80, 15, 10]]);
     let err = s.execute("solid.fillet", &json!({"edges": end_edges, "radius": 10})).unwrap_err();
@@ -259,6 +265,102 @@ fn oversized_fillet_reports_smlib_fit_size_that_applies_cleanly() {
     assert!(fit > 7.4 && fit <= 7.5, "got {fit}: {err}");
     run(&mut s, "solid.fillet", json!({"edges": end_edges, "radius": fit}));
     assert!(volume(&mut s) < 24000.0 && volume(&mut s) > 20000.0, "{}", volume(&mut s));
+}
+
+/// A bar 6 mm wide, whose four upright edges take a round of up to 3 mm, and those edges.
+fn bar_with_uprights() -> (Session, serde_json::Value) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0]}));
+    (s, json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]))
+}
+
+/// Tick as a host does until nothing more is looked for.
+fn sizes_found(s: &mut Session) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while s.tick_blend_sizes(Some(std::time::Duration::ZERO)) {
+        assert!(std::time::Instant::now() < until, "the search never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A refused command answers without a size and says that one is looked for; `document.inspect`
+/// then gives the size the old search named, and the design is as it was. An edit drops it.
+#[test]
+fn a_refused_command_s_size_follows_in_document_inspect_until_the_design_changes() {
+    use crate::blend_sizes::SOUGHT;
+    let (mut s, uprights) = bar_with_uprights();
+    let round = json!({"edges": uprights, "radius": 3.5});
+    // (a bar of its own: a size a body's refusal has named is named at once from then on)
+    let mut asked = bar_with_uprights().0;
+    asked.model.set_names_sizes(true);
+    let named = asked.execute("solid.fillet", &round).unwrap_err().to_string();
+    assert!(solidcraft_kernel::named_blend_fit(&named).is_some(), "{named}");
+    // a process that ends with its answer promises nothing
+    let plain = s.execute("solid.fillet", &round).unwrap_err().to_string();
+    assert!(!plain.contains(SOUGHT) && run(&mut s, "document.inspect", json!({}))["refused"].is_null(), "{plain}");
+
+    let (doc, undo, dirty) = (s.doc.clone(), s.undo.len(), s.is_dirty());
+    s.set_answers_sizes(true);
+    let at_once = s.execute("solid.fillet", &round).unwrap_err();
+    assert_eq!(at_once.largest_fit(), None, "{at_once}");
+    assert!(at_once.to_string().contains(SOUGHT), "{at_once}");
+    let revision = s.revision;
+    sizes_found(&mut s);
+    let refused = run(&mut s, "document.inspect", json!({}))["refused"].clone();
+    assert_eq!(refused, json!({"command": "solid.fillet", "error": named}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc) && s.revision == revision);
+    assert_eq!((s.undo.len(), s.is_dirty()), (undo, dirty));
+
+    // another bar, and the design changed before the size is there
+    let mut s = bar_with_uprights().0;
+    s.set_answers_sizes(true);
+    s.execute("solid.fillet", &round).unwrap_err();
+    s.tick_blend_sizes(Some(std::time::Duration::ZERO));
+    assert_eq!(run(&mut s, "document.inspect", json!({}))["refused"]["command"], "solid.fillet");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"}));
+    assert!(!s.tick_blend_sizes(Some(std::time::Duration::ZERO)), "the search is dropped");
+    assert!(run(&mut s, "document.inspect", json!({}))["refused"].is_null());
+}
+
+/// A round that fails in a rebuild says that its size is looked for, and then names what the old
+/// search named, in the feature's own failure and without a change of the design. An edit before
+/// that drops the search, and the size named is the one for the design as it is then.
+#[test]
+fn a_failed_feature_s_size_follows_a_rebuild_without_a_change_of_the_design() {
+    use crate::blend_sizes::SOUGHT;
+    let zero = Some(std::time::Duration::ZERO);
+    let (mut s, uprights) = bar_with_uprights();
+    let bar = s.doc.features[0].id;
+    run(&mut s, "solid.fillet", json!({"edges": uprights, "radius": 2.5}));
+    let round = s.doc.features[1].id;
+    let set_width = |s: &mut Session, width: &str| run(s, "timeline.edit", json!({"feature": bar, "set": {"width": width}}));
+    let named_at = |s: &Session| {
+        let mut asked = s.scratch();
+        asked.model.set_names_sizes(true);
+        let doc = asked.doc.clone();
+        asked.model.evaluate(&doc);
+        asked.model.result(round).and_then(|r| r.error.clone()).unwrap()
+    };
+    set_width(&mut s, "4.0");
+    assert!(!s.failure_text(round).unwrap().contains(SOUGHT), "nobody looks yet");
+    assert!(s.tick_blend_sizes(zero));
+    let said = s.failure_text(round).unwrap();
+    assert!(said.contains(SOUGHT) && solidcraft_kernel::named_blend_fit(&said).is_none(), "{said}");
+    let row = run(&mut s, "document.inspect", json!({"timeline": "summary"}))["timeline"][1].clone();
+    assert_eq!(row["error"], json!(said));
+
+    // another width before the size is there
+    set_width(&mut s, "4.5");
+    let named = named_at(&s);
+    let (doc, revision, undo, evaluations) = (s.doc.clone(), s.revision, s.undo.len(), s.evaluations);
+    sizes_found(&mut s);
+    assert_eq!(s.failure_text(round).as_deref(), Some(named.as_str()));
+    assert!(solidcraft_kernel::named_blend_fit(&named).is_some(), "{named}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+    assert_eq!((s.revision, s.undo.len(), s.evaluations), (revision, undo, evaluations));
+
+    set_width(&mut s, "6.0");
+    assert!(!s.tick_blend_sizes(zero) && s.failure_text(round).is_none(), "{:?}", s.failure_text(round));
 }
 
 /// A 20 x 20 x 2 plate with a 0.3 mm boss, whose foot passes through [4, 0, 2].
@@ -288,6 +390,7 @@ fn assert_shallow_boss_fillet_refusal(error: &str) {
 #[test]
 fn shallow_ellipse_boss_refuses_a_round_above_its_height() {
     let mut s = shallow_ellipse_boss_on_plate();
+    s.model.set_names_sizes(true);
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
     assert_shallow_boss_fillet_refusal(&error);
 }
@@ -316,6 +419,7 @@ fn shallow_ellipse_boss_round_builds_at_and_below_its_height() {
 #[test]
 fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let mut s = shallow_boss_on_plate("sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    s.model.set_names_sizes(true);
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
     // A circular boss already refused through the rail-misses-edge fit, whose estimate keeps a
     // margin of a thousand edge tolerances below the 0.3 mm height (0.29 mm). The radius named is
@@ -329,6 +433,7 @@ fn shallow_circle_boss_refuses_a_round_above_its_height() {
 #[test]
 fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
     let mut s = shallow_ellipse_boss_on_plate();
+    s.model.set_names_sizes(true);
     run(&mut s, "parameters.add", json!({"name": "round_radius", "expression": "0.29 mm"}));
     let reply = run(&mut s, "solid.fillet", json!({"edges": [[4, 0, 2]], "radius": "round_radius", "tangent_chain": true}));
     let id = reply["feature"].as_u64().unwrap();
@@ -344,7 +449,10 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
 
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    // refused at once without a size, which follows
+    sizes_found(&mut reopened);
     assert_shallow_boss_fillet_refusal(reopened.model.result(id).unwrap().error.as_deref().unwrap());
+    reopened.model.set_names_sizes(true);
     run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "0.3 mm"}}));
     assert_eq!(reopened.model.result(id).unwrap().error, None);
     let error = reopened.execute("timeline.edit", &json!({"feature": id, "set": {"radius": "0.6 mm"}})).unwrap_err().to_string();
@@ -896,6 +1004,7 @@ fn plate_with_cut_round_top() -> Session {
 #[test]
 fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
     let mut s = plate_with_cut_round_top();
+    s.model.set_names_sizes(true);
     let error = s.execute("solid.fillet", &json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]]})).unwrap_err().to_string();
     assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
     assert!(error.contains("it builds at a radius of 0.3"), "{error}");
@@ -1203,6 +1312,7 @@ fn a_bar_s_round_reduced_to_fit_comes_out_as_0_69_0_reduced_it() {
 #[test]
 fn a_radius_a_refusal_suggests_builds_as_it_is_shown() {
     let read = |s: &mut Session, edges: &serde_json::Value, r: f64, what: &str| -> f64 {
+        s.model.set_names_sizes(true);
         let refused = s.execute("solid.fillet", &json!({"edges": edges, "radius": r})).map(|_| ()).expect_err(what);
         match refused.largest_fit() {
             Some(solidcraft_kernel::BlendFit::Radius(named)) => named,
@@ -2901,6 +3011,8 @@ fn a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_ope
         assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: shown as saved: {}", volume(&mut s));
         let said = s.settle_recheck(true).join(" ");
         assert!(!said.contains("came out differently"), "{file}: {said}");
+        // (that it is the size is known once a smaller one is found to build)
+        s.model.set_names_sizes(true);
         run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
         assert!(refused(&s), "{file}: still refused: {:?}", feature_error(&s, "Front bevel"));
         assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: the same at 1.9, built afresh: {}", volume(&mut s));
@@ -2926,6 +3038,7 @@ fn a_chamfer_that_would_free_a_pin_or_cut_past_a_slot_is_refused() {
         ),
     ] {
         let mut s = Session::default();
+        s.model.set_names_sizes(true);
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20}));
         run(&mut s, command, params);
         for c in earlier {
@@ -3607,6 +3720,7 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(0.63 < tip && tip < 0.65);
     let make = || {
         let mut s = Session::default();
+        s.model.set_names_sizes(true);
         for (name, x, z) in [("Bottom", 0.0, 0.0), ("Top", lean, height)] {
             run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
             run(&mut s, "sketch.slot.center_to_center", json!({"p0": [x, -10], "p1": [x, 10], "width": 9}));
@@ -3835,6 +3949,7 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
 #[test]
 fn a_distance_angle_chamfer_too_large_for_a_leaning_boss_names_one_that_builds() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     let (sin, cos) = (0.5, 0.75_f64.sqrt());
     run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
     let plane = json!({"origin": [0.0, -15.0 * sin, -15.0 * cos], "x_dir": [1, 0, 0], "y_dir": [0.0, cos, -sin]});
@@ -3893,6 +4008,7 @@ fn leaning_prism(half: [f64; 2], corner: f64, post: bool) -> Session {
 #[test]
 fn a_distance_angle_chamfer_refused_by_an_estimate_names_a_distance_that_builds() {
     let mut s = leaning_prism([8.135399825651906, 9.079344604011641], 1.0, false);
+    s.model.set_names_sizes(true);
     let chamfer = |d: f64| json!({"edges": [[-5.42531787566249, 7.240435283078837, 10.0]], "distance": d, "angle": "45 deg"});
     let e = s.execute("solid.chamfer", &chamfer(0.8)).unwrap_err().to_string();
     let named: f64 = e
@@ -3911,6 +4027,7 @@ fn a_distance_angle_chamfer_refused_by_an_estimate_names_a_distance_that_builds(
 #[test]
 fn a_distance_angle_chamfer_refused_near_its_limit_names_a_distance_a_little_below() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
     let plane =
         json!({"origin": [0, -4.566802803982754, -14.2879078996729], "x_dir": [1, 0, 0], "y_dir": [0, 0.9525271933115267, -0.3044535202655169]});

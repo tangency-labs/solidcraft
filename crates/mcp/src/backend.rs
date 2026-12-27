@@ -462,7 +462,11 @@ impl Headless {
         {
             self.session.param_check = value.as_str().and_then(ParamCheck::parse).ok_or("`param_check` must be off, warn or strict")?;
         }
+        // The server goes on after its answer: a fillet refused as too large is told its size later.
+        self.session.set_answers_sizes(true);
+        self.session.tick_blend_sizes(Some(std::time::Duration::ZERO));
         let reply = self.call_at_current_level(method, p);
+        self.session.tick_blend_sizes(Some(std::time::Duration::ZERO));
         self.session.param_check = own;
         reply
     }

@@ -74,6 +74,10 @@
 //!   be a little wider than the fork's; `sm_GnRowTermsOver`'s interval Newton test for w
 //!   is taken against the interval its derivative was summed over
 //!   ([`tay::GnAreaCells::over_held`]).
+//!   A cell's series is met with its Taylor form about the cell's middle (`tay::cell_series`, not
+//!   the fork's): the sum over the cell alone was so wide that a curvature-continuous round
+//!   along a seam whose wedge changes much ran out of its work budget. The target over an
+//!   interval of half angles is met with a series form alike (`tay::gn_target_over`).
 //! - **The varying rows' floor (#13383).** A span whose varying rows' least terms
 //!   ([`certificate`]'s `varying_rows_floor`) are over the target stops at that level, as
 //!   the fork's f916a8d does for fixed rows only; it takes no level a certificate needed.
@@ -138,4 +142,5 @@ pub mod smooth_interior_plan;
 pub mod station;
 pub mod tay;
 pub mod taylor_model;
+pub mod turned_section;
 pub mod wall_plane;

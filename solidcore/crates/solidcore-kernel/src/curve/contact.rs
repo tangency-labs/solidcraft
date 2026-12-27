@@ -135,6 +135,36 @@ impl<'a> NativeSupport<'a> {
         gap.is_finite() && gap.mig() > reach
     }
 
+    /// Whether an ellipse and a control hull are proved farther apart than `reach`, the hull lying
+    /// inside the ellipse: a ball about the ellipse's centre is convex, so it holds the whole
+    /// spline where it holds the hull, and no point of the ellipse is nearer its centre than the
+    /// least of its radial distances. Any other pair gives no proof.
+    pub(crate) fn beyond(&self, other: &Self, reach: f64) -> bool {
+        let ((Geometry::Ellipse(ellipse, _), Geometry::Hull(hull))
+        | (Geometry::Hull(hull), Geometry::Ellipse(ellipse, _))) =
+            (&self.geometry, &other.geometry)
+        else {
+            return false;
+        };
+        if !reach.is_finite() || reach < 0.0 || hull.is_empty() {
+            return false;
+        }
+        let position = ellipse.position();
+        let a = xyz(position.x_axis()).map(|v| v * Ivl::from(ellipse.x_radius()));
+        let b = xyz(position.y_axis()).map(|v| v * Ivl::from(ellipse.y_radius()));
+        let (aa, bb) = (dot(a, a), dot(b, b));
+        let half = Ivl::from(0.5);
+        let swing = norm([(aa - bb) * half, dot(a, b), Ivl::from(0.0)]);
+        let nearest = ((aa + bb) * half - swing).sqrt();
+        let [ox, oy, oz] = xyz(position.origin());
+        hull.iter().all(|&(point, error)| {
+            let e = Ivl::new(-error, error);
+            let [x, y, z] = xyz(point);
+            let gap = nearest - norm([x + e - ox, y + e - oy, z + e - oz]);
+            gap.is_finite() && gap.lo > reach
+        })
+    }
+
     /// The entire native boundary clears a foreign analytic surface's local band.
     /// Ellipse radial distances use bounded first and second harmonics of its angle.
     /// Other geometry gives no proof unless a plane separates its positive control hull.
@@ -377,6 +407,42 @@ mod tests {
     #[allow(clippy::cast_precision_loss)]
     fn fraction(state: u64) -> f64 {
         (state >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    #[test]
+    fn a_rail_inside_its_rim_is_beyond_every_reach_under_the_gap() {
+        let k = Kernel::default();
+        let rim = |rx: f64, ry: f64| {
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let opts = crate::curve::ellipse::EllipseOptions::default();
+            let at = Point3::new(5.0, -7.0, 2.0);
+            Curve::from(Ellipse::new(&k, at, Vec3::X, Vec3::Y, whole, rx, ry, &opts).unwrap())
+        };
+        let hull = |r: f64| NativeSupport {
+            geometry: Geometry::Hull(
+                (0..400)
+                    .map(|i| {
+                        let t = f64::from(i) * std::f64::consts::TAU / 400.0;
+                        let (x, y) = (crate::math::det::cos(t), crate::math::det::sin(t));
+                        (Point3::new(5.0 + r * x, -7.0 + r * y, 2.0), 0.0)
+                    })
+                    .collect(),
+            ),
+            owner_zone: None,
+        };
+        let whole = Extent1d::from_min_max(0.0, 360.0);
+        let circle = rim(1800.0, 1800.0);
+        let circle = NativeSupport::curve(&circle, &whole).unwrap();
+        assert!(circle.beyond(&hull(1799.24), 1e-3));
+        assert!(hull(1799.24).beyond(&circle, 0.75));
+        assert!(!circle.beyond(&hull(1799.24), 0.77));
+        assert!(!circle.beyond(&hull(1800.76), 1e-3), "outside: no proof");
+        assert!(!circle.beyond(&hull(1799.24), f64::NAN));
+        // the narrow radius is the one that counts
+        let oval = rim(1800.0, 900.0);
+        let oval = NativeSupport::curve(&oval, &whole).unwrap();
+        assert!(!oval.beyond(&hull(1799.24), 1e-3));
+        assert!(oval.beyond(&hull(899.0), 0.9));
     }
 
     #[test]

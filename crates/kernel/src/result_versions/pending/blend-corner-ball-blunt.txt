@@ -1,0 +1,1 @@
+blend: a blunt corner's ball made from three arcs is revolved by the angle at its pole, so it holds the whole corner

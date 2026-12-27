@@ -19,11 +19,11 @@ use solidcore::geom::tol::{
 use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
-    brep_area_about, brep_area_about_prepared, brep_clearly_encloses_volume,
-    brep_clearly_encloses_volume_prepared, brep_mass_properties_estimated,
-    brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
-    face_centroid, face_centroid_prepared, face_centroids_prepared, region_material, AreaAbout,
-    EstimatedMassProperties, MassPropertyRequest, PropertyAttributes,
+    brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
+    brep_mass_properties_estimated_prepared, brep_volume_range, brep_volume_range_prepared,
+    edge_length, face_area, face_area_prepared, face_centroid, face_centroid_prepared,
+    face_centroids_prepared, region_material, AreaAbout, EstimatedMassProperties,
+    MassPropertyRequest, PropertyAttributes,
 };
 pub use solidcore::prism::measure::FaceRun;
 pub use solidcore::prism::measure::StraightBy;
@@ -69,6 +69,7 @@ impl Answer for Distance {}
 impl Answer for Extent3d {}
 impl Answer for [f64; 3] {}
 impl Answer for Vec<[f64; 3]> {}
+impl Answer for (Vec<[[f64; 3]; 3]>, f64) {}
 impl Answer for Vec<Option<f64>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
@@ -1181,18 +1182,69 @@ impl Body {
     }
 
     /// Whether the body surely encloses a positive volume, decided at a fraction of
-    /// [`Body::mass_properties`]' work ([`brep_clearly_encloses_volume`]) and leaving on the body
+    /// [`Body::mass_properties`]' work ([`Body::volume_range`]) and leaving on the body
     /// what that leaves. `false` says nothing (a thin shell, a body turned inside out, one with
     /// loose edges): [`Body::mass_properties`] then decides.
     ///
     /// # Errors
     /// [`Error::UnsureRegion`] for a region the kernel is unsure is material; the kernel's error.
     pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        Ok(self.volume_range()?.is_some_and(|[least, _]| least > 0.0))
+    }
+
+    /// Whether the check refuses the body for an edge's tolerance, whatever else it finds
+    /// (`topology::brep::validation::edge_tolerance_too_wide`): read from the tolerances alone.
+    ///
+    /// # Errors
+    /// The kernel's error.
+    pub fn edge_too_loose(&self) -> Result<bool> {
+        read_body("edge_too_loose", self, |_, b| {
+            solidcore::topology::brep::validation::edge_tolerance_too_wide(b)
+        })
+    }
+
+    /// Whether an edge the check refuses the body for ([`Body::edge_too_loose`]) is one it already
+    /// refuses `input` for, where it was: the same ends and middle, within the body's tolerance.
+    /// A blend of `input` that gave this body left that edge alone, and so does any other right
+    /// result of the same blend, whose check then refuses it too.
+    ///
+    /// # Errors
+    /// The kernel's error.
+    pub fn keeps_a_loose_edge_of(&self, input: &Body) -> Result<bool> {
+        let (loose, tolerance) = self.loose_edges()?;
+        if loose.is_empty() {
+            return Ok(false);
+        }
+        let (before, _) = input.loose_edges()?;
+        Ok(loose.iter().any(|e| {
+            before
+                .iter()
+                .any(|was| solidcore::topology::brep::validation::same_places(e, was, tolerance))
+        }))
+    }
+
+    /// The start, middle and end of each edge the check refuses for its tolerance, and the body's
+    /// tolerance.
+    fn loose_edges(&self) -> Result<(Vec<[[f64; 3]; 3]>, f64)> {
+        read_body("loose_edges", self, |k, b| {
+            let places = solidcore::topology::brep::validation::places_too_wide(k, b)?;
+            Ok((places, b.tolerance()))
+        })
+    }
+
+    /// The volume the body encloses to a hundredth of its box either way, least and greatest
+    /// ([`brep_volume_range`]), at the same fraction of [`Body::mass_properties`]' work as
+    /// [`Body::clearly_encloses_volume`]. `None` for a body far from the origin. **Estimated, not
+    /// proved** ([`MassPropertiesEstimate`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::clearly_encloses_volume`].
+    pub fn volume_range(&self) -> Result<Option<[f64; 2]>> {
         read_else_make(
-            "clearly_encloses_volume",
+            "volume_range",
             self,
-            |k, b| brep_clearly_encloses_volume_prepared(k, b),
-            |k, b| brep_clearly_encloses_volume(k, b),
+            |k, b| brep_volume_range_prepared(k, b),
+            |k, b| brep_volume_range(k, b),
         )?
     }
 

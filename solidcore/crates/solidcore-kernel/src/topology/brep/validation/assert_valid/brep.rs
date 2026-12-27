@@ -126,8 +126,13 @@ pub(super) fn brep(
     }
 
     // Check that the infinite region is actually the correct one.
-    let query = BrepQuery::of_brep(b);
-    let found = crate::error::ignored(p9::find_infinite_region(k, b, &query, None, None))?;
+    // (not upstream: the ray fired ahead found it to be, [`super::parts`])
+    let found = if cx.given.region() {
+        Some(b.infinite_region())
+    } else {
+        let query = BrepQuery::of_brep(b);
+        crate::error::ignored(p9::find_infinite_region_near(k, b, &query))?
+    };
     rtn &= found.is_some();
     let found = found.flatten();
     let ok = !cx.rep.need(0) || found == b.infinite_region();
@@ -261,9 +266,11 @@ pub(super) fn brep(
 /// edge use and its mate are checked once. Returns false for an end without vertex
 /// (upstream's `SM_ERR`), true otherwise.
 fn tolerances(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
+    crate::profile::profile_scope!(k, "check::tolerances");
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
+    let given = cx.given;
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps, Some(given))
     })
     .map(|(ok, _)| ok)
 }
@@ -283,7 +290,7 @@ pub(super) fn edge_tolerances(
     let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps, None)
     })
     .map(|(ok, _)| ok)
 }
@@ -322,9 +329,11 @@ pub(super) fn validate_and_update(
     // built during the pass raises no tolerance; here the pass's argument holds the raise on
     // the kernel for the pass instead, and the B-rep it checks is not written.
     if validate_only {
-        k.with_held_trim_raise(|k| validate_and_update_body(k, b, rep, true, None, None, None))
+        k.with_held_trim_raise(|k| {
+            validate_and_update_body(k, b, rep, true, None, None, None, None)
+        })
     } else {
-        validate_and_update_body(k, b, rep, false, None, None, None)
+        validate_and_update_body(k, b, rep, false, None, None, None, None)
     }
 }
 
@@ -343,7 +352,7 @@ pub(super) fn validate_and_update_remembering(
     rep: &mut Rep<'_>,
     salt: crate::geom::content::ContentId,
 ) -> Result<(bool, ToleranceGaps)> {
-    validate_and_update_body(k, b, rep, false, Some(salt), None, None)
+    validate_and_update_body(k, b, rep, false, Some(salt), None, None, None)
 }
 
 use super::super::pointers::{edge_tube_reaches, vertex_ball_reaches, GROWTH_PAST_RATIO};
@@ -462,10 +471,10 @@ pub(super) fn try_certify_vertex_face_gap(
             .or_insert(upper);
         return Ok(Some(upper));
     }
-    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
-        return Ok(None);
-    };
-    if bound > limit {
+    let bound = crate::heal::gap::certified_net_bound(k, surface);
+    // (a blend with no proved net is bounded by its own point at the trim's end)
+    let unproved = bound.is_none() && matches!(surface.kind(), SurfaceKind::ProceduralBlend(_));
+    if !unproved && bound.is_none_or(|bound| bound > limit) {
         return Ok(None);
     }
     let v_pt = b.vertex(v)?.point;
@@ -490,9 +499,13 @@ pub(super) fn try_certify_vertex_face_gap(
             }
         }
     }
-    let Some(upper) =
-        crate::heal::gap::certified_pt_srf_upper_bound(k, surface, v_pt, &witnesses, bound, limit)?
-    else {
+    let upper = match bound {
+        Some(bound) => crate::heal::gap::certified_pt_srf_upper_bound(
+            k, surface, v_pt, &witnesses, bound, limit,
+        )?,
+        None => crate::heal::gap::blend_pt_upper_bound(k, surface, v_pt, &witnesses, limit)?,
+    };
+    let Some(upper) = upper else {
         return Ok(None);
     };
     net_gaps
@@ -654,9 +667,15 @@ fn try_certify_plane_edge_face_gap(
 /// Net-accelerated sampled upper bound for an edge-face gap check against `limit`: bounds
 /// planar faces via exact affine/convex-hull plane projection or bounds each of the 20
 /// sample parameters of `GapFunction::crv_srf` via a procedural face's certified B-spline
-/// net `N` (`|C(u_i) - N(uv_i)| + bound <= limit`) without evaluating exact `S`.
+/// net `N` (`|C(u_i) - N(uv_i)| + bound <= limit`) without evaluating exact `S`. A face with no
+/// such net is bounded as its gap is measured ([`eu1::max_edge_face_gap`]), the cheapest first: a
+/// round's whole rail by its net's row ([`eu1::blend_rail_gap`], no solve), a gap sampled before
+/// by that sample (`None` here), any other edge of a round by the round's points along its trim
+/// curve. No other face is bounded so: its samples cost no solve, and a sample can say more than
+/// that bound (on a ball's patch 5e-5 wide it is taken from the side across, and the blend then
+/// answers otherwise than before).
 ///
-/// For procedural faces this is a sampled measurement matching `max_edge_face_gap`'s sample
+/// For curved faces this is a sampled measurement matching `max_edge_face_gap`'s sample
 /// set, NOT a full-span edge-to-face certificate (`docs/validity-and-tolerances.md` §10).
 pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     k: &Kernel,
@@ -707,12 +726,7 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
         }
         return Ok(Some(upper));
     }
-    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
-        return Ok(None);
-    };
-    if bound > limit {
-        return Ok(None);
-    }
+    let bound = crate::heal::gap::certified_net_bound(k, surface).filter(|&bound| bound <= limit);
     let edge = b.edge(e)?;
     let interval = edge.interval;
     if interval.min() == interval.max() {
@@ -730,7 +744,22 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     };
     let xsect_tol = tol::context_xsect_tol_3d(k, None, tol::SmallTopoType::NormalSize);
     let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
-    let Some(upper) = gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)? else {
+    let upper = if let Some(bound) = bound {
+        gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)?
+    } else {
+        let rail = crate::error::ignored(eu1::blend_rail_gap(k, b, eu))?.flatten();
+        match (rail.filter(|rail| rail.gap_3d <= limit), uv_trim) {
+            (Some(rail), _) => Some(rail.gap_3d),
+            (None, Some(trim))
+                if matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+                    && !gap_sampled_before(k, b, e, f)? =>
+            {
+                gf.sampled_crv_srf_upper_bound_at_trim(k, trim, limit)?
+            }
+            (None, _) => None,
+        }
+    };
+    let Some(upper) = upper else {
         return Ok(None);
     };
     net_gaps
@@ -748,6 +777,21 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     Ok(Some(upper))
 }
 
+/// Whether the kernel's memo holds the largest-gap sample of edge `e` on face `f`, which
+/// [`eu1::max_edge_face_gap`] then takes with one evaluation.
+///
+/// # Errors
+/// Those of the key's lookups.
+fn gap_sampled_before(k: &Kernel, b: &Brep, e: EdgeId, f: crate::topology::FaceId) -> Result<bool> {
+    let key = crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?;
+    Ok(key.is_some_and(|key| {
+        let memo = k.caches.fit_gap_memo.lock();
+        memo.unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample(key)
+            .is_some()
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_and_update_body(
     k: &mut Kernel,
@@ -757,6 +801,7 @@ fn validate_and_update_body(
     memo: Option<crate::geom::content::ContentId>,
     only: Option<&BTreeSet<EdgeId>>,
     mut net_gaps: Option<&mut super::NetGapCache>,
+    settled: Option<&super::Settled>,
 ) -> Result<(bool, ToleranceGaps)> {
     // init outputs
     let mut out = ToleranceGaps::default();
@@ -842,6 +887,13 @@ fn validate_and_update_body(
             // ([`crate::geom::check_memo`]); only a check reads the memo
             if crate::geom::check_memo::face_tolerances_clean(k, f) {
                 continue;
+            }
+            // not upstream: nor has a use of an edge whose uses passed it ahead of the check
+            // ([`super::parts`])
+            if let Some(settled) = settled {
+                if eu1::edge(b, eu)?.is_some_and(|e| settled.edge_gaps(e)) {
+                    continue;
+                }
             }
             // not upstream: an edge use pair the update found clean on a body before
             // ([`validate_and_update_remembering`])
@@ -1287,18 +1339,22 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
     }
     for f in faces {
         k.check_cancelled(OP)?;
+        crate::profile::profile_scope!(k, "check::face");
         rtn &= face::face(k, b, cx, f)?;
     }
     for l in face_loops {
         k.check_cancelled(OP)?;
+        crate::profile::profile_scope!(k, "check::loop");
         rtn &= loops::loop_(k, b, cx, l)?;
     }
     for e in edges {
         k.check_cancelled(OP)?;
+        crate::profile::profile_scope!(k, "check::edge");
         rtn &= edge::edge(k, b, cx, e)?;
     }
     for v in vertices {
         k.check_cancelled(OP)?;
+        crate::profile::profile_scope!(k, "check::vertex");
         rtn &= vertex::vertex(k, b, cx, v)?;
     }
     Ok(rtn)

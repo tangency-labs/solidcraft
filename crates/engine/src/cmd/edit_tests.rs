@@ -543,6 +543,7 @@ fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
 #[test]
 fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"}));
     let before = (*s.doc).clone();
@@ -573,6 +574,7 @@ fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
 #[test]
 fn a_fillet_redefined_behind_the_marker_is_checked_at_its_place() {
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"}));
     run(&mut s, "timeline.roll_to", json!({"position": 1}));

@@ -766,27 +766,12 @@ pub(super) fn separate_square_runs(
                 _ => return Ok(Ok(None)),
             }
         }
-        let mut ends = Vec::with_capacity(picked.len());
         for &e in &picked {
             if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
                 return Ok(Ok(None));
             }
-            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
         }
-        let mut run: Vec<usize> = (0..picked.len()).collect();
-        for (i, at) in ends.iter().enumerate() {
-            for (j, other) in ends.iter().enumerate().skip(i + 1) {
-                if !at.iter().flatten().any(|v| other.contains(&Some(*v))) {
-                    continue;
-                }
-                if let (Some(&a), Some(&c)) = (run.get(i), run.get(j)) {
-                    let (first, second) = (a.min(c), a.max(c));
-                    for r in run.iter_mut().filter(|r| **r == second) {
-                        *r = first;
-                    }
-                }
-            }
-        }
+        let run = runs_of(b, &picked)?;
         if run.iter().all(|&r| r == 0) {
             return Ok(Ok(None));
         }
@@ -795,6 +780,32 @@ pub(super) fn separate_square_runs(
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
     })?
+}
+
+/// Which run of joined edges each of `picked` is in, as the place of the run's first.
+///
+/// # Errors
+/// Those of reading the edges' vertices.
+pub(super) fn runs_of(b: &solidcore::Brep, picked: &[EdgeId]) -> solidcore::Result<Vec<usize>> {
+    let mut ends = Vec::with_capacity(picked.len());
+    for &e in picked {
+        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    }
+    let mut run: Vec<usize> = (0..picked.len()).collect();
+    for (i, at) in ends.iter().enumerate() {
+        for (j, other) in ends.iter().enumerate().skip(i + 1) {
+            if !at.iter().flatten().any(|v| other.contains(&Some(*v))) {
+                continue;
+            }
+            if let (Some(&a), Some(&c)) = (run.get(i), run.get(j)) {
+                let (first, second) = (a.min(c), a.max(c));
+                for r in run.iter_mut().filter(|r| **r == second) {
+                    *r = first;
+                }
+            }
+        }
+    }
+    Ok(run)
 }
 
 // whether the tests force the build with the columns of feet that close no loop to fail, to

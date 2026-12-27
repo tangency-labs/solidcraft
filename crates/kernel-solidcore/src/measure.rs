@@ -121,7 +121,7 @@ fn integrate(b: &Body) -> Result<(crate::body::MassKept, std::sync::Arc<solidcra
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
-    Ok((crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia }, form))
+    Ok((crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia, rough: None }, form))
 }
 
 /// The inertia tensor of `b` about its centre of mass at unit density (mm⁵; world axes, row by

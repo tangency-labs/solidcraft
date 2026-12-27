@@ -112,7 +112,7 @@ impl StepState {
             .features
             .iter()
             .filter_map(|f| {
-                let error = s.model.result(f.id)?.error.clone()?;
+                let error = s.failure_text(f.id)?;
                 Some((f.id, Failing { name: f.name.clone(), error }))
             })
             .collect();

@@ -384,6 +384,15 @@ pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
 }
 
+/// The edges that are seams ([`seam_flags`]) among those with an end where one of `edges` ends.
+pub(crate) fn seams_at(b: &Body, edges: &[usize]) -> Vec<usize> {
+    let faces = Faces::of(b, surface_tol(b));
+    let ends: HashSet<u32> = edges.iter().filter_map(|&e| faces.edge_vertices(e)).flatten().collect();
+    (0..faces.edge_count())
+        .filter(|&e| faces.edge_vertices(e).is_some_and(|vs| vs.iter().any(|v| ends.contains(v))) && is_seam(&faces, e, &faces.edge_faces(e)))
+        .collect()
+}
+
 /// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
 /// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
 /// that crosses the cylinder's own periodic seam. Reads exact geometry only.

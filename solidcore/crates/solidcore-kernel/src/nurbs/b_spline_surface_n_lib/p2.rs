@@ -120,6 +120,7 @@ use crate::nurbs::srf_adv::p5::{
 };
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p1::extract_patch;
+use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::Surface as SmSurface;
 
 use super::p1::{
@@ -768,7 +769,9 @@ impl BSplineSurface {
     /// `uv_curves` within `tangency_tol_radians` (one degenerate curve without surface
     /// gives a triangular patch). More curves give an n-sided patch
     /// ([`BSplineSurface::create_n_sided_patch`]) matching the neighbours' cross
-    /// tangents.
+    /// tangents. Not upstream: where one of those patches folds, they are made once more with
+    /// the tangents of the two curves that meet at each corner, not a mean that slants between
+    /// them.
     ///
     /// # Errors
     ///
@@ -1004,15 +1007,27 @@ impl BSplineSurface {
             );
         }
 
-        corner_blend_n(
-            k,
-            boundaries,
-            uv_crvs,
-            curve_orients,
-            surfaces,
-            approx_tol,
-            tangency_tol_radians,
-        )
+        let blend = |along_sides| {
+            corner_blend_n(
+                k,
+                boundaries.clone(),
+                uv_crvs.clone(),
+                curve_orients,
+                surfaces,
+                approx_tol,
+                tangency_tol_radians,
+                along_sides,
+            )
+        };
+        let patches = blend(false)?;
+        // Not upstream: a folded patch fails the body's check. Only then the other directions, so
+        // that every corner that builds keeps its patches.
+        for patch in &patches {
+            if fails_net_fold_test(k, &SmSurface::from(patch.clone()))? {
+                return blend(true);
+            }
+        }
+        Ok(patches)
     }
 
     // ---- CreateSkinnedSurface -------------------------------------------------------
@@ -4041,7 +4056,9 @@ fn grade_corner_spans(surface: &mut BSplineSurface, face_sides: u32, grade: u32)
 
 // ---- CreateCornerBlend: n curves --------------------------------------------------------
 
-/// The n-sided branch of `CreateCornerBlend`.
+/// The n-sided branch of `CreateCornerBlend`. With `along_sides` (not upstream) the patches leave
+/// each corner along the boundaries that meet there.
+#[allow(clippy::too_many_arguments)]
 fn corner_blend_n(
     k: &crate::kernel::Kernel,
     mut boundaries: Vec<BSplineCurve>,
@@ -4050,6 +4067,7 @@ fn corner_blend_n(
     surfaces: &[Option<&SmSurface>],
     approx_tol: f64,
     tangency_tol_radians: f64,
+    along_sides: bool,
 ) -> Result<Vec<BSplineSurface>> {
     const OP: &str = OP_CORNER;
     let missing = || SolidError::invalid_input(OP, "missing UV curve or surface");
@@ -4074,6 +4092,12 @@ fn corner_blend_n(
     // Now Create CrossTangent Curves
     let cnt = boundaries.len();
     let mut tan_curves: Vec<BSplineCurve> = Vec::with_capacity(cnt);
+    // of every boundary, at its start and end: upstream's tangent field ends, the tangents of the
+    // boundaries before and after it, its UV points
+    let mut field_ends: Vec<([Vec3; 2], [Vec3; 2], [Point2; 2])> = Vec::with_capacity(cnt);
+    // at the same places, how far the neighbour points out of this boundary (a sine, all of one
+    // sign where the corners all turn one way)
+    let mut turns: Vec<f64> = Vec::with_capacity(2 * cnt);
     for ii in 0..cnt {
         let prev_i = if ii == 0 { cnt - 1 } else { ii - 1 };
         let next_i = if ii == cnt - 1 { 0 } else { ii + 1 };
@@ -4220,6 +4244,42 @@ fn corner_blend_n(
         // get the desired tangentField endTangent vecs
         let start_tf = (prev_end_cross_tang + curr_start_cross_tang) / 2.0;
         let end_tf = (curr_end_cross_tang + next_start_cross_tang) / 2.0;
+        let (prev_tan, next_tan) = (pv1(&prev_end_pv), pv1(&next_start_pv));
+        turns.push(prev_tan.dot(curr_start_cross_tang) / prev_tan.length());
+        turns.push(-next_tan.dot(curr_end_cross_tang) / next_tan.length());
+        field_ends.push((
+            [start_tf, end_tf],
+            [prev_tan, next_tan],
+            [curr_start_uv, curr_end_uv],
+        ));
+    }
+
+    // Not upstream: the patch's derivative across a boundary is, at the boundary's ends, the
+    // tangent of the boundary it meets there (the Coons patches interpolate both). Upstream's
+    // mean of the two cross tangents slants across the corner, 45 degrees off at a right angle;
+    // beside a short side the patch then turns back on itself and leaves its neighbours' tangent
+    // planes. The mean stays where the caller does not ask for it (`along_sides`), and where the
+    // corners do not all turn one way: there a neighbour's tangent need not point across the
+    // boundary.
+    let outward = [1.0, -1.0]
+        .into_iter()
+        .filter(|_| along_sides)
+        .find(|s| turns.iter().all(|t| t * s > tangency_tol_radians));
+    for (ii, (mean, [prev_tan, next_tan], [start_uv, end_uv])) in field_ends.into_iter().enumerate()
+    {
+        let curr = boundaries.get(ii).ok_or_else(oob)?;
+        let curr_uv = uv_crvs
+            .get(ii)
+            .and_then(Option::as_ref)
+            .ok_or_else(missing)?;
+        let curr_srf = at(surfaces, ii, OP)?.ok_or_else(missing)?;
+        let [start_tf, end_tf] = match outward {
+            Some(s) => [
+                evaluate_normal_section(k, curr_srf, start_uv, prev_tan * s)?,
+                evaluate_normal_section(k, curr_srf, end_uv, next_tan * -s)?,
+            ],
+            None => mean,
+        };
 
         // use pCurr knot vector and build a curve approximation to the tangent field
         let knots = unique_knots(curr);

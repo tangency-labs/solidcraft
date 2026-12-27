@@ -1,0 +1,1 @@
+blend: a blend with a rail longer than one vertex's tolerance that the stitch squeezed into a vertex builds, instead of being refused for an edge that matches none

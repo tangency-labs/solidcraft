@@ -356,6 +356,8 @@ pub fn between_a_bore_and_a_ball(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
 /// whose centre lies `r` inside the ball's face and `r` outside the bore's. The two offsets part where
 /// `off + bore + r = ball - r`, and with `tan(w / 2) = sqrt((1 - q) / (1 + q))` that is
 /// `d = ball sqrt(1 - q^2) / 2`: a quarter of the wall left between the bore's two rims there.
+/// That is the limit of a chamfer kept on one offset. One that holds its setbacks at every station
+/// goes past it: its ball shrinks as its feet near the other rim's, and the two never meet.
 ///
 /// An estimate, for where a search for the largest size starts
 /// ([`crate::blend::fit_search::largest_that_fits_near`]): the chamfer's section turns along the rim,

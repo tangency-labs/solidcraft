@@ -2046,6 +2046,33 @@ pub fn create_uv_trim_curves_notified(
     result
 }
 
+/// (not upstream) The missing UV trim of the one edge use `eu` of face `f`, made as
+/// [`create_uv_trim_curves`] makes it: the face's surface has no owner meanwhile, so the kernel
+/// keeps the drop under the same key (`topology::edgeuse::p3::UvDropMemo`).
+///
+/// # Errors
+///
+/// Those of [`eu3::get_or_create_uv_trim_curve`] and of the face lookups.
+pub(crate) fn create_uv_trim_curve_of_use(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    eu: EdgeuseId,
+) -> Result<()> {
+    let rescue = face2::RescueSurfaceOwner::new(surface_of(b, f)?);
+    if let Some(s) = b.face_mut(f)?.surface.as_mut() {
+        s.set_owner(None);
+    }
+    b.begin_surface_owner_cleared(f);
+    let made = get_or_create_uv_trim_curve(k, b, eu, true);
+    b.end_surface_owner_cleared(f);
+    if let Some(s) = b.face_mut(f)?.surface.as_mut() {
+        rescue.restore(s);
+    }
+    b.sync_face_surface_tolerance(f)?;
+    made?.0
+}
+
 /// The face and surface values `CreateUVTrimCurves` reads before it clears the surface
 /// owner.
 struct PreRescue {

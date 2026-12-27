@@ -210,6 +210,161 @@ struct NewCurve {
     cross: bool,
 }
 
+/// Not the fork's: the regular marcher's curve that already is the tangential curve through the
+/// contact `p`, whose contact goes on in `dirs` (one direction or two): of tangential type, `p`
+/// on it and `dirs` along it, the surfaces touching at 17 stations over its length, and whole,
+/// closed or ending at both ends where the tracer would (on a domain's boundary, heading out). A
+/// curve traced from `p` would run along it from end to end and be dropped as covered by it.
+/// A round's rail on its support is such a curve. `None` where one of these does not hold.
+///
+/// # Errors
+///
+/// [`crate::SolidError::Unported`] and [`crate::SolidError::Cancelled`] from the evaluations and
+/// the drop.
+#[allow(clippy::too_many_arguments)] // the pass's state
+fn marched_whole(
+    k: &Kernel,
+    tr: &TangentTracer<'_>,
+    out: &TsectCurves,
+    count: usize,
+    p: &TcPt,
+    dirs: &[Vec3],
+    tol: f64,
+    size: f64,
+) -> Result<Option<usize>> {
+    const STATIONS: u32 = 16;
+    for ii in 0..count {
+        let (Some(c), Some(uv1), Some(uv2), Some(TsectCurveType::Tangent)) = (
+            out.curves_3d.get(ii),
+            out.uv_curves[0].get(ii),
+            out.uv_curves[1].get(ii),
+            out.curve_types.get(ii),
+        ) else {
+            continue;
+        };
+        let ivl = c.natural_interval();
+        let dropped = match c.drop_point(
+            k,
+            &ivl,
+            p.p,
+            None,
+            tol * 10.0,
+            None,
+            SolverOperation::Minimize,
+        ) {
+            Ok(d) if d.success && d.distance <= node_reach(tol, size) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => continue,
+        };
+        // its direction at the contact and at its ends (none for a degenerate curve)
+        let direction = |t: f64| -> Result<Option<Vec3>> {
+            let d = ignored(c.evaluate(k, t, 1, true, false))?;
+            Ok(d.and_then(|d| d.get(1).copied())
+                .filter(|d| len(*d) > EFF_ZERO)
+                .map(unit))
+        };
+        let (Some(here), Some(from), Some(to)) = (
+            direction(dropped.parameter)?,
+            direction(ivl.min())?,
+            direction(ivl.max())?,
+        ) else {
+            continue;
+        };
+        let cos30 = det::cos(deg2rad(30.0));
+        if !dirs.iter().all(|d| d.dot(here).abs() > cos30) {
+            continue;
+        }
+
+        // the surfaces touch along it
+        let (i1, i2) = (uv1.natural_interval(), uv2.natural_interval());
+        let mut stations: Vec<TcPt> = Vec::new();
+        for j in 0..=STATIONS {
+            let f = f64::from(j) / f64::from(STATIONS);
+            let (Some(a), Some(b)) = (
+                curve_point(k, uv1, i1.evaluate(f))?,
+                curve_point(k, uv2, i2.evaluate(f))?,
+            ) else {
+                break;
+            };
+            let (Some(e1), Some(e2)) = (tr.eval(k, 0, a.x, a.y)?, tr.eval(k, 1, b.x, b.y)?) else {
+                break;
+            };
+            let (gap, sin) = (len(e1.p - e2.p), len(e1.n.cross(e2.n)));
+            if !(gap <= 10.0 * tol && sin <= det::sin(deg2rad(0.5))) {
+                break;
+            }
+            stations.push(TcPt {
+                x: [a.x, a.y, b.x, b.y],
+                p: (e1.p + e2.p) * 0.5,
+                n: e1.n,
+                n2: e2.n,
+                gap,
+                ang: det::asin(sin),
+            });
+        }
+        let (Some(first), Some(last)) = (stations.first(), stations.last()) else {
+            continue;
+        };
+        if stations.len() != STATIONS as usize + 1 {
+            continue;
+        }
+
+        // whole: closed, or ending where the tracer ends; and going on from the contact both
+        // ways, or from the end the contact lies at
+        let closed = len(first.p - last.p) < 10.0 * tol;
+        if !(closed || tr.ends_at(k, first, from * -1.0)? && tr.ends_at(k, last, to)?) {
+            continue;
+        }
+        let runs = match dirs {
+            [a, b] => a.dot(*b) < 0.0,
+            [a] => {
+                let reach = 3e-3 * size;
+                !closed
+                    && ((len(p.p - first.p) <= reach && a.dot(here) > 0.0)
+                        || (len(p.p - last.p) <= reach && a.dot(here) < 0.0))
+            }
+            _ => false,
+        };
+        if runs {
+            return Ok(Some(ii));
+        }
+    }
+    Ok(None)
+}
+
+/// The tangential curve through the contact `p`, which goes on in `dirs` (one direction or two):
+/// marched both ways to its ends; `None` for one of fewer than three points.
+///
+/// # Errors
+///
+/// Those of [`TangentTracer::march`].
+fn trace_through(
+    k: &Kernel,
+    tr: &TangentTracer<'_>,
+    p: TcPt,
+    dirs: &[Vec3],
+) -> Result<Option<NewCurve>> {
+    let Some(&d0) = dirs.first() else {
+        return Ok(None);
+    };
+    let mut fwd = Vec::new();
+    let mut bwd = Vec::new();
+    let closed = tr.march(k, &p, d0, &p, &mut fwd, None)?;
+    if !closed {
+        let t1 = dirs.get(1).copied().unwrap_or(d0 * -1.0);
+        tr.march(k, &p, t1, &p, &mut bwd, None)?;
+    }
+    let mut all: Vec<TcPt> = bwd.into_iter().rev().collect();
+    all.push(p);
+    all.extend(fwd);
+    Ok((all.len() >= 3).then_some(NewCurve {
+        pts: all,
+        closed,
+        sign: tr.sign,
+        cross: false,
+    }))
+}
+
 /// `FindTangentCurves`: finds and traces the tangential intersection curves and the
 /// crossing branches through contact points, and appends them to `out` through
 /// [`SurfaceIntersector::flush_curve`], replacing the curves and points the regular
@@ -311,6 +466,18 @@ pub(crate) fn find_tangent_curves(
     let probe_r = 2e-3 * size;
     let mut contacts: Vec<Vec3> = Vec::new(); // contact points already classified
     let near_tol = node_reach(tol, size);
+    // not the fork's: the marcher's curves found to be the tangential curve of a seed, and those
+    // seeds' contacts, traced only where the pass finds anything else to compare them with
+    let mut marched: Vec<usize> = Vec::new();
+    let mut untraced: Vec<(TcPt, Vec<Vec3>, f64)> = Vec::new();
+    let on_marched = |out: &TsectCurves, marched: &[usize], x: Vec3| -> Result<bool> {
+        for c in marched.iter().filter_map(|&ii| out.curves_3d.get(ii)) {
+            if drop_distance(k, c, x, tol * 10.0)?.is_some_and(|d| d <= near_tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     for seed in &seeds {
         k.check_cancelled(OP)?;
         let mut x = [seed[0].x, seed[0].y, seed[1].x, seed[1].y];
@@ -333,6 +500,7 @@ pub(crate) fn find_tangent_curves(
         if new_curves
             .iter()
             .any(|c| tc_near_poly(mid, &c.pts, near_tol))
+            || on_marched(&*out, &marched, mid)?
         {
             continue;
         }
@@ -390,30 +558,14 @@ pub(crate) fn find_tangent_curves(
             continue;
         }
 
-        let (Some(&d0), Some(&d1)) = (dirs.first(), dirs.get(1).or_else(|| dirs.first())) else {
-            continue;
-        };
         if num_dirs <= 2 {
             // one curve through p (or ending at p on a boundary)
-            let mut fwd = Vec::new();
-            let mut bwd = Vec::new();
-            let closed = tr.march(k, &p, d0, &p, &mut fwd, None)?;
-            if !closed {
-                let t1 = if num_dirs == 2 { d1 } else { d0 * -1.0 };
-                tr.march(k, &p, t1, &p, &mut bwd, None)?;
-            }
-            let mut all: Vec<TcPt> = bwd.into_iter().rev().collect();
-            all.push(p);
-            all.extend(fwd);
-            if all.len() < 3 {
+            if let Some(ii) = marched_whole(k, &tr, out, num_orig_curves, &p, &dirs, tol, size)? {
+                marched.push(ii);
+                untraced.push((p, dirs, tr.sign));
                 continue;
             }
-            new_curves.push(NewCurve {
-                pts: all,
-                closed,
-                sign: tr.sign,
-                cross: false,
-            });
+            new_curves.extend(trace_through(k, &tr, p, &dirs)?);
         } else {
             // a node of several tangential branches: trace each branch from it
             for &dir in &dirs {
@@ -431,6 +583,21 @@ pub(crate) fn find_tangent_curves(
                     cross: false,
                 });
             }
+        }
+    }
+
+    // the curves traced and the branches of the nodes are compared with every tangential curve
+    if !(nodes.is_empty() && new_curves.is_empty()) {
+        for (p, dirs, sign) in untraced {
+            k.check_cancelled(OP)?;
+            if new_curves
+                .iter()
+                .any(|c| tc_near_poly(p.p, &c.pts, near_tol))
+            {
+                continue;
+            }
+            tr.sign = sign;
+            new_curves.extend(trace_through(k, &tr, p, &dirs)?);
         }
     }
 
@@ -952,6 +1119,49 @@ mod tests {
         }
         // a seed, the march steps both ways and the refinement passes
         assert!(polls > 10, "{polls}");
+    }
+
+    /// Where the regular marcher already has the whole line along which the parabolic cylinder
+    /// touches the plane, the pass keeps that curve and traces nothing; where it has only half of
+    /// it, the pass replaces it by the whole line.
+    #[test]
+    fn a_tangent_curve_marched_whole_is_not_traced_again() {
+        use crate::curve::line::Line;
+        let k = Kernel::default();
+        let (a, b) = (parabolic_cylinder(), bilinear([0.0; 4]));
+        let doms = [
+            a.natural_uv_domain_with_nurb(&k).unwrap(),
+            b.natural_uv_domain_with_nurb(&k).unwrap(),
+        ];
+        let line = |dim: u64, p: Vec3, q: Vec3| {
+            Curve::from(Line::create_line_segment(dim, p, q, None).unwrap())
+        };
+        for (end, traced) in [(1.0, false), (0.5, true)] {
+            let mut si = SurfaceIntersector::new(&k, &a, &doms[0], &b, &doms[1], false).unwrap();
+            si.this_approx_tol_3d = 1e-6;
+            let uv = || line(2, Vec3::new(0.5, 0.0, 0.0), Vec3::new(0.5, end, 0.0));
+            let found = line(
+                3,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::new(0.0, 2.0 * end - 1.0, 0.0),
+            );
+            let mut out = TsectCurves {
+                curves_3d: vec![found],
+                uv_curves: [vec![uv()], vec![uv()]],
+                curve_types: vec![TsectCurveType::Tangent],
+                deviations: vec![0.0],
+            };
+            let points = si.points.len();
+            let mid = Point2::new(0.5, 0.25);
+            let nodes = find_tangent_curves(&k, &mut si, 2.0, &[[mid, mid]], &mut out).unwrap();
+            assert!(nodes.is_empty());
+            assert_eq!(out.curve_types, [TsectCurveType::Tangent], "to {end}");
+            assert_eq!(si.points.len() > points, traced, "to {end}");
+            let ivl = out.curves_3d[0].natural_interval();
+            let [p, q] =
+                [ivl.min(), ivl.max()].map(|t| out.curves_3d[0].evaluate_point(&k, t).unwrap().y);
+            assert!((p - q).abs() > 2.0 - 1e-6, "to {end}: {p} {q}");
+        }
     }
 
     /// #18930: `z = xy + 1e-9` comes within `1e-9` of the plane `z = 0` at the origin,

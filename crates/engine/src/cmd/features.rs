@@ -252,7 +252,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused at once, not looking for the largest that fits: reduce finds it; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
@@ -3971,9 +3971,28 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
-    // Per body named by a `{body, index}` pick, its edges' midpoints, listed on its first such pick
-    // (where a failure to list them is still met) and kept for the rest.
-    let mut mids: std::collections::BTreeMap<&str, Vec<Vec3>> = std::collections::BTreeMap::new();
+    // Per body named by a `{body, index}` pick, a mesh body's edges' polylines, listed on its first
+    // such pick and kept for the rest. On a B-rep body only the picked edges are sampled, and
+    // measured along their curves for their middles.
+    let mut lines: std::collections::BTreeMap<&str, Option<Vec<Vec<Vec3>>>> = std::collections::BTreeMap::new();
+    // One edge's middle takes most of a millisecond: those of many picks are measured beside each
+    // other first (one that fails is met again in its turn).
+    let mut middles: std::collections::BTreeMap<(&str, u64), Vec3> = std::collections::BTreeMap::new();
+    if a.len() > 8 {
+        let wanted: Vec<(&str, u64)> = a
+            .iter()
+            .filter_map(|e| match edge_ref_form(e) {
+                Ok(EdgeRefForm::Index { body, index }) if st.body(body).is_some_and(|b| !b.body.is_mesh()) => Some((body, index)),
+                _ => None,
+            })
+            .collect();
+        let measured = solidcraft_kernel::map_on_threads(&wanted, 16, |&(body, index)| {
+            let b = &st.body(body)?.body;
+            let line = b.edge_polyline(index as usize, (b.size() * 2e-3).max(1e-3)).ok()??;
+            Some(b.edge_mid_on_line(index as usize, &line))
+        });
+        middles.extend(wanted.into_iter().zip(measured).filter_map(|(at, mid)| Some((at, mid.flatten()?))));
+    }
     // Each body's whole-edge table, read once for this command: a table a held body could not
     // finish is not kept on the body ([`solidcraft_doc::ModelBody::running_on`]), and up to 1000
     // picks would each work it out again (#30729 review). Not kept past the command, so a later
@@ -3985,16 +4004,25 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             EdgeRefForm::Index { body, index } => {
                 let idx = index as usize;
                 let b = st.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-                let listed = match mids.entry(body) {
+                let tol = (b.body.size() * 2e-3).max(1e-3);
+                let listed = match lines.entry(body) {
                     std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                     std::collections::btree_map::Entry::Vacant(v) => {
-                        let tol = (b.body.size() * 2e-3).max(1e-3);
                         #[cfg(test)]
                         fillet_connected_rounds_tests::EDGE_LISTS.with(|n| n.set(n.get() + 1));
-                        v.insert(b.body.edges(tol)?.into_iter().map(|edge| edge.mid).collect())
+                        v.insert(if b.body.is_mesh() { Some(b.body.edge_polylines(tol)?) } else { None })
                     }
                 };
-                let mid = *listed.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?;
+                let mid = match middles.get(&(body, index)) {
+                    Some(mid) => *mid,
+                    None => {
+                        let line = match listed {
+                            Some(all) => all.get(idx).cloned(),
+                            None => b.body.edge_polyline(idx, tol)?,
+                        };
+                        b.body.edge_mid_on_line(idx, &line.ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?)
+                    }
+                };
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
                     found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
                 }

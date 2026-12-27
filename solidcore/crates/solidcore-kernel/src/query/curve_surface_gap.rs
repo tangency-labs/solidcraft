@@ -1729,6 +1729,19 @@ impl PieceBound {
         self.with_slack <= at_most
             || (self.term <= at_most && self.slack > 0.0 && self.slack >= SLACK_KEPT * parent)
     }
+
+    /// Whether no cut of the piece can give a bound past `reached`, which the whole bound is at
+    /// least: the largest end value evaluated or bound of a closed piece so far. The gap inside
+    /// the piece, so each end value of its cuts, is at most `ends + with_slack`, and what a cut
+    /// adds to its own end values is at most what the piece adds: a term falls at least with the
+    /// length, a slack does not grow. So every piece cut from it is bounded by
+    /// `ends + 2 with_slack`. (That the enclosures over a part are within those over the whole
+    /// is what interval evaluation gives; a term falls to a half or less, which leaves room for
+    /// one that is not quite so.)
+    fn settled(&self, reached: f64) -> bool {
+        let added = Ivl::from(self.with_slack);
+        (Ivl::from(self.ends) + added + added).hi <= reached
+    }
 }
 
 /// The bound of one piece as `(end values, second-order term with the slack)`: the gap over
@@ -2608,6 +2621,11 @@ fn certified_gap_within(
 ///   budget stopped before (whatever the order the pieces were reached in) are set aside, and
 ///   cut on once the other pieces are done if `seen` is then above `enough`; if it is not,
 ///   the gap is not enclosed.
+///
+/// Without a budget, a piece no cut of which can raise the bound is not cut either
+/// ([`PieceBound::settled`]), and the bound is the same number, not only a bound: but for a
+/// bisection that would have run out of [`MAX_PIECES`], whose pieces left over were bounded as
+/// they stood and may now be reached, for a tighter bound.
 fn bisect(
     range: [f64; 2],
     first_pieces: usize,
@@ -2786,6 +2804,8 @@ fn bisect_core_with(
     let mut evaluated = 0_u64;
     // (the largest end value evaluated, with a budget: the bound is at least it)
     let mut seen = f64::NEG_INFINITY;
+    // (without one: what the bound is at least, [`PieceBound::settled`])
+    let mut reached = f64::NEG_INFINITY;
     // (the open pieces the budget stopped, in the order they were reached)
     let mut parked: Vec<(f64, f64, u32, f64)> = Vec::new();
     // (whether the end values of the pieces left were looked at, once the budget first stopped
@@ -2822,7 +2842,12 @@ fn bisect_core_with(
                         seen = seen.max(p.ends);
                     }
                     let (capped, out_of_pieces) = out_of(seen);
-                    let proved = budget.is_some() && bound <= seen;
+                    let proved = if budget.is_some() {
+                        bound <= seen
+                    } else {
+                        reached = reached.max(p.ends).max(worst);
+                        p.settled(reached)
+                    };
                     let closed = bound <= enough || proved || p.closes(parent, relative, floor);
                     // (an open piece the budget stopped is not bounded as it stands)
                     if !closed && capped && out_of_pieces {
@@ -11939,6 +11964,61 @@ mod tests {
         assert_eq!(leap_levels(1.0e9, 1.0), LEAP_LEVELS);
         // (end values past the cutoff: both stop at once)
         assert!(matches!(run(true, 0.5).0, BisectOutcome::ExceedsOver));
+    }
+
+    /// Without a budget the pieces that cannot raise the bound are left uncut, and the bound is
+    /// the one of every piece cut until it closes by itself, bit for bit: a gap that swings from
+    /// span to span, its largest swing first, last or in the middle, with and without a slack.
+    #[test]
+    fn a_piece_that_cannot_raise_the_bound_is_not_cut() {
+        for peak in [0.5, 7.5, 15.5] {
+            for slack in [0.0, 1.0e-9] {
+                let gap = |t: f64| {
+                    let swing = det::sin(16.0 * crate::math::PI * t);
+                    1.0e-6 * swing.abs() / (1.0 + 0.02 * (16.0 * t - peak).abs())
+                };
+                let piece = |a: f64, b: f64| {
+                    let h = b - a;
+                    let term = Ivl::from(4.0e-4 * h * h * (1.0 + h));
+                    PieceBound::with(gap(a).max(gap(b)), term, slack)
+                };
+                let (relative, floor) = (CLOSE_RELATIVE, 1.0e-10);
+                // each piece cut until it closes by itself
+                let (mut every, mut most) = (0, 0.0_f64);
+                let mut stack: Vec<(f64, f64, f64)> = (0..32)
+                    .map(|i| (f64::from(i) / 32.0, f64::from(i + 1) / 32.0, f64::INFINITY))
+                    .collect();
+                while let Some((a, b, parent)) = stack.pop() {
+                    every += 1;
+                    let p = piece(a, b).unwrap();
+                    if p.closes(parent, relative, floor) {
+                        most = most.max((Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi);
+                    } else {
+                        let m = 0.5 * (a + b);
+                        stack.extend([(a, m, p.slack), (m, b, p.slack)]);
+                    }
+                }
+                let mut cut = 0;
+                let bound = bisect(
+                    [0.0, 1.0],
+                    32,
+                    &[],
+                    relative,
+                    floor,
+                    [f64::NEG_INFINITY, f64::INFINITY],
+                    None,
+                    |a, b| {
+                        cut += 1;
+                        Ok(piece(a, b))
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let case = format!("peak {peak}, slack {slack:e}: {cut} of {every}");
+                assert_eq!(bound.to_bits(), most.to_bits(), "{case}");
+                assert!(2 * cut < every, "{case}");
+            }
+        }
     }
 
     #[test]

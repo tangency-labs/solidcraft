@@ -1433,6 +1433,11 @@ impl FaceClassifyIndex {
             vertices: FaceVertexIndex::of_loops(b, f, outer_only)?,
         })
     }
+
+    /// Whether the B-rep's faces, loops, edges and vertices are untouched since it was made.
+    pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.vertices.is_fresh(b)
+    }
 }
 
 /// [`point_classify`] with the face's `index`: the same classification, looking only at the vertices and edge uses near the point.
@@ -3555,7 +3560,8 @@ pub fn curve_on_classify_mut<O: ClassObject>(
 /// Not upstream: whether face `f` has a seam edge (an edge with the face on both sides,
 /// [`crate::topology::edge::face_on_both_sides`]); `None` where its edges cannot be read,
 /// so the vertices and edges test for themselves as before.
-pub(crate) fn face_has_seam(k: &Kernel, b: &Brep, f: FaceId) -> Option<bool> {
+#[must_use]
+pub fn face_has_seam(k: &Kernel, b: &Brep, f: FaceId) -> Option<bool> {
     let mut seam = false;
     for e in face_edges(b, f, false, None).ok()? {
         k.work_counters.add_seam_test();

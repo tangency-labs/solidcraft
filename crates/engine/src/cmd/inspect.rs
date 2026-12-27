@@ -967,7 +967,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             .take(end - start)
             .map(|(i, f)| {
                 let r = s.model.result(f.id);
-                let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
+                let (error, warning) = (r.filter(|r| r.error.is_some()).and_then(|r| s.failure_text(r.id)), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(|r| r.info_note(&s.doc));
                 let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
@@ -1108,6 +1108,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             offset: page_offset,
             truncated,
             sketches,
+            refused: s.blend_sizes.refused(),
             defects: geometry_defects(s),
             selection: serde_json::to_value(&s.selection).unwrap_or_default(),
             undo: s.undo.len(),

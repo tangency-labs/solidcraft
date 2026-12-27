@@ -55,11 +55,16 @@
 //!   itself is the other candidate. At the correspondence also `psi <= max(F / (2 |r|), 0)`
 //!   (for `F >= 0`, `|x - c| >= |r|`), as a quotient of polynomials where `r` is proved
 //!   positive.
-//! - A piece whose bound exceeds the tolerance is quartered (de Casteljau, with its error),
-//!   or halved in `u` where the radius comes within the bound of zero on it (the skin closes
-//!   to a point there), at most [`MAX_PIECES`] pieces per span. Every piece's bound is a
-//!   bound, so the largest over the pieces left is returned, whatever stopped the
-//!   subdivision.
+//! - Before those products, the same two sides from the ranges of `F` and `F_tau` over the
+//!   piece alone (`F >= min F - max F_tau^2 / (2 m)`, `F <= max F`): wider, and enough where
+//!   they already hold the piece within the tolerance.
+//! - A piece whose bound exceeds the tolerance is halved (de Casteljau, with its error) in the
+//!   parameter along which its polynomials' coefficients change most, in `u` where the radius
+//!   comes within the bound of zero on it (the skin closes to a point there), the worst piece
+//!   first, at most [`MAX_PIECES`] pieces per span. Every piece's bound is a bound, so the
+//!   largest over the pieces left is returned, whatever stopped the subdivision: the cap, or a
+//!   corner of a piece, a point of the skin, found past the tolerance, after which no cut can
+//!   prove the span.
 //!
 //! **The coefficients' error** (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd
 //! ed., section 3.1, `gamma_n = n u / (1 - n u)`), one absolute bound per polynomial:
@@ -90,7 +95,7 @@
 use crate::geom::certified::{above, next_down, next_up};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{Point3, EFF_ZERO};
+use crate::math::{det, Point3, EFF_ZERO};
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::{Bernstein2, Binomials};
 use crate::query::distance_bound::{pieces_about, BezierPatches, Piece};
@@ -651,20 +656,12 @@ impl BallFamily {
         })
     }
 
-    /// The range `[m, M]` of `F_tautau = 2 |c'|^2 - 2 (x - c).c'' - 2 r'^2 - 2 r r''` over
-    /// `tau` in `[lo, hi]` and the box of points `[box_lo, box_hi]` (about the origin), on
-    /// [`F2_CELLS`] cells of the range: on each, the part of `tau` alone as one Bernstein
-    /// polynomial with its error, and `(x - c).c''` by intervals, widened for their rounding.
-    /// `(-inf, inf)` where a range is not finite.
-    fn second_derivative(
-        &self,
-        [lo, hi]: [f64; 2],
-        box_lo: [f64; 3],
-        box_hi: [f64; 3],
-        bi: &Binomials,
-    ) -> Result<(f64, f64)> {
-        let (mut m, mut big_m) = (f64::INFINITY, f64::NEG_INFINITY);
-        let unknown = Ok((f64::NEG_INFINITY, f64::INFINITY));
+    /// What the family alone gives to `F_tautau` ([`second_derivative`]) on each of the
+    /// [`F2_CELLS`] cells of its range, made once for all the pieces bounded against it; `None`
+    /// where a range is not finite.
+    fn rate_cells(&self, bi: &Binomials) -> Result<Option<Vec<RateCell>>> {
+        let [lo, hi] = self.range;
+        let mut made = Vec::with_capacity(F2_CELLS);
         #[allow(clippy::cast_precision_loss)]
         let cells = F2_CELLS as f64;
         for i in 0..F2_CELLS {
@@ -691,29 +688,62 @@ impl BallFamily {
                 p: g.p.scale(-2.0),
                 e: 2.0 * g.e,
             };
-            let (mut dot_lo, mut dot_hi, mut mag) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for ((c, xl), xh) in self.c.iter().zip(box_lo).zip(box_hi) {
+            let mut axes = [((0.0, 0.0), (0.0, 0.0)); 3];
+            for (c, slot) in self.c.iter().zip(axes.iter_mut()) {
                 let d = deriv(c);
                 let cs = mono_of(&d, &tau, bi)?;
                 g = g.add_scaled(&cs.mul(&cs, bi)?, 2.0, bi)?;
-                let (Some((cl, ch)), Some(curve)) =
+                let (Some(centre), Some(curve)) =
                     (mono_range(c, a, b, bi)?, mono_range(&deriv(&d), a, b, bi)?)
                 else {
-                    return unknown;
+                    return Ok(None);
                 };
-                let off = product_range((xl - ch, xh - cl), curve);
-                dot_lo += off.0;
-                dot_hi += off.1;
-                mag += off.0.abs().max(off.1.abs());
+                *slot = (centre, curve);
             }
-            let slack = gamma(8) * 2.0 * (mag + g.largest());
-            m = m.min(g.lo() - 2.0 * dot_hi - slack);
-            big_m = big_m.max(g.hi() - 2.0 * dot_lo + slack);
+            made.push(RateCell {
+                g: (g.lo(), g.hi()),
+                largest: g.largest(),
+                axes,
+            });
         }
-        if m.is_nan() || big_m.is_nan() {
-            return unknown;
+        Ok(Some(made))
+    }
+
+    /// The signed distance `|x - c(tau)| - |r(tau)|` of the point `x` (about the origin) from
+    /// the ball at `tau`.
+    fn off_ball(&self, x: [f64; 3], tau: f64) -> f64 {
+        let square: f64 = self
+            .c
+            .iter()
+            .zip(x)
+            .map(|(c, x)| det::powi(x - eval(c, tau), 2))
+            .sum();
+        square.sqrt() - eval(&self.r, tau).abs()
+    }
+
+    /// The lower side of `phi` where `F >= g_lo` over the range, `F` negative only for `tau`
+    /// in `span`: `psi = sqrt(r^2 + F) - |r|` rises with `F` and, for `F < 0`, with `|r|`.
+    fn below(&self, g_lo: f64, [a, b]: [f64; 2], bi: &Binomials) -> Result<f64> {
+        if g_lo >= 0.0 {
+            return Ok(0.0);
         }
-        Ok((m, big_m))
+        let r_lo = mono_range(&self.r, a, b, bi)?.map_or(f64::NAN, least_size);
+        let d = r_lo * r_lo + g_lo;
+        Ok(if d >= 0.0 {
+            g_lo / (d.sqrt() + r_lo)
+        } else {
+            -(-g_lo).sqrt()
+        })
+    }
+
+    /// The upper side of `phi` where `F <= f_up` at a ball of the family with `tau` in `span`:
+    /// `psi` rises with `F` and, for `F > 0`, falls with `|r|`.
+    fn over(&self, f_up: f64, [a, b]: [f64; 2], bi: &Binomials) -> Result<f64> {
+        if f_up <= 0.0 {
+            return Ok(0.0);
+        }
+        let r_lo = mono_range(&self.r, a, b, bi)?.map_or(f64::NAN, least_size);
+        Ok(f_up / ((r_lo * r_lo + f_up).sqrt() + r_lo))
     }
 
     /// Whether the family's radius comes within `bound` of zero over the piece (by the start
@@ -766,8 +796,18 @@ impl BallFamily {
     /// The bound of `|phi|` over one piece of the skin (module docs); infinite where it is
     /// not proved (a second derivative not proved positive, weights not proved positive, a
     /// radius not proved positive where it is used, or a value that is not finite).
+    ///
+    /// Beside it, what steers the subdivision: how far a corner of the piece, a point of the
+    /// skin, certainly lies from the balls (infinite where no piece holding it can be proved),
+    /// and which way the piece is best halved.
     #[allow(clippy::too_many_lines)]
-    fn piece_bound(&self, piece: &Piece, bi: &Binomials) -> Result<f64> {
+    fn piece_bound(
+        &self,
+        piece: &Piece,
+        cells: Option<&[RateCell]>,
+        tol: f64,
+        bi: &Binomials,
+    ) -> Result<PieceBound> {
         let [lo, hi] = self.range;
         let [x, y, z, w] = &piece.h;
         // the correspondence: bilinear in the piece's parameters through each corner's
@@ -776,6 +816,7 @@ impl BallFamily {
         let [u0, u1, _, _] = piece.uv;
         let corner_u = [u0, u0, u1, u1];
         let mut corners = [0.0; 4];
+        let mut points = [[0.0; 3]; 4];
         let (du, dv) = w.degrees();
         let at = |p: &Bernstein2, i: usize, j: usize| {
             p.coefficients()
@@ -783,13 +824,15 @@ impl BallFamily {
                 .copied()
                 .unwrap_or(f64::NAN)
         };
-        for ((slot, (i, j)), u) in corners
+        for (((slot, point), (i, j)), u) in corners
             .iter_mut()
+            .zip(points.iter_mut())
             .zip([(0, 0), (0, dv), (du, 0), (du, dv)])
             .zip(corner_u)
         {
             let wc = at(w, i, j);
             let p = [at(x, i, j) / wc, at(y, i, j) / wc, at(z, i, j) / wc];
+            *point = p;
             *slot = self.nearest(p, self.start_at(u).clamp(lo, hi));
         }
         let [t00, t01, t10, t11] = corners;
@@ -806,8 +849,14 @@ impl BallFamily {
             e: piece.err,
         };
         let (xs, w) = ([homog(x), homog(y), homog(z)], homog(w));
+        // (not proved, nothing said of its corners: cut as it is long)
+        let mut out = PieceBound {
+            bound: f64::INFINITY,
+            seen: 0.0,
+            along_u: None,
+        };
         if !(w.lo() > 0.0 && w.hi().is_finite()) {
-            return Ok(f64::INFINITY);
+            return Ok(out);
         }
 
         // F W^2 and F_tau W^2 along the piece
@@ -857,12 +906,11 @@ impl BallFamily {
         let ftw = c2.mul(&dq, bi)?.add_scaled(&wx_d, -2.0, bi)?;
 
         // F and |F_tau| at the correspondence
-        let w4 = c2.mul(&c2, bi)?;
         let (Some((f_lo, f_hi)), Some((ft_lo, ft_hi))) = (
             quotient_range(&fw, &c2, bi)?,
             quotient_range(&ftw, &c2, bi)?,
         ) else {
-            return Ok(f64::INFINITY);
+            return Ok(out);
         };
         let ft_abs = ft_lo.abs().max(ft_hi.abs());
         let f_abs = f_lo.abs().max(f_hi.abs());
@@ -871,58 +919,79 @@ impl BallFamily {
         // 2 r r''` (of tau alone) as one Bernstein polynomial and `2 (x - c).c''` as an
         // interval, on each of `F2_CELLS` cells of the range
         let (box_lo, box_hi) = piece.widened_box()?;
-        let (m, big_m) = self.second_derivative([lo, hi], box_lo, box_hi, bi)?;
+        let (m, big_m) = second_derivative(cells, box_lo, box_hi);
         if !(m > 0.0 && big_m.is_finite()) {
-            return Ok(f64::INFINITY);
+            // (a piece that holds a corner whose own second derivative is not positive is never
+            // proved, however small)
+            if points
+                .iter()
+                .any(|p| second_derivative(cells, *p, *p).0 <= 0.0)
+            {
+                out.seen = f64::INFINITY;
+            }
+            return Ok(out);
         }
 
-        // (F W^2) W^2 - (F_tau W^2)^2 x, for x = 1 / (2 kappa)
-        let p1 = fw.mul(&c2, bi)?;
-        let p2 = ftw.mul(&ftw, bi)?;
         // (rounded so that the kappa it stands for is at most m, at least M)
         let x_lo = (1.0 / (2.0 * m)) * (1.0 + gamma(3));
         let x_hi = (1.0 / (2.0 * big_m)) * (1.0 - gamma(3));
+        // (where F can be negative: within reach of the correspondence)
+        let reach = (ft_abs + (ft_abs * ft_abs + 2.0 * m * f_abs).sqrt()) / m * (1.0 + gamma(8));
+        let reached = [(tau0 - reach).max(lo), (tau1 + reach).min(hi)];
+
+        // the same two sides from the ranges of F and F_tau alone: the products below, of the
+        // highest degrees, are made only where these do not hold the piece within the tolerance
+        let dip = ft_abs * ft_abs * x_lo;
+        let g_lo = f_lo - dip - gamma(4) * (f_lo.abs() + dip);
+        out.bound = combine(
+            self.below(g_lo, reached, bi)?,
+            self.over(f_hi, [tau0, tau1], bi)?,
+        );
+        if out.bound <= tol {
+            return Ok(out);
+        }
+
+        // (F is convex in tau at a corner, so its nearest ball there is the nearest of all)
+        for (p, tau) in points.iter().zip(corners) {
+            let off = self.off_ball(*p, tau).abs();
+            if off.is_finite() {
+                out.seen = out.seen.max(off);
+            }
+        }
+        // (the bound's excess is the bend of F's coefficients and the change of F_tau's: the
+        // way of the larger is halved)
+        let ([fu, fv], [gu, gv]) = (net_change(&fw.p, 2), net_change(&ftw.p, 1));
+        let weight = 2.0 * ft_abs * x_lo;
+        out.along_u = Some(fu + weight * gu >= fv + weight * gv);
+
+        // (F W^2) W^2 - (F_tau W^2)^2 x, for x = 1 / (2 kappa)
+        let w4 = c2.mul(&c2, bi)?;
+        let p1 = fw.mul(&c2, bi)?;
+        let p2 = ftw.mul(&ftw, bi)?;
         let n_lo = p1.add_scaled(&p2, -x_lo, bi)?;
         let n_hi = p1.add_scaled(&p2, -x_hi, bi)?;
 
         // the lower side: min over the range of F, then of psi
         let Some((g_lo, _)) = quotient_range(&n_lo, &w4, bi)? else {
-            return Ok(f64::INFINITY);
+            return Ok(out);
         };
-        let phi_lo = if g_lo >= 0.0 {
-            0.0
-        } else {
-            // (where F can be negative: within reach of the correspondence)
-            let reach =
-                (ft_abs + (ft_abs * ft_abs + 2.0 * m * f_abs).sqrt()) / m * (1.0 + gamma(8));
-            let span = ((tau0 - reach).max(lo), (tau1 + reach).min(hi));
-            let r_lo = mono_range(&self.r, span.0, span.1, bi)?.map_or(f64::NAN, least_size);
-            // psi = sqrt(r^2 + F) - r rises with F and, for F < 0, with r
-            let d = r_lo * r_lo + g_lo;
-            if d >= 0.0 {
-                g_lo / (d.sqrt() + r_lo)
-            } else {
-                -(-g_lo).sqrt()
-            }
-        };
+        let phi_lo = self.below(g_lo, reached, bi)?;
 
         // the upper side: F at the correspondence, or at the Taylor step where it fits
         let step = ft_abs / big_m * (1.0 + gamma(4));
         let fits = tau0 - step >= lo && tau1 + step <= hi;
         let (f_up, r_span) = if fits {
             let Some((_, g_hi)) = quotient_range(&n_hi, &w4, bi)? else {
-                return Ok(f64::INFINITY);
+                return Ok(out);
             };
-            (f_hi.min(g_hi), (tau0 - step, tau1 + step))
+            (f_hi.min(g_hi), [tau0 - step, tau1 + step])
         } else {
-            (f_hi, (tau0, tau1))
+            (f_hi, [tau0, tau1])
         };
         let phi_hi = if f_up <= 0.0 {
             0.0
         } else {
-            let r_lo = mono_range(&self.r, r_span.0, r_span.1, bi)?.map_or(f64::NAN, least_size);
-            // psi = sqrt(r^2 + F) - r rises with F and, for F > 0, falls with r
-            let by_root = f_up / ((r_lo * r_lo + f_up).sqrt() + r_lo);
+            let by_root = self.over(f_up, r_span, bi)?;
             // and at the correspondence, psi = F / (rho + r) <= F / (2 r) where F >= 0 (so
             // rho >= r), psi < 0 elsewhere: max(F / (2 r), 0) bounds it, as a quotient of
             // polynomials where r is proved positive (where the radius runs to zero)
@@ -940,8 +1009,92 @@ impl BallFamily {
             }
         };
 
-        Ok(combine(phi_lo, phi_hi))
+        // (each is a bound by itself)
+        out.bound = out.bound.min(combine(phi_lo, phi_hi));
+        Ok(out)
     }
+}
+
+/// [`BallFamily::rate_cells`]: on one cell of the family's range, the range and the largest
+/// coefficient of `2 |c'|^2 - 2 r'^2 - 2 r r''` and, for each axis, the ranges of `c` and `c''`.
+struct RateCell {
+    g: (f64, f64),
+    largest: f64,
+    axes: [((f64, f64), (f64, f64)); 3],
+}
+
+/// [`BallFamily::piece_bound`]'s answer.
+struct PieceBound {
+    /// The bound of `|phi|` over the piece.
+    bound: f64,
+    /// The largest `|phi|` at a corner of the piece.
+    seen: f64,
+    /// Whether halving the piece in `u` brings the bound down more than in `v`, where the
+    /// bound got so far as to tell.
+    along_u: Option<bool>,
+}
+
+/// The range `[m, M]` of `F_tautau = 2 |c'|^2 - 2 (x - c).c'' - 2 r'^2 - 2 r r''` over the
+/// family's range and the box of points `[box_lo, box_hi]` (about the origin): on each of its
+/// `cells` the part of `tau` alone, a Bernstein polynomial with its error, and `(x - c).c''` by
+/// intervals, widened for their rounding. `(-inf, inf)` where a range is not finite.
+fn second_derivative(cells: Option<&[RateCell]>, box_lo: [f64; 3], box_hi: [f64; 3]) -> (f64, f64) {
+    let unknown = (f64::NEG_INFINITY, f64::INFINITY);
+    let Some(cells) = cells else {
+        return unknown;
+    };
+    let (mut m, mut big_m) = (f64::INFINITY, f64::NEG_INFINITY);
+    for cell in cells {
+        let (mut dot_lo, mut dot_hi, mut mag) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for ((((cl, ch), curve), xl), xh) in cell.axes.into_iter().zip(box_lo).zip(box_hi) {
+            let off = product_range((xl - ch, xh - cl), curve);
+            dot_lo += off.0;
+            dot_hi += off.1;
+            mag += off.0.abs().max(off.1.abs());
+        }
+        let slack = gamma(8) * 2.0 * (mag + cell.largest);
+        let (low, high) = (
+            cell.g.0 - 2.0 * dot_hi - slack,
+            cell.g.1 - 2.0 * dot_lo + slack,
+        );
+        // (`min` and `max` would drop a NaN)
+        if low.is_nan() || high.is_nan() {
+            return unknown;
+        }
+        m = m.min(low);
+        big_m = big_m.max(high);
+    }
+    (m, big_m)
+}
+
+/// How much `p`'s coefficients change along each parameter: the largest difference of the
+/// order `order` (1 or 2) of neighbours, times the degree. It only steers.
+fn net_change(p: &Bernstein2, order: usize) -> [f64; 2] {
+    let (du, dv) = p.degrees();
+    let c = p.coefficients();
+    let along = |stride: usize, i: usize| {
+        let at = |k: usize| c.get(i + k * stride).copied().unwrap_or(0.0);
+        if order == 1 {
+            (at(1) - at(0)).abs()
+        } else {
+            (at(2) - 2.0 * at(1) + at(0)).abs()
+        }
+    };
+    let (mut u, mut v) = (0.0_f64, 0.0_f64);
+    for i in 0..=du {
+        for j in 0..=dv {
+            let k = i * (dv + 1) + j;
+            if i + order <= du {
+                u = u.max(along(dv + 1, k));
+            }
+            if j + order <= dv {
+                v = v.max(along(1, k));
+            }
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let degrees = (du as f64, dv as f64);
+    [u * degrees.0, v * degrees.1]
 }
 
 /// `x`, or infinity for a NaN (a bound that is not proved).
@@ -968,7 +1121,7 @@ fn combine(phi_lo: f64, phi_hi: f64) -> f64 {
 /// The proved bound of `|phi|` (module docs) over the skin, decomposed once into its Bézier
 /// patches `skin` ([`BezierPatches::of`], which the caller takes for an unsupported skin as
 /// one with no proved bound), on the rectangle `u` x `v` of its parameters, against the
-/// family `family`: every piece is bounded, and a piece over `tol` is quartered while fewer
+/// family `family`: every piece is bounded, and a piece over `tol` is cut while fewer
 /// than [`MAX_PIECES`] are made; the largest bound over the pieces left. Infinite where a
 /// piece is not proved, or the skin has no Bézier pieces with positive weights.
 ///
@@ -1001,29 +1154,61 @@ pub(super) fn span_bound(
     if let Some(&bound) = proved.get(&key) {
         return Ok(bound);
     }
+    let cells = match family.rate_cells(bi) {
+        Ok(cells) => cells,
+        Err(SolidError::Unsupported { .. }) => None,
+        Err(e) => return Err(e),
+    };
     let mut made = work.len();
-    let mut worst = 0.0_f64;
-    while let Some(piece) = work.pop() {
-        k.check_cancelled(OP)?;
-        let bound = match family.piece_bound(&piece, bi) {
-            Ok(b) => b,
-            Err(SolidError::Unsupported { .. }) => f64::INFINITY,
-            Err(e) => return Err(e),
-        };
-        if bound <= tol || made + 4 > MAX_PIECES {
-            // (NaN is not below anything: an unproved piece counts as infinite)
-            worst = if bound <= f64::MAX {
-                worst.max(bound)
-            } else {
-                f64::INFINITY
+    // the largest bound of the pieces within the tolerance, the pieces over it, and the farthest
+    // a point of the skin was seen from the balls
+    let (mut worst, mut seen) = (0.0_f64, 0.0_f64);
+    let mut over: Vec<(PieceBound, Piece)> = Vec::new();
+    loop {
+        while let Some(piece) = work.pop() {
+            k.check_cancelled(OP)?;
+            let found = match family.piece_bound(&piece, cells.as_deref(), tol, bi) {
+                Ok(found) => found,
+                Err(SolidError::Unsupported { .. }) => PieceBound {
+                    bound: f64::INFINITY,
+                    seen: 0.0,
+                    along_u: None,
+                },
+                Err(e) => return Err(e),
             };
-            continue;
+            seen = seen.max(found.seen);
+            if found.bound <= tol {
+                worst = worst.max(found.bound);
+            } else {
+                over.push((found, piece));
+            }
+        }
+        // the piece with the largest bound is cut next, so the bound of the span falls at each
+        // cut (every bound here is a number or infinite, `combine`)
+        let Some(at) = (0..over.len()).max_by(|&a, &b| {
+            let bound = |i: usize| over.get(i).map_or(0.0, |(found, _)| found.bound);
+            bound(a).total_cmp(&bound(b))
+        }) else {
+            break;
+        };
+        let (found, piece) = over.swap_remove(at);
+        // no cut brings the span within the tolerance once a point of its skin is past it: then
+        // only until its bound says about how far
+        if made + 4 > MAX_PIECES || (seen > tol && found.bound <= SEEN_ENOUGH * seen) {
+            worst = worst.max(found.bound);
+            break;
         }
         // (where the radius runs to zero on the piece the skin closes to a point along its
-        // v, and only its length in u brings the bound down: halved in u; else quartered)
-        if family.radius_vanishes_on(&piece, bound, bi)? {
+        // v, and only its length in u brings the bound down: halved in u; else the way that
+        // bounds it best, or quartered where nothing tells)
+        let along_u = if family.radius_vanishes_on(&piece, found.bound, bi)? {
+            Some(true)
+        } else {
+            found.along_u
+        };
+        if let Some(along_u) = along_u {
             made += 2;
-            work.extend(halves_in_u(&piece));
+            work.extend(halves(&piece, along_u));
         } else {
             made += 4;
             work.extend(piece.quarters()?);
@@ -1032,6 +1217,10 @@ pub(super) fn span_bound(
     proved.insert(key, worst + slack);
     Ok(worst + slack)
 }
+
+/// A span whose skin was seen past the tolerance is cut until its bound is within this factor of
+/// the farthest point seen: it is split either way, and the bound only tells how far off it is.
+const SEEN_ENOUGH: f64 = 1.5;
 
 /// The bounds [`span_bound`] proved on one curve's skins, kept across the skin check's rounds
 /// (each round builds the skin again from its stations, and a span whose stations, skin and
@@ -1071,9 +1260,9 @@ fn proof_key(family: &BallFamily, pieces: &[Piece], slack: f64, tol: f64) -> Vec
     key
 }
 
-/// The two halves of a piece in its first parameter (de Casteljau at one half), each with the
-/// error of one split level, as [`Piece::quarters`] charges it.
-fn halves_in_u(piece: &Piece) -> [Piece; 2] {
+/// The two halves of a piece in its first parameter, or else its second (de Casteljau at one
+/// half), each with the error of one split level, as [`Piece::quarters`] charges it.
+fn halves(piece: &Piece, along_u: bool) -> [Piece; 2] {
     let largest = piece
         .h
         .iter()
@@ -1082,14 +1271,21 @@ fn halves_in_u(piece: &Piece) -> [Piece; 2] {
     let [x, y, z, w] = &piece.h;
     let (du, dv) = w.degrees();
     let err = piece.err + gamma(2 * (du + dv) + 4) * (largest + piece.err);
-    let ((xl, xr), (yl, yr), (zl, zr), (wl, wr)) = (
-        x.split_u(0.5),
-        y.split_u(0.5),
-        z.split_u(0.5),
-        w.split_u(0.5),
-    );
+    let split = |p: &Bernstein2| {
+        if along_u {
+            p.split_u(0.5)
+        } else {
+            p.split_v(0.5)
+        }
+    };
+    let ((xl, xr), (yl, yr), (zl, zr), (wl, wr)) = (split(x), split(y), split(z), split(w));
     let [u0, u1, v0, v1] = piece.uv;
-    let um = 0.5 * (u0 + u1);
+    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let [first, second] = if along_u {
+        [[u0, um, v0, v1], [um, u1, v0, v1]]
+    } else {
+        [[u0, u1, v0, vm], [u0, u1, vm, v1]]
+    };
     let half = |h: [Bernstein2; 4], uv: [f64; 4]| Piece {
         h,
         err,
@@ -1098,8 +1294,8 @@ fn halves_in_u(piece: &Piece) -> [Piece; 2] {
         uv,
     };
     [
-        half([xl, yl, zl, wl], [u0, um, v0, v1]),
-        half([xr, yr, zr, wr], [um, u1, v0, v1]),
+        half([xl, yl, zl, wl], first),
+        half([xr, yr, zr, wr], second),
     ]
 }
 
@@ -1300,11 +1496,29 @@ pub(super) mod tests {
         for bump in [1e-4, -1e-4, 2e-3, 0.1] {
             let b = bound_of(&bulged_tube(r0, bump), &family, 4e-5);
             assert!(b >= peak(bump), "{bump}: {b} < {}", peak(bump));
-            // (pieces are quartered only while over the tolerance)
+            // (pieces are cut only while over the tolerance)
             assert!(
                 b <= (1.5 * peak(bump)).max(4e-5),
                 "{bump}: {b} vs {}",
                 peak(bump)
+            );
+        }
+    }
+
+    /// Close to the tolerance the bound still tells the two sides apart: a bulge a tenth under it
+    /// is proved, one a quarter over it is not, and its bound tells about how far off it is.
+    #[test]
+    fn a_bulge_beside_the_tolerance_is_proved_only_under_it() {
+        let (r0, tol) = (2.0, 4e-5);
+        let family = family(&[-0.25, 0.0, 0.5, 1.0, 1.25], |_| r0);
+        let bump = |peak: f64| peak * 12.0 * 3.0_f64.sqrt();
+        for side in [1.0, -1.0] {
+            let under = bound_of(&bulged_tube(r0, side * bump(0.9 * tol)), &family, tol);
+            assert!((0.9 * tol..=tol).contains(&under), "{side}: {under}");
+            let over = bound_of(&bulged_tube(r0, side * bump(1.25 * tol)), &family, tol);
+            assert!(
+                over >= 1.25 * tol && over <= SEEN_ENOUGH * 1.25 * tol,
+                "{side}: {over}"
             );
         }
     }

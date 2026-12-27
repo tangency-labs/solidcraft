@@ -21,13 +21,16 @@
 )] // test helpers
 
 use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::Point3;
+use solidcore::math::{det, Point3};
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{Brep, Kernel};
@@ -75,8 +78,8 @@ fn failures(k: &mut Kernel, b: &mut Brep) -> Vec<String> {
 }
 
 /// The box with the top front edge's tolerance raised to `stored` (and its vertices', as an
-/// operation raising an edge's tolerance does), that edge rounded `r`.
-fn rounded(stored: f64, r: f64) -> (Kernel, Brep) {
+/// operation raising an edge's tolerance does), and that edge.
+fn loose_box(stored: f64) -> (Kernel, Brep, EdgeId) {
     let mut k = kernel();
     let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), L, W, H).unwrap();
     let e = pick(&k, &b, [L / 2.0, 0.0, H]);
@@ -87,6 +90,12 @@ fn rounded(stored: f64, r: f64) -> (Kernel, Brep) {
         "the operand passes the check"
     );
     let e = pick(&k, &b, [L / 2.0, 0.0, H]);
+    (k, b, e)
+}
+
+/// [`loose_box`]'s edge rounded `r`.
+fn rounded(stored: f64, r: f64) -> (Kernel, Brep) {
+    let (mut k, mut b, e) = loose_box(stored);
     fillet_edges(&mut k, &mut b, &[e], r, 1, 1, 1.0).unwrap();
     (k, b)
 }
@@ -133,6 +142,42 @@ fn a_round_of_an_edge_at_the_breps_tolerance_is_valid_and_exact() {
 fn a_round_of_an_exact_edge_carrying_a_loose_tolerance_is_valid_and_exact() {
     for stored in [1e-4, 1e-3, 2e-3, 2.4e-3, 2.6e-3, 3e-3, 5e-3] {
         assert_round(stored, 1.0);
+    }
+}
+
+/// A chamfer of the same edges is approximated as a round of them is, whatever its size is given
+/// by: the box less the wedge `a b / 2` along the 40 edge.
+#[test]
+fn a_chamfer_of_an_exact_edge_carrying_a_loose_tolerance_is_valid_and_exact() {
+    let angle = ChamferSize::DistanceAngle {
+        distance: 1.0,
+        angle: PI / 6.0,
+    };
+    for stored in [1e-4, 2.4e-3, 2.6e-3, 5e-3] {
+        for (size, wedge) in [
+            (ChamferSize::Distances([1.0, 1.0]), 0.5),
+            (ChamferSize::Distances([1.0, 2.0]), 1.0),
+            (angle, 0.5 * det::tan(PI / 6.0)),
+        ] {
+            let (mut k, mut b, e) = loose_box(stored);
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_chamfers(&k, &[e], &[size]).unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+            let lines = failures(&mut k, &mut b);
+            assert!(lines.is_empty(), "stored {stored:e}, {size:?}: {lines:?}");
+            assert!(
+                is_manifold_solid(&b).unwrap(),
+                "stored {stored:e}, {size:?}"
+            );
+            let (v, want) = (volume(&k, &mut b), L * W * H - wedge * L);
+            assert!(
+                (v - want).abs() < 1e-6,
+                "stored {stored:e}, {size:?}: volume {v}, expected {want}"
+            );
+        }
     }
 }
 

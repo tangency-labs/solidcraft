@@ -201,10 +201,13 @@ fn curve_box_reaches(
     point: Point3,
     reach: f64,
 ) -> bool {
-    let Some((lo, hi)) = curve.interval_hull_box(k, interval) else {
-        return true;
+    let apart = |(lo, hi): (Point3, Point3)| {
+        crate::curve::curve::p6::boxes_apart(lo, hi, point, point, reach)
     };
-    !crate::curve::curve::p6::boxes_apart(lo, hi, point, point, reach)
+    // (an ellipse's whole box holds the one over the interval and is much cheaper: a point
+    // apart from it is apart from that one)
+    !(curve.whole_ellipse_box().is_some_and(apart)
+        || curve.interval_hull_box(k, interval).is_some_and(apart))
 }
 
 /// `LocalPointSolve(SM_SO_MINIMIZE)` of the test point on a UV trim curve: whether it

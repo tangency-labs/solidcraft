@@ -706,6 +706,12 @@ pub struct FilletExecutive<O> {
     /// [`Self::overflow_edges`] the edges whose blends overflow (possibly none). Acts only
     /// with the flags of [`Self::overflow_first`].
     pub classify_only: bool,
+    /// Not upstream (`false` from the constructor): `CreateFilletBrep` stops with `SM_ERR` once
+    /// no blend is refused as larger than its faces, building nothing, and notes it in
+    /// [`Self::judged`]. A refusal comes as without it.
+    pub judge_only: bool,
+    /// Not upstream: [`Self::judge_only`] stopped it.
+    pub judged: bool,
     /// Not upstream (#10876; `false` from the constructor): the session is the blend
     /// corner's Roll-over's second pass, the concave chain
     /// ([`crate::blend::blend_corner::rollover`]): its concave overflow across the cliff is
@@ -716,6 +722,11 @@ pub struct FilletExecutive<O> {
     /// ([`crate::blend::contact_crossings`]; `FilletSession::set_seam_split`): its solvers are
     /// marked so ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]).
     pub seam_split: bool,
+    /// Not upstream: [`Self::create_fillet_brep`] was run.
+    pub creation_ran: bool,
+    /// Not upstream: its only run was refused where the blends' balls are judged
+    /// (`refuse_irregular_balls`), before any corner's vertices or edges were worked out.
+    pub balls_refused: bool,
     /// Not upstream (owner 2026-12-06; `true` from the constructor): a concave blend whose
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
@@ -2156,6 +2167,9 @@ pub trait CornerEdgeAccess<O: ClassObject + SolutionObject + Ord>: CornerVertexA
     fn edges_reach_rail_ends(&mut self, _k: &Kernel) -> Result<bool> {
         Ok(true)
     }
+    /// Not upstream: before the corners' loop, works out what it can beside each other for the
+    /// loop to take in its order. No result depends on it.
+    fn edges_ahead(&mut self, _k: &mut Kernel) {}
     /// Invoke actual tangent topology adjustment.
     ///
     /// # Errors
@@ -2337,6 +2351,10 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         solver: O,
     ) -> Result<(BallStation, bool)>;
 
+    /// (not upstream) Judges the balls of `solvers` beside each other ahead of the calls of
+    /// [`Self::creation_ball_is_regular`] that take the answers one by one; nothing here.
+    fn creation_balls_ahead(&mut self, _k: &Kernel, _solvers: &[O]) {}
+
     /// What `NoteOpenFit` and `FitMargin` (the fork's, a3d6d81 and 49f393d) read of this
     /// solver: its first edge use's edge, that edge's fit margin and its two offsets;
     /// `None` without the edge, and from the adapter over [`ExecutiveAccess`], which holds no
@@ -2416,6 +2434,8 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// do not break through the part; otherwise where its section would break through
     /// into a hollow behind a wall, with the largest size at which no section does
     /// (`session::band_cuts::band_breaks_through_the_part`). `None` from the adapter over [`ExecutiveAccess`], which holds no solver geometry, nothing to judge.
+    /// `least`: the least such size of the blends judged before; `None` too where this one's is
+    /// no less.
     ///
     /// # Errors
     /// The judging's own errors.
@@ -2423,6 +2443,7 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         &mut self,
         k: &mut Kernel,
         solver: O,
+        least: Option<f64>,
     ) -> Result<Option<SolverCut<O>>>;
 
     /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)` (the fork's, 49f393d and
@@ -2439,6 +2460,15 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         solver: O,
         only: Option<O>,
     ) -> Result<Option<FaceFit<O>>>;
+
+    /// Whether [`Self::creation_largest_size_on_its_faces`] gives a radius for this solver's
+    /// blend, and not a chord or a factor of its size.
+    ///
+    /// # Errors
+    /// The solver's lookups.
+    fn creation_sized_by_radius(&self, _solver: O) -> Result<bool> {
+        Ok(true)
+    }
 
     /// A certified support-face limit for an unseeded round, where its rails can be
     /// bounded without a trace. Only a live session can inspect the support faces.
@@ -2591,6 +2621,18 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// A solver that is not live.
     fn creation_fit_at_part_tolerance(&mut self) -> Result<bool>;
 
+    /// Not the fork's: before the blends are traced, tightens the approximation tolerance
+    /// of each solver, and of each corner with a gap patch, to the tolerance the patches'
+    /// steps leave the intermediate B-rep
+    /// ([`FaceConstructionAccess::faces_bevel_gap_tolerance_cap`]). Nothing without such a
+    /// corner, and from the adapter over [`ExecutiveAccess`], which holds no solvers.
+    ///
+    /// # Errors
+    /// Those of the cap.
+    fn creation_fit_within_gap_steps(&mut self, _k: &Kernel, _corners: &[O]) -> Result<()> {
+        Ok(())
+    }
+
     /// The contact size of each pair of blends sharing a face, with the size's kind,
     /// limiting edge and face. Planar constant-width chamfer bands use their exact
     /// bounded-curve separation, including endpoint contacts; the other constant-ball
@@ -2729,6 +2771,7 @@ where
         &mut self,
         _k: &mut Kernel,
         _solver: O,
+        _least: Option<f64>,
     ) -> Result<Option<SolverCut<O>>> {
         Ok(None)
     }
@@ -3009,6 +3052,9 @@ where
 
 /// Actual operations for the executive's ordered solver-geometry stage.
 pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
+    /// Not upstream: before the stage's loop, works out what it can beside each other for
+    /// [`Self::geometry_calculate`] to take in the loop's order. No result depends on it.
+    fn geometry_ahead(&mut self, _k: &mut Kernel, _executive: &FilletExecutive<O>) {}
     /// Run the actual retained solver's geometry calculation.
     ///
     /// # Errors
@@ -3484,6 +3530,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl SolverGeometryAccess<O>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::solver_geometry");
+        access.geometry_ahead(k, self);
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
@@ -3997,6 +4044,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         k: &mut Kernel,
         access: &mut impl BrepCreationAccess<O>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::executive::refuse_face_consuming_blends");
         if !access.geometry_faces_outlast(k, &self.solvers)? {
             // the fork's 49f393d, a3d6d81 and 5e8c9c1 (WR-696): the largest radius that leaves
             // some of the face, for a polygon with every edge blended
@@ -4037,6 +4085,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         k: &mut Kernel,
         access: &mut impl BrepCreationAccess<O>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::executive::refuse_polygons_taken_whole");
         let solvers = self.solvers.clone();
         let sized = access.creation_polygons_taken_whole(k, &solvers)?;
         let mut taken = false;
@@ -4087,6 +4136,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
         solver: O,
     ) -> Result<Option<FaceFit<O>>> {
+        crate::profile::profile_scope!(k, "blend::executive::fit_on_its_faces");
         let size = access.creation_largest_size_on_its_faces(k, solver, None)?;
         let (limit, kind) = size.map_or((0.0, FitKind::Radius), |f| (f.size, f.kind));
         self.note_open_fit(access, size.is_some(), limit, kind, solver)?;
@@ -4594,6 +4644,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let Some(vertex) = self.error.vertex else {
             return Err(failed);
         };
+        crate::profile::profile_scope!(k, "blend::executive::refuse_corner_past_its_fit");
         // the rounds meeting the failed corner: those of the edges it blends, each once
         let mut solvers = Vec::new();
         let mut c = 0;
@@ -4614,6 +4665,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // the least size past which a round meeting the corner leaves its faces, and that round
         let mut least: Option<(f64, O)> = None;
         for &solver in &solvers {
+            // (the size of a blend that is not a round is not read below)
+            if !access.creation_sized_by_radius(solver)? {
+                continue;
+            }
             let Some(fit) = access.creation_solver_fit(solver)? else {
                 continue;
             };
@@ -4680,6 +4735,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         k: &mut Kernel,
         access: &mut impl BrepCreationAccess<O>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::executive::refuse_overlapping_bands");
         if !access.geometry_bands_clear_other_rails(k, &self.solvers)? {
             let solvers = self.solvers.clone();
             let mut site = None;
@@ -4761,6 +4817,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         }
         // (#38477) a pass that failed before its rollover may have left some behind
         self.awaiting_rollover.clear();
+        access.edges_ahead(k);
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
             k.check_cancelled(OP)?;
@@ -4845,6 +4902,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 );
             }
             index += 1;
+        }
+        // Not upstream: the blend is built with stations that are one point made one ahead of
+        // the blend with them left, and they are trimmed off: that one may build, and goes first
+        if k.joined_runs_cut_off() {
+            return Err(SolidError::Cancelled { operation: OP });
         }
         Ok(())
     }
@@ -5190,7 +5252,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut worst: Option<(SolverCut<O>, O)> = None;
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
-            if let Some(cut) = access.creation_band_breaks_through(k, solver)? {
+            let least = worst.as_ref().map(|(w, _)| w.radius);
+            // (no size is less than 0)
+            if least.is_some_and(|r| r <= 0.0) {
+                break;
+            }
+            if let Some(cut) = access.creation_band_breaks_through(k, solver, least)? {
                 if worst.is_none_or(|(w, _)| cut.radius < w.radius) {
                     worst = Some((cut, solver));
                 }
@@ -5261,6 +5328,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::refuse_irregular_balls");
+        access.creation_balls_ahead(k, &self.solvers);
         let mut worst = BallStation {
             check: BallCheck::Regular,
             ..BallStation::default()
@@ -5893,6 +5961,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         error_out: Option<&mut ErrorInfo<O>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::create_fillet_brep");
+        let first = !std::mem::replace(&mut self.creation_ran, true);
+        self.balls_refused = false;
         // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
         self.target.ok_or_else(no_target)?;
         ignore(access.creation_smooth(k, self))?;
@@ -5917,7 +5987,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // Not upstream (WR-696; the fork's tangency-labs/smlib#79, 410dfe1 to a34b5e8 and
         // a3d6d81, which replaced its `BallFitsItsFaces`): the rolling ball's local regularity
         // along each blend's edge, refused naming the radius that works.
-        self.refuse_irregular_balls(k, access)?;
+        let judged = self.refuse_irregular_balls(k, access);
+        self.balls_refused = first && judged.is_err();
+        judged?;
         // not the fork's (#2401): a ball as wide as a face, whose zone has no section at an
         // end of its edge
         self.refuse_collapsed_offsets(k, access)?;
@@ -5951,10 +6023,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 return self.refuse_corner_past_its_fit(k, access, failed);
             }
             self.adjust_corner_topology(k, access)?;
+            // a step at one corner bounds the whole body's tolerance (`build_fillet_faces`):
+            // rounds traced to a looser one would not meet each other within it
+            access.creation_fit_within_gap_steps(k, &self.corners)?;
             if let Err(failed) = self.calculate_solver_geometry(k, access) {
                 return self.refuse_unseeded_round_past_its_faces(k, access, failed);
             }
             self.refuse_blends_larger_than_faces(k, access)?;
+            if self.judge_only {
+                self.judged = true;
+                return Err(failure());
+            }
             self.refuse_face_consuming_blends(k, access)?;
             self.refuse_overlapping_bands(k, access)?;
             self.ease_set_back_sections(k, access)?;

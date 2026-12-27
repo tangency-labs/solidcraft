@@ -1,0 +1,1 @@
+blend: a reduced chamfer is searched from where it folds over itself, so it can come out at another size

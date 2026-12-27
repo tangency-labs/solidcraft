@@ -254,6 +254,15 @@ pub fn certifies() -> bool {
     CERTIFY.with(Cell::get)
 }
 
+pub use solidcore::kernel::{note_proofs_asked, proofs_asked_since, proofs_watch};
+
+/// [`certifies`] for a step that depends on it, noted as asked ([`proofs_asked_since`]).
+#[must_use]
+pub fn proves() -> bool {
+    note_proofs_asked();
+    certifies()
+}
+
 /// Sets whether this thread's calls from now on are a second try of work whose first result the
 /// body check refused, giving the setting before, for the caller to put back. The answer without
 /// the crossings a curve's solve left out ([`AddedCrossings`], tangency-labs/solidcraft#36862)

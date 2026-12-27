@@ -23,30 +23,31 @@
 
 use super::certificate::{
     arc_rows, gn_certify_span_reusing, law_series, CertifiedLevel, GnLaw, GnVarying, NurbsCurve,
-    SpanReuse,
+    SpanReuse, SPAN_MAX_LEVEL,
 };
 use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
 use super::form::{
     c1_at, gn_form, gn_form_normalized, hermite_knots, hermite_knots_held, hermite_points_sided,
     without_double,
 };
-use super::series::{Trunc, VSer};
+use super::series::{Ser, Trunc, VSer, STORE_E};
 use super::shared_profile::SharedProfile;
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
     GnStation, Nurbs, StationOptions,
 };
 use super::tay::{
-    acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
-    Ring, Tay,
+    acos_clamped, gn_area_at, gn_area_series_at, gn_half_angle, gn_invert, gn_target, gn_wedge_cos,
+    GnAreaCells, Ring, Tay,
 };
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionInput, SectionLimit};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::intersect::surface_intersector::p1::TsectPnt;
-use crate::kernel::{Counted, Kernel};
+use crate::kernel::{Counted, Kernel, PointSpan};
 use crate::math::det;
-use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, PI};
+use crate::math::{Point2, Point3, Vec2, Vec3, BIG_DOUBLE, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
@@ -165,6 +166,62 @@ impl UnprovedRounds {
                 .is_some_and(|(after, before)| after > Self::FEW && 2 * after > 3 * before)
         };
         now > Self::FEW && ((grew(0) && grew(1)) || ago(3).is_some_and(|before| now >= before))
+    }
+}
+
+/// When a chamfer's spans its direct proof leaves open take the certificate's levels too
+/// ([`SpanReuse::levels_too`]), judged between two rounds of halving. Not upstream.
+///
+/// A level encloses up to 127 pieces of a span, each at the cost of several direct proofs, and
+/// closes on spans about as short as the direct proof does. So a span is halved on while that closes
+/// in: where a chamfer runs on past its edge to where its walls run together, it takes a few halvings
+/// more than elsewhere. The levels are for a proof that does not close in: the centre line of a
+/// chamfer nearly as wide as its rim is hardly longer than its accuracy (0.01 mm in radius for 9.99
+/// on 10), and the wall's offset moves a thousandth as fast there as the wall, so the direct proof
+/// would need more spans than the budget; the levels keep that cancellation.
+#[derive(Default)]
+struct LevelsToo {
+    /// The spans the round before left unproved.
+    before: usize,
+    /// Whether the direct proof was seen not to close in: the levels are taken from there on.
+    stuck: bool,
+}
+
+impl LevelsToo {
+    /// The halvings before the levels are thought of.
+    const WAIT: u32 = 3;
+    /// The halvings after which the few spans still open take the levels once: 256 times shorter
+    /// than they were, they are at a place no halving proves, if the levels do not.
+    const ONCE_AT: u32 = 8;
+    /// The halvings it takes to bring one span, no part of which is proved on the way, down to the
+    /// pieces its finest level looked at: 1 + 2 + 4 + 8 + 16 + 32.
+    const TO_ITS_PIECES: usize = (1 << SPAN_MAX_LEVEL) - 1;
+
+    /// Whether a round that takes the levels, `unproved` spans into it unproved so far, gives the
+    /// proof up, with `left` halvings of the budget left before the round. The levels do not close
+    /// in either: over three quarters of the halves of the spans the round before left are
+    /// unproved, though each was looked at in pieces 64 times shorter, and the budget ends before
+    /// halving comes down to those pieces. It is the budget's refusal, only sooner.
+    ///
+    /// Where a chamfer of two different setbacks runs on past its edge, its walls come close to
+    /// running together without doing so, and its centre line turns back: no contact turns back
+    /// there, so nothing else stops the proof, and it spent its whole budget (8,723 certificates,
+    /// 87,622 enclosures, 20 s on a loft's long edge).
+    fn given_up(&self, unproved: usize, left: usize) -> bool {
+        self.stuck
+            && unproved > UnprovedRounds::FEW
+            && unproved > self.before.saturating_add(self.before / 2)
+            && unproved.saturating_mul(Self::TO_ITS_PIECES) > left
+    }
+
+    /// After `rounds` rounds of halving, the last of which left `unproved` spans unproved, with
+    /// `halvings` of the `budget` spent: whether the next round takes the levels too.
+    fn after(&mut self, rounds: u32, unproved: usize, halvings: usize, budget: usize) -> bool {
+        let grew = unproved > UnprovedRounds::FEW
+            && unproved > self.before.saturating_add(self.before / 2);
+        self.before = unproved;
+        self.stuck |= rounds >= Self::WAIT && (grew || halvings > budget / 2);
+        self.stuck || rounds == Self::ONCE_AT
     }
 }
 
@@ -548,7 +605,7 @@ pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
     if let Some(&d) = k.blend_w_memo.borrow().series.get(&key) {
         return d;
     }
-    let d = gn_area_sum(order, Tay::of_terms(w, 1.0));
+    let d = gn_area_series_at(order, w);
     let mut memo = k.blend_w_memo.borrow_mut();
     if memo.series.len() >= GN_W_MEMO {
         memo.series.clear();
@@ -568,8 +625,8 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
     let target = gn_target(&Tay::<f64>::lift(u)).at(0);
     let mut lo = -1.0_f64;
     let mut hi = 1.0 - 1.0e-9;
-    let mut held = target >= gn_area_sum::<f64>(order, hi);
-    while held && gn_area_sum::<f64>(order, lo) < target {
+    let mut held = target >= gn_area_at(order, hi);
+    while held && gn_area_at(order, lo) < target {
         hi = lo;
         lo = 2.0 * lo - 1.0;
         held = lo >= -1.0e3;
@@ -581,9 +638,14 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
         ));
     }
     let mut it = 0;
+    let mut sure = None;
     while it < 200 && hi - lo > 1.0e-15 * (1.0 - lo) {
+        if sure.is_none() && hi <= 0.0 && lo >= -64.0 {
+            sure = Some(area_sides(order, target, lo, hi));
+        }
+        let [over, under] = sure.unwrap_or([f64::NEG_INFINITY, f64::INFINITY]);
         let mid = 0.5 * (lo + hi);
-        if gn_area_sum::<f64>(order, mid) > target {
+        if mid <= over || (mid < under && gn_area_at(order, mid) > target) {
             lo = mid;
         } else {
             hi = mid;
@@ -591,6 +653,47 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
         it += 1;
     }
     Ok(0.5 * (lo + hi))
+}
+
+/// Two thumbweights close about the root of `I(w) = target` in `[lo, hi]`, `-64 <= lo < hi <=
+/// 0`: at every w up to the first the computed sum is over the target, at every w from the
+/// second on it is not (infinite where that is not shown). Not the fork's: the bisection for the
+/// root takes the same halves with them, bit for bit, and forms half as many sums.
+///
+/// There every term of the sum falls as w rises, and what w adds to the sum's relative rounding
+/// error is under `2^-41` (48 additions of positive terms, and at most about 600 roundings'
+/// worth in a term). So a sum over the target by `2^-39` of it at one w is over it, as computed,
+/// at every lower w, and one under it by as much is under it at every higher w.
+fn area_sides(order: usize, target: f64, lo: f64, hi: f64) -> [f64; 2] {
+    const MARGIN: f64 = f64::EPSILON * 8192.0;
+    // the secant's root, from the two ends
+    let (mut w0, mut w1) = (lo, hi);
+    let (mut i0, mut i1) = (gn_area_at(order, w0), gn_area_at(order, w1));
+    let mut slope = f64::NAN;
+    for _ in 0..8 {
+        slope = (i1 - i0) / (w1 - w0);
+        let w = w1 - (i1 - target) / slope;
+        let inside = w >= lo && w <= hi;
+        if !inside {
+            break;
+        }
+        let near = (w - w1).abs() < 1.0e-8 * (1.0 - lo);
+        (w0, i0, w1) = (w1, i1, w);
+        if near {
+            break;
+        }
+        i1 = gn_area_at(order, w1);
+    }
+    let off = 2.0 * MARGIN * target / slope.abs();
+    let (a, b) = (w1 - off, w1 + off);
+    let mut sides = [f64::NEG_INFINITY, f64::INFINITY];
+    if a > lo && a < hi && gn_area_at(order, a) > target * (1.0 + MARGIN) {
+        sides[0] = a;
+    }
+    if b > lo && b < hi && gn_area_at(order, b) < target * (1.0 - MARGIN) {
+        sides[1] = b;
+    }
+    sides
 }
 
 /// `sm_GnStationThumbweight`: a station's equal area thumbweight and its s-derivative: x
@@ -819,6 +922,227 @@ impl StationSystem<'_> {
     }
 }
 
+/// The runs of stations, given by their feet, that are one point: on both faces each foot is
+/// within the pole tolerance of `SmBSplineCurve::Test #15` of the one before, so that each span
+/// between them would give both rails coincident control points. As the first and last of each.
+fn point_runs(feet: &[[Point3; 2]]) -> Vec<(usize, usize)> {
+    let pole_tol = ZONE_TOL_3D / 10.0;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, pair) in feet.windows(2).enumerate() {
+        let [a, b] = pair else { continue };
+        if !a.iter().zip(b).all(|(p, q)| p.closer_than(pole_tol, *q)) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, last)) if *last == i => *last = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    runs
+}
+
+/// How far the stations of `run` are at most from the straight line the span beside the run is
+/// carried on along, on a face or, as a length, in its parameters, where the run becomes its first
+/// station `head` (its last, `tail`: `at_end`). Infinite where that is no number.
+fn run_off(run: &[GnStation], head: &GnStation, tail: &GnStation, at_end: bool) -> f64 {
+    let at = if at_end { tail } else { head };
+    let mut worst = 0.0_f64;
+    for st in run {
+        let ds = st.s - at.s;
+        for f in 0..2 {
+            let along = if at_end {
+                foot_in(head, f, 1, 0)
+            } else {
+                foot(tail, f, 1, 0)
+            };
+            let near = (foot(at, f, 0, 0) + along * ds).distance(foot(st, f, 0, 0));
+            let speed = [2 * f, 2 * f + 1].map(|q| {
+                if at_end {
+                    param_in(head, q, 1, 0)
+                } else {
+                    param(tail, q, 1, 0)
+                }
+            });
+            // (a step in the parameters as long as the foot's step for it)
+            let pace = Vec2::new(speed[0], speed[1]).length();
+            let [u, v] = [(speed[0], 2 * f), (speed[1], 2 * f + 1)].map(|(speed, q)| {
+                let off = param(at, q, 0, 0) + speed * ds - param(st, q, 0, 0);
+                if off == 0.0 {
+                    0.0
+                } else {
+                    off.abs() * along.length() / pace
+                }
+            });
+            for off in [near, u, v] {
+                if off.is_nan() {
+                    return f64::INFINITY;
+                }
+                worst = worst.max(off);
+            }
+        }
+    }
+    worst
+}
+
+/// The one station a run of them that is a point ([`point_runs`]) becomes, as the surface
+/// intersector joins the corners of its curve there: the values of its first station `head` (of
+/// its last, `tail`: `at_end`), the series `head` comes in with and those `tail` goes out with.
+/// `None` where a station of the run is farther than `target` from the line beside it
+/// ([`run_off`]): the run is no plain point then.
+fn joined_station(
+    run: &[GnStation],
+    head: &GnStation,
+    tail: &GnStation,
+    at_end: bool,
+    target: f64,
+) -> Option<GnStation> {
+    if run_off(run, head, tail, at_end) > target {
+        return None;
+    }
+    let at = if at_end { tail } else { head };
+    let values = |series: &mut Ser<f64>, from: &Ser<f64>| {
+        for e in 0..=STORE_E {
+            series.set(0, e, from.at(0, e));
+        }
+    };
+    let mut one = GnStation {
+        s: at.s,
+        w: at.w,
+        before: head.before,
+        sided: head.sided,
+        xl: head.xl,
+        fl: head.fl,
+        vl: head.vl,
+        wdsl: head.wdsl,
+        ..*tail
+    };
+    for (out, back, from) in one
+        .x
+        .iter_mut()
+        .zip(&mut one.xl)
+        .zip(&at.x)
+        .map(|((out, back), from)| (out, back, from))
+    {
+        values(out, from);
+        values(back, from);
+    }
+    for (out, from) in one
+        .f
+        .iter_mut()
+        .chain(&mut one.fl)
+        .zip(at.f.iter().chain(&at.f))
+    {
+        for (series, value) in out.a.iter_mut().zip(&from.a) {
+            values(series, value);
+        }
+    }
+    for out in [&mut one.v, &mut one.vl] {
+        for (series, value) in out.a.iter_mut().zip(&at.v.a) {
+            values(series, value);
+        }
+    }
+    Some(one)
+}
+
+/// The stations with the runs joined, and of them the joined ones that a span ends at, by the bits
+/// of their parameter ([`one_station_a_point`]).
+type JoinedStations = (Vec<GnStation>, Vec<(u64, GnStation)>);
+
+/// "Certify geometry" off: `stations` with each run of them that is one point ([`point_runs`])
+/// made one ([`joined_station`]). A wall whose knot lines lie less than the pole tolerance apart
+/// (an imported one can end in several) has a station on each, and the rails, which are the
+/// Hermite curves through the stations, then hold spans the body check refuses whatever the
+/// tolerance (`Bad Repeated CPts`). A run that is not joined, and a round that is a run as a
+/// whole, stay. With them the joined stations with their series on the pieces before them,
+/// as [`sampled_span_error`] keeps them. `None` where no run is joined. Certified, the stations stay: the proof of a span takes
+/// one knot line in it at most.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; where the pieces before a run do not solve, the run stays.
+fn one_station_a_point(
+    k: &Kernel,
+    sys: &StationSystem<'_>,
+    stations: &[GnStation],
+    target: f64,
+) -> Result<Option<JoinedStations>> {
+    let feet: Vec<[Point3; 2]> = stations
+        .iter()
+        .map(|st| [foot(st, 0, 0, 0), foot(st, 1, 0, 0)])
+        .collect();
+    let end = stations.len().saturating_sub(1);
+    let mut before = Vec::new();
+    let mut kept = Vec::new();
+    let mut from = 0;
+    for (first, last) in point_runs(&feet) {
+        k.check_cancelled(OP_CERTIFY)?;
+        let (Some(run), Some(&(mut head)), Some(tail)) = (
+            stations.get(first..=last),
+            stations.get(first),
+            stations.get(last),
+        ) else {
+            continue;
+        };
+        if first == 0 && last == end {
+            continue;
+        }
+        if first > 0 {
+            match sys.solve_before(k, &mut head) {
+                Ok(()) => {}
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Err(_) => continue,
+            }
+        }
+        // A run bends where one of its stations does, most often at one end of it (a wall's own
+        // edge, past which its extension is straight): the station that bend is on leaves both
+        // spans on their lines. From the other end the whole run is off the line, by up to
+        // `target`, and no halving brings that under the certificate's share of it.
+        let at_end = last == end
+            || (first > 0 && run_off(run, &head, tail, true) < run_off(run, &head, tail, false));
+        let Some(one) = joined_station(run, &head, tail, at_end, target) else {
+            continue;
+        };
+        if one.sided {
+            before.push((one.s.to_bits(), one));
+        }
+        kept.extend_from_slice(stations.get(from..first).unwrap_or_default());
+        kept.push(one);
+        from = last + 1;
+    }
+    if from == 0 {
+        return Ok(None);
+    }
+    kept.extend_from_slice(stations.get(from..).unwrap_or_default());
+    Ok(Some((kept, before)))
+}
+
+/// The spans between `stations` that are one point ([`point_runs`]) and that `joined`, the
+/// stations with their runs made one ([`one_station_a_point`]), leaves out.
+fn spans_left_out(stations: &[GnStation], joined: &[GnStation]) -> Vec<PointSpan> {
+    let pole_tol = ZONE_TOL_3D / 10.0;
+    let held: std::collections::HashSet<u64> = joined.iter().map(|st| st.s.to_bits()).collect();
+    let mut out = Vec::new();
+    for pair in stations.windows(2) {
+        let [a, b] = pair else { continue };
+        let feet = [a, b].map(|st| [foot(st, 0, 0, 0), foot(st, 1, 0, 0)]);
+        let [at_a, at_b] = &feet;
+        if at_a
+            .iter()
+            .zip(at_b)
+            .all(|(p, q)| p.closer_than(pole_tol, *q))
+            && !(held.contains(&a.s.to_bits()) && held.contains(&b.s.to_bits()))
+        {
+            out.push(PointSpan {
+                at: [a.s, b.s],
+                feet,
+            });
+        }
+    }
+    out
+}
+
 /// The factor a span's sampled error is taken at as its bound with "Certify geometry" off
 /// ([`sampled_span_error`]). A cubic Hermite span's error is at most `h^4 / 384` times its
 /// largest fourth derivative, reached at its middle where that derivative is constant, and the
@@ -835,11 +1159,14 @@ const SAMPLED_SAFETY: f64 = 2.0;
 /// curves are compared on the forms the station solve evaluates the same way. Returns the
 /// largest distance times [`SAMPLED_SAFETY`], or infinity where a sample is not solved (the
 /// caller then halves the span). `before_memo` keeps each end station's series on the pieces
-/// before it, solved once.
+/// before it, solved once. `sampled` holds the stations solved here by the spans of the rounds
+/// before, by the bits of their parameter: a halved span's quarters are its halves' middles, and
+/// are read, not solved again. The stations this span solves go into `solved`.
 ///
 /// # Errors
 ///
 /// A cancel or an empty fuel tank; every other failure is an infinite estimate.
+#[allow(clippy::too_many_arguments)]
 fn sampled_span_error(
     k: &Kernel,
     sys: &StationSystem<'_>,
@@ -847,6 +1174,8 @@ fn sampled_span_error(
     a: &GnStation,
     b: &GnStation,
     before_memo: &mut std::collections::HashMap<u64, GnStation>,
+    sampled: &std::collections::HashMap<u64, GnStation>,
+    solved: &mut Vec<GnStation>,
 ) -> Result<f64> {
     let ld = nf.width();
     // the end station with its series on the pieces before it (as `build` solves it)
@@ -907,12 +1236,18 @@ fn sampled_span_error(
         for (c, sc) in seed.iter_mut().enumerate() {
             *sc = (1.0 - t) * param(a, c, 0, 0) + t * param(&bb, c, 0, 0);
         }
-        let st = match sys.solve_after(k, s, seed, None) {
-            Ok(st) => st,
-            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                return Err(e)
-            }
-            Err(_) => return Ok(f64::INFINITY),
+        let st = if let Some(st) = sampled.get(&s.to_bits()) {
+            *st
+        } else {
+            let st = match sys.solve_after(k, s, seed, None) {
+                Ok(st) => st,
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Err(_) => return Ok(f64::INFINITY),
+            };
+            solved.push(st);
+            st
         };
         let Ok(rs) = nf.station_rows(&st) else {
             return Ok(f64::INFINITY);
@@ -2067,20 +2402,36 @@ impl GnSectionFsg {
 
         // the certificate
         let mut pieces = 0;
-        let certified = self.certify(
-            k,
-            faces,
-            leader,
-            stations,
-            r,
-            side,
-            tr,
-            tol,
-            equal_area,
-            gn_law,
-            law_round.is_some(),
-            &mut pieces,
-        );
+        let mut prove = |stations, as_before| {
+            self.certify(
+                k,
+                faces,
+                leader,
+                stations,
+                r,
+                side,
+                tr,
+                tol,
+                equal_area,
+                gn_law,
+                law_round.is_some(),
+                &mut pieces,
+                as_before,
+            )
+        };
+        // A chamfer on one pair of offsets that its direct proof refuses is proved by the levels
+        // alone, as before there was one: what those prove is never refused. (Not one held at
+        // every station: refused, it is built on one pair of offsets.)
+        let again = n == 0 && gn_law.is_none() && self.short.is_none() && !k.uncertified_unnoted();
+        let certified = if again {
+            match prove(stations.clone(), false) {
+                made @ (Ok(_)
+                | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => made,
+                Err(_) => prove(stations, true),
+            }
+        } else {
+            prove(stations, false)
+        };
         self.pieces = pieces;
         let (mut stations, bound, spans, [certifications, halvings]) = certified?;
         self.certified_bound = bound;
@@ -2104,7 +2455,9 @@ impl GnSectionFsg {
         };
         for st in stations.iter_mut().skip(1) {
             k.check_cancelled(OP_BUILD)?;
-            system.solve_before(k, st)?;
+            if !st.sided {
+                system.solve_before(k, st)?;
+            }
         }
         // a blend that closes on itself has one station at its seam, solved at the leader's
         // start on the pieces after it and at its end on the pieces before it. A span
@@ -2357,6 +2710,9 @@ impl GnSectionFsg {
     /// ([`GN_HALVINGS_PER_SPAN`] per first span plus `self.halving_budget`,
     /// [`GN_HALVING_BUDGET`]), or a certificate past
     /// [`GN_MAX_STATIONS`], is refused: [`BlendFailure::NotCertified`].
+    ///
+    /// `as_before`: by the certificate's levels alone, without a chamfer's direct proof, what
+    /// gives that up early, or the further knot lines looked for at a crossing station.
     #[allow(clippy::too_many_arguments)]
     fn certify(
         &self,
@@ -2372,7 +2728,9 @@ impl GnSectionFsg {
         law: Option<&GnLaw<'_>>,
         net_law: bool,
         pieces: &mut usize,
+        as_before: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
+        crate::profile::profile_scope!(k, "blend::section::certify");
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
@@ -2400,6 +2758,9 @@ impl GnSectionFsg {
             law: net_law,
         };
         let mut sampled_before: std::collections::HashMap<u64, GnStation> =
+            std::collections::HashMap::new();
+        // the stations solved inside the spans sampled so far, by their parameter's bits
+        let mut sampled_at: std::collections::HashMap<u64, GnStation> =
             std::collections::HashMap::new();
         let ([n0, n1], mut defs) = certificate_faces(k, faces, self.order, law.is_some())?;
         let any_defs = defs.faces.iter().any(Option::is_some);
@@ -2672,16 +3033,25 @@ impl GnSectionFsg {
         let partials = tr.s() + tr.e() + 1;
         for st in &mut stations {
             k.check_cancelled(OP_CERTIFY)?;
-            if st.before.iter().any(|&q| q != 0) {
+            if as_before && st.before.iter().any(|&q| q != 0) {
                 continue;
             }
             let on = [0, 1, 2, 3].map(|q| param(st, q, 0, 0));
             let dir = [0, 1, 2, 3].map(|q| param(st, q, 1, 0));
-            let (after, other) = feet_on_knots(k, faces, on, dir, false, partials)?;
-            if after.iter().all(|&q| q == 0) {
+            let (mut after, other) = feet_on_knots(k, faces, on, dir, false, partials)?;
+            let (mut before, _) = feet_on_knots(k, faces, on, dir, true, partials)?;
+            // (a station placed on a crossing keeps the pieces of its line, and takes those of
+            // the other lines its feet are on: two faces that mirror each other are crossed at
+            // the same station, and the second one's pieces were left to rounding)
+            for ((a, b), &own) in after.iter_mut().zip(&mut before).zip(&st.before) {
+                if own != 0 {
+                    *a = -own;
+                    *b = own;
+                }
+            }
+            if before == st.before {
                 continue;
             }
-            let (before, _) = feet_on_knots(k, faces, on, dir, true, partials)?;
             if other {
                 let tol_on = solve_tol(st.s)?;
                 *st = solve_top(
@@ -2711,16 +3081,33 @@ impl GnSectionFsg {
                 gn_station_thumbweight(k, n, rr, st)?;
             }
         }
+        // (made only where the round as it is would be refused, so what builds so stays)
+        if uncertified {
+            if let Some((joined, before)) = one_station_a_point(k, &sampled_sys, &stations, target)?
+            {
+                if k.joins_point_runs() {
+                    k.note_joined_runs(spans_left_out(&stations, &joined));
+                    stations = joined;
+                    sampled_before.extend(before);
+                } else {
+                    k.note_point_run();
+                }
+            }
+        }
         let mut vary = varying(n, r, &stations, equal_area);
         // a span's certificate worked out ahead ([`SpanAhead`]): without definitions to
         // enclose (whose faces keep what they solved, as the pieces worked out ahead)
         let ahead_on = !uncertified && !any_defs;
+        // whether a chamfer's spans take the levels after their direct proof ([`LevelsToo`])
+        let levels_too = std::sync::atomic::AtomicBool::new(false);
         let certify_ahead = |wk: &Kernel, a: &GnStation, b: &GnStation, item: &AheadItem<'_>| {
             let before = wk.blend_counts.get();
             let mut copy = equal_area.then(|| item.vary.clone());
             let mut reuse = SpanReuse {
                 inherit: item.inherit,
                 start: item.start,
+                levels_only: as_before,
+                levels_too: levels_too.load(Ordering::Relaxed),
                 over_is_halved: true,
                 finest: self.short.map(|_| GN_SHORT_FINEST),
                 ..SpanReuse::default()
@@ -2746,6 +3133,7 @@ impl GnSectionFsg {
                 start: item.start,
                 bound,
                 first: reuse.first,
+                never: reuse.never,
                 kept: reuse.kept,
                 pieces: reuse.pieces,
                 vary: copy,
@@ -2769,11 +3157,16 @@ impl GnSectionFsg {
         // half the parent's
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
+        let mut levels_after = LevelsToo::default();
         // the halving rounds taken so far
         let mut rounds = 0_u32;
         loop {
             let mut all = true;
             let mut unproved = 0_usize;
+            // the spans found over the target so far this round: a chamfer's proof is refused as
+            // soon as they are more than the budget has halvings left for, as it would be after
+            // the round
+            let mut over_now = 0_usize;
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
@@ -2802,6 +3195,7 @@ impl GnSectionFsg {
                     &stations,
                     &bounds,
                     &sampled_before,
+                    &sampled_at,
                 )
             } else {
                 BTreeMap::new()
@@ -2820,21 +3214,26 @@ impl GnSectionFsg {
                         ));
                     };
                     if uncertified {
-                        *bj = match sampled_ahead.remove(&j) {
-                            Some(made) => {
-                                k.work_counters.add_counted(&made.counted);
-                                add_counts(k, &made.counts);
-                                sampled_before.extend(made.before);
-                                made.error?
-                            }
-                            None => sampled_span_error(
+                        *bj = if let Some(made) = sampled_ahead.remove(&j) {
+                            k.work_counters.add_counted(&made.counted);
+                            add_counts(k, &made.counts);
+                            sampled_before.extend(made.before);
+                            sampled_at.extend(made.solved.iter().map(|st| (st.s.to_bits(), *st)));
+                            made.error?
+                        } else {
+                            let mut solved = Vec::new();
+                            let error = sampled_span_error(
                                 k,
                                 &sampled_sys,
                                 &sampled_form,
                                 a,
                                 b,
                                 &mut sampled_before,
-                            )?,
+                                &sampled_at,
+                                &mut solved,
+                            )?;
+                            sampled_at.extend(solved.iter().map(|st| (st.s.to_bits(), *st)));
+                            error
                         };
                         *lj = None;
                         if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
@@ -2859,18 +3258,31 @@ impl GnSectionFsg {
                     let mut reuse = SpanReuse {
                         inherit: lj.as_deref(),
                         start: hint,
+                        levels_only: as_before,
+                        levels_too: levels_too.load(Ordering::Relaxed),
                         over_is_halved: true,
                         finest: self.short.map(|_| GN_SHORT_FINEST),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
                     if ahead_here && !has_ahead(&ahead, j, hint, reads) {
+                        // (with the levels on, a chamfer's spans no further ahead than may be
+                        // needed to refuse it)
+                        let most = if self.order == 0 && levels_too.load(Ordering::Relaxed) {
+                            budget
+                                .saturating_sub(halvings.saturating_add(over_now))
+                                .saturating_add(1)
+                                .max(crate::beside::one_round())
+                        } else {
+                            usize::MAX
+                        };
                         ahead_here = work_ahead(
                             k,
                             &mut ahead,
                             j,
                             hint,
                             &todo,
+                            most,
                             &stations,
                             &vary,
                             &certify_ahead,
@@ -2887,6 +3299,7 @@ impl GnSectionFsg {
                         *bj = made.bound?;
                         reuse.kept = made.kept;
                         reuse.pieces = made.pieces;
+                        reuse.never = made.never;
                         made.first
                     } else {
                         *bj = gn_certify_span_reusing(
@@ -2909,7 +3322,9 @@ impl GnSectionFsg {
                         reuse.first
                     };
                     *pieces = pieces.saturating_add(reuse.pieces);
-                    if self.short.is_some_and(|most| *pieces > most) {
+                    // no halving proves a span over which a contact turns back: the budget's
+                    // refusal, without spending it
+                    if reuse.never || self.short.is_some_and(|most| *pieces > most) {
                         return Err(SolidError::blend(
                             OP_CERTIFY,
                             BlendFailure::NotCertified {
@@ -2920,6 +3335,18 @@ impl GnSectionFsg {
                     }
                     if !bj.is_finite() {
                         unproved += 1;
+                        let chamfer = self.order == 0 && !any_defs && self.short.is_none();
+                        if chamfer
+                            && levels_after.given_up(unproved, budget.saturating_sub(halvings))
+                        {
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::NotCertified {
+                                    halvings,
+                                    stations: stations.len(),
+                                },
+                            ));
+                        }
                     }
                     // the next span's first level: one coarser than this one's first proved
                     hint = start_after(first);
@@ -2950,6 +3377,16 @@ impl GnSectionFsg {
                 let within = *bj <= target;
                 if !within {
                     all = false;
+                    over_now += 1;
+                    if self.order == 0 && halvings.saturating_add(over_now) > budget {
+                        return Err(SolidError::blend(
+                            OP_CERTIFY,
+                            BlendFailure::NotCertified {
+                                halvings,
+                                stations: stations.len(),
+                            },
+                        ));
+                    }
                 }
             }
             if all {
@@ -3014,18 +3451,24 @@ impl GnSectionFsg {
                         BlendFailure::SectionDegenerate(SectionDegeneracy::SpanCannotSplit),
                     ));
                 }
-                let mut seed = [0.0_f64; 4];
-                for (c, sc) in seed.iter_mut().enumerate() {
-                    *sc = 0.5 * (param(a, c, 0, 0) + param(b, c, 0, 0));
+                // (sampled, the span's middle is solved already: the same equations from the
+                // same seed)
+                if let Some(st) = sampled_at.get(&mid.to_bits()) {
+                    next.push(*st);
+                } else {
+                    let mut seed = [0.0_f64; 4];
+                    for (c, sc) in seed.iter_mut().enumerate() {
+                        *sc = 0.5 * (param(a, c, 0, 0) + param(b, c, 0, 0));
+                    }
+                    let tol_mid = solve_tol(mid)?;
+                    let mut st = solve_top(
+                        k, faces, center, mid, seed, r, side, tr, tol_mid, n, None, false, law,
+                    )?;
+                    if equal_area {
+                        gn_station_thumbweight(k, n, rr, &mut st)?;
+                    }
+                    next.push(st);
                 }
-                let tol_mid = solve_tol(mid)?;
-                let mut st = solve_top(
-                    k, faces, center, mid, seed, r, side, tr, tol_mid, n, None, false, law,
-                )?;
-                if equal_area {
-                    gn_station_thumbweight(k, n, rr, &mut st)?;
-                }
-                next.push(st);
                 next_bounds.push(-1.0);
                 next_bounds.push(-1.0);
                 next_levels.push(lj.clone());
@@ -3044,6 +3487,16 @@ impl GnSectionFsg {
             parents = next_parents;
             stalled = next_stalled;
             rounds = rounds.saturating_add(1);
+            // (set between two rounds, so every span of a round is certified alike)
+            let too = !as_before && levels_after.after(rounds, unproved, halvings, budget);
+            levels_too.store(too, Ordering::Relaxed);
+        }
+        // (sampled, each end station's series on the pieces before it are solved already:
+        // `build` does not solve them again)
+        for st in stations.iter_mut().skip(1) {
+            if let Some(kept) = sampled_before.get(&st.s.to_bits()) {
+                *st = *kept;
+            }
         }
         let mut bound = 0.0_f64;
         for &b in &bounds {
@@ -3182,6 +3635,8 @@ struct SpanAhead {
     bound: Result<f64>,
     /// [`SpanReuse::first`].
     first: Option<u32>,
+    /// [`SpanReuse::never`].
+    never: bool,
     /// [`SpanReuse::kept`].
     kept: Option<CertifiedLevel>,
     /// [`SpanReuse::pieces`].
@@ -3241,7 +3696,8 @@ fn has_ahead(
 /// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
 /// the walk. Each span's pieces are shared over the same workers once more, taken by those
 /// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
-/// longer certifies each one on a single thread.
+/// longer certifies each one on a single thread. At most `most` spans at a time: the walk asks
+/// again where it comes to one not worked out.
 #[allow(clippy::too_many_arguments)]
 fn work_ahead(
     k: &Kernel,
@@ -3249,6 +3705,7 @@ fn work_ahead(
     j: usize,
     hint: u32,
     todo: &[(usize, Option<Arc<CertifiedLevel>>)],
+    most: usize,
     stations: &[GnStation],
     vary: &GnVarying,
     certify: &(impl Fn(&Kernel, &GnStation, &GnStation, &AheadItem<'_>) -> SpanAhead + Sync),
@@ -3268,6 +3725,9 @@ fn work_ahead(
         let made = ahead.get(i).map_or(&[][..], Vec::as_slice);
         let fits = made.iter().find(|(s, _)| takes(s, guess, reads));
         if fits.is_none() {
+            if items.len() >= most {
+                break;
+            }
             items.push((
                 *i,
                 a,
@@ -3297,6 +3757,7 @@ fn work_ahead(
                     "a span worked out ahead past the round's",
                 )),
                 first: None,
+                never: false,
                 kept: None,
                 pieces: 0,
                 vary: None,
@@ -3324,6 +3785,8 @@ struct SampledAhead {
     error: Result<f64>,
     /// The memo's entries the span added (its end station's series on the pieces before it).
     before: std::collections::HashMap<u64, GnStation>,
+    /// The stations it solved inside the span.
+    solved: Vec<GnStation>,
     /// The kernel's work counts the span made.
     counted: Counted,
     /// The blend counts the span made.
@@ -3334,8 +3797,8 @@ struct SampledAhead {
 /// still to decide (`bounds` below 0), worked out ahead on threads beside each other
 /// ([`crate::beside::work_beside`]), by span. Not upstream. A span's error reads only its
 /// two stations, the station system (whose memos cannot change a result) and the memo of
-/// end stations solved before, which a worker is given its span's entry of: so each is the
-/// error the walk would make, bit for bit, and the walk takes them in span order, adding
+/// end stations solved before, which a worker is given its span's entry of, and the stations
+/// the rounds before solved (`sampled`, not added to within a round): so each is the error the walk would make, bit for bit, and the walk takes them in span order, adding
 /// the work of exactly those it takes. Empty where the spans are not shared (fewer than
 /// two, or the helper declines): the walk then works them out itself.
 fn sampled_errors_ahead(
@@ -3345,6 +3808,7 @@ fn sampled_errors_ahead(
     stations: &[GnStation],
     bounds: &[f64],
     memo: &std::collections::HashMap<u64, GnStation>,
+    sampled: &std::collections::HashMap<u64, GnStation>,
 ) -> BTreeMap<usize, SampledAhead> {
     let todo: Vec<usize> = bounds
         .iter()
@@ -3358,6 +3822,7 @@ fn sampled_errors_ahead(
     let worked = crate::beside::work_beside(k, todo.len(), |wk, x| {
         let start = wk.blend_counts.get();
         let mut before = std::collections::HashMap::new();
+        let mut solved = Vec::new();
         let ends = todo
             .get(x)
             .and_then(|&j| Some((stations.get(j)?, stations.get(j + 1)?)));
@@ -3367,26 +3832,32 @@ fn sampled_errors_ahead(
                 if let Some(&st) = memo.get(&key) {
                     before.insert(key, st);
                 }
-                sampled_span_error(wk, sys, nf, a, b, &mut before)
+                sampled_span_error(wk, sys, nf, a, b, &mut before, sampled, &mut solved)
             }
             None => Err(SolidError::invalid_input(
                 OP_CERTIFY,
                 "a span sampled ahead past the round's",
             )),
         };
-        (error, before, counts_since(start, wk.blend_counts.get()))
+        (
+            error,
+            before,
+            solved,
+            counts_since(start, wk.blend_counts.get()),
+        )
     });
     let Some(worked) = worked else {
         return BTreeMap::new();
     };
     todo.into_iter()
         .zip(worked)
-        .map(|(j, ((error, before, counts), counted))| {
+        .map(|(j, ((error, before, solved, counts), counted))| {
             (
                 j,
                 SampledAhead {
                     error,
                     before,
+                    solved,
                     counted,
                     counts,
                 },
@@ -3425,10 +3896,59 @@ fn add_counts(k: &Kernel, more: &BlendCounts) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tay::gn_area_sum;
     use super::*;
     use crate::geom::extent2d::Extent2d;
-    use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    /// The levels wait while the direct proof closes in, and are taken where it does not.
+    #[test]
+    fn a_chamfer_s_levels_wait_while_its_direct_proof_closes_in() {
+        let taken = |unproved: &[usize], first: usize| {
+            let budget = first * GN_HALVINGS_PER_SPAN + GN_HALVING_BUDGET;
+            let (mut levels, mut halvings) = (LevelsToo::default(), 0);
+            unproved
+                .iter()
+                .zip(1_u32..)
+                .filter_map(|(&n, round)| {
+                    halvings += n;
+                    levels.after(round, n, halvings, budget).then_some(round)
+                })
+                .collect::<Vec<_>>()
+        };
+        // the run-on of a chamfer along two pipes, whose walls run together (counted on a model)
+        assert_eq!(taken(&[36, 26, 28, 13], 41), [0_u32; 0]);
+        // no span is proved: each round leaves twice as many, and the levels are taken from the
+        // third on
+        assert_eq!(taken(&[16, 32, 64, 128, 256], 16), [3, 4, 5]);
+        // as many are left each round, but half the budget is spent
+        assert_eq!(taken(&[20; 5], 1), [4, 5]);
+        // a place no halving proves: once
+        assert_eq!(taken(&[2, 1, 1, 2, 2, 1, 1, 2, 2, 2], 40), [8]);
+    }
+
+    /// The proof is given up where the levels leave over three quarters of the halves unproved too
+    /// and the budget ends before halving comes down to the pieces they looked at.
+    #[test]
+    fn a_chamfer_s_proof_is_given_up_where_its_levels_do_not_close_in() {
+        let mut levels = LevelsToo::default();
+        for (round, unproved, halvings) in [(1, 16, 16), (2, 32, 48)] {
+            assert!(!levels.after(round, unproved, halvings, 4000));
+            assert!(!levels.given_up(2 * unproved, 0), "no levels were taken");
+        }
+        assert!(levels.after(3, 64, 112, 4000));
+        // a quarter of the 128 halves proved: it closes in
+        assert!(!levels.given_up(96, 0));
+        assert!(levels.given_up(97, 3888));
+        // the budget comes down to the pieces
+        assert!(!levels.given_up(97, 97 * 63));
+        // few spans are left to their halvings
+        let few = LevelsToo {
+            before: 4,
+            stuck: true,
+        };
+        assert!(!few.given_up(8, 0));
+    }
 
     /// #32976: the spans left unproved round by round, as measured on variable rounds. A proof
     /// that does not close in is given up after three rounds of halving that did not help, or
@@ -3465,6 +3985,121 @@ mod tests {
             &[21, 16, 13, 9, 5, 4, 1, 0],
         ] {
             assert_eq!(stops_after(closes), None, "{closes:?}");
+        }
+    }
+
+    /// A station at `s` whose feet run along x at `speed` (its parameters with them), 1 apart in y.
+    fn station_along_x(s: f64, x: f64, speed: f64) -> GnStation {
+        let line = |at: f64, by: f64| {
+            let mut series = Ser::constant(at);
+            series.set(1, 0, by);
+            series
+        };
+        let still = Ser::constant(0.0);
+        let foot_at = |y: f64| VSer {
+            a: [line(x, speed), Ser::constant(y), still],
+        };
+        let feet = [foot_at(0.0), foot_at(1.0)];
+        let params = [line(x, speed), still, line(x, speed), still];
+        GnStation {
+            s,
+            x: params,
+            f: feet,
+            v: foot_at(0.5),
+            w: f64::NAN,
+            wds: f64::NAN,
+            steps: 0,
+            before: [0; 4],
+            sided: true,
+            xl: params,
+            fl: feet,
+            vl: foot_at(0.5),
+            wdsl: f64::NAN,
+        }
+    }
+
+    /// Stations on knot lines closer together than the check's pole tolerance are one point: the
+    /// wall of shell-close-knot-wall.step ends in five of them, 7.7e-7 apart. They become the
+    /// round's end, which comes in as the first of them does; in the middle of a round the one
+    /// station also goes out as the last does. Lines farther apart than that keep their stations,
+    /// and so does a run the span beside it does not carry on through.
+    #[test]
+    fn stations_on_lines_that_are_one_point_become_one() {
+        let step = 7.7e-7;
+        let xs: Vec<f64> = [0.0, 1.0, 2.0]
+            .into_iter()
+            .chain((1..=5).map(|i| 2.0 + f64::from(i) * step))
+            .collect();
+        let feet: Vec<[Point3; 2]> = xs
+            .iter()
+            .map(|&x| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+            .collect();
+        assert_eq!(point_runs(&feet), [(2, 7)]);
+        let apart: Vec<[Point3; 2]> = feet.iter().map(|f| f.map(|p| p * 1.4)).collect();
+        assert!(point_runs(&apart).is_empty());
+
+        let run: Vec<GnStation> = xs
+            .iter()
+            .skip(2)
+            .map(|&x| station_along_x(x, x, 1.0))
+            .collect();
+        let (head, tail) = (run[0], station_along_x(xs[7], xs[7], 1.01));
+        let target = 2e-7;
+        let one = joined_station(&run, &head, &tail, true, target).expect("the end");
+        assert_eq!((one.s, foot(&one, 0, 0, 0).x), (xs[7], xs[7]));
+        assert_eq!(foot_in(&one, 1, 0, 0).x, xs[7]);
+        assert_eq!(
+            (foot_in(&one, 0, 1, 0).x, param_in(&one, 2, 1, 0)),
+            (1.0, 1.0)
+        );
+        let one = joined_station(&run, &head, &tail, false, target).expect("the middle");
+        assert_eq!((one.s, foot(&one, 0, 0, 0).x), (xs[2], xs[2]));
+        assert_eq!(
+            (foot_in(&one, 0, 1, 0).x, foot(&one, 0, 1, 0).x),
+            (1.0, 1.01)
+        );
+
+        // a round that slows by 4 percent where the wall ends: the run is on the line that comes
+        // in to its last station, and 1.5e-7 off the one that goes out of its first
+        let slower = station_along_x(xs[7], xs[7], 0.96);
+        assert!(run_off(&run, &head, &slower, true) < 1e-12);
+        let off = run_off(&run, &head, &slower, false);
+        assert!((off - 0.04 * 5.0 * step).abs() < 1e-12, "{off}");
+
+        let mut jump = run.clone();
+        jump[3] = station_along_x(xs[5], xs[5] + 3e-7, 1.0);
+        assert!(joined_station(&jump, &head, &tail, true, target).is_none());
+
+        // the five spans left out; a rail cut at the wall's end keeps the first of them, one cut
+        // where the run starts keeps none
+        let stations: Vec<GnStation> = xs.iter().map(|&x| station_along_x(x, x, 1.0)).collect();
+        let joined = vec![stations[0], stations[1], stations[7]];
+        let left_out = spans_left_out(&stations, &joined);
+        assert_eq!(left_out.len(), 5);
+        assert_eq!(left_out[0].at, [xs[2], xs[3]]);
+        for (cut, keeps) in [(xs[7], true), (xs[3], false), (xs[2], false)] {
+            let mut k = Kernel::default();
+            let ((), found) = k.with_point_runs_joined(true, |k| {
+                k.note_joined_runs(left_out.clone());
+                assert!(k.joined_runs_cut_off());
+                let rail = BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 1,
+                    control_points: &[Vec3::ZERO, Vec3::new(cut, 0.0, 0.0)],
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[2, 2],
+                    knots: &[0.0, cut],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap();
+                let rail = crate::curve::curve::Curve::from(rail);
+                k.note_rail_keeping_a_run(&rail, 5e-7).unwrap();
+                assert_eq!(k.joined_runs_cut_off(), !keeps);
+            });
+            assert!(found.any);
+            assert_eq!(found.kept, keeps, "cut at {cut}");
         }
     }
 
@@ -3530,14 +4165,14 @@ mod tests {
         ))
     }
 
-    /// `EqualAreaThumbweight` for orders 2 to 4 over wedges from 0.3 to 3 radians: the
-    /// values fork d01d7b0 gives (built locally, `-ffp-contract=off`), bit for bit; the
-    /// wedges too shut for any thumbweight are refused, as there. At a square corner the
-    /// section takes off what the circle does, `(1 - pi/4) r^2` (closed form).
+    /// `EqualAreaThumbweight` for orders 2 to 4 over wedges from 0.05 to 3.1 radians. At a square
+    /// corner the section takes off what the circle does, `(1 - pi/4) r^2` (closed form).
     /// The fork's `EqualAreaThumbweight` at 7102bc5 (b9d6a72's bracket below -1, the
     /// closed-form integrand and the `sin`/`cos` target; built locally, `SMLib` and `SM_API`
-    /// only, and run on these inputs): every value bit for bit. Before b9d6a72 the sharp
-    /// wedges (0.05, 0.3, 1.0) had none.
+    /// only, and run on these inputs): every value within 1e-12 of `1 - w`, but at order 2 on
+    /// the sharpest wedge, 1.7e-11, which is its own Simpson sum's error there: the sums here are
+    /// over Gauss's nodes ([`super::super::tay::AREA_NODES`]). Before b9d6a72 the sharp wedges
+    /// (0.05, 0.3, 1.0) had none.
     #[test]
     fn equal_area_thumbweights_are_the_fork_s() {
         let al = [
@@ -3585,7 +4220,9 @@ mod tests {
         for (n, row) in (2..=4).zip(fork) {
             for (&alpha, want) in al.iter().zip(row) {
                 let got = GnSectionFsg::equal_area_thumbweight(n, alpha).unwrap();
-                assert_eq!(got.to_bits(), want.to_bits(), "n {n} alpha {alpha}: {got}");
+                let near = if n == 2 && alpha < 0.1 { 3e-11 } else { 1e-12 };
+                let off = (got - want).abs();
+                assert!(off < near * (1.0 - want), "n {n} alpha {alpha}: {got}");
             }
         }
         for alpha in al {
@@ -3606,10 +4243,7 @@ mod tests {
         // thumbweight given is kept
         let k = Kernel::default();
         let g = GnSectionFsg::new(2, GN_DEFAULT_THUMBWEIGHT);
-        assert_eq!(
-            g.thumbweight_at(&k, 0.0).unwrap().to_bits(),
-            (-0.52521240458755813_f64).to_bits()
-        );
+        assert!((g.thumbweight_at(&k, 0.0).unwrap() + 0.52521240458755813_f64).abs() < 1e-12);
         assert_eq!(g.thumbweight, GN_THUMBWEIGHT_EQUAL_AREA);
         assert_eq!(
             GnSectionFsg::new(2, 0.3).thumbweight_at(&k, 0.7).unwrap(),
@@ -3646,6 +4280,42 @@ mod tests {
         assert!(GnSectionFsg::is_valid(2, stale_marker));
         assert_eq!(stale.thumbweight_at(&k, 0.0).unwrap(), stale_marker);
         assert_eq!(stale.thumbweight_at(&k, -0.5).unwrap(), stale_marker);
+    }
+
+    /// The thumbweight solve gives the plain bisection's root, bit for bit, or fails with it, from
+    /// walls nearly in line to walls nearly folded together.
+    #[test]
+    fn an_equal_area_thumbweight_is_the_plain_bisection_s() {
+        let plain = |n: usize, u: f64| -> Option<f64> {
+            let target = gn_target(&Tay::<f64>::lift(u)).at(0);
+            let (mut lo, mut hi) = (-1.0_f64, 1.0 - 1.0e-9);
+            while gn_area_sum::<f64>(n, lo) < target {
+                (lo, hi) = (2.0 * lo - 1.0, lo);
+                if lo < -1.0e3 {
+                    return None;
+                }
+            }
+            while hi - lo > 1.0e-15 * (1.0 - lo) {
+                let mid = 0.5 * (lo + hi);
+                if gn_area_sum::<f64>(n, mid) > target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            Some(0.5 * (lo + hi))
+        };
+        for n in 2..=GN_MAX_ORDER {
+            for u in [0.01, 0.2, 0.51, 0.8, 1.1, 1.3, 1.45, 1.53, 1.56, 1.5705] {
+                assert_eq!(
+                    gn_equal_area_w_solve(n, u).ok().map(f64::to_bits),
+                    plain(n, u).map(f64::to_bits),
+                    "order {n}, u {u}"
+                );
+            }
+            let series = gn_area_sum(n, Tay::of_terms(-0.7, 1.0));
+            assert_eq!(gn_area_series_at(n, -0.7), series);
+        }
     }
 
     /// b8ec238 (smlib#109): each order and u is solved once, and a kept thumbweight is
@@ -4043,6 +4713,7 @@ mod tests {
                     start,
                     bound: Ok(bound),
                     first: Some(start + 1),
+                    never: false,
                     kept: None,
                     pieces: 0,
                     vary: None,

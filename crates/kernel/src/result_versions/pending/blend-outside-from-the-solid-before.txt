@@ -1,0 +1,1 @@
+blend: a blended solid's outside is read off the solid before the blend, not by rays, which also made the UV trims of the faces they met, so an edge joined to such a face can get another tolerance

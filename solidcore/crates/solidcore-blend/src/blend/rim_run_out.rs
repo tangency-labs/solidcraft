@@ -68,6 +68,23 @@ fn whole_circle(b: &Brep, e: EdgeId) -> Result<Option<Circle>> {
     }))
 }
 
+/// The radius of the whole circular rim `e` with a plane or a cylinder on each side: `None` for any
+/// other edge, which neither [`plan_past_narrow_side`] nor [`wider_than_its_end`] answers for.
+///
+/// # Errors
+/// The kernel's errors from the topology reads.
+pub fn flat_or_round_rim(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let Some(rim) = whole_circle(b, e)? else {
+        return Ok(None);
+    };
+    for f in edge::faces(b, e, None)? {
+        if support_of(b, f)?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(rim.radius))
+}
+
 /// Whether `c` lies about the axis of `rim`: parallel axes, the centre on the axis.
 fn coaxial(c: &Circle, rim: &Circle, zone: f64) -> bool {
     c.axis.cross(rim.axis).length() <= SAME_AXIS
@@ -264,6 +281,62 @@ pub fn plan_past_narrow_side(
     // circle here (the room above is up to the kept face's nearest other edge)
     planned.bands = [None; 2];
     Ok(Some(planned))
+}
+
+/// Where the round of radius `size`, or the chamfer `size` along both faces, of the rod's end rim
+/// `edge` does not fit the rod: the rim a whole convex circle of radius `R < size` between a flat
+/// disc it bounds alone and the cylinder about it. The point at the rim's middle, and `R` less
+/// the slack the executives' own bound has. `None` where that is not the case, or `size` is `R`
+/// to a millionth.
+///
+/// No other construction makes one either. A ball touching the cylinder from inside has its centre
+/// `R - size < 0` from the axis, and a chamfer would end on the disc past its centre. The
+/// run-out past a narrow side ([`plan_past_narrow_side`]) wants a round's centre further from the
+/// axis than the radius, and it lies nearer than `R`; a chamfer's contact it wants within the disc.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the evaluation.
+pub fn wider_than_its_end(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    size: f64,
+) -> Result<Option<(Point3, f64)>> {
+    let Some(rim) = whole_circle(b, edge)? else {
+        return Ok(None);
+    };
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !(size > rim.radius * (1.0 + 1.0e-6)) || is_concave_edge(k, b, edge)? {
+        return Ok(None);
+    }
+    let zone = (rim.radius * 1e-7).max(1e-7);
+    let (mut disc, mut wall) = (false, false);
+    for f in edge::faces(b, edge, None)? {
+        match support_of(b, f)? {
+            Some(Support::Plane(p, n)) => {
+                disc = n.cross(rim.axis).length() <= SAME_AXIS
+                    && (rim.centre - p).dot(n).abs() <= zone
+                    && plane_disc(b, f, edge)?;
+            }
+            Some(Support::Cylinder(centre, axis, radius)) => {
+                let c = Circle {
+                    centre,
+                    axis,
+                    radius,
+                };
+                wall = coaxial(&c, &rim, zone) && (radius - rim.radius).abs() <= zone;
+            }
+            None => return Ok(None),
+        }
+    }
+    if !(disc && wall) {
+        return Ok(None);
+    }
+    let Some(curve) = edge::curve(b, edge)? else {
+        return Ok(None);
+    };
+    let at = curve.evaluate_point(k, b.edge(edge)?.interval.evaluate(0.5))?;
+    Ok(Some((at, rim.radius * (1.0 - 1.0e-13))))
 }
 
 /// How far out from the rim a plane `face` that runs outward from it (`into` along the

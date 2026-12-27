@@ -638,6 +638,23 @@ fn moves_a_full_break(fixed: &[f64], knots: &[f64], degree: usize) -> bool {
         })
 }
 
+impl BSplineSurface {
+    /// Whether this net has full breaks nearer each other than a curve's copy keeps them: a
+    /// curve made of its row spreads them ([`moves_a_full_break`]), this net's own copy does not.
+    pub(crate) fn has_breaks_a_curve_would_move(&self) -> bool {
+        self.gw_nurb().is_some_and(|nurb| {
+            let (p, q) = nurb.degrees();
+            [(nurb.u_knots(), p), (nurb.v_knots(), q)]
+                .into_iter()
+                .any(|(knots, degree)| {
+                    let mut fixed = knots.to_vec();
+                    fixup_knot_vector(&mut fixed, EFF_ZERO_PARAM);
+                    moves_a_full_break(&fixed, knots, degree)
+                })
+        })
+    }
+}
+
 /// [`fixup_knot_vector`] on the knots of a net of this `degree`, left as they were where it
 /// would move a full break ([`moves_a_full_break`]).
 fn fixup_net_knots(knots: &mut [f64], degree: usize) {

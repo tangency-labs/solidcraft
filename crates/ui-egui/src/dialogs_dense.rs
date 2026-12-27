@@ -4927,6 +4927,7 @@ mod tests {
             *radius = "3.5 mm".into();
         }
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+        copy.model.set_names_sizes(true);
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
         // the two rounds on each 6 mm end face meet at r = 3 (a full round): solidcore built that size before naming it
         assert!(refused.contains("it builds at a radius of 3 mm"), "{refused}");
@@ -4947,6 +4948,57 @@ mod tests {
         }
         let st = crate::open_meshing::session_world(&h.app.session);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "applying the offered fit size builds a valid body");
+    }
+
+    /// A radius too large is refused with no size; while its window stays open as it is, the size
+    /// is found beside it and the refusal then names the one it names when asked for it outright.
+    /// A refusal OK left in the window is completed too. Another radius ends the search.
+    #[test]
+    fn a_refused_fillet_s_open_window_is_told_the_size_that_fits() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0], "body_name": "Bar"})).unwrap();
+        let uprights = [[14.0, 0.0], [28.0, 0.0], [14.0, 6.0], [28.0, 6.0]];
+        h.app.session.selection = uprights.iter().map(|&[x, y]| edge_sel(&h.app.session, Vec3::new(x, y, 5.0)).unwrap()).collect();
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        let set_radius = |h: &mut Harness, to: &str| {
+            let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() else { panic!("a fillet window") };
+            *radius = to.into();
+        };
+        // the frames until the refusal shows, or the size after it
+        let refused = |h: &mut Harness, sized: bool| -> String {
+            for _ in 0..200 {
+                h.frames_after_preview(1);
+                if sized {
+                    h.app.preview.wait_for_size();
+                }
+                if let Some(error) = h.app.preview.error.clone().filter(|_| h.app.preview.sizing() != sized) {
+                    return error;
+                }
+            }
+            panic!("no refusal, sized: {sized}: {:?}", h.app.preview.error);
+        };
+        let names = |e: &str| solidcraft_engine::kernel::named_blend_fit(e);
+        set_radius(&mut h, "3.5 mm");
+        let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+        copy.model.set_names_sizes(true);
+        let asked = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().largest_fit();
+        assert!(asked.is_some());
+        let at_once = refused(&mut h, false);
+        assert_eq!(names(&at_once), None, "{at_once}");
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.refuse(&h.app, at_once);
+        h.app.dialog = Some(dialog);
+        let named = refused(&mut h, true);
+        assert_eq!(names(&named), asked, "{named}");
+        let said = h.app.dialog.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert_eq!(names(&said), asked, "OK's refusal: {said}");
+        // another radius: the search for this one is over, and a new one starts for it
+        h.app.dialog.as_mut().unwrap().error = None;
+        set_radius(&mut h, "1 mm");
+        for _ in 0..60 {
+            h.frames_after_preview(1);
+        }
+        assert!(h.app.preview.error.is_none() && !h.app.preview.sizing(), "{:?}", h.app.preview.error);
     }
 
     #[test]

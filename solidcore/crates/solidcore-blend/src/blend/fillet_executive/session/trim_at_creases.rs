@@ -84,7 +84,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_overflow::{
     continued_cone_covering, creases, creases_with_surface, distance_to_surface, edge_curve,
     edge_on_continued_wall, edge_on_surface, extend, in_material, make_extension_face, plane_of,
-    shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
+    shallow_bore_creases, turned_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -274,6 +274,7 @@ fn merge_curves(
     mut curves: Vec<Curve>,
     intersection: Option<Surface>,
 ) -> Result<(Vec<FaceId>, Vec<EdgeId>)> {
+    crate::profile::profile_scope!(k, "trim::merge_curves");
     let key_of = env.key_of;
     let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
         key: key_of(EntityRef::Edge(e)).key,
@@ -299,6 +300,7 @@ fn merge_curves(
 
 /// `DeleteFace(f, TRUE)` on `b`, notified through `env`.
 fn delete(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, f: FaceId) -> Result<()> {
+    crate::profile::profile_scope!(k, "trim::delete_face");
     let mut marks = Marks::default();
     delete_face(
         k,
@@ -322,6 +324,7 @@ pub(super) fn drop_on(
     interval: &crate::geom::extent1d::Extent1d,
     point: Point3,
 ) -> Result<Option<(f64, f64)>> {
+    crate::profile::profile_scope!(k, "trim::drop_on");
     let d = curve.drop_point(
         k,
         interval,
@@ -488,11 +491,107 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
 /// and on the whole surface only where that trim is refused and a face was read away from the rail.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent switches and facts of one trim
 struct RailReading {
     /// On the face's whole surface, not at the nearest point of the face.
     whole_surface: bool,
     /// A face was read further from the rail than the trim's tolerance.
     away: bool,
+    /// The blend of a closed edge was left in rings, some of which reach neither face of that edge
+    /// ([`rings_past_a_gap`]).
+    detached: bool,
+    /// Those rings are taken out.
+    without_detached: bool,
+}
+
+/// Of `kept`, the pieces left of the round face of the closed edge `blended_edge`, those joined to
+/// none that ends on a face of that edge: the rings a blend leaves past a groove it runs across.
+/// The material taken off is what the edge's faces lead to, up to the first of them, and nothing
+/// under these is, so they do not sew. An open edge's are [`prune_detached_extension_pieces`]'s.
+///
+/// # Errors
+/// Those of the topology walks and the drops onto the faces.
+fn rings_past_a_gap(
+    k: &Kernel,
+    sheet: &Brep,
+    kept: &[(FaceId, crate::geom::extent2d::Extent2d)],
+    blended_edge: EdgeId,
+    target: &Brep,
+    on_tol: f64,
+) -> Result<Vec<FaceId>> {
+    if !edge::is_closed(target, blended_edge)? {
+        return Ok(Vec::new());
+    }
+    let own = edge::faces(target, blended_edge, None)?;
+    let pieces: BTreeSet<FaceId> = kept.iter().map(|&(p, _)| p).collect();
+    let mut near: BTreeSet<FaceId> = BTreeSet::new();
+    for &p in &pieces {
+        for e in face::p4::edges(sheet, p, None, false, None)? {
+            if near.contains(&p) || !edge::is_lamina(sheet, e)? {
+                continue;
+            }
+            let at = edge_curve(k, sheet, e)?
+                .evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
+            for &f in &own {
+                // on the face itself, not on its surface carried on
+                let surface = face::p2::surface(target, f)?
+                    .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+                let domain = face::p2::uv_domain(target, f)?;
+                let on =
+                    surface.drop_point::<NoObject>(k, at, &domain, &DropPointOptions::default())?;
+                if on.success && on.gap <= on_tol {
+                    near.insert(p);
+                }
+            }
+        }
+    }
+    if near.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut front: Vec<FaceId> = near.iter().copied().collect();
+    while let Some(p) = front.pop() {
+        for e in face::p4::edges(sheet, p, None, false, None)? {
+            for other in edge::faces(sheet, e, None)? {
+                if pieces.contains(&other) && near.insert(other) {
+                    front.push(other);
+                }
+            }
+        }
+    }
+    Ok(pieces.difference(&near).copied().collect())
+}
+
+/// Whether one of `rings`, pieces of `sheet`'s only blend joined to no other piece
+/// ([`rings_past_a_gap`]), has a boundary edge on none of the surfaces of `gone`, the faces of
+/// `target` taken off. An edge of the body is left open to be sewn to only where a face beside it
+/// was taken off, and lies on that face. So nothing open is there for this one: it stays open, or is
+/// sewn to an edge that has its two faces, and neither is a solid.
+///
+/// # Errors
+/// Those of the topology walks and the drops onto the faces.
+fn ring_is_left_unsewn(
+    k: &Kernel,
+    sheet: &Brep,
+    rings: &[FaceId],
+    target: &Brep,
+    gone: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    for &ring in rings {
+        for e in face::p4::edges(sheet, ring, None, false, None)? {
+            if !edge::is_lamina(sheet, e)? {
+                continue;
+            }
+            let mut on_one = false;
+            for &g in gone {
+                on_one = on_one || edge_on_surface(k, sheet, e, target, g, tol)?;
+            }
+            if !on_one {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// An enclosed bound on the distance from every point of `crease` to the line through
@@ -850,6 +949,7 @@ fn move_edge_onto_crease(
 /// of its control points, on the plane of every face it bounds (a face that is not planar
 /// fails).
 fn move_leftovers_kept(k: &Kernel, target: &Brep, moves: &MovedEdges, tol: f64) -> Result<bool> {
+    crate::profile::profile_scope!(k, "trim::move_leftovers");
     let on = tol * 1e-6;
     for &v in &moves.vertices {
         if target.vertex(v).is_err() {
@@ -1140,6 +1240,7 @@ fn pieces_in_face_to_ends(
     pieces: &mut Vec<Curve>,
     along: &mut Vec<(Curve, bool)>,
 ) -> Result<Vec<(EdgeId, f64)>> {
+    crate::profile::profile_scope!(k, "trim::pieces_in_face");
     let natural = crease.natural_interval();
     let runs = face::p2::classify_free_curve_on_face(k, b, f, crease, natural, tol, true)?;
     // which runs a piece was run on over
@@ -1498,6 +1599,7 @@ fn pieces_ending_at_meets(
     pieces: &mut Vec<Curve>,
     splits: &mut Vec<(EdgeId, f64)>,
 ) -> Result<()> {
+    crate::profile::profile_scope!(k, "trim::pieces_ending_at_meets");
     // classified, met and ended on the crease clamped, so every recorded end is its piece's
     let clamped = crease_as_clamped(crease)?;
     let crease: &Curve = &clamped;
@@ -2018,6 +2120,7 @@ fn edge_lies_along_face(
     tol: f64,
     on_tol: f64,
 ) -> Result<bool> {
+    crate::profile::profile_scope!(k, "trim::edge_lies_along_face");
     if !edge_on_surface(k, sheet, e, target, f, on_tol)? {
         return Ok(false);
     }
@@ -3151,9 +3254,12 @@ impl FilletSession<'_> {
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
-        let mut kept = self.objects.target.snapshot()?;
+        let mut kept = {
+            crate::profile::profile_scope!(k, "trim::snapshot");
+            self.objects.target.snapshot()?
+        };
         // what a second try starts from: the sheet, and the session's notes and stores
-        let whole_sheet = sheet.snapshot()?;
+        let mut whole_sheet = sheet.snapshot()?;
         let error = self.executive.error.clone();
         let records = self.objects.notification_records.clone();
         let attributes = self.objects.attributes.clone();
@@ -3174,23 +3280,38 @@ impl FilletSession<'_> {
         );
         // Not the fork's (solidcraft#38216): refused with a face read away from the rail, the trim
         // is tried once more with every face read at the rail ([`RailReading`]). Refused again, the
-        // first refusal is the one given.
-        if reading.away
-            && trimmed
+        // first refusal is the one given. Then, where a closed edge's blend left rings past a
+        // groove ([`rings_past_a_gap`]), once more without them.
+        let mut tries = Vec::new();
+        if reading.away {
+            tries.push(RailReading {
+                whole_surface: true,
+                ..RailReading::default()
+            });
+        }
+        if reading.detached {
+            tries.push(RailReading {
+                without_detached: true,
+                ..RailReading::default()
+            });
+        }
+        for mut reading in tries {
+            if !trimmed
                 .as_ref()
                 .is_err_and(|e| !e.is_unported_or_cancelled())
-        {
+            {
+                break;
+            }
             self.objects.target.restore(kept);
             kept = self.objects.target.snapshot()?;
-            let first_error = std::mem::replace(&mut self.executive.error, error);
-            let first_records = std::mem::replace(&mut self.objects.notification_records, records);
-            let first_attributes = std::mem::replace(&mut self.objects.attributes, attributes);
+            let first_error = std::mem::replace(&mut self.executive.error, error.clone());
+            let first_records =
+                std::mem::replace(&mut self.objects.notification_records, records.clone());
+            let first_attributes =
+                std::mem::replace(&mut self.objects.attributes, attributes.clone());
             let mut sheet = Brep::new();
             sheet.restore(whole_sheet);
-            let mut reading = RailReading {
-                whole_surface: true,
-                away: false,
-            };
+            whole_sheet = sheet.snapshot()?;
             let (mut second_note, mut second_site) = (None, None);
             let second = self.trim_sheet_into(
                 k,
@@ -3356,13 +3477,16 @@ impl FilletSession<'_> {
             rolled_on.extend(edge::faces(self.objects.target, e, None)?);
         }
         let mut target_boxes = Vec::new();
-        for &f in &target_faces {
-            target_boxes.push(crate::query::face::p1::calculate_bounding_box(
-                k,
-                &*self.objects.target,
-                f,
-                false,
-            )?);
+        {
+            crate::profile::profile_scope!(k, "trim::target_boxes");
+            for &f in &target_faces {
+                target_boxes.push(crate::query::face::p1::calculate_bounding_box(
+                    k,
+                    &*self.objects.target,
+                    f,
+                    false,
+                )?);
+            }
         }
 
         // each blended edge's own fillet faces (not its corners')
@@ -3438,6 +3562,8 @@ impl FilletSession<'_> {
         let mut all_obstacle_walls: BTreeSet<FaceId> = BTreeSet::new();
         // WR-717: the body's edges those creases stand for
         let mut crease_edges: Vec<EdgeId> = Vec::new();
+        // the rings kept past a gap ([`rings_past_a_gap`])
+        let mut kept_past: Vec<FaceId> = Vec::new();
         for s in crate::topology::brep::p1::faces(&sheet, None)? {
             // Each round uses its own section budget; a shared corner must meet all.
             let tangent_budget = if let Some(&i) = round_of.get(&s) {
@@ -3626,14 +3752,15 @@ impl FilletSession<'_> {
                 };
                 let found = match certified {
                     Some(found) => found,
-                    None => match cliffs.get(&f).copied().flatten() {
-                        Some(ContinuedWall::Cone {
+                    None => {
+                        if let Some(ContinuedWall::Cone {
                             origin,
                             axis,
                             radius,
                             tan_angle,
                             ..
-                        }) => {
+                        }) = cliffs.get(&f).copied().flatten()
+                        {
                             let (lo, hi) = (sheet_box.min, sheet_box.max);
                             let corners = [
                                 Point3::new(lo.x, lo.y, lo.z),
@@ -3663,16 +3790,26 @@ impl FilletSession<'_> {
                                 &extended,
                                 body_tol * SECTION_FIT,
                             )?
+                        } else {
+                            let fit = body_tol * SECTION_FIT;
+                            let clipped = !(continues || is_obstacle);
+                            match turned_creases(
+                                k,
+                                &sheet,
+                                s,
+                                self.objects.target,
+                                f,
+                                clipped,
+                                fit,
+                            )? {
+                                Some(found) => found,
+                                None => {
+                                    crate::profile::profile_scope!(k, "trim::creases");
+                                    creases(k, &mut sheet, s, self.objects.target, f, fit)?
+                                }
+                            }
                         }
-                        _ => creases(
-                            k,
-                            &mut sheet,
-                            s,
-                            self.objects.target,
-                            f,
-                            body_tol * SECTION_FIT,
-                        )?,
-                    },
+                    }
                 };
                 // each crease where it lies inside both faces
                 let mut in_face = Vec::new();
@@ -3807,7 +3944,10 @@ impl FilletSession<'_> {
                 .domain;
                 face::p2::set_uv_domain(&mut sheet, p, &domain)?;
                 let inner = face::p2::calculate_an_internal_point(k, &mut sheet, p)?;
-                let (mut inside, mut on_boundary) = in_material(k, self.objects.target, inner)?;
+                let (mut inside, mut on_boundary) = {
+                    crate::profile::profile_scope!(k, "trim::in_material");
+                    in_material(k, self.objects.target, inner)?
+                };
                 if on_boundary {
                     // #19696: a probe next to the piece's own edges is no evidence
                     let clearance =
@@ -3901,6 +4041,25 @@ impl FilletSession<'_> {
                             self.objects.target,
                             &mut piece_round,
                         )?;
+                        let past = rings_past_a_gap(
+                            k,
+                            &sheet,
+                            &kept_of_s,
+                            blended_edge,
+                            self.objects.target,
+                            on_tol,
+                        )?;
+                        reading.detached |= !past.is_empty();
+                        if reading.without_detached {
+                            for p in past {
+                                with_kernel_callbacks(k, &mut sheet, |k, b, env| {
+                                    delete(k, b, env, p)
+                                })?;
+                                piece_round.remove(&p);
+                            }
+                        } else {
+                            kept_past.extend(past);
+                        }
                     }
                 }
             }
@@ -4404,6 +4563,21 @@ impl FilletSession<'_> {
                 "Fillet Error: a blend past its faces reaches every face of the body (its creases and rails enclose no part of it)",
             );
         }
+        // a ring past a gap with nothing to be sewn to is refused as the sewing would refuse it
+        if let (&[only], [curve], 0) = (blended_edges, blended_curves.as_slice(), open_free) {
+            if extensions.is_empty()
+                && ring_is_left_unsewn(k, &sheet, &kept_past, target, &gone_order, 2.0 * on_tol)?
+            {
+                let mid = curve.evaluate_point(k, curve.natural_interval().evaluate(0.5))?;
+                *site = Some((only, mid));
+                return refuse(
+                    note,
+                    FilletErrorType::BadMerge,
+                    CreaseTrimStop::NotSewn,
+                    "Fillet Error: a blend past its faces does not sew into the body along its creases and rails",
+                );
+            }
+        }
         self.with_target_env(k, |k, b, env, _| {
             for f in gone_order {
                 delete(k, b, env, f)?;
@@ -4505,7 +4679,10 @@ impl FilletSession<'_> {
             let before: BTreeSet<FaceId> =
                 crate::topology::brep::p1::faces(b, None)?.into_iter().collect();
             let source_key = |e: EntityRef| notify_key(&sheet, e);
-            p3::merge_brep(k, env, b, &sheet, &source_key, None, None, false)?;
+            {
+                crate::profile::profile_scope!(k, "trim::merge_brep");
+                p3::merge_brep(k, env, b, &sheet, &source_key, None, None, false)?;
+            }
             let mut copies: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)?
                 .into_iter()
                 .filter(|f| !before.contains(f))
@@ -4515,6 +4692,7 @@ impl FilletSession<'_> {
             }
             let listed: Vec<Option<FaceId>> = copies.iter().copied().map(Some).collect();
             let stitched = {
+                crate::profile::profile_scope!(k, "trim::stitch");
                 let mut edits = crate::heal::stitch::p1::BorrowedStitchEdits {
                     env: &mut *env,
                     curve_identity: crate::topology::brep::p9::CurveIdentity::Actual(
@@ -4565,6 +4743,7 @@ impl FilletSession<'_> {
             // free (the fork's ef57570)
             let mut maybe_open = false;
             if stitched.lamina_edges == open_free {
+                crate::profile::profile_scope!(k, "trim::orient");
                 let mut marks = Marks::default();
                 let oriented =
                     p3::orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)?;
@@ -4613,6 +4792,7 @@ impl FilletSession<'_> {
                 .into_iter()
                 .filter(|v| !sewn_vertices.contains(v))
                 .collect();
+            crate::profile::profile_scope!(k, "trim::remove_topological");
             crate::topology::brep::p5::remove_topological_with_notifications(
                 k,
                 b,
@@ -4949,7 +5129,10 @@ pub(super) fn with_body_env_of<R>(
         ));
     }
     crate::geom::context::Context::with_notification_context(k, |k, context| {
-        p3::seed_records(records, body, &key_of);
+        {
+            crate::profile::profile_scope!(k, "trim::seed_records");
+            p3::seed_records(records, body, &key_of);
+        }
         let mut env = NotifyEnv {
             records,
             attributes,

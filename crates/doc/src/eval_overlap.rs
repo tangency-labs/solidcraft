@@ -61,6 +61,17 @@ pub(super) struct Failure {
     pub import_report: Option<Arc<kernel::ImportReport>>,
     pub repair: Option<Arc<kernel::RepairReport>>,
     pub ms: f64,
+    /// The feature built again certified ends with this refusal too
+    /// ([`kernel::rigor::CertifiedRetry::refused_either_way`]), so it is not built again.
+    pub stands: bool,
+}
+
+impl Failure {
+    /// Whether the check's refusal is the feature's result without a certified run: only a refusal
+    /// is, not a check that was stopped or a panic the kernel caught.
+    pub(super) fn is_final(&self) -> bool {
+        self.stands && !matches!(self.error, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))
+    }
 }
 
 /// A check that refused feature `index`'s bodies.
@@ -513,7 +524,14 @@ impl Checks {
             0,
             0,
             Saved::default(),
-            Failure { error: kernel::KernelError::Failed("test check".into()), warning: None, import_report: None, repair: None, ms: 0.0 },
+            Failure {
+                error: kernel::KernelError::Failed("test check".into()),
+                warning: None,
+                import_report: None,
+                repair: None,
+                ms: 0.0,
+                stands: false,
+            },
             move || loop {
                 if stop.is_stopped() {
                     return Err(kernel::KernelError::Failed("the check was stopped".into()));
@@ -718,7 +736,7 @@ mod tests {
     }
 
     fn failure() -> Failure {
-        Failure { error: KernelError::Failed(String::new()), warning: Some("kept".into()), import_report: None, repair: None, ms: 1.0 }
+        Failure { error: KernelError::Failed(String::new()), warning: Some("kept".into()), import_report: None, repair: None, ms: 1.0, stands: false }
     }
 
     fn entry(key: u64) -> CacheEntry {

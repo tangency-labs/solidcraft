@@ -1080,7 +1080,7 @@ keyword_param!(
     "fit",
     &["exact", "reduce", "taper", "keep_edge"],
     "exact, reduce or taper",
-    "What a radius too large for the geometry around the edges does: exact (the default) refuses it naming the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces; keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
+    "What a radius too large for the geometry around the edges does: exact (the default) refuses it at once, not looking for the largest that fits, reduce reduces it where it doesn't fit, taper follows the room along straight edges between planar faces; keep_edge is kept for older scripts and is the same as exact. reduce and taper take type: constant. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `corner`.

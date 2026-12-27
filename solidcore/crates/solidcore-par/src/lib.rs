@@ -13,6 +13,7 @@
 //! A caller asks [`threads`] first and shares its work out over that many copies, or works it out
 //! itself where it is 1. [`map`] does that for a list of independent items.
 
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -53,10 +54,36 @@ fn cores() -> usize {
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
+thread_local! {
+    /// How many callers share the threads this one may start ([`among`]).
+    static SHARED_BY: Cell<usize> = const { Cell::new(1) };
+}
+
+/// `f` as one of `callers` that run beside each other, each on a thread of its own: [`threads`]
+/// gives it its share, so that work inside work does not start the cores many times over. A
+/// thread `f` starts is not told.
+pub fn among<R>(callers: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SHARED_BY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SHARED_BY.with(|c| c.replace(c.get().saturating_mul(callers.max(1)))));
+    f()
+}
+
 /// How many copies of a call's work [`run`] runs at once from the current thread: the installed
-/// pool's, else the cores on the desktop, else 1 (a browser build without threads).
+/// pool's, else the cores on the desktop, else 1 (a browser build without threads); its share of
+/// them [`among`] others.
 #[must_use]
 pub fn threads() -> usize {
+    (all_threads() / SHARED_BY.with(Cell::get).max(1)).max(1)
+}
+
+/// [`threads`] for a caller alone.
+fn all_threads() -> usize {
     if let Some(pool) = pool() {
         return pool.threads().max(1);
     }
@@ -197,6 +224,15 @@ pub fn map<T: Sync, R: Send>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_caller_among_others_gets_its_share_of_the_threads() {
+        let all = threads();
+        assert_eq!(among(2, threads), (all / 2).max(1));
+        assert_eq!(among(2, || among(all, threads)), 1);
+        assert_eq!(among(0, threads), all);
+        assert_eq!(threads(), all);
+    }
 
     #[test]
     fn every_copy_runs_once() {

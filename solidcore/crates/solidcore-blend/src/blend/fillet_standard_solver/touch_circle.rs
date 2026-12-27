@@ -161,6 +161,24 @@ std::thread_local! {
     /// How many corners this thread's rounds have found through their laws alone
     /// ([`law_only_corners_found`]).
     static LAW_ONLY_CORNERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often a trace held past its edge came to where one stopped per end would differ
+    /// ([`per_end_run_ons_noted`]).
+    static PER_END_RUN_ONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often on this thread a round traced with its run-on held
+/// ([`RunOn::Held`](crate::blend::fillet_law::RunOn::Held)) came to a place where the trace
+/// stopped per end ([`RunOn::PerEnd`](crate::blend::fillet_law::RunOn::PerEnd)) may differ: a
+/// count that only grows. Where a variable round leaves it as it was, both run-ons trace the
+/// same round.
+#[must_use]
+pub fn per_end_run_ons_noted() -> u64 {
+    PER_END_RUN_ONS.with(std::cell::Cell::get)
+}
+
+/// Count one such place ([`per_end_run_ons_noted`]).
+pub(crate) fn note_per_end_run_on() {
+    PER_END_RUN_ONS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// How many corners [`round_corners`] has found on this thread through a radius law alone,

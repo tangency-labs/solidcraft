@@ -16548,6 +16548,7 @@ fn a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_b
     // size that builds.
     for window in [(1.75, 5.10), (1.80, 5.05), (1.90, 4.98), (1.95, 4.95)] {
         let mut s = slot_wall_beside_a_rounded_groove(Some(window));
+        s.model.set_names_sizes(true);
         let e = s.execute("solid.chamfer", &slot_wall_chamfer(Some(window), 0.4)).unwrap_err().to_string();
         assert!(!e.contains("1001") && !e.contains("leak"), "{window:?}: {e}");
         assert!(e.contains("larger than the faces beside its edges allow"), "{window:?}: {e}");
@@ -16569,6 +16570,7 @@ fn fillet_fit_reduce_uses_the_largest_radius_that_fits() {
     // #293: 3.5 is too large for the 6 mm end faces of a 14 x 6 x 10 box; reduce gives 3 (a full
     // round), says so, and refits when the box changes.
     let mut s = Session::default();
+    s.model.set_names_sizes(true);
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "6 mm"}));
     run(&mut s, "solid.box", json!({"length": 14, "width": "w", "height": 10, "corner": [14, 0, 0]}));
     let mids = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);

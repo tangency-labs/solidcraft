@@ -18,8 +18,12 @@
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
 
+use solidcore_record::brep::Brep as Record;
+
 use super::Body;
-use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
+use crate::export::Mapped;
+use crate::import::Arrays;
+use crate::{Blend, ChamferSecond, CheckReport, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
 
 /// Why solidcore refuses the 3x2 mixed-convexity corner whose rails cross
 /// ([`MIXED_CORNER_RAILS_CROSS`]): it builds no corner for it yet.
@@ -83,50 +87,102 @@ pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
 /// A blend's result judged as the application keeps it ([`solidcore_ops::body::FinishJudge`]):
 /// its record ([`crate::Brep::to_native_ordered`]) imported as every later operation imports
 /// it ([`crate::Brep::from_record_unchecked`], trusted, its uncertified blend faces marked),
-/// and that body checked ([`crate::Brep::check_owned`]), the check the document makes of the
-/// body it keeps. That check then finds every face, edge and vertex this one passed in the
-/// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
-/// level-2 check of the result decides then.
+/// and a copy of that body checked ([`crate::Brep::check_owned`]), the check the document makes
+/// of the body it keeps. What it made of a result it passes is left for the caller
+/// ([`JudgedAsKept`]), so the export, the import and the check of the body kept are made once.
+/// `None` where a step fails: the level-2 check of the result decides then.
 fn judged_as_kept(result: Body) -> Option<bool> {
     let made = crate::Brep::made_core(result);
-    let (record, order) = made.to_native_ordered().ok()?;
+    let (record, order, arrays, mapped) = made.to_native_for_judge().ok()?;
     let uncertified = made.unchecked_faces(&order).ok()?;
-    let kept = crate::Brep::from_record_unchecked(&record, true, &uncertified).ok()?;
-    kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
+    let form = crate::Brep::from_record_unchecked(&record, true, &uncertified).ok()?;
+    // a copy, as the document checks one: a check leaves its marks on the body it runs on
+    let check = form.try_clone().ok()?.check_owned(crate::CheckLevel::All).ok()?;
+    let valid = check.is_valid();
+    // with the arrays the record was mapped from, and what they mapped to
+    if valid {
+        let left: Judged = (arrays, mapped, JudgedAsKept { record, uncertified, form, check });
+        solidcore_ops::body::leave_judged(Box::new(left));
+    }
+    Some(valid)
+}
+
+/// What a blend's judge made of the result it passed ([`judged_as_kept`]): its record, the faces
+/// of it built with "Certify geometry" off, the body imported from it, and that body's check.
+struct JudgedAsKept {
+    record: Record,
+    uncertified: Vec<usize>,
+    form: crate::Brep,
+    check: CheckReport,
+}
+
+/// What a judge leaves ([`judged_as_kept`]): the flat arrays it exported, what they mapped to
+/// where the record was made from that, and the rest.
+type Judged = (Arrays, Option<Mapped>, JudgedAsKept);
+
+thread_local! {
+    /// What the judge made of the blend's result this thread exported last ([`judged_export`]),
+    /// until the record made from it is asked about ([`crate::Brep::judged`]).
+    static EXPORTED: std::cell::RefCell<Option<JudgedAsKept>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The arrays the judge exported `body` as and what they map to, where `body` is the very result
+/// it passed, unchanged and under the same settings ([`Body::take_judged`]).
+pub(crate) fn judged_export(body: &Body) -> Option<(Arrays, Option<Mapped>)> {
+    let (arrays, mapped, judged) = *body.take_judged()?.downcast::<Judged>().ok()?;
+    EXPORTED.with(|e| e.replace(Some(judged)));
+    Some((arrays, mapped))
+}
+
+impl crate::Brep {
+    /// What the judge of the blend whose result this thread exported last made of `record`, that
+    /// result's: the body imported from it ([`crate::Brep::from_record_unchecked`], trusted), the
+    /// faces taken as uncertified there, and its whole check ([`crate::Brep::check_owned`] of a
+    /// copy), which passed. `None` for any other record. Given once: asked about any record, it is
+    /// let go.
+    pub fn judged(record: &Record) -> Option<(crate::Brep, Vec<usize>, CheckReport)> {
+        let judged = EXPORTED.with(std::cell::RefCell::take)?;
+        (judged.record == *record).then_some((judged.form, judged.uncertified, judged.check))
+    }
 }
 
 thread_local! {
-    /// The body whose check its caller passed, as it was then ([`input_checked_within`]),
-    /// until the blend of that body takes it.
-    static INPUT_CHECKED: std::cell::RefCell<Option<solidcore_ops::body::BodyStamp>> = const { std::cell::RefCell::new(None) };
+    /// The body its caller checked, as it was then, and whether it passed
+    /// ([`input_checked_within`]), until the blend of that body takes it.
+    static INPUT_CHECKED: std::cell::RefCell<Option<(solidcore_ops::body::BodyStamp, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `f` with `body`, as it is now, told checked: SMLib's whole check of it passed (the
-/// caller's own check of the same body). The first blend `f` makes of that body, unchanged,
+/// Runs `f` with `body`, as it is now, told checked: SMLib's whole check of it passed, or did not
+/// (`passes`; the caller's own check of the same body). The first blend `f` makes of that body, unchanged,
 /// takes it as checked instead of checking it again (`solidcore_ops::BlendOptions::input_checked`);
 /// any other blend, of any other body or of this one changed, checks its input as before.
-pub(crate) fn input_checked_within<R>(body: &Body, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<solidcore_ops::body::BodyStamp>);
+pub(crate) fn input_checked_within<R>(body: &Body, passes: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(solidcore_ops::body::BodyStamp, bool)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
             INPUT_CHECKED.with(|c| *c.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(INPUT_CHECKED.with(|c| c.replace(Some(body.stamp()))));
+    let _restore = Restore(INPUT_CHECKED.with(|c| c.replace(Some((body.stamp(), passes)))));
     f()
 }
 
-/// Whether `body`, as it is, is the one its caller told checked ([`input_checked_within`]):
-/// taken, so it serves one blend.
-fn take_input_checked(body: &Body) -> bool {
+/// Whether `body`, as it is, passed the check its caller told of ([`input_checked_within`]), `None`
+/// where it told none of it: taken, so it serves one blend.
+fn take_input_checked(body: &Body) -> Option<bool> {
     INPUT_CHECKED.with(|c| {
         let mut c = c.borrow_mut();
-        let mine = c.as_ref().is_some_and(|s| *s == body.stamp());
-        if mine {
-            *c = None;
-        }
-        mine
+        if c.as_ref().is_some_and(|(s, _)| *s == body.stamp()) { c.take().map(|(_, passes)| passes) } else { None }
+    })
+}
+
+/// Runs `f`, a blend of `w` that takes no options, told what [`blend_call`] tells in them: whether
+/// `body`, which `w` is the copy of, passed its caller's check, and the judge of the result.
+fn told<R>(body: &Body, w: &Body, f: impl FnOnce() -> R) -> R {
+    let checked = take_input_checked(body);
+    solidcore_ops::blend::with_failing_input(w, checked == Some(false), || {
+        solidcore_ops::blend::told(w, checked == Some(true), solidcore_ops::body::FinishJudge(judged_as_kept), f)
     })
 }
 
@@ -261,10 +317,35 @@ fn resolve_edges(call: &'static str, body: &Body, edges: Edges<'_>) -> Result<Pi
     }
 }
 
+thread_local! {
+    /// The body whose next copy for a blend is tagged, and the operand it is tagged as
+    /// ([`copy_tagged_within`]), until that copy is made. Only compared, never read through.
+    static TAGGED_COPY: std::cell::Cell<Option<(*const Body, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the copy its first blend of `body` builds on tagged as operand `operand`
+/// ([`super::history::tag`]): the blend of a tagged copy, without the copy made for the tags alone.
+pub(crate) fn copy_tagged_within<R>(body: &Body, operand: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(*const Body, usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TAGGED_COPY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TAGGED_COPY.with(|c| c.replace(Some((std::ptr::from_ref(body), operand)))));
+    f()
+}
+
 /// A copy of `body` for an operation to build on (`SmApiBrepCopy`): solidcore-ops' operations
-/// change the body they are given.
+/// change the body they are given. Tagged where [`copy_tagged_within`] asks for it.
 fn copy(call: &'static str, body: &Body) -> Result<Body> {
-    ops(call, body, || body.copy())
+    match TAGGED_COPY.with(std::cell::Cell::get) {
+        Some((of, operand)) if std::ptr::eq(of, body) => {
+            TAGGED_COPY.with(|c| c.set(None));
+            super::history::tag(body, operand)
+        }
+        _ => ops(call, body, || body.copy()),
+    }
 }
 
 /// What [`blend`] does with the picked corners' patches.
@@ -475,7 +556,7 @@ fn blend_call(
         return Err(Error::Unsupported);
     }
     const CALL: &str = "blend_call";
-    // the caller's pass of this body's check, for this body as it is ([`input_checked_within`])
+    // the caller's check of this body, for this body as it is ([`input_checked_within`])
     let input_checked = take_input_checked(body);
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
@@ -520,7 +601,7 @@ fn blend_call(
     let options = solidcore_ops::BlendOptions {
         turn: map_turn(turn),
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
-        input_checked,
+        input_checked: input_checked == Some(true),
         square_wall_runs,
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
@@ -540,12 +621,16 @@ fn blend_call(
         Corners::Filled => solidcore_ops::Corners::Filled,
         Corners::Open => solidcore_ops::Corners::Open,
     };
-    let blended = ops(CALL, &w, || solidcore_ops::blend_with_turns(&w, kind, &picked.entities, &each, &each_turns, &back, corners_made, options))
-        .map_err(|e| match e {
-            // A corner SMLib does not set back: the first of the caller's points that picked it.
-            Error::CornerRefused { corner } => at.first.get(corner).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }),
-            e => e,
-        })?;
+    let run = || {
+        solidcore_ops::blend::with_failing_input(&w, input_checked == Some(false), || {
+            solidcore_ops::blend_with_turns(&w, kind, &picked.entities, &each, &each_turns, &back, corners_made, options)
+        })
+    };
+    let blended = ops(CALL, &w, run).map_err(|e| match e {
+        // A corner SMLib does not set back: the first of the caller's points that picked it.
+        Error::CornerRefused { corner } => at.first.get(corner).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }),
+        e => e,
+    })?;
     // Every point that picked an edge an overflowing round removed whole.
     for (flag, &place) in dropped.iter_mut().zip(&picked.place) {
         *flag = blended.dropped.get(place).copied().unwrap_or(false);
@@ -616,14 +701,14 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
-    match firsts {
-        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
+    told(body, &w, || match firsts {
+        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first)),
         _ => {
             // an edge picked twice keeps its first pick's direction
             let each: Vec<[f64; 3]> = picked.first.iter().filter_map(|&i| firsts.get(i).copied()).collect();
-            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))
         }
-    }
+    })?;
     Ok(w)
 }
 
@@ -662,7 +747,7 @@ pub(crate) fn fillet_two_distances(body: &Body, points: &[[f64; 3]], tolerance: 
     const CALL: &str = "smlib_fillet_two_distances";
     let copy = copy(CALL, body)?;
     let picked = picked_edges(CALL, &copy, points, tolerance)?;
-    ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances(&copy, &picked.entities, distances, flip))?;
+    told(body, &copy, || ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances(&copy, &picked.entities, distances, flip)))?;
     Ok(copy)
 }
 
@@ -757,7 +842,7 @@ fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: 
     // The round is the union of its balls (smlib#78, solidcore#2262): each ball touches it along
     // the circle shifted -r r'/|c'| from its great circle. A law whose balls fold over one
     // another is refused, [`Error::NoRoom`].
-    ops(CALL, &w, || solidcore_ops::fillet_variable_from(&w, e, start, degree, knots, radii))?;
+    told(body, &w, || ops(CALL, &w, || solidcore_ops::fillet_variable_from(&w, e, start, degree, knots, radii)))?;
     Ok(w)
 }
 
@@ -798,7 +883,7 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    told(body, &w, || ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii)))?;
     Ok(w)
 }
 

@@ -82,6 +82,12 @@ const MIN_NORMAL_COS: f64 = 0.05;
 /// retried, so a fill the stock weights build is untouched.
 const CURVATURE_RESCUE: f64 = 4.0;
 
+/// How near ([`Band::backward_error`]) an earlier loop's heights have to solve this loop's own
+/// equations to be its fill. On a box corner's 64 x 64 grid a loop's own solution leaves 2e-11,
+/// another corner's heights as much, and 8e-11 where the points are 1e-11 off, which moves no
+/// height by more than 1e-9 and the surface at the loop by 2e-11.
+const SAME_FILL: f64 = 1e-9;
+
 /// What [`fill_matched`] is asked for.
 #[derive(Clone, Copy, Debug)]
 pub struct MatchedSpec {
@@ -111,6 +117,10 @@ pub struct MatchedFill {
     /// Spans of the grid each way, and stations sampled.
     pub spans: [usize; 2],
     pub stations: usize,
+    /// The control points' heights over the plane (i fastest), and how many times their stock
+    /// weight the curvature rows had.
+    heights: Vec<f64>,
+    bias: f64,
 }
 
 /// Fill the closed loop of `sides` sides with one height field meeting each station's face as
@@ -121,6 +131,18 @@ pub fn fill_matched(
     sides: usize,
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
+) -> SplineResult<MatchedFill> {
+    fill_matched_like(sides, stations, spec, None)
+}
+
+/// [`fill_matched`] of a loop that may be `like`'s in another place, as a box's corners are: where
+/// the heights of `like` solve this loop's own equations as well as a solve of them does
+/// ([`SAME_FILL`]), they are its fill, checked at its own stations. Any other loop is searched.
+pub fn fill_matched_like(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+    like: Option<&MatchedFill>,
 ) -> SplineResult<MatchedFill> {
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
@@ -141,7 +163,12 @@ pub fn fill_matched(
             })
             .collect()
     };
+    if let Some(fill) = like.and_then(|like| moved_fill(&mut sample, sides, spec, like)) {
+        return Ok(fill);
+    }
     let mut best = Shortfall::default();
+    // Each sampling's fitted and checked stations, read once: the second search takes the first's.
+    let mut rounds: Vec<[Vec<Vec<Station>>; 2]> = Vec::new();
     // The stock weights first. A loop they refuse gets one more search with the curvature rows
     // weighed [`CURVATURE_RESCUE`] times harder: the fairness energy gives way on the curvature
     // across the loop, so a fill the stock weights refuse by a little meets every tolerance with
@@ -149,18 +176,18 @@ pub fn fill_matched(
     // is bit for bit the fill the stock weights made.
     for bias in [1.0, CURVATURE_RESCUE] {
         let mut per = 16usize;
-        let mut fit = sample(&(0..per).map(|i| i as f64 / per as f64).collect::<Vec<_>>())?;
         let mut level = MIN_SPANS;
-        loop {
-            let check = sample(&(0..per).map(|i| (i as f64 + 0.5) / per as f64).collect::<Vec<_>>())?;
-            // The loop in order: fitted and checked stations alternating, side by side.
-            let mut all: Vec<(Station, bool)> = Vec::with_capacity(2 * per * sides);
-            for (f, c) in fit.iter().zip(&check) {
-                for (a, b) in f.iter().zip(c) {
-                    all.push((*a, true));
-                    all.push((*b, false));
-                }
+        for round in 0usize.. {
+            if rounds.len() <= round {
+                let fit = match rounds.last() {
+                    None => sample(&(0..per).map(|i| i as f64 / per as f64).collect::<Vec<_>>())?,
+                    Some([fit, check]) => fit.iter().zip(check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect(),
+                };
+                let check = sample(&(0..per).map(|i| (i as f64 + 0.5) / per as f64).collect::<Vec<_>>())?;
+                rounds.push([fit, check]);
             }
+            let Some([fit, check]) = rounds.get(round) else { break };
+            let all = in_order(fit, check);
             match fit_round(&all, spec, level, bias)? {
                 Round::Done(fill) => return Ok(*fill),
                 Round::Denser(s, at) => {
@@ -175,7 +202,6 @@ pub fn fill_matched(
             if all.len() * 2 > MAX_LOOP_POINTS {
                 break;
             }
-            fit = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
             per *= 2;
         }
     }
@@ -189,6 +215,60 @@ pub fn fill_matched(
         best.curvature,
         spec.curvature_tol
     )))
+}
+
+/// The loop in order: fitted and checked stations alternating, side by side.
+fn in_order(fit: &[Vec<Station>], check: &[Vec<Station>]) -> Vec<(Station, bool)> {
+    fit.iter().zip(check).flat_map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [(*a, true), (*b, false)])).collect()
+}
+
+/// The heights of `like` as the fill of this loop ([`fill_matched_like`]). A loop moved by a
+/// rotation or a mirror has its plane, its first axis and its grid moved with it ([`loop_frame`]);
+/// only which way the normal and the second axis point may differ, so each way is tried.
+fn moved_fill(
+    sample: &mut dyn FnMut(&[f64]) -> SplineResult<Vec<Vec<Station>>>,
+    sides: usize,
+    spec: &MatchedSpec,
+    like: &MatchedFill,
+) -> Option<MatchedFill> {
+    let per = like.stations / (2 * sides);
+    if per == 0 || per * 2 * sides != like.stations {
+        return None;
+    }
+    // (what a sampling refuses here, the search refuses in its turn)
+    let mut at = |shift: f64| sample(&(0..per).map(|i| (i as f64 + shift) / per as f64).collect::<Vec<_>>()).ok();
+    let (fit, check) = (at(0.0)?, at(0.5)?);
+    let on = Layout::new(&in_order(&fit, &check)).ok()?;
+    let spans = on.spans(like.spans.into_iter().max()?);
+    if spans != like.spans || !on.holds(spans) {
+        return None;
+    }
+    let grid = Grid::new(spans, on.lo, on.hi);
+    let [cu, cv] = grid.count;
+    if like.heights.len() != cu * cv {
+        return None;
+    }
+    let mut own: Option<(Near, Vec<f64>)> = None;
+    for turned in [false, true] {
+        for up in [1.0, -1.0] {
+            let line = |j: usize| if turned { cv - 1 - j } else { j };
+            let heights: Vec<f64> = (0..cv).flat_map(|j| like.heights.iter().skip(line(j) * cu).take(cu)).map(|h| h * up).collect();
+            let got = achieved(&grid, &heights, &on.rows, &on.frame).ok()?;
+            if !meets(&got, spec) {
+                continue;
+            }
+            if own.is_none() {
+                let mut near = Near::new(cu, cu * cv)?;
+                let rhs = equations(&grid, &on.rows, like.bias, &mut |r, s, v| near.add(r, s, v)).ok()?;
+                own = Some((near, rhs));
+            }
+            let (near, rhs) = own.as_ref()?;
+            if near.backward_error(&heights, rhs) <= SAME_FILL {
+                return on.fill(&grid, heights, got, spans, like.bias).ok();
+            }
+        }
+    }
+    None
 }
 
 fn finite_station(s: &Station) -> bool {
@@ -330,20 +410,93 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
     out.iter().all(|x| x.is_finite()).then_some(out)
 }
 
-/// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f64>> {
+/// The upper half of a grid's matrix as [`equations`] adds it up, by its entries alone: a control
+/// height meets only those within three of it each way, 28 of the hundreds a [`Band`]'s row holds.
+/// Enough to multiply by, not to solve.
+struct Near {
+    /// Control points along the grid's first direction.
+    across: usize,
+    /// Row `r`: the columns `r + 7-wide stretch`, the stretches a line of the grid apart.
+    rows: Vec<[f64; 28]>,
+}
+
+impl Near {
+    /// `None` for a grid too narrow for its stretches to stand apart.
+    fn new(across: usize, n: usize) -> Option<Near> {
+        (across >= 7).then(|| Near { across, rows: vec![[0.0; 28]; n] })
+    }
+
+    /// Adds `v` at `(r, s)`, `r <= s`; the lower half is the same, as [`Band::add`] has it.
+    fn add(&mut self, r: usize, s: usize, v: f64) {
+        let Some(d) = s.checked_sub(r) else { return };
+        let (line, along) = ((d + 3) / self.across, (d + 3) % self.across);
+        if along < 7
+            && let Some(x) = self.rows.get_mut(r).and_then(|row| row.get_mut(7 * line + along))
+        {
+            *x += v;
+        }
+    }
+
+    /// [`Band::backward_error`], its sums in the same order.
+    fn backward_error(&self, x: &[f64], b: &[f64]) -> f64 {
+        if x.len() != self.rows.len() || b.len() != x.len() {
+            return f64::INFINITY;
+        }
+        // (left of each equation, and the size of its terms)
+        let mut sums: Vec<(f64, f64)> = b.iter().map(|b| (*b, b.abs())).collect();
+        for (r, (row, xr)) in self.rows.iter().zip(x).enumerate() {
+            for (at, a) in row.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                let Some(s) = (r + self.across * (at / 7) + at % 7).checked_sub(3) else { continue };
+                let Some(xs) = x.get(s) else { break };
+                let mut take = |at: usize, term: f64| {
+                    if let Some((left, size)) = sums.get_mut(at) {
+                        *left -= term;
+                        *size += term.abs();
+                    }
+                };
+                take(r, a * xs);
+                if s > r {
+                    take(s, a * xr);
+                }
+            }
+        }
+        let mut worst = 0.0f64;
+        for (left, size) in sums {
+            if !(left.is_finite() && size.is_finite()) {
+                return f64::INFINITY;
+            }
+            if size > 0.0 {
+                worst = worst.max(left.abs() / size);
+            }
+        }
+        worst
+    }
+}
+
+/// One grid's fit of the rows: the normal equations of the weighed rows and the energy, their
+/// matrix and right-hand side.
+fn system(grid: &Grid, rows: &[Row], bias: f64) -> SplineResult<(Band, Vec<f64>)> {
+    let [cu, cv] = grid.count;
+    let mut band = Band::new(cu * cv, 3 * cu + 3)?;
+    let rhs = equations(grid, rows, bias, &mut |r, s, v| band.add(r, s, v))?;
+    Ok((band, rhs))
+}
+
+/// The equations of [`system`]: each entry of the matrix added by `enter`, row, column and value,
+/// both halves of it. Gives the right-hand side.
+fn equations(grid: &Grid, rows: &[Row], bias: f64, enter: &mut dyn FnMut(usize, usize, f64)) -> SplineResult<Vec<f64>> {
+    let cell = grid.cell(0).max(grid.cell(1));
     let [cu, cv] = grid.count;
     let n = cu * cv;
-    let mut band = Band::new(n, 3 * cu + 3)?;
     let mut rhs = vec![0.0; n];
-    let add = |terms: &[(usize, f64)], value: f64, weight: f64, band: &mut Band, rhs: &mut Vec<f64>| {
+    let mut add = |terms: &[(usize, f64)], value: f64, weight: f64| {
         let w2 = weight * weight;
         for &(r, cr) in terms {
             if let Some(slot) = rhs.get_mut(r) {
                 *slot += w2 * cr * value;
             }
             for &(s, cs) in terms {
-                band.add(r, s, w2 * cr * cs);
+                enter(r, s, w2 * cr * cs);
             }
         }
     };
@@ -366,7 +519,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f6
             }
             Ok(t)
         };
-        add(&terms([0, 0], 1.0)?, row.h, 1.0, &mut band, &mut rhs);
+        add(&terms([0, 0], 1.0)?, row.h, 1.0);
         fitted += 1;
         if row.corner {
             continue;
@@ -374,8 +527,8 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f6
         if let Some((g, _)) = row.gradient {
             let w = cell * fade(row.to_clash);
             if w > 0.0 {
-                add(&terms([1, 0], 1.0)?, g[0], w, &mut band, &mut rhs);
-                add(&terms([0, 1], 1.0)?, g[1], w, &mut band, &mut rhs);
+                add(&terms([1, 0], 1.0)?, g[0], w);
+                add(&terms([0, 1], 1.0)?, g[1], w);
             }
         }
         if let Some(([a, b], second, _)) = row.curvature {
@@ -392,13 +545,18 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f6
                         }
                     }
                 }
-                add(&sum, second, w, &mut band, &mut rhs);
+                add(&sum, second, w);
             }
         }
     }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
-    grid.add_energy(&mut band, lambda);
-    band.solve(rhs).map_err(Into::into)
+    grid.energy(lambda, &mut |(i, j), (k, l), e| enter(j * cu + i, l * cu + k, e));
+    Ok(rhs)
+}
+
+/// Whether what a grid achieves ([`achieved`]) is within every tolerance.
+fn meets(&[dev, ang, _, cur, _]: &[f64; 5], spec: &MatchedSpec) -> bool {
+    dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol
 }
 
 /// What a fitted grid achieves at the rows: the deviation from the loop, the normal's angle to
@@ -437,79 +595,118 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
     Ok([dev, ang, ang_all, cur, cur_all])
 }
 
+/// Stations laid over their plane: its frame, what each asks there, the box round them, and the
+/// fitted stations' largest step each way.
+struct Layout {
+    frame: LoopFrame,
+    rows: Vec<Row>,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    step: [f64; 2],
+}
+
+impl Layout {
+    fn new(all: &[(Station, bool)]) -> SplineResult<Layout> {
+        let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
+        let frame = loop_frame(&fitted)?;
+        let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
+        let rows = rows(all, &frame)?;
+        let uv: Vec<[f64; 2]> = rows.iter().map(|r| r.q).collect();
+        check_projectable(&points, &uv)?;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in &uv {
+            for d in 0..2 {
+                lo[d] = lo[d].min(q[d]);
+                hi[d] = hi[d].max(q[d]);
+            }
+        }
+        for d in 0..2 {
+            let pad = 0.01 * (hi[d] - lo[d]);
+            lo[d] -= pad;
+            hi[d] += pad;
+        }
+        if !(lo[0] < hi[0] && lo[1] < hi[1] && (hi[0] - lo[0]).is_finite() && (hi[1] - lo[1]).is_finite()) {
+            return invalid("the loop's extent is not finite");
+        }
+        let fq: Vec<[f64; 2]> = rows.iter().filter(|r| r.fitted).map(|r| r.q).collect();
+        let mut step = [0.0f64; 2];
+        for k in 0..fq.len() {
+            let (p, q) = (fq.get(k).copied().unwrap_or([0.0; 2]), fq.get((k + 1) % fq.len()).copied().unwrap_or([0.0; 2]));
+            for d in 0..2 {
+                step[d] = step[d].max((q[d] - p[d]).abs());
+            }
+        }
+        Ok(Layout { frame, rows, lo, hi, step })
+    }
+
+    fn extent(&self) -> [f64; 2] {
+        [self.hi[0] - self.lo[0], self.hi[1] - self.lo[1]]
+    }
+
+    /// The spans each way of the grid of `level` across the longer side.
+    fn spans(&self, level: usize) -> [usize; 2] {
+        let extent = self.extent();
+        let longer = extent[0].max(extent[1]);
+        extent.map(|e| ((e / longer * level as f64).ceil() as usize).clamp(1, level))
+    }
+
+    /// Whether the stations are dense enough for that grid: one finer than twice their largest
+    /// step waits for denser sampling.
+    fn holds(&self, spans: [usize; 2]) -> bool {
+        let extent = self.extent();
+        (0..2).all(|d| extent[d] / spans[d] as f64 >= 2.0 * self.step[d])
+    }
+
+    /// The fill of the net `heights` on `grid`, which `got` ([`achieved`]).
+    fn fill(&self, grid: &Grid, heights: Vec<f64>, got: [f64; 5], spans: [usize; 2], bias: f64) -> SplineResult<MatchedFill> {
+        let LoopFrame { o, x, y, n, counter_clockwise } = self.frame;
+        let [deviation, ang, ang_all, cur, cur_all] = got;
+        let fill = LoopFill {
+            surface: grid.surface(&heights, o, x, y, n)?,
+            origin: o,
+            axes: [x, y],
+            normal: n,
+            counter_clockwise,
+            deviation,
+            evaluations: self.rows.len(),
+            crown: 0.0,
+            crowned: 0,
+            crown_drift: 0.0,
+        };
+        Ok(MatchedFill {
+            fill,
+            normal_deviation: ang,
+            normal_deviation_all: ang_all,
+            curvature_mismatch: cur,
+            curvature_mismatch_all: cur_all,
+            spans,
+            stations: self.rows.len(),
+            heights,
+            bias,
+        })
+    }
+}
+
 /// One round: the grids from `level` up, on these stations, the curvature rows weighed `bias`
 /// times their stock weight.
 fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, bias: f64) -> SplineResult<Round> {
-    let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
-    let frame = loop_frame(&fitted)?;
-    let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
-    let rows = rows(all, &frame)?;
-    let uv: Vec<[f64; 2]> = rows.iter().map(|r| r.q).collect();
-    check_projectable(&points, &uv)?;
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for q in &uv {
-        for d in 0..2 {
-            lo[d] = lo[d].min(q[d]);
-            hi[d] = hi[d].max(q[d]);
-        }
-    }
-    for d in 0..2 {
-        let pad = 0.01 * (hi[d] - lo[d]);
-        lo[d] -= pad;
-        hi[d] += pad;
-    }
-    if !(lo[0] < hi[0] && lo[1] < hi[1] && (hi[0] - lo[0]).is_finite() && (hi[1] - lo[1]).is_finite()) {
-        return invalid("the loop's extent is not finite");
-    }
-    // The fitted stations' largest step each way: a grid finer than half of it waits for denser
-    // sampling.
-    let fq: Vec<[f64; 2]> = rows.iter().filter(|r| r.fitted).map(|r| r.q).collect();
-    let mut step = [0.0f64; 2];
-    for k in 0..fq.len() {
-        let (p, q) = (fq.get(k).copied().unwrap_or([0.0; 2]), fq.get((k + 1) % fq.len()).copied().unwrap_or([0.0; 2]));
-        for d in 0..2 {
-            step[d] = step[d].max((q[d] - p[d]).abs());
-        }
-    }
-    let extent = [hi[0] - lo[0], hi[1] - lo[1]];
-    let longer = extent[0].max(extent[1]);
+    let on = Layout::new(all)?;
     let mut best = Shortfall::default();
     let mut level = level;
     while level <= MAX_MATCHED_SPANS {
-        let spans = [0, 1].map(|d| ((extent[d] / longer * level as f64).ceil() as usize).clamp(1, level));
-        let holds = (0..2).all(|d| extent[d] / spans[d] as f64 >= 2.0 * step[d]);
+        let spans = on.spans(level);
+        let holds = on.holds(spans);
         if !holds && level > MIN_SPANS {
             return Ok(Round::Denser(best, level));
         }
-        let grid = Grid::new(spans, lo, hi);
-        let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell, bias)?;
-        let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
-        let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
-        best = best.min(s);
-        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds {
-            let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
-            let fill = LoopFill {
-                surface,
-                origin: frame.o,
-                axes: [frame.x, frame.y],
-                normal: frame.n,
-                counter_clockwise: frame.counter_clockwise,
-                deviation: dev,
-                evaluations: all.len(),
-                crown: 0.0,
-                crowned: 0,
-                crown_drift: 0.0,
-            };
-            return Ok(Round::Done(Box::new(MatchedFill {
-                fill,
-                normal_deviation: ang,
-                normal_deviation_all: ang_all,
-                curvature_mismatch: cur,
-                curvature_mismatch_all: cur_all,
-                spans,
-                stations: all.len(),
-            })));
+        let grid = Grid::new(spans, on.lo, on.hi);
+        let (band, rhs) = system(&grid, &on.rows, bias)?;
+        let heights = band.solve(rhs)?;
+        let got = achieved(&grid, &heights, &on.rows, &on.frame)?;
+        let [deviation, angle, _, curvature, _] = got;
+        best = best.min(Shortfall { deviation, angle, curvature });
+        if holds && meets(&got, spec) {
+            return Ok(Round::Done(Box::new(on.fill(&grid, heights, got, spans, bias)?)));
         }
         if !holds {
             return Ok(Round::Denser(best, level));

@@ -1,7 +1,10 @@
-//! Constant rounds along a tangent chain round a plane cap, in closed form: the chain's links
+//! Constant rounds and chamfers along a tangent chain round a plane cap, in closed form: the
+//! chain's links
 //! are lines and arcs on the cap's plane, each between the cap and a face square to it (a plane
 //! along a line; along an arc, the cylinder about the arc's axis through it, or a net that is
 //! that cylinder), each meeting the next tangentially, the chain closed or each end on a plane.
+//! A chamfer's section is the line between its two feet, one distance back on the cap and one
+//! down the side, the same at every link: a plane along a line, a cone about an arc's axis.
 //! The round along a line is a cylinder, along an arc a torus about the arc's axis; at each
 //! vertex both share the section, the quarter circle between the contact on the cap and the one
 //! down the side, so the chain's rounds meet smoothly with no corner to fill. Two links that
@@ -20,6 +23,7 @@
 use super::{add, at_most, cross, dot, exceeds, norm, scale, sub, unit, V3};
 use crate::eval::{Curve, Frame, Surface, SurfaceEval};
 use crate::math::{det, Vec3};
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 
 /// How far from square, as one less the cosine, a side face or an arc's axis may be.
 const SQUARE: f64 = 1e-12;
@@ -56,7 +60,46 @@ pub struct ChainEnd<'a> {
     pub down_to: V3,
 }
 
-/// A chain to round.
+/// What a chain is blended with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChainSize {
+    /// A round of this radius.
+    Round(f64),
+    /// A chamfer of these sizes, the first along the cap or down the side.
+    Chamfer {
+        /// The sizes.
+        size: ChamferSize,
+        /// The first is along the cap.
+        on_cap: bool,
+    },
+}
+
+/// The angle between the cap and every side.
+pub const WEDGE: f64 = std::f64::consts::FRAC_PI_2;
+
+impl ChainSize {
+    /// How far from the chain the contacts are on the cap and down the side; `None` for a size
+    /// that is none at a square edge.
+    #[must_use]
+    pub fn setbacks(self) -> Option<[f64; 2]> {
+        let back = match self {
+            ChainSize::Round(r) => [r; 2],
+            ChainSize::Chamfer { size, on_cap } => {
+                let [a, b] = ChamferDefinition::new(size, WEDGE).ok()?.setbacks();
+                if on_cap {
+                    [a, b]
+                } else {
+                    [b, a]
+                }
+            }
+        };
+        back.iter()
+            .all(|s| *s > 0.0 && s.is_finite())
+            .then_some(back)
+    }
+}
+
+/// A chain to blend.
 pub struct Chain<'a> {
     /// The cap: a plane, and whether its outward normal is its natural one.
     pub cap: &'a Surface,
@@ -71,15 +114,15 @@ pub struct Chain<'a> {
     pub seams: Vec<V3>,
     /// An open chain's ends at its first link's start and its last link's end.
     pub ends: Option<[ChainEnd<'a>; 2]>,
-    /// The round's radius.
-    pub radius: f64,
+    /// What it is blended with.
+    pub size: ChainSize,
     /// The body's tolerance.
     pub tolerance: f64,
 }
 
 /// A chain vertex's section: its contact on the cap (`a`), down the side (`b`), and the arc
 /// between them (a circle, or at a slanted end an ellipse) with its rational quadratic from `a`
-/// to `b` over [0, 1].
+/// to `b` over [0, 1]; a chamfer's is the line from `a` to `b`.
 #[derive(Clone, Debug)]
 pub struct ChainSection {
     /// The contact on the cap.
@@ -88,8 +131,8 @@ pub struct ChainSection {
     pub b: V3,
     /// The section's curve.
     pub curve: Curve,
-    /// Its rational quadratic.
-    pub form: Curve,
+    /// An arc's rational quadratic.
+    pub form: Option<Curve>,
 }
 
 /// A link's round: its contact curve on the cap and down the side (each with its NURBS form
@@ -102,22 +145,25 @@ pub struct ChainFace {
     pub cap_contact: (Curve, Option<Curve>),
     /// The contact down the side.
     pub side_contact: (Curve, Option<Curve>),
-    /// A cylinder along a line, a torus along an arc.
+    /// A cylinder along a line, a torus along an arc; a chamfer's plane or cone.
     pub label: Surface,
     /// The net the face is held as: u across from the cap's contact to the side's, v along
-    /// the link over [0, 1] (a torus's net its section turned about the arc's axis).
+    /// the link over [0, 1] (a torus's net its section turned about the arc's axis); `None` for
+    /// a chamfer's plane, whose own (u, v) run the same ways.
     pub net: Option<Surface>,
-    /// The face's box in its net's (u, v).
+    /// The face's box in its (u, v).
     pub domain: [[f64; 2]; 2],
     /// The round runs along an arc (a torus).
     pub arc: bool,
-    /// The section's centre at the link's start, a point of the round's spine.
+    /// The section's centre at the link's start, a point of the round's spine (a chamfer's:
+    /// where the faces' normals at its feet meet).
     pub centre: V3,
     /// The net's natural normal, du x dv, points out of the material.
     pub forward: bool,
-    /// The net's v at the link's start and at its end (the sections' rows): the face's
-    /// contacts run along v between them, at u = 0 on the cap and u = 1 down the side, and its
-    /// sections along u at them.
+    /// The face's u at the contact on the cap and at the one down the side.
+    pub u_span: [f64; 2],
+    /// The face's v at the link's start and at its end (the sections' rows): the face's
+    /// contacts run along v between them, at `u_span`, and its sections along u at them.
     pub v_span: [f64; 2],
 }
 
@@ -348,16 +394,17 @@ fn net_turns_about(net: &Surface, c: V3, axis: V3, radius: f64, tol: f64) -> boo
     true
 }
 
-/// The rounds of radius `chain.radius` along `chain`, `None` where it is not such a chain (see
-/// the module docs) or the rounds have no room on its faces: an arc whose round closes on its
-/// axis, a seam or an end's side edge no longer than the radius, an end too slanted.
+/// The rounds or chamfers of `chain.size` along `chain`, `None` where it is not such a chain (see
+/// the module docs) or they have no room on its faces: an arc whose round closes on its
+/// axis, a seam or an end's side edge no longer than the radius, an end too slanted. Chamfers
+/// are built round a closed chain only.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
-    let r = chain.radius;
+    let [back, deep] = chain.size.setbacks()?;
     let tol = chain.tolerance.max(1e-7);
     let n_links = chain.links.len();
-    if !(r > 0.0 && r.is_finite()) || n_links == 0 {
+    if n_links == 0 {
         return None;
     }
     let (n_nat, cap_origin) = plane_of(chain.cap)?;
@@ -404,10 +451,10 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                 return None;
             }
         }
-        // an arc's round that closes toward its axis has room past the radius
+        // an arc's blend that closes toward its axis has room past its contact
         if let Run::About(c, _) = turns.get(k)? {
             let towards = dot(sub(*c, l.from), inward(k, false)?) > 0.0;
-            if towards && !exceeds(norm(sub(l.from, *c)), r + 10.0 * tol) {
+            if towards && !exceeds(norm(sub(l.from, *c)), back + 10.0 * tol) {
                 return None;
             }
         }
@@ -454,7 +501,23 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         let p = if at_end { l.to } else { l.from };
         let n_in = inward(k, at_end)?;
         let t = tangent(k, at_end)?;
-        let a = add(p, scale(n_in, r));
+        let a = add(p, scale(n_in, back));
+        if matches!(chain.size, ChainSize::Chamfer { .. }) {
+            // (a chamfer is not run on to an open end)
+            let seam = *chain.seams.get(v).filter(|_| chain.closed)?;
+            if !runs_down(sub(seam, p), down, deep + 10.0 * tol) {
+                return None;
+            }
+            let b = add(p, scale(down, deep));
+            sections.push(ChainSection {
+                a,
+                b,
+                curve: Curve::Line { start: a, end: b },
+                form: None,
+            });
+            continue;
+        }
+        let r = back;
         let c = add(a, scale(down, r));
         let mut net = arc_net(c, nc, scale(n_in, -1.0), r, std::f64::consts::FRAC_PI_2);
         let mut curve = Curve::Circle {
@@ -507,8 +570,7 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
             let seam = *chain
                 .seams
                 .get(if chain.closed { v } else { v.checked_sub(1)? })?;
-            let along = sub(seam, p);
-            if dot(unit(along)?, down) < 1.0 - 1e-9 || !exceeds(norm(along), r + 10.0 * tol) {
+            if !runs_down(sub(seam, p), down, r + 10.0 * tol) {
                 return None;
             }
         }
@@ -516,20 +578,16 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
             a: net_point(&net[0]),
             b: net_point(&net[2]),
             curve,
-            form: quadratic(&net),
+            form: Some(quadratic(&net)),
         });
     }
-    let nets: Vec<[[f64; 4]; 3]> = sections
+    let nets: Vec<Vec<[f64; 4]>> = sections
         .iter()
         .map(|s| match &s.form {
-            Curve::RationalSpline { homogeneous, .. } => Some([
-                *homogeneous.first()?,
-                *homogeneous.get(1)?,
-                *homogeneous.get(2)?,
-            ]),
-            _ => None,
+            Some(Curve::RationalSpline { homogeneous, .. }) => homogeneous.clone(),
+            _ => [s.a, s.b].map(|[x, y, z]| [x, y, z, 1.0]).to_vec(),
         })
-        .collect::<Option<_>>()?;
+        .collect();
     let mut faces = Vec::new();
     for (k, l) in chain.links.iter().enumerate() {
         // the next section: the first again past a loop's last link
@@ -541,11 +599,32 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         let (s0, s1) = (sections.get(k)?, sections.get(k1)?);
         let (net0, net1) = (nets.get(k)?, nets.get(k1)?);
         let n_in = inward(k, false)?;
-        let centre = add(add(l.from, scale(n_in, r)), scale(down, r));
+        let centre = add(add(l.from, scale(n_in, back)), scale(down, deep));
         // u runs from the cap down the side, v along the chain
         let forward = dot(cross(scale(n_in, -1.0), tangent(k, false)?), nc) > 0.0;
-        let face = match *turns.get(k)? {
-            Run::Straight => {
+        let face = match (*turns.get(k)?, chain.size) {
+            (Run::Straight, ChainSize::Chamfer { .. }) => {
+                let (across, along) = (sub(s0.b, s0.a), sub(s1.a, s0.a));
+                let (u_span, v_span) = ([0.0, norm(across)], [0.0, norm(along)]);
+                let line = |start: V3, end: V3| (Curve::Line { start, end }, None);
+                ChainFace {
+                    cap_contact: line(s0.a, s1.a),
+                    side_contact: line(s0.b, s1.b),
+                    label: Surface::Plane {
+                        origin: s0.a,
+                        u_axis: unit(across)?,
+                        v_axis: unit(along)?,
+                    },
+                    net: None,
+                    domain: [u_span, v_span],
+                    arc: false,
+                    centre,
+                    forward,
+                    u_span,
+                    v_span,
+                }
+            }
+            (Run::Straight, ChainSize::Round(r)) => {
                 let t = tangent(k, false)?;
                 let base = arc_net(
                     centre,
@@ -596,24 +675,46 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                         },
                         radius: r,
                     },
-                    net: Some(tensor(&[r0, r1], &[1.0, 1.0])?),
+                    net: Some(tensor(&[&r0, &r1], &[1.0, 1.0])?),
                     domain: [[0.0, 1.0], [0.0, 1.0]],
                     arc: false,
                     centre,
                     forward,
+                    u_span: [0.0, 1.0],
                     v_span,
                 }
             }
-            Run::About(c, angle) => {
-                let major = norm(sub(s0.a, c));
-                // a ring torus: its tube clear of its axis
-                if !exceeds(major, r + 10.0 * tol) {
-                    return None;
-                }
+            (Run::About(c, angle), size) => {
+                let from = sub(s0.a, c);
+                let major = norm(from);
+                let label = match (size, &s0.form) {
+                    (ChainSize::Round(r), Some(form)) => {
+                        // a ring torus: its tube clear of its axis
+                        if !exceeds(major, r + 10.0 * tol) {
+                            return None;
+                        }
+                        Surface::PlacedRevolution {
+                            profile: Box::new(form.clone()),
+                            origin: c,
+                            axis: if angle > 0.0 { nc } else { scale(nc, -1.0) },
+                            matrix: [
+                                [1.0, 0.0, 0.0, 0.0],
+                                [0.0, 1.0, 0.0, 0.0],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [0.0, 0.0, 0.0, 1.0],
+                            ],
+                            forward: true,
+                        }
+                    }
+                    (ChainSize::Chamfer { .. }, None) => {
+                        chamfer_cone(c, from, norm(sub(l.from, c)), nc, deep, angle)?
+                    }
+                    _ => return None,
+                };
                 let wmid = det::cos(angle.abs() / 2.0);
                 // the start's section turned half way about the axis, pushed out to where the
                 // tangents at both ends cross
-                let mut mid = *net0;
+                let mut mid = net0.clone();
                 for (oh, h) in mid.iter_mut().zip(net0) {
                     let d = sub(net_point(h), c);
                     let ax = scale(nc, dot(d, nc));
@@ -629,26 +730,16 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                         (curve, Some(form))
                     },
                     side_contact: {
-                        let (curve, form) = circle_arc(add(c, scale(down, r)), nc, s0.b, angle)?;
+                        let (curve, form) = circle_arc(add(c, scale(down, deep)), nc, s0.b, angle)?;
                         (curve, Some(form))
                     },
-                    label: Surface::PlacedRevolution {
-                        profile: Box::new(s0.form.clone()),
-                        origin: c,
-                        axis: if angle > 0.0 { nc } else { scale(nc, -1.0) },
-                        matrix: [
-                            [1.0, 0.0, 0.0, 0.0],
-                            [0.0, 1.0, 0.0, 0.0],
-                            [0.0, 0.0, 1.0, 0.0],
-                            [0.0, 0.0, 0.0, 1.0],
-                        ],
-                        forward: true,
-                    },
-                    net: Some(tensor(&[*net0, mid, *net1], &[1.0, wmid, 1.0])?),
+                    label,
+                    net: Some(tensor(&[net0, &mid, net1], &[1.0, wmid, 1.0])?),
                     domain: [[0.0, 1.0], [0.0, 1.0]],
                     arc: true,
                     centre,
                     forward,
+                    u_span: [0.0, 1.0],
                     // the contact arcs and the net turn alike, at the same weights
                     v_span: [0.0, 1.0],
                 }
@@ -659,23 +750,48 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
     Some(ChainRound { sections, faces })
 }
 
-/// The net whose rows along v are `rows` (each a section's rational quadratic, u across) with
-/// the weights `v_weights`: degree 2 across, 1 along two rows, 2 along three.
-fn tensor(rows: &[[[f64; 4]; 3]], v_weights: &[f64]) -> Option<Surface> {
-    let mut homogeneous: Vec<Vec<[f64; 4]>> = vec![Vec::new(); 3];
+/// The cone through both contact circles of a chamfer along an arc about `c` of radius `rim`:
+/// `from` is the way from `c` to the cap's contact at the link's start, the side's contact lies
+/// `deep` under it. The arc turns right-handed about the cone's axis, as a rim's does: the kernel
+/// proves a cone on its net only so, and without its cone the face has no definition.
+fn chamfer_cone(c: V3, from: V3, rim: f64, nc: V3, deep: f64, angle: f64) -> Option<Surface> {
+    let up = if angle > 0.0 { 1.0 } else { -1.0 };
+    let x_axis = unit(from)?;
+    let major = norm(from);
+    Some(Surface::Cone {
+        frame: Frame {
+            origin: c,
+            x_axis,
+            y_axis: cross(scale(nc, up), x_axis),
+        },
+        radius_at_origin: major,
+        // (the side's contact is at the height `-up * deep`)
+        half_angle: det::atan2(up * (major - rim), deep),
+    })
+}
+
+/// Whether the way `along` from a chain's vertex runs straight `down`, more than `least`.
+fn runs_down(along: V3, down: V3, least: f64) -> bool {
+    unit(along).is_some_and(|d| dot(d, down) >= 1.0 - 1e-9) && exceeds(norm(along), least)
+}
+
+/// The net whose rows along v are `rows` (each a section's control points, u across) with
+/// the weights `v_weights`: one span each way, of degree 1 on two points and 2 on three.
+fn tensor(rows: &[&[[f64; 4]]], v_weights: &[f64]) -> Option<Surface> {
+    let mut homogeneous: Vec<Vec<[f64; 4]>> = vec![Vec::new(); rows.first()?.len()];
     for (row, wv) in rows.iter().zip(v_weights) {
-        for (column, h) in homogeneous.iter_mut().zip(row) {
+        for (column, h) in homogeneous.iter_mut().zip(*row) {
             column.push([h[0] * wv, h[1] * wv, h[2] * wv, h[3] * wv]);
         }
     }
-    let v_knots = match rows.len() {
-        2 => vec![0.0, 0.0, 1.0, 1.0],
-        3 => vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        _ => return None,
+    let span = |points: usize| match points {
+        2 => Some(vec![0.0, 0.0, 1.0, 1.0]),
+        3 => Some(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        _ => None,
     };
     Some(Surface::RationalSpline {
-        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        v_knots,
+        u_knots: span(homogeneous.len())?,
+        v_knots: span(rows.len())?,
         homogeneous,
     })
 }
@@ -788,7 +904,15 @@ pub fn clear_of_the_rest(
         if face.vertices.iter().any(|v| at.contains(v)) {
             continue;
         }
-        for (_, w, _, link) in &links {
+        // the box of the control points holds the whole surface, so the face too
+        let hull = super::surface_points(face.surface, face.net).and_then(|p| super::bounds(&p));
+        for (_, w, link_bounds, link) in &links {
+            if hull
+                .as_ref()
+                .is_some_and(|h| exceeds(box_gap(link_bounds, h), w + 10.0 * tol))
+            {
+                continue;
+            }
             if !face_clear(face, link, w + 10.0 * tol, step) {
                 return false;
             }
@@ -894,7 +1018,7 @@ fn edge_path(edge: &EdgeShape<'_>, step: f64) -> Option<Path> {
 }
 
 /// A point of `curve` at parameter `t`.
-fn curve_at(curve: &Curve, t: f64) -> Option<V3> {
+pub(super) fn curve_at(curve: &Curve, t: f64) -> Option<V3> {
     match curve {
         Curve::Line { start, end } => Some(add(*start, scale(sub(*end, *start), t))),
         Curve::Circle { frame, radius } => Some(add(
@@ -1118,6 +1242,31 @@ mod tests {
         let mut own = face(&shallow);
         own.vertices.push(1);
         assert!(clear_of_the_rest(&edges, &[own], &reach, 1e-7));
+    }
+
+    /// The chamfer of an arc of radius 4, 1 back and 1 down, whichever way the chain runs along
+    /// it: the arc turns right-handed about the cone's axis, and the cone goes through both
+    /// contacts.
+    #[test]
+    fn a_chamfer_s_cone_has_its_axis_on_the_side_its_arc_turns_about() {
+        let up = [0.0, 0.0, 1.0];
+        for angle in [1.5, -1.5] {
+            let made = chamfer_cone([0.0; 3], [3.0, 0.0, 0.0], 4.0, up, 1.0, angle);
+            let Some(Surface::Cone {
+                frame,
+                radius_at_origin,
+                half_angle,
+            }) = made
+            else {
+                panic!("{made:?}");
+            };
+            let axis = cross(frame.x_axis, frame.y_axis);
+            assert!(dot(axis, up) * angle > 0.0);
+            assert_eq!(radius_at_origin, 3.0);
+            let height = dot([0.0, 0.0, -1.0], axis);
+            let side = radius_at_origin + height * det::tan(half_angle);
+            assert!((side - 4.0).abs() < 1e-12, "{side}");
+        }
     }
 
     /// Knots out of order are no spline: no point, not a panic.

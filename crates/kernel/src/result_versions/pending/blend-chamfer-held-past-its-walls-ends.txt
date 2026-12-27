@@ -1,0 +1,1 @@
+blend: a chamfer of a set size on walls that nearly run together past the edge's end holds that size along the whole edge; it was built at one offset, narrower or wider than asked

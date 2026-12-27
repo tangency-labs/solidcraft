@@ -1650,6 +1650,60 @@ pub(crate) fn point_3d_classify_checked(
     )
 }
 
+/// Not upstream: what a run of [`point_3d_classify`] calls on one face keeps of it: that its
+/// coordinates passed the check, and the boxes of all its loops.
+pub struct KeptFace(super::p2::FaceClassifyIndex);
+
+impl KeptFace {
+    /// `None` where the face cannot be kept (a missing UV trim curve, a coordinate the check
+    /// refuses, [`Kernel::memoize_curve_caches`] off): each point is then classified without.
+    #[must_use]
+    pub fn new(k: &Kernel, b: &Brep, f: FaceId) -> Option<Self> {
+        let index = super::p2::FaceClassifyIndex::new(k, b, f, false)?;
+        crate::query::face::p3::check_face_coordinates(k, b, f, OP_POINT)
+            .is_ok()
+            .then_some(Self(index))
+    }
+
+    /// Whether the B-rep's faces, loops, edges and vertices are untouched since it was made.
+    #[must_use]
+    pub fn is_fresh(&self, b: &Brep) -> bool {
+        self.0.is_fresh(b)
+    }
+}
+
+/// [`point_3d_classify`] by all loops of a face with what the caller `kept` of it (fresh,
+/// [`KeptFace::is_fresh`]): the same answer, looking only at the edge uses near the point.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify`].
+#[allow(clippy::too_many_arguments)]
+pub fn point_3d_classify_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    kept: &KeptFace,
+) -> Result<()> {
+    point_3d_classify_checked(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        Some(&kept.0),
+    )
+    .map(|_| ())
+}
+
 /// The body of [`point_3d_classify_edit`] after its coordinate check, with what the caller
 /// keeps of the face: a `point_cache` or an `index`.
 #[allow(clippy::too_many_arguments)]

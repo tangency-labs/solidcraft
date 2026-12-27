@@ -508,7 +508,24 @@ impl Brep {
     /// takes it as checked rather than checking it again; any other blend checks its input.
     /// Tell only a pass.
     pub fn with_input_checked<R>(&self, f: impl FnOnce() -> R) -> R {
-        core::blend::input_checked_within(self.core(), f)
+        core::blend::input_checked_within(self.core(), true, f)
+    }
+
+    /// [`Brep::with_input_checked`] for a body whose whole check, the caller's own, failed: the first
+    /// blend `f` makes of it, unchanged, takes that as its check's answer. Tell only a failure of the
+    /// check the blend would make: one at the same "Certify geometry".
+    pub fn with_input_failing<R>(&self, f: impl FnOnce() -> R) -> R {
+        core::blend::input_checked_within(self.core(), false, f)
+    }
+
+    /// Runs `f`, which makes one blend of the body it is given, on this body, the copy the blend
+    /// builds on tagged as operand `operand`: what `f` makes of [`Brep::tagged`]'s copy, with one
+    /// copy of the body fewer. While a trace runs, `f` gets that copy, which the trace names.
+    pub fn blending_tagged<R>(&self, operand: usize, f: impl FnOnce(&Brep) -> Result<R>) -> Result<R> {
+        if trace::on() {
+            return f(&self.tagged(operand)?);
+        }
+        core::blend::copy_tagged_within(self.core(), operand, || f(self))
     }
 
     /// This body moved by the affine `matrix` (column-major: columns 0–2 the images of x, y and

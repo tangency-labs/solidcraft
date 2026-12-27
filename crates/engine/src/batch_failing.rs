@@ -35,7 +35,7 @@ impl Before {
             .features
             .iter()
             .filter_map(|f| {
-                let error = s.model.result(f.id)?.error.clone()?;
+                let error = s.failure_text(f.id)?;
                 let was = self.errors.get(&f.id);
                 if was.is_some_and(Option::is_some) {
                     return None;

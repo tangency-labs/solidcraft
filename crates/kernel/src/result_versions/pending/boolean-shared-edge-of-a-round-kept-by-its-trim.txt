@@ -1,0 +1,1 @@
+boolean: where a round meets its wall, the stitch keeps one of the two copies of their shared edge by its trim curve, not by dropping points; the copy kept and last digits can differ

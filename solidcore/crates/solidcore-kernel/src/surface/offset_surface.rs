@@ -198,6 +198,9 @@ const DEFAULT_BASE_SIDES: [Side; 2] = [Side::Left, Side::Left];
 
 /// The size of upstream's local derivative matrices (`(2*MAX_DERIVS+1)^2`).
 const MAT_LEN: usize = (2 * MAX_DERIVS + 1) * (2 * MAX_DERIVS + 1);
+/// The largest derivative array an evaluation within [`MAX_DERIVS`] fills: both orders at most
+/// that with the upper half alone, their sum otherwise.
+const OUT_LEN: usize = (MAX_DERIVS + 1) * (MAX_DERIVS + 1);
 
 /// The implicit offset of a base surface by a signed distance along its unit normal
 /// (`SmOffsetSurface`); a positive distance goes to the side of the natural normal.
@@ -344,11 +347,86 @@ const fn sm_bool(b: bool) -> i32 {
 }
 
 /// `D[i][j]` of an evaluation matrix.
-fn at(m: &[Vec<Vec3>], i: usize, j: usize) -> Result<Vec3> {
+fn at<R: AsRef<[Vec3]>>(m: &[R], i: usize, j: usize) -> Result<Vec3> {
     m.get(i)
-        .and_then(|r| r.get(j))
+        .and_then(|r| r.as_ref().get(j))
         .copied()
         .ok_or_else(|| SolidError::invalid_input(OP_EVAL, "evaluation matrix too small"))
+}
+
+/// The rows of a base's derivatives: every order its evaluation gives.
+const BASE_ROWS: usize = crate::nurbs::math::MAX_DERIVATIVE + 1;
+
+/// A base's derivatives `D[i][j]`, `i + j <= order` ([`simple_upper`]), the rest zero.
+type BaseRows = [[Vec3; BASE_ROWS]; BASE_ROWS];
+
+/// The upper half of [`Surface::evaluate_simple`] to the total order `order`, bit for bit
+/// (`base_rows_are_the_general_evaluations_bit_for_bit`). A plane, and a surface evaluated from
+/// its net up to the order 3, need no heap allocation; any failure there is left to that
+/// evaluation to report.
+fn simple_upper(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    order: usize,
+    [u_side, v_side]: [Side; 2],
+) -> Result<BaseRows> {
+    let mut rows = [[Vec3::ZERO; BASE_ROWS]; BASE_ROWS];
+    if (1..=3).contains(&order) && surface.check_evaluation_copy_depth(0).is_ok() {
+        let base = match surface.kind() {
+            SurfaceKind::Plane(s) => {
+                let [point, du, dv] = s.first_partials(uv);
+                rows[0][0] = point;
+                rows[1][0] = du;
+                rows[0][1] = dv;
+                return Ok(rows);
+            }
+            SurfaceKind::BSpline(s) => Some(s),
+            SurfaceKind::BallPatch(s) => Some(s.net()),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => surface.analytic_base_with_nurb(k).ok(),
+            _ => None,
+        };
+        let net = base
+            .filter(|s| s.form() != BSplineSurfaceForm::Polynomial)
+            .and_then(|s| Some((s.natural_uv_domain(), s.gw_nurb()?)));
+        if let Some((domain, net)) = net {
+            // (clamped as `BSplineSurface::evaluate_simple` clamps it)
+            let on = if domain.contains_point(uv, 0.0) {
+                uv
+            } else {
+                domain.clamp_point(uv)
+            };
+            let mut d = [[Vec3::ZERO; 4]; 4];
+            if net
+                .derivs_upper_into(on.x, on.y, u_side, v_side, order, &mut d)
+                .is_ok()
+            {
+                for (row, from) in rows.iter_mut().zip(&d) {
+                    for (slot, value) in row.iter_mut().zip(from) {
+                        *slot = *value;
+                    }
+                }
+                return Ok(rows);
+            }
+        }
+    }
+    let flags = EvaluateFlags {
+        u_side,
+        v_side,
+        only_upper_half: true,
+        non_zero_tangents: false,
+    };
+    let m = surface.evaluate_simple(k, uv, order, order, flags)?;
+    for (i, row) in rows.iter_mut().enumerate().take(order + 1) {
+        for (j, slot) in row.iter_mut().enumerate().take(order + 1 - i) {
+            *slot = at(&m, i, j)?;
+        }
+    }
+    Ok(rows)
 }
 
 /// `aDerivatives[idx] = v`; past the end of the caller's array is undefined upstream.
@@ -491,27 +569,19 @@ fn base_derivatives(
     surface: &Surface,
     uv: Point2,
     order: usize,
-    [u_side, v_side]: [Side; 2],
-) -> Result<Vec<Vec<Vec3>>> {
-    let flags = EvaluateFlags {
-        u_side,
-        v_side,
-        only_upper_half: true,
-        non_zero_tangents: false,
-    };
+    sides: [Side; 2],
+) -> Result<BaseRows> {
     let about = match collapsed_sides_near(surface, uv) {
         [Some(side), None] | [None, Some(side)] => {
-            about_pole(surface, uv, [u_side, v_side], side)?.map(|about| (about, side.pole))
+            about_pole(surface, uv, sides, side)?.map(|about| (about, side.pole))
         }
         _ => None,
     };
     let Some((about, pole)) = about else {
-        return surface.evaluate_simple(k, uv, order, order, flags);
+        return simple_upper(k, surface, uv, order, sides);
     };
-    let mut m = about.evaluate_simple(k, uv, order, order, flags)?;
-    if let Some(point) = m.first_mut().and_then(|row| row.first_mut()) {
-        *point += pole;
-    }
+    let mut m = simple_upper(k, &about, uv, order, sides)?;
+    m[0][0] += pole;
     Ok(m)
 }
 
@@ -2201,6 +2271,81 @@ impl OffsetSurface {
         flags: EvaluateFlags,
         base_sides: [Side; 2],
     ) -> Result<Vec<Vec<Vec3>>> {
+        let out = self.evaluate_flat(k, ext, do_eval_simple, uv, hu, hv, flags, base_sides)?;
+        Ok(out
+            .chunks(hv + 1)
+            .take(hu + 1)
+            .map(<[Vec3]>::to_vec)
+            .collect())
+    }
+
+    /// [`OffsetSurface::evaluate`] of the upper half to the total order `order` into
+    /// `out[i][j]`, `i + j <= order`, the rest zero, without its arrays: no heap allocation
+    /// where the base needs none ([`simple_upper`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::evaluate`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; MAX_DERIVS + 1]; MAX_DERIVS + 1],
+    ) -> Result<()> {
+        let flags = EvaluateFlags {
+            only_upper_half: true,
+            ..flags
+        };
+        let flat = self.with_extension(|ext| {
+            let simple = !flags.non_zero_tangents;
+            self.evaluate_flat(k, ext, simple, uv, order, order, flags, DEFAULT_BASE_SIDES)
+        })?;
+        *out = [[Vec3::ZERO; MAX_DERIVS + 1]; MAX_DERIVS + 1];
+        let rows = out.iter_mut().zip(flat.chunks(order + 1)).take(order + 1);
+        for (i, (row, from)) in rows.enumerate() {
+            for (slot, value) in row.iter_mut().zip(from).take(order + 1 - i) {
+                *slot = *value;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an evaluation at `uv` makes no new extension: extension is not allowed, or the
+    /// base's domain or the current extension's holds `uv`. Then an evaluation that fails
+    /// leaves the offset as it was, so a caller may evaluate it again for the error.
+    ///
+    /// # Errors
+    ///
+    /// Those with which [`OffsetSurface::evaluate`] fails there.
+    pub(crate) fn evaluates_without_extending(&self, k: &Kernel, uv: Point2) -> Result<bool> {
+        if !self.allow_extension {
+            return Ok(true);
+        }
+        let (base, _) = self.nested_base(OP_EVAL)?;
+        if base.natural_uv_domain_with_nurb(k)?.contains_point(uv, 0.0) {
+            return Ok(true);
+        }
+        self.with_current_extension(|e| match e {
+            Some(e) => Ok(e.natural_uv_domain_with_nurb(k)?.contains_point(uv, 0.0)),
+            None => Ok(false),
+        })
+    }
+
+    /// The flat derivative array (`out[i * (hv + 1) + j]`) of
+    /// [`OffsetSurface::evaluate_with`].
+    fn evaluate_flat(
+        &self,
+        k: &Kernel,
+        ext: &mut Extension<'_>,
+        do_eval_simple: bool,
+        uv: Point2,
+        hu: usize,
+        hv: usize,
+        flags: EvaluateFlags,
+        base_sides: [Side; 2],
+    ) -> Result<[Vec3; OUT_LEN]> {
         // (checked before the array is sized, once: the step-off recursion passes it on)
         let hod = match highest_offset_deriv(hu, hv, flags.only_upper_half) {
             Some(d) if d <= MAX_DERIVS => d,
@@ -2211,7 +2356,14 @@ impl OffsetSurface {
                 ))
             }
         };
-        let mut out = vec![Vec3::UNDEF; (hu + 1) * (hv + 1)];
+        let mut out = [Vec3::UNDEF; OUT_LEN];
+        // (the caller's array ends at its own size: a write past it is refused)
+        let asked = out.get_mut(..(hu + 1) * (hv + 1)).ok_or_else(|| {
+            SolidError::surface(
+                OP_EVAL,
+                SurfaceFailure::DerivativeOrderTooHigh { max: MAX_DERIVS },
+            )
+        })?;
         self.plain_or_simple(
             k,
             ext,
@@ -2223,9 +2375,9 @@ impl OffsetSurface {
             [flags.u_side, flags.v_side],
             base_sides,
             flags.only_upper_half,
-            &mut out,
+            asked,
         )?;
-        Ok(out.chunks(hv + 1).map(<[Vec3]>::to_vec).collect())
+        Ok(out)
     }
 
     /// `EvaluatePlainOrSimple`: writes upstream's flat derivative array
@@ -2300,16 +2452,11 @@ impl OffsetSurface {
                 .iter()
                 .flatten()
                 .any(|side| side.on);
+        let base_sides = [base_u_side, base_v_side];
         let m = if past_limit {
-            let flags = EvaluateFlags {
-                u_side: base_u_side,
-                v_side: base_v_side,
-                only_upper_half: true,
-                non_zero_tangents: false,
-            };
-            surface.evaluate_simple(k, uv, hb, hb, flags)?
+            simple_upper(k, surface, uv, hb, base_sides)?
         } else {
-            base_derivatives(k, surface, uv, hb, [base_u_side, base_v_side])?
+            base_derivatives(k, surface, uv, hb, base_sides)?
         };
         // the base derivative `i` times in u and `j` times in v (NULL upstream above hb)
         let d = |i: usize, j: usize| -> Result<Vec3> {
@@ -5330,6 +5477,46 @@ impl SurfaceEvaluate for OffsetEval<'_> {
         })
     }
 
+    fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > MAX_DERIVS {
+            return Ok(false);
+        }
+        self.off.evaluate_upper_into(k, uv, order, flags, out)?;
+        Ok(true)
+    }
+
+    fn second_partials_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        let flags = EvaluateFlags {
+            u_side,
+            v_side,
+            only_upper_half: true,
+            non_zero_tangents,
+        };
+        let mut d = [[Vec3::ZERO; 4]; 4];
+        self.off.evaluate_upper_into(k, uv, 2, flags, &mut d)?;
+        for (row, from) in out.iter_mut().zip(&d) {
+            for (slot, value) in row.iter_mut().zip(from) {
+                *slot = *value;
+            }
+        }
+        Ok(true)
+    }
+
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         self.with_extension(|ext| self.off.point_with(k, ext, uv))
     }
@@ -7088,6 +7275,229 @@ mod tests {
             assert_component_close(m[1][1], cf.suv, 1e-12, "Buv");
             assert_component_close(m[0][2], cf.svv, 1e-12, "Bvv");
         }
+    }
+
+    fn bits(p: Vec3) -> [u64; 3] {
+        [p.x, p.y, p.z].map(f64::to_bits)
+    }
+
+    /// Splines on a pseudo-random net: degrees 1 to 5, polynomial and rational, inner knots
+    /// single and repeated up to the degree.
+    fn random_splines() -> Vec<Surface> {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let mut state = 1_u64;
+        let mut random = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let knots = |degree: usize, repeat: usize| -> Vec<f64> {
+            let mut k = vec![0.0; degree + 1];
+            k.extend(vec![0.3; repeat]);
+            k.push(0.7);
+            k.extend(vec![1.0; degree + 1]);
+            k
+        };
+        let mut made = Vec::new();
+        for (p, q) in [(1, 1), (2, 1), (2, 2), (3, 1), (3, 3), (5, 3), (3, 5)] {
+            for repeated in [false, true] {
+                for rational in [false, true] {
+                    let run = |degree: usize| if repeated { degree } else { 1 };
+                    let (u, v) = (knots(p, run(p)), knots(q, run(q)));
+                    let net = (0..u.len() - p - 1)
+                        .map(|i| {
+                            (0..v.len() - q - 1)
+                                .map(|j| {
+                                    let w = if rational { 0.5 + random() } else { NOW };
+                                    let f = if rational { w } else { 1.0 };
+                                    let x = 10.0 * i as f64 + random();
+                                    let y = 10.0 * j as f64 + random();
+                                    CPoint::new(x * f, y * f, 4.0 * random() * f, w)
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let nl = NlSurface::new(net, p, q, u, v).unwrap();
+                    made.push(Surface::from(BSplineSurface::from_nurb(nl, false)));
+                }
+            }
+        }
+        made
+    }
+
+    /// Both ends of the domain, its inner knots, inside the spans and past the domain.
+    const RANDOM_SPLINE_PARAMS: [f64; 8] = [-0.2, 0.0, 0.11, 0.3, 0.52, 0.7, 1.0, 1.3];
+
+    /// The derivatives an offset reads of its base, held in place, against the general
+    /// evaluation, which full third derivatives still go through.
+    #[test]
+    fn base_rows_are_the_general_evaluations_bit_for_bit() {
+        let k = &Kernel::default();
+        for s in random_splines() {
+            let SurfaceKind::BSpline(b) = s.kind() else {
+                panic!("not a B-spline");
+            };
+            let net = b.gw_nurb().unwrap();
+            for u in RANDOM_SPLINE_PARAMS {
+                for v in RANDOM_SPLINE_PARAMS {
+                    for sides in [[Side::Left, Side::Right], [Side::Right, Side::Left]] {
+                        let (on_u, on_v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                        let want = net
+                            .derivs(on_u, on_v, sides[0], sides[1], false, 3, 3)
+                            .unwrap();
+                        let uv = Point2::new(u, v);
+                        for order in 1..=3 {
+                            let got = simple_upper(k, &s, uv, order, sides).unwrap();
+                            for (i, row) in got.iter().enumerate() {
+                                for (j, value) in row.iter().enumerate() {
+                                    let want = if i + j <= order {
+                                        want[i][j]
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    assert_eq!(
+                                        bits(*value),
+                                        bits(want),
+                                        "degrees {:?} at ({u}, {v}), order {order}, [{i}][{j}]",
+                                        net.degrees()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An offset's derivatives without its arrays are those with them, on random splines, a
+    /// plane and a base with a pole.
+    #[test]
+    fn an_offsets_upper_half_in_place_is_its_evaluation_bit_for_bit() {
+        let k = &Kernel::default();
+        let mut offsets: Vec<OffsetSurface> = random_splines()
+            .into_iter()
+            .map(|s| OffsetSurface::new(k, 0.4, s, false, SS_UNKNOWN).unwrap())
+            .collect();
+        offsets.push(offset(2.0));
+        offsets.push(dome_13610());
+        for off in &offsets {
+            for u in RANDOM_SPLINE_PARAMS {
+                for v in RANDOM_SPLINE_PARAMS {
+                    let uv = Point2::new(u, v);
+                    for non_zero in [false, true] {
+                        let f = flags(non_zero, true);
+                        for order in 0..=MAX_DERIVS {
+                            let want = off.evaluate(k, uv, order, order, f);
+                            let mut got = [[Vec3::UNDEF; 4]; 4];
+                            let status = off.evaluate_upper_into(k, uv, order, f, &mut got);
+                            let want = match want {
+                                Ok(want) => want,
+                                Err(e) => {
+                                    assert_eq!(status.err(), Some(e));
+                                    continue;
+                                }
+                            };
+                            status.unwrap();
+                            for (i, row) in got.iter().enumerate() {
+                                for (j, value) in row.iter().enumerate() {
+                                    let want = if i + j <= order {
+                                        want[i][j]
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    assert_eq!(bits(*value), bits(want), "({u}, {v}) [{i}][{j}]");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same through [`Surface`], as the rail trace and the curve solves read an offset.
+    #[test]
+    fn a_surfaces_offset_in_place_is_its_evaluation_bit_for_bit() {
+        let k = &Kernel::default();
+        let same = |s: &Surface, uv: Point2| {
+            for non_zero in [false, true] {
+                let f = flags(non_zero, true);
+                for order in 0..=MAX_DERIVS {
+                    let want = s.evaluate(k, uv, order, order, f);
+                    let mut got = [[Vec3::UNDEF; 4]; 4];
+                    let status = s.evaluate_upper_into(k, uv, order, f, &mut got);
+                    let mut second = [[Vec3::UNDEF; 3]; 3];
+                    let second_status = (order == 2).then(|| {
+                        s.second_partials_fast_into(
+                            k,
+                            uv,
+                            f.u_side,
+                            f.v_side,
+                            non_zero,
+                            &mut second,
+                        )
+                    });
+                    let want = match want {
+                        Ok(want) => want,
+                        Err(e) => {
+                            if let Some(second_status) = second_status {
+                                assert_eq!(second_status, Err(e.clone()));
+                            }
+                            assert_eq!(status, Err(e));
+                            continue;
+                        }
+                    };
+                    assert_eq!(status, Ok(true));
+                    for (i, row) in want.iter().enumerate() {
+                        for (j, want) in row.iter().enumerate().take(order + 1 - i) {
+                            assert_eq!(bits(got[i][j]), bits(*want), "{uv:?} [{i}][{j}]");
+                            if let Some(status) = &second_status {
+                                assert_eq!(*status, Ok(true));
+                                assert_eq!(bits(second[i][j]), bits(*want), "{uv:?} [{i}][{j}]");
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                s.first_partials_fast(k, uv, Side::Left, Side::Left),
+                Ok(None)
+            );
+        };
+        let mut offsets: Vec<OffsetSurface> = random_splines()
+            .into_iter()
+            .map(|s| OffsetSurface::new(k, 0.4, s, false, SS_UNKNOWN).unwrap())
+            .collect();
+        offsets.push(offset(2.0));
+        offsets.push(dome_13610());
+        for s in offsets.into_iter().map(Surface::from) {
+            for u in RANDOM_SPLINE_PARAMS {
+                for v in RANDOM_SPLINE_PARAMS {
+                    same(&s, Point2::new(u, v));
+                }
+            }
+        }
+
+        // a point that needs a new extension is left to the evaluation, which makes it; from
+        // then on it is read in place
+        let extending = Surface::from(wr_164_offset(k, 0.25));
+        let past = Point2::new(1.4, 0.5);
+        let mut d = [[Vec3::ZERO; 4]; 4];
+        assert_eq!(
+            extending.evaluate_upper_into(k, past, 2, flags(true, true), &mut d),
+            Ok(false)
+        );
+        let SurfaceKind::OffsetSurface(off) = extending.kind() else {
+            panic!("not an offset");
+        };
+        assert!(off.with_extended_base_surface(|e| e.is_none()));
+        extending
+            .evaluate(k, past, 2, 2, flags(true, true))
+            .unwrap();
+        same(&extending, past);
     }
 
     #[test]

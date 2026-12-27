@@ -36,6 +36,7 @@ mod fixtures;
 // The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
 use cad_geom::hash;
 mod iso;
+mod memo;
 mod mesh;
 // SolidCraft's mesher, moved here (RFC 0003, item 1.1) and kept in SolidCraft's formatting so it
 // reads the same as its history.
@@ -59,6 +60,7 @@ mod vec;
 pub use curve::{curve_points, edge_curve_points};
 pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
+pub use memo::FaceMemo;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::facet_inside;
@@ -70,6 +72,7 @@ pub use mesher::guided::DisplayGuidePoint;
 pub use mesher::guided::GuidedMesh;
 pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
+pub use mesher::plan_reusing;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;

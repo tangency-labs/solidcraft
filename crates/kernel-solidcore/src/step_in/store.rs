@@ -306,6 +306,7 @@ impl KeptKnown {
         let check = solidcraft_smlib::CheckReport { failures, text };
         let heal = |k: Option<KeptUntaken>| k.map(|k| crate::validation::Heal { untaken: k.untaken(), on: None });
         crate::validation::know(body, |k| {
+            k.passed_before = check.is_valid();
             k.check = Some(check);
             k.tried.tolerance = k.tried.tolerance.take().or_else(|| heal(self.tolerance));
             k.tried.cusps = k.tried.cusps.take().or_else(|| heal(self.cusps));

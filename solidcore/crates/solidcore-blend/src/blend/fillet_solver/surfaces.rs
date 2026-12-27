@@ -154,6 +154,8 @@ impl FilletSolverOps for GeometrySolver<'_> {
             jacobian,
         );
         [load.surf1_offset, load.surf2_offset] = offsets;
+        // the geometry's offset surface was read, not the solver's own
+        self.actual.solver.first_offset_read = None;
         result
     }
 }

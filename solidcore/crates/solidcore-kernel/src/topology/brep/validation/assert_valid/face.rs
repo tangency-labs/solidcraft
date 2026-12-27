@@ -165,7 +165,7 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
 
     // not upstream: the geometric tests of a face whose neighbourhood passed them on a
     // body before are skipped ([`crate::geom::check_memo`]); the structural ones run
-    let geo = !crate::geom::check_memo::face_clean(k, f);
+    let geo = !cx.given.face(k, f);
 
     // locals
     let face_zone_tol = fp2::tolerance(b, f)?;
@@ -355,7 +355,8 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
     let ok = !need || assert_test_face39(b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 39, ok)?;
     // The seam classifier reads and refreshes vertex-to-face gaps at every check level.
-    if geo || !crate::geom::check_memo::face_tolerances_clean(k, f) {
+    let due = geo || !crate::geom::check_memo::face_tolerances_clean(k, f);
+    if due && !cx.given.seams_apart && !cx.given.seams(f) {
         rtn &= face_seams(k, b, cx, f)?;
     }
     if geo && has_surface && cx.bases() {
@@ -455,7 +456,7 @@ fn face_shape(
 }
 
 /// The geometric tests of [`face`] on its seams (29, 31, 36).
-fn face_seams(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Result<bool> {
+pub(super) fn face_seams(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
 
@@ -1066,9 +1067,10 @@ mod tests {
                 array: Some(&mut reports),
                 level: CheckLevel::Level2.code(),
                 stitched: false,
+                near: None,
             },
             keys: &keys,
-            given: &std::collections::BTreeSet::new(),
+            given: &super::super::Settled::default(),
             index,
             edge_sets: edge::EdgeSets::default(),
             net_gaps: NetGapCache::default(),

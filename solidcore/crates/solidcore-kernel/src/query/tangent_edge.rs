@@ -1130,6 +1130,41 @@ impl Use {
         Ok(self.raw_box(t)?.map(|r| scale(r, Ivl::from(s))))
     }
 
+    /// [`Use::f_box`] over a piece that meets a knot line, met with each cell's Taylor enclosure
+    /// ([`Use::n_w_direct_mode`]): along a knot line (a cylinder's ruling where its net's arcs
+    /// join) the basis' own is over by the order of the piece's width, though the normal is one all
+    /// along it, and the edge took some 4,000 points.
+    fn f_box_over_cells(&self, t: Ivl) -> Result<Option<I3>> {
+        let (Some(direct), Some(UvBox { u, v, w, .. })) = (self.f_box(t)?, self.uv_box(t)?) else {
+            return Ok(None);
+        };
+        if self.plane {
+            return Ok(Some(direct));
+        }
+        let mut by = Ivl::from(
+            self.sign
+                .ok_or_else(|| invalid("a use whose sense is not read"))?,
+        );
+        for _ in 0..self.uv_degree {
+            by = by * w;
+        }
+        let cells = scale(self.n_w_direct_mode(u, v, true)?, by);
+        // (both hold every value there is over `t`)
+        let meet = |a: Ivl, b: Ivl| {
+            let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+            if lo <= hi {
+                Ivl::new(lo, hi)
+            } else {
+                a
+            }
+        };
+        Ok(Some([
+            meet(direct[0], cells[0]),
+            meet(direct[1], cells[1]),
+            meet(direct[2], cells[2]),
+        ]))
+    }
+
     /// `F = s W^m N_w` and its derivative `dF/dt` over `t`, enclosed, when `t` stays inside a
     /// single pcurve span, does not clamp at the net's domain boundary, and stays inside one
     /// knot cell of the net. Returns `Ok(None)` when any precondition is not met.
@@ -2302,7 +2337,7 @@ pub fn decide(
     let mut def_c = build_def(k, def_c_surf.as_ref())?;
     // "Certify geometry" off (`Kernel::uncertified`), faces with no blend definition: sampled
     // first ([`sampled_tangency`]); where the samples do not decide it, proved as with it on.
-    if k.uncertified() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
+    if k.uncertified_unnoted() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
         // (a sampled Tangent only between analytic faces: a spline face's normal can turn
         // sharply between the pcurves' knots, at its own knot lines, which the samples step past)
         let analytic = [pair.a.eu, pair.c.eu].into_iter().all(|eu| {
@@ -2322,9 +2357,66 @@ pub fn decide(
                 })
         });
         if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
+            if !(crate::kernel::small_proofs_allowed() && proof_says(k, &mut pair, max_angle, t)) {
+                crate::kernel::note_proofs_asked();
+            }
             return Ok(Some(t));
         }
     }
+    decide_proved(
+        k,
+        &mut pair,
+        [&mut def_a, &mut def_c],
+        max_angle,
+        counts,
+        MAX_POINTS,
+    )
+}
+
+/// The points [`proof_says`] spends on an edge at most, shared evenly by its pieces. `Q` changes
+/// along a cone's seam with the square of the radius, and round a rational arc with the weight's
+/// sixth power, and [`piece_bound`] needs its smallest value over about half its largest, so such
+/// a piece is halved: a seam from radius 5 to 2 takes about 160 points, from 5 to 0.1 about 760, a
+/// tangent quarter arc up to 340, a whole circle in one piece up to 1,100. A crease takes a few.
+const ALIKE_POINTS: usize = 2048;
+
+/// The nodes of a part [`proof_says`] takes on at most.
+const ALIKE_NODES: usize = 128;
+
+/// Whether the proof, on a small budget, gives the verdict `t` that was sampled for `pair` (faces
+/// with no blend definition). One that ends within the budget ends the same way on the whole one,
+/// so "Certify geometry" then makes no difference to the edge. Not tried under a token that counts
+/// its polls: the points would move where the work runs out.
+fn proof_says(k: &Kernel, pair: &mut Pair, max_angle: f64, t: Tangency) -> bool {
+    if pair.nodes > ALIKE_NODES
+        || k.cancel_token()
+            .is_some_and(crate::kernel::CancelToken::requires_work_polls)
+    {
+        return false;
+    }
+    let mut counts = Counts::default();
+    let most = ALIKE_POINTS / pieces(&pair.breaks).len().max(1);
+    let proved = decide_proved(
+        k,
+        pair,
+        [&mut CachedDef::None, &mut CachedDef::None],
+        max_angle,
+        &mut counts,
+        most,
+    );
+    crate::kernel::small_proof_spent(counts.points.max(1));
+    matches!(proved, Ok(Some(proved)) if proved == t)
+}
+
+/// The proof of [`decide`], each piece on a budget of `most` points.
+fn decide_proved(
+    k: &Kernel,
+    pair: &mut Pair,
+    [def_a, def_c]: [&mut CachedDef<'_>; 2],
+    max_angle: f64,
+    counts: &mut Counts,
+    most: usize,
+) -> Result<Option<Tangency>> {
     let mut undecided: Option<Tangency> = None;
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
@@ -2349,17 +2441,17 @@ pub fn decide(
             splits: 0,
         }];
         while let Some(part) = stack.pop() {
-            if pair.points > MAX_POINTS {
+            if pair.points > most {
                 note(None, 0.0, 0.5 * (r0 + r1));
                 break;
             }
             let Part { s0, s1, .. } = part;
-            let ma = match &mut def_a {
+            let ma = match &mut *def_a {
                 CachedDef::None => Margin::Bounded(0.0),
                 CachedDef::NotEnclosed => Margin::NotEnclosed,
                 CachedDef::Ready(d) => pair.a.margin_with(k, s0, s1, d)?,
             };
-            let mc = match &mut def_c {
+            let mc = match &mut *def_c {
                 CachedDef::None => Margin::Bounded(0.0),
                 CachedDef::NotEnclosed => Margin::NotEnclosed,
                 CachedDef::Ready(d) => pair.c.margin_with(k, s0, s1, d)?,
@@ -2511,7 +2603,7 @@ pub fn decide(
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
-                match (pair.a.f_box(t)?, pair.c.f_box(t)?) {
+                match (pair.a.f_box_over_cells(t)?, pair.c.f_box_over_cells(t)?) {
                     (Some(fa), Some(fc)) => box_bound(cross(fa, fc), dot(fa, fc)),
                     _ => None,
                 }
@@ -6098,6 +6190,78 @@ mod g2_tests {
             tangent >= 3 && sharp >= 3,
             "{tangent} tangent, {sharp} sharp"
         );
+    }
+
+    /// On a cylinder's and a frustum's edges, and where a wall runs into a cylinder, the proof ends
+    /// on the small budget and says what the whole one does, so the setting is not noted as asked
+    /// there; it never says a verdict that is not its own.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_small_budget_proves_the_edges_of_plain_faces() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let cylinder = create_cylinder(&mut k, o, 3.0, 7.0).unwrap();
+        let frustum = create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap();
+        let (_, wall, _) = wall_into_cylinder();
+        let mut said = 0;
+        for mut b in [cylinder, frustum, wall] {
+            for e in get_edges(&b).unwrap() {
+                let Ok(Some(proved @ (Tangency::Tangent | Tangency::NotTangent))) =
+                    tangent_all_along(&k, &mut b, e, half)
+                else {
+                    continue;
+                };
+                let Some(mut pair) = Pair::of(&k, &mut b, e).unwrap() else {
+                    continue;
+                };
+                assert!(proof_says(&k, &mut pair, half, proved), "{e:?}");
+                let other = match proved {
+                    Tangency::Tangent => Tangency::NotTangent,
+                    _ => Tangency::Tangent,
+                };
+                assert!(!proof_says(&k, &mut pair, half, other), "{e:?}");
+                said += 1;
+            }
+        }
+        assert!(said >= 6, "{said}");
+    }
+
+    /// The line where a wall runs into a cylinder lies on a knot line of the cylinder's net all
+    /// along: a few points prove it smooth.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_edge_along_a_knot_line_is_proved_in_a_few_points() {
+        let (k, mut b, e) = wall_into_cylinder();
+        let mut counts = Counts::default();
+        let said = decide(&k, &mut b, e, 0.5_f64.to_radians(), &mut counts).unwrap();
+        assert_eq!(said, Some(Tangency::Tangent));
+        assert!(counts.points() <= 64, "{} points", counts.points());
+    }
+
+    /// A cone that narrows fifty times has its seam proved smooth on the small budget too: the
+    /// proof halves the seam towards the narrow end.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_small_budget_proves_a_steep_cones_seam() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cone;
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let mut b = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 0.1, 4.0).unwrap();
+        let mut seams = 0;
+        for e in get_edges(&b).unwrap() {
+            if let Ok(Some(Tangency::Tangent)) = tangent_all_along(&k, &mut b, e, half) {
+                let mut pair = Pair::of(&k, &mut b, e).unwrap().unwrap();
+                assert!(proof_says(&k, &mut pair, half, Tangency::Tangent), "{e:?}");
+                seams += 1;
+            }
+        }
+        assert!(seams >= 1);
     }
 
     /// A 20 x 10 x 4 box from (0, -5, 0) united with a cylinder of radius 5, 4 high, about the

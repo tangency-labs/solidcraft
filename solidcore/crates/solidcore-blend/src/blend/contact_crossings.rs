@@ -47,6 +47,7 @@
 //! | [`contact_crossings`]      | the edge parameters where a contact crosses such a seam      |
 //! | [`split_at_contact_crossings`] | each edge split at its crossings, the pieces in order    |
 //! | [`split_at_junction_crossings`] | the same, at those by the edges' junctions too          |
+//! | [`find_crossings`], [`split_at`] | the two splits' one search, and either split from it     |
 //!
 //! Deviations: none of upstream's; no recursion (the bisection and the Newton steps are
 //! bounded loops, [`BISECTIONS`] and [`NEWTON_STEPS`]).
@@ -66,6 +67,8 @@ use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
+use solidcore_kernel::{count_apart, work_out_beside, works_alone, Beside};
+use std::sync::Mutex;
 
 /// The roll-over's angle (degrees): a face across an edge of the round's face tangent to it
 /// within this is one the round may roll onto (the solvers' tangency tolerance,
@@ -114,6 +117,11 @@ struct Neighbours {
     /// For each face and Join budget (degrees, as its bits), in its edges' order, the seams
     /// tangent within the budget with the face across each.
     seams: BTreeMap<(FaceId, u64), AcrossSeams>,
+    /// For each edge and angle (degrees, as its bits), whether its faces are tangent within it:
+    /// one measure for both its faces.
+    tangent: BTreeMap<(EdgeId, u64), bool>,
+    /// Each edge's turn under [`HALF_OWN_MOST`] ([`crease_turn`]), for both its faces.
+    turns: BTreeMap<EdgeId, Option<f64>>,
 }
 
 /// A face across an edge that a contact may roll on to.
@@ -137,13 +145,13 @@ impl Neighbours {
         }
         let mut found = Vec::new();
         for edge in crate::topology::face::p4::edges(b, face, None, false, None)? {
-            if let Some(beyond) = tangent_beyond(k, b, edge, face, ROLL_TANGENCY_DEG)? {
+            if let Some(beyond) = self.tangent_beyond(k, b, edge, face, ROLL_TANGENCY_DEG)? {
                 found.push(Across {
                     edge,
                     beyond,
                     crease: None,
                 });
-            } else if let Some((beyond, turn)) = crease_beyond(k, b, edge, face)? {
+            } else if let Some((beyond, turn)) = self.crease_beyond(k, b, edge, face)? {
                 found.push(Across {
                     edge,
                     beyond,
@@ -173,13 +181,75 @@ impl Neighbours {
         }
         let mut found = Vec::new();
         for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
-            if let Some(beyond) = tangent_beyond(k, b, g, face, budget_deg)? {
+            if let Some(beyond) = self.tangent_beyond(k, b, g, face, budget_deg)? {
                 found.push((g, beyond));
             }
         }
         let found: Rc<[(EdgeId, FaceId)]> = found.into();
         self.seams.insert(key, Rc::clone(&found));
         Ok(found)
+    }
+
+    /// The face across `g` from `face`, with the crease's turn ([`crease_turn`]), where the two
+    /// faces turn by less than [`HALF_OWN_MOST`] all along `g` as the roll-over's tangency test
+    /// measures it: a crease turning more is past half of any round's own turn ([`side_of`]).
+    /// `None` for one turning more (a box's edge), and for an edge with no other face. Whether a
+    /// contact of the ball lies on the face beyond is the ball's solve's to say ([`ball_at`]).
+    fn crease_beyond(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        g: EdgeId,
+        face: FaceId,
+    ) -> Result<Option<(FaceId, f64)>> {
+        let known = self.turns.get(&g).copied();
+        let turn = match known {
+            Some(turn) => turn,
+            None => crease_turn(k, b, g, Some(HALF_OWN_MOST))?,
+        };
+        self.turns.insert(g, turn);
+        let Some(turn) = turn else {
+            return Ok(None);
+        };
+        Ok(edge::faces(b, g, None)?
+            .into_iter()
+            .find(|&f| f != face)
+            .map(|f| (f, turn)))
+    }
+
+    /// The face across `g` from `face` where the two are tangent along it within `deg` degrees
+    /// (`test_manifold_tangent_rollover`): `None` for a sharper edge or one with no other face.
+    fn tangent_beyond(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        g: EdgeId,
+        face: FaceId,
+        deg: f64,
+    ) -> Result<Option<FaceId>> {
+        if !(deg.is_finite() && deg > 0.0) {
+            return Ok(None);
+        }
+        let key = (g, deg.to_bits());
+        let known = self.tangent.get(&key).copied();
+        let tangent = match known {
+            Some(tangent) => tangent,
+            None => match crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
+                k,
+                b,
+                g,
+                deg.to_radians(),
+            ) {
+                Ok((t, _)) => t,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+            },
+        };
+        self.tangent.insert(key, tangent);
+        if !tangent {
+            return Ok(None);
+        }
+        Ok(edge::faces(b, g, None)?.into_iter().find(|&f| f != face))
     }
 }
 
@@ -518,6 +588,7 @@ fn crossings_off_junctions(
 /// # Errors
 /// Those of the topology queries and the tangency tests.
 pub fn may_cross_seams(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]) -> Result<bool> {
+    crate::profile::profile_scope!(k, "blend::may_cross_seams");
     if edges.len() != radii.len() {
         return Ok(false);
     }
@@ -556,7 +627,10 @@ pub fn split_at_contact_crossings(
     edges: &[EdgeId],
     radii: &[f64],
 ) -> Result<Option<SeamSplit>> {
-    split_at_crossings(k, b, edges, radii, Junctions::Whole)
+    match find_crossings(k, b, edges, radii)? {
+        Some(found) => split_at(k, b, edges, &found, Junctions::Whole),
+        None => Ok(None),
+    }
 }
 
 /// [`split_at_contact_crossings`] at the crossings it leaves to the edges' junctions too
@@ -572,65 +646,199 @@ pub fn split_at_junction_crossings(
     edges: &[EdgeId],
     radii: &[f64],
 ) -> Result<Option<SeamSplit>> {
-    split_at_crossings(k, b, edges, radii, Junctions::Split)
+    match find_crossings(k, b, edges, radii)? {
+        Some(found) => split_at(k, b, edges, &found, Junctions::Split),
+        None => Ok(None),
+    }
 }
 
 /// What becomes of the crossings [`crossings_off_junctions`] leaves out.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Junctions {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Junctions {
     /// The edge is not split at them.
     Whole,
-    /// It is, and nothing is split where there is none.
+    /// It is, and nothing is split where there is none. On an edge short beside its round the
+    /// ball can cross the seam into the next edge's own face well before their junction, and the
+    /// edge's rail lies past its own face from there on (solidcraft#20018).
     Split,
 }
 
-/// The two splits, [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
+/// The crossings of a round's edges, for either of the two splits ([`split_at`]).
+#[derive(Clone)]
+pub struct FoundCrossings {
+    /// Each edge's crossings: those off the edges' junctions, and all of them.
+    of_edges: Vec<[Vec<f64>; 2]>,
+    at_a_junction: bool,
+    rolled_creases: Vec<RolledCrease>,
+}
+
+impl FoundCrossings {
+    /// Whether [`split_at`] has a crossing to split an edge at.
+    #[must_use]
+    pub fn splits(&self, junctions: Junctions) -> bool {
+        (junctions == Junctions::Whole || self.at_a_junction)
+            && self.of_edges.iter().any(|[off, all]| match junctions {
+                Junctions::Whole => !off.is_empty(),
+                Junctions::Split => !all.is_empty(),
+            })
+    }
+
+    /// These crossings on a copy of the body they were found on, `from` that body's edge list and
+    /// `to` the copy's: the edges' are kept by their places already, the creases are read by theirs.
+    /// `None` where a crease has no place in both.
+    #[must_use]
+    pub fn on_copy(&self, from: &[EdgeId], to: &[EdgeId]) -> Option<Self> {
+        let rolled_creases = self
+            .rolled_creases
+            .iter()
+            .map(|&(g, turn)| {
+                let at = from.iter().position(|&e| e == g)?;
+                Some((*to.get(at)?, turn))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            rolled_creases,
+            ..self.clone()
+        })
+    }
+}
+
+/// What [`crossings_and_roll`] finds along one edge.
+type EdgeCrossings = (Option<Vec<Crossing>>, Vec<RolledCrease>);
+
+/// The most copies of the body made for one [`crossings_ahead`]. A constant, so that the copies
+/// do not depend on the machine.
+const MOST_SHARES: usize = 8;
+
+/// The most edges of the body for each edge of a copy's share: the copy takes some 6 to 20 us an
+/// edge, the crossings of an edge milliseconds.
+const EDGES_A_ROUND: usize = 100;
+
+/// [`crossings_and_roll`] of the edges, worked out beside each other on copies of the body, by
+/// their places in `edges`. The caller works out itself what is not there: an edge whose search
+/// writes to its copy, which the body must get too, and all that share holds after it.
+fn crossings_ahead(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> BTreeMap<usize, Beside<Result<EdgeCrossings>>> {
+    let mut found = BTreeMap::new();
+    let count = edges.len().min(MOST_SHARES);
+    if count < 2
+        || works_alone(k)
+        || !k.rolled_creases.is_empty()
+        || b.edges().len() > EDGES_A_ROUND * (edges.len() / count)
+    {
+        return found;
+    }
+    let items: Vec<(usize, EdgeId, f64)> = edges
+        .iter()
+        .zip(radii)
+        .enumerate()
+        .map(|(at, (&e, &r))| (at, e, r))
+        .collect();
+    // (neighbours in the list mostly share their faces, whose seams one share finds once)
+    let shares: Vec<_> = items
+        .chunks(edges.len().div_ceil(count))
+        .filter_map(|share| {
+            Some((
+                share,
+                Mutex::new(b.clone_for_trial_keeping_definitions().ok()?),
+            ))
+        })
+        .collect();
+    let made = work_out_beside(k, shares.len(), |wk, i| {
+        let mut answers = Vec::new();
+        if let Some((share, copy)) = shares.get(i) {
+            if let Ok(mut copy) = copy.lock() {
+                let before = copy.write_stamps();
+                let mut neighbours = Neighbours::default();
+                for &(at, e, r) in *share {
+                    let answer = count_apart(wk, |wk| {
+                        crossings_and_roll(wk, &mut copy, e, r, &mut neighbours)
+                    });
+                    if copy.write_stamps() != before {
+                        break;
+                    }
+                    answers.push((at, answer));
+                }
+            }
+        }
+        answers
+    });
+    found.extend(made.into_iter().flatten().flat_map(Beside::uncounted));
+    found
+}
+
+/// The crossings of every edge of `edges` for a round of the matching size of `radii`; `None`
+/// where the two do not match.
 ///
 /// # Errors
-/// Those of [`contact_crossings`] and of the split.
-fn split_at_crossings(
-    k: &mut Kernel,
+/// Those of [`contact_crossings`].
+pub fn find_crossings(
+    k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
     radii: &[f64],
-    junctions: Junctions,
-) -> Result<Option<SeamSplit>> {
+) -> Result<Option<FoundCrossings>> {
+    crate::profile::profile_scope!(k, "blend::contact_crossings");
     if edges.len() != radii.len() {
         return Ok(None);
     }
-    let mut found = Vec::new();
-    let mut at_a_junction = false;
-    let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
-    // the body is split only once every edge's crossings are found
+    let mut ahead = crossings_ahead(k, b, edges, radii);
+    let mut found = FoundCrossings {
+        of_edges: Vec::new(),
+        at_a_junction: false,
+        rolled_creases: Vec::new(),
+    };
     let mut neighbours = Neighbours::default();
-    for (&e, &r) in edges.iter().zip(radii) {
+    for (at, (&e, &r)) in edges.iter().zip(radii).enumerate() {
         // every edge of the pass is rolled over in its session, split or not: the creases any
         // of them rolls over
         // an edge whose crossings are not decided is not split, but the creases its solved
         // stations' contacts lie past are rolled over all the same
-        let (crossings, creases) = crossings_and_roll(k, b, e, r, &mut neighbours)?;
+        let (crossings, creases) = match ahead.remove(&at) {
+            Some(answer) => answer.take(k)?,
+            None => crossings_and_roll(k, b, e, r, &mut neighbours)?,
+        };
         let crossings = crossings.unwrap_or_default();
         let all: Vec<f64> = crossings.iter().map(|&(t, _, _)| t).collect();
         let off = crossings_off_junctions(b, e, edges, crossings)?;
-        at_a_junction |= off.len() < all.len();
-        let ts = match junctions {
-            Junctions::Whole => off,
-            Junctions::Split => all,
-        };
+        found.at_a_junction |= off.len() < all.len();
         for (g, turn) in creases {
-            if !rolled_creases.iter().any(|&(h, _)| h == g) {
-                rolled_creases.push((g, turn));
+            if !found.rolled_creases.iter().any(|&(h, _)| h == g) {
+                found.rolled_creases.push((g, turn));
             }
         }
-        found.push(ts);
+        found.of_edges.push([off, all]);
     }
-    if found.iter().all(Vec::is_empty) || (junctions == Junctions::Split && !at_a_junction) {
+    Ok(Some(found))
+}
+
+/// Each edge of `edges` split at the crossings `found` of them ([`find_crossings`], by their
+/// places): for each, the pieces in the order of its parameter. `None` where no edge is split.
+///
+/// # Errors
+/// Those of the split.
+pub fn split_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    found: &FoundCrossings,
+    junctions: Junctions,
+) -> Result<Option<SeamSplit>> {
+    if !found.splits(junctions) {
         return Ok(None);
     }
     let mut out = Vec::new();
     // whether the editor made any split: a crossing it took as the end vertex's own makes none
     let mut any_split = false;
-    for (&e, ts) in edges.iter().zip(&found) {
+    for (&e, [off, all]) in edges.iter().zip(&found.of_edges) {
+        let ts = match junctions {
+            Junctions::Whole => off,
+            Junctions::Split => all,
+        };
         let mut pieces = vec![e];
         // split the last piece at each crossing in turn: it is the one holding the rest
         for &t in ts {
@@ -672,7 +880,7 @@ fn split_at_crossings(
     }
     Ok(any_split.then_some(SeamSplit {
         pieces: out,
-        rolled_creases,
+        rolled_creases: found.rolled_creases.clone(),
     }))
 }
 
@@ -747,37 +955,19 @@ fn side_of(
     })
 }
 
-/// The face across `g` from `face`, with the crease's turn ([`crease_turn`]), where the two
-/// faces turn by less than [`HALF_OWN_MOST`] all along `g` as the roll-over's tangency test
-/// measures it: a crease turning more is past half of any round's own turn ([`side_of`]).
-/// `None` for one turning more (a box's edge), and for an edge with no other face. Whether a
-/// contact of the ball lies on the face beyond is the ball's solve's to say ([`ball_at`]).
-fn crease_beyond(
-    k: &Kernel,
-    b: &mut Brep,
-    g: EdgeId,
-    face: FaceId,
-) -> Result<Option<(FaceId, f64)>> {
-    let Some(turn) = crease_turn(k, b, g, Some(HALF_OWN_MOST))? else {
-        return Ok(None);
-    };
-    Ok(edge::faces(b, g, None)?
-        .into_iter()
-        .find(|&f| f != face)
-        .map(|f| (f, turn)))
-}
-
 /// The most the faces at `g` turn (radians) at the middles of [`STATIONS`] even spans of it
 /// (not its ends, where an edge's binormal may not be defined) and at the one the roll-over's
 /// tangency test reads (`test_manifold_tangent_rollover`, 0.34 of the way),
 /// each as that test measures it (`manifold_turn_at`): a roll-over whose tangency tolerance is
 /// at least this takes the faces as tangent there. `None` where the measure fails (an edge
 /// with no mate), and, given `under`, where the turn is not under it: the first station that
-/// turns as much answers.
+/// turns as much answers. Where both faces turn about the circle `g` runs along, the turn is one
+/// all along it: the tangency test's place alone is measured.
 fn crease_turn(k: &Kernel, b: &mut Brep, g: EdgeId, under: Option<f64>) -> Result<Option<f64>> {
     let ivl = edge::interval(b, g)?;
     let mut most = 0.0_f64;
-    let params = (0..STATIONS)
+    let one_turn = crate::blend::alike_rims::turned_about(b, g)?.is_some();
+    let params = (0..if one_turn { 0 } else { STATIONS })
         .map(|i| (f64::from(i) + 0.5) / f64::from(STATIONS))
         .chain(core::iter::once(0.34));
     for s in params {
@@ -792,34 +982,6 @@ fn crease_turn(k: &Kernel, b: &mut Brep, g: EdgeId, under: Option<f64>) -> Resul
         }
     }
     Ok(Some(most))
-}
-
-/// The face across `g` from `face` where the two are tangent along it within `deg` degrees
-/// (`test_manifold_tangent_rollover`): `None` for a sharper edge or one with no other face.
-fn tangent_beyond(
-    k: &Kernel,
-    b: &mut Brep,
-    g: EdgeId,
-    face: FaceId,
-    deg: f64,
-) -> Result<Option<FaceId>> {
-    if !(deg.is_finite() && deg > 0.0) {
-        return Ok(None);
-    }
-    let tangent = match crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
-        k,
-        b,
-        g,
-        deg.to_radians(),
-    ) {
-        Ok((t, _)) => t,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
-    };
-    if !tangent {
-        return Ok(None);
-    }
-    Ok(edge::faces(b, g, None)?.into_iter().find(|&f| f != face))
 }
 
 /// The ball of radius `radius` at `t` along `curve`, on `sides`, by Newton's method on the

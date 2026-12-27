@@ -3422,7 +3422,7 @@ fn sub4(a: [Ivl; 4], b: [Ivl; 4]) -> [Ivl; 4] {
 }
 
 /// The determinant of the 4 x 4 matrix of columns `m`, by cofactors along the first.
-fn det4(m: &[[Ivl; 4]; 4]) -> Ivl {
+pub(super) fn det4(m: &[[Ivl; 4]; 4]) -> Ivl {
     let [[a0, a1, a2, a3], b, c, d] = *m;
     // the 3 x 3 minor of columns b, c, d without row r
     let minor = |r: usize| -> Ivl {

@@ -288,8 +288,12 @@ pub(super) fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Opt
 
 // ---- export: FlatFromBrep ----------------------------------------------------------------------
 
-/// `body` as the flat arrays the C API exports (`FlatFromBrep`).
+/// `body` as the flat arrays the C API exports (`FlatFromBrep`): those its blend's judge made,
+/// where it is the very result the judge passed ([`super::blend::judged_export`]).
 pub(crate) fn to_arrays(body: &Body) -> Result<Arrays> {
+    if let Some((arrays, _)) = super::blend::judged_export(body) {
+        return Ok(arrays);
+    }
     with_body("FlatFromBrep", body, |k, b| Ok(flat_from_brep(k, b)))?
 }
 

@@ -14,9 +14,10 @@
 //!
 //! On a curve whose speed `|C'|` is constant (a line, any curve parametrised by its arc
 //! length or in proportion to it) `u(t) = t` exactly and no map is kept. Otherwise the map
-//! is a table of `s`, `s' = |C'|` and `s'' = C' . C'' / |C'|` at nodes along the curve (32 per
-//! span of the curve's knots), `s` integrated between nodes by 8-point Gauss-Legendre, read
-//! between them by quintic Hermite interpolation (exact for `s'` and `s''` at the nodes).
+//! is a table of `s`, `s' = |C'|` and `s'' = C' . C'' / |C'|` at nodes along the curve (from 4
+//! per span of the curve's knots, more where the fit needs them), `s` integrated between nodes
+//! by 8-point Gauss-Legendre, read between them by quintic Hermite interpolation (exact for
+//! `s'` and `s''` at the nodes).
 //! The table runs past the edge's ends along the curve's own continuation (its end spans'
 //! polynomials), as the round's run-on reads the law there; past the table `s` continues
 //! linearly with its end slope.
@@ -45,10 +46,17 @@ const GL_W: [f64; 4] = [
     0.101_228_536_290_376_3,
 ];
 
-/// Nodes per knot span of the curve.
-const PIECES_PER_SPAN: usize = 32;
+/// Nodes per knot span of the curve to start from: the second where the first makes no law.
+/// Every knot of the law becomes a station of the finished round, and an edge fitted with many
+/// spans is held to the same [`TABLE_FIT`] and [`LAW_FIT`] from 4 as from 32, with far fewer.
+/// The second is still needed: [`MAX_REFINE`] and [`MAX_HALVINGS`] count from the first piece,
+/// so from 4 they end 8 times coarser, which is too coarse at a near-cusp of the curve or a
+/// jump in the law's second derivative (a smooth law through a radius inside the edge).
+const PIECES_PER_SPAN: [usize; 2] = [4, PIECES_NO_KNOTS];
 
-/// Nodes over the edge for a curve with no knots of its own.
+/// Nodes over the edge for a curve with no knots of its own, and over the run-on past each end
+/// of the edge, which ends at the first piece that cannot be refined: longer pieces there would
+/// end it sooner.
 const PIECES_NO_KNOTS: usize = 32;
 
 /// Relative spread of the speed below which a curve is taken as parametrised in proportion
@@ -177,7 +185,8 @@ impl ArcLengthMap {
     /// ([`refine`]; a curve whose weights vary wildly).
     ///
     /// `run_on` is how far past each end, as a share of the interval, the table follows
-    /// the curve's continuation.
+    /// the curve's continuation; `per_span` the nodes per knot span to start from
+    /// ([`PIECES_PER_SPAN`]).
     ///
     /// # Errors
     ///
@@ -187,6 +196,7 @@ impl ArcLengthMap {
         curve: &Curve,
         interval: &Extent1d,
         run_on: f64,
+        per_span: usize,
     ) -> Result<Option<Self>> {
         let (t0, t1) = (interval.min(), interval.max());
         if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
@@ -207,7 +217,7 @@ impl ArcLengthMap {
                 let mut c = c.clone();
                 c.set_out_of_bounds_enabled(true);
                 let reach = (run_on.max(0.0) * length).max(0.0);
-                (Source::BSpline(c), knots, PIECES_PER_SPAN, reach)
+                (Source::BSpline(c), knots, per_span, reach)
             }
             None => (Source::Curve(k, curve), Vec::new(), PIECES_NO_KNOTS, 0.0),
         };
@@ -227,8 +237,7 @@ impl ArcLengthMap {
             let n = if lo >= t0 && hi <= t1 {
                 pieces
             } else {
-                // the run-on: as many nodes for its length as the edge has for its own
-                pieces.max(PIECES_PER_SPAN)
+                PIECES_NO_KNOTS
             };
             for i in 0..n {
                 ts.push(lo + (hi - lo) * (i as f64) / (n as f64));
@@ -490,7 +499,27 @@ impl FilletLaw {
         if !self.corner_parameters(interval, reverse)?.is_empty() {
             return Ok(None);
         }
-        let Some(map) = ArcLengthMap::for_edge(k, curve, interval, run_on)? else {
+        for per_span in PIECES_PER_SPAN {
+            let law = self.along_from_pieces(k, curve, interval, reverse, run_on, per_span)?;
+            if law.is_some() {
+                return Ok(law);
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::along_arc_length`]'s law, its pieces started from `per_span` nodes per knot span
+    /// of the curve ([`PIECES_PER_SPAN`]).
+    fn along_from_pieces(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        interval: &Extent1d,
+        reverse: bool,
+        run_on: f64,
+        per_span: usize,
+    ) -> Result<Option<Self>> {
+        let Some(map) = ArcLengthMap::for_edge(k, curve, interval, run_on, per_span)? else {
             return Ok(None);
         };
         let (t0, t1) = (interval.min(), interval.max());
@@ -814,7 +843,7 @@ mod tests {
         base.set_out_of_bounds_enabled(true);
         let curve = Curve::from(ellipse);
         let ivl = curve.natural_interval();
-        let map = ArcLengthMap::for_edge(&k, &curve, &ivl, 1.0)
+        let map = ArcLengthMap::for_edge(&k, &curve, &ivl, 1.0, PIECES_PER_SPAN[0])
             .unwrap()
             .unwrap();
         let (t0, t1) = (ivl.min(), ivl.max());
@@ -895,7 +924,7 @@ mod tests {
             let FilletLawKind::BSpline { law_curve, .. } = &along.kind else {
                 panic!("a B-spline law")
             };
-            // no piece halved: each of the map's pieces is one quintic of the law
+            // no piece shorter than a 32nd of a span
             let (knots, _) = law_curve.knots(None).unwrap();
             assert!(knots.len() <= 4 * 32 + 1, "{}", knots.len());
             for i in -10..=50 {
@@ -954,7 +983,9 @@ mod tests {
         let curve = Curve::from(line);
         let ivl = Extent1d::from_min_max(0.0, 1.0);
         let x = |t: f64| t / (0.001 * (1.0 - t) + t);
-        if let Some(map) = ArcLengthMap::for_edge(&k, &curve, &ivl, 0.5).unwrap() {
+        for per_span in PIECES_PER_SPAN {
+            let map = ArcLengthMap::for_edge(&k, &curve, &ivl, 0.5, per_span).unwrap();
+            let Some(map) = map else { continue };
             let mut last = f64::NEG_INFINITY;
             for i in 0..=400 {
                 let t = f64::from(i) / 400.0;
@@ -972,6 +1003,57 @@ mod tests {
                 assert!((r - (1.0 + x(t))).abs() < 1e-9, "{t}: {r}");
             }
         }
+    }
+
+    /// On an edge of 16 spans a linear law takes far fewer knots than 32 per span, and a smooth
+    /// law through a radius inside the edge (its second derivative jumps there), which pieces
+    /// halved from 4 per span do not reach, still runs along the arc length.
+    #[test]
+    fn a_law_on_many_spans_takes_few_knots_and_a_smooth_one_is_still_made() {
+        let k = Kernel::default();
+        let points: Vec<Point3> = (0..19)
+            .map(|i| {
+                let i = f64::from(i);
+                Point3::new(i, 0.1 * i * i, 0.0)
+            })
+            .collect();
+        let knots: Vec<f64> = (0..=16).map(f64::from).collect();
+        let mut mults = vec![1; knots.len()];
+        mults[0] = 4;
+        mults[16] = 4;
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &mults,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let ivl = curve.natural_interval();
+        let linear = FilletLaw::linear(1.0, 3.0, None)
+            .along_arc_length(&k, &curve, &ivl, false, 0.5)
+            .unwrap()
+            .unwrap();
+        let (law_knots, _) = linear.law_curve().unwrap().knots(None).unwrap();
+        assert!(law_knots.len() < 16 * 32 / 2, "{}", law_knots.len());
+        // radius 1 at the start, 2.2 at 0.4 with slope 2, 3 at the end, level at both ends
+        let law_knots = [0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0];
+        let radii = [1.0, 1.0, 2.2 - 0.8 / 3.0, 2.6, 3.0, 3.0];
+        let smooth = FilletLaw::of_radii(3, &law_knots, &radii, false).unwrap();
+        let from = |per_span| {
+            smooth
+                .along_from_pieces(&k, &curve, &ivl, false, 0.5, per_span)
+                .unwrap()
+        };
+        assert!(from(PIECES_PER_SPAN[0]).is_none());
+        let along = smooth.along_arc_length(&k, &curve, &ivl, false, 0.5);
+        assert!(along.unwrap().is_some());
     }
 
     #[test]

@@ -366,6 +366,24 @@ fn run_on_generator(
     BSplineCurve::create_circle_segment(3, &frame, radius, 0.0, run, NurbCircleParam::Quadratic)
 }
 
+/// (not upstream) The angle, in degrees, a three-arc sphere's generator turns through about
+/// the pole `pole` from its own far end `from` to `to`, the other end of the side opposite the
+/// pole; `None` for a sphere of no size.
+///
+/// `CreateSphereFromArcs` turns it 110% of that side's length. On a blunt corner (walls
+/// leaning in under a cap) the angle at the pole is larger than that: the sphere ended short of
+/// `to`, and the corner's patch left the body open.
+fn turn_at_pole(centre: Point3, pole: Point3, from: Point3, to: Point3) -> Option<f64> {
+    use crate::math::det;
+    let axis = (pole - centre).unitize().ok()?;
+    let across = |p: Point3| {
+        let d = p - centre;
+        d - axis * d.dot(axis)
+    };
+    let (p, q) = (across(from), across(to));
+    Some(det::atan2(p.cross(q).length(), p.dot(q)).to_degrees())
+}
+
 /// `pOptSweepCurve->SmBSplineCurve::GetCanonical(..)` and `GetNaturalInterval()` of
 /// the `SmCircle` sweep curve.
 ///
@@ -721,7 +739,8 @@ impl BSplineSurface {
     /// The sphere through three arcs of a common center and radius (within `tol_3d`)
     /// (`CreateSphereFromArcs`): the largest arc is revolved about the axis through
     /// the center and the point it does not share with its larger neighbour, by 110%
-    /// of the neighbour's span (at most 360 degrees).
+    /// of the neighbour's span (at most 360 degrees), or, not upstream, by 110% of the angle at
+    /// that point where the neighbour's span falls short of it ([`turn_at_pole`]).
     ///
     /// Upstream's centre check compares the current frame's origin with a reference to
     /// itself, so it never fires and the sphere is built about the last examined arc's
@@ -939,6 +958,17 @@ impl BSplineSurface {
         // farther from the pole than the generator does ([`far_side_reach`])
         let from_pole = non_common_pnt.distance(st1) < tol_3d;
         let other_end = if from_pole { end1 } else { st1 };
+        // not upstream: the sweep takes in the far end of the side opposite the pole
+        let far_end = if other_end.distance(st2) < tol_3d {
+            end2
+        } else {
+            st2
+        };
+        if let Some(turn) = turn_at_pole(ref_frame.origin(), non_common_pnt, other_end, far_end) {
+            if turn > angle_span + (tol_3d / rad).to_degrees() {
+                angle_span = (turn * 1.1).min(360.0);
+            }
+        }
         let reach = far_side_reach(
             k,
             ref_frame.origin(),
@@ -2530,6 +2560,48 @@ mod tests {
                 let d = surface.evaluate_point(&k, uv).unwrap().length();
                 assert!((d - 2.0).abs() < 1e-9, "{uv:?}: {d}");
             }
+        }
+    }
+
+    /// Three arcs of radius 2 between points 35 degrees off +z: sides of 59.6 degrees and an
+    /// angle of 70.4 at each corner, more than 110% of a side. The sphere holds all three.
+    #[test]
+    fn a_blunt_corners_sphere_holds_its_three_arcs() {
+        let k = Kernel::default();
+        let theta = 35f64.to_radians();
+        let u = |i: usize| {
+            let phi = std::f64::consts::TAU * (i % 3) as f64 / 3.0;
+            [
+                det::sin(theta) * det::cos(phi),
+                det::sin(theta) * det::sin(phi),
+                det::cos(theta),
+            ]
+        };
+        let arcs: Vec<SmCurve> = (0..3)
+            .map(|i| {
+                let (a, b) = (u(i), u(i + 1));
+                let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                let c = [0, 1, 2].map(|j| 2.0 * (a[j] + b[j]) / (1.0 + cos));
+                let w = det::cos(det::acos(cos) / 2.0);
+                arc3(a.map(|x| 2.0 * x), c, w, b.map(|x| 2.0 * x))
+            })
+            .collect();
+        let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
+        let sphere = crate::surface::surface::Surface::from(made.sphere);
+        let domain = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+        for (i, arc) in arcs.iter().enumerate() {
+            let on = sphere
+                .simple_coincidence_checker::<crate::topology::ObjectHandle>(
+                    &k,
+                    &domain,
+                    arc,
+                    &arc.natural_interval(),
+                    1e-6,
+                    false,
+                    [None, None],
+                )
+                .unwrap();
+            assert!(on.is_some(), "side {i} runs off the sphere");
         }
     }
 

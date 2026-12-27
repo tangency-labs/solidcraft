@@ -38,6 +38,11 @@ use solidcore::primitive::api_primitives::{
 };
 use solidcore::primitive::primitive_creation::p1::PrimitiveCreation;
 use solidcore::topology::brep::p1::SetRegionVoidType;
+use solidcore::topology::brep::p5::{
+    stitch_and_orient, stitch_and_orient_one_solid, StitchAndOrientOptions,
+};
+use solidcore::topology::brep::p6::outside_faceuses;
+use solidcore::topology::brep::p7::unstitch;
 use solidcore::topology::brep::{p1, p3};
 use solidcore::topology::{edge, Brep};
 use solidcore::{Kernel, Result};
@@ -346,6 +351,39 @@ fn a_sphere_added_to_a_b_rep_that_holds_a_box_searches_at_its_closure() {
     maker.create_sphere(&mut k, &mut b, 3.0, &frame).unwrap();
     assert_eq!(k.work_counters.infinite_region_searches(), 1);
     assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
+    // two solids: no one face use names the outside of a shell an edit closes again
+    assert!(outside_faceuses(&b).unwrap().is_empty());
+}
+
+/// A solid opened at a face and sewn again, told a face use that was on its outside, closes with
+/// no search and with the outside a search finds; told nothing, it searches at its closure and
+/// at its end.
+#[test]
+fn a_solid_sewn_again_reads_its_outside_off_a_face_use_it_had() {
+    for told in [true, false] {
+        let mut k = kernel(true);
+        let mut b = create_box(&mut k, Point3::new(10.0, 20.0, -1.0), 8.0, 14.0, 3.0).unwrap();
+        let outside = outside_faceuses(&b).unwrap();
+        assert_eq!(outside.len(), 6);
+        let side = p1::faces(&b, None).unwrap()[2];
+        unstitch(&mut k, &mut b, Some(&[side])).unwrap();
+        assert!(outside_faceuses(&b).unwrap().is_empty(), "an open shell");
+        let left = outside.into_iter().find(|&u| b.faceuse(u).is_ok());
+        let left = left.unwrap();
+        let options = StitchAndOrientOptions::default();
+        k.work_counters.reset();
+        if told {
+            stitch_and_orient_one_solid(&mut k, &mut b, &options, None, left).unwrap();
+        } else {
+            stitch_and_orient(&mut k, &mut b, &options).unwrap();
+        }
+        let searches = k.work_counters.infinite_region_searches();
+        assert_eq!(searches, if told { 0 } else { 2 });
+        assert_eq!(outside_faceuses(&b).unwrap().len(), 6);
+        assert!(outside_faceuses(&b).unwrap().contains(&left));
+        let volume = brep_volume_default(&k, &mut b, 1e-6).unwrap();
+        assert!((volume - 8.0 * 14.0 * 3.0).abs() <= 1e-3);
+    }
 }
 
 /// Every primitive made alone with its infinite region taken from its own outside ends

@@ -334,8 +334,10 @@ const CORNER_TURN_DEG: f64 = 1.0;
 /// [`PATCH_ANGLE_TOL_DEG`] and its normal curvature across the loop within `curvature_tol` of
 /// each face's, clear of the loop's corners (a vertex where the loop turns, where two faces
 /// meet). Each edge's pcurve is its exact projection onto the plane. Its history is over
-/// `[body]`: the face is new, each edge the body's own.
-pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol: f64) -> Result<(Body, MatchedFill)> {
+/// `[body]`: the face is new, each edge the body's own. `like`: the fill of a loop this one may
+/// be in another place (`solidcraft_geom::fill_matched::fill_matched_like`).
+pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol: f64, like: Option<&MatchedFill>) -> Result<(Body, MatchedFill)> {
+    let _span = solidcraft_profile::span("kernel", "corner_patch");
     body.require_brep("patch")?;
     if chain.len() < 2 {
         return Err(KernelError::Invalid("a patch needs a loop of two or more edges".into()));
@@ -359,20 +361,38 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().det_cos();
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
+        let _span = solidcraft_profile::span("kernel", "corner_patch.stations");
         let (Some(side), Some(face)) = (sides.get_mut(k), beside.get(k)) else { return Err("no such edge".into()) };
         let edge = record.edges.get(face.edge).ok_or("edge reference")?;
         let [a, z] = edge.interval;
         ts.iter()
             .map(|&t| {
                 let p = side.point(t).ok_or("an edge has no point there")?;
-                let across = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
+                // (the height field reads the tangent plane and the bend, never the jet)
+                let (across, _) = face.bent(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
                 Ok(Station { p, up: across.normal, across: Some(across), corner: at_corner, clash: false })
             })
             .collect()
     };
     let spec = MatchedSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), curvature_tol };
-    let fill = solidcraft_geom::fill_matched::fill_matched(n, &mut stations, &spec).map_err(spline_error)?;
+    // A refusal says how far the two faces' normals at a corner of the loop are apart: past twice
+    // the angle tolerance no smooth surface is within it of both.
+    let apart = || {
+        let normal = |k: usize, t: f64| {
+            let face = beside.get(k)?;
+            let [a, z] = record.edges.get(face.edge)?.interval;
+            face.bent(&record, a + (z - a) * t).ok()??.0.normal.normalized()
+        };
+        let turn = |k: usize| Some(normal((k + n - 1) % n, 1.0)?.dot(normal(k, 0.0)?).clamp(-1.0, 1.0).det_acos().to_degrees());
+        (0..n).filter_map(turn).fold(0.0, f64::max)
+    };
+    let fill = solidcraft_geom::fill_matched::fill_matched_like(n, &mut stations, &spec, like).map_err(|e| match spline_error(e) {
+        KernelError::Invalid(why) => {
+            KernelError::Invalid(format!("{why}; at a corner of the loop its faces' normals are up to {:.4}° apart", apart()))
+        }
+        other => other,
+    })?;
     let projection = Projection { origin: fill.fill.origin, axes: fill.fill.axes };
     let surface = crate::surfaces::spline_surface(&fill.fill.surface);
     let facing = Facing { ccw: fill.fill.counter_clockwise, sheet: None };
@@ -528,6 +548,8 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 /// surface's projection search grid, a function of the surface alone, so the stations read along
 /// the edge project from one grid instead of building it at each.
 struct Beside {
+    /// The edge's curve, read once for all the points asked along it.
+    curve: ExactCurve,
     surface: ExactSurface,
     starts: Starts,
     side: f64,
@@ -563,7 +585,9 @@ impl Beside {
         // A face's boundary runs counter-clockwise about its outward normal: the record's loops
         // run so about the natural normal, reversed where the outward side is the other.
         let runs_forward = used_forward == outward;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         Ok(Beside {
+            curve,
             surface,
             starts: Starts::default(),
             side: if outward { 1.0 } else { -1.0 },
@@ -582,11 +606,24 @@ impl Beside {
     /// (`solidcraft_geom::linkage::surface_jet`, on the frame of the boundary and the leave
     /// direction). `None` where the edge has no tangent there.
     fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
+        let Some((bent, uv)) = self.bent(record, t)? else { return Ok(None) };
+        let order = continuity_order(self.order);
+        if order < 2 {
+            return Ok(Some(bent));
+        }
+        let jet = solidcraft_geom::linkage::surface_jet(&crate::record_geometry::SurfaceRef(&self.surface), uv, bent.normal, bent.leave, order)
+            .ok_or_else(|| {
+                KernelError::Invalid(format!("not supported yet: g{order} to a face whose surface has no derivatives of order {order} there"))
+            })?;
+        Ok(Some(Across { jet: Some(jet), ..bent }))
+    }
+
+    /// [`Beside::across`] without the jet, and the face's parameters there.
+    fn bent(&self, record: &b::Brep, t: f64) -> Result<Option<(Across, [f64; 2])>> {
         let edge = record.edges.get(self.edge).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
         let [a, z] = edge.interval;
         let tau = if self.forward { t } else { a + z - t };
-        let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
-        let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
+        let Some((p, d)) = self.curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
         let uv = self
             .surface
@@ -599,16 +636,8 @@ impl Beside {
         // Away from the face: its boundary's direction × its outward normal.
         let boundary = if self.along { tangent } else { tangent * -1.0 };
         let leave = boundary.cross(normal).normalized().ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".into()))?;
-        let order = continuity_order(self.order);
-        if order < 2 {
-            return Ok(Some(Across { leave, normal, bend: None, jet: None }));
-        }
-        let bend = Some(normal * normal_curvature(&self.surface, uv, normal, leave)?);
-        let jet =
-            solidcraft_geom::linkage::surface_jet(&crate::record_geometry::SurfaceRef(&self.surface), uv, normal, leave, order).ok_or_else(|| {
-                KernelError::Invalid(format!("not supported yet: g{order} to a face whose surface has no derivatives of order {order} there"))
-            })?;
-        Ok(Some(Across { leave, normal, bend, jet: Some(jet) }))
+        let bend = if continuity_order(self.order) < 2 { None } else { Some(normal * normal_curvature(&self.surface, uv, normal, leave)?) };
+        Ok(Some((Across { leave, normal, bend, jet: None }, uv)))
     }
 }
 

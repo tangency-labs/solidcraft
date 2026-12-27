@@ -2431,18 +2431,21 @@ impl FilletCorner {
         )?;
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it
+        let may_split = seam.is_none()
+            && mixed
+            && end_face.is_none()
+            && !self.roll_over
+            && total > 3
+            && !tangent_side.contains(&true)
+            && !seam_side.contains(&true)
+            && !same.contains(&true)
+            && turned_back.iter().all(Option::is_none);
+        if may_split && !self.split_at_notch {
+            crate::blend::fillet_executive::session::note_end_a_notch_may_split();
+        }
         let seam = match seam {
             Some(se) => Some(se),
-            None if self.split_at_notch
-                && mixed
-                && end_face.is_none()
-                && !self.roll_over
-                && total > 3
-                && !tangent_side.contains(&true)
-                && !seam_side.contains(&true)
-                && !same.contains(&true)
-                && turned_back.iter().all(Option::is_none) =>
-            {
+            None if self.split_at_notch && may_split => {
                 match notch_split(
                     k,
                     target,

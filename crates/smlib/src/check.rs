@@ -64,6 +64,13 @@ impl Brep {
         core::check_scoped(self.core(), level, solidcore_ops::check::ValidityScope::Stitched)
     }
 
+    /// Tells the kernel that [`Brep::check`] of this body, at every test, is known to pass (a pass
+    /// kept from an earlier run), so that a check of a body that keeps parts of it skips the tests
+    /// they passed, as it does after a check made here.
+    pub fn note_checked(&self) -> Result<()> {
+        core::note_checked(self.core())
+    }
+
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
     /// vertices at their ends (indices in the body's face and edge orders), and none other: not
     /// the pointer check, the tolerance pass or the tests of the body as a whole, its regions and

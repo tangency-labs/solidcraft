@@ -429,6 +429,7 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(self.k, "blend::session::merge_curve");
         let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), edge)?
             .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
         let mate = edgeuse::p1::mate(pseudo.brep(), primary)?
@@ -482,6 +483,7 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         marker: &FaceMarker,
         face: FaceId,
     ) -> Result<()> {
+        crate::profile::profile_scope!(self.k, "blend::session::update_split_faces");
         self.update_changes(pseudo, target, marker, face)
     }
     fn register_intersection(
@@ -603,6 +605,7 @@ impl TopologyInsertionAccess<FilletObject> for LiveInsertionAccess<'_, '_> {
         let FilletObject::Geometry(g) = geom else {
             return Err(invalid("insertion geometry is not retained"));
         };
+        crate::profile::profile_scope!(k, "blend::session::insert_geometry");
         self.with_context(k, executive, |context, pseudo, target| {
             let id = pseudo
                 .geom(g)?
@@ -698,7 +701,10 @@ impl FilletSession<'_> {
             self.executive
                 .intersector
                 .set_other_brep(Some(FilletObject::IntermediateBrep));
-            self.set_fillet_brep_edge_map(k)?;
+            {
+                crate::profile::profile_scope!(k, "blend::session::set_edge_map");
+                self.set_fillet_brep_edge_map(k)?;
+            }
             Context::with_notification_context(k, |k, context| {
                 self.executive.insert_intersection_topology(
                     k,
@@ -780,6 +786,12 @@ fn uv_on_face(
     for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let q = uv.evaluate_point(k, uv_span.min() + s * (uv_span.max() - uv_span.min()))?;
         let p = surface.evaluate_point(k, crate::math::Point2::new(q.x, q.y))?;
+        // (the two are made together, on one parameter: the point there is searched for only
+        // where that one is not near enough)
+        let same = curve.evaluate_point(k, span.min() + s * (span.max() - span.min()))?;
+        if same.distance(p) <= tol {
+            continue;
+        }
         if distance(p)? > tol {
             return Ok(false);
         }

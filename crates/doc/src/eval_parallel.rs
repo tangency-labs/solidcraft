@@ -24,7 +24,7 @@ use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
     IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
     copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
-    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
+    own_copies, own_inputs, param_names, refused_at_once, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -580,6 +580,8 @@ fn eval_component_chain(
         let run_step = || {
             let r = kernel::guard(&f.name, || {
                 let _val_guard = EvalValidationGuard::new(validation);
+                // (only a result that builds is taken from here)
+                let _sizes = kernel::unnamed_sizes(refused_at_once(&f.kind));
                 let (r, deferred) = kernel::validating(validation, || {
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = import_digests.heals(f.id).cloned());
                     IMPORT_LAST.with(|l| *l.borrow_mut() = import_digests.last.get(&f.id).cloned());

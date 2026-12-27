@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.blend_finding_size": "Looking for the largest size that fits"
+  },
+  "ar": {
+    "ui.blend_finding_size": "جارٍ البحث عن أكبر مقاس مناسب"
+  },
+  "de": {
+    "ui.blend_finding_size": "Die größte passende Größe wird gesucht"
+  },
+  "he": {
+    "ui.blend_finding_size": "מחפש את הגודל המרבי שמתאים"
+  },
+  "ja": {
+    "ui.blend_finding_size": "収まる最大サイズを検索中"
+  },
+  "ko": {
+    "ui.blend_finding_size": "맞는 최대 크기를 찾는 중"
+  },
+  "vi": {
+    "ui.blend_finding_size": "Đang tìm kích thước lớn nhất vừa"
+  },
+  "zh": {
+    "ui.blend_finding_size": "正在查找适合的最大尺寸"
+  }
+}

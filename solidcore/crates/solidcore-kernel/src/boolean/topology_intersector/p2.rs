@@ -1515,10 +1515,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         self.proto_topo_mgr = Some(mgr);
 
         // Intersect Topology; if that didn't work, quit before we mess up the Breps.
-        let mut deleted = self.intersect_topology(k, brep)?;
+        let mut deleted = {
+            crate::profile::profile_scope!(k, "boolean::intersect_topology");
+            self.intersect_topology(k, brep)?
+        };
 
         // Resolve Intersections; if that didn't work, quit before we mess up the Breps.
-        deleted.extend(self.resolve_intersections(k, brep)?);
+        {
+            crate::profile::profile_scope!(k, "boolean::resolve_intersections");
+            deleted.extend(self.resolve_intersections(k, brep)?);
+        }
 
         // Imprint Intersections, now we'll modify the Breps. If that didn't work and a
         // failing imprint edited a Brep, the Breps are partly imprinted and no longer
@@ -1564,7 +1570,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
 
         // Set relationship maps.
-        let status = self.set_relationships(k, brep);
+        let status = {
+            crate::profile::profile_scope!(k, "boolean::set_relationships");
+            self.set_relationships(k, brep)
+        };
 
         // all done - clean up and exit
         let mut reads_freed = false;

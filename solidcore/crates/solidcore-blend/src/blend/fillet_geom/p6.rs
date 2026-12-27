@@ -1947,12 +1947,22 @@ impl FilletBrep {
         if !evaluated.is_contained_by(&natural, 0.0) {
             return Ok(false);
         }
+        let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
+        // A circle's or ellipse's own box first: exact but for the rounding allowed for here,
+        // and read off its axes, where the box below takes its control points apart. On a plate
+        // of many holes each rail is asked again for every other rail put on the plate.
+        if let Some((lo, hi)) = curve.whole_ellipse_box() {
+            let own = Extent3d::from_points(lo, hi);
+            let rounding = 1e-9 * (1.0 + own.max_dimension() + new_box.max_dimension());
+            if own.min_distance(new_box) > zone + rounding {
+                return Ok(true);
+            }
+        }
         let rail_box = match curve.certified_bounding_box(k, &natural) {
             Ok(Some(b)) => b,
             Err(error) if error.is_unported_or_cancelled() => return Err(error),
             Ok(None) | Err(_) => return Ok(false),
         };
-        let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
         Ok(rail_box.min_distance(new_box) > zone)
     }
 

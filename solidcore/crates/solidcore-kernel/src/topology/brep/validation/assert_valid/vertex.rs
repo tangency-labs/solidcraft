@@ -33,7 +33,7 @@ pub(super) fn vertex(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, v: VertexId)
 
     // not upstream: the geometric tests of a vertex whose neighbourhood passed them on a
     // body before are skipped ([`crate::geom::check_memo`]); the structural ones run
-    let geo = !crate::geom::check_memo::vertex_clean(k, v);
+    let geo = !cx.given.vertex(k, v);
 
     // 1: Vertex location must meet its faces within its local tolerance;
     // the check runs at every level, its report is level 2

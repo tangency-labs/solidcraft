@@ -1,0 +1,1 @@
+exchange: the trim on a flat face of an edge that ends a hair outside it no longer runs along the face's edge before it turns in, a bend the check refuses

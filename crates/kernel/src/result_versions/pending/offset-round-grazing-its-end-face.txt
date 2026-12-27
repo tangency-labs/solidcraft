@@ -1,0 +1,1 @@
+offset: a round whose end section leaves its end face's side edge a little past the rail, within the round's tolerance, is built; it was refused

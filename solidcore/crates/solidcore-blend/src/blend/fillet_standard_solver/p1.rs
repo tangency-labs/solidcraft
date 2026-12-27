@@ -992,6 +992,10 @@ pub(crate) fn constant_radius_load_jacobian<S: super::p2::ConstantRadiusOps + ?S
     // get offsetSurface1 F Point values for given crX values
     let uv = uv_at(x, surf1_off, OP)?;
     let (p_f, du_f, dv_f) = offset_evaluate_1st(k, solver.offset_surface_mut(0)?, uv)?;
+    // (not upstream) for the section plane's row of the same trial
+    if rail_index == 0 && surface1 == Some(base0) {
+        solver.constant_radius_mut().solver.first_offset_read = Some((uv, (p_f, du_f, dv_f)));
+    }
 
     // get lSurf2Off index into crX array for lSurf2 parameters
     let mut surf2_off = *num_parameters;
@@ -1534,18 +1538,16 @@ impl ConstantDistanceFs {
             let c_vg = -dv_g - radius * w1 * unit_n_g_dv + turn * n_f.dot(unit_n_g_dv);
             let c_r = w0 * n_f - w1 * n_g;
             // the first offset point `F + w0 R nF`, beyond its motion at a fixed offset
-            self.solver.station_rates = unequal
-                .filter(|size| matches!(size, StationSize::Angle(_)))
-                .map(|_| {
-                    let turned = |dp: f64| radius * dw0 * dp * n_f;
-                    [
-                        (surf1_off, turned(n_g.dot(unit_n_f_du))),
-                        (s1, turned(n_g.dot(unit_n_f_dv))),
-                        (surf2_off, turned(n_f.dot(unit_n_g_du))),
-                        (s2, turned(n_f.dot(unit_n_g_dv))),
-                        (last_column, w0 * n_f),
-                    ]
-                });
+            self.solver.station_rates = unequal.map(|_| {
+                let turned = |dp: f64| radius * dw0 * dp * n_f;
+                [
+                    (surf1_off, turned(n_g.dot(unit_n_f_du))),
+                    (s1, turned(n_g.dot(unit_n_f_dv))),
+                    (surf2_off, turned(n_f.dot(unit_n_g_du))),
+                    (s2, turned(n_f.dot(unit_n_g_dv))),
+                    (last_column, w0 * n_f),
+                ]
+            });
             for (a, b, c, d, e) in [
                 (c_uf.x, c_vf.x, c_ug.x, c_vg.x, c_r.x),
                 (c_uf.y, c_vf.y, c_ug.y, c_vg.y, c_r.y),
@@ -1956,6 +1958,10 @@ pub struct CurveBasedFs {
     pub original: Option<Curve>,
     /// `m_pExtended`: the extended edge curve, when one was made.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream: the solver's radius law is one [`FilletLaw::along_arc_length`] made, whose
+    /// pieces join in value and slope: it has no corners
+    /// ([`VariableRadiusFs::radius_corner_parameters`]).
+    pub law_along_arc_length: bool,
 }
 
 /// The `SmBSplineCurve` part of a curve that is one (`IsKindOf(SmBSplineCurve_TYPE)`:
@@ -1986,6 +1992,7 @@ impl CurveBasedFs {
             solver: FilletSolver::new(approx_tol_3d, ang_tol_rad, tangency_tolerance),
             original: None,
             extended: None,
+            law_along_arc_length: false,
         }
     }
 
@@ -2015,6 +2022,7 @@ impl CurveBasedFs {
             )?,
             original: None,
             extended: None,
+            law_along_arc_length: false,
         })
     }
 
@@ -2228,10 +2236,20 @@ impl VariableRadiusFs {
     /// where the radius law has a corner, ascending ([`FilletLaw::corner_parameters`] over
     /// the law's interval and orientation): the law corners of WR-685.
     ///
+    /// None for a law taken along the edge's arc length
+    /// ([`CurveBasedFs::law_along_arc_length`]), without looking: on an edge fitted with many
+    /// spans that law has thousands of short pieces, whose slopes at a joint differ by more than
+    /// the corner test allows from rounding alone, and the trace asks several times a step, so
+    /// reading every joint each time took minutes and stopped the trace at joints that turn
+    /// nowhere.
+    ///
     /// # Errors
     ///
     /// Those of [`FilletLaw::corner_parameters`].
     pub fn radius_corner_parameters(&self) -> Result<Vec<f64>> {
+        if self.curve_based.law_along_arc_length {
+            return Ok(Vec::new());
+        }
         self.law
             .corner_parameters(&self.law_interval, self.law_orientation)
     }
@@ -4666,8 +4684,9 @@ mod tests {
     }
 
     /// Every derivative the section's Newton step uses, against central differences of the same
-    /// equations, where a distance and an angle are held on a curved wall. The section plane's
-    /// row left out how the first offset turns with the wedge, so the step converged linearly.
+    /// equations, where a distance and an angle, or two distances, are held on a curved wall. For
+    /// an angle the section plane's row left out how the first offset turns with the wedge, so the
+    /// step converged linearly; of two distances the first offset is the radius, which does not.
     #[test]
     fn a_held_angle_s_section_has_the_derivatives_of_its_equations() {
         use crate::blend::fillet_solver::p1::FilletSphereSolveEnfo;
@@ -4693,16 +4712,31 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &domain,
         ));
-        for (second, angle) in [(false, 0.3), (true, 0.3), (false, 0.8), (true, 0.8)] {
+        let at_angle = |second, angle| {
+            let size = ChamferSize::DistanceAngle {
+                distance: 0.1,
+                angle,
+            };
+            ChamferDefinition::new(size, 2.0)
+                .unwrap()
+                .angle_at_every_station(second)
+                .unwrap()
+        };
+        let by_two = |setbacks| {
+            ChamferDefinition::new(ChamferSize::Distances(setbacks), 2.0)
+                .unwrap()
+                .at_every_station()
+                .unwrap()
+        };
+        for chamfer in [
+            at_angle(false, 0.3),
+            at_angle(true, 0.3),
+            at_angle(false, 0.8),
+            at_angle(true, 0.8),
+            by_two([0.1, 0.2]),
+            by_two([0.2, 0.1]),
+        ] {
             for wall_first in [true, false] {
-                let size = ChamferSize::DistanceAngle {
-                    distance: 0.1,
-                    angle,
-                };
-                let chamfer = ChamferDefinition::new(size, 2.0)
-                    .unwrap()
-                    .angle_at_every_station(second)
-                    .unwrap();
                 let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
                 solver.chamfer = Some(chamfer);
                 solver.orientations = if wall_first { [-1.0, 1.0] } else { [1.0, -1.0] };
@@ -4750,7 +4784,7 @@ mod tests {
                         assert!(
                             (ours - slope).abs() < 1e-8 * (1.0 + slope.abs()),
                             "row {row} column {column}: {ours} for {slope} \
-                             (angle {angle}, second {second}, wall first {wall_first})"
+                             ({chamfer:?}, wall first {wall_first})"
                         );
                     }
                 }
@@ -5233,5 +5267,69 @@ mod tests {
             guess_t[4],
             expected_r
         );
+    }
+
+    /// The section plane's row follows the first offset by the radius: its point moves along
+    /// the wall's own normal, also past the wall's radius of curvature, where the normal of
+    /// the offset surface itself turns over.
+    #[test]
+    fn the_plane_row_has_its_radius_derivative_past_the_wall_s_curvature() {
+        use crate::blend::fillet_solver::p1::FilletSphereSolveEnfo;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let wall_radius = 2.0;
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        let mut at = [0.0; 5];
+        for (i, x) in [0.0, 0.5].into_iter().enumerate() {
+            let axis = p(x, 0.0, 0.0);
+            let frame = Axis2Placement::new(axis, Vec3::X, Vec3::Y);
+            let wall = Surface::from(
+                Cone::create_canonical_bounded_cylinder(&k, &frame, wall_radius, 0.0, 90.0, 3.0)
+                    .unwrap(),
+            );
+            let uv = wall.natural_uv_domain_with_nurb(&k).unwrap().mid();
+            at[2 * i] = uv.x;
+            at[2 * i + 1] = uv.y;
+            // both offsets go to the concave side, towards the axis
+            let foot = wall.evaluate_point(&k, uv).unwrap();
+            let normal = wall
+                .evaluate_normal(&k, uv, Side::Left, Side::Left)
+                .unwrap();
+            let inwards = Vec3::new(axis.x - foot.x, axis.y - foot.y, 0.0);
+            assert!((inwards.length() - wall_radius).abs() < 1e-9);
+            solver.orientations[i] = normal.dot(inwards).signum();
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(&k, 0.0, wall, SurfaceId::Free(i as u32), SS_UNKNOWN)
+                    .unwrap(),
+            });
+        }
+        let mut fs = ConstantDistanceFs {
+            solver,
+            distance: 1.0,
+        };
+        let mut plane = FilletSphereSolveEnfo::new(Vec3::new(0.6, 0.5, 0.3), 0.2, &mut fs);
+        for share in [0.5, 1.5] {
+            at[4] = share * wall_radius;
+            let mut f = [0.0; 5];
+            let mut j = Matrix::new(5, 5);
+            plane.evaluate(&k, &at, &mut f, Some(&mut j)).unwrap();
+            let h = 1e-4;
+            let mut row = |step: f64| {
+                let mut x = at;
+                x[4] += step;
+                let mut f = [0.0; 5];
+                plane.evaluate(&k, &x, &mut f, None).unwrap();
+                f[0]
+            };
+            let slope = (row(h) - row(-h)) / (2.0 * h);
+            let ours = j.at(0, 4).unwrap();
+            assert!(slope.abs() > 0.1, "{slope}");
+            assert!(
+                (ours - slope).abs() < 1e-6 * slope.abs(),
+                "{ours} for {slope} at {share} of the wall's radius"
+            );
+        }
     }
 }

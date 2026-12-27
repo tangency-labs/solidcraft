@@ -1,0 +1,1 @@
+blend: a curvature-continuous round is proved with tighter bounds, so one that was built can be built on fewer stations

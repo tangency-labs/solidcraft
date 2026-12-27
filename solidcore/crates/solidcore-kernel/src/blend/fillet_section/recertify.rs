@@ -38,7 +38,8 @@
 //!
 //! A round built in closed form between a plane and a wall pushed out of it
 //! ([`super::wall_plane`]) is not such a Hermite net: its certificate is the closed form's
-//! ([`super::wall_plane::closed_form_distance`]), tried first.
+//! ([`super::wall_plane::closed_form_distance`]), tried first; so is a G^n round turned about
+//! its faces' axis in one piece ([`super::turned_section`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -125,7 +126,7 @@ fn in_turn(count: usize, first: Option<usize>) -> impl Iterator<Item = usize> {
 }
 
 /// A homogeneous control point `(w P, w)`.
-pub(super) type Hpt = (Vec3, f64);
+pub(crate) type Hpt = (Vec3, f64);
 
 /// A Bezier patch over the definition's (s, t): its homogeneous control points
 /// `[i along s][j along t]` and its box.
@@ -638,6 +639,9 @@ pub fn recertify(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
 /// Those of [`recertify`].
 pub fn recertify_with_thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<Proved> {
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
+    if let Some(proved) = turned_in_place(k, pb, pb.bound())? {
+        return Ok(proved);
+    }
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, None, None)?;
@@ -650,6 +654,21 @@ pub fn recertify_with_thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<Pr
     recertify_near_tangent(k, pb, (local, shift, at), doubt, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
     })
+}
+
+/// The closed form of a round turned about its faces' axis ([`super::turned_section`]) where the
+/// blend lies: its faces are proved on their analytic kinds to rounding, which a move to another
+/// frame adds to, and such a net has no other proof. `None` for any other net.
+///
+/// # Errors
+///
+/// A cancel and an empty fuel tank.
+fn turned_in_place(k: &Kernel, pb: &ProceduralBlend, bound: f64) -> Result<Option<Proved>> {
+    match super::turned_section::closed_form_distance(k, pb, bound, 0.0) {
+        Ok(found) => Ok(found.map(|(achieved, w)| (achieved, Some(w)))),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// How many levels past [`super::certificate::SPAN_MAX_LEVEL`] a net not proved with those is
@@ -794,6 +813,10 @@ fn motion_rounding(k: &Kernel, pb: &ProceduralBlend, place: &Axis2Placement) -> 
 /// one of its definition's stations, the station solves, the certificate); `InvalidInput`
 /// for a bound that is not finite.
 pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
+    if let Some((achieved, _)) = turned_in_place(k, pb, ceiling)? {
+        let floor = precision_floor(k, pb.supports(), pb.definition().order, pb.net())?;
+        return Ok(Some(achieved + 2.0 * floor));
+    }
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let Tried::Proved((achieved, _)) =
@@ -835,6 +858,12 @@ fn recertify_in_frame(
     if from.is_none() {
         match super::wall_plane::closed_form_distance(k, pb, bound, shift, reach) {
             Ok(Some(achieved)) => return Ok(Tried::Proved((achieved, None))),
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+        // a G^n round turned about its faces' axis: the same (`turned_section`)
+        match super::turned_section::closed_form_distance(k, pb, bound, shift) {
+            Ok(Some((achieved, w))) => return Ok(Tried::Proved((achieved, Some(w)))),
             Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
             Ok(None) | Err(_) => {}
         }

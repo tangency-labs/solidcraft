@@ -20,8 +20,10 @@
 //! kernel rig and any other caller that never asked keep the proofs, whatever the designs they
 //! open say.
 
+pub use solidcore_ops::session::{proofs_asked_since, proofs_watch};
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, rigor_to_hand_on, within_retry,
+    worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};

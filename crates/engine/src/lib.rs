@@ -13,6 +13,7 @@ pub mod apps;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
+pub mod blend_sizes;
 pub mod browser_ahead;
 pub mod browser_find;
 pub mod capture;
@@ -2059,6 +2060,8 @@ pub struct Session {
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
+    /// The sizes that fit refused fillets and chamfers, looked for beside the design.
+    blend_sizes: blend_sizes::BlendSizes,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -3227,6 +3230,7 @@ impl Session {
             play_preview: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
+            blend_sizes: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -3356,6 +3360,7 @@ impl Session {
         let libraries = std::sync::Arc::clone(&self.libraries);
         let library_picks = std::sync::Arc::clone(&self.library_picks);
         let param_check = self.param_check;
+        let blend_sizes = self.blend_sizes.for_next_design();
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
         let keep_step_evaluations = self.keep_step_evaluations;
@@ -3403,6 +3408,7 @@ impl Session {
         self.libraries = libraries;
         self.library_picks = library_picks;
         self.param_check = param_check;
+        self.blend_sizes = blend_sizes;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
         self.keep_step_evaluations = keep_step_evaluations;
@@ -4801,6 +4807,7 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        self.blend_sizes.stop_features();
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
@@ -7119,6 +7126,9 @@ impl Session {
             }
             self.plugin_state.prune_link_changes(&self.doc);
         }
+        if outermost && live.is_none() {
+            return result.map_err(|e| self.with_size_to_follow(spec.id, given, e));
+        }
         result
     }
 
@@ -7517,6 +7527,7 @@ impl Session {
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
+            blend_sizes: self.blend_sizes.for_copy(&self.doc),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -7704,6 +7715,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
+            blend_sizes: Default::default(),
             is_copy: true,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
@@ -8942,8 +8954,15 @@ impl Session {
     ///   ([`solidcraft_doc::Model::set_records_unchecked`]): OK offered the preview's model
     ///   ([`Session::preview_evaluated`]) takes that build and runs only the check, which refuses
     ///   what it refuses as before (#27101).
+    ///
+    /// A copy asked for the size that fits a refused fillet or chamfer
+    /// ([`solidcraft_doc::Model::set_names_sizes`]) runs as OK does instead: the size named is one
+    /// whose build OK keeps.
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
+        if scratch.model.names_sizes() {
+            return scratch;
+        }
         if !scratch.model.is_preview_certified() {
             scratch.model.set_preview(true);
         }

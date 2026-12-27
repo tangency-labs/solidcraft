@@ -1,10 +1,11 @@
-//! Tests of [`super::candidate_under`] (SolidCraft #27832) and of the search started at an estimate
+//! Tests of [`super::candidate_under`] (SolidCraft #27832), of the search from a size a refusal names
+//! ([`super::largest_that_fits`]) and of the search started at an estimate
 //! ([`super::largest_that_fits_near`], solidcraft#38239).
 
 use std::cell::RefCell;
 
 use super::{
-    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, FitRefusal,
+    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, sizes_ahead, FitRefusal,
     FIT_CANDIDATES,
 };
 
@@ -58,6 +59,63 @@ fn search_near(
         n
     });
     (found, tried.into_inner())
+}
+
+/// The search for the largest size under `asked` from `hint`, of a blend that builds at the sizes n
+/// (in steps of the grid) `builds` says and is refused naming no size at others: the size found, and
+/// the sizes tried in order.
+fn search_hinted(
+    asked: f64,
+    hint: Option<f64>,
+    builds: impl Fn(u64) -> bool,
+) -> (Option<u64>, Vec<u64>) {
+    let q = fit_step(asked);
+    let tried = RefCell::new(Vec::new());
+    let blend = |d: f64| {
+        let n = (d / q).round() as u64;
+        tried.borrow_mut().push(n);
+        builds(n).then_some(n).ok_or(())
+    };
+    let too_large = |&(): &()| FitRefusal::TooLarge { named: None };
+    let search = largest_that_fits(asked, hint, FIT_CANDIDATES, blend, too_large).unwrap();
+    assert_eq!(search.tried, tried.borrow().len());
+    (search.found.map(|(_, n)| n), tried.into_inner())
+}
+
+/// The foot of a boss 30 across and 55 high on a disc 100 across: a round builds up to 35, where it
+/// reaches the disc's rim, and again from 35.31 to 60.71, held by the rim. A refusal names the size
+/// under one of the two limits. Asked just past a limit, the search goes to the size named once half
+/// the size asked has built, where halving on took 12 or 13 blends. The search ends on the largest
+/// of the band the size named lies in: 70 gives 60.71 where the refusal names that, and gave 35
+/// while it named 34.99.
+#[test]
+fn a_size_named_just_under_the_one_asked_is_tried_once_a_size_builds() {
+    let builds = |n: u64| n <= 3500 || (3531..=6071).contains(&n);
+    for (asked, named, found, sizes) in [
+        (35.1, 34.99, 3500, &[1755, 3499, 3500, 3502, 3501][..]),
+        (61.0, 60.71, 6071, &[3050, 6071, 6072][..]),
+        (64.0, 60.71, 6071, &[6071, 6072][..]),
+        (70.0, 60.71, 6071, &[6071, 6072][..]),
+        (70.0, 34.99, 3500, &[3499, 3500, 3502, 3501][..]),
+    ] {
+        let search = search_hinted(asked, Some(named), builds);
+        assert_eq!(search, (Some(found), sizes.to_vec()), "asked {asked}");
+    }
+}
+
+/// A size named just under the one asked decides nothing: where it does not build it costs a blend
+/// or two and the size found is the same, and where half the size asked does not build it is never
+/// tried.
+#[test]
+fn a_size_named_just_under_the_one_asked_that_does_not_build_changes_no_answer() {
+    let (plain, without) = search_hinted(35.1, None, |n| n <= 3400);
+    let (found, tried) = search_hinted(35.1, Some(34.99), |n| n <= 3400);
+    assert_eq!((plain, found), (Some(3400), Some(3400)));
+    assert_eq!((without.len(), tried.len()), (11, 13), "{tried:?}");
+    let small = |n: u64| n <= 1000;
+    let plain = search_hinted(35.1, None, small);
+    assert_eq!(plain.0, Some(1000));
+    assert_eq!(search_hinted(35.1, Some(34.99), small), plain);
 }
 
 /// The search of solidcraft#38239: a chamfer of 5 on a bored ball's rims, whose faces leave room for
@@ -125,4 +183,81 @@ fn a_search_started_at_an_estimate_keeps_the_refusals_of_one_without() {
         FitRefusal::Stop
     });
     assert_eq!(stopped.err(), Some(4898.0 * fit_step(5.0)));
+}
+
+/// The sizes tried ahead of a search begin with the one it asks for next, whatever it knows, and
+/// have an end where it has: taken in any order, they give the search all it asks for alone, in few
+/// rounds, also where building is not monotone in the size and where refusals name sizes.
+#[test]
+#[allow(clippy::type_complexity)] // what builds, the size refusals name, the size near
+fn the_sizes_ahead_of_a_search_are_the_search_s_own() {
+    let cases: [(&dyn Fn(f64) -> bool, Option<f64>, Option<f64>); 5] = [
+        (&|d| d < 1.1205, None, None),
+        (&|d| d < 1.1205, Some(1.1107), None),
+        (&|d| d < 1.1205, None, Some(1.1235)),
+        (&|d| (0.30..0.31).contains(&d) || d < 0.01, None, None),
+        (&|_| false, None, Some(1.5)),
+    ];
+    for (builds, names, near) in cases {
+        let outcome = |d: f64| {
+            let named = names.filter(|n| *n < d);
+            (!builds(d)).then_some(FitRefusal::TooLarge { named })
+        };
+        let search = |one: &dyn Fn(f64) -> Result<(), FitRefusal>| {
+            let made = match near {
+                Some(_) => largest_that_fits_near(2.0, near, FIT_CANDIDATES, one, |r| *r),
+                None => largest_that_fits(2.0, None, FIT_CANDIDATES, one, |r| *r),
+            };
+            made.ok().map(|s| (s.found.map(|f| f.0.to_bits()), s.tried))
+        };
+        let order = RefCell::new(Vec::new());
+        let alone = search(&|d| {
+            order.borrow_mut().push(d.to_bits());
+            outcome(d).map_or(Ok(()), Err)
+        });
+        // a round tries six sizes at once and learns of the last first
+        let (mut tried, mut rounds) = (Vec::new(), 0);
+        loop {
+            let ahead = sizes_ahead(|one| _ = search(one), &tried, 6);
+            assert!(ahead.len() <= 6);
+            let known = |d: &u64| tried.iter().any(|(n, _): &(f64, _)| n.to_bits() == *d);
+            let next = order.borrow().iter().copied().find(|d| !known(d));
+            assert_eq!(ahead.first().map(|d| d.to_bits()), next);
+            if ahead.is_empty() {
+                break;
+            }
+            tried.extend(ahead.into_iter().rev().map(|d| (d, outcome(d))));
+            rounds += 1;
+        }
+        let beside = search(&|d| {
+            let made = tried.iter().find(|(n, _)| n.to_bits() == d.to_bits());
+            made.and_then(|(_, refusal)| *refusal).map_or(Ok(()), Err)
+        });
+        assert_eq!(beside, alone);
+        // each round settles the next size at least, and of a search by halves two
+        let sizes = order.borrow().len();
+        assert!(rounds <= sizes, "{rounds} rounds");
+        if names.is_none() && near.is_none() && builds(1.0) {
+            assert!(2 * rounds <= sizes + 1, "{rounds} rounds");
+        }
+    }
+}
+
+/// A search that builds nothing is settled in few rounds of sizes tried ahead: once four are
+/// refused, the sizes ahead are those it asks for if the rest are refused too (nine rounds else).
+#[test]
+fn a_search_that_builds_nothing_is_tried_ahead_along_its_refusals() {
+    let search = |one: &dyn Fn(f64) -> Result<(), FitRefusal>| {
+        let _ = largest_that_fits(2.0, None, FIT_CANDIDATES, one, |r| *r);
+    };
+    let (mut tried, mut rounds) = (Vec::new(), 0);
+    loop {
+        let ahead = sizes_ahead(search, &tried, 6);
+        if ahead.is_empty() {
+            break;
+        }
+        tried.extend(ahead.into_iter().map(|d| (d, Some(FitRefusal::Failed))));
+        rounds += 1;
+    }
+    assert!(rounds <= 5, "{rounds} rounds");
 }

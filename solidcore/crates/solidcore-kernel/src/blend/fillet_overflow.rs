@@ -19,6 +19,7 @@
 //! | [`edge_on_surface`]          | `sm_EdgeOnSurface`           |
 //! | [`creases`]                  | `sm_Creases`                 |
 //! | [`shallow_bore_creases`]     | none (#32233)                |
+//! | [`turned_creases`]           | none                         |
 //! | [`pieces_in_face`]           | `sm_PiecesInFace`            |
 //! | [`pieces_along_edges`]       | none (WR-717)                |
 //! | [`in_material`]              | `sm_InMaterial`              |
@@ -50,8 +51,10 @@
 //! - **Refusals.** `rcWhy` is the returned [`ExtendOutcome::Refused`] comment.
 
 mod shallow_bore;
+mod turned;
 
 pub use shallow_bore::shallow_bore_creases;
+pub use turned::turned_creases;
 
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CliffInput, OverflowDrop, OverflowInput};

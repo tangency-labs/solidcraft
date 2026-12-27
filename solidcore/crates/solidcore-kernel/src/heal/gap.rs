@@ -1875,7 +1875,7 @@ fn surface_drop(
 /// # Errors
 ///
 /// The unported and cancelled errors of the drops and of the definition's evaluation.
-fn blend_drop(
+pub(crate) fn blend_drop(
     k: &Kernel,
     surface: &Surface,
     point: Point3,
@@ -1926,7 +1926,11 @@ fn curve_point_tangent(k: &Kernel, curve: &Curve, t: f64) -> Result<[Vec3; 2]> {
 
 /// `Evaluate(uv, 1, 1, TRUE, TRUE, TRUE, sOtherPD[0], TRUE)` of a surface, status
 /// ignored: the point and the two first partials, `SM_UNDEF_DOUBLE` on failure.
-fn surface_point_partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<[Vec3; 3]> {
+pub(crate) fn surface_point_partials(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+) -> Result<[Vec3; 3]> {
     let flags = EvaluateFlags {
         u_side: Side::Left,
         v_side: Side::Left,
@@ -2921,6 +2925,208 @@ impl<'a> GapFunction<'a> {
 
         Ok(Some(max_upper))
     }
+
+    /// Not upstream: [`Self::sampled_crv_srf_upper_bound_on_net`] with no net, for any surface: at
+    /// each parameter [`Self::crv_srf_gap`] samples, the surface's own point at the edge's trim
+    /// curve `uv_trim` there. That point is on the surface, so the sample's gap is at most the
+    /// distance to it, and one evaluation a sample shows a gap within `limit` where the drop looks
+    /// for the nearest point (on a blend's definition, a station solve for every point it tries).
+    /// At a parameter where the build measured the blend's net against its definition the net's
+    /// point answers, with no solve ([`StatedBound`]): on a rail cut inside a span, all but the
+    /// samples of the cut spans. The largest of those distances; `Ok(None)` as soon as one is over
+    /// `limit` or cannot be taken: the caller then measures the gap.
+    pub(crate) fn sampled_crv_srf_upper_bound_at_trim(
+        &mut self,
+        k: &Kernel,
+        uv_trim: &Curve,
+        limit: f64,
+    ) -> Result<Option<f64>> {
+        let GapGeometry::CrvSrf { curve, other } = self.geometry else {
+            return Ok(None);
+        };
+        let Some(vals) = ignored(self.sample_normalized_values(k))? else {
+            return Ok(None);
+        };
+        let Some(domain) = ignored(other.natural_uv_domain_with_nurb(k))? else {
+            return Ok(None);
+        };
+        let trimmed = uv_trim.natural_interval();
+        let stated = StatedBound::of(k, other);
+        let mut max_upper = 0.0_f64;
+        for ii in 0..self.sample_cnt_u {
+            let t = self.sample_ivl_u.evaluate(at(&vals, ii)?);
+            if !trimmed.contains_value(t, EFF_ZERO) {
+                return Ok(None);
+            }
+            let (Some(p), Some(uv)) = (
+                ignored(curve.evaluate_point(k, t))?,
+                ignored(uv_trim.evaluate_point(k, t))?,
+            ) else {
+                return Ok(None);
+            };
+            let uv = Point2::new(uv.x, uv.y);
+            if !domain.contains_point(uv, 0.0) {
+                return Ok(None);
+            }
+            match upper_bound_at(k, other, stated.as_ref(), p, uv, limit)? {
+                Some(upper) => max_upper = max_upper.max(upper),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(max_upper))
+    }
+}
+
+/// Not upstream: the bound a blend's net built with "Certify geometry" off states of its distance
+/// from the definition, and where on the rails it was measured. The build measured each of the
+/// net's spans at its ends and quarters, both rails among the points across
+/// (`blend::fillet_section::section`'s sampled spans), and holds the net to twice the most it
+/// found. At those points alone the bound is a measurement, the one
+/// [`ProceduralBlend::rail_distance`] takes for a rail of whole spans; between them it is an
+/// estimate, and nothing is taken from it here.
+///
+/// [`ProceduralBlend::rail_distance`]: crate::surface::procedural_blend::ProceduralBlend::rail_distance
+struct StatedBound {
+    /// The net's bound.
+    bound: f64,
+    /// The net's breakpoints along its stations.
+    breaks: Vec<f64>,
+    /// The ends of the net's domain across: its rails.
+    rails: [f64; 2],
+    /// Whether the stations run along `v`.
+    swapped: bool,
+}
+
+impl StatedBound {
+    /// The stated bound of `surface`; `None` for any surface but a blend whose bound is stated,
+    /// not proved ([`certified_net_bound`] is for those), and whose definition answers on `k`.
+    fn of(k: &Kernel, surface: &Surface) -> Option<Self> {
+        let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+            return None;
+        };
+        let bound = pb.bound();
+        if !pb.is_uncertified() || pb.net_answers(k) || !bound.is_finite() || bound < 0.0 {
+            return None;
+        }
+        let (_, _, swapped) = pb.definition_map();
+        let net = pb.net();
+        let domain = net.natural_uv_domain();
+        let (along, rails) = if swapped {
+            (SurfParamType::V, [domain.min().x, domain.max().x])
+        } else {
+            (SurfParamType::U, [domain.min().y, domain.max().y])
+        };
+        let (breaks, _) = net.knots(along, None).ok()?;
+        Some(Self {
+            bound,
+            breaks,
+            rails,
+            swapped,
+        })
+    }
+
+    /// The point of a rail at which the net was measured that `uv` is, to a millionth of a span;
+    /// `None` where `uv` is no such point.
+    fn measured_at(&self, uv: Point2) -> Option<Point2> {
+        let (s, t) = if self.swapped {
+            (uv.y, uv.x)
+        } else {
+            (uv.x, uv.y)
+        };
+        let [low, high] = self.rails;
+        let near = 1e-12 * (high - low).abs();
+        let rail = self.rails.into_iter().find(|&r| (t - r).abs() <= near)?;
+        let next = self.breaks.partition_point(|&b| b <= s);
+        let last = self.breaks.len().checked_sub(1)?;
+        let end = next.min(last);
+        let (a, b) = (
+            *self.breaks.get(end.checked_sub(1)?)?,
+            *self.breaks.get(end)?,
+        );
+        let quarters = 4.0 * (s - a) / (b - a);
+        let quarter = quarters.round();
+        if !((quarters - quarter).abs() <= 4e-6 && (0.0..=4.0).contains(&quarter)) {
+            return None;
+        }
+        let s = if quarter == 4.0 {
+            b
+        } else {
+            a + 0.25 * quarter * (b - a)
+        };
+        Some(if self.swapped {
+            Point2::new(rail, s)
+        } else {
+            Point2::new(s, rail)
+        })
+    }
+}
+
+/// Not upstream: the distance from `point` to `surface`'s own point at `uv`, rounded up, where it
+/// is within `limit`: a bound of `point`'s gap to the surface. Where the build measured the
+/// surface's net at `uv` (`stated`) and the net's point there with the bound is within `limit`,
+/// that is taken, with no solve; elsewhere the definition is evaluated.
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the evaluations.
+fn upper_bound_at(
+    k: &Kernel,
+    surface: &Surface,
+    stated: Option<&StatedBound>,
+    point: Point3,
+    uv: Point2,
+    limit: f64,
+) -> Result<Option<f64>> {
+    if let Some((stated, at)) = stated.and_then(|s| Some((s, s.measured_at(uv)?))) {
+        if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, at)))? {
+            let upper = certified_triangle_upper(point, q, stated.bound);
+            if upper.is_some_and(|upper| upper <= limit) {
+                return Ok(upper);
+            }
+        }
+    }
+    let Some(q) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(None);
+    };
+    Ok(certified_triangle_upper(point, q, 0.0).filter(|&upper| upper <= limit))
+}
+
+/// Not upstream: [`certified_pt_srf_upper_bound`] of a blend with no proved net: the gap of
+/// `point` bounded by the blend's own point at the one of `witnesses` (points of its parameters)
+/// whose net point is nearest, one solve at most ([`upper_bound_at`]) where the drop solves for
+/// every point it tries. `Ok(None)` where that is not within `limit`, or for any other surface.
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the evaluations.
+pub(crate) fn blend_pt_upper_bound(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    witnesses: &[Point2],
+    limit: f64,
+) -> Result<Option<f64>> {
+    if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+        return Ok(None);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let mut nearest: Option<(f64, Point2)> = None;
+    for &uv in witnesses {
+        if !(uv.x.is_finite() && uv.y.is_finite() && domain.contains_point(uv, 0.0)) {
+            continue;
+        }
+        if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, uv)))? {
+            let d = point.distance(q);
+            if nearest.is_none_or(|(least, _)| d < least) {
+                nearest = Some((d, uv));
+            }
+        }
+    }
+    let Some((_, uv)) = nearest else {
+        return Ok(None);
+    };
+    let stated = StatedBound::of(k, surface);
+    upper_bound_at(k, surface, stated.as_ref(), point, uv, limit)
 }
 
 /// For a procedural surface whose exact definition `S` is proved to stay within a finite
@@ -2948,7 +3154,7 @@ pub(crate) fn certified_net_bound(k: &Kernel, surface: &Surface) -> Option<f64> 
 /// Outward-rounded upper bound on `|a - b| + bound` using [`crate::geom::certified::distance`],
 /// `nurbs::math::gamma`, and `next_up`, so every rounding step moves outward in the object's
 /// own frame (`docs/definitions-and-certificates.md` §7).
-fn certified_triangle_upper(a: Point3, b: Point3, bound: f64) -> Option<f64> {
+pub(crate) fn certified_triangle_upper(a: Point3, b: Point3, bound: f64) -> Option<f64> {
     use crate::geom::certified::{distance, gamma, next_up, UNDERFLOW_ROOT};
     if !(a.x.is_finite()
         && a.y.is_finite()
@@ -3127,6 +3333,99 @@ mod tests {
         assert!(blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
             .unwrap()
             .is_none());
+    }
+
+    /// Not upstream: the gaps of the curve above, bounded by the round's own points at its trim
+    /// ([`GapFunction::sampled_crv_srf_upper_bound_at_trim`]) with fewer solves than the drops
+    /// take; a trim a thousandth off the feet bounds nothing within the limit.
+    #[test]
+    fn a_gap_is_bounded_by_the_surface_at_the_trim() {
+        use crate::surface::procedural_blend::BlendCounts;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |x: f64, g: f64| {
+            let d = (2.0 + g) / det::sqrt(2.0);
+            Point3::new(x, 2.0 - d, 2.0 - d)
+        };
+        let ends = [at(1.0, 1e-4), at(9.0, 3e-4)];
+        let feet = ends.map(|p| {
+            let (_, uv, _) = blend_drop(&k, &round, p, &domain, None).unwrap().unwrap();
+            uv
+        });
+        let line = |dim: u64, [a, z]: [Point3; 2]| {
+            Curve::from(BSplineCurve::create_line_segment(dim, a, z).unwrap())
+        };
+        let trim = |off: f64| line(2, feet.map(|uv| Point3::new(uv.x + off, uv.y + off, 0.0)));
+        let curve = line(3, ends);
+        let mut f = GapFunction::crv_srf(1e-3, &curve, &curve.natural_interval(), &round, 20);
+        k.blend_counts.set(BlendCounts::default());
+        let bound = f
+            .sampled_crv_srf_upper_bound_at_trim(&k, &trim(0.0), 4e-4)
+            .unwrap()
+            .unwrap();
+        let solves = k.blend_counts.get().solves;
+        assert!((bound - 3e-4).abs() < 1e-9, "{bound}");
+        let off = f.sampled_crv_srf_upper_bound_at_trim(&k, &trim(1e-3), 4e-4);
+        assert_eq!(off.unwrap(), None);
+        k.blend_counts.set(BlendCounts::default());
+        f.max_gap_sample(&k, false).unwrap();
+        let dropped = k.blend_counts.get().solves;
+        assert!(solves < dropped, "{solves} of {dropped}");
+    }
+
+    /// Not upstream: on a rail of a round whose bound is stated ("Certify geometry" off) the
+    /// samples at the ends and quarters of the net's spans take the net's points, and only the
+    /// others are solved; the bound is the one of a round solved at every sample. A corner of the
+    /// round takes no solve. Between the rails, and off the quarters, nothing is taken.
+    #[test]
+    fn a_rail_is_solved_only_where_its_net_was_not_measured() {
+        use crate::blend::fillet_section::definition::StationMemo;
+        use crate::surface::procedural_blend::BlendCounts;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        assert!(!pb.definition_map().2);
+        let mut stated = pb.clone();
+        stated.mark_uncertified();
+        let (proved, stated) = (Surface::from(pb), Surface::from(stated));
+        let domain = proved.natural_uv_domain_with_nurb(&k).unwrap();
+        let (low, high) = (domain.min(), domain.max());
+        let fresh = || {
+            *k.blend_station_memo.borrow_mut() = StationMemo::default();
+            k.blend_counts.set(BlendCounts::default());
+        };
+        let ends = [low, Point2::new(high.x, low.y)];
+        let feet = ends.map(|uv| proved.evaluate_point(&k, uv).unwrap());
+        let line = |dim: u64, [a, z]: [Point3; 2]| {
+            Curve::from(BSplineCurve::create_line_segment(dim, a, z).unwrap())
+        };
+        let trim = line(2, ends.map(|uv| Point3::new(uv.x, uv.y, 0.0)));
+        let rail = line(3, feet);
+        let bounded = |round: &Surface| {
+            fresh();
+            let ivl = rail.natural_interval();
+            let mut f = GapFunction::crv_srf(1e-3, &rail, &ivl, round, 20);
+            let upper = f.sampled_crv_srf_upper_bound_at_trim(&k, &trim, 1e-6);
+            (upper.unwrap().unwrap(), k.blend_counts.get().solves)
+        };
+        let ((every, all), (some, few)) = (bounded(&proved), bounded(&stated));
+        assert!(every < 1e-8 && some < 1e-8, "{every} {some}");
+        assert!(few < all, "{few} of {all}");
+
+        fresh();
+        let corner = blend_pt_upper_bound(&k, &stated, feet[1], &ends, 1e-6).unwrap();
+        assert!(corner.is_some_and(|gap| gap < 1e-8), "{corner:?}");
+        assert_eq!(k.blend_counts.get().solves, 0);
+
+        let measured = StatedBound::of(&k, &stated).unwrap();
+        assert!(StatedBound::of(&k, &proved).is_none());
+        let (a, b) = (measured.breaks[0], measured.breaks[1]);
+        let at = |x: f64, y: f64| measured.measured_at(Point2::new(a + x * (b - a), y));
+        assert_eq!(
+            at(0.75, high.y),
+            Some(Point2::new(a + 0.75 * (b - a), high.y))
+        );
+        assert_eq!(at(0.7, high.y), None);
+        assert_eq!(at(0.75, 0.5 * (low.y + high.y)), None);
     }
 
     #[test]

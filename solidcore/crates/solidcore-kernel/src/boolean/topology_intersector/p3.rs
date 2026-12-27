@@ -1536,6 +1536,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             set_edge_class(k, &*brep, &mut crv_class1, be)?;
         } else {
             // Intersect this curve with the topology objects of this face.
+            crate::profile::profile_scope!(k, "boolean::merge_curve::classify");
             let tf = this_face.ok_or(dangling("no face"))?;
             brep.face_curve_on_classify_mut(k, tf, true, &mut crv_class1)?;
         }
@@ -1613,6 +1614,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
+        crate::profile::profile_scope!(k, "boolean::merge_curve::insert");
         // arrive here after curve is classified against both Faces
         // 1. Create and insert an SmEdge into the Brep and the OBrep topology graphs for
         //    each interval classified to geometry in both Breps.

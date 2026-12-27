@@ -320,6 +320,32 @@ pub(crate) struct TraceEnds {
     /// Such a trace is closed onto its end point; else it is left as it is, and noted.
     pub(crate) closed: bool,
     left_short: Arc<AtomicBool>,
+    /// Stations of a round that are one point are made one; else they stay, and are noted.
+    join_points: bool,
+    point_run: Arc<AtomicBool>,
+    /// The spans the stations made one leave out ([`Kernel::note_joined_runs`]).
+    joined: Arc<Mutex<Vec<PointSpan>>>,
+    /// Whether a trimmed rail keeps one of them ([`Kernel::note_rail_keeping_a_run`]).
+    run_kept: Arc<AtomicBool>,
+}
+
+/// The span between two stations of a round that are one point on both its faces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PointSpan {
+    /// The stations' parameters along the rails.
+    pub(crate) at: [f64; 2],
+    /// Their feet on the two faces.
+    pub(crate) feet: [[crate::math::Point3; 2]; 2],
+}
+
+/// What [`Kernel::with_point_runs_joined`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointRunsFound {
+    /// A round had stations that are one point.
+    pub any: bool,
+    /// They were made one, and a rail as trimmed keeps a span between two of them: left as they
+    /// were, that rail's edge holds a span the body check refuses.
+    pub kept: bool,
 }
 
 impl TraceEnds {
@@ -509,6 +535,35 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
+    /// As these, with records of their own and nothing noted in them.
+    fn apart(&self) -> Self {
+        Self {
+            reading: self.reading,
+            node_ends: self.node_ends,
+            poles: PoleReadings::by(self.poles.reading),
+            hook_turns: self.hook_turns,
+            given: Arc::default(),
+            strict: self.strict,
+            crossings: self.crossings.watched(),
+            kept_short: KeptShort::default(),
+            loose_edges: LooseEdges {
+                kept: self.loose_edges.kept,
+                left: Arc::default(),
+            },
+        }
+    }
+
+    /// Whether anything is noted in these records.
+    fn noted(&self) -> bool {
+        self.given.load(Ordering::Relaxed) != 0
+            || self.poles.beside() != 0
+            || self.crossings.any()
+            || self.crossings.of_a_wall()
+            || !self.crossings.dips().is_empty()
+            || self.kept_short.any()
+            || self.loose_edges.left.load(Ordering::Relaxed)
+    }
+
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
@@ -761,6 +816,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the search trees of B-spline faces' surfaces, by content
+    /// (`surface::surface_cache::p1::ContentBaseTrees`), so a copy of a body does not build
+    /// them again. Shared as [`Self::uv_drop_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) base_trees: Arc<Mutex<crate::surface::surface_cache::p1::ContentBaseTrees>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -875,6 +935,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            base_trees: Arc::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             sample_long_trim_raise: false,
@@ -3438,7 +3499,8 @@ pub struct Kernel {
     /// offset sheet) decide their refinement by sampling the definition instead of proving the
     /// bound, mark what they build uncertified, and a record's stated bound is taken as it is
     /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
-    /// call; the kernel never changes it.
+    /// call; the kernel never changes it. Read it by [`Kernel::uncertified`], which notes that it
+    /// was asked ([`proofs_asked_since`]); directly only to hand it to another kernel.
     pub certify_geometry: bool,
     /// Not upstream: this call only tries whether a size builds, and what it builds is thrown
     /// away (`false` by default). A chamfer's distance and angle held at every station, proved
@@ -3638,6 +3700,7 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    base_trees: Arc<Mutex<crate::surface::surface_cache::p1::ContentBaseTrees>>,
 }
 
 impl Clone for SharedMemos {
@@ -3651,6 +3714,7 @@ impl Clone for SharedMemos {
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            base_trees: Arc::clone(&self.base_trees),
         }
     }
 }
@@ -3668,6 +3732,7 @@ impl Kernel {
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            base_trees: Arc::clone(&self.caches.base_trees),
         }
     }
 
@@ -3681,6 +3746,7 @@ impl Kernel {
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.base_trees = Arc::clone(&memos.base_trees);
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -3708,6 +3774,7 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                base_trees: Arc::clone(&k.caches.base_trees),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
@@ -3850,6 +3917,52 @@ impl Kernel {
     }
 }
 
+/// The watch begun last ([`proofs_watch`]), and the last one under way when a step depended on
+/// whether geometry is proved ([`note_proofs_asked`]).
+static PROOFS_WATCH: AtomicU64 = AtomicU64::new(0);
+static PROOFS_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// The points small proofs have spent since the watch begun last ([`small_proofs_allowed`]), and
+/// what they may spend in one watch: past it the second build a refusal may need is the cheaper.
+static SMALL_PROOFS: AtomicU64 = AtomicU64::new(0);
+const SMALL_PROOFS_MOST: u64 = 32_768;
+
+/// Whether a proof tried only to keep [`note_proofs_asked`] from being called is worth trying: a
+/// watch is under way, nothing is noted for it yet, and its small proofs have points left.
+pub(crate) fn small_proofs_allowed() -> bool {
+    PROOFS_ASKED.load(Ordering::Relaxed) < PROOFS_WATCH.load(Ordering::Relaxed)
+        && SMALL_PROOFS.load(Ordering::Relaxed) < SMALL_PROOFS_MOST
+}
+
+/// Counts `points` against [`small_proofs_allowed`].
+pub(crate) fn small_proof_spent(points: usize) {
+    SMALL_PROOFS.fetch_add(points as u64, Ordering::Relaxed);
+}
+
+/// Begins a watch for [`proofs_asked_since`].
+#[must_use]
+pub fn proofs_watch() -> u64 {
+    SMALL_PROOFS.store(0, Ordering::Relaxed);
+    PROOFS_WATCH.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Whether a step of any kernel of the process, on any thread, depended since `watch` on
+/// [`Kernel::certify_geometry`]. Where none did, the work done since takes the same steps with the
+/// other setting. Other work running meanwhile can only make this `true`. An answer kept from
+/// before `watch` counts where its reader notes it: one kept apart for each setting has to.
+#[must_use]
+pub fn proofs_asked_since(watch: u64) -> bool {
+    PROOFS_ASKED.load(Ordering::Relaxed) >= watch
+}
+
+/// Notes for [`proofs_asked_since`] that a step depends on whether geometry is proved.
+pub fn note_proofs_asked() {
+    let watch = PROOFS_WATCH.load(Ordering::Relaxed);
+    if PROOFS_ASKED.load(Ordering::Relaxed) < watch {
+        PROOFS_ASKED.fetch_max(watch, Ordering::Relaxed);
+    }
+}
+
 /// Work running beside the caller ([`Kernel::spawn_beside`]).
 #[derive(Debug)]
 pub struct Beside<T> {
@@ -3878,7 +3991,15 @@ impl Kernel {
     /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
     /// [`Kernel::certify_geometry`].
     #[must_use]
-    pub const fn uncertified(&self) -> bool {
+    pub fn uncertified(&self) -> bool {
+        note_proofs_asked();
+        !self.certify_geometry
+    }
+
+    /// [`Self::uncertified`] not noted for [`proofs_asked_since`]: for a caller whose steps are the
+    /// same either way, or that notes it itself where they are not ([`note_proofs_asked`]).
+    #[must_use]
+    pub const fn uncertified_unnoted(&self) -> bool {
         !self.certify_geometry
     }
 
@@ -4039,12 +4160,138 @@ impl Kernel {
         let ends = TraceEnds {
             closed,
             left_short: Arc::default(),
+            ..self.caches.trace_ends.clone()
         };
         let left_short = Arc::clone(&ends.left_short);
         let held = std::mem::replace(&mut self.caches.trace_ends, ends);
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with the stations of a round that are one point of both its faces made one
+    /// (`on`) or left as they are, and gives with its result whether there were such; then
+    /// restores the previous mode. Left, they give its rails spans the body check refuses, unless
+    /// those are trimmed off.
+    pub fn with_point_runs_joined<T>(
+        &mut self,
+        on: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, PointRunsFound) {
+        let ends = TraceEnds {
+            join_points: on,
+            point_run: Arc::default(),
+            joined: Arc::default(),
+            run_kept: Arc::default(),
+            ..self.caches.trace_ends.clone()
+        };
+        let (noted, kept) = (Arc::clone(&ends.point_run), Arc::clone(&ends.run_kept));
+        let held = std::mem::replace(&mut self.caches.trace_ends, ends);
+        let out = f(self);
+        self.caches.trace_ends = held;
+        let found = PointRunsFound {
+            any: noted.load(Ordering::Relaxed),
+            kept: kept.load(Ordering::Relaxed),
+        };
+        (out, found)
+    }
+
+    /// Notes the spans between stations that were made one ([`Self::with_point_runs_joined`]).
+    pub(crate) fn note_joined_runs(&self, spans: Vec<PointSpan>) {
+        self.note_point_run();
+        self.caches
+            .trace_ends
+            .joined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(spans);
+    }
+
+    /// Whether stations were made one ([`Self::with_point_runs_joined`]) and no rail noted since
+    /// keeps a span between two of them.
+    #[must_use]
+    pub fn joined_runs_cut_off(&self) -> bool {
+        let ends = &self.caches.trace_ends;
+        ends.join_points
+            && ends.point_run.load(Ordering::Relaxed)
+            && !ends.run_kept.load(Ordering::Relaxed)
+    }
+
+    /// Notes whether `rail`, a round's rail as trimmed, keeps a span between two stations that
+    /// were made one. With those stations left the rail has that span, its control points one
+    /// point to `SmBSplineCurve::Test #15`, and so has the edge made of it. A span nearer an end
+    /// of the rail than `zone_tol`, by which a trim may move that end onto a knot, and the pole
+    /// tolerance of that test together does not count.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rail's points.
+    pub fn note_rail_keeping_a_run(
+        &self,
+        rail: &crate::curve::curve::Curve,
+        zone_tol: f64,
+    ) -> Result<(), SolidError> {
+        let ends = &self.caches.trace_ends;
+        let spans = ends
+            .joined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        let within = rail.natural_interval();
+        let [first, last] = [
+            rail.evaluate_point(self, within.min())?,
+            rail.evaluate_point(self, within.max())?,
+        ];
+        for span in spans {
+            let [from, to] = span.at;
+            if !(within.min() < from && from < to && to < within.max()) {
+                continue;
+            }
+            let [a, b] = [
+                rail.evaluate_point(self, from)?,
+                rail.evaluate_point(self, to)?,
+            ];
+            let [at_a, at_b] = span.feet;
+            let is_this_rail = at_a
+                .iter()
+                .zip(&at_b)
+                .any(|(p, q)| p.closer_than(pole_tol, a) && q.closer_than(pole_tol, b));
+            if is_this_rail
+                && a.distance(first) > zone_tol + pole_tol
+                && b.distance(last) > zone_tol + pole_tol
+            {
+                ends.run_kept.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether such stations are made one ([`Self::with_point_runs_joined`]).
+    #[must_use]
+    pub(crate) const fn joins_point_runs(&self) -> bool {
+        self.caches.trace_ends.join_points
+    }
+
+    /// Notes that such stations were left ([`Self::with_point_runs_joined`]).
+    pub(crate) fn note_point_run(&self) {
+        self.caches
+            .trace_ends
+            .point_run
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Runs `f` on this kernel with what its work notes for the tries round it (a trace left
+    /// short, how contacts were read) kept on records of its own, and gives with its result
+    /// whether it noted anything: for work done ahead, which the caller may drop.
+    pub fn noting_apart<T>(&mut self, f: impl FnOnce(&Self) -> T) -> (T, bool) {
+        let contacts = self.caches.contacts.apart();
+        let held = std::mem::replace(&mut self.caches.contacts, contacts);
+        let closed = self.caches.trace_ends.closed;
+        let (out, left_short) = self.with_trace_ends_closed(closed, |k| f(k));
+        let contacts = std::mem::replace(&mut self.caches.contacts, held);
+        (out, left_short || contacts.noted())
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
@@ -4219,6 +4466,20 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asking a kernel whether it proves is noted for the watch under way, whatever it answers.
+    #[test]
+    fn asking_whether_a_kernel_proves_is_noted() {
+        for certify in [true, false] {
+            let watch = proofs_watch();
+            let k = Kernel {
+                certify_geometry: certify,
+                ..Kernel::default()
+            };
+            assert_eq!(k.uncertified(), !certify);
+            assert!(proofs_asked_since(watch) && !proofs_asked_since(u64::MAX));
+        }
+    }
 
     #[test]
     fn all_turns_every_flag_on_and_default_none() {

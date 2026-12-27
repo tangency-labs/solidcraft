@@ -132,7 +132,7 @@ use crate::math::{
     INFINITE_PARAMETER,
 };
 use crate::nurbs::b_spline_curve::p2::runs_evenly;
-use crate::nurbs::b_spline_curve::{BSplineCurve, CanonicalData, KnotType};
+use crate::nurbs::b_spline_curve::{BSplineCurve, CanonicalData, CurveCanonical, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
@@ -1555,7 +1555,10 @@ impl Plane {
     /// control points are projected and clamped to the domain: the UV B-spline of
     /// those points is exact when no clamp moves a point off its normal line by more
     /// than `approx_tol`, and is kept when `keep_all` or every control point drops
-    /// within `approx_tol`. An analytic ellipse proved strictly inside the UV rectangle
+    /// within `approx_tol`. A first or last span no longer than `approx_tol` that the clamp
+    /// would lay along the border is left out, the span beside it running on to the curve's end
+    /// (not upstream, `without_outside_end_span`). An analytic ellipse proved strictly inside
+    /// the UV rectangle
     /// keeps its unclamped affine projection even when its control hull extends outside.
     /// Everything else is the general `SmSurface::DropCurve`, run
     /// on the plane with its `owner` (the plane's `m_pOwner`, which a bare [`Plane`]
@@ -1844,7 +1847,16 @@ impl Plane {
             ignore_status(crv_copy_3d.trim(k, &mut ivl, TrimMode::Notify))?; // may snap ivl
 
             // get the BSpline representation of the curve
-            let c = crv_copy_3d.canonical()?;
+            let mut c = crv_copy_3d.canonical()?;
+            let mut moved = 0.0;
+            for at_start in [true, false] {
+                if let Some((kept, by)) =
+                    without_outside_end_span(self, uv_domain, &c, at_start, approx_tol)
+                {
+                    c = kept;
+                    moved += by;
+                }
+            }
             let mut ctrl_pts = c.control_points.clone();
 
             // loop locals
@@ -1905,6 +1917,12 @@ impl Plane {
 
                 // save the dropped control point
                 *cp = Point3::new(uv_pnt.x, uv_pnt.y, 0.0);
+            }
+
+            // (what a left-out end span moved counts as drop distance)
+            if moved > 0.0 {
+                let drop = sqrt(max_drop_sq) + moved;
+                max_drop_sq = drop * drop;
             }
 
             // arrive here when all control points drop nicely within the plane trim boundaries
@@ -2535,6 +2553,140 @@ fn b_spline_part(curve: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
+/// Not upstream: `curve`, an edge's curve about to be projected on `plane` and clamped into
+/// `domain`, without its first (`at_start`) or last knot span where that span is no longer than
+/// `tol` and runs outside `domain`; and how far that moves it at most. An edge that ends a hair
+/// outside its face has such a span where its curve has a knot at the border: clamped, the span
+/// runs along the border and turns into the face at its inner knot, a bend the check refuses
+/// (`SmBSplineCurve` test 13), and a trim made again from the edge has it again.
+///
+/// The span beside it runs on to the curve's end as the polynomial it is, so the curve changes
+/// in the left-out span only, by no more than the control points of the two polynomials differ
+/// there. The end point stays. `None` where there is no such span, where a point beside the end
+/// is still outside (the clamp then moves it as before), across a corner, and for a rational
+/// curve.
+///
+/// shortcut: one span an end, a loop where an edge is seen with more of them outside.
+fn without_outside_end_span(
+    plane: &Plane,
+    domain: &Extent2d,
+    curve: &CurveCanonical,
+    at_start: bool,
+    tol: f64,
+) -> Option<(CurveCanonical, f64)> {
+    let degree = curve.degree;
+    if degree < 2 || !curve.weights.is_empty() {
+        return None;
+    }
+    let outside = |point: &Point3| {
+        let uv = plane.project_point_to_uv_domain(*point);
+        domain.clamp_point(uv) != uv
+    };
+    let count = curve.control_points.len();
+    let clamped = (1..=degree).any(|i| {
+        let at = if at_start {
+            Some(i)
+        } else {
+            count.checked_sub(i + 1)
+        };
+        let point = at.and_then(|i| curve.control_points.get(i));
+        point.is_some_and(outside)
+    });
+    if !clamped {
+        return None;
+    }
+    // the last span is the first one of the curve run backwards
+    let (mut points, mut knots, mut mults) = (
+        curve.control_points.clone(),
+        curve.knots.clone(),
+        curve.knot_multiplicities.clone(),
+    );
+    let turn = |points: &mut Vec<Point3>, knots: &mut Vec<f64>, mults: &mut Vec<usize>| {
+        if !at_start {
+            points.reverse();
+            mults.reverse();
+            knots.reverse();
+            for t in knots {
+                *t = -*t;
+            }
+        }
+    };
+    turn(&mut points, &mut knots, &mut mults);
+    let (&[end, inner, _, ..], &[end_mult, inner_mult, _, ..]) =
+        (knots.as_slice(), mults.as_slice())
+    else {
+        return None;
+    };
+    if end_mult != degree + 1 || inner_mult >= degree {
+        return None;
+    }
+    let all_knots = |knots: &[f64], mults: &[usize]| -> Vec<f64> {
+        let each = knots.iter().zip(mults);
+        each.flat_map(|(&t, &m)| std::iter::repeat_n(t, m))
+            .collect()
+    };
+    let full = all_knots(&knots, &mults);
+    knots.remove(1);
+    mults.remove(1);
+    let kept = all_knots(&knots, &mults);
+    // a control point is its span's polar form at the knots after it
+    let at_end = |count: usize, rest: &[f64]| -> Vec<f64> {
+        let ends = std::iter::repeat_n(end, count);
+        ends.chain(rest.iter().copied()).collect()
+    };
+    let next = degree + inner_mult;
+    let first = *points.first()?;
+    let mut moved = 0.0_f64;
+    for j in 0..=degree {
+        let at = at_end(degree - j, &vec![inner; j]);
+        let was = span_polar(&full, &points, degree, &at)?;
+        let is = span_polar(&full, &points, next, &at)?;
+        let by = was.distance(is);
+        let near = was.distance(first) <= tol && by <= tol;
+        if !near {
+            return None;
+        }
+        moved = moved.max(by);
+    }
+    let mut made = vec![first];
+    for j in 1..degree {
+        let at = at_end(degree - j, kept.get(degree + 1..=degree + j)?);
+        made.push(span_polar(&full, &points, next, &at)?);
+    }
+    made.extend_from_slice(points.get(next..)?);
+    if made.iter().skip(1).take(degree).any(outside) {
+        return None;
+    }
+    turn(&mut made, &mut knots, &mut mults);
+    let kept = CurveCanonical {
+        control_points: made,
+        knot_multiplicities: mults,
+        knots,
+        knot_type: KnotType::Unspecified,
+        ..curve.clone()
+    };
+    // (twice: the end point kept is the curve's own, not the polynomial's)
+    Some((kept, 2.0 * moved))
+}
+
+/// Not upstream: the polar form (blossom) of the polynomial that the B-spline of `knots` and
+/// `points` is on its knot span `span`, at as many arguments `at` as its degree (de Boor's
+/// scheme with an argument a level). `None` for a span the data does not have.
+fn span_polar(knots: &[f64], points: &[Point3], span: usize, at: &[f64]) -> Option<Point3> {
+    let degree = at.len();
+    let low = span.checked_sub(degree)?;
+    let mut level = points.get(low..=span)?.to_vec();
+    for (r, &t) in at.iter().enumerate() {
+        for i in (r + 1..=degree).rev() {
+            let (from, to) = (*knots.get(low + i)?, *knots.get(span + i - r)?);
+            let share = (t - from) / (to - from);
+            let (before, here) = (*level.get(i - 1)?, *level.get(i)?);
+            *level.get_mut(i)? = before * (1.0 - share) + here * share;
+        }
+    }
+    level.last().copied()
+}
+
 /// Transposes the `num_rows` x `len / num_rows` row-major array `a` in place.
 fn transpose<T: Copy>(a: &mut [T], num_rows: usize) {
     if num_rows < 1 {
@@ -2956,6 +3108,84 @@ mod tests {
                 None
             )
             .is_err());
+    }
+
+    /// An edge that starts (or ends) 1.4e-5 outside its face with a knot at the border, as a
+    /// round's rail at a rib's end: its trim has no span along the border, passes the check,
+    /// keeps the edge's parameter, and is off the edge by the end's own distance only. An edge
+    /// wholly inside keeps its spans.
+    #[test]
+    fn an_edge_ending_a_hair_outside_leaves_no_bend_at_the_border() {
+        use crate::geom::assert_array::ObjectKey;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let plane = |width: f64| {
+            Plane::new(
+                Point3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                &Extent2d::from_bounds(0.0, 0.0, width, 40.0),
+            )
+        };
+        // x falls evenly from 180 + tiny, y is t (6 - t) / 100 off 23: one cubic, cut at `tiny`
+        // and at 3
+        let tiny = 1.4e-5;
+        let polar = |a: f64, b: f64, c: f64| {
+            let y = 0.02 * (a + b + c) - (a * b + b * c + c * a) / 300.0;
+            CPoint::new(180.0 + tiny - (a + b + c) / 3.0, 23.0 + y, 0.0, NOW)
+        };
+        let points = vec![
+            polar(0.0, 0.0, 0.0),
+            polar(0.0, 0.0, tiny),
+            polar(0.0, tiny, tiny),
+            polar(tiny, tiny, 3.0),
+            polar(tiny, 3.0, 3.0),
+            polar(3.0, 3.0, 6.0),
+            polar(3.0, 6.0, 6.0),
+            polar(6.0, 6.0, 6.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, tiny, tiny, 3.0, 3.0, 6.0, 6.0, 6.0, 6.0];
+        for at_start in [true, false] {
+            let (mut points, mut knots) = (points.clone(), knots.clone());
+            if !at_start {
+                points.reverse();
+                knots = knots.iter().rev().map(|t| 6.0 - t).collect();
+            }
+            let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap();
+            let edge = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            let interval = edge.natural_interval();
+            let trim_on = |plane: &Plane| {
+                let domain = plane.step_uv_domain();
+                let drop = plane.drop_curve(&k, &domain, &edge, &interval, 4e-5, false, true, None);
+                drop.unwrap()
+            };
+            let face = plane(180.0);
+            let drop = trim_on(&face);
+            let [trim] = drop.uv_curves.as_slice() else {
+                panic!("{} trims", drop.uv_curves.len());
+            };
+            assert_eq!(trim.number_control_points().unwrap(), 6);
+            assert!((drop.max_drop_to_surf - tiny).abs() < 1e-9);
+            let on = Surface::from(face.clone());
+            let CurveKind::BSpline(spline) = trim.kind() else {
+                panic!("no spline");
+            };
+            let passes = spline.assert_valid_on(&k, None, false, ObjectKey(0), Some(&on));
+            assert!(passes.unwrap());
+            for i in 0..=600 {
+                let t = f64::from(i) * 0.01;
+                let uv = trim.evaluate_point(&k, t).unwrap();
+                let off = uv.distance(edge.evaluate_point(&k, t).unwrap());
+                assert!(off <= tiny + 1e-9 && uv.x <= 180.0, "{t}: {off}");
+            }
+            // an edge wholly inside keeps every span
+            let inside = trim_on(&plane(181.0));
+            let [trim] = inside.uv_curves.as_slice() else {
+                panic!("{} trims", inside.uv_curves.len());
+            };
+            assert_eq!(trim.number_control_points().unwrap(), 8);
+        }
     }
 
     /// #38068: a cubic along x from 0 to 8 on the knots 0, 3/4 (twice) and 1. An even line's

@@ -193,7 +193,7 @@ use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d, SurfaceSolveContex
 use crate::surface::surface::p2::{
     CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
-use crate::surface::surface::p4::FaceTest;
+use crate::surface::surface::p4::{FaceTest, NoObject};
 use crate::surface::surface::p5::within_a_pole;
 use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
@@ -1304,6 +1304,48 @@ fn knot_beside_line(lines: &KnotLines, start: &DropPt, end: &DropPt, reach: [f64
             .is_some_and(beside)
 }
 
+/// Not upstream: whether the walk of [`Surface::drop_curve_at_breaks`] runs on past `end`, the
+/// drop point of a curve knot reached from `start`. Never past one on a `C0` knot line, where the
+/// trim turns its corner, but for a second one put on the same place of the line: the first has
+/// turned it. Else past one that leaves a sliver behind it, in (u, v)
+/// ([`knots_leave_a_sliver`]) or on the surface, or a sliver between it and a line
+/// ([`knot_beside_line`]). On the surface a sliver is one within the pole tolerance of
+/// `SmBSplineCurve::Test #15`.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from the surface's derivatives.
+fn folds_at_breaks(
+    k: &Kernel,
+    surface: &Surface,
+    lines: &KnotLines,
+    start: &DropPt,
+    end: &DropPt,
+) -> Result<bool> {
+    let pole_tol = ZONE_TOL_3D / 10.0;
+    if end.on_knot_line.contains(&true) {
+        return Ok(start.on_knot_line == end.on_knot_line
+            && knots_leave_a_sliver(start, end)
+            && start.crv_pd[0].distance(end.crv_pd[0]) <= pole_tol);
+    }
+    if knots_leave_a_sliver(start, end) || start.crv_pd[0].distance(end.crv_pd[0]) <= pole_tol {
+        return Ok(true);
+    }
+    let Some((_, du, dv)) = ignored(surface.evaluate_1st_derivatives(k, end.uv_pd[0], true, true))?
+    else {
+        return Ok(false);
+    };
+    let reach = [du, dv].map(|d| {
+        let speed = d.length();
+        if speed > EFF_ZERO {
+            pole_tol / speed
+        } else {
+            0.0
+        }
+    });
+    Ok(knot_beside_line(lines, start, end, reach))
+}
+
 /// The outcome upstream stores for a failed `GetNextPoint` (see the module notes).
 fn status_of(e: &SolidError) -> PointOutcome {
     if let Some(code) = e.upstream_status() {
@@ -2186,6 +2228,7 @@ impl Surface {
             }),
             split_at_seams,
             reading,
+            false,
         )?;
         if beside_pole {
             k.contact_readings().poles().note_beside();
@@ -2214,6 +2257,7 @@ impl Surface {
             context,
             split_at_seams,
             PoleReading::ByDerivatives,
+            false,
         );
         if let Ok((at_pole, _)) = &at_pole {
             if !trims_pass(k, self, &at_pole.uv_curves)? {
@@ -2228,8 +2272,51 @@ impl Surface {
         Ok(at_pole?.0)
     }
 
+    /// Not upstream: [`Surface::drop_curve_base`] of a curve whose plain drop the body check
+    /// refuses, for its spans beside the surface's `C0` knot lines. Two things differ:
+    ///
+    /// - the lines are those of [`KnotLines::with_base`]: a surface of extrusion or revolution is
+    ///   evaluated from a spline base, and has the base's lines. Without them the span that
+    ///   leaves a line starts with the UV speed of the side before it (30 times too fast past
+    ///   a strip 8e-5 wide) and folds back in itself;
+    /// - a curve knot on a line is never folded away ([`knots_leave_a_sliver`]), so the corner
+    ///   is not left inside a span; one within the pole tolerance of `Test #15`, measured on the
+    ///   surface, of the line ahead or of the knot before it is.
+    ///
+    /// The caller checks the trim: this answers for no rule of the check itself.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::drop_curve_base`].
+    pub(crate) fn drop_curve_at_breaks(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+    ) -> Result<DropCurveOut> {
+        let reading = k.contact_readings().poles().reading();
+        let (out, _) = self.drop_curve_base_read::<NoObject>(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            false,
+            None,
+            None,
+            None,
+            false,
+            reading,
+            true,
+        )?;
+        Ok(out)
+    }
+
     /// [`Surface::drop_curve_base_in`] with the points near a pole read by `reading`, and
-    /// whether one the singularity test reads as singular was taken as off the pole.
+    /// whether one the singularity test reads as singular was taken as off the pole. `at_breaks`:
+    /// [`Surface::drop_curve_at_breaks`].
     #[allow(clippy::too_many_arguments)]
     fn drop_curve_base_read<O: SolutionObject>(
         &self,
@@ -2244,7 +2331,9 @@ impl Surface {
         context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
         reading: PoleReading,
+        at_breaks: bool,
     ) -> Result<(DropCurveOut, bool)> {
+        crate::profile::profile_scope!(k, "drop::curve");
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2367,7 +2456,11 @@ impl Surface {
         let mut offset = DropOffset::new(1.0, singularities);
         offset.set_pole_reading(reading);
         // not upstream: the surface's C0 knot lines, which the spans below end on
-        offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
+        offset.set_knot_lines(if at_breaks {
+            KnotLines::with_base(k, this, &s_uv_domain)?
+        } else {
+            KnotLines::of(this, &s_uv_domain)?
+        });
 
         // Characterize Surface seams and singularities
         let mut singular_direction = SurfParamType::Neither;
@@ -3023,10 +3116,19 @@ impl Surface {
                         while raw_status == PointOutcome::Success
                             && last_jj + 1 < span_count
                             && span_max_t < s_interval.max()
-                            && end.on_boundary != Some(true)
-                            && ((uneven
-                                && knot_beside_line(offset.knot_lines(), &start, &end, reach))
-                                || (inside && knots_leave_a_sliver(&start, &end)))
+                            && (at_breaks || end.on_boundary != Some(true))
+                            && ((at_breaks
+                                && inside
+                                && folds_at_breaks(k, this, offset.knot_lines(), &start, &end)?)
+                                || (!at_breaks
+                                    && ((uneven
+                                        && knot_beside_line(
+                                            offset.knot_lines(),
+                                            &start,
+                                            &end,
+                                            reach,
+                                        ))
+                                        || (inside && knots_leave_a_sliver(&start, &end)))))
                         {
                             let behind = curve.evaluate(k, span_max_t, 1, false, true)?;
                             let ahead = curve.evaluate(k, span_max_t, 1, true, true)?;
@@ -3455,9 +3557,20 @@ impl Surface {
                             // tolerance of a span end would leave the piece between them as
                             // a span whose four cubic control points lie within
                             // `SmBSplineCurve::Test #15`'s tolerance: the split is skipped,
-                            // the span keeps its whole range
-                            let crossing =
-                                crossing.filter(|c| !crossing_leaves_a_sliver(&start, &end, c));
+                            // the span keeps its whole range. The drop at breaks measures the
+                            // piece on the surface: a strip 8e-7 wide in u can be 3e-6 long
+                            // there, and the span over it turns its corner inside itself
+                            let sliver = match &crossing {
+                                Some(c) if at_breaks => {
+                                    let pole_tol = ZONE_TOL_3D / 10.0;
+                                    let at = curve.evaluate_point(k, c.t)?;
+                                    at.closer_than(pole_tol, curve.evaluate_point(k, start.t)?)
+                                        || at.closer_than(pole_tol, curve.evaluate_point(k, end.t)?)
+                                }
+                                Some(c) => crossing_leaves_a_sliver(&start, &end, c),
+                                None => false,
+                            };
+                            let crossing = crossing.filter(|_| !sliver);
                             if let Some(crossing) = crossing {
                                 if stack.len() >= MAX_SPAN_DEPTH {
                                     return Err(SolidError::NotConverged {
@@ -3540,6 +3653,7 @@ impl Surface {
                                 }
                             } else {
                                 // test the span
+                                crate::profile::profile_scope!(k, "drop::span_test");
                                 let acc = start.test_span_accuracy(
                                     k,
                                     this,
@@ -4307,7 +4421,6 @@ mod tests {
     use crate::nurbs::math::{CPoint, NOW};
     use crate::surface::plane::Plane;
     use crate::surface::surface::p2::DropCurveFail;
-    use crate::surface::surface::p4::NoObject;
 
     fn plane() -> Surface {
         Surface::from(Plane::new(
@@ -6035,6 +6148,127 @@ mod tests {
             }
         }
         assert!(worst.0 <= tol, "{} off the curve at {}", worst.0, worst.1);
+    }
+
+    /// A flat wall by extrusion whose `u` runs 32 times faster on the surface beside a strip
+    /// 8e-5 wide than in it, and a line that climbs across it with knots on the strip's two
+    /// sides and a hair before each, as a variable round's rail has them (the wall of
+    /// `spline_walls_crossing_at_their_breaks_tool.step`). The plain drop's trim folds back past
+    /// each side and the check refuses it. The drop at breaks turns its corners on the two
+    /// sides: the check passes it, and it is on the line everywhere.
+    #[test]
+    fn a_drop_at_breaks_turns_on_the_lines_of_an_extrusions_base() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        let (a, b) = (0.5, 0.5 + 6.4e-5);
+        let ends = [0.0, 20.0, 20.0 + 8.0e-5, 40.0];
+        let mut xs = vec![0.0];
+        for piece in ends.windows(2) {
+            let (from, to) = (piece[0], piece[1]);
+            xs.extend([1.0, 2.0, 3.0].map(|i| from + (to - from) * i / 3.0));
+        }
+        let net: Vec<Vec<CPoint>> = xs
+            .iter()
+            .map(|&x| {
+                vec![
+                    CPoint::new(x, 0.0, 0.0, NOW),
+                    CPoint::new(x, 0.0, 10.0, NOW),
+                ]
+            })
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, a, a, a, b, b, b, 1.0, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let net = BSplineSurface::from_data(9, 1, 3, 1, 13, 3, &net, &u, &v).unwrap();
+        let surface = Surface::from(
+            SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(&k, &net, 1.0)
+                .unwrap()
+                .expect("an extrusion"),
+        );
+        let knots = [
+            0.0,
+            0.5 - 6.0e-8,
+            0.5,
+            0.5 + 1.98e-6,
+            0.5 + 2.0e-6,
+            0.5 + 2.4e-6,
+            1.0,
+        ];
+        let at = |t: f64| Point3::new(40.0 * t, 0.0, 9.6 - 0.4 * t);
+        let curve = bezier_pieces(1, &knots.map(at), &knots);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 5e-7;
+        let plain = surface
+            .drop_curve_base::<NoObject>(&k, &domain, &curve, &interval, tol, false, None)
+            .unwrap();
+        assert!(!trims_pass(&k, &surface, &plain.uv_curves).unwrap());
+        let made = surface
+            .drop_curve_at_breaks(&k, &domain, &curve, &interval, tol)
+            .unwrap();
+        assert_eq!(made.uv_curves.len(), 1);
+        assert!(trims_pass(&k, &surface, &made.uv_curves).unwrap());
+        for t in (0..=1000)
+            .map(|i| f64::from(i) * 1e-3)
+            .chain((0..=1000).map(|i| 0.5 - 1.0e-6 + f64::from(i) * 5e-9))
+        {
+            let uv = made.uv_curves[0].evaluate_point(t).unwrap();
+            let on = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let off = on.distance(at(t));
+            assert!(off <= tol, "{off} off at {t}");
+        }
+    }
+
+    /// The same where the strip is narrower than the pole tolerance in u, 7.8e-7, but 3.1e-6 long
+    /// on the surface (the wall of `spline_walls_crossing_at_their_breaks_part.step`): the drop at
+    /// breaks still turns on both its sides.
+    #[test]
+    fn a_drop_at_breaks_splits_a_strip_a_hair_wide_in_u() {
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let k = Kernel::default();
+        let (a, b) = (0.5, 0.5 + 7.8e-7);
+        let ends = [0.0, 20.0, 20.0 + 3.1e-6, 40.0];
+        let mut xs = vec![0.0];
+        for piece in ends.windows(2) {
+            let (from, to) = (piece[0], piece[1]);
+            xs.extend([1.0, 2.0, 3.0].map(|i| from + (to - from) * i / 3.0));
+        }
+        let net: Vec<Vec<CPoint>> = xs
+            .iter()
+            .map(|&x| {
+                vec![
+                    CPoint::new(x, 0.0, 0.0, NOW),
+                    CPoint::new(x, 0.0, 10.0, NOW),
+                ]
+            })
+            .collect();
+        let u = [0.0, 0.0, 0.0, 0.0, a, a, a, b, b, b, 1.0, 1.0, 1.0, 1.0];
+        let v = [0.0, 0.0, 1.0, 1.0];
+        let net = BSplineSurface::from_data(9, 1, 3, 1, 13, 3, &net, &u, &v).unwrap();
+        let surface = Surface::from(
+            SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(&k, &net, 1.0)
+                .unwrap()
+                .expect("an extrusion"),
+        );
+        let knots = [0.0, 0.5, 1.0];
+        let at = |t: f64| Point3::new(40.0 * t, 0.0, 9.6 - 0.4 * t);
+        let curve = bezier_pieces(1, &knots.map(at), &knots);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let made = surface
+            .drop_curve_at_breaks(&k, &domain, &curve, &interval, 5e-7)
+            .unwrap();
+        assert_eq!(made.uv_curves.len(), 1);
+        assert!(trims_pass(&k, &surface, &made.uv_curves).unwrap());
+        let (breaks, _) = made.uv_curves[0].knots(None).unwrap();
+        for side in [a, b] {
+            assert!(
+                breaks.iter().any(|&t| {
+                    let uv = made.uv_curves[0].evaluate_point(t).unwrap();
+                    (uv.x - side).abs() < 1.2e-8
+                }),
+                "no corner at u {side}: {breaks:?}"
+            );
+        }
     }
 
     /// A rational patch that runs out to a point: cubic in u over `[0, 1]`, a rational

@@ -757,9 +757,19 @@ pub struct FilletSolver {
     pub station_weights: [f64; 2],
     /// Not upstream: how the first rail's offset point moves with each unknown of the last
     /// Jacobian loaded (its column and the rate) beyond the offset surface's own derivatives
-    /// at a fixed offset, where the solver holds a distance and an angle at every station: that
-    /// offset is the radius times a weight that turns with the wedge. `None` elsewhere.
+    /// at a fixed offset, where the solver holds two different distances, or a distance and an
+    /// angle, at every station: that offset is the radius times a weight that turns with the
+    /// wedge. `None` elsewhere.
     pub(crate) station_rates: Option<[(usize, Vec3); 5]>,
+    /// Not upstream: where the last Jacobian loaded read the first offset surface, and the point
+    /// and first derivatives it read there, for the section plane's row of the same trial
+    /// ([`FilletSphereSolveEnfo::evaluate`]). `None` where the load does not keep them.
+    pub(crate) first_offset_read: Option<(Point2, (Point3, Vec3, Vec3))>,
+    /// Not upstream: where the next section solve of a variable radius starts, the two feet and
+    /// the law's parameter, where its caller knows them from solved neighbours
+    /// ([`VariableRadiusFs::law_parameter_after`]). The solve takes it, found or not; a start
+    /// only, checked by nothing but the solve's own equations.
+    pub(crate) section_start: Option<([Point2; 2], f64)>,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
     /// pieces ([`crate::blend::law_corners::LawCornerPieces`]).
@@ -988,6 +998,8 @@ impl FilletSolver {
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,
+            first_offset_read: None,
+            section_start: None,
             law_corner_pieces: Vec::new(),
         }
     }
@@ -2624,6 +2636,12 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         Ok(None)
     }
 
+    /// Not upstream: whether the trace of a variable round whose ends run on by themselves may
+    /// end at `tsect`; `true` where that is not known. Implemented only by `VariableRadiusFs`.
+    fn per_end_run_on_ends(&mut self, _tsect: &TsectPnt) -> bool {
+        true
+    }
+
     /// `SetupOffsetExtension(pSurf, rDomain)` (virtual): the base is
     /// [`FilletSolver::setup_offset_extension`]. `SmSurfaceSurfaceFS` overrides it (unit
     /// `blend.fillet_standard_solver_p1`); a solver of that class implements this hook.
@@ -2772,6 +2790,25 @@ pub trait FilletSolverOps: AsFilletSolverOps {
     /// is a [`VariableRadiusFs`].
     fn variable_radius_mut(&mut self) -> Option<&mut VariableRadiusFs> {
         None
+    }
+
+    /// Not upstream: the centre line's unit tangent at the solved section `point`, exactly, on
+    /// the side of `along`, for a solver whose offsets change along the trace; `None` where the
+    /// solver has no closed form for it there, and `ComputePointValues` steps to either side.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation or an unported evaluation.
+    fn centre_tangent(
+        &mut self,
+        k: &Kernel,
+        point: &TsectPnt,
+        along: Vec3,
+    ) -> Result<Option<Vec3>> {
+        match self.variable_radius_mut() {
+            Some(vr) => VariableRadiusFs::centre_tangent(vr, k, point, along),
+            None => Ok(None),
+        }
     }
 
     /// Not upstream: the round a variable-radius solver's law builds
@@ -3078,6 +3115,7 @@ impl<'a> FilletSphereSolveEnfo<'a> {
             surf2_offset: 0,
             x,
         };
+        self.solver.solver_mut().first_offset_read = None;
         let found_answer = self
             .solver
             .load_jacobian(
@@ -3094,8 +3132,11 @@ impl<'a> FilletSphereSolveEnfo<'a> {
 
         // calc OffsetSurface0 current solution surface values
         let uv = Point2::new(x_at(x, 0)?, x_at(x, 1)?);
-        let (sf, sduf, sdvf) =
-            offset_evaluate_1st(k, solver_surface_mut(self.solver.solver_mut(), 0)?, uv)?;
+        // (not upstream) those LoadJacobian has just read at the same point, where it kept them
+        let (sf, sduf, sdvf) = match self.solver.solver_mut().first_offset_read.take() {
+            Some((at, read)) if at == uv => read,
+            _ => offset_evaluate_1st(k, solver_surface_mut(self.solver.solver_mut(), 0)?, uv)?,
+        };
 
         // update the plane to fit the current solution
         if self.plane_adjusts {
@@ -3144,10 +3185,22 @@ impl<'a> FilletSphereSolveEnfo<'a> {
             // misses the plane by the radius's change: it converged slowly or not at all where
             // the radius changes fast, and the trace crept on in small steps
             if let Some((column, rate)) = self.solver.first_offset_rate(k, x, num_parameters)? {
-                let normal = sduf.cross(sdvf).unitize()?;
+                let mut normal = sduf.cross(sdvf).unitize()?;
+                // past the face's radius of curvature the offset's own normal turns over, but
+                // its point still moves along the face's
+                let first = solver_surface_mut(self.solver.solver_mut(), 0)?;
+                let distance = first.offset_distance();
+                first.set_offset_distance(0.0);
+                let own = offset_evaluate_normal(k, first, uv);
+                first.set_offset_distance(distance);
+                match own {
+                    Ok(own) if normal.dot(own) < 0.0 => normal = -normal,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => {}
+                }
                 set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
             }
-            // (not upstream) a held distance and angle's first offset follows the radius and,
+            // (not upstream) where two different offsets are held, the first follows the radius and,
             // through the wedge, both feet. Without these the Newton step converged linearly,
             // slower the less room the wedge leaves the angle, and near none not at all.
             if let Some(rates) = self.solver.solver().station_rates {

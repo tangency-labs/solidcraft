@@ -1,0 +1,1 @@
+blend: rounds that turn a corner whose rails leave a small step on the side edge are fitted as finely as that step needs, so they build where the first try failed, and their faces are a little finer

@@ -14,6 +14,7 @@ use core::ops::{Add, Div, Mul, Sub};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use super::certificate::centred;
 use super::interval::Ivl;
 use super::series::{GnScalar, VSer};
 use crate::kernel::Kernel;
@@ -22,8 +23,65 @@ use crate::surface::procedural_blend::count_area_sum;
 /// `SM_GN_TAY`: the order the series are truncated at.
 pub const TAY: usize = 4;
 
-/// `SM_GN_AREA_N`: the composite Simpson rule's number of intervals.
-pub const AREA_N: i32 = 2048;
+/// The nodes `(t, c)` of [`gn_area_sum`]: Gauss's rule of 96 nodes on `[0, 1]`, the half of them
+/// under 1/2 with doubled weights, as the integrand is the same at t and `1 - t`. Not the
+/// fork's, which takes composite Simpson on 2,048 intervals (`SM_GN_AREA_N`). Every sum, a
+/// number's, a series' and an interval's, is over these same nodes, so the certificate bounds
+/// the very function the thumbweight is the root of; the rule's own error is no part of it.
+///
+/// Measured against Simpson on 65,536 intervals, orders 2 to 5, w from -1000 to 0.999: at most
+/// 4e-13 of the integral off, where the fork's sum is up to 9e-12 off. More nodes are needed
+/// before [`super::section::GN_MAX_ORDER`] is raised: 7e-12 at order 9, 7e-9 at order 12.
+pub const AREA_NODES: [(f64, f64); 48] = [
+    (0.0001552480583846166, 0.0007967920655520124),
+    (0.0008178120684091612, 0.0018539607889469217),
+    (0.0020090785063953545, 0.0029107318179349465),
+    (0.0037280498381186875, 0.003964554338444687),
+    (0.0059729368351881, 0.005014202742927518),
+    (0.00874136821849266, 0.006058545504235961),
+    (0.012030412707431767, 0.007096470791153865),
+    (0.015836585768367894, 0.008126876925698759),
+    (0.02015585427562873, 0.009148671230783386),
+    (0.02498364110778118, 0.010160770535008416),
+    (0.03031483012362239, 0.011162102099838499),
+    (0.036143771638845655, 0.01215160467108832),
+    (0.04246428843955096, 0.013128229566961573),
+    (0.04926968234207383, 0.01409094177231486),
+    (0.056552741298789795, 0.015038721026994937),
+    (0.06430574704535175, 0.015970562902562293),
+    (0.07252048328269928, 0.016885479864245174),
+    (0.08118824438590644, 0.01778250231604526),
+    (0.09029984463103416, 0.018660679627411466),
+    (0.09984562793042959, 0.01951908114014502),
+    (0.10981547806628339, 0.020356797154333323),
+    (0.12019882941167626, 0.0211729398921913),
+    (0.13098467812779993, 0.02196664443874435),
+    (0.14216159382551619, 0.022737069658329372),
+    (0.15371773167891423, 0.02348339908592622),
+    (0.16564084497804193, 0.024204841792364692),
+    (0.17791829810751644, 0.02490063322248361),
+    (0.1905370799372657, 0.02557003600534936),
+    (0.20348381761121395, 0.026212340735672413),
+    (0.21674479071930142, 0.02682686672559176),
+    (0.23030594583782127, 0.027412962726029243),
+    (0.24415291142266615, 0.027970007616848334),
+    (0.25827101303970185, 0.028497411065085385),
+    (0.2726452889161285, 0.028994614150555237),
+    (0.2872605057963497, 0.029461089958167905),
+    (0.3021011750855457, 0.029896344136328384),
+    (0.3171515692638432, 0.030299915420827595),
+    (0.3323957385536873, 0.030671376123669148),
+    (0.3478175278227518, 0.031010332586313836),
+    (0.3634005937044754, 0.031316425596861354),
+    (0.37912842191808, 0.03158933077072717),
+    (0.3949843447697164, 0.03182875889441101),
+    (0.4109515588161907, 0.032034456231992664),
+    (0.4270131426725515, 0.03220620479403025),
+    (0.443152074944667, 0.03234382256857593),
+    (0.4593512522677872, 0.03244716371406427),
+    (0.47559350743197515, 0.032516118713868836),
+    (0.4918616275751985, 0.03255061449236317),
+];
 
 /// The ring `Z` of the fork's templates: `double`, `sm_Ivl` and series over either.
 pub trait Ring:
@@ -305,35 +363,23 @@ pub fn gn_area_integrand<Z: Ring>(n: usize, t: f64, w: Z) -> Z {
 }
 
 /// `sm_GnAreaSum`: the area integral `I(w)` of the order-n section (twice the area it
-/// takes off between two planes, over `|e1 x e2|`), by composite Simpson on
-/// [`AREA_N`] intervals; a series in w gives its w-derivatives.
+/// takes off between two planes, over `|e1 x e2|`), over [`AREA_NODES`]; a series in w gives
+/// its w-derivatives.
 #[must_use]
 pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
     let mut sum = Z::lift(0.0);
-    for i in 0..=AREA_N {
-        sum = sum + area_term(n, i, w);
+    for (t, c) in AREA_NODES {
+        sum = sum + Z::lift(c) * gn_area_integrand(n, t, w);
     }
-    sum / Z::lift(3.0 * f64::from(AREA_N))
+    sum
 }
 
-/// Term `i` of [`gn_area_sum`]: the integrand at node `i` times its Simpson weight.
-fn area_term<Z: Ring>(n: usize, i: i32, w: Z) -> Z {
-    let c = if i == 0 || i == AREA_N {
-        1.0
-    } else if i % 2 != 0 {
-        4.0
-    } else {
-        2.0
-    };
-    Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w)
-}
-
-/// Node `i`'s factors of [`gn_area_integrand`] that do not depend on w, each formed as the
+/// A node's factors of [`gn_area_integrand`] that do not depend on w, each formed as the
 /// integrand forms it (`Z::lift(t)`, `u = 1 - t`, `t^(n+1)`, `u^(n+1)`, `t u`, `D^2`), so
-/// [`area_term_at`] over them is [`area_term`], bit for bit.
+/// [`area_term_at`] over them is [`gn_area_sum`]'s term, bit for bit.
 #[derive(Clone, Copy, Debug)]
 struct AreaNode<Z> {
-    /// The Simpson weight, lifted.
+    /// The node's weight, lifted.
     c: Z,
     /// t, lifted.
     t: Z,
@@ -348,17 +394,10 @@ struct AreaNode<Z> {
 }
 
 impl<Z: Ring> AreaNode<Z> {
-    /// Node `i` of the order-n sum.
-    fn new(n: usize, i: i32) -> Self {
-        let c = if i == 0 || i == AREA_N {
-            1.0
-        } else if i % 2 != 0 {
-            4.0
-        } else {
-            2.0
-        };
+    /// The node `(t, c)` of the order-n sum.
+    fn new(n: usize, (t, c): (f64, f64)) -> Self {
         let one = Z::lift(1.0);
-        let t = Z::lift(f64::from(i) / f64::from(AREA_N));
+        let t = Z::lift(t);
         let u = one - t;
         let tn = pow_n(t, n + 1);
         let un = pow_n(u, n + 1);
@@ -374,7 +413,7 @@ impl<Z: Ring> AreaNode<Z> {
     }
 }
 
-/// [`area_term`] from the node's factors that do not depend on w: the same operations on
+/// [`gn_area_sum`]'s term from the node's factors that do not depend on w: the same operations on
 /// the same operands, in the same order ([`gn_area_integrand`]'s `w t` and `1 - w`, each
 /// formed twice there, are formed once).
 fn area_term_at<Z: Ring>(n: usize, node: &AreaNode<Z>, w: Z) -> Z {
@@ -391,68 +430,68 @@ fn area_term_at<Z: Ring>(n: usize, node: &AreaNode<Z>, w: Z) -> Z {
     node.c * (num / (node.dd * d1 * d1 * d2 * d2))
 }
 
-/// The orders whose nodes [`area_nodes`] keeps for the process.
+/// The orders whose nodes [`area_sum_from`] keeps for the process.
 const KEPT_ORDERS: usize = 8;
 
-/// The nodes of the order-n sum of series ([`AreaNode`]), formed once for the process for
-/// an order below [`KEPT_ORDERS`] (about 1 MB an order), else for this call.
-fn area_nodes(n: usize) -> std::borrow::Cow<'static, [AreaNode<Tay<Ivl>>]> {
-    static KEPT: [OnceLock<Vec<AreaNode<Tay<Ivl>>>>; KEPT_ORDERS] =
-        [const { OnceLock::new() }; KEPT_ORDERS];
-    let form = || {
-        (0..=AREA_N)
-            .map(|i| AreaNode::new(n, i))
-            .collect::<Vec<_>>()
-    };
-    match KEPT.get(n) {
-        Some(kept) => std::borrow::Cow::Borrowed(kept.get_or_init(form).as_slice()),
-        None => std::borrow::Cow::Owned(form()),
-    }
+/// The nodes of the sums in Z, by their order n.
+type KeptNodes<Z> = [OnceLock<Vec<AreaNode<Z>>>; KEPT_ORDERS];
+
+/// [`gn_area_sum`] at a number w, bit for bit, from nodes kept for the process
+/// ([`area_term_at`]): an equal area thumbweight's root takes some thirty of them.
+pub(crate) fn gn_area_at(n: usize, w: f64) -> f64 {
+    static KEPT: KeptNodes<f64> = [const { OnceLock::new() }; KEPT_ORDERS];
+    area_sum_from(&KEPT, n, w)
 }
 
-/// The nodes of one item of [`gn_area_sum_shared`].
-const AREA_NODES_PER_ITEM: usize = 128;
+/// [`gn_area_sum`]`(n, w + x)`'s series in x, as [`gn_area_at`].
+pub(crate) fn gn_area_series_at(n: usize, w: f64) -> Tay<f64> {
+    static KEPT: KeptNodes<Tay<f64>> = [const { OnceLock::new() }; KEPT_ORDERS];
+    area_sum_from(&KEPT, n, Tay::of_terms(w, 1.0))
+}
 
-/// The most threads [`gn_area_sum_shared`] shares one sum over.
-const AREA_MOST_THREADS: usize = 8;
+/// [`gn_area_sum`]`(n, w + x)`'s series in x over the interval `w`, as [`gn_area_at`].
+fn gn_area_series_over(n: usize, w: Ivl) -> Tay<Ivl> {
+    static KEPT: KeptNodes<Tay<Ivl>> = [const { OnceLock::new() }; KEPT_ORDERS];
+    area_sum_from(&KEPT, n, Tay::of_terms(w, Ivl::from(1.0)))
+}
 
-/// [`gn_area_sum`] of a series in w, its terms worked out from the nodes' factors that do
-/// not depend on w ([`area_nodes`], kept) on threads beside each other
-/// ([`solidcore_par::map`], [`AREA_NODES_PER_ITEM`] nodes an item), then added up on the
-/// calling thread in node order, as [`gn_area_sum`] adds them: the same sum, bit for bit.
-/// Not upstream: a sum of series over a cell of w took about 10 ms on one thread, and a
-/// G^n section certificate's root finding waits for them one after another
-/// ([`GnAreaCells`]). The threads are started for the call and the caller only waits for
-/// them: it may hold a cell's `OnceLock` while it fills it, so it must not take up other
-/// work meanwhile.
-#[must_use]
-pub fn gn_area_sum_shared(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
-    let nodes = area_nodes(n);
-    // each item's first node
-    let mut items = Vec::new();
-    let mut first = 0;
-    while first < nodes.len() {
-        items.push(first);
-        first += AREA_NODES_PER_ITEM;
-    }
-    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |&first| {
-        let end = nodes.len().min(first + AREA_NODES_PER_ITEM);
-        nodes
-            .get(first..end)
-            .unwrap_or_default()
-            .iter()
-            .map(|node| area_term_at(n, node, w))
-            .collect::<Vec<_>>()
-    });
-    if terms.iter().any(Option::is_none) {
-        // an item panicked: the sum on this thread, which panics as it did
+/// [`gn_area_sum`], its nodes formed once in `kept` for an order below [`KEPT_ORDERS`].
+fn area_sum_from<Z: Ring>(kept: &KeptNodes<Z>, n: usize, w: Z) -> Z {
+    let Some(kept) = kept.get(n) else {
         return gn_area_sum(n, w);
+    };
+    let form = || AREA_NODES.iter().map(|&at| AreaNode::new(n, at)).collect();
+    let mut sum = Z::lift(0.0);
+    for node in kept.get_or_init(form) {
+        sum = sum + area_term_at(n, node, w);
     }
-    let mut sum = Tay::lift(0.0);
-    for term in terms.into_iter().flatten().flatten() {
-        sum = sum + term;
+    sum
+}
+
+/// The order a cell's series is expanded to about its middle ([`cell_series`]).
+const CELL_TOP: usize = TAY + 1;
+
+/// I's Taylor coefficients in w over the cell `w`, `I^(m)(w) / m!`, `m <= TAY`. Not the
+/// fork's, which takes the sum over the cell alone. There w is an independent range in each of
+/// the integrand's factors, so I' came out up to three times too large and too small and the
+/// orders above it over a hundred times too wide, whatever the length of the span certified: the
+/// cells are a fixed share of the edge's thumbweights. A blend whose wedge changes much along its
+/// edge then took five levels of halving where its rows need two, and was refused at the budget.
+///
+/// Here each coefficient is its Taylor form about the cell's middle ([`centred`]: the
+/// coefficients below [`CELL_TOP`] at that one point, the one of that order over the cell),
+/// met with the sum over the cell: both hold it, so no enclosure is wider than the fork's.
+fn cell_series(n: usize, w: Ivl) -> Tay<Ivl> {
+    static KEPT: KeptNodes<TayN<Ivl, { CELL_TOP + 1 }>> = [const { OnceLock::new() }; KEPT_ORDERS];
+    let over = area_sum_from(&KEPT, n, TayN::of_terms(w, Ivl::from(1.0)));
+    let mid = Ivl::from(w.mid());
+    let at = gn_area_series_over(n, mid);
+    let about = centred(&at.c, over.at(CELL_TOP), CELL_TOP, w - mid);
+    let mut own = Tay::zero();
+    for i in 0..=TAY {
+        own.set(i, over.at(i));
     }
-    sum / Tay::lift(3.0 * f64::from(AREA_N))
+    met(&own, &about)
 }
 
 /// `sm_GnWedgeCos`: the cosine of the angle between the ball's radii to its contacts,
@@ -511,6 +550,78 @@ pub fn gn_half_angle<S: TayScalar>(x: &Tay<S>) -> Tay<S> {
 pub fn gn_target<S: TayScalar>(u: &Tay<S>) -> Tay<S> {
     let (s, c) = tay_sin_cos(u);
     (s - *u * c) / (s * s * s)
+}
+
+/// The terms of the two series [`gn_target_over`] sums.
+const TARGET_TERMS: usize = 20;
+
+/// [`gn_target`] over an interval of half angles, met with a form that keeps the cancellation
+/// `sin u - u cos u` loses there. Not the fork's: between walls nearly in line (u small) it
+/// divides a difference about `2 du` wide by `u^3`, so on u in [0.2626, 0.2649], where the
+/// target is 0.343, it gave [0.21, 0.47]: the thumbweight's root ([`super::certificate`]'s
+/// `gn_w_root`) was not proved on any piece of a useful length, and halving the span only
+/// doubled the pieces it failed on.
+///
+/// With `z = u^2` the target is `g(z) / s(z)^3`, `s = sin u / u = sum_j (-1)^j z^j / (2j + 1)!`
+/// and `g = (sin u - u cos u) / u^3 = sum_j (-1)^j z^j / ((2j + 1)! (2j + 3))`. Each is summed to
+/// [`TARGET_TERMS`] terms as a series in z about every z of the interval, the rest bounded:
+/// for `z <= 4` the terms left out of a coefficient of order `m <= 4` are at most
+/// `C(j, 4) 4^j / (2j + 1)!`, 1.6e-34 at the first and less than half the one before after it.
+/// The quotient's coefficients are then taken along `z(s) - z`.
+#[must_use]
+pub(crate) fn gn_target_over(u: &Tay<Ivl>) -> Tay<Ivl> {
+    let direct = gn_target(u);
+    let z = *u * *u;
+    let z0 = z.at(0);
+    if !(u.at(0).lo >= 0.0 && z0.hi <= 4.0) {
+        return direct;
+    }
+    // (-1)^j / (2j + 1)!
+    let mut terms = [Ivl::from(1.0); TARGET_TERMS];
+    let mut last = Ivl::from(1.0);
+    for (j, term) in terms.iter_mut().enumerate().skip(1) {
+        last = last / Ivl::from(-((2 * j * (2 * j + 1)) as f64));
+        *term = last;
+    }
+    let about = Tay::of_terms(z0, Ivl::from(1.0));
+    let (mut g, mut s) = (Tay::<Ivl>::zero(), Tay::<Ivl>::zero());
+    for (j, &term) in terms.iter().enumerate().rev() {
+        g = g * about;
+        g.set(0, g.at(0) + term / Ivl::from((2 * j + 3) as f64));
+        s = s * about;
+        s.set(0, s.at(0) + term);
+    }
+    let rest = Tay {
+        c: [Ivl::new(-1.0e-30, 1.0e-30); TAY + 1],
+    };
+    let (g, s) = (g + rest, s + rest);
+    let outer = g / (s * s * s);
+    let mut step = z;
+    step.set(0, Ivl::from(0.0));
+    let mut out = Tay::zero();
+    out.set(0, outer.at(0));
+    let mut power = step;
+    for m in 1..=TAY {
+        out = out
+            + Tay {
+                c: power.c.map(|c| c * outer.at(m)),
+            };
+        power = power * step;
+    }
+    met(&direct, &out)
+}
+
+/// The coefficients both `a` and `b` hold: each its two enclosures' common part, `a`'s own
+/// where they have none (one of them not a number).
+fn met(a: &Tay<Ivl>, b: &Tay<Ivl>) -> Tay<Ivl> {
+    let mut r = *a;
+    for (x, y) in r.c.iter_mut().zip(&b.c) {
+        let (lo, hi) = (smax(x.lo, y.lo), smin(x.hi, y.hi));
+        if lo <= hi {
+            *x = Ivl::new(lo, hi);
+        }
+    }
+    r
 }
 
 /// `sm_GnInvert`: `w(s)` from `I(w(s)) = Tg(s)`, `w(s)` in `w0`: `Tg_i` is the coefficient
@@ -689,7 +800,7 @@ impl GnAreaCells {
         let slot = Arc::clone(self.memo().off.entry(key).or_default());
         let series = *slot.get_or_init(|| {
             count_area_sum(k);
-            gn_area_sum_shared(order, Tay::of_terms(w, Ivl::from(1.0)))
+            gn_area_series_over(order, w)
         });
         (series, w)
     }
@@ -725,9 +836,7 @@ impl GnAreaCells {
             let Some(slot) = self.memo().series.get(k).map(Arc::clone) else {
                 continue;
             };
-            let sk = *slot.get_or_init(|| {
-                gn_area_sum_shared(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
-            });
+            let sk = *slot.get_or_init(|| cell_series(order, Ivl::new(e0, e1)));
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
             }
@@ -810,6 +919,40 @@ mod tests {
         }
     }
 
+    /// The target over an interval of half angles holds the target and its series at every
+    /// angle of it, is never wider than [`gn_target`]'s own enclosure, and between walls nearly
+    /// in line is about as wide as the target varies there: `4 u / 15` a radian (its series is
+    /// `1/3 + 2 u^2 / 15 + ...`), 0.07 at 0.264, so 1.7e-4 over 0.0023. The quotient makes it
+    /// 2.5e-4, where the difference `sin u - u cos u` alone gave 0.26.
+    #[test]
+    fn the_target_over_small_angles_is_near_the_target_s_own() {
+        for (lo, hi) in [(0.0, 0.01), (0.2626, 0.2649), (0.9, 0.95), (1.5, 1.57)] {
+            let mut u = Tay::of_terms(Ivl::new(lo, hi), Ivl::from(0.3));
+            u.set(2, Ivl::from(-0.2));
+            let over = gn_target_over(&u);
+            let direct = gn_target(&u);
+            for i in 1..=8 {
+                let mut at = Tay::of_terms(lo + (hi - lo) * f64::from(i) / 8.0, 0.3_f64);
+                at.set(2, -0.2);
+                // (under a tenth the direct form's own rounding is over the test's)
+                if at.at(0) < 0.1 {
+                    continue;
+                }
+                for ((o, d), own) in over.c.iter().zip(&direct.c).zip(&gn_target(&at).c) {
+                    assert!(
+                        o.lo - 1e-9 <= *own && *own <= o.hi + 1e-9,
+                        "{lo} {own} {o:?}"
+                    );
+                    assert!(o.lo >= d.lo && o.hi <= d.hi, "{o:?} {d:?}");
+                }
+            }
+        }
+        let near = gn_target_over(&Tay::of_terms(Ivl::new(0.2626, 0.2649), Ivl::from(0.0)));
+        assert!(near.at(0).hi - near.at(0).lo < 3.0e-4, "{near:?}");
+        let zero = gn_target_over(&Tay::of_terms(Ivl::new(0.0, 0.01), Ivl::from(0.0)));
+        assert!(zero.at(0).lo > 0.3333 && zero.at(0).hi < 0.3334, "{zero:?}");
+    }
+
     /// The closed-form integrand sums to the integral of `a b' - a' b`: w = 0 is the
     /// section with no thumbweight; the derivative series agrees with a difference.
     #[test]
@@ -828,29 +971,44 @@ mod tests {
         }
     }
 
-    /// The sum shared over threads from the kept node factors ([`gn_area_sum_shared`]) is
-    /// the serial sum, bit for bit: as series over points and intervals of w (a cell's sum,
-    /// an interval's off the grid), for orders whose nodes are kept and one whose are not;
-    /// and each node's term from its factors is the integrand's term.
+    /// The sum from the kept node factors ([`area_sum_from`]) is [`gn_area_sum`]'s, bit for
+    /// bit: as series over points and intervals of w (a cell's sum, an interval's off the
+    /// grid), for orders whose nodes are kept and one whose are not.
     #[test]
-    fn shared_area_sum_is_the_serial_sum_bit_for_bit() {
+    fn an_area_sum_from_kept_nodes_is_the_plain_sum_bit_for_bit() {
         let bits = |v: Ivl| (v.lo.to_bits(), v.hi.to_bits());
         for n in [2, 3, 4, KEPT_ORDERS] {
             for (lo, hi) in [(-0.3, -0.3), (-0.31, -0.29), (-1.0, 0.5), (0.6, 0.7)] {
-                let series = Tay::of_terms(Ivl::new(lo, hi), Ivl::from(1.0));
-                let serial = gn_area_sum(n, series);
-                let shared = gn_area_sum_shared(n, series);
-                for (a, b) in serial.c.iter().zip(&shared.c) {
+                let w = Ivl::new(lo, hi);
+                let plain = gn_area_sum(n, Tay::of_terms(w, Ivl::from(1.0)));
+                let kept = gn_area_series_over(n, w);
+                for (a, b) in plain.c.iter().zip(&kept.c) {
                     assert_eq!(bits(*a), bits(*b), "{n} [{lo}, {hi}]");
                 }
             }
         }
-        let w = Tay::of_terms(Ivl::new(-0.31, -0.29), Ivl::from(1.0));
-        for i in [0, 1, 2, AREA_N / 2 + 1, AREA_N - 1, AREA_N] {
-            let a = area_term(3, i, w);
-            let b = area_term_at(3, &AreaNode::new(3, i), w);
-            for (x, y) in a.c.iter().zip(&b.c) {
-                assert_eq!(bits(*x), bits(*y), "node {i}");
+    }
+
+    /// The nodes give the integral itself: composite Simpson on 65,536 intervals agrees within
+    /// 1e-12 of it (4e-13 measured), at every order a section takes, from walls all but folded
+    /// together (w = -1000) to a thumbweight all but 1.
+    #[test]
+    fn the_area_nodes_give_the_integral() {
+        const N: i32 = 65_536;
+        for n in 2..=super::super::section::GN_MAX_ORDER {
+            for w in [-1000.0, -64.0, -5.0, -0.5, 0.5, 0.999] {
+                let mut fine = 0.0;
+                for i in 0..=N {
+                    let c = match i {
+                        0 | N => 1.0,
+                        _ if i % 2 != 0 => 4.0,
+                        _ => 2.0,
+                    };
+                    fine += c * gn_area_integrand(n, f64::from(i) / f64::from(N), w);
+                }
+                fine /= 3.0 * f64::from(N);
+                let own = gn_area_sum(n, w);
+                assert!((own - fine).abs() < 1e-12 * fine, "{n} {w}: {own} {fine}");
             }
         }
     }
@@ -870,6 +1028,33 @@ mod tests {
         // off the grid: taken on its own
         let off = cells.over(&k, Ivl::new(0.6, 0.7));
         assert!(off.c[0].lo <= gn_area_sum(2, 0.65) && gn_area_sum(2, 0.65) <= off.c[0].hi);
+    }
+
+    /// A cell's series holds I's coefficients at every w of the cell and is never wider than
+    /// the sum over the cell; its first derivative, which the thumbweight's s-derivatives are
+    /// divided by once an order, is within a tenth of its size. The cells are those of a seam
+    /// whose thumbweight runs from -1.61 to -0.11 (64 over that and a twentieth at each end).
+    #[test]
+    fn a_cell_s_series_is_near_the_integral_s_own() {
+        let step = (1.5 * 1.1) / 64.0;
+        for lo in [-1.685, -1.2, -0.6, -0.061] {
+            let w = Ivl::new(lo, lo + step);
+            let r = cell_series(2, w);
+            let sum = gn_area_sum(2, Tay::of_terms(w, Ivl::from(1.0)));
+            for i in 0..=8 {
+                let at = lo + step * f64::from(i) / 8.0;
+                let own = gn_area_sum(2, Tay::of_terms(at.min(w.hi), 1.0_f64));
+                for ((ri, si), oi) in r.c.iter().zip(&sum.c).zip(&own.c) {
+                    assert!(ri.lo - 1e-13 <= *oi && *oi <= ri.hi + 1e-13, "{lo} {at}");
+                    assert!(ri.lo >= si.lo && ri.hi <= si.hi, "{lo}");
+                }
+            }
+            assert!(
+                r.c[1].hi < 0.0 && r.c[1].lo > 1.1 * r.c[1].hi,
+                "{:?}",
+                r.c[1]
+            );
+        }
     }
 
     /// Copies of the cells share what any of them computed (the section build's spans

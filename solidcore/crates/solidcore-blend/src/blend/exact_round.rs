@@ -24,6 +24,7 @@ use crate::blend::blend_corner::ball::ball_triangle_face;
 use crate::eval::{Curve, Curve2, Frame, Surface};
 use crate::math::det;
 use crate::surface::face_surface::record_face;
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::topology::FaceId;
 use crate::{Brep, Kernel, Vec3};
 
@@ -1038,6 +1039,11 @@ pub struct KeptRound {
     /// the class reads each support's quadric and the ball's offset from it where the ball
     /// touches it (`centre` dropped onto the support), not at the middle of its box.
     pub arc: bool,
+    /// Where the ball touches each support in the support's (u, v), where that is known.
+    pub uv: [Option<[f64; 2]>; 2],
+    /// A chamfer in place of the round (`radius` is not read): its sizes, the first along
+    /// `supports[0]`, at the angle between the two.
+    pub chamfer: Option<ChamferDefinition>,
 }
 
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
@@ -1054,7 +1060,8 @@ pub struct KeptCorner {
 
 /// Each round's and corner's face of `b` given the definition the fillet sessions give theirs:
 /// a round, the exact round of the line class on its two planes, or of the circle class on
-/// its plane and its cylinder (#2485); a corner, the ball's
+/// its plane and its cylinder (#2485); a chamfer, the chord of the same class on its
+/// supports (#2486, #17875); a corner, the ball's
 /// corner on its sphere bounded by its loop's curves (#2357); each certified on its face's net,
 /// as the sessions certify theirs.
 ///
@@ -1079,10 +1086,18 @@ pub fn keep_definitions(
         let mut supports = Vec::new();
         let mut uv = [Point2::new(0.0, 0.0); 2];
         let mut offsets = [0.0; 2];
-        for ((&f, uv), offset) in round.supports.iter().zip(&mut uv).zip(&mut offsets) {
+        for (((&f, uv), offset), known) in round
+            .supports
+            .iter()
+            .zip(&mut uv)
+            .zip(&mut offsets)
+            .zip(round.uv)
+        {
             let face = b.face(f)?;
             let surface = face.surface.as_ref().ok_or_else(missing)?;
-            *uv = if round.arc {
+            *uv = if let Some([u, v]) = known {
+                Point2::new(u, v)
+            } else if round.arc {
                 // where the ball touches it: a curved support's offset from the ball's centre
                 // is the radius there only
                 let drop = surface.drop_point::<crate::surface::surface::p4::NoObject>(
@@ -1106,6 +1121,18 @@ pub fn keep_definitions(
         let [s0, s1] = supports.as_slice() else {
             return Err(missing());
         };
+        // a chamfer's offsets are its sizes' own at the wedge, on the side measured here
+        if let Some(c) = &round.chamfer {
+            for (offset, own) in offsets.iter_mut().zip(c.offsets()?) {
+                if !at_most((offset.abs() - own.abs()).abs(), b.tolerance()) {
+                    return Err(crate::SolidError::invalid_input(
+                        OP_KEEP,
+                        "a chamfer's sizes are not its faces' offsets",
+                    ));
+                }
+                *offset = own.abs().copysign(*offset);
+            }
+        }
         let inputs = ClassInputs {
             uv,
             offsets,
@@ -1119,7 +1146,10 @@ pub fn keep_definitions(
         } else {
             ExactClass::Line
         };
-        let definition = ExactRound::create(k, class, [s0, s1], round.radius, None, inputs)?;
+        let definition = match round.chamfer {
+            Some(c) => ExactRound::chord(k, [s0, s1], c, None, inputs)?,
+            None => ExactRound::create(k, class, [s0, s1], round.radius, None, inputs)?,
+        };
         let surface = b
             .face_mut(round.face)?
             .surface
@@ -1171,6 +1201,201 @@ pub fn keep_definitions(
 }
 
 const OP_KEEP: &str = "blend::exact_round::keep_definitions";
+
+/// A curvature-continuous round of a whole circular rim ([`rim`]), for [`keep_curvature`].
+#[derive(Clone, Debug)]
+pub struct KeptCurvature {
+    /// The round's face, on its net: u along the contacts, v from side 0's to side 1's.
+    pub face: FaceId,
+    /// The faces it rolls on: side 0's and side 1's.
+    pub supports: [FaceId; 2],
+    /// The ball's radius.
+    pub radius: f64,
+    /// The ball's centre at the contacts' start.
+    pub centre: V3,
+    /// The contact on side 0: its circle, and its form at the net's u.
+    pub contact: [Curve; 2],
+    /// The contacts' pcurves on the supports.
+    pub seeds: [Curve2; 2],
+}
+
+/// Each curvature-continuous round's face of `b` given the definition the fillet sessions give
+/// theirs: the section of order 2 at the equal area thumbweight on its supports
+/// ([`crate::surface::procedural_blend::ProceduralBlend`]), along the circle of the balls'
+/// centres, its net proved on it ([`crate::blend::fillet_section::turned_section`]).
+///
+/// # Errors
+///
+/// A face or surface `b` does not have, a net that is not its definition's, and those of the
+/// definition's construction and proof.
+pub fn keep_curvature(k: &Kernel, b: &mut Brep, rounds: &[KeptCurvature]) -> crate::Result<()> {
+    use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    use crate::blend::fillet_section::station::as_b_spline;
+    use crate::blend::fillet_section::turned_section::turned_round;
+    use crate::math::Point2;
+    use crate::nurbs::knots::Side as KnotSide;
+    use crate::surface::procedural_blend::BlendDefinitionInput;
+    let refused = |why| crate::SolidError::invalid_input(OP_CURVATURE, why);
+    let missing = || refused("a face without its surface");
+    for round in rounds {
+        let (leader, seeds) = curvature_curves(round)?
+            .ok_or_else(|| refused("a contact that is no whole circle on its form"))?;
+        let start = leader.natural_interval().min();
+        let [c0, c1, c2] = round.centre;
+        let centre = Vec3::new(c0, c1, c2);
+        let mut sides = [0.0; 2];
+        for ((side, f), seed) in sides.iter_mut().zip(round.supports).zip(&seeds) {
+            let surface = b.face(f)?.surface.as_ref().ok_or_else(missing)?;
+            let uv = seed.evaluate_point(start)?;
+            let uv = Point2::new(uv.x, uv.y);
+            let at = surface.evaluate_point(k, uv)?;
+            let normal = surface.evaluate_normal(k, uv, KnotSide::Left, KnotSide::Left)?;
+            *side = (centre - at).dot(normal).signum();
+        }
+        let of = |f: FaceId| b.face(f)?.surface.as_ref().ok_or_else(missing);
+        let net = as_b_spline(k, of(round.face)?)?.ok_or_else(missing)?;
+        let [s0, s1] = round.supports;
+        let [seed0, seed1] = &seeds;
+        let input = BlendDefinitionInput {
+            supports: [of(s0)?, of(s1)?],
+            sides,
+            offsets: [round.radius; 2],
+            law: None,
+            order: 2,
+            thumbweight: GN_THUMBWEIGHT_EQUAL_AREA,
+            leader: &leader,
+            seeds: [seed0, seed1],
+            bound: b.tolerance(),
+            chamfer: None,
+        };
+        let mut made = turned_round(k, &net, &input, b.tolerance())?
+            .ok_or_else(|| refused("the net is not proved on its definition"))?;
+        let surface = b
+            .face_mut(round.face)?
+            .surface
+            .as_mut()
+            .ok_or_else(missing)?;
+        // the face owns it as it owned the net, at the face's tolerance
+        made.set_owner(surface.set_owner(None));
+        *surface = made;
+        b.sync_face_surface_tolerance(round.face)?;
+    }
+    Ok(())
+}
+
+const OP_CURVATURE: &str = "blend::exact_round::keep_curvature";
+
+/// The circle of the balls' centres of `round` at its contacts' parameter, and the contacts'
+/// pcurves on that circle's knots (as the sessions' share their stations'): each the pcurve
+/// itself where it has them, else the curve of its points at their Greville abscissae, which is
+/// the pcurve again where that is straight, and near it otherwise: the feet are solved from it.
+fn curvature_curves(
+    round: &KeptCurvature,
+) -> crate::Result<
+    Option<(
+        crate::nurbs::b_spline_curve::BSplineCurve,
+        [crate::nurbs::b_spline_curve::BSplineCurve; 2],
+    )>,
+> {
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{CPoint, NOW, NOZ};
+    let [Curve::Circle { frame, radius }, Curve::RationalSpline { knots, homogeneous }] =
+        &round.contact
+    else {
+        return Ok(None);
+    };
+    let count = homogeneous.len();
+    let (Some(degree), Some(axis), Some(&first), Some(&last)) = (
+        knots.len().checked_sub(count + 1).filter(|p| *p > 0),
+        unit(cross(frame.x_axis, frame.y_axis)),
+        knots.first(),
+        knots.last(),
+    ) else {
+        return Ok(None);
+    };
+    let curve = |points: Vec<CPoint>, dim: u64| -> crate::Result<BSplineCurve> {
+        let nurb = NurbCurve::new(points, degree, knots.clone())?;
+        Ok(BSplineCurve::from_nurb(nurb, dim, false))
+    };
+    let off = sub(round.centre, frame.origin);
+    let up = scale(axis, dot(off, axis));
+    let ratio = norm(sub(off, up)) / radius;
+    let leader = homogeneous
+        .iter()
+        .map(|&[x, y, z, w]| {
+            let q = sub([x, y, z], scale(frame.origin, w));
+            let p = add(scale(add(frame.origin, up), w), scale(q, ratio));
+            CPoint::new(p[0], p[1], p[2], w)
+        })
+        .collect();
+    let mut seeds = Vec::with_capacity(2);
+    for pcurve in &round.seeds {
+        let points: Option<Vec<CPoint>> = match pcurve {
+            Curve2::RationalSpline {
+                knots: own,
+                homogeneous,
+            } if own == knots => Some(
+                homogeneous
+                    .iter()
+                    .map(|h| CPoint::new(h[0], h[1], NOZ, h[2]))
+                    .collect(),
+            ),
+            _ => (0..count)
+                .map(|i| {
+                    let sum: f64 = knots.iter().skip(i + 1).take(degree).sum();
+                    let t = (sum / degree as f64).clamp(first, last);
+                    let [u, v] = pcurve.eval(t)?;
+                    Some(CPoint::new(u, v, NOZ, NOW))
+                })
+                .collect(),
+        };
+        let Some(points) = points else {
+            return Ok(None);
+        };
+        seeds.push(curve(points, 2)?);
+    }
+    let Ok(seeds) = <[BSplineCurve; 2]>::try_from(seeds) else {
+        return Ok(None);
+    };
+    Ok(Some((curve(leader, 3)?, seeds)))
+}
+
+/// Puts the faces a blend left as they were back on their own surfaces of revolution. `faces`
+/// pairs each face of `from` with the one of `b` it became by way of `from`'s record. A record
+/// holds such a surface as its net, and the revolution read off a net again has another sweep in
+/// its last digits. A face whose surface runs over another domain now is left.
+///
+/// # Errors
+///
+/// A face `b` or `from` does not have; the surfaces' domains and copies.
+pub fn keep_revolutions(
+    k: &Kernel,
+    b: &mut Brep,
+    from: &Brep,
+    faces: &[(FaceId, FaceId)],
+) -> crate::Result<()> {
+    use crate::surface::surface::SurfaceKind;
+    for &(old, new) in faces {
+        let Some(was) = from.face(old)?.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(was.kind(), SurfaceKind::SurfOfRevolution(_)) {
+            continue;
+        }
+        let Some(surface) = b.face_mut(new)?.surface.as_mut() else {
+            continue;
+        };
+        if surface.natural_uv_domain_with_nurb(k)? != was.natural_uv_domain_with_nurb(k)? {
+            continue;
+        }
+        let mut own = was.copy(k)?;
+        own.set_owner(surface.set_owner(None));
+        *surface = own;
+        b.sync_face_surface_tolerance(new)?;
+    }
+    Ok(())
+}
 
 /// A rational Bézier curve's point at `p` in [0, 1], from its homogeneous control points.
 fn bezier(h: &[[f64; 4]], p: f64) -> Option<V3> {
@@ -1269,6 +1494,8 @@ pub struct PlaneEdge<'a> {
     pub points: [V3; 2],
     /// Whether the rounds made it or cut it back.
     pub changed: bool,
+    /// Whether the loop runs along it.
+    pub forward: bool,
     /// The face's loop it is on.
     pub r#loop: usize,
 }
@@ -1399,8 +1626,9 @@ pub fn plane_loops_hold(
                     .iter()
                     .zip(&pieces)
                     .filter(|(e, _)| e.r#loop == li)
-                    .flat_map(|(_, p)| match p {
-                        Piece::Path(x) => x.clone(),
+                    .flat_map(|(e, p)| match p {
+                        Piece::Path(x) if e.forward => x.clone(),
+                        Piece::Path(x) => x.iter().rev().copied().collect(),
                         Piece::Box(lo, hi) => vec![*lo, *hi],
                     })
                     .collect()
@@ -1571,6 +1799,8 @@ pub fn is_plane(surface: &Surface) -> bool {
 }
 
 pub mod chain;
+pub mod rim;
+pub mod touch;
 
 #[cfg(test)]
 mod tests;

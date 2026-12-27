@@ -5551,6 +5551,156 @@ fn a_boss_foot_round_a_hair_wider_than_its_ledge_is_refused() {
     }
 }
 
+/// A disc (radius `disc`, height 5) with a boss (radius 15) standing `h` above it.
+fn boss_of_15_on_a_disc(disc: f64, h: f64) -> Body {
+    boolean(
+        make_cylinder([0.0, 0.0, 0.0], disc, 5.0).unwrap(),
+        make_cylinder([0.0, 0.0, 5.0], 15.0, h).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The round `r` at the foot of [`boss_of_15_on_a_disc`].
+fn boss_foot_round(disc: f64, h: f64, r: f64) -> Result<Body, Error> {
+    let b = boss_of_15_on_a_disc(disc, h);
+    // on the foot's circle, away from the seam
+    let p = 15.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let e = edge_at(&b, [p, p, 5.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| b)
+}
+
+/// The size, one shown to build, that the refusal of [`boss_foot_round`] names.
+fn boss_foot_round_named(disc: f64, h: f64, r: f64) -> f64 {
+    match boss_foot_round(disc, h, r) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            builds: true,
+            ..
+        }) => size,
+        other => panic!("disc {disc}, boss {h}, r {r}: {:?}", other.map(|_| ())),
+    }
+}
+
+/// A round at a boss's foot too large to roll onto the disc's rim is refused naming the largest
+/// the rim holds, however large it is. The ledge is `w` wide and the boss `h` high: held by the
+/// rim, the ball touches the boss `sqrt(2 w r - w^2)` up, its top at `r = (w^2 + h^2) / (2 w)`,
+/// 60.714 for 35 and 55. From `h / (1 - sin 10 deg)` = 66.557 on, the round no longer rolled onto
+/// the rim, and 66.6 and up were refused naming the ledge's 34.99.
+///
+/// Reduced to fit, 70 ends on 60.71 in two rounds; 100, searched in steps of 0.1, on 60.7.
+#[test]
+fn a_boss_foot_round_far_too_large_names_the_largest_the_disc_s_rim_holds() {
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+    fixes();
+    let limit = (35.0 * 35.0 + 55.0 * 55.0) / 70.0;
+    for r in [61.0, 64.0, 66.5, 66.6, 70.0, 83.0, 90.0, 100.0] {
+        let named = boss_foot_round_named(50.0, 55.0, r);
+        assert!(named > 60.7 && named < limit, "r {r}: {named}");
+    }
+    for (r, largest) in [(64.0, 60.71), (70.0, 60.71), (100.0, 60.7)] {
+        let named = boss_foot_round_named(50.0, 55.0, r);
+        let search = largest_that_fits(
+            r,
+            Some(named),
+            FIT_CANDIDATES,
+            |r| with_estimated_sizes(|| boss_foot_round(50.0, 55.0, r)),
+            |e| match e {
+                Error::TooLarge { size, .. } => FitRefusal::TooLarge {
+                    named: (*size > 0.0).then_some(*size),
+                },
+                _ => FitRefusal::Failed,
+            },
+        )
+        .unwrap();
+        let (found, b) = search.found.unwrap();
+        assert!((found - largest).abs() < 1e-9, "r {r}: {found}");
+        assert_eq!(search.tried, 2, "r {r}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+    }
+}
+
+/// The ledge's own width stays the size named where the disc's rim holds no larger round of use:
+/// asked just past the ledge, where the ball hangs over the rim by less than the angle tolerance
+/// (35.1); a boss so low (35.2) that at every size its top is reached first (at 35.2006); and a
+/// boss lower than its ledge is wide (35 on 55), whose own top edge bounds the round.
+#[test]
+fn a_boss_foot_round_no_rim_holds_names_the_width_of_its_ledge() {
+    fixes();
+    for (disc, h, r) in [
+        (50.0, 55.0, 35.1),
+        (50.0, 35.2, 42.7),
+        (50.0, 35.2, 70.0),
+        (70.0, 35.0, 70.0),
+    ] {
+        let named = boss_foot_round_named(disc, h, r);
+        assert!(
+            named > 34.98 && named <= 35.0,
+            "disc {disc}, boss {h}, r {r}: {named}"
+        );
+    }
+}
+
+/// The disc's rim holds a round at the foot of a tall boss up to where the ball reaches the boss's
+/// top, 108.93 for a ledge of 35 and a boss of 80. Beside the ledge carried on the ball would touch
+/// the boss above its top from 80 on, and from 80 / (1 - sin 10 deg) = 96.8 the round was refused.
+/// On the small disc (held up to 156.25) the ball touches the ledge carried on 85 from the axis,
+/// past the 77.8 to which the ledge's own plane is carried on by default, and from 82.5 on it
+/// touches the boss's wall past where that is. Past the limit the ball would touch the boss above
+/// its top, held between the rim and the top edge: refused, naming the limit.
+/// Volumes as in [`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`].
+#[test]
+fn a_tall_boss_s_foot_round_is_held_by_the_disc_s_rim_up_to_the_boss_s_top() {
+    fixes();
+    for (disc, h, r) in [
+        (50.0_f64, 80.0_f64, 96.7_f64),
+        (50.0, 80.0, 96.9),
+        (50.0, 80.0, 108.0),
+        (25.0, 55.0, 70.0),
+        (25.0, 55.0, 85.0),
+        (25.0, 55.0, 120.0),
+        (25.0, 55.0, 156.0),
+    ] {
+        let w = disc - 15.0;
+        let (c, d) = (15.0 + r, r - w);
+        let s = (r * r - d * d).sqrt();
+        assert!(s < h, "the ball touches the boss's wall, {s} up");
+        let below = PI * r * r / 4.0 - d * s / 2.0 - r * r * (d / r).asin() / 2.0;
+        let fill = 2.0 * PI * (c * w * s - s * s * s / 6.0 - c * below);
+        let closed = PI * (disc * disc * 5.0 + 225.0 * h) + fill;
+        let b = boss_foot_round(disc, h, r)
+            .unwrap_or_else(|err| panic!("disc {disc}, boss {h}, r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "disc {disc}, r {r}: {report}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - closed).abs() < 1e-8 * closed,
+            "disc {disc}, r {r}: volume {volume}, closed form {closed}"
+        );
+    }
+    for (disc, h, r) in [
+        (50.0_f64, 80.0_f64, 110.0_f64),
+        (50.0, 80.0, 125.0),
+        (25.0, 55.0, 157.0),
+        // clear of both edges by over 10 degrees: named the ledge's width, or no size at 40 / 25
+        (40.0, 30.0, 40.5),
+        (40.0, 30.0, 44.0),
+        (50.0, 40.0, 56.0),
+        (40.0, 25.0, 35.0),
+    ] {
+        let w = disc - 15.0;
+        let limit = (w * w + h * h) / (2.0 * w);
+        let named = boss_foot_round_named(disc, h, r);
+        assert!(
+            named > limit - 0.02 && named < limit,
+            "disc {disc}, r {r}: {named}, the rim holds up to {limit}"
+        );
+    }
+}
+
 /// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
 /// turned about their axis by every quarter turn, with the lower one also upright or turned over
 /// (half a turn about x, its axis down, z still 0..10), so the two seams meet or sit a quarter or

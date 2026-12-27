@@ -2014,6 +2014,28 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
 }
 
+/// A traced G^2 round, whose net is cubic along its spine, is not one section turned: it goes on
+/// by a span of its definition, as an arc's does.
+#[test]
+fn a_traced_g2_round_continues_along_its_spine_by_a_span_of_its_definition() {
+    let (kk, pb) = round_blend(2, true);
+    let s = Surface::from(pb.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let e = s
+        .extended_by_distance(&kk, &d0, BoxSide::UMax, Continuity::Tangent, 3.0)
+        .unwrap()
+        .expect("extended");
+    meets(&e, 3.0);
+    let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+        panic!("not a blend: {:?}", e.surface.kind());
+    };
+    assert_eq!(out.net.gw_nurb().unwrap().p(), 3);
+    let sigma = out.definition().seeds[0].knots(None).unwrap().0;
+    assert_eq!(sigma.len(), 3, "{sigma:?}");
+    let again = crate::blend::fillet_section::recertify::recertify(&kk, out).unwrap();
+    assert!(again <= out.bound(), "{again} vs {}", out.bound());
+}
+
 #[test]
 fn a_side_inside_the_spine_runs_the_definitions_spans_then_past_its_end() {
     use crate::nurbs::b_spline_surface::SurfParamType;

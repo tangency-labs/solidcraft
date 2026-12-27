@@ -989,6 +989,11 @@ pub struct DocumentInspectResult {
     pub redo_history: Vec<HistoryStep>,
     /// The parts of the origin that are hidden, by name.
     pub hidden_origin: Vec<String>,
+    /// The last fillet or chamfer command an agent or a script sent that was refused as too large,
+    /// with the largest size that fits once that is found; left out when there is none, and once the
+    /// design has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<RefusedBlend>,
     /// What imports found wrong with the geometry of the parts they brought in, as the Browser
     /// marks it; left out when nothing is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -996,6 +1001,16 @@ pub struct DocumentInspectResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A fillet or chamfer command refused as too large, in `document.inspect`'s `refused`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RefusedBlend {
+    /// The command, such as `solid.fillet`.
+    pub command: String,
+    /// Why it was refused. It ends in "looking for the largest size that fits" while that is looked
+    /// for, and then names the size; where no size fits it stays as it was.
+    pub error: String,
 }
 
 /// One undo or redo step in `document.inspect`'s `history`.

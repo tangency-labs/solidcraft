@@ -167,6 +167,7 @@ mod issue_851_tests;
 mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
+pub use solidcore_ops::blend::{UnnamedSizesScope, sizes_are_unnamed, unnamed_sizes};
 pub use solidcore_ops::joint_offset;
 pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
@@ -212,6 +213,7 @@ pub use par::for_each_on_threads;
 pub use par::kernel_thread;
 pub use par::map_on_threads;
 pub use par::map_with_local_pools;
+pub use par::on_one_core;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
@@ -285,6 +287,7 @@ mod thread_tests;
 mod tolerance_heal;
 mod topo;
 pub mod topology;
+mod tried_sizes;
 mod tspline;
 #[cfg(test)]
 mod untouched_faces_tests;

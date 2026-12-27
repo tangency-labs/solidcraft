@@ -7,13 +7,12 @@ use std::fmt::Write as _;
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
+    check_brep_local, check_brep_scoped, edge_of_report_key, note_checked, BrepCheck,
     CheckLevel as KernelCheckLevel,
 };
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
 pub use solidcore::topology::brep::validation::ValidityScope;
-use solidcore::topology::edgeuse::p1::blend_gap_samples;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::Brep;
 use solidcore::topology::NamingScheme;
@@ -23,7 +22,7 @@ use solidcore::SolidError;
 
 use crate::body::Body;
 use crate::order::Order;
-use crate::session::{measure_body_mapped, measure_body_taken, read_body};
+use crate::session::{measure_body, measure_body_mapped, measure_body_taken, read_body};
 use crate::{Error, Result};
 
 /// How many of solidcore's tests to run.
@@ -174,9 +173,6 @@ impl Body {
             if trusted_record {
                 b.set_validate_only(true);
             }
-            if !unknown && lv.code() > 0 {
-                take_blend_gaps_side_by_side(k, b, lv, scope);
-            }
             let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
@@ -187,6 +183,23 @@ impl Body {
             Ok(checked)
         })?;
         report(checked, &owners)
+    }
+
+    /// Tells the kernels' check memo that [`Body::check`] of this body at `level` is known to pass,
+    /// without running it ([`solidcore::topology::brep::validation::note_checked`]). On a copy, set
+    /// up as the check's own is.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn note_checked(&self, level: CheckLevel) -> Result<()> {
+        let trusted_record = self.lock().trusted_record();
+        measure_body("note checked", self, |k, b| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            note_checked(k, b, kernel_level(level));
+            Ok(())
+        })
     }
 
     /// Whether a UV trim of the body reads as having a span of one point by its face's surface
@@ -301,9 +314,6 @@ impl Body {
         let checked = measure_body_taken("check", self, |k, b| {
             if trusted_record {
                 b.set_validate_only(true);
-            }
-            if !unknown && lv.code() > 0 {
-                take_blend_gaps_side_by_side(k, b, lv, scope);
             }
             let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
             if let Ok(c) = &checked {
@@ -498,44 +508,6 @@ const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {
         CheckLevel::Geometry => KernelCheckLevel::Level1,
         CheckLevel::All => KernelCheckLevel::Level2,
     }
-}
-
-/// Takes the edge/face gap samples a check of `b` would take of the edges on its procedural
-/// blend faces ([`blend_gap_samples`]) side by side, on the session's kernels, into the memos `k`
-/// reads; the check then reads each one from there instead of taking them one after another.
-///
-/// Each sample drops every point of a round's rail onto the round's exact definition, a station
-/// solve per point, and is a function of the geometry and kernel inputs its key names only
-/// ([`solidcore::topology::edgeuse::p1::BlendGapSample::take`]): taken on another kernel, it is
-/// the sample the check takes. So the check's result is the same; only its time differs. The
-/// check after a round that meets an earlier one (two rim rounds sharing a rail) took three
-/// such samples of about 120 ms each, one after another.
-///
-/// Nothing here can change the check: a sample that fails to be taken is left to the check,
-/// which takes it as before (and meets the same failure).
-fn take_blend_gaps_side_by_side(
-    k: &mut solidcore::Kernel,
-    b: &Brep,
-    level: KernelCheckLevel,
-    scope: ValidityScope,
-) {
-    let stitched = scope == ValidityScope::Stitched;
-    let Ok(samples) = blend_gap_samples(k, b, level.code(), stitched) else {
-        return;
-    };
-    if samples.len() < 2 {
-        return;
-    }
-    // the workers read and keep `k`'s memos for the call, then have their own back
-    let memos = k.shared_memos();
-    let _ = crate::session::run_parallel(k, samples, |wk, sample| {
-        let own = wk.shared_memos();
-        wk.share_memos(&memos);
-        // (a failure is the check's to meet: the other samples are still taken)
-        let _ = sample.take(wk);
-        wk.share_memos(&own);
-        Ok(())
-    });
 }
 
 /// The kernel's check `run`, or why it cannot run: a body whose naming is `unknown`, or a test

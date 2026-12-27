@@ -27,13 +27,16 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | `FilletSession::cut_end_ribs_at_knees` (crate) | none |
+//!
+//! A chamfer's rails are cut in the same step where they kink past the end of a curved wall
+//! ([`crate::heal::curve_cusps::cut_kinked_tails`]).
 
 use super::trim_at_creases::{drop_on, with_target_env_of};
-use super::FilletSession;
+use super::{FilletSession, SolverObject};
 use crate::blend::fillet_geom::p1::EndRibKnee;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
-use crate::heal::curve_cusps::split_sharp_edge_at;
+use crate::heal::curve_cusps::{cut_kinked_tails, has_kinked_tails, split_sharp_edge_at};
 use crate::kernel::Kernel;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{edge, vertex, Brep, EdgeId};
@@ -89,14 +92,19 @@ impl FilletSession<'_> {
     /// Cancellation (and a spent work budget); the target's snapshot.
     pub(super) fn cut_end_ribs_at_knees(&mut self, k: &mut Kernel) -> Result<()> {
         let knees = self.objects.pseudo.take_end_rib_knees();
-        if knees.is_empty() {
+        // (a body with such a tail is refused by its check whatever made it: only a chamfer's,
+        // whose setback is held so, is cut)
+        let solvers = self.objects.solvers.iter().flatten();
+        let tails = solvers.map(SolverObject::base).any(|s| s.chamfer.is_some())
+            && has_kinked_tails(self.objects.target).unwrap_or(false);
+        if knees.is_empty() && !tails {
             return Ok(());
         }
         crate::profile::profile_scope!(k, "blend::session::cut_end_ribs_at_knees");
         let saved = self.objects.target.snapshot()?;
         let records = self.objects.notification_records.clone();
         let attributes = self.objects.attributes.clone();
-        match self.cut_knees_and_rename(k, &knees) {
+        match self.cut_knees_and_rename(k, &knees, tails) {
             Err(e) if !e.is_cancelled() => {
                 self.objects.target.restore(saved);
                 self.objects.notification_records = records;
@@ -108,7 +116,12 @@ impl FilletSession<'_> {
     }
 
     /// [`Self::cut_end_ribs_at_knees`] with any error passed up.
-    fn cut_knees_and_rename(&mut self, k: &mut Kernel, knees: &[EndRibKnee]) -> Result<()> {
+    fn cut_knees_and_rename(
+        &mut self,
+        k: &mut Kernel,
+        knees: &[EndRibKnee],
+        tails: bool,
+    ) -> Result<()> {
         // the split's new edge curves are named by the session's identity, as the merge's
         // are, and rebound to the target's naming after it, also after an error (as
         // `split_fillet_faces_at_radius_corners` does)
@@ -117,7 +130,15 @@ impl FilletSession<'_> {
         // other edits of it do)
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
-        let result = self.cut_noted_ribs(k, knees);
+        let result = self.cut_noted_ribs(k, knees).and_then(|()| {
+            if !tails {
+                return Ok(());
+            }
+            with_target_env_of(&mut self.objects, k, |k, b, env, _| {
+                cut_kinked_tails(k, b, env)
+            })
+            .map(drop)
+        });
         self.objects.target.set_editing_enabled(editing);
         let naming = self.objects.target.naming();
         let serial = self.objects.target_serial;

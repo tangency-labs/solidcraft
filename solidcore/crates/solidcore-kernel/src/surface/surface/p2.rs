@@ -2886,11 +2886,17 @@ impl Surface {
                 s.base().base().evaluate_upper_into(uv, order, flags, out)?;
                 Ok(true)
             }
+            SurfaceKind::OffsetSurface(s) => {
+                if !s.evaluates_without_extending(k, uv)? {
+                    return Ok(false);
+                }
+                s.evaluate_upper_into(k, uv, order, flags, out)?;
+                Ok(true)
+            }
             SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)
-            | SurfaceKind::SrfInVolume(_)
-            | SurfaceKind::OffsetSurface(_) => Ok(false),
+            | SurfaceKind::SrfInVolume(_) => Ok(false),
         }
     }
 
@@ -2952,6 +2958,8 @@ impl Surface {
                 Ok(Some(out))
             }
             SurfaceKind::CurveBounded(s) => s.basis().first_partials_fast(k, uv, u_side, v_side),
+            // (an offset's first partials differ between the orders 1 and 2 at a pole, which the
+            // point solver's grid takes to be the same)
             SurfaceKind::Cone(_)
             | SurfaceKind::Step(_)
             | SurfaceKind::SrfInVolume(_)
@@ -3034,10 +3042,26 @@ impl Surface {
                 s.basis()
                     .second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
             }
-            SurfaceKind::Cone(_)
-            | SurfaceKind::Step(_)
-            | SurfaceKind::SrfInVolume(_)
-            | SurfaceKind::OffsetSurface(_) => Ok(false),
+            SurfaceKind::OffsetSurface(s) => {
+                if !s.evaluates_without_extending(k, uv)? {
+                    return Ok(false);
+                }
+                let flags = EvaluateFlags {
+                    u_side,
+                    v_side,
+                    only_upper_half: true,
+                    non_zero_tangents,
+                };
+                let mut d = [[Vec3::ZERO; 4]; 4];
+                s.evaluate_upper_into(k, uv, 2, flags, &mut d)?;
+                for (row, from) in out.iter_mut().zip(&d) {
+                    for (slot, value) in row.iter_mut().zip(from) {
+                        *slot = *value;
+                    }
+                }
+                Ok(true)
+            }
+            SurfaceKind::Cone(_) | SurfaceKind::Step(_) | SurfaceKind::SrfInVolume(_) => Ok(false),
         }
     }
 
@@ -6111,6 +6135,11 @@ impl SurfaceEvaluate for Surface {
         domain: &Extent2d,
         guess: Option<Point2>,
     ) -> Result<Option<(Point2, f64)>> {
+        // (not upstream: a procedural blend's drop is searched on its net, as the edge/face gaps')
+        if let Some((found, uv, gap)) = crate::heal::gap::blend_drop(k, self, point, domain, guess)?
+        {
+            return Ok(found.then_some((uv, gap)));
+        }
         let opts = super::p5::DropPointOptions {
             guess_uv: guess,
             ..Default::default()

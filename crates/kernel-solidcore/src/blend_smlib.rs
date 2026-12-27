@@ -170,11 +170,48 @@ pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
 
 /// The edges `picks` select, in the body's edge order, as a blend resolves them, and per edge
-/// whether a pick passes it over (a seam or a smooth join: never a blend's edge), for a caller
-/// that selects edges to blend ([`crate::tangent_chain`]).
+/// whether a pick passes it over (a seam or a smooth join: never a blend's edge) where the picks
+/// needed that worked out, else empty.
 pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
     let picked = imp::resolve(body, picks)?;
-    Ok((picked.edges, picked.hidden))
+    Ok((picked.edges.clone(), picked.hidden.get().cloned().unwrap_or_default()))
+}
+
+/// Per edge of `body`, whether a pick passes it over: a seam or a smooth join.
+#[cfg(test)]
+pub(crate) fn passed_over(body: &Body) -> Result<Vec<bool>> {
+    imp::resolve(body, &[])?.hidden(body)
+}
+
+/// The edges `picks` select, each once, then the other edges of their tangent chain
+/// ([`crate::blend::chain_of`], whose angles are fixed), and how many the picks took. Walked once
+/// for the same picks on the same body, as those are resolved once ([`imp::resolve`]): it is
+/// kept with them, as indices alone. A walk that fails or is stopped is not kept, and stopped work
+/// and work on a budget of its own walk again, which then ends as it always has.
+pub(crate) fn chain_of_picks(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
+    let picked = imp::resolve(body, picks)?;
+    if let Some(kept) = picked.chain.get()
+        && !crate::blend::cancelled()
+        && solidcore_ops::fuel::current() == solidcore_ops::fuel::Fuel::Default
+    {
+        picked.note_asked();
+        return Ok(kept.clone());
+    }
+    let mut seeds: Vec<usize> = Vec::new();
+    for &e in &picked.edges {
+        if !seeds.contains(&e) {
+            seeds.push(e);
+        }
+    }
+    #[cfg(test)]
+    imp::WALKS.with(|n| n.set(n.get() + 1));
+    // Not walked under a lock: two threads that ask at once both walk, to the same chain.
+    let watch = solidcore_ops::session::proofs_watch();
+    let chain = crate::blend::chain_of_picked(body, &seeds, || picked.hidden(body))?;
+    if solidcore_ops::session::proofs_asked_since(watch) {
+        picked.asked.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Ok(picked.chain.get_or_init(|| (chain, seeds.len())).clone())
 }
 
 /// The edges within a pick's reach of a point ([`edges_near`]).
@@ -195,15 +232,13 @@ pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>>
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
     let picked = imp::resolve(body, picks)?;
-    Ok((picked.edges, picked.points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()))
+    Ok((picked.edges.clone(), picked.points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()))
 }
 
 /// Whether the edge a pick at `at` selects on `body` runs through `at`, within a millionth of
 /// the body's size: an edge picked by its middle on an earlier body is still there, where it was.
 pub(crate) fn edge_still_at(body: &Body, at: Vec3) -> bool {
-    let Ok(picked) = imp::resolve(body, &[at]) else { return false };
-    let tol = (body.size() * 1e-6).max(1e-6);
-    picked.edges.first().and_then(|&i| imp::exact_distance(body, i, at)).is_some_and(|d| d <= tol)
+    imp::resolve(body, &[at]).is_ok_and(|picked| imp::still_at(body, &picked, &[at]))
 }
 
 #[derive(Clone, Copy)]
@@ -217,14 +252,15 @@ enum Kind {
 
 mod imp {
     use solidcraft_geom::prelude::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap, VecDeque};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
     use solidcore_record::Vec3;
     use solidcraft_smlib::{Blend, Brep, ChamferSecond, Error as SmError, Turn};
 
     use super::Kind;
     use crate::blend_variable::RadiusSpline;
-    use crate::body::Body;
+    use crate::body::{Body, WeakBodyIdentity};
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
     use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
     use crate::{KernelError, Result, guard, record};
@@ -238,56 +274,264 @@ mod imp {
         body.size() * 0.05 + 1e-3
     }
 
-    /// The edges `picks` select: each one's index in the body's edge order and the point halfway
-    /// along it, on its curve ([`exact_middle`]), for SMLib to pick. A pick as near to a smooth
-    /// join (a seam where a face meets itself, or faces meeting tangentially: never a blend's
-    /// edge) as to a sharp edge, such as one at the vertex where a cylinder's seam meets its rim,
-    /// takes the sharp edge.
-    pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
-        if picks.iter().any(|p| !p.is_finite()) {
-            return Err(KernelError::Invalid("edge picks must be finite points".into()));
+    /// Picks resolved lately ([`resolve`]), kept with all that decides them.
+    struct Resolved {
+        body: WeakBodyIdentity,
+        size: u64,
+        /// "Certify geometry", and the faces built without it: how a smooth join is told reads both.
+        certified: bool,
+        unchecked: Vec<usize>,
+        picks: Vec<[u64; 3]>,
+        picked: Arc<Picked>,
+    }
+
+    static RESOLVED: Mutex<VecDeque<Resolved>> = Mutex::new(VecDeque::new());
+    /// Resolved picks kept at most, the oldest going first. Room for all in the tests, whose
+    /// threads share the list: one must not push out what another counts on.
+    const MOST_RESOLVED: usize = if cfg!(test) { 4096 } else { 16 };
+
+    #[cfg(test)]
+    thread_local! {
+        /// The picks this thread resolved afresh, for the tests.
+        pub(super) static AFRESH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The tangent chains this thread walked for picks ([`super::chain_of_picks`]), for the tests.
+        pub(super) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// [`resolve_afresh`], once for the same picks on the same body: the command, its feature, the
+    /// blend and its checks each ask, and so does every step of a dragged size. What it gives is
+    /// a pure function of what [`Resolved`] holds, matched to the bit. Only for a body whose mesh
+    /// is its own ([`Body::mesh_flagged_for_itself`]): a placed copy's comes from its original.
+    pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Arc<Picked>> {
+        if !body.mesh_flagged_for_itself() {
+            return resolve_afresh(body, picks).map(Arc::new);
         }
-        let chord = (body.size() * 2e-3).max(1e-3);
-        let tolerance = crate::MeshTolerance::chord(chord);
+        let size = body.size().to_bits();
+        let certified = solidcore_ops::session::certifies();
+        let bits: Vec<[u64; 3]> = picks.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect();
+        let recent = || RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
+        let same =
+            |r: &Resolved| r.size == size && r.certified == certified && r.picks == bits && r.body.matches(body) && r.unchecked == body.placing.fast;
+        let found = recent().iter().find(|&r| same(r)).map(|r| r.picked.clone());
+        if let Some(picked) = found {
+            picked.note_asked();
+            return Ok(picked);
+        }
+        let watch = solidcore_ops::session::proofs_watch();
+        let mut picked = resolve_afresh(body, picks)?;
+        *picked.asked.get_mut() = solidcore_ops::session::proofs_asked_since(watch);
+        let picked = Arc::new(picked);
+        // Stopped work can leave an edge's smoothness undecided.
+        if crate::blend::cancelled() {
+            return Ok(picked);
+        }
+        let mut kept = recent();
+        kept.retain(|r| r.body.is_alive());
+        if kept.len() >= MOST_RESOLVED {
+            kept.pop_front();
+        }
+        kept.push_back(Resolved {
+            body: body.weak_identity(),
+            size,
+            certified,
+            unchecked: body.unchecked_faces(),
+            picks: bits,
+            picked: picked.clone(),
+        });
+        Ok(picked)
+    }
+
+    /// `body`'s mesh for picks, and per edge whether a pick passes it over (a seam or a smooth join).
+    fn mesh_and_hidden(body: &Body) -> Result<(Arc<solidcraft_geom::Mesh>, Vec<bool>)> {
+        let tolerance = crate::MeshTolerance::chord(pick_chord(body));
         // A body another kernel holds and meshes: its edges are flagged as its kernel flags them,
         // and no record of it is made to measure them again.
         let held = body.held_mesh(&tolerance);
         let flagged = held.is_some() || body.mesh_flagged_for_itself();
         let mesh = match held {
-            Some(mesh) => mesh?,
-            None => body.mesh(&tolerance)?,
+            Some(mesh) => Arc::new(mesh?),
+            None => body.mesh_shared(&tolerance)?,
         };
         // A B-rep body's mesh comes with its edges flagged for this body ([`Body::flag_mesh_edges`]):
-        // the same seams and smooth joins, which measured every edge of the body again on each of
-        // the five resolves a fillet makes.
-        let (seams, smooth) = if flagged {
-            (mesh.seams.clone(), mesh.smooth_edges.clone())
-        } else {
-            (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0)
+        // the same seams and smooth joins, not measured again.
+        let measured = (!flagged).then(|| (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0));
+        let (seams, smooth) = measured.as_ref().map_or((&mesh.seams, &mesh.smooth_edges), |(seams, smooth)| (seams, smooth));
+        let hidden = (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
+        Ok((mesh, hidden))
+    }
+
+    /// The chord of the polylines picks are first measured to.
+    fn pick_chord(body: &Body) -> f64 {
+        (body.size() * 2e-3).max(1e-3)
+    }
+
+    /// A box that holds the curve edge `i` is measured on ([`edge_curve`]). `None` for a curve no such box is known of.
+    fn curve_box(e: &solidcore_record::brep::Edge) -> Option<LineBox> {
+        use solidcore_record::brep::Curve;
+        let conic = |frame: &solidcore_record::brep::Frame, [a, b]: [f64; 2]| {
+            let mut held = LineBox(frame.origin, frame.origin);
+            for (((lo, hi), x), y) in held.0.iter_mut().zip(held.1.iter_mut()).zip(frame.x_axis).zip(frame.y_axis) {
+                let out = (a * x * a * x + b * y * b * y).sqrt();
+                *lo -= out;
+                *hi += out;
+            }
+            held
         };
-        let hidden: Vec<bool> =
-            (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
+        let curve = e.parameters();
+        let held = match curve {
+            Curve::Circle { frame, radius } => conic(frame, [*radius, *radius]),
+            Curve::Ellipse { frame, radii } => conic(frame, *radii),
+            // (the hull of its control points, which holds it where every weight is positive)
+            Curve::RationalSpline { homogeneous, .. } if !homogeneous.iter().all(|h| h[3] > 0.0) => return None,
+            Curve::SurfaceIntersection { .. } => return None,
+            _ => {
+                let mut hull = solidcraft_geom::Aabb3::EMPTY;
+                crate::body::curve_hull(curve, e.interval, &mut hull);
+                LineBox([hull.min.x, hull.min.y, hull.min.z], [hull.max.x, hull.max.y, hull.max.z])
+            }
+        };
+        held.0.iter().zip(&held.1).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi).then_some(held)
+    }
+
+    /// [`resolve_afresh`] without a mesh: each pick's nearest edge by the curves alone, the
+    /// farther edges ruled out by boxes that hold theirs. `None` for the whole of it to be done with the
+    /// mesh: where an edge has no such box or no curve, where another edge is as near as the
+    /// nearest (which of them a pick takes depends on the edges it passes over), and where a pick
+    /// is near none.
+    fn nearest_on_curves(body: &Body, picks: &[Vec3]) -> Option<Picked> {
+        let (reach, tie) = (pick_tolerance(body), pick_tie(body));
+        let boxes: Vec<LineBox> = body.kernel_record().edges.iter().map(curve_box).collect::<Option<_>>()?;
+        let one = |p: &Vec3| -> Option<(usize, Vec3)> {
+            let far: Vec<f64> = boxes.iter().map(|b| b.distance(*p)).collect();
+            let (first, _) = far.iter().enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+            let mut best = (exact_distance(body, first, *p)?, first);
+            // The next nearest edge: no nearer than its curve, or its box where that is not measured.
+            let mut next = f64::INFINITY;
+            let within = best.0 + 2.0 * tie;
+            let mut near: Vec<(f64, usize)> = far.into_iter().enumerate().filter(|&(i, d)| i != first && d <= within).map(|(i, d)| (d, i)).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (d, i) in near {
+                if d > best.0 + 2.0 * tie {
+                    break;
+                }
+                let d = exact_distance(body, i, *p)?;
+                if d < best.0 {
+                    next = best.0;
+                    best = (d, i);
+                } else {
+                    next = next.min(d);
+                }
+            }
+            (best.0 <= reach && next > best.0 + 2.0 * tie).then_some(())?;
+            Some((best.1, exact_middle(body, best.1)?))
+        };
+        let found: Vec<(usize, Vec3)> = if picks.len() > 8 {
+            crate::par::map_on_threads(picks, 16, one).into_iter().map(Option::flatten).collect::<Option<_>>()?
+        } else {
+            picks.iter().map(one).collect::<Option<_>>()?
+        };
+        Some(Picked {
+            edges: found.iter().map(|(i, _)| *i).collect(),
+            points: found.iter().map(|(_, mid)| [mid.x, mid.y, mid.z]).collect(),
+            hidden: OnceLock::new(),
+            chain: OnceLock::new(),
+            asked: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Edges nearer a pick than this to its nearest are as near.
+    fn pick_tie(body: &Body) -> f64 {
+        (body.size() * 1e-6).max(1e-6)
+    }
+
+    /// The edges `picks` select: each one's index in the body's edge order and the point halfway
+    /// along it, on its curve ([`exact_middle`]), for SMLib to pick. A pick as near to a smooth
+    /// join (a seam where a face meets itself, or faces meeting tangentially: never a blend's
+    /// edge) as to a sharp edge, such as one at the vertex where a cylinder's seam meets its rim,
+    /// takes the sharp edge.
+    fn resolve_afresh(body: &Body, picks: &[Vec3]) -> Result<Picked> {
+        #[cfg(test)]
+        AFRESH.with(|n| n.set(n.get() + 1));
+        let _span = solidcraft_profile::span("kernel", "resolve_picks");
+        if picks.iter().any(|p| !p.is_finite()) {
+            return Err(KernelError::Invalid("edge picks must be finite points".into()));
+        }
+        if !picks.is_empty()
+            && body.mesh_flagged_for_itself()
+            && let Some(picked) = nearest_on_curves(body, picks)
+        {
+            return Ok(picked);
+        }
+        let chord = pick_chord(body);
+        let (mesh, hidden) = mesh_and_hidden(body)?;
         let reach = pick_tolerance(body);
-        let tie = (body.size() * 1e-6).max(1e-6);
-        let mut out = Picked { edges: Vec::with_capacity(picks.len()), points: Vec::with_capacity(picks.len()), hidden: Vec::new() };
+        let tie = pick_tie(body);
+        let mut out = Picked {
+            edges: Vec::with_capacity(picks.len()),
+            points: Vec::with_capacity(picks.len()),
+            hidden: OnceLock::new(),
+            chain: OnceLock::new(),
+            asked: std::sync::atomic::AtomicBool::new(false),
+        };
+        let boxes: Vec<LineBox> = if picks.is_empty() { Vec::new() } else { mesh.edges.iter().map(|line| LineBox::of(line)).collect() };
+        // How far a pick is from each edge's polyline, and from the nearest. A polyline is up to
+        // `chord` off its edge, which may be more than the edges are apart: those that close are
+        // measured on their curves. An edge whose box is clearly past those is left at an infinite
+        // distance, unless `all`.
+        let near_polylines = |p: Vec3, all: bool| {
+            let polyline = |i: usize| mesh.edges.get(i).map_or(f64::INFINITY, |line| along(line, p));
+            let far: Vec<f64> = boxes.iter().map(|b| b.distance(p)).collect();
+            let mut nearest = far.iter().enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b)).map_or(f64::INFINITY, |(i, _)| polyline(i));
+            let mut near = Vec::with_capacity(far.len());
+            for (i, far) in far.iter().enumerate() {
+                let d = if !all && *far > nearest + 2.1 * chord { f64::INFINITY } else { polyline(i) };
+                nearest = nearest.min(d);
+                near.push(d);
+            }
+            (near, nearest)
+        };
+        // The curves sampled so far: picks beside each other measure the same edges.
+        let mut sampled: HashMap<usize, Option<Vec<Vec3>>> = HashMap::new();
+        // Many picks: the curves they will measure are sampled beside each other first.
+        if picks.len() > 8 && body.held_body().is_none() {
+            let mut wanted: BTreeSet<usize> = BTreeSet::new();
+            for p in picks {
+                let (near, nearest) = near_polylines(*p, false);
+                wanted.extend(near.iter().enumerate().filter(|(_, d)| **d <= nearest + 2.0 * chord).map(|(i, _)| i));
+            }
+            let wanted: Vec<usize> = wanted.into_iter().take(MOST_SAMPLED).collect();
+            let lines = crate::par::map_on_threads(&wanted, 16, |&i| curve_points(body, i));
+            // (one whose thread failed is sampled in its turn)
+            sampled.extend(wanted.into_iter().zip(lines).filter_map(|(i, line)| Some((i, line?))));
+        }
         for p in picks {
-            // A polyline is up to `chord` off its edge, which may be more than the edges are
-            // apart: those that close are measured on their curves.
-            let polyline = |line: &[Vec3]| {
-                line.windows(2).filter_map(|w| if let [a, b] = w { Some(p.dist_to_segment(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
-            };
-            let near: Vec<f64> = mesh.edges.iter().map(|line| polyline(line)).collect();
-            let nearest = near.iter().copied().fold(f64::INFINITY, f64::min);
-            // The nearest edge, and the nearest that is no seam.
-            let (mut any, mut edge): (Option<(f64, usize)>, Option<(f64, usize)>) = (None, None);
-            for (i, d) in near.iter().copied().enumerate() {
-                let d = if d <= nearest + 2.0 * chord { exact_distance(body, i, *p).unwrap_or(d) } else { d };
-                let seam = hidden.get(i).copied().unwrap_or(false);
-                for (slot, take) in [(&mut any, true), (&mut edge, !seam)] {
-                    if take && slot.is_none_or(|(bd, _)| d < bd) {
-                        *slot = Some((d, i));
+            let mut measure = |all: bool| {
+                let (near, nearest) = near_polylines(*p, all);
+                // The nearest edge, and the nearest that is no seam.
+                let (mut any, mut edge): (Option<(f64, usize)>, Option<(f64, usize)>) = (None, None);
+                for (i, d) in near.iter().copied().enumerate() {
+                    let d = if d <= nearest + 2.0 * chord {
+                        if sampled.len() >= MOST_SAMPLED && !sampled.contains_key(&i) {
+                            sampled.clear();
+                        }
+                        let line = sampled.entry(i).or_insert_with(|| curve_points(body, i));
+                        line.as_ref().map_or(d, |line| along(line, *p))
+                    } else {
+                        d
+                    };
+                    let seam = hidden.get(i).copied().unwrap_or(false);
+                    for (slot, take) in [(&mut any, true), (&mut edge, !seam)] {
+                        if take && slot.is_none_or(|(bd, _)| d < bd) {
+                            *slot = Some((d, i));
+                        }
                     }
                 }
+                (any, edge, nearest + 2.0 * chord)
+            };
+            let (mut any, mut edge, reach_of_near) = measure(false);
+            // The edges left out are all farther than that, so neither the nearest nor as near.
+            if any.is_none_or(|(d, _)| d + tie > reach_of_near) {
+                (any, edge, _) = measure(true);
             }
             let chosen = match (any, edge) {
                 (Some((d, _)), Some(e)) if e.0 <= d + tie => Some(e),
@@ -300,17 +544,17 @@ mod imp {
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
-        out.hidden = hidden;
+        out.hidden = OnceLock::from(hidden);
         Ok(out)
     }
 
     /// [`super::edges_near`].
     pub(super) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<super::EdgesNear>> {
-        let hidden = resolve(body, &[])?.hidden;
+        let passed_over = resolve(body, &[])?.hidden(body)?;
         let reach = pick_tolerance(body);
         let near = |p: &Vec3| {
             let mut found = super::EdgesNear::default();
-            for (i, &hidden) in hidden.iter().enumerate() {
+            for (i, &hidden) in passed_over.iter().enumerate() {
                 if exact_distance(body, i, *p).is_some_and(|d| d <= reach) {
                     if hidden { found.hidden.push(i) } else { found.sharp.push(i) }
                 }
@@ -320,20 +564,55 @@ mod imp {
         Ok(points.iter().map(near).collect())
     }
 
+    /// Whether each edge `picked` at the points `at` runs through its point
+    /// ([`super::edge_still_at`]).
+    pub(super) fn still_at(body: &Body, picked: &Picked, at: &[Vec3]) -> bool {
+        let tol = (body.size() * 1e-6).max(1e-6);
+        picked.edges.iter().zip(at).all(|(&i, p)| exact_distance(body, i, *p).is_some_and(|d| d <= tol))
+    }
+
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
     /// curve to sample.
     pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
+        curve_points(body, i).map(|line| along(&line, p))
+    }
+
+    /// Points along edge `i` on its curve, close enough together to measure to; `None` for an
+    /// edge with no curve to sample.
+    fn curve_points(body: &Body, i: usize) -> Option<Vec<Vec3>> {
         const SAMPLES: usize = 512;
         let (eval, [t0, t1]) = edge_curve(body, i)?;
-        let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
-        let mut best = f64::INFINITY;
-        let mut last = at(0)?;
-        for k in 1..=SAMPLES {
-            let next = at(k)?;
-            best = best.min(p.dist_to_segment(last, next));
-            last = next;
+        (0..=SAMPLES).map(|k| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64)).collect()
+    }
+
+    /// How far `p` is from the polyline `line`; infinite for one with no segment.
+    fn along(line: &[Vec3], p: Vec3) -> f64 {
+        line.windows(2).filter_map(|w| if let [a, b] = w { Some(p.dist_to_segment(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
+    }
+
+    /// The most edges whose points [`resolve_afresh`] keeps at once, some 12 kB each.
+    const MOST_SAMPLED: usize = 2048;
+
+    /// The box of a polyline's points, least and greatest coordinates.
+    struct LineBox([f64; 3], [f64; 3]);
+
+    impl LineBox {
+        fn of(line: &[Vec3]) -> Self {
+            let mut b = Self([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for p in line {
+                for ((lo, hi), x) in b.0.iter_mut().zip(b.1.iter_mut()).zip([p.x, p.y, p.z]) {
+                    *lo = lo.min(x);
+                    *hi = hi.max(x);
+                }
+            }
+            b
         }
-        Some(best)
+
+        /// How far `p` is from the box: no point of the polyline is nearer. Infinite for no points.
+        fn distance(&self, p: Vec3) -> f64 {
+            let off = self.0.iter().zip(&self.1).zip([p.x, p.y, p.z]).map(|((lo, hi), x)| (lo - x).max(x - hi).max(0.0));
+            off.map(|d| d * d).sum::<f64>().sqrt()
+        }
     }
 
     /// The point of edge `i` halfway through its parameter interval, on its curve: the point
@@ -380,8 +659,33 @@ mod imp {
         pub(super) edges: Vec<usize>,
         /// A point halfway along each, on its curve ([`exact_middle`]).
         pub(super) points: Vec<[f64; 3]>,
-        /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?
-        pub(super) hidden: Vec<bool>,
+        /// Per edge of the body: does a pick pass it over (a seam or a smooth join)? Once it is
+        /// asked for ([`Picked::hidden`]).
+        pub(super) hidden: OnceLock<Vec<bool>>,
+        /// The picks' tangent chain, once one is walked ([`super::chain_of_picks`]).
+        pub(super) chain: OnceLock<(Vec<usize>, usize)>,
+        /// Whether the picks or their chain asked for "Certify geometry": who takes them kept asks
+        /// for it too ([`solidcore_ops::session::proofs_asked_since`]).
+        pub(super) asked: std::sync::atomic::AtomicBool,
+    }
+
+    impl Picked {
+        /// Per edge of `body`, the body of the picks: does a pick pass it over (a seam or a smooth
+        /// join)? Meshes the body where the picks did not need it.
+        pub(super) fn hidden(&self, body: &Body) -> Result<Vec<bool>> {
+            if let Some(kept) = self.hidden.get() {
+                return Ok(kept.clone());
+            }
+            let (_, hidden) = mesh_and_hidden(body)?;
+            Ok(self.hidden.get_or_init(|| hidden).clone())
+        }
+
+        /// Notes that a step depends on "Certify geometry" where these picks, kept, did.
+        pub(super) fn note_asked(&self) {
+            if self.asked.load(std::sync::atomic::Ordering::Acquire) {
+                solidcore_ops::session::note_proofs_asked();
+            }
+        }
     }
 
     fn sizes_ok(what: &str, sizes: &[f64]) -> Result<()> {
@@ -451,7 +755,7 @@ mod imp {
             }
             out => out,
         };
-        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, || picked.hidden(body)))
     }
 
     /// The blend of picks where two run on into each other past a step
@@ -469,10 +773,10 @@ mod imp {
         let groups = crate::blend::run_on_groups(body, &picked.edges)?;
         let built = in_turns(body, picked, groups, |b, group, at| {
             // each edge is picked by its middle, which the turn before must have left on it
-            if !at.iter().all(|p| super::edge_still_at(b, *p)) {
+            let Some(now) = resolve(b, at).ok().filter(|now| still_at(b, now, at)) else {
                 return Err(KernelError::Invalid(format!("an earlier turn of the {what} took an edge picked for a later one")));
-            }
-            blend_at_once(b, what, kind, &resolve(b, at)?, &sizes_of(group), square_walls)
+            };
+            blend_at_once(b, what, kind, &now, &sizes_of(group), square_walls)
         });
         match built {
             Err(e) if crate::blend::cancelled() || matches!(e, KernelError::TooLarge(_)) => Err(e),
@@ -654,7 +958,7 @@ mod imp {
             .map(|r| (r, ()))
         })
         .map(|(out, (), _)| out)
-        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, || picked.hidden(body)))
     }
 
     /// [`super::least_setback`]: the set-back blend asked with a setback of a thousandth of the
@@ -671,10 +975,9 @@ mod imp {
         let distances = [radius * 1e-3];
         let (sb, order) = smlib_operand_ordered(body)?;
         let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
-        let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
         let made = match edge_ids {
-            Some(edge_ids) => tagged.blend_setback_edges(Blend::Round, &edge_ids, &sizes, &corners, &distances, tol),
-            None => tagged.blend_setback(Blend::Round, &picked.points, &sizes, &corners, &distances, tol),
+            Some(edge_ids) => sb.blend_setback_edges(Blend::Round, &edge_ids, &sizes, &corners, &distances, tol),
+            None => sb.blend_setback(Blend::Round, &picked.points, &sizes, &corners, &distances, tol),
         };
         Ok(match made {
             Err(SmError::SetbackTooShort { rails_cross, .. }) => rails_cross,
@@ -702,7 +1005,7 @@ mod imp {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
         })
-        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))?;
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, || picked.hidden(body)))?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
         let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
@@ -783,7 +1086,7 @@ mod imp {
             (Some(edge_ids), each) => b.chamfer_sides_firsts_edges(edge_ids, d1, second, each),
             (None, each) => b.chamfer_sides_firsts(&picked.points, tol, d1, second, each),
         })
-        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, || picked.hidden(body)))
     }
 
     pub(super) fn end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
@@ -813,7 +1116,7 @@ mod imp {
             Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
-        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, || picked.hidden(body)))
     }
 
     pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -911,14 +1214,27 @@ mod imp {
                 _ => &[],
             };
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
-            let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             // The body's own SMLib form passed its whole check (its feature's end check, kept with
             // its record), or is valid by construction (a straight prism over a region proven
             // simple, whose step skipped the check): the blend takes it as checked rather than
             // checking it again. Only a pass is told, and only of the form the check was of (not a
             // shaft's copy).
             let checked = own_form && (crate::validation::known_now(body).is_some_and(|c| c.is_valid()) || crate::validation::constructed_now(body));
-            let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
+            // A failure is told too, of a run that proves nothing: made again, the check of an
+            // imported body that fails it cost each blend as much as the blend, and asked for the
+            // rigor, so that a refusal that never came to a result was built a second time. (A
+            // certified run checks for itself: the check known may be a fast run's.)
+            let fails = own_form && !solidcore_ops::session::certifies() && crate::validation::known_now(body).is_some_and(|c| !c.is_valid());
+            let blended = sb.blending_tagged(0, |b| {
+                let edge_ids = edge_ids.as_deref();
+                if checked {
+                    b.with_input_checked(|| op(b, edge_ids))
+                } else if fails {
+                    b.with_input_failing(|| op(b, edge_ids))
+                } else {
+                    op(b, edge_ids)
+                }
+            });
             let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
@@ -1044,6 +1360,15 @@ mod imp {
             }))?;
             let step = crate::validation::step();
             let (out, result_order) = body_from_smlib_ordered(&r)?;
+            // The form and the check the blend's judge made of this very record, its unchecked faces
+            // the same, are the ones this body would get: neither is made again.
+            if out.held_body().is_none()
+                && let Some((form, unchecked, check)) = Brep::judged(out.record())
+                && unchecked == out.placing.fast
+            {
+                out.smlib.keep(form, out.smlib.releases());
+                crate::validation::know(&out, |k| k.check = Some(check));
+            }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
                     Ok(mut h) => {
@@ -1063,8 +1388,9 @@ mod imp {
             // Checked here when the evaluation's validation mode checks each step
             // (`crate::validation`), on the decoded record every later operation imports (#22138),
             // with its history: what the blend carried over untouched may keep the warnings its
-            // input came with (solidcore#3653).
+            // input came with (solidcore#3653). The judge's pass is this check where it is the same one.
             if step == crate::validation::Step::Check
+                && !crate::validation::passed_as_decoded(&out)
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
                 // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
@@ -1279,6 +1605,122 @@ mod tests {
             let beside = imp::resolve(&b, &[Vec3::new(pick.x, 22.5, 0.0)]).unwrap();
             assert!(beside.points[0][2].abs() < 1e-9, "the straight edge under it: took the edge through {:?}", beside.points[0]);
         }
+    }
+
+    /// Many picks at once take the edges measuring every edge gives: along each edge of a cube with
+    /// a round hole, beside it, and at its corners.
+    #[test]
+    fn picks_together_take_the_edges_that_measuring_all_of_them_gives() {
+        let pin = crate::cylinder(Vec3::new(10.0, 10.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 22.0).unwrap();
+        let b = crate::boolean(&cube(), &pin, crate::BoolOp::Cut).unwrap().unwrap();
+        let steps = [0.0, 0.3, 7.0, 10.0, 14.0, 20.0];
+        let mut picks = Vec::new();
+        for x in steps {
+            for y in steps {
+                picks.extend([0.0, 0.2, 20.0].map(|z| Vec3::new(x, y, z)));
+            }
+        }
+        let hidden = passed_over(&b).unwrap();
+        let brute = |p: &Vec3| {
+            let far = |i: usize| imp::exact_distance(&b, i, *p).unwrap();
+            let least =
+                |seams: bool| (0..hidden.len()).filter(|&i| seams || !hidden[i]).map(|i| (far(i), i)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            let (any, edge) = (least(true), least(false));
+            if edge.0 <= any.0 + b.size() * 1e-6 { edge } else { any }
+        };
+        picks.retain(|p| brute(p).0 <= b.size() * 0.05);
+        assert!(picks.len() > 20);
+        let picked = imp::resolve(&b, &picks).unwrap();
+        for (p, &i) in picks.iter().zip(&picked.edges) {
+            assert_eq!(i, brute(p).1, "{p:?}");
+            // (alone, a pick clear of the other edges is not measured with the mesh)
+            assert_eq!(imp::resolve(&b, &[*p]).unwrap().edges, [i], "{p:?} alone");
+        }
+        let beside = imp::resolve(&b, &[Vec3::new(7.0, 0.0, 20.2)]).unwrap();
+        assert!(beside.hidden.get().is_none(), "a pick beside one edge asks for no mesh");
+    }
+
+    /// The same picks on the same body are resolved once, a clone being the same body, and what
+    /// is kept is what resolving afresh gives; other picks, another body and split lines of its own
+    /// are resolved for themselves, and a pick near no edge is refused each time.
+    #[test]
+    fn the_same_picks_on_the_same_body_are_resolved_once() {
+        let afresh = |f: &dyn Fn()| {
+            let before = imp::AFRESH.with(std::cell::Cell::get);
+            f();
+            imp::AFRESH.with(std::cell::Cell::get) - before
+        };
+        let b = cube();
+        let picks = [Vec3::new(20.0, 20.0, 10.0), Vec3::new(10.0, 0.0, 20.0)];
+        let whole = |b: &Body, picks: &[Vec3]| {
+            let p = imp::resolve(b, picks).unwrap();
+            (p.edges.clone(), p.points.clone(), p.hidden(b).unwrap())
+        };
+        assert_eq!(afresh(&|| drop(whole(&b, &picks))), 1);
+        assert_eq!(afresh(&|| drop((whole(&b.clone(), &picks), picked_edges(&b, &picks).unwrap()))), 0);
+        assert_eq!(whole(&b, &picks), whole(&cube(), &picks));
+        assert_eq!(afresh(&|| drop(whole(&b, &picks[..1]))), 1, "other picks");
+        let split = b.clone().with_split_lines(Some(std::sync::Arc::new(vec![vec![picks[0], Vec3::new(20.0, 20.0, 20.0)]])));
+        assert_eq!(afresh(&|| drop(whole(&split, &picks))), 1, "split lines of its own");
+        let far = Vec3::new(60.0, 60.0, 60.0);
+        assert_eq!(afresh(&|| assert!((0..2).all(|_| imp::resolve(&b, &[far]).is_err()))), 2, "a refusal is not kept");
+    }
+
+    /// The tangent chains walked for picks on this thread while `f` runs.
+    fn walks(f: impl FnOnce()) -> usize {
+        let before = imp::WALKS.with(std::cell::Cell::get);
+        f();
+        imp::WALKS.with(std::cell::Cell::get) - before
+    }
+
+    /// A 20 mm cube with one upright edge rounded 5, and a pick on a top edge that runs on
+    /// tangentially round it: two straight edges and the arc between them.
+    fn chained_cube() -> (Body, [Vec3; 1]) {
+        (crate::blend::fillet(&cube(), &[Vec3::new(20.0, 20.0, 10.0)], 5.0).unwrap(), [Vec3::new(8.0, 20.0, 20.0)])
+    }
+
+    /// Two steps of a dragged radius on one body walk its picks' tangent chain once, and a body
+    /// whose kernel forms were let go does not make one again for it.
+    #[test]
+    fn two_steps_on_the_same_body_walk_its_tangent_chain_once() {
+        let (b, picks) = chained_cube();
+        let step = |radius: f64| {
+            let edges = crate::blend::tangent_chain(&b, &picks).unwrap();
+            assert_eq!(edges.len(), 3);
+            measure(&crate::blend::fillet(&b, &edges, radius).unwrap()).unwrap().volume
+        };
+        let mut volumes = Vec::new();
+        assert_eq!(walks(|| volumes.extend([step(1.0), step(1.5)])), 1);
+        assert!(volumes[1] < volumes[0], "{volumes:?}");
+        b.release_kernel_form();
+        assert_eq!(walks(|| assert_eq!(crate::blend::tangent_chain_edges(&b, &picks).unwrap().len(), 3)), 0);
+        assert!(!b.ops_settled(), "the kept chain made the kernel's form again");
+    }
+
+    /// Other picks, another body of the same shape and split lines of its own are walked for
+    /// themselves; a pick near no edge has no chain to keep; and a kept chain holds no body.
+    #[test]
+    fn a_kept_tangent_chain_is_for_its_own_body_and_picks() {
+        let chain = |b: &Body, picks: &[Vec3]| crate::blend::tangent_chain_edges(b, picks).unwrap();
+        let (b, picks) = chained_cube();
+        let mut kept = Vec::new();
+        assert_eq!(walks(|| kept = chain(&b, &picks)), 1);
+        let upright = [Vec3::new(0.0, 0.0, 10.0)];
+        assert_eq!(walks(|| assert_eq!(chain(&b, &upright).len(), 1)), 1, "other picks");
+        let (again, _) = chained_cube();
+        assert_eq!(walks(|| assert_eq!(chain(&again, &picks), kept)), 1, "another body");
+        let split = b.clone().with_split_lines(Some(std::sync::Arc::new(vec![vec![picks[0], Vec3::new(8.0, 0.0, 20.0)]])));
+        assert_eq!(walks(|| drop(chain(&split, &picks))), 1, "split lines of its own");
+        let fast = || crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || drop(chain(&b, &picks)));
+        assert_eq!(walks(fast), 1, "another rigor");
+        assert_eq!(walks(|| assert_eq!(chain(&b, &picks), kept)), 0, "its own is still kept");
+        assert_eq!(walks(|| assert!(crate::blend::tangent_chain_edges(&b, &[Vec3::new(60.0, 60.0, 60.0)]).is_err())), 0);
+
+        let lone = cube();
+        let id = lone.weak_identity();
+        drop(chain(&lone, &upright));
+        drop(lone);
+        assert!(!id.is_alive(), "a kept chain keeps its body");
     }
 
     #[test]

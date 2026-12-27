@@ -9965,6 +9965,12 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "refitted patch boundary: {report}");
+    // Its edges, 2.2e-5 mm off the patch, are blended to a tolerance inside the check's limit.
+    let edges: Vec<usize> = (0..s.brep.edges.len()).collect();
+    let sizes = vec![0.4; edges.len()];
+    solidcore_ops::blend(&body, solidcore_ops::Blend::Round, &edges, &sizes, &[], solidcore_ops::Corners::Filled).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "rounded: {report}");
 }
 
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.

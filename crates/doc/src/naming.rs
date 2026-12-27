@@ -1310,17 +1310,14 @@ fn number_pieces_by(names: &mut [String], centre: impl Fn(usize) -> Vec3, mark: 
     }
 }
 
+/// The mean of an edge's points.
+fn centre_of(ps: &[Vec3]) -> Vec3 {
+    ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)
+}
+
 /// Edges sharing a name: number them along the longest axis of their spread.
 fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
-    number_pieces_by(
-        names,
-        |j| {
-            let ps = pts.get(j).map(Vec::as_slice).unwrap_or(&[]);
-            ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)
-        },
-        mark,
-        false,
-    );
+    number_pieces_by(names, |j| centre_of(pts.get(j).map(Vec::as_slice).unwrap_or(&[])), mark, false);
 }
 
 /// The items of `cs` (index, centre) ordered along the longest axis of their centres' spread,
@@ -1615,6 +1612,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 
 /// Names of a body's edges from its faces' names `faces`.
 pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+    let _span = solidcraft_profile::span("doc", "edge_names");
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();
@@ -1628,10 +1626,12 @@ pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
         number_pieces(&mut names, &m.edges, '~');
         return names;
     }
-    let edges = b.body.edge_faces_and_points();
-    let mut names: Vec<String> = edges.iter().map(|(fs, _)| name(fs)).collect();
-    let pts: Vec<Vec<Vec3>> = edges.into_iter().map(|(_, p)| p).collect();
-    number_pieces(&mut names, &pts, '~');
+    let topology = b.body.topology();
+    let faces_of = |e: usize| -> Vec<u32> { topology.edge_faces(e).into_iter().filter_map(|f| u32::try_from(f).ok()).collect() };
+    let mut names: Vec<String> = (0..topology.edge_count()).map(|e| name(&faces_of(e))).collect();
+    // Only edges that share a name are sampled, as [`kernel::Body::edge_faces_and_points`] samples them.
+    let chord = (b.body.size() * 1e-3).max(1e-4);
+    number_pieces_by(&mut names, |e| centre_of(&b.body.edge_polyline(e, chord).ok().flatten().unwrap_or_default()), '~', false);
     names
 }
 

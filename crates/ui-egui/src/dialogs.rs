@@ -7405,6 +7405,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             } else if let Some(message) = &msg {
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
+            // The refusal stands and OK is free: only the size that fits is still to come.
+            if app.preview.sizing() {
+                fields.push(Field::content("finding_size", Content::Note(tr!("ui.blend_finding_size"))));
+            }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
                 fields.push(

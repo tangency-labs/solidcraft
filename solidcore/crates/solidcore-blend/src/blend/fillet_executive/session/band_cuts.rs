@@ -28,8 +28,8 @@
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use crate::blend::fillet_executive::session::ball_regular::{
-    ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
-    SectionSymmetry, SymmetryDomains,
+    ball_law, ball_section_at, ball_section_from, is_rotationally_invariant, rolls_a_ball,
+    section_symmetry, set_ball_radius, SectionSymmetry, StationSections, SymmetryDomains,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
@@ -54,13 +54,17 @@ use crate::math::det;
 use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::BrepQuery;
+use crate::query::distance_bound::FaceHull;
 use crate::surface::plane::p1::Plane;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{face, vertex, Brep, EdgeuseId, FaceId, VertexId};
+use solidcore_kernel::{count_apart, work_out_beside, works_alone, Beside};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 const OP: &str = "blend::fillet_executive::session::band_cuts";
 
@@ -97,6 +101,10 @@ fn filleted_edge_curve(target: &Brep, edge: crate::topology::EdgeId) -> Result<C
 
 /// `lSteps`: the sections along the edge.
 const STEPS: usize = 32;
+
+/// How far from its edge a blend's faces are looked for at once ([`BandCutCache::look_near`]), in
+/// its ball's radii. Of cost only: a section reaching farther asks every face.
+const NEAR_REACH: f64 = 4.0;
 
 /// `lBisections`: the bisection steps on the ball's radius.
 const BISECTIONS: usize = 40;
@@ -135,29 +143,81 @@ struct CachedFace {
     surface: Surface,
     domain: Extent2d,
     bbox: Option<Extent3d>,
+    /// A box that certainly holds the face, `None` where none is known: `bbox` where the face's
+    /// edges bound its surface ([`face_box_holds_surface`]), else the box of the control points
+    /// of the surface over its whole domain (a spline's bulge may leave the box by its edges).
+    holds: Option<Extent3d>,
+    /// The face's UV box.
+    uv_box: Extent2d,
+    /// The face's surface in pieces, made when first asked for; `None` where it has none.
+    hull: OnceCell<Option<FaceHull>>,
 }
 
 impl CachedFace {
-    /// Whether the segment between two points stays off this face by more than `clear`: outside
-    /// its box, or on one side of its plane. `false` where neither is proved.
-    fn is_clear_of(&self, segment: [Point3; 2], clear: f64) -> bool {
-        let [p, q] = segment;
-        // a spline's box is by its edges, which a bulge between them may leave
-        if face_box_holds_surface(&self.surface)
-            && self
-                .bbox
-                .as_ref()
-                .is_some_and(|bx| bx.are_disjoint(&Extent3d::from_points(p, q), clear))
-        {
-            return true;
-        }
-        let SurfaceKind::Plane(plane) = self.surface.kind() else {
-            return false;
+    /// Whether the hull of `points` (a segment's two, a triangle's three) stays off this face by
+    /// more than `clear`: outside a box that holds it, on one side of its plane, inside or
+    /// outside its cylinder, or off its surface's pieces ([`FaceHull::is_clear_of`]). `false`
+    /// where none is proved.
+    ///
+    /// # Errors
+    /// A cancellation.
+    fn is_clear_of(&self, k: &Kernel, points: &[Point3], clear: f64) -> Result<bool> {
+        let Some(&first) = points.first() else {
+            return Ok(false);
         };
-        let (at, normal, _) = plane.is_planar();
-        let (dp, dq) = ((p - at).dot(normal), (q - at).dot(normal));
-        (dp > clear && dq > clear) || (dp < -clear && dq < -clear)
+        let mut bbox = Extent3d::from_points(first, first);
+        for &p in points {
+            bbox.add_point(p);
+        }
+        if self
+            .holds
+            .as_ref()
+            .is_some_and(|bx| bx.are_disjoint(&bbox, clear))
+        {
+            return Ok(true);
+        }
+        if let SurfaceKind::Plane(plane) = self.surface.kind() {
+            let (at, normal, _) = plane.is_planar();
+            let off = |p: &Point3| (*p - at).dot(normal);
+            return Ok(
+                points.iter().all(|p| off(p) > clear) || points.iter().all(|p| off(p) < -clear)
+            );
+        }
+        if let (SurfaceKind::Cone(cone), &[p, q]) = (self.surface.kind(), points) {
+            if face_box_holds_surface(&self.surface) && cone.segment_misses_by(p, q, clear) {
+                return Ok(true);
+            }
+        }
+        let hull = if let Some(hull) = self.hull.get() {
+            hull
+        } else {
+            let made = proof(FaceHull::of(k, &self.surface, &self.uv_box))?.flatten();
+            self.hull.get_or_init(|| made)
+        };
+        let Some(hull) = hull else {
+            return Ok(false);
+        };
+        Ok(proof(hull.is_clear_of(points, clear))?.unwrap_or(false))
     }
+}
+
+/// What a proof found, `None` where it failed: what it was to prove is then asked another way.
+///
+/// # Errors
+/// A cancellation.
+fn proof<T>(made: Result<T>) -> Result<Option<T>> {
+    match made {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A section's middle and its ball's centre.
+#[derive(Debug, Clone, Copy)]
+struct SectionMiddle {
+    middle: Point3,
+    centre: Point3,
 }
 
 /// Precomputed target-body topology, bounding boxes, and [`BrepQuery`] (with its kept
@@ -170,12 +230,64 @@ pub(crate) struct BandCutCache {
     /// Whether some edge has no curve or some face no surface: those are not in `edges`
     /// or `faces`, so nothing about the band is known in closed form ([`Band::events`]).
     unseen: bool,
+    /// Twice the part's largest edge tolerance: two faces may lie that tolerance apart along
+    /// their edge, so a way is told from one through the gap only where it is clear by more.
+    gap: f64,
     query: BrepQuery<'static>,
     /// The sections [`keeps`] found at a solver's own radius (#21435): the cut check and the
     /// break-through check judge the same stations, and a section solved from the same inputs
     /// is the same section.
     sections: BTreeMap<SectionInputs, Option<(TsectPnt, [Point3; 3])>>,
+    /// The sections' middles found in the part's material: the next one is in the same material
+    /// where no face comes between it and one of them ([`middle_in_material`]).
+    material: RefCell<Vec<SectionMiddle>>,
+    /// The faces near the blended edge being judged ([`Self::look_near`]).
+    near: RefCell<Option<NearFaces>>,
+    /// Whether a section's middle had to be classified, and whether [`Self::middles_ahead`] ran.
+    classified: Cell<bool>,
+    looked_ahead: bool,
+    /// Middles classified ahead of their turn ([`Self::middles_ahead`]), by their bits, each
+    /// until it is asked for: [`ray_finds_material`]'s answers, and [`on_or_in_material`]'s
+    /// where the ray found none.
+    rays: RefCell<BTreeMap<[u64; 3], Beside<Option<bool>>>>,
+    fulls: RefCell<BTreeMap<[u64; 3], Beside<bool>>>,
+    /// The concave rounds of the blend that count as material ([`ConcaveFill`]), once found.
+    pub(crate) fills: Option<Vec<ConcaveFill>>,
 }
+
+/// The faces of the part not proved to lie farther than `clear` from the box `within`, by their
+/// places in [`BandCutCache::faces`]: every other face is clear by that much of a segment in it
+/// ([`CachedFace::is_clear_of`]), as the box that holds that face is then clear of the segment's.
+#[derive(Debug)]
+struct NearFaces {
+    within: Extent3d,
+    clear: f64,
+    faces: Vec<usize>,
+}
+
+impl NearFaces {
+    /// Whether `p` lies in the box (`false` for one that is no number).
+    fn holds(&self, p: Point3) -> bool {
+        let (lo, hi) = (self.within.min(), self.within.max());
+        lo.x <= p.x && p.x <= hi.x && lo.y <= p.y && p.y <= hi.y && lo.z <= p.z && p.z <= hi.z
+    }
+}
+
+/// The most copies of the part one [`BandCutCache::middles_ahead`] classifies on, a constant so
+/// that they do not depend on the machine, and the fewest middles worth a copy.
+const MOST_SHARES: usize = 8;
+const SHARE_FROM: usize = 8;
+
+/// The most edges of the part a copy may have for each middle classified on it, as a copy takes
+/// longer the larger the part.
+const EDGES_A_MIDDLE: usize = 25;
+
+fn bits_of(p: Point3) -> [u64; 3] {
+    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+}
+
+/// One middle as a worker classified it.
+type MiddleAhead = (Point3, Beside<Option<bool>>, Option<Beside<bool>>);
 
 /// What a section at a solver's own radius is solved from: the solver's edge use and its two
 /// offset surfaces (their keys: a rolled rail's new surface has a new one), the edge's `t`,
@@ -190,9 +302,12 @@ type SectionInputs = (
 
 impl BandCutCache {
     fn new(k: &Kernel, body: &mut Brep) -> Result<Self> {
+        crate::profile::profile_scope!(k, "blend::band_cuts::boxes_of_the_part");
         let mut edges = Vec::new();
         let mut unseen = false;
+        let mut gap = 0.0_f64;
         for e in crate::topology::brep::p1::edges(body, None)? {
+            gap = gap.max(2.0 * edge::tolerance(body, e)?);
             let Some(curve) = edge::evaluation_curve(body, e)? else {
                 unseen = true;
                 continue;
@@ -228,11 +343,23 @@ impl BandCutCache {
             let surface = surface.clone_for_evaluation()?;
             let domain = surface.natural_uv_domain_with_nurb(k)?;
             let bbox = crate::query::face::p1::calculate_bounding_box(k, &mut *body, f, false).ok();
+            let holds = if face_box_holds_surface(&surface) {
+                bbox
+            } else {
+                match surface.certified_bounding_box(k, &domain) {
+                    Ok(holds) => holds,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => None,
+                }
+            };
             faces.push(CachedFace {
                 id: f,
                 surface,
                 domain,
                 bbox,
+                holds,
+                uv_box: body.face(f)?.uv_domain,
+                hull: OnceCell::new(),
             });
         }
         let query = BrepQuery::of_brep(body);
@@ -240,10 +367,283 @@ impl BandCutCache {
             edges,
             faces,
             unseen,
+            gap,
             query,
             sections: BTreeMap::new(),
+            material: RefCell::new(Vec::new()),
+            near: RefCell::new(None),
+            classified: Cell::new(false),
+            looked_ahead: false,
+            rays: RefCell::new(BTreeMap::new()),
+            fulls: RefCell::new(BTreeMap::new()),
+            fills: None,
         })
     }
+
+    /// Finds the faces near `curve` over `ivl`, within `reach` of its box, once for all the
+    /// segments [`Self::all_clear_of`] is asked of there: each asked every face of the part.
+    fn look_near(&self, k: &Kernel, curve: &Curve, ivl: &Extent1d, reach: f64, clear: f64) {
+        let request = BoundingBoxRequest {
+            normal: true,
+            pseudo: false,
+            polar: false,
+        };
+        let clear = clear.max(self.gap);
+        let bbox = curve.calculate_bounding_box(k, ivl, request, false);
+        let near = bbox.ok().and_then(|b| b.normal).map(|mut within| {
+            within.expand_absolute(reach);
+            let far = |f: &CachedFace| {
+                f.holds
+                    .as_ref()
+                    .is_some_and(|bx| bx.are_disjoint(&within, clear))
+            };
+            let faces = self.faces.iter().enumerate();
+            let faces = faces.filter(|(_, f)| !far(f)).map(|(i, _)| i).collect();
+            NearFaces {
+                within,
+                clear,
+                faces,
+            }
+        });
+        *self.near.borrow_mut() = near;
+    }
+
+    /// Whether every face of the part is clear of `segment` ([`CachedFace::is_clear_of`]), and by
+    /// more than the gaps between them.
+    ///
+    /// # Errors
+    /// A cancellation.
+    fn all_clear_of(&self, k: &Kernel, segment: [Point3; 2], clear: f64) -> Result<bool> {
+        let clear = clear.max(self.gap);
+        let near = self.near.borrow();
+        let near = near
+            .as_ref()
+            .filter(|n| n.clear == clear && segment.iter().all(|&p| n.holds(p)));
+        let faces: Vec<&CachedFace> = match near {
+            Some(near) => {
+                let faces = near.faces.iter().filter_map(|&i| self.faces.get(i));
+                faces.collect()
+            }
+            None => self.faces.iter().collect(),
+        };
+        for face in faces {
+            if !face.is_clear_of(k, &segment, clear)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether no face comes between two sections' middles: on the segment between them, or on
+    /// the way by their balls' centres, which lie deeper, so that way stays off a face that the
+    /// edge bends round where the segment cuts across it.
+    ///
+    /// # Errors
+    /// A cancellation.
+    fn joins(
+        &self,
+        k: &Kernel,
+        from: &SectionMiddle,
+        to: &SectionMiddle,
+        clear: f64,
+    ) -> Result<bool> {
+        Ok(self.all_clear_of(k, [from.middle, to.middle], clear)?
+            || (self.all_clear_of(k, [to.middle, to.centre], clear)?
+                && self.all_clear_of(k, [to.centre, from.centre], clear)?
+                && self.all_clear_of(k, [from.centre, from.middle], clear)?))
+    }
+
+    /// Whether `to` is joined to a middle known in the material: the last one, or the nearest.
+    ///
+    /// # Errors
+    /// A cancellation.
+    fn joins_known(&self, k: &Kernel, to: &SectionMiddle, clear: f64) -> Result<bool> {
+        let known = self.material.borrow();
+        let Some(last) = known.last() else {
+            return Ok(false);
+        };
+        if self.joins(k, last, to, clear)? {
+            return Ok(true);
+        }
+        let far = |m: &SectionMiddle| m.middle.distance(to.middle);
+        let nearest = known.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+        match nearest {
+            Some(near) if far(near) < far(last) => {
+                self.all_clear_of(k, [near.middle, to.middle], clear)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether [`Self::middles_ahead`] is worth running: a middle was classified, and it has not
+    /// run yet.
+    pub(crate) fn looks_ahead(&self) -> bool {
+        self.classified.get() && !self.looked_ahead
+    }
+
+    /// Classifies the middles of `solvers`' sections that their checks will ask for beside each
+    /// other, on copies of the part, for the checks to take one by one ([`middle_in_material`]).
+    /// Only the sections `solved` holds are looked at. What fails, or writes to its copy (a trim
+    /// curve a ray made, which the part must get too), is dropped and left to the check.
+    pub(crate) fn middles_ahead<'s>(
+        &mut self,
+        k: &Kernel,
+        target: &mut Brep,
+        solvers: impl Iterator<Item = &'s mut SolverObject>,
+        solved: &StationSections,
+    ) {
+        self.looked_ahead = true;
+        if works_alone(k) {
+            return;
+        }
+        let mut middles = Vec::new();
+        for solver in solvers {
+            // (an error is the check's own to give)
+            if let Ok(more) = self.middles_to_classify(k, target, solver, solved) {
+                middles.extend(more);
+            }
+        }
+        let count = (middles.len() / SHARE_FROM).min(MOST_SHARES);
+        if count < 2 || target.edges().len() > EDGES_A_MIDDLE * (middles.len() / count) {
+            return;
+        }
+        let zone = brep_zone_tol_3d(k, target, SmallTopoType::default());
+        let copies: Vec<_> = (0..count)
+            .filter_map(|_| {
+                Some(Mutex::new(
+                    target.clone_for_trial_keeping_definitions().ok()?,
+                ))
+            })
+            .collect();
+        let made = work_out_beside(k, copies.len(), |wk, i| {
+            let mut found: Vec<MiddleAhead> = Vec::new();
+            let Some(Ok(mut copy)) = copies.get(i).map(Mutex::lock) else {
+                return found;
+            };
+            let body = &mut *copy;
+            let query = BrepQuery::of_brep(body);
+            let before = body.write_stamps();
+            for &middle in middles.iter().skip(i).step_by(copies.len()) {
+                let ray = count_apart(wk, |wk| ray_finds_material(wk, body, &query, middle, zone));
+                let Some(ray) = succeeded(ray) else { break };
+                let known = *ray.answer();
+                let full = if known == Some(true) {
+                    None
+                } else {
+                    let full = count_apart(wk, |wk| {
+                        on_or_in_material(wk, body, &query, middle, zone, known)
+                    });
+                    let Some(full) = succeeded(full) else { break };
+                    Some(full)
+                };
+                if body.write_stamps() != before {
+                    break;
+                }
+                found.push((middle, ray, full));
+            }
+            found
+        });
+        for (middle, ray, full) in made.into_iter().flatten().flat_map(Beside::uncounted) {
+            self.rays.get_mut().insert(bits_of(middle), ray);
+            if let Some(full) = full {
+                self.fulls.get_mut().insert(bits_of(middle), full);
+            }
+        }
+    }
+
+    /// The middles of `solver`'s sections [`band_sections`] will classify, as long as every
+    /// section keeps material: those the segment from the one before does not show in it. The
+    /// sections' points are kept for that check, as it would find them.
+    fn middles_to_classify(
+        &mut self,
+        k: &Kernel,
+        target: &mut Brep,
+        solver: &mut SolverObject,
+        solved: &StationSections,
+    ) -> Result<Vec<Point3>> {
+        let mut middles = Vec::new();
+        let base = solver.base();
+        if base.fillet_executive().is_none()
+            || base.surface(0)?.is_none()
+            || base.surface(1)?.is_none()
+        {
+            return Ok(middles);
+        }
+        let Some(edgeuse) = base.edgeuse(0)? else {
+            return Ok(middles);
+        };
+        let edge_id = eu::edge(target, edgeuse)?.ok_or_else(|| edge_use_without_edge(edgeuse))?;
+        let (rolls, on_edge) = rolls_a_ball(solver);
+        if !rolls
+            || on_edge
+            || !crate::blend::fillet_solver::p5::edge_bounds_material(target, edge_id)?
+            || crate::blend::fillet_solver::p5::is_concave_edge(k, target, edge_id)?
+        {
+            return Ok(middles);
+        }
+        let ivl = edge::interval(target, edge_id)?;
+        let own = ball_law(k, solver, &TsectPnt::new())?.r[0];
+        let chord = solver.base().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear
+        });
+        let clear =
+            2.0 * brep_zone_tol_3d(k, target, SmallTopoType::default()).max(target.tolerance());
+        let curve = filleted_edge_curve(target, edge_id)?;
+        self.look_near(k, &curve, &ivl, NEAR_REACH * own.abs(), clear);
+        let mut near: Option<TsectPnt> = None;
+        let mut last: Option<SectionMiddle> = None;
+        for j in 0..STEPS {
+            let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
+            // (from the first section still to be solved the check goes on by itself)
+            let Some(pnt) = solved.find(solver, t, own)? else {
+                break;
+            };
+            let inputs = section_inputs(solver, t, own, near.as_ref())?;
+            let at = match self.sections.get(&inputs) {
+                Some(Some((_, at))) => *at,
+                Some(None) => break,
+                None => {
+                    let at = points_of_section(k, solver, &pnt)?;
+                    self.sections.insert(inputs, Some((pnt.clone(), at)));
+                    at
+                }
+            };
+            near = Some(pnt);
+            let [centre, rail1, rail2] = at;
+            let Some(middle) = section_middle(centre, [rail1, rail2], chord)? else {
+                continue;
+            };
+            let here = SectionMiddle { middle, centre };
+            // the check asks for no more than the first where the others are that one turned
+            if j == 1 && last.is_some() {
+                let t0 = ivl.evaluate(0.5 / STEPS as f64);
+                let inputs = section_inputs(solver, t0, own, None)?;
+                let first = self.sections.get(&inputs).cloned().flatten();
+                if let Some((_, section)) = first {
+                    if sections_turn_alike(
+                        k, target, self, solver, edge_id, &curve, &ivl, t0, section, None,
+                    )? {
+                        break;
+                    }
+                }
+            }
+            let known = match last {
+                Some(last) if !self.unseen => self.joins(k, &last, &here, clear)?,
+                _ => false,
+            };
+            if !known {
+                middles.push(middle);
+            }
+            last = Some(here);
+        }
+        Ok(middles)
+    }
+}
+
+/// `answer` where it is no error, its counts kept with it.
+fn succeeded<T: Copy>(answer: Beside<Result<T>>) -> Option<Beside<T>> {
+    let found = answer.answer().as_ref().ok().copied()?;
+    Some(answer.map(|_| found))
 }
 
 /// The operands of the plane's intersections: an edge's curve and the plane, named as
@@ -405,8 +805,11 @@ fn section_middle(
     ))
 }
 
-/// Whether `middle` lies in the part's material, off its boundary or on it, by one ray: `false`
-/// where the ray finds a void or none is found, which leaves the boundary to be asked.
+/// Whether the middle of the section `at` lies in the part's material, off its boundary or on it:
+/// known from a middle found there where the way between them stays off every face of the part
+/// ([`BandCutCache::joins_known`]; a region ends only at a face, so both ends lie in one), else by
+/// one ray. `Some(false)` where the ray finds a void, `None` where it finds no region, which
+/// leaves the boundary to be asked.
 ///
 /// # Errors
 /// [`SolidError::Unported`](crate::error::SolidError::Unported) and a cancellation from the ray.
@@ -414,22 +817,81 @@ fn middle_in_material(
     k: &Kernel,
     body: &mut Brep,
     cache: &BandCutCache,
+    at: SectionMiddle,
+    zone: f64,
+) -> Result<Option<bool>> {
+    let middle = at.middle;
+    if !cache.unseen {
+        // off a face by this much, a point is not on it by any tolerance the ray would ask
+        let clear = 2.0 * zone.max(body.tolerance());
+        if cache.joins_known(k, &at, clear)? {
+            cache.material.borrow_mut().push(at);
+            return Ok(Some(true));
+        }
+    }
+    cache.classified.set(true);
+    let ahead = cache.rays.borrow_mut().remove(&bits_of(middle));
+    let material = match ahead {
+        Some(ahead) => ahead.take(k),
+        None => ray_finds_material(k, body, &cache.query, middle, zone)?,
+    };
+    if material == Some(true) {
+        cache.material.borrow_mut().push(at);
+    }
+    Ok(material)
+}
+
+/// Whether one ray from `middle` finds the part's material; `None` where it finds no region.
+///
+/// # Errors
+/// As [`middle_in_material`].
+fn ray_finds_material(
+    k: &Kernel,
+    body: &mut Brep,
+    query: &BrepQuery<'_>,
     middle: Point3,
     zone: f64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     k.work_counters.add_band_middle_classified();
-    match cache.query.point_3d_classify(k, body, middle, zone, false) {
+    match query.point_3d_classify(k, body, middle, zone, false) {
         Ok(fast) => {
             if fast.point_class() == PointClassType::Region {
                 if let Some(EntityRef::Region(region)) = fast.object() {
-                    return Ok(body.region(region)?.is_void() == 0);
+                    return Ok(Some(body.region(region)?.is_void() == 0));
                 }
             }
-            Ok(false)
+            Ok(None)
         }
         Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
+}
+
+/// Whether `middle` lies on the part's boundary or in its material, by the full classification;
+/// where its `ray` found a void ([`ray_finds_material`]) by the boundary alone, as the full
+/// classification would fire that ray again.
+///
+/// # Errors
+/// Those of the classification.
+fn on_or_in_material(
+    k: &Kernel,
+    body: &mut Brep,
+    query: &BrepQuery<'_>,
+    middle: Point3,
+    zone: f64,
+    ray: Option<bool>,
+) -> Result<bool> {
+    if ray == Some(false) {
+        return query.on_boundary(k, body, middle, zone);
+    }
+    let class = query.point_3d_classify(k, body, middle, zone, true)?;
+    if class.point_class() != PointClassType::Region {
+        return Ok(true);
+    }
+    if let Some(EntityRef::Region(region)) = class.object() {
+        return Ok(body.region(region)?.is_void() == 0);
+    }
+    Ok(false)
 }
 
 /// `sm_KeepsMaterialBehind`: whether the part keeps material behind the section of a
@@ -477,17 +939,17 @@ fn keeps_material_behind(
     // the boundary fires a ray for the region; that ray, fired alone, gives the same region.
     // So a region in the material answers as the full classification would, on or off the
     // boundary; any other answer (a void, a failed ray) is judged by the full classification.
-    if middle_in_material(k, body, cache, middle, zone)? {
+    let ray = middle_in_material(k, body, cache, SectionMiddle { middle, centre }, zone)?;
+    if ray == Some(true) {
         return Ok(true);
     }
-    let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
-    if class.point_class() != PointClassType::Region {
+    let ahead = cache.fulls.borrow_mut().remove(&bits_of(middle));
+    let kept = match ahead {
+        Some(ahead) => ahead.take(k),
+        None => on_or_in_material(k, body, &cache.query, middle, zone, ray)?,
+    };
+    if kept {
         return Ok(true);
-    }
-    if let Some(EntityRef::Region(region)) = class.object() {
-        if body.region(region)?.is_void() == 0 {
-            return Ok(true);
-        }
     }
 
     // the middle is outside the part: it keeps material only where the section, or the region
@@ -649,6 +1111,15 @@ fn section_points(
     let Some(pnt) = solved else {
         return Ok(None);
     };
+    let at = points_of_section(k, solver, &pnt)?;
+    Ok(Some((pnt, at)))
+}
+
+/// The ball's centre and its two rails at the section `pnt` of `solver` ([`section_points`]).
+///
+/// # Errors
+/// Those of the evaluations.
+fn points_of_section(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result<[Point3; 3]> {
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
     let base = solver.base_mut();
     let mut at = [Point3::UNDEF; 3];
@@ -672,7 +1143,34 @@ fn section_points(
             *dst = p;
         }
     }
-    Ok(Some((pnt, at)))
+    Ok(at)
+}
+
+/// What the section at the edge's `t` at the solver's own radius `own` is solved from.
+///
+/// # Errors
+/// Those of the solver's surfaces and edge use.
+fn section_inputs(
+    solver: &SolverObject,
+    t: f64,
+    own: f64,
+    near: Option<&TsectPnt>,
+) -> Result<SectionInputs> {
+    let base = solver.base();
+    let guess = near.map(|g| {
+        let [a, b] = [g.uv_pos(SrfIndex::First), g.uv_pos(SrfIndex::Second)];
+        [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]
+    });
+    Ok((
+        base.edgeuse(0)?,
+        [
+            base.surface(0)?.map(|s| s.key),
+            base.surface(1)?.map(|s| s.key),
+        ],
+        t.to_bits(),
+        own.to_bits(),
+        guess,
+    ))
 }
 
 /// [`keeps`] judging material kept behind the section (`sm_KeepsMaterialBehind`), at a
@@ -730,7 +1228,7 @@ fn keeps_material_nearest(
         own,
         t,
         trial,
-        Judge::KeepsMaterial(crossings),
+        Judge::KeepsMaterialNearer(crossings, first.reach),
         &mut continued,
         true,
     )?;
@@ -773,22 +1271,7 @@ fn keeps(
     let inputs: Option<SectionInputs> = if trial > 0.0 || from_near {
         None
     } else {
-        let guess = near.as_ref().map(|g| {
-            let [a, b] = [g.uv_pos(SrfIndex::First), g.uv_pos(SrfIndex::Second)];
-            [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]
-        });
-        let base = solver.base();
-        let surfaces = [
-            base.surface(0)?.map(|s| s.key),
-            base.surface(1)?.map(|s| s.key),
-        ];
-        Some((
-            base.edgeuse(0)?,
-            surfaces,
-            t.to_bits(),
-            own.to_bits(),
-            guess,
-        ))
+        Some(section_inputs(solver, t, own, near.as_ref())?)
     };
     let cached = inputs.and_then(|key| cache.sections.get(&key).cloned());
     let evaluated = if let Some(found) = cached {
@@ -816,6 +1299,18 @@ fn keeps(
         Judge::KeepsMaterial(crossings) => {
             keeps_material_behind(k, target, &*cache, centre, [rail1, rail2], chord, crossings)?
         }
+        Judge::KeepsMaterialNearer(crossings, reach) => {
+            out.reach < reach
+                && keeps_material_behind(
+                    k,
+                    target,
+                    &*cache,
+                    centre,
+                    [rail1, rail2],
+                    chord,
+                    crossings,
+                )?
+        }
         Judge::StaysInside(faces) => {
             !section_breaks_through(k, target, &*cache, centre, [rail1, rail2], chord, faces)?
         }
@@ -829,6 +1324,9 @@ fn keeps(
 enum Judge<'a> {
     /// `sm_KeepsMaterialBehind` with these plane crossings.
     KeepsMaterial(&'a mut PlaneCrossings),
+    /// The same for a section whose centre lies nearer the edge than this; any other is not
+    /// judged, as [`keeps_material_nearest`] does not take it.
+    KeepsMaterialNearer(&'a mut PlaneCrossings, f64),
     /// `section_breaks_through` false, with these faces.
     StaysInside(&'a ThroughFaces),
 }
@@ -1920,17 +2418,7 @@ fn cached_section_at_own_radius(
     t: f64,
     own: f64,
 ) -> Result<Option<(TsectPnt, [Point3; 3])>> {
-    let base = solver.base();
-    let key: SectionInputs = (
-        base.edgeuse(0)?,
-        [
-            base.surface(0)?.map(|s| s.key),
-            base.surface(1)?.map(|s| s.key),
-        ],
-        t.to_bits(),
-        own.to_bits(),
-        None,
-    );
+    let key = section_inputs(solver, t, own, None)?;
     if let Some(found) = cache.sections.get(&key).cloned() {
         return Ok(found);
     }
@@ -2070,10 +2558,27 @@ fn section_breaks_through(
         )
         .ok()
         .and_then(|b| b.normal);
-    let near = cache.faces.iter().enumerate().filter(|(_, face)| {
-        !matches!((&face.bbox, &sec_box), (Some(f_box), Some(s_box)) if f_box.are_disjoint(s_box, ends))
-    });
-    let (deciding, others): (Vec<_>, Vec<_>) = near.partition(|(_, face)| faces.decides(face.id));
+    let hull = section_hull(centre, rails, chord);
+    // off a face by this much, no solve finds the section on it
+    let clear = 2.0 * zone.max(ends);
+    let (mut deciding, mut others) = (Vec::new(), Vec::new());
+    for (order, face) in cache.faces.iter().enumerate() {
+        if matches!((&face.bbox, &sec_box), (Some(f_box), Some(s_box)) if f_box.are_disjoint(s_box, ends))
+        {
+            continue;
+        }
+        if !faces.decides(face.id) {
+            others.push((order, face));
+            continue;
+        }
+        let missed = match &hull {
+            Some(hull) => face.is_clear_of(k, hull, clear)?,
+            None => false,
+        };
+        if !missed {
+            deciding.push((order, face));
+        }
+    }
     // where the section meets the boundary of a face
     let mut meets: Vec<Meet> = Vec::new();
     for faces_met in [deciding, others] {
@@ -2132,6 +2637,24 @@ fn section_breaks_through(
         }
     }
     Ok(false)
+}
+
+/// Points whose hull holds a section: its rails, and for a ball's arc where the tangents at them
+/// meet. `None` for an arc near a half turn, whose tangents meet far off.
+fn section_hull(centre: Point3, [rail1, rail2]: [Point3; 2], chord: bool) -> Option<Vec<Point3>> {
+    if chord {
+        return Some(vec![rail1, rail2]);
+    }
+    let a = rail1 - centre;
+    let aa = a.dot(a);
+    let b = rail2 - centre;
+    // (the arc is of the first rail's radius)
+    let b = b * (aa / b.dot(b)).sqrt();
+    let open = aa + a.dot(b);
+    if !(open > 1.0e-3 * aa) {
+        return None;
+    }
+    Some(vec![centre + a, centre + (a + b) * (aa / open), centre + b])
 }
 
 /// Where `section`, between its `rails`, meets the boundary of `face` (the `order`-th of the
@@ -2410,6 +2933,13 @@ impl SymmetricSection {
         self.domains.contains([pts[1], pts[2]]).then_some(pts)
     }
 
+    /// Whether both rails stay within their faces' domains all along the edge.
+    fn holds_along(&self, curve: &Curve, ivl: &Extent1d) -> bool {
+        let [_, rail1, rail2] = self.pts_mid;
+        self.domains
+            .contains_curve_enclosure(self.sym, curve, ivl, self.p_mid, [rail1, rail2])
+    }
+
     /// The run between the edge's points `from` and `to` where every section keeps material, by
     /// one of them: along a straight edge between flat faces the sections are one section moved,
     /// so their middles lie on one segment, and where that meets none of the part's faces all of
@@ -2429,7 +2959,8 @@ impl SymmetricSection {
             return Ok(None);
         }
         let mut middles = [Point3::default(); 2];
-        for (middle, p) in middles.iter_mut().zip([from, to]) {
+        let mut centres = [Point3::default(); 2];
+        for ((middle, ball), p) in middles.iter_mut().zip(&mut centres).zip([from, to]) {
             let Some([centre, rail1, rail2]) = self.at(p) else {
                 return Ok(None);
             };
@@ -2437,20 +2968,189 @@ impl SymmetricSection {
                 return Ok(None);
             };
             *middle = at;
+            *ball = centre;
         }
         let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
         // off a face by this much, the middle is not on it by any tolerance the ray would ask
         let clear = 2.0 * zone.max(body.tolerance());
-        if !cache
-            .faces
-            .iter()
-            .all(|face| face.is_clear_of(middles, clear))
-        {
+        if !cache.all_clear_of(k, middles, clear)? {
             return Ok(None);
         }
-        let [middle, _] = middles;
-        Ok(middle_in_material(k, body, cache, middle, zone)?.then_some(KeptRun { from, to }))
+        let ([middle, _], [centre, _]) = (middles, centres);
+        let ray = middle_in_material(k, body, cache, SectionMiddle { middle, centre }, zone)?;
+        Ok((ray == Some(true)).then_some(KeptRun { from, to }))
     }
+}
+
+/// [`sections_turn_alike`] by the section at the edge's `t`, solved or known; `false` where none
+/// is found there.
+///
+/// # Errors
+/// Those of the section's solve and of [`sections_turn_alike`].
+#[allow(clippy::too_many_arguments)]
+fn stations_alike(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_id: crate::topology::EdgeId,
+    curve: &Curve,
+    ivl: &Extent1d,
+    t: f64,
+    own: f64,
+    sym_sec: Option<&SymmetricSection>,
+) -> Result<bool> {
+    // (no other edge's sections turn about an axis: asked before the solve)
+    if !matches!(curve.kind(), CurveKind::Ellipse(_)) {
+        return Ok(false);
+    }
+    let at = match sym_sec {
+        Some(section) => section.at(curve.evaluate_point(k, t)?),
+        None => {
+            cached_section_at_own_radius(k, target, cache, solver, curve, t, own)?.map(|(_, at)| at)
+        }
+    };
+    let Some(section) = at else {
+        return Ok(false);
+    };
+    sections_turn_alike(
+        k, target, cache, solver, edge_id, curve, ivl, t, section, sym_sec,
+    )
+}
+
+/// Whether what the checks find at the edge's `t`, where the ball's centre and rails are
+/// `section`, holds at every place along the edge, for this ball and every smaller one.
+///
+/// The edge is a whole circle, its two faces turn into themselves about the circle's axis, and so
+/// does every face of the part that is not clear of what the sections sweep: a plane square to the
+/// axis or a cone or cylinder about it, bounded only by whole circles about the axis and by its own
+/// seams. Turning the part about the axis then changes nothing there: every section is this one
+/// turned, meets the same faces at the same places of itself, and a stretch of it that meets none
+/// sweeps a ring that meets none, which lies in one region. A seam is the one thing that does not
+/// turn with it. A section through one reads its meet as on an edge, not inside the face, which
+/// finds less, so `t` is off every seam and vertex.
+///
+/// The sections lie in planes through the axis, in which both faces are straight lines: that of a
+/// smaller ball is this one drawn towards the edge's point, so all lie in the hull of that point,
+/// the rails and the centre.
+///
+/// Solving the sections left out could have carried a plane on past its domain for the trace to
+/// find, so with a plane beside the edge all of them must lie within it (`sym_sec`); a cone is
+/// carried on along its axis, by every section alike.
+///
+/// # Errors
+/// Those of the topology walks and the evaluations.
+#[allow(clippy::too_many_arguments)]
+fn sections_turn_alike(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    solver: &SolverObject,
+    edge_id: crate::topology::EdgeId,
+    curve: &Curve,
+    ivl: &Extent1d,
+    t: f64,
+    section: [Point3; 3],
+    sym_sec: Option<&SymmetricSection>,
+) -> Result<bool> {
+    if cache.unseen || !edge::is_closed(target, edge_id)? {
+        return Ok(false);
+    }
+    let Some(SectionSymmetry::Rotational { center, axis }) = section_symmetry(solver, curve, ivl)?
+    else {
+        return Ok(false);
+    };
+    let base = solver.base();
+    let mut cones = true;
+    for rail in 0..2 {
+        cones &= base
+            .surface(rail)?
+            .is_some_and(|s| matches!(s.surface.base_surface().kind(), SurfaceKind::Cone(_)));
+    }
+    if !cones && !sym_sec.is_some_and(|s| s.holds_along(curve, ivl)) {
+        return Ok(false);
+    }
+    // what the sections sweep, in a box: from `low` to `high` along the axis, `out` from it
+    let p = curve.evaluate_point(k, t)?;
+    let radial = |q: Point3| (q - center) - axis * (q - center).dot(axis);
+    let (mut low, mut high, mut out) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for q in [p].into_iter().chain(section) {
+        let along = (q - center).dot(axis);
+        (low, high, out) = (low.min(along), high.max(along), out.max(radial(q).length()));
+    }
+    let Some((_, toward)) = radial(p).length_and_unit() else {
+        return Ok(false);
+    };
+    if !(low.is_finite() && high.is_finite() && out.is_finite()) {
+        return Ok(false);
+    }
+    let side = |a: f64| out * (1.0 - a * a).max(0.0).sqrt();
+    let side = Vec3::new(side(axis.x), side(axis.y), side(axis.z));
+    let ends = [center + axis * low, center + axis * high];
+    let mut swept = Extent3d::from_points(ends[0], ends[1]);
+    for end in ends {
+        swept.add_point(end + side);
+        swept.add_point(end - side);
+    }
+    let clear = 2.0 * brep_zone_tol_3d(k, target, SmallTopoType::default()).max(target.tolerance());
+    let clear = clear.max(cache.gap);
+    // whether `q` lies off the half plane of the section at `t`, or on the axis
+    let elsewhere = |q: Point3| match radial(q).length_and_unit() {
+        Some((r, u)) => u.dot(toward) < 1.0 - 1.0e-6 || r <= clear,
+        None => true,
+    };
+    for face in &cache.faces {
+        if face
+            .holds
+            .as_ref()
+            .is_some_and(|bx| bx.are_disjoint(&swept, clear))
+        {
+            continue;
+        }
+        if !is_rotationally_invariant(&face.surface, center, axis) {
+            return Ok(false);
+        }
+        for v in face::p4::vertices(target, face.id, None, false, None)? {
+            if !elsewhere(vertex::point(target, v)?) {
+                return Ok(false);
+            }
+        }
+        for e in face::p4::edges(target, face.id, None, false, None)? {
+            let Some(bound) = edge::evaluation_curve(target, e)? else {
+                return Ok(false);
+            };
+            let turns = match bound.kind() {
+                CurveKind::Ellipse(circle) => {
+                    let circle = circle.canonical();
+                    let (rx, ry) = (circle.radius_x, circle.radius_y);
+                    let off = circle.position.origin() - center;
+                    edge::is_closed(target, e)?
+                        && (rx - ry).abs() <= EFF_ZERO * (1.0 + rx)
+                        && off.cross(axis).length() <= EFF_ZERO * (1.0 + off.length())
+                        && circle
+                            .position
+                            .z_axis()
+                            .unitize()
+                            .is_ok_and(|z| z.cross(axis).length() <= EFF_ZERO)
+                }
+                // a seam in a plane through the axis: its ends off the section's half plane, all
+                // of it is
+                CurveKind::Line(_) => {
+                    let along = edge::interval(target, e)?;
+                    let a = radial(bound.evaluate_point(k, along.min())?);
+                    let b = radial(bound.evaluate_point(k, along.max())?);
+                    edge::faces(target, e, None)?.iter().all(|&g| g == face.id)
+                        && a.cross(b).length() <= clear * (a.length() + b.length())
+                        && a.dot(b) >= 0.0
+                }
+                _ => false,
+            };
+            if !turns {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A run of a straight edge whose sections all keep material ([`SymmetricSection::kept_run`]).
@@ -2474,7 +3174,8 @@ pub(crate) fn band_cuts_the_part_cached(
     solver: &mut SolverObject,
     cache_slot: &mut Option<BandCutCache>,
 ) -> Result<Option<BandCut>> {
-    let Some(mut sections) = band_sections(k, target, solver, cache_slot)? else {
+    let none = StationSections::default();
+    let Some(mut sections) = band_sections(k, target, solver, cache_slot, &none)? else {
         return Ok(None);
     };
     band_cut_of(k, target, solver, cache_slot, &mut sections, [false; 2])
@@ -2579,7 +3280,9 @@ pub(crate) fn runs_on_smoothly(
 }
 
 /// The sections of `solver`'s blend along its edge ([`BandSections`]), `None` where the
-/// blend has not both its surfaces, an edge use or a constant ball.
+/// blend has not both its surfaces, an edge use or a constant ball. `solved`: the sections the
+/// ball's regularity was judged at, at the same stations and radius, taken instead of solving
+/// them again.
 ///
 /// # Errors
 /// As [`band_cuts_the_part`].
@@ -2588,6 +3291,7 @@ pub(crate) fn band_sections(
     target: &mut Brep,
     solver: &mut SolverObject,
     cache_slot: &mut Option<BandCutCache>,
+    solved: &StationSections,
 ) -> Result<Option<BandSections>> {
     let base = solver.base();
     if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
@@ -2613,6 +3317,9 @@ pub(crate) fn band_sections(
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
+    // (as `middle_in_material` and `kept_run` ask)
+    let clear = 2.0 * brep_zone_tol_3d(k, target, SmallTopoType::default()).max(target.tolerance());
+    cache.look_near(k, &curve, &ivl, NEAR_REACH * own.abs(), clear);
 
     let station = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
     let kept_run = match &sym_sec {
@@ -2634,9 +3341,32 @@ pub(crate) fn band_sections(
     let mut states: Vec<u8> = Vec::new();
     let mut reaches: Vec<f64> = Vec::new();
     let mut near: Option<TsectPnt> = None;
+    let mut alike = false;
     for j in 0..STEPS {
         let t = station(j);
         ts.push(t);
+        // the first section keeps material, and every other is that one turned
+        if j == 1 && states.first() == Some(&0) {
+            alike = stations_alike(
+                k,
+                target,
+                cache,
+                solver,
+                edge_id,
+                &curve,
+                &ivl,
+                station(0),
+                own,
+                sym_sec.as_ref(),
+            )?;
+        }
+        if alike {
+            all_crossings.push(PlaneCrossings::new(Point3::default(), Vec3::default()));
+            nears.push(None);
+            states.push(0);
+            reaches.push(reaches.first().copied().unwrap_or(0.0));
+            continue;
+        }
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
             return Err(null_defect(
@@ -2669,6 +3399,14 @@ pub(crate) fn band_sections(
             states.push(u8::from(!keeps_mat));
             reaches.push(point.distance(centre));
             continue;
+        }
+        if let Some(pnt) = solved.find(solver, t, own)? {
+            let inputs = section_inputs(solver, t, own, near.as_ref())?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = cache.sections.entry(inputs)
+            {
+                let at = points_of_section(k, solver, &pnt)?;
+                entry.insert(Some((pnt, at)));
+            }
         }
         let judged = keeps_material_nearest(
             k,
@@ -2828,6 +3566,30 @@ pub(crate) fn band_cut_of(
             };
             // the largest radius that keeps material behind its section here
             let mut at = nears.get(m).cloned().flatten();
+            // a section that keeps material at the least radius found so far has its own largest
+            // no less (as `band_breaks_through_the_part` takes it), and none is below 0
+            if let Some(least) = cut {
+                if !(least.radius > 0.0) {
+                    return Ok(cut);
+                }
+                let mut probe = at.clone();
+                let judged = keeps_material_nearest(
+                    k,
+                    target,
+                    cache,
+                    solver,
+                    curve,
+                    chord,
+                    own,
+                    t,
+                    least.radius,
+                    crossings,
+                    &mut probe,
+                )?;
+                if judged.found && judged.keeps {
+                    continue;
+                }
+            }
             let radius = own;
             let (mut lo, mut hi, mut lo_setback) = (0.0_f64, radius, 0.0);
             let mut tr = 0.5 * radius;
@@ -2890,15 +3652,19 @@ pub fn band_breaks_through_the_part(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<Option<BandCut>> {
-    band_breaks_through_the_part_cached(k, target, solver, Vec::new(), &mut None)
+    band_breaks_through_the_part_cached(k, target, solver, Vec::new(), &mut None, None)
 }
 
+/// [`band_breaks_through_the_part`] with the blend's `fills` and its session's cache. `below`: a
+/// size found for another blend, where only a lesser one is wanted: a section that stays inside
+/// the part at it is not judged further, as for the sizes of this blend's own sections.
 pub(crate) fn band_breaks_through_the_part_cached(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
     fills: Vec<ConcaveFill>,
     cache_slot: &mut Option<BandCutCache>,
+    below: Option<f64>,
 ) -> Result<Option<BandCut>> {
     let base = solver.base();
     if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
@@ -2957,6 +3723,24 @@ pub(crate) fn band_breaks_through_the_part_cached(
         .map(|j| ivl.evaluate((j as f64 + 0.5) / STEPS as f64))
         .collect();
     let tol = target.tolerance();
+    let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
+    // one section answers for all where the others are that one turned
+    let first = ivl.evaluate(0.5 / STEPS as f64);
+    let alike = stations_alike(
+        k,
+        target,
+        cache,
+        solver,
+        edge_id,
+        &curve,
+        &ivl,
+        first,
+        own,
+        sym_sec.as_ref(),
+    )?;
+    if alike {
+        stations = vec![first];
+    }
     let edge_band = band_of_edge(k, target, cache, solver, &curve, &ivl, chord, edge_id, own)?;
     let band = if let Some(b) = edge_band {
         let events = b.events(k, cache, tol)?;
@@ -2991,8 +3775,11 @@ pub(crate) fn band_breaks_through_the_part_cached(
     } else {
         // no fill counts where a stretch may go unjudged
         faces.fills.clear();
-        let extra =
-            curved_edge_extra_stations(k, &curve, &ivl, &stations, cache, &faces, own, tol)?;
+        let extra = if alike {
+            Vec::new()
+        } else {
+            curved_edge_extra_stations(k, &curve, &ivl, &stations, cache, &faces, own, tol)?
+        };
         let t_eps = 1.0e-9 * (ivl.max() - ivl.min()).max(1.0);
         for t in extra {
             if !stations.iter().any(|&u| (u - t).abs() <= t_eps) {
@@ -3003,7 +3790,6 @@ pub(crate) fn band_breaks_through_the_part_cached(
     };
     let mut out: Option<BandCut> = None;
     let mut near: Option<TsectPnt> = None;
-    let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
     for t in stations {
         k.check_cancelled(OP)?;
         faces.usable.clear();
@@ -3019,6 +3805,28 @@ pub(crate) fn band_breaks_through_the_part_cached(
             }
         }
         faces.usable.resize(faces.fills.len(), false);
+        // a size less than another blend's is wanted: a section that stays inside the part at that
+        // one has its own largest no less
+        if let Some(below) = below.filter(|&r| r > 0.0) {
+            let mut probe = near.clone();
+            let s = keeps(
+                k,
+                target,
+                cache,
+                solver,
+                &curve,
+                chord,
+                own,
+                t,
+                below,
+                Judge::StaysInside(&faces),
+                &mut probe,
+                false,
+            )?;
+            if s.found && s.keeps {
+                continue;
+            }
+        }
         // Judge each station at requested radius `own` at most once: when symmetry yields the
         // exact section inside the solver domains, run `section_breaks_through` directly and
         // proceed straight to bisection on breakthrough rather than falling through to `keeps`.
@@ -3276,6 +4084,43 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// The faces near an edge answer for each segment as all the part's faces do, in their box
+    /// and past it.
+    #[test]
+    fn the_faces_near_an_edge_answer_as_all_of_them_do() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::edge;
+        use crate::Kernel;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let curve = super::filleted_edge_curve(&b, e).unwrap();
+        let ivl = edge::interval(&b, e).unwrap();
+        let cache = super::BandCutCache::new(&k, &mut b).unwrap();
+        let steps = [-3.0, 0.0, 0.5, 5.0, 9.5, 10.0, 13.0];
+        let points: Vec<Point3> = steps
+            .iter()
+            .flat_map(|&x| steps.map(|y| (x, y)))
+            .flat_map(|(x, y)| steps.map(|z| Point3::new(x, y, z)))
+            .collect();
+        let clear = 1e-3;
+        let answers = |cache: &super::BandCutCache| -> Vec<bool> {
+            let pairs = points
+                .iter()
+                .flat_map(|&p| points.iter().map(move |&q| [p, q]));
+            pairs
+                .map(|s| cache.all_clear_of(&k, s, clear).unwrap())
+                .collect()
+        };
+        let all = answers(&cache);
+        cache.look_near(&k, &curve, &ivl, 2.0, clear);
+        let near = cache.near.borrow().as_ref().map(|n| n.faces.len());
+        assert!(near.is_some_and(|n| n < cache.faces.len()), "{near:?}");
+        assert_eq!(answers(&cache), all);
+        assert!(all.contains(&true) && all.contains(&false));
     }
 
     /// T-4812's sliver rim, rounded 2 on its edge along a round 10 (the reaches measured there,

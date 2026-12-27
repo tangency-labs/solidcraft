@@ -295,6 +295,20 @@ impl RadialGlue {
     }
 }
 
+/// Whether `p` can only split edge `e` at an end it already lies on
+/// ([`super::known_gap::near_only_at_its_ends`]).
+fn ends_only(b: &Brep, e: EdgeId, p: Vec3, tol: f64) -> Result<bool> {
+    let (Some(curve), Some(start), Some(end)) = (
+        edge::curve(b, e)?,
+        edge::start_vertex(b, e)?,
+        edge::end_vertex(b, e)?,
+    ) else {
+        return Ok(false);
+    };
+    let ends = [vertex::point(b, start)?, vertex::point(b, end)?];
+    super::known_gap::near_only_at_its_ends(curve, &edge::interval(b, e)?, ends, p, tol)
+}
+
 /// `SmCurve::CalculateBoundingBox(ivl, &box)` of the edge's curve over its interval.
 fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Extent3d> {
     curve_of(b, e)?
@@ -726,24 +740,49 @@ impl Stitch<'_> {
 
             // Check for Vertices coincident with Edges if asked.
             if self.split_edges_with_vertices {
-                // get modified Brep Bounding box (status not checked upstream; passed on
-                // here, WR-658)
-                let brep_bbox =
-                    qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+                crate::profile::profile_scope!(k, "heal::stitch::split_edges");
+                // (not upstream) making a manifold solid splits open and wire edges only, which
+                // upstream asks of each edge the tree finds: where there are others, only these
+                // are boxed, and the tree is made round them
+                let every = bp1::edges(b, None)?;
+                let mut edges = Vec::new();
+                for &e in &every {
+                    if !self.making_manifold_solid || edge::is_lamina(b, e)? || edge::is_wire(b, e)?
+                    {
+                        let mut ebox = edge_box(k, b, e)?;
+                        if self.per_entity_candidate_split {
+                            ebox.expand_absolute(edge::tolerance(b, e)?);
+                        }
+                        edges.push((e, ebox));
+                    }
+                }
+                let tree_box = if edges.len() < every.len() {
+                    edges
+                        .iter()
+                        .map(|(_, ebox)| *ebox)
+                        .reduce(|a, b| a.union(&b))
+                } else {
+                    // get modified Brep Bounding Box (status not checked upstream; passed on
+                    // here, WR-658)
+                    let options = BoundingBoxOptions::default();
+                    Some(qbrep::calculate_bounding_box(k, &mut *b, options)?)
+                };
 
                 // build modified Brep Edge spatial tree (lNumPerNode only sizes the
                 // memory blocks)
-                let edges = bp1::edges(b, None)?;
-                let mut edge_tree: Tree<EdgeId> = Tree::new_spatial(&brep_bbox);
-                for &e in &edges {
-                    let mut ebox = edge_box(k, b, e)?;
-                    if self.per_entity_candidate_split {
-                        ebox.expand_absolute(edge::tolerance(b, e)?);
-                    }
-                    edge_tree.add_to_spatial_tree(&ebox, Some(e), NodeGeomType::default())?;
+                let mut edge_tree: Tree<EdgeId> = Tree::new_spatial(
+                    &tree_box.unwrap_or_else(|| Extent3d::from_point(Vec3::ZERO)),
+                );
+                for (e, ebox) in &edges {
+                    edge_tree.add_to_spatial_tree(ebox, Some(*e), NodeGeomType::default())?;
                 }
 
-                let vertices = bp1::vertices(b, None)?;
+                // (nothing to split: no vertex is looked at)
+                let vertices = if edges.is_empty() {
+                    Vec::new()
+                } else {
+                    bp1::vertices(b, None)?
+                };
 
                 // Check only if either vertex or edge is on candidate list (upstream
                 // never resets these two flags; callers that opt into
@@ -801,6 +840,11 @@ impl Stitch<'_> {
                         } else {
                             smos_max(tol_3d, vertex::tolerance(b, v)? + edge::tolerance(b, e)?)
                         };
+                        // (not upstream) a vertex at the edge's own end splits nothing, and
+                        // needs no search along the edge where its control points show that
+                        if ends_only(b, e, vertex::point(b, v)?, this_tol)? {
+                            continue;
+                        }
                         let split =
                             self.edit_test_and_split_edge(k, b, e, vertex::point(b, v)?, this_tol)?;
 
@@ -1189,6 +1233,7 @@ impl Stitch<'_> {
         // point outside the Brep
         let regions = bp1::regions(b, None)?.len();
         if self.do_region_nesting && regions > 1 {
+            crate::profile::profile_scope!(k, "heal::stitch::regions");
             // Not upstream (WR-21540, as WR-569 for `stitch_into_solid`): each closed shell
             // the glue closed split off a new region, solid, and upstream only finds the
             // infinite region, so the region inside a shell nested in another (a cavity)
@@ -1254,6 +1299,7 @@ impl Stitch<'_> {
         out: &mut Stitching,
         mut run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "heal::stitch::glue_edges");
         let tol_3d = self.stitch_tol_3d();
         let bound = b.edge_list().len().saturating_add(2);
         let mut passes = 0usize;
@@ -1334,15 +1380,19 @@ impl Stitch<'_> {
                     };
 
                     // skip edge pair if pE->midPoint is not within tolerance of pTestE
-                    let dropped = match te_curve.drop_point(
-                        k,
-                        &te_ivl,
-                        mid_pnt,
-                        None,
-                        drop_tol,
-                        Some(guess),
-                        SolverOperation::Minimize,
-                    ) {
+                    let dropped = {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_middle_drop");
+                        te_curve.drop_point(
+                            k,
+                            &te_ivl,
+                            mid_pnt,
+                            None,
+                            drop_tol,
+                            Some(guess),
+                            SolverOperation::Minimize,
+                        )
+                    };
+                    let dropped = match dropped {
                         Ok(d) if d.success => d,
                         Err(err) if err.is_unported_or_cancelled() => return Err(err),
                         // no drop point, or a failing status
@@ -1376,7 +1426,20 @@ impl Stitch<'_> {
                         && e_curve.number_natural_knots(k)? == 4)
                         && (te_curve.degree()? == 1 && te_curve.number_natural_knots(k)? == 4);
                     dist_to_curve = 0.0;
-                    if !edges_are_lines {
+                    // (not upstream) two copies of one curve are compared at one parameter, no
+                    // sample solved for
+                    let copies = if orientation == OrientType::Same && !edges_are_lines {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_one_curve");
+                        let same = smos_min(this_tol, edge::tolerance(b, e)?) / 1000.0;
+                        let (first, second) = ((e_curve, &e_ivl), (te_curve, &te_ivl));
+                        super::known_gap::one_curve_distance(k, first, second, same)?
+                    } else {
+                        None
+                    };
+                    if let Some(distance) = copies {
+                        dist_to_curve = distance;
+                    } else if !edges_are_lines {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_curve_distance");
                         // do a quick 5 point distance check
                         dist_to_curve = e_curve
                             .curve_max_distance_between(
@@ -1425,6 +1488,7 @@ impl Stitch<'_> {
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
                     if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_radial");
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1459,13 +1523,16 @@ impl Stitch<'_> {
                     }
 
                     // skip edges farther apart than the dMaxDistance
-                    let choice = self.callback().select_topology_to_keep(
-                        k,
-                        b,
-                        EntityRef::Edge(e),
-                        EntityRef::Edge(test_e),
-                        this_tol,
-                    )?;
+                    let choice = {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_choice");
+                        self.callback().select_topology_to_keep(
+                            k,
+                            b,
+                            EntityRef::Edge(e),
+                            EntityRef::Edge(test_e),
+                            this_tol,
+                        )?
+                    };
                     if choice.max_distance > this_tol {
                         if let Some(min_gap) = out.min_unstitched_edge_gap.as_mut() {
                             if choice.max_distance < *min_gap {
@@ -1500,20 +1567,24 @@ impl Stitch<'_> {
                     } else {
                         None
                     };
-                    match self.edit_glue_edges(
-                        k,
-                        b,
-                        keep,
-                        orientation,
-                        dist_to_curve,
-                        self.do_region_nesting,
-                        // (one solid with a known outside: no ray at its closing glue)
-                        self.outside
-                            .map_or(InfiniteHalf::Searched, InfiniteHalf::Of),
-                        delete,
-                        None, // header default pInsideFaceuses = NULL
-                        run.as_deref_mut(),
-                    ) {
+                    let glued = {
+                        crate::profile::profile_scope!(k, "heal::stitch::glue_edit");
+                        self.edit_glue_edges(
+                            k,
+                            b,
+                            keep,
+                            orientation,
+                            dist_to_curve,
+                            self.do_region_nesting,
+                            // (one solid with a known outside: no ray at its closing glue)
+                            self.outside
+                                .map_or(InfiniteHalf::Searched, InfiniteHalf::Of),
+                            delete,
+                            None, // header default pInsideFaceuses = NULL
+                            run.as_deref_mut(),
+                        )
+                    };
+                    match glued {
                         Ok(()) => {
                             if !choice.keep_first {
                                 *v_edges

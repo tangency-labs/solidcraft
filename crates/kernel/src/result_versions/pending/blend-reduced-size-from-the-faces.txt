@@ -1,0 +1,1 @@
+blend: a round reduced to fit is searched from the limit of the faces beside its edges, and not tried past the place where it folds on one, so it can end on another size where building has gaps

@@ -25,6 +25,7 @@
 //! `ok_to_make_uv_trim_curve = FALSE`, so the `const` validation no longer stores a
 //! new UV trim curve on a neighbour that had none. The 3D evaluation, its drop onto
 //! the existing face and every status are kept.
+use super::assert_valid::Settled;
 use super::spatial::SpatialIndex;
 use super::{invalid, required, Object, Reports};
 use crate::curve::curve::{Curve, CurveKind};
@@ -485,7 +486,7 @@ pub fn validate_pointers(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
 ) -> Result<PointerCheck> {
-    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true, &BTreeSet::new())?.0)
+    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true, &Settled::default())?.0)
 }
 
 /// [`validate_pointers`], also saying whether the geometric vertex exclusion (Test #82 for a
@@ -497,7 +498,7 @@ pub fn validate_pointers(
 /// `Fixit = TRUE`); without it the pass leaves the curve as it is and reports the end as
 /// warning 147. [`validate_pointers`], the operation, repairs; a validity check does not.
 /// `given` names the faces whose trims a check built before its passes (see the face loop
-/// of [`validate_pointers_traced`]).
+/// of [`validate_pointers_traced`]), and the geometric tests that passed ahead of it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pointers_excluding(
     k: &Kernel,
@@ -507,7 +508,7 @@ pub(crate) fn validate_pointers_excluding(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
-    given: &BTreeSet<FaceId>,
+    given: &Settled,
 ) -> Result<(PointerCheck, bool)> {
     validate_pointers_traced(
         k,
@@ -536,7 +537,7 @@ pub(crate) fn validate_pointers_traced(
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     faces_whole: &mut bool,
     repair_ends: bool,
-    given: &BTreeSet<FaceId>,
+    given: &Settled,
 ) -> Result<(PointerCheck, bool)> {
     if level > 4 {
         return Err(invalid("invalid assert test level"));
@@ -654,11 +655,11 @@ pub(crate) fn validate_pointers_traced(
         let tol = b.face(f)?.tolerance;
         // not upstream: a face whose neighbourhood passed this check on a body before
         // passes it again ([`crate::geom::check_memo`])
-        let clean = crate::geom::check_memo::face_clean(k, f);
+        let clean = given.face_pointers(k, f);
         let on = if clean {
             None
         } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)?
-            && !given.contains(&f)
+            && !given.given.contains(&f)
         {
             Some(&mut *b)
         } else {
@@ -835,7 +836,13 @@ pub(crate) fn validate_pointers_traced(
                 cache.ensure_walk(b, this)?;
                 for &eu in cache.walk_slice(this) {
                     r.check(b, offset, true, EntityRef::Edgeuse(eu))?;
-                    let result = check_edgeuse_geometry(k, b, eu);
+                    // not upstream: it evaluates the trims, curves and surface at the use's
+                    // ends, all of the face's neighbourhood, and is taken as passed with it
+                    let result = if clean {
+                        Ok(())
+                    } else {
+                        check_edgeuse_geometry(k, b, eu)
+                    };
                     let good = match result {
                         Ok(()) => true,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -882,7 +889,7 @@ pub(crate) fn validate_pointers_traced(
             r.check(b, 111, mated, EntityRef::Loopuse(lu))?;
         }
     }
-    check_edges(k, b, &mut r, &cache, keys, repair_ends)?;
+    check_edges(k, b, &mut r, &cache, keys, repair_ends, given)?;
     check_vertices(b, &mut r)?;
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
@@ -1031,6 +1038,7 @@ fn check_edges(
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    given: &Settled,
 ) -> Result<()> {
     for e in p1::edges(b, None)? {
         r.check(b, 57, true, EntityRef::Edge(e))?;
@@ -1061,7 +1069,9 @@ fn check_edges(
             b.tolerance() * 0.99,
             tol,
         )?;
-        let (good, turned_back) = match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
+        let passed = given.edge(k, e);
+        let checked = check_edge_geometry(k, b, e, cache, keys, repair_ends, passed);
+        let (good, turned_back) = match checked {
             Ok(turned_back) => (true, turned_back),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Err(_) => (false, false),
@@ -1670,10 +1680,8 @@ pub fn tolerance_too_wide(k: &Kernel, b: &mut Brep) -> Result<bool> {
             return Ok(true);
         }
     }
-    for e in p1::edges(b, None)? {
-        if b.edge(e)?.tolerance >= limit {
-            return Ok(true);
-        }
+    if edge_tolerance_too_wide(b)? {
+        return Ok(true);
     }
     let mut r = Reports {
         array: None,
@@ -1681,6 +1689,64 @@ pub fn tolerance_too_wide(k: &Kernel, b: &mut Brep) -> Result<bool> {
     };
     check_vertex_exclusion(k, b, &mut r)?;
     Ok(r.failed)
+}
+
+/// Whether the check refuses an edge of `b` for a tolerance too wide for the body's (Test #59). It
+/// reads those numbers alone, which the check's own copy and the trims made on it leave as they
+/// are, so a body it says this of fails the check, whatever else the check would find.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn edge_tolerance_too_wide(b: &Brep) -> Result<bool> {
+    Ok(!edges_too_wide(b)?.is_empty())
+}
+
+/// The edges of `b` that [`edge_tolerance_too_wide`] says the check refuses, in the body's order.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn edges_too_wide(b: &Brep) -> Result<Vec<EdgeId>> {
+    let limit = wide_vertex_limit(b);
+    let mut wide = Vec::new();
+    for e in p1::edges(b, None)? {
+        if b.edge(e)?.tolerance >= limit {
+            wide.push(e);
+        }
+    }
+    Ok(wide)
+}
+
+/// The start, middle and end of each of [`edges_too_wide`] that has a curve.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id, and the evaluation's.
+pub fn places_too_wide(k: &Kernel, b: &Brep) -> Result<Vec<[[f64; 3]; 3]>> {
+    let mut out = Vec::new();
+    for e in edges_too_wide(b)? {
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        let mut at = [[0.0; 3]; 3];
+        for (p, s) in at.iter_mut().zip([0.0, 0.5, 1.0]) {
+            let q = curve.evaluate_point(k, edge.interval.evaluate(s))?;
+            *p = [q.x, q.y, q.z];
+        }
+        out.push(at);
+    }
+    Ok(out)
+}
+
+/// Whether two of [`places_too_wide`] are one, point by point within `tolerance`.
+#[must_use]
+pub fn same_places(one: &[[f64; 3]; 3], other: &[[f64; 3]; 3], tolerance: f64) -> bool {
+    one.iter().zip(other).all(|(p, q)| {
+        let far: f64 = p.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum();
+        far <= tolerance * tolerance
+    })
 }
 
 /// How many pairs of boxes a tube clearance proof may ask for, per entity, before it gives up
@@ -2976,6 +3042,7 @@ fn check_edge_geometry(
     cache: &Lists,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    passed: bool,
 ) -> Result<bool> {
     let primary = required(b.edge(e)?.edgeuses.first().copied())?;
     let eu = if b.edgeuse(primary)?.orientation == OrientType::Same {
@@ -2983,7 +3050,64 @@ fn check_edge_geometry(
     } else {
         required(cache.mate(b, primary, false)?)?
     };
-    edge_geometry(k, b, e, eu, false, repair_ends, keys)
+    edge_geometry(k, b, e, eu, false, repair_ends, passed, keys)
+}
+
+/// Not upstream: whether face `f` passes the geometric tests [`validate_pointers_traced`] runs
+/// of it: `CheckFace`, on `standing` where the check built its trims (`given`) or it has none,
+/// and the evaluations at its edge uses' ends.
+///
+/// # Errors
+/// Those of the tests.
+pub(super) fn face_passes(
+    k: &Kernel,
+    b: &mut Brep,
+    standing: &mut Option<Brep>,
+    given: &BTreeSet<FaceId>,
+    f: FaceId,
+) -> Result<bool> {
+    let tol = b.face(f)?.tolerance;
+    let has_trims = crate::topology::trimming_tools::face_uv_curves_present(b, f)?;
+    let mut reports = AssertArray::new();
+    let on = if has_trims && !given.contains(&f) {
+        &mut *b
+    } else {
+        match &mut *standing {
+            Some(copy) => copy,
+            none => none.insert(b.clone_standing_for_self()?),
+        }
+    };
+    crate::topology::trimming_tools::check_face(k, on, f, tol, Some(&mut reports), false)?;
+    if !reports.is_empty() {
+        return Ok(false);
+    }
+    let fu = required(b.face(f)?.faceuse)?;
+    let mate = required(b.faceuse(fu)?.mate)?;
+    for fu in [fu, mate] {
+        for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+            check_edgeuse_geometry(k, b, eu)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream: whether edge `e` passes [`check_edge_geometry`], with no end that turns back.
+///
+/// # Errors
+/// Those of the test.
+pub(super) fn edge_passes(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+) -> Result<bool> {
+    let primary = required(b.edge(e)?.edgeuses.first().copied())?;
+    let eu = if b.edgeuse(primary)?.orientation == OrientType::Same {
+        primary
+    } else {
+        required(eu1::mate(b, primary)?)?
+    };
+    edge_geometry(k, b, e, eu, false, false, false, keys).map(|turned_back| !turned_back)
 }
 
 /// `SmEdge::ValidateGeometry(bFixTolerances)` (CO-PORTED by unit
@@ -3007,7 +3131,7 @@ pub fn validate_geometry(
     } else {
         required(eu1::mate(b, primary)?)?
     };
-    edge_geometry(k, b, e, eu, fix_tolerances, true, keys).map(|_| ())
+    edge_geometry(k, b, e, eu, fix_tolerances, true, false, keys).map(|_| ())
 }
 
 /// The body of `SmEdge::ValidateGeometry(bFixTolerances)` from the edge use `eu` the
@@ -3022,6 +3146,10 @@ pub fn validate_geometry(
 /// false) leaves the curve as it is and returns whether the edge curve or a UV trim has
 /// such an end, for the check to report as a warning (upstream logs `SM_ERR_WARNING` and
 /// returns success either way).
+///
+/// Not upstream: `passed` says that the edge's neighbourhood passed this check, ahead of the
+/// check that asks or on a body before.
+#[allow(clippy::too_many_arguments)]
 fn edge_geometry(
     k: &Kernel,
     b: &mut Brep,
@@ -3029,6 +3157,7 @@ fn edge_geometry(
     eu: EdgeuseId,
     fix_tolerances: bool,
     repair_ends: bool,
+    passed: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
 ) -> Result<bool> {
     let vu = required(b.edgeuse(eu)?.vertexuse)?;
@@ -3037,7 +3166,7 @@ fn edge_geometry(
     // not upstream: an edge whose neighbourhood passed this check on a body before, with
     // no report and no warning, gives the same geometry answers and has no end that turns
     // back ([`crate::geom::check_memo`]); only its curve's owner is checked again
-    if !fix_tolerances && !repair_ends && crate::geom::check_memo::edge_clean(k, e) {
+    if !fix_tolerances && !repair_ends && passed {
         let curve = required(b.edge(e)?.curve.as_ref())?;
         if curve.owner() != Some(keys(EntityRef::Edge(e))) {
             return Err(crate::SolidError::topology(
@@ -3100,6 +3229,7 @@ fn edge_geometry(
                     && trim.degree()? == 1
                     && trim.number_natural_knots(k)? == 4;
                 if !straight {
+                    let samples = gap_samples(required(b.edge(e)?.curve.as_ref())?, trim, s);
                     let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
                         k,
                         trim.clone_for_evaluation()?,
@@ -3115,7 +3245,7 @@ fn edge_geometry(
                             &on_surface,
                             domain.min(),
                             domain.max(),
-                            51,
+                            samples,
                             None,
                         )
                     {
@@ -3194,6 +3324,30 @@ fn edge_geometry(
         }
     }
     Ok(turned_back)
+}
+
+/// Not upstream: how many points [`edge_geometry`] measures an edge's gap to a trim on its
+/// surface at. The gap is thrown away: only an evaluator that is not ported stops the check
+/// there, which follows from the kinds of the curves and the surface and not from the
+/// parameter, so where each is of one kind throughout (no composite of others) the two ends
+/// say it. Elsewhere upstream's 51 points.
+fn gap_samples(edge_curve: &Curve, trim: &Curve, surface: &Surface) -> u64 {
+    let plain = |c: &Curve| {
+        matches!(
+            c.kind(),
+            CurveKind::BSpline(_) | CurveKind::Line(_) | CurveKind::Ellipse(_)
+        )
+    };
+    let flat_or_spline =
+        |s: &Surface| matches!(s.kind(), SurfaceKind::BSpline(_) | SurfaceKind::Plane(_));
+    let one_kind = flat_or_spline(surface)
+        || matches!(surface.kind(), SurfaceKind::ProceduralBlend(blend)
+            if blend.supports().into_iter().all(flat_or_spline));
+    if one_kind && plain(edge_curve) && plain(trim) {
+        2
+    } else {
+        51
+    }
 }
 
 #[cfg(test)]

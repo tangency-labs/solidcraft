@@ -1,0 +1,1 @@
+blend: rounds and chamfers of whole rims and outlines whose strips just touch, and of holes set askew, are made in closed form, not cut in one by one: exact faces, and the body lists its own faces before the new ones

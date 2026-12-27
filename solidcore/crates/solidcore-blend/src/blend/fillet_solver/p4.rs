@@ -4486,8 +4486,19 @@ fn c6_compute_point_values(
     // :3588 SER(CrvDeriv().Unitize())
     c6_unitize(point.crv_deriv_mut())?;
 
+    // (not upstream) the tangent in closed form, where the solver has one for changing offsets:
+    // the finite differences below solve two more sections for it.
     // :3596 finite differences for variable radii or at a surface/surface tangency
-    if ops.offset_radii_can_change()? || point.point_type == IntersectionPointType::TangentPoint {
+    let exact = if point.point_type == IntersectionPointType::TangentPoint {
+        None
+    } else {
+        ops.centre_tangent(k, point, point.crv_deriv())?
+    };
+    if let Some(tangent) = exact {
+        *point.crv_deriv_mut() = tangent;
+    } else if ops.offset_radii_can_change()?
+        || point.point_type == IntersectionPointType::TangentPoint
+    {
         // :3600
         compute_uv_vectors(point)?;
 
@@ -5519,6 +5530,38 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.synced(r)
     }
 
+    fn start_next_section(
+        &mut self,
+        k: &Kernel,
+        uv: [Point2; 2],
+        from: &TsectPnt,
+        to: &TsectPnt,
+        step: f64,
+        share: f64,
+    ) -> Result<()> {
+        let Some(law) = self.ops.variable_radius_mut() else {
+            return Ok(());
+        };
+        let (Some(t), Some(&end)) = (
+            law.law_parameter_after(k, from, step * share)?,
+            to.user_doubles.first(),
+        ) else {
+            return Ok(());
+        };
+        // through the far section's own parameter where it is the one the near section leads to
+        // (on a closed edge it can be a turn away), the parabola of the two and the rate
+        let start = from.user_doubles.first().copied().unwrap_or(t);
+        let led = (t - start) / share;
+        let bend = end - start - led;
+        let t = if bend.abs() <= 0.5 * led.abs() {
+            t + bend * share * share
+        } else {
+            t
+        };
+        self.ops.solver_mut().section_start = Some((uv, t));
+        Ok(())
+    }
+
     fn set_surfaces_to_zero_offset(&mut self) -> Result<()> {
         self.pre()?;
         let r = self.ops.solver_mut().set_surfaces_to_zero_offset();
@@ -5540,6 +5583,38 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.has_variable_radius_law()
     }
 
+    /// The turn left at the point's feet ([`held_turn_left`]), against the kernel's own
+    /// smoothness angle ([`corner_angle`](crate::blend::fillet_standard_solver::touch_circle::corner_angle)):
+    /// a held setback `d` needs the radius `d cot(turn / 2)`.
+    fn held_walls_are_smooth(&self, point: &TsectPnt) -> Result<bool> {
+        use crate::blend::fillet_standard_solver::touch_circle::corner_angle;
+        let solver = self.ops.solver();
+        Ok(held_turn_left(solver, point)?
+            .is_some_and(|turn| turn < corner_angle(solver.this_ang_tol_rad())))
+    }
+
+    fn held_run_on_is_over(&self, k: &Kernel, point: &TsectPnt) -> Result<bool> {
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        let solver = self.ops.solver();
+        let Some(chamfer) = solver.chamfer else {
+            return Ok(false);
+        };
+        if !held_turn_left(solver, point)?.is_some_and(|turn| turn < HELD_RUN_ON_ANGLE) {
+            return Ok(false);
+        }
+        let [a, b] = chamfer.setbacks();
+        let reach = (HELD_RUN_ON * (a + b)).max(2.0 * solver.trace_reach_along);
+        for (rail, srf) in [(0, SrfIndex::First), (1, SrfIndex::Second)] {
+            let base = offset_surface(&*self.ops, rail)?.base_surface();
+            match past_its_surface(k, base, point.uv_pos(srf)) {
+                Ok(past) if past >= reach => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
         if !self.ops.has_variable_radius_law() || !self.ops.offset_radii_can_change()? {
             return Ok(None);
@@ -5549,6 +5624,10 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
 
     fn extension_radius_floor(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
         self.ops.extension_radius_floor(point)
+    }
+
+    fn per_end_run_on_ends(&mut self, point: &TsectPnt) -> bool {
+        self.ops.per_end_run_on_ends(point)
     }
 
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
@@ -5859,9 +5938,76 @@ impl crate::blend::fillet_solver::curve_blend_sih::SmoothingSolver for Intersect
     }
 }
 
+/// The angle between the faces' inward normals at `point` that the chamfer `solver` holds at
+/// every station has left before it has no radius: all of it for two setbacks, which need the
+/// faces to turn at all, and what is over its own angle for a distance and an angle, whose line
+/// is along the other face where they turn by just that. `None` where the chamfer holds nothing.
+fn held_turn_left(solver: &FilletSolver, point: &TsectPnt) -> Result<Option<f64>> {
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+    use crate::surface::procedural_blend::chamfer::StationSize;
+    let taken = match solver.station_size() {
+        None => return Ok(None),
+        Some(StationSize::Setbacks(_)) => 0.0,
+        Some(StationSize::Angle(held)) => held.angle,
+    };
+    let inward0 = point.srf_norm(SrfIndex::First) * solver.orientation(0)?;
+    let inward1 = point.srf_norm(SrfIndex::Second) * solver.orientation(1)?;
+    Ok(Some(inward0.angle_between(inward1)? - taken))
+}
+
+/// How far past its faces' surfaces the run-on of a chamfer that holds its setbacks goes at
+/// least, in the sum of the setbacks (an angle's as measured at its reference wedge): its strip
+/// is hardly wider than that, and the edges that end it lie on the surfaces. (Upstream runs an
+/// arc's blend on five radii.)
+const HELD_RUN_ON: f64 = 4.0;
+
+/// The angle between the faces' normals (radians, 15 degrees) under which such a run-on ends: the
+/// chamfer's radius is some eight times its setback there, and grows without use.
+const HELD_RUN_ON_ANGLE: f64 = crate::math::PI / 12.0;
+
+/// How far (3D) the parameters `uv` lie past the domain of `surface`, along its tangents at the
+/// domain's nearest point, as a surface is continued. 0 within it, in a direction it closes in,
+/// and for a surface that is not a B-spline: another one's domain does not say where its face ends.
+fn past_its_surface(k: &Kernel, surface: &Surface, uv: Point2) -> Result<f64> {
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(0.0);
+    }
+    let own = surface.natural_uv_domain_with_nurb(k)?;
+    let at = Point2::new(
+        uv.x.max(own.min.x).min(own.max.x),
+        uv.y.max(own.min.y).min(own.max.y),
+    );
+    let [round_u, round_v] = super::p1::seam_periods(k, surface)?;
+    let u = if round_u.is_some() { 0.0 } else { uv.x - at.x };
+    let v = if round_v.is_some() { 0.0 } else { uv.y - at.y };
+    let (_, du, dv) =
+        surface.evaluate_1st_derivatives(k, at, at.x >= own.max.x, at.y >= own.max.y)?;
+    Ok((du * u + dv * v).length())
+}
+
 #[cfg(test)]
 mod c7_tests {
     use super::*;
+
+    /// Past a 2 by 1 sheet the distance is the one along its continuation; on it, 0.
+    #[test]
+    fn past_a_surface_is_measured_from_its_end() {
+        let k = &Kernel::default();
+        let sheet = bilinear([[0., 0., 0.], [0., 1., 0.], [2., 0., 0.], [2., 1., 0.]]);
+        let own = sheet.natural_uv_domain_with_nurb(k).unwrap();
+        let past = |u: f64, v: f64| {
+            let (w, h) = (own.max.x - own.min.x, own.max.y - own.min.y);
+            let uv = Point2::new(own.min.x + u * w, own.min.y + v * h);
+            past_its_surface(k, &sheet, uv).unwrap()
+        };
+        assert_eq!(past(0.5, 1.0), 0.0);
+        let (_, du, dv) = sheet
+            .evaluate_1st_derivatives(k, own.min, false, false)
+            .unwrap();
+        let (w, h) = (own.max.x - own.min.x, own.max.y - own.min.y);
+        assert!((past(2.0, 0.5) - du.length() * w).abs() < 1e-12);
+        assert!((past(0.5, -3.0) - 3.0 * dv.length() * h).abs() < 1e-12);
+    }
     use crate::intersect::surface_intersector::p1::IntersectionPointType;
     use crate::nurbs::b_spline_surface::BSplineSurface;
 

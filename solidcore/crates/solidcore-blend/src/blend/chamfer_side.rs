@@ -21,7 +21,9 @@
 //! its edge's wedge is narrowest (#25530).
 
 use crate::math::det;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_over_box_about, nurbs_partials_over_box_centred, NurbsCurve,
@@ -30,6 +32,7 @@ use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
 use crate::curve::curve::{Curve, CurveKind};
+use crate::error::blend::{BlendFailure, SectionProof};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
@@ -412,6 +415,7 @@ impl Ord for Piece {
 /// One face of an edge as [`widest_wedge_bound`] encloses it: its trim curve, its surface's
 /// net, the range its uv is clamped to, the centre of the sphere its surface is (if it is
 /// one) and the sign that turns its normal outward.
+#[derive(PartialEq)]
 struct Side {
     trim: NurbsCurve,
     net: Nurbs,
@@ -433,6 +437,43 @@ fn dot(a: V3<Ivl>, b: V3<Ivl>) -> Ivl {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
+/// `a` over the size of its component farthest from 0: that one is then exactly 1 or -1, and the
+/// others no longer vary with the speed the curve through them runs at. The direction is `a`'s;
+/// `a` itself where every component's enclosure holds 0.
+fn by_its_largest(a: V3<Ivl>) -> V3<Ivl> {
+    let (x, y, z) = (a.x.mig(), a.y.mig(), a.z.mig());
+    let most = x.max(y).max(z);
+    if !(most > 0.0 && most.is_finite()) {
+        return a;
+    }
+    let one = |c: Ivl| Ivl::from(if c.lo > 0.0 { 1.0 } else { -1.0 });
+    let over = |c: Ivl| {
+        let by = one(c) / c;
+        V3 {
+            x: a.x * by,
+            y: a.y * by,
+            z: a.z * by,
+        }
+    };
+    // (the component over its own size is one number, which interval division forgets)
+    if x == most {
+        V3 {
+            x: one(a.x),
+            ..over(a.x)
+        }
+    } else if y == most {
+        V3 {
+            y: one(a.y),
+            ..over(a.y)
+        }
+    } else {
+        V3 {
+            z: one(a.z),
+            ..over(a.z)
+        }
+    }
+}
+
 /// `x` clamped to `[r.lo, r.hi]`, end by end: holds the clamp of every number in `x`.
 fn clamped(x: Ivl, r: Ivl) -> Ivl {
     let c = |t: f64| t.max(r.lo).min(r.hi);
@@ -446,12 +487,26 @@ impl Side {
     /// point, of length its radius; `S_u x S_v` vanishes at its poles, where a piece's
     /// cosine would be the whole line however far it is halved.
     fn normal_over(&self, t: Ivl) -> Result<V3<Ivl>> {
+        Ok(self.normals_over(t)?.0)
+    }
+
+    /// [`Self::normal_over`], and over a stretch the same direction by another way: `S_u` and
+    /// `S_v` first taken [`by_its_largest`] component. Along an iso-line whose partials keep
+    /// their directions while its parameter's speed changes, only that one is constant.
+    fn normals_over(&self, t: Ivl) -> Result<(V3<Ivl>, Option<V3<Ivl>>)> {
         let at = curve_derivs_over(&self.trim, t, 0, None)?;
         let p = at
             .first()
             .copied()
             .ok_or_else(|| invalid("a trim curve has no point"))?;
         let (u, v) = (clamped(p.x, self.u), clamped(p.y, self.v));
+        let s = Ivl::from(self.sign);
+        let signed = |n: V3<Ivl>| V3 {
+            x: n.x * s,
+            y: n.y * s,
+            z: n.z * s,
+        };
+        let mut direction = None;
         let n = if let Some(c) = self.centre {
             // `S - c` taken about `c` before the rational quotient avoids coordinate
             // amplification on a sphere far from the origin.
@@ -471,14 +526,13 @@ impl Side {
             // `S_u` and `S_v` stay narrow far from the origin (#29954).
             let partials =
                 nurbs_partials_over_box_centred(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
-            cross(partials.at(1, 0), partials.at(0, 1))
+            let (du, dv) = (partials.at(1, 0), partials.at(0, 1));
+            if t.lo < t.hi {
+                direction = Some(signed(cross(by_its_largest(du), by_its_largest(dv))));
+            }
+            cross(du, dv)
         };
-        let s = Ivl::from(self.sign);
-        Ok(V3 {
-            x: n.x * s,
-            y: n.y * s,
-            z: n.z * s,
-        })
+        Ok((signed(n), direction))
     }
 }
 
@@ -566,11 +620,21 @@ fn length_squared(a: V3<Ivl>) -> Ivl {
 /// in `t`; the whole line where a normal's enclosure holds 0. The lengths are enclosed by
 /// [`length_squared`]: `dot(n, n)` would let a component's enclosure that holds 0 (one wide
 /// across a knot of the face's net) pull the length's lower end to 0 or below, and the cosine
-/// to the whole line, though the normal is nowhere near 0 (#19691).
+/// to the whole line, though the normal is nowhere near 0 (#19691). Over a stretch, what both
+/// ways [`Side::normals_over`] has of the normals say, so never wider than the first alone.
 fn normals_cos_over(sides: &[Side; 2], t: Ivl) -> Result<Ivl> {
     let [a, b] = sides;
-    let (na, nb) = (a.normal_over(t)?, b.normal_over(t)?);
-    Ok(dot(na, nb) / (length_squared(na).sqrt() * length_squared(nb).sqrt()))
+    let ((na, da), (nb, db)) = (a.normals_over(t)?, b.normals_over(t)?);
+    let cos = |na: V3<Ivl>, nb: V3<Ivl>| {
+        dot(na, nb) / (length_squared(na).sqrt() * length_squared(nb).sqrt())
+    };
+    let c = cos(na, nb);
+    if da.is_none() && db.is_none() {
+        return Ok(c);
+    }
+    // (both hold every cosine there is over `t`: they share it)
+    let d = cos(da.unwrap_or(na), db.unwrap_or(nb));
+    Ok(Ivl::new(c.lo.max(d.lo), c.hi.min(d.hi)))
 }
 
 /// An upper bound on the wedge between the faces of edge `e` anywhere along it (radians, the
@@ -591,7 +655,13 @@ fn normals_cos_over(sides: &[Side; 2], t: Ivl) -> Result<Ivl> {
 /// the enclosures.
 pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<WedgeBound> {
     let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
-    let (top, _, pieces) = cosine_search(&sides, (t0, t1), &[t_mid], 1.0, gap, MAX_WEDGE_PIECES)?;
+    let asked = Asked {
+        sides,
+        range: (t0, t1),
+        seeds: vec![t_mid],
+        sign: 1.0,
+    };
+    let (top, _, pieces) = cosine_search(k, asked, gap, MAX_WEDGE_PIECES)?;
     // the wedge is pi less the normals' angle: acos(-c), rounded up; a cosine enclosed at 1 or
     // above (or not at all) is clamped to -1, a wedge of pi
     Ok(WedgeBound {
@@ -665,14 +735,13 @@ pub fn widest_wedge_at_points(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64
 /// As [`widest_wedge_bound`].
 pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
     let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
-    let (_, at, _) = cosine_search(
-        &sides,
-        (t0, t1),
-        &[t_mid, t0, t1],
-        -1.0,
-        gap,
-        NARROWEST_PIECES,
-    )?;
+    let asked = Asked {
+        sides,
+        range: (t0, t1),
+        seeds: vec![t_mid, t0, t1],
+        sign: -1.0,
+    };
+    let (_, at, _) = cosine_search(k, asked, gap, NARROWEST_PIECES)?;
     Ok(at)
 }
 
@@ -684,15 +753,37 @@ pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) ->
 /// As [`widest_wedge_bound`].
 pub fn widest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
     let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
-    let (_, at, _) = cosine_search(
-        &sides,
-        (t0, t1),
-        &[t_mid, t0, t1],
-        1.0,
-        gap,
-        NARROWEST_PIECES,
-    )?;
+    let asked = Asked {
+        sides,
+        range: (t0, t1),
+        seeds: vec![t_mid, t0, t1],
+        sign: 1.0,
+    };
+    let (_, at, _) = cosine_search(k, asked, gap, NARROWEST_PIECES)?;
     Ok(at)
+}
+
+/// The gap on the cosine and the most pieces [`wedge_stays_open`] proves with: a wedge of 42
+/// degrees or more all along its edge is seen open in a few pieces.
+const OPEN_GAP: f64 = 0.25;
+const OPEN_PIECES: usize = 32;
+
+/// Whether the wedge of edge `e` is proved to be nowhere 0: the greatest cosine it has along the
+/// edge, bounded as [`widest_wedge_bound`] bounds the least, stays under 1. `false` proves nothing.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn wedge_stays_open(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    // the wedge's cosine is the normals' cosine turned over
+    let asked = Asked {
+        sides,
+        range: (t0, t1),
+        seeds: vec![t_mid],
+        sign: -1.0,
+    };
+    let (top, _, _) = cosine_search(k, asked, OPEN_GAP, OPEN_PIECES)?;
+    Ok(top < 1.0 - 1.0e-6)
 }
 
 /// The most pieces [`narrowest_wedge_station`] splits an edge into: fewer than a bound's, as
@@ -714,64 +805,283 @@ fn edge_sides(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<([Side; 2], f64, f6
     Ok((sides, t0.min(t1), t0.max(t1), t_mid))
 }
 
-/// The branch and bound of [`widest_wedge_bound`] on `sign` times the normals' cosine over
-/// `[t0, t1]`: the upper end of its enclosure, within `gap` of the largest value proved at a
-/// single parameter where `max_pieces` allows; that parameter (the first of `seeds`
-/// at the start, which are tried first); and the pieces enclosed.
-fn cosine_search(
-    sides: &[Side; 2],
-    (t0, t1): (f64, f64),
-    seeds: &[f64],
+/// A search for the largest value along an edge of `sign` times its faces' normals' cosine: the
+/// faces, the range, the parameters tried first and the sign.
+#[derive(PartialEq)]
+struct Asked {
+    sides: [Side; 2],
+    range: (f64, f64),
+    seeds: Vec<f64>,
     sign: f64,
-    gap: f64,
-    max_pieces: usize,
-) -> Result<(f64, f64, usize)> {
-    let over = |t: Ivl| -> Result<Ivl> {
-        let c = normals_cos_over(sides, t)?;
-        Ok(if sign < 0.0 {
+}
+
+impl Asked {
+    /// How many numbers its faces' nets hold.
+    fn numbers(&self) -> usize {
+        let of = |s: &Side| s.net.pw.len() + s.net.u.len() + s.net.v.len();
+        self.sides.iter().map(of).sum()
+    }
+
+    /// `sign` times the cosine, enclosed over `t`.
+    fn over(&self, t: Ivl) -> Result<Ivl> {
+        let c = match normals_cos_over(&self.sides, t) {
+            Ok(c) => c,
+            // a stretch too long to prove a rational face's weights positive over says nothing
+            // yet: it is halved, as one whose normals' enclosure holds 0 is
+            Err(e)
+                if t.lo < t.hi
+                    && matches!(
+                        e.blend_failure(),
+                        Some(BlendFailure::SectionNotProved(
+                            SectionProof::FaceWeightPositive
+                        ))
+                    ) =>
+            {
+                Ivl::whole()
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(if self.sign < 0.0 {
             Ivl::new(-c.hi, -c.lo)
         } else {
             c
         })
-    };
-    // the largest value proved at one parameter: a lower bound on the largest of all
-    let mut least = f64::NEG_INFINITY;
-    let mut at = seeds.first().copied().unwrap_or(t0);
-    for &t in seeds {
-        let lo = over(Ivl::from(t))?.lo;
-        if lo > least {
-            (least, at) = (lo, t);
-        }
     }
-    let mut pieces = BinaryHeap::new();
-    pieces.push(Piece {
-        hi: over(Ivl::new(t0, t1))?.hi,
-        a: t0,
-        z: t1,
-    });
-    while pieces.len() <= max_pieces {
-        let Some(piece) = pieces.pop() else {
-            break;
-        };
-        let Piece { hi, a, z } = piece;
-        let m = 0.5 * (a + z);
-        // halved while it is past the gap and its middle splits it
-        let splits = hi - least > gap && a < m && m < z;
-        if !splits {
-            pieces.push(piece);
-            break;
+}
+
+/// A search before one of its halvings, all its end is read from.
+#[derive(Clone, Copy)]
+struct Step {
+    /// The upper end of the piece to halve next, and of all of them.
+    hi: f64,
+    top: f64,
+    /// The largest value proved at one parameter, and that parameter.
+    least: f64,
+    at: f64,
+    /// Whether that piece's middle splits it.
+    splits: bool,
+}
+
+/// A search as far as it was run. The piece halved next is the same whatever the gap: the gap and
+/// the most pieces only say where the search ends, so one search answers for each of them.
+struct Search {
+    steps: Vec<Step>,
+    pieces: BinaryHeap<Piece>,
+}
+
+impl Search {
+    fn begin(asked: &Asked) -> Result<Search> {
+        let (t0, t1) = asked.range;
+        // the largest value proved at one parameter: a lower bound on the largest of all
+        let mut least = f64::NEG_INFINITY;
+        let mut at = asked.seeds.first().copied().unwrap_or(t0);
+        for &t in &asked.seeds {
+            let lo = asked.over(Ivl::from(t))?.lo;
+            if lo > least {
+                (least, at) = (lo, t);
+            }
         }
-        let lo = over(Ivl::from(m))?.lo;
+        let mut search = Search {
+            steps: Vec::new(),
+            pieces: BinaryHeap::new(),
+        };
+        search.pieces.push(Piece {
+            hi: asked.over(Ivl::new(t0, t1))?.hi,
+            a: t0,
+            z: t1,
+        });
+        search.note(least, at);
+        Ok(search)
+    }
+
+    /// Adds the step the search is before.
+    fn note(&mut self, least: f64, at: f64) {
+        let Some(&Piece { hi, a, z }) = self.pieces.peek() else {
+            return;
+        };
+        let m = 0.5 * (a + z);
+        // (the greatest piece's end, but for one that is no number)
+        let top = if hi.is_nan() {
+            let ends = self.pieces.iter().map(|p| p.hi);
+            ends.fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            hi
+        };
+        self.steps.push(Step {
+            hi,
+            top,
+            least,
+            at,
+            splits: a < m && m < z,
+        });
+    }
+
+    /// Halves the greatest piece.
+    fn halve(&mut self, asked: &Asked) -> Result<()> {
+        let (Some(last), Some(piece)) = (self.steps.last().copied(), self.pieces.pop()) else {
+            return Err(invalid("a search along an edge has no piece left"));
+        };
+        let Step {
+            mut least, mut at, ..
+        } = last;
+        let Piece { a, z, .. } = piece;
+        let m = 0.5 * (a + z);
+        let lo = asked.over(Ivl::from(m))?.lo;
         if lo > least {
             (least, at) = (lo, m);
         }
         for (a, z) in [(a, m), (m, z)] {
-            let hi = over(Ivl::new(a, z))?.hi;
-            pieces.push(Piece { hi, a, z });
+            let hi = asked.over(Ivl::new(a, z))?.hi;
+            self.pieces.push(Piece { hi, a, z });
+        }
+        self.note(least, at);
+        Ok(())
+    }
+
+    /// Where the search ends for `gap` and `max_pieces`, run on from where it is.
+    fn end(&mut self, asked: &Asked, gap: f64, max_pieces: usize) -> Result<(f64, f64, usize)> {
+        let mut pieces = 0;
+        loop {
+            let Some(&step) = self.steps.get(pieces) else {
+                self.halve(asked)?;
+                continue;
+            };
+            pieces += 1;
+            // halved while it is past the gap and its middle splits it
+            let halved = step.hi - step.least > gap && step.splits;
+            if pieces > max_pieces || !halved {
+                return Ok((step.top, step.at, pieces));
+            }
         }
     }
-    let top = pieces.iter().fold(f64::NEG_INFINITY, |t, p| t.max(p.hi));
-    Ok((top, at, pieces.len()))
+}
+
+/// A search kept with what it was asked of; `None` until it begins, and after it failed.
+struct Kept {
+    asked: Asked,
+    search: Mutex<Option<Search>>,
+    /// The numbers it holds: its faces' nets and its steps (its trims are left out).
+    size: AtomicUsize,
+}
+
+/// How many searches are kept whatever their size: two a side of each edge of a chain of eight.
+const KEPT_SEARCHES: usize = 32;
+
+/// The numbers the searches kept may hold between them past the last [`KEPT_SEARCHES`]: 32 MB. A
+/// chamfer of hundreds of rims asks for all their searches again at every size it is tried at.
+const KEPT_NUMBERS: usize = 1 << 22;
+
+/// Lets go of the oldest of `all` until the next one has room.
+fn make_room(all: &mut VecDeque<Arc<Kept>>) {
+    let size = |kept: &Arc<Kept>| kept.size.load(Ordering::Relaxed);
+    let mut held: usize = all.iter().map(size).sum();
+    while all.len() >= KEPT_SEARCHES && held > KEPT_NUMBERS {
+        let Some(oldest) = all.pop_front() else {
+            return;
+        };
+        held = held.saturating_sub(size(&oldest));
+    }
+}
+
+/// The searches run last. A chamfer is tried several times on one body (held at every station, with
+/// one offset, at a looser tolerance, at another size), and none of that moves its faces or edges.
+static SEARCHES: Mutex<VecDeque<Arc<Kept>>> = Mutex::new(VecDeque::new());
+
+/// Works out beside each other the searches [`narrowest_wedge_station`] and
+/// [`widest_wedge_bound`] make for each of `edges` at the gaps given with it, for those calls to
+/// take up ([`cosine_search`] keeps them). An edge they cannot be asked for is passed over: the
+/// call says why.
+///
+/// # Errors
+/// A cancellation.
+pub(crate) fn search_wedges_ahead(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[(EdgeId, Option<f64>, f64)],
+) -> Result<()> {
+    if !k.memoize_curve_caches || solidcore_kernel::works_alone(k) {
+        return Ok(());
+    }
+    let mut asked = Vec::new();
+    for &(e, narrowest, widest) in edges {
+        let mut ask = |sign: f64, gap: f64, most: usize| -> Result<()> {
+            if !(gap.is_finite() && gap > 0.0) {
+                return Ok(());
+            }
+            let (sides, t0, t1, t_mid) = match edge_sides(k, b, e) {
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(()),
+                Ok(found) => found,
+            };
+            let mut seeds = vec![t_mid];
+            if sign < 0.0 {
+                seeds.extend([t0, t1]);
+            }
+            let search = Asked {
+                sides,
+                range: (t0, t1),
+                seeds,
+                sign,
+            };
+            asked.push(Mutex::new(Some((search, gap, most))));
+            Ok(())
+        };
+        if let Some(gap) = narrowest {
+            ask(-1.0, gap, NARROWEST_PIECES)?;
+        }
+        ask(1.0, widest, MAX_WEDGE_PIECES)?;
+    }
+    if asked.len() > 1 {
+        let _ = solidcore_kernel::work_out_beside(k, asked.len(), |wk, i| {
+            let mut slot = asked.get(i)?.lock().unwrap_or_else(PoisonError::into_inner);
+            let (search, gap, most) = slot.take()?;
+            cosine_search(wk, search, gap, most).ok()
+        });
+    }
+    Ok(())
+}
+
+/// The branch and bound of [`widest_wedge_bound`] on `asked`: the upper end of its enclosure,
+/// within `gap` of the largest value proved at a single parameter where `max_pieces` allows; that
+/// parameter (the first of the seeds at the start, which are tried first); and the pieces
+/// enclosed. A search asked before, whatever its gap, is taken up where it ended: by the content
+/// of its faces and trims, so the answer is the one a new search gives.
+fn cosine_search(
+    k: &Kernel,
+    asked: Asked,
+    gap: f64,
+    max_pieces: usize,
+) -> Result<(f64, f64, usize)> {
+    crate::profile::profile_scope!(k, "blend::chamfer_side::cosine_search");
+    if !k.memoize_curve_caches {
+        return Search::begin(&asked)?.end(&asked, gap, max_pieces);
+    }
+    let kept = {
+        let mut all = SEARCHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = all.iter().find(|kept| kept.asked == asked).cloned();
+        found.unwrap_or_else(|| {
+            let new = Arc::new(Kept {
+                size: AtomicUsize::new(asked.numbers()),
+                asked,
+                search: Mutex::new(None),
+            });
+            make_room(&mut all);
+            all.push_back(Arc::clone(&new));
+            new
+        })
+    };
+    // (another thread's same search is waited for, not run twice)
+    let mut slot = kept.search.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut search = match slot.take() {
+        Some(search) => search,
+        None => Search::begin(&kept.asked)?,
+    };
+    let end = search.end(&kept.asked, gap, max_pieces)?;
+    // (a step and the piece it adds: eight numbers)
+    let size = kept.asked.numbers() + 8 * search.steps.len();
+    kept.size.store(size, Ordering::Relaxed);
+    *slot = Some(search);
+    Ok(end)
 }
 
 #[cfg(test)]
@@ -801,6 +1111,48 @@ mod tests {
         );
         assert_ne!(leans[0].0, leans[1].0);
         assert!(faces_along(&k, &mut b, e, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    }
+
+    /// Small searches are kept past the last few, and big ones make the oldest give way to them.
+    #[test]
+    fn searches_are_kept_by_what_they_hold() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let e = b.edge_list()[0];
+        let mut kept = |size: usize| {
+            let (sides, t0, t1, t_mid) = edge_sides(&k, &mut b, e).unwrap();
+            Arc::new(Kept {
+                asked: Asked {
+                    sides,
+                    range: (t0, t1),
+                    seeds: vec![t_mid],
+                    sign: 1.0,
+                },
+                search: Mutex::new(None),
+                size: AtomicUsize::new(size),
+            })
+        };
+        let mut all = VecDeque::new();
+        for _ in 0..4 * KEPT_SEARCHES {
+            make_room(&mut all);
+            all.push_back(kept(100));
+        }
+        assert_eq!(all.len(), 4 * KEPT_SEARCHES);
+        for _ in 0..2 * KEPT_SEARCHES {
+            make_room(&mut all);
+            all.push_back(kept(KEPT_NUMBERS));
+        }
+        assert_eq!(all.len(), KEPT_SEARCHES);
+    }
+
+    /// A box edge's wedge is square all along: proved to be nowhere 0.
+    #[test]
+    fn a_box_edge_s_wedge_is_proved_open() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        for e in b.edge_list().to_vec() {
+            assert!(wedge_stays_open(&k, &mut b, e).unwrap());
+        }
     }
 
     /// The top front edge of a unit box again: its top leans z along a direction (0, -y, z), its
@@ -1046,6 +1398,30 @@ mod tests {
         (b, e)
     }
 
+    /// A vector over its largest component keeps its direction at every value it holds, and one
+    /// that only changes its length has one direction.
+    #[test]
+    fn a_vector_over_its_largest_component_is_free_of_its_length() {
+        let v = V3 {
+            x: Ivl::new(-6.0, -2.0),
+            y: Ivl::from(0.0),
+            z: Ivl::new(0.5, 1.0),
+        };
+        let n = by_its_largest(v);
+        assert_eq!((n.x.lo, n.x.hi), (-1.0, -1.0));
+        assert!(n.y.mag() < 1e-200, "{n:?}");
+        for (x, z) in [(-6.0, 0.5), (-2.0, 1.0), (-3.0, 0.7)] {
+            assert!(n.z.lo <= z / -x && z / -x <= n.z.hi, "{n:?}");
+        }
+        let flat = V3 {
+            x: Ivl::new(-1.0, 1.0),
+            ..v
+        };
+        assert_eq!(by_its_largest(flat).z, Ivl::from(1.0));
+        let none = V3 { z: flat.x, ..flat };
+        assert_eq!(by_its_largest(none), none);
+    }
+
     /// A gap no enclosure meets: the pieces stop at the cap, and the bound stands, from above.
     #[test]
     fn a_gap_never_met_stops_at_the_cap_with_a_bound_from_above() {
@@ -1113,6 +1489,29 @@ mod tests {
             assert!(w.wedge >= right && w.wedge - right < 1e-6, "{e:?}: {w:?}");
         }
         assert_eq!(rims, 2);
+    }
+
+    /// A search taken up where an earlier one ended, for a wider gap or a narrower one, gives what
+    /// a search of its own gives.
+    #[test]
+    fn a_wedge_search_taken_up_again_ends_as_a_new_one() {
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::new(3.0, 1.0, 0.0), 0.7, 0.5).unwrap();
+        for e in b.edge_list().to_vec() {
+            for gap in [1e-3, 1e-9, 1e-5, 0.1, 1e-9] {
+                k.memoize_curve_caches = true;
+                let kept = (
+                    widest_wedge_bound(&k, &mut b, e, gap).ok(),
+                    narrowest_wedge_station(&k, &mut b, e, gap).ok(),
+                );
+                k.memoize_curve_caches = false;
+                let new = (
+                    widest_wedge_bound(&k, &mut b, e, gap).ok(),
+                    narrowest_wedge_station(&k, &mut b, e, gap).ok(),
+                );
+                assert_eq!(format!("{kept:?}"), format!("{new:?}"), "{e:?} at {gap}");
+            }
+        }
     }
 
     /// #29954: a cylinder standing far from the origin in both X and Y (`(100000, -200000, 50000)`)

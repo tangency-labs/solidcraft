@@ -135,7 +135,7 @@ use crate::curve::curve::p2::{
     at, evaluate_continuity, is_kind_of as curve_is_kind_of, knots_ignoring_status, Curve,
     CurveEvaluate, CurveKind, KnotsWithStatus, CRV_ON_SURF_TYPE,
 };
-use crate::curve::curve::p5::CurveMemoKey;
+use crate::curve::curve::p5::{CurveMemo, CurveMemoKey};
 use crate::curve::curve::p6::{calculate_bounding_box_base, CurveHandle, DroppedPoint};
 use crate::curve::curve_cache::CurveCache;
 use crate::curve::line::Line;
@@ -339,9 +339,13 @@ pub struct CrvOnSurf {
     approx_cache: Mutex<ApproxCache>,
     /// The curve cache of the base-class drop's global solve, kept on this object as
     /// upstream's `SmCacheMgr` keeps one per curve (not a field upstream), with the
-    /// kernel state it was built under (`CurveMemoKey::of_kernel`). A copy starts
-    /// without one; every edit of the curve drops it.
+    /// kernel state it was built under (`CurveMemoKey::of_kernel`, with the accuracy asked
+    /// of the surface). A copy starts without one; every edit of the curve drops it.
     curve_cache: Mutex<Option<(CurveMemoKey, CurveCache<CurveHandle>)>>,
+    /// Not upstream: the last curve cache `make_curve_cache` built on this curve, one for the
+    /// curve and its exact copies; every edit starts an empty one. The evaluation copies start
+    /// without: a kept cache holds one, and would keep itself alive.
+    memo: CurveMemo,
 }
 
 /// An exact copy as a separate curve (the [`Curve`] copy constructor's): as upstream's
@@ -381,6 +385,7 @@ impl CrvOnSurf {
             owner_links: self.owner_links,
             approx_cache: Mutex::new(self.lock_approx_cache().clone_exact()),
             curve_cache: Mutex::new(None),
+            memo: self.memo.share(),
         }
     }
 }
@@ -399,7 +404,19 @@ impl CrvOnSurf {
             owner_links: self.owner_links,
             approx_cache: Mutex::new(self.lock_approx_cache().clone_exact()),
             curve_cache: Mutex::new(None),
+            memo: CurveMemo::new(),
         })
+    }
+
+    /// The memo of `make_curve_cache` on this curve (see the `memo` field).
+    pub(crate) const fn curve_memo(&self) -> &CurveMemo {
+        &self.memo
+    }
+
+    /// Drops the kept curve caches: the curve is about to change.
+    fn forget_curve_caches(&mut self) {
+        *self.curve_cache_mut() = None;
+        self.memo = CurveMemo::new();
     }
 
     /// The break cache, locked only for the access (a poisoned lock is recovered: the
@@ -477,6 +494,7 @@ impl CrvOnSurf {
                 parametrization_matches: false,
             }),
             curve_cache: Mutex::new(None),
+            memo: CurveMemo::new(),
         })
     }
 
@@ -660,7 +678,7 @@ impl CrvOnSurf {
 
     /// Mutable parameter curve for faithful in-place B-spline base editing.
     pub(crate) fn uv_curve_mut(&mut self) -> &mut Curve {
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
         &mut self.uv_curve
     }
 
@@ -709,7 +727,7 @@ impl CrvOnSurf {
         let same = cache.need_breaks == need_breaks && cache.breaks == breaks;
         drop(cache);
         if !same {
-            *self.curve_cache_mut() = None;
+            self.forget_curve_caches();
         }
         *self
             .break_cache
@@ -752,7 +770,7 @@ impl CrvOnSurf {
     pub fn set_uv_curve(&mut self, uv_curve: Curve) -> Result<()> {
         Surface::check_curve_evaluation_copy_depth(&uv_curve, 1)?;
         *self.uv_curve = uv_curve;
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
         // (no SetOwner of the new curve)
         self.owner_links.0 = false;
         Ok(())
@@ -1668,7 +1686,8 @@ impl CrvOnSurf {
         // this curve's own cache, for a caller without one (not for a derived object,
         // whose curve differs; not when the kernel memo is off)
         let own_key = match (cache.is_none(), derived.is_none()) {
-            (true, true) => CurveMemoKey::of_kernel(k),
+            // (the breaks are not named: whatever changes them drops the cache)
+            (true, true) => CurveMemoKey::of_kernel(k).map(|key| key.on_surface(k, &[], &[])),
             _ => None,
         };
         if let Some(key) = own_key {
@@ -1787,7 +1806,7 @@ impl CrvOnSurf {
     ///
     /// Those of the UV curve's edit (the breaks are rescaled already).
     pub fn edit_parameterization(&mut self, k: &Kernel, new_param: &Extent1d) -> Result<()> {
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
         // when appropriate scale breaks
         if !self.need_breaks() {
             let ivl = self.uv_curve.natural_interval();
@@ -1831,7 +1850,7 @@ impl CrvOnSurf {
                 },
             ));
         }
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
         self.uv_curve.reverse_parameterization(k, old_interval)
     }
 
@@ -1869,7 +1888,7 @@ impl CrvOnSurf {
         }
 
         // pass the call along to the UVCurve
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
         self.uv_curve
             .trim_with_zone_tol(k, trim_interval, mode, zone_tol_3d)?;
 
@@ -1913,7 +1932,7 @@ impl CrvOnSurf {
             return Ok(());
         }
 
-        *self.curve_cache_mut() = None;
+        self.forget_curve_caches();
 
         // Transform cached bspline approximation (status ignored)
         if let Some(a) = &mut self.approx_cache_mut().bs_approx {
@@ -2658,6 +2677,36 @@ mod tests {
         edited.set_uv_curve(c.uv_curve().clone()).unwrap();
         c.set_uv_curve(c.uv_curve().clone()).unwrap();
         assert!(!has_cache(&c));
+    }
+
+    #[test]
+    fn the_kept_drop_cache_is_not_read_at_another_net_tolerance() {
+        use crate::surface::procedural_blend::NetScope;
+        let k = Kernel::default();
+        let mut c = CrvOnSurf::new(&k, uv(), patch().into(), None, 0).unwrap();
+        let ivl = c.natural_interval();
+        let point = c.evaluate_point(&k, 0.6).unwrap();
+        let mut drop_key = || {
+            c.drop_point_base_preserving_breaks(
+                &k,
+                &ivl,
+                point,
+                None,
+                1e-6,
+                None,
+                SolverOperation::Normalize,
+                None,
+                &mut None,
+            )
+            .unwrap();
+            c.curve_cache.lock().unwrap().as_ref().map(|(key, _)| *key)
+        };
+        let exact = drop_key();
+        assert!(exact.is_some());
+        assert_eq!(drop_key(), exact);
+        let net = NetScope::with_net(&k, &mut drop_key);
+        assert!(net.is_some() && net != exact);
+        assert_eq!(drop_key(), exact);
     }
 
     #[test]

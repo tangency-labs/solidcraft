@@ -177,6 +177,35 @@ pub fn find_infinite_region(
     shell: Option<ShellId>,
     bbox: Option<&crate::geom::extent3d::Extent3d>,
 ) -> Result<Option<RegionId>> {
+    infinite_region_search(k, b, query, shell, bbox, false)
+}
+
+/// Not upstream: [`find_infinite_region`] of the whole body, for a check, which keeps nothing the
+/// rays do to `b`: the same region, each ray solved only as far as the point it aims at
+/// ([`ray_fire_near`]). On a long body a ray runs through the boxes of most faces behind that point.
+/// `query` is made of `b` as it is.
+///
+/// # Errors
+///
+/// As [`find_infinite_region`].
+pub(crate) fn find_infinite_region_near(
+    k: &mut Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+) -> Result<Option<RegionId>> {
+    crate::profile::profile_scope!(k, "check::region");
+    infinite_region_search(k, b, query, None, None, true)
+}
+
+/// [`find_infinite_region`]; `near`: [`find_infinite_region_near`].
+fn infinite_region_search(
+    k: &mut Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    shell: Option<ShellId>,
+    bbox: Option<&crate::geom::extent3d::Extent3d>,
+    near: bool,
+) -> Result<Option<RegionId>> {
     use crate::intersect::point_class::PointClassification;
     use crate::topology::brep_cache::CacheObject;
     use crate::topology::shell::{ShellRayInput, ShellRayState};
@@ -198,11 +227,25 @@ pub fn find_infinite_region(
         };
         let bounds = match supplied_box {
             Some(bounds) => bounds,
+            // (the box the rays need too, kept for them)
+            None if near => query.bounding_box(k, &mut *b)?,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
-        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
-            if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
-                return Ok(Some(region));
+        if shell_to_test.is_none() && supplied_box.is_none() {
+            if has_offset_screw_wall(b) {
+                if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
+                    return Ok(Some(region));
+                }
+            } else if near && b.face_list().len() >= FACES_WORTH_A_COPY {
+                // fired at a copy: the ray makes trims, and a check keeps nothing the rays do
+                let mut copy = b.clone_standing_for_self()?;
+                let of_copy = BrepQuery::new(query.effective_identity());
+                match exterior_from_planar_face(k, &mut copy, &of_copy, &bounds, &regions) {
+                    Ok(Some(region)) => return Ok(Some(region)),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // (the rays below are asked, as for a body without such a face)
+                    Ok(None) | Err(_) => {}
+                }
             }
         }
         let ray_start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
@@ -386,12 +429,18 @@ pub fn find_infinite_region(
                     }
                 }
             }
+            let reach = direction.length();
             direction = ray_direction(direction)?;
             // (the rays solve on one cache: nothing edits the B-rep in between)
-            let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
-                brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
+            let mut fire = |b: &mut Brep, start: Point3, direction: Vec3, reach: f64| {
+                let reach = near.then_some(reach);
+                let hit = brep_ray_fire(k, query, b, start, direction, tolerance, reach)?;
+                if let Some(hit) = &hit {
+                    state.region = hit.region;
+                }
+                Ok::<_, SolidError>(hit)
             };
-            let mut hit = fire(b, ray_start, direction)?.map(|hit| (hit, direction));
+            let mut hit = fire(b, ray_start, direction, reach)?.map(|hit| (hit, direction));
             if hit.is_none() {
                 // Native retries use edges[0], not the closest sampled edge.
                 let edge_id = *required(edges.first(), "missing first ray edge")?;
@@ -402,12 +451,12 @@ pub fn find_infinite_region(
                 let interval = record.interval;
                 let point = curve.evaluate_point(k, interval.evaluate(0.789))?;
                 let ray = point - ray_start;
-                hit = fire(b, ray_start, ray)?.map(|hit| (hit, ray));
+                hit = fire(b, ray_start, ray, ray.length())?.map(|hit| (hit, ray));
                 if hit.is_none() {
                     let point = curve.evaluate_point(k, interval.evaluate(0.189))?;
                     let start = bounds.min() - (bounds.max() - bounds.min()) * 0.5;
                     let ray = point - start;
-                    hit = fire(b, start, ray)?.map(|hit| (hit, ray));
+                    hit = fire(b, start, ray, ray.length())?.map(|hit| (hit, ray));
                 }
             }
             let Some((hit, ray)) = hit else {
@@ -415,7 +464,7 @@ pub fn find_infinite_region(
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 if let Some(region) =
-                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start, near)?
                 {
                     return Ok(Some(region));
                 }
@@ -429,7 +478,13 @@ pub fn find_infinite_region(
     ))
 }
 
-/// Use the extra witness only for bodies with an exact offset screw wall.
+/// From how many faces on a check asks a flat end face first ([`exterior_from_planar_face`]): the
+/// rays aimed at edges beside curved faces can need many more to tell the side they come from, 0.9 s
+/// on a shaft of 750 faces. On a small body they cost less than the copy and the trims of this one.
+const FACES_WORTH_A_COPY: usize = 64;
+
+/// Use the extra witness only for bodies with an exact offset screw wall, and in a check of a body
+/// of many faces ([`FACES_WORTH_A_COPY`]).
 fn has_offset_screw_wall(b: &Brep) -> bool {
     b.face_list().iter().any(|&face| {
         b.face(face)
@@ -613,6 +668,7 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
 /// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
 /// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
 /// curves, and what is built from `b` later would come out differently for having been asked.
+/// `near`: each solved only as far as it aims ([`ray_fire_near`]).
 ///
 /// # Errors
 ///
@@ -624,6 +680,7 @@ fn region_by_clear_rays(
     edges: &[EdgeId],
     parameters: &[f64],
     start: Point3,
+    near: bool,
 ) -> Result<Option<RegionId>> {
     let mut copy = b.clone_standing_for_self()?;
     let query = BrepQuery::new(query.effective_identity());
@@ -644,8 +701,9 @@ fn region_by_clear_rays(
         let record = b.edge(e)?;
         let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
         let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
+        let reach = near.then_some(aim.length());
         let Ok(aim) = aim.unitize() else { continue };
-        let hit = query.ray_fire_live(k, &mut copy, start, aim, tolerance, None);
+        let hit = ray_fire_near(k, &query, &mut copy, start, aim, tolerance, reach);
         let Some(hit) = crate::error::native_failure(hit)? else {
             continue;
         };
@@ -666,25 +724,60 @@ fn region_by_clear_rays(
 }
 
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
-/// on `query`'s cache: the hit, with the region in `state`, on success, `None` on
-/// an ordinary failure (the caller tries its next ray). Errors with no upstream status
-/// propagate, as for the shell ray fires. The intersection is not read
-/// after the ray fires, so `state.classification` stays as it was.
-fn brep_ray_fire<O>(
+/// on `query`'s cache: the hit on success, `None` on an ordinary failure (the caller tries its
+/// next ray). Errors with no upstream status propagate, as for the shell ray fires. `reach` as
+/// [`ray_fire_near`] takes it.
+fn brep_ray_fire(
     k: &Kernel,
     query: &BrepQuery<'_>,
     b: &mut Brep,
     start: Point3,
     direction: Vec3,
     tolerance: f64,
-    state: &mut crate::topology::shell::ShellRayState<O>,
+    reach: Option<f64>,
 ) -> Result<Option<RayFireResult>> {
-    let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
-    let hit = crate::error::native_failure(fired)?;
-    if let Some(hit) = &hit {
-        state.region = hit.region;
+    let fired = ray_fire_near(k, query, b, start, direction, tolerance, reach);
+    crate::error::native_failure(fired)
+}
+
+/// How many of the distances a ray fire takes as one hit a near ray is solved past its aim.
+const PAST_THE_AIM: f64 = 64.0;
+
+/// Not upstream: the ray fire of `query` from `start`. `reach`: how far along the ray the point it
+/// aims at lies, a point of `b`, so the first hit is no farther. The ray is solved to a little past
+/// it, which leaves out the faces, edges and vertices whose boxes it enters beyond that and changes
+/// nothing of the others' hits; the ray fire reads only those at the first hit. A ray that so finds
+/// nothing at its aim is solved in full, as is one without `reach`.
+///
+/// # Errors
+///
+/// Those of the ray fire.
+fn ray_fire_near(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &mut Brep,
+    start: Point3,
+    direction: Vec3,
+    tolerance: f64,
+    reach: Option<f64>,
+) -> Result<RayFireResult> {
+    if let Some(reach) = reach {
+        // (the distance within which a ray fire takes two hits for one, of the size of the body)
+        let radius = query.bounding_box(k, b)?.sphere_bound().radius;
+        let tied = crate::math::EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
+        let limit = Some(reach + PAST_THE_AIM * tied);
+        match query.ray_fire_live(k, b, start, direction, tolerance, limit) {
+            Ok(hit) => {
+                let found = &hit.intersection;
+                if found.object().is_some() && found.deviation() <= reach + tied {
+                    return Ok(hit);
+                }
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
     }
-    Ok(hit)
+    query.ray_fire_live(k, b, start, direction, tolerance, None)
 }
 
 fn ray_direction(direction: Vec3) -> Result<Vec3> {
@@ -3154,6 +3247,7 @@ fn redistribute_inner_loops(
             .copied()
             .ok_or_else(|| SolidError::invalid_input(OP, "split face without outer loopuse"))
     };
+    crate::profile::profile_scope!(k, "topology::brep::place_inner_loops");
     let original_outer = outer(b, face)?;
     let new_outer = outer(b, new_face)?;
     let missing_original = lu::is_missing_seam_at_vertices(k, b, original_outer)?;
@@ -4176,9 +4270,52 @@ mod tests {
         let edges = brep_edges(&b).unwrap();
         let start = Point3::new(30.0, 30.0, 40.0);
         assert_eq!(
-            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start, false)
+                .unwrap(),
             outside
         );
+        assert_eq!(
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start, true).unwrap(),
+            outside
+        );
+    }
+
+    /// A check's rays, solved only as far as they aim, name the region the full rays do; one that
+    /// finds nothing at its aim is solved in full.
+    #[test]
+    fn a_near_ray_names_the_region_the_full_one_does() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        for mut b in [
+            create_box(&mut k, Point3::ZERO, 10.0, 20.0, 300.0).unwrap(),
+            create_cylinder(&mut k, Point3::ZERO, 10.0, 200.0).unwrap(),
+            create_sphere(&mut k, Point3::ZERO, 10.0).unwrap(),
+        ] {
+            let outside = b.infinite_region();
+            assert!(outside.is_some());
+            let query = BrepQuery::of_brep(&b);
+            assert_eq!(
+                find_infinite_region_near(&mut k, &mut b, &query).unwrap(),
+                outside
+            );
+            assert_eq!(
+                find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+                outside
+            );
+        }
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let start = Point3::new(1.0, 2.0, 100.0);
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let tolerance = b.tolerance();
+        for reach in [None, Some(5.0), Some(70.0)] {
+            let hit = ray_fire_near(&k, &query, &mut b, start, down, tolerance, reach).unwrap();
+            assert_eq!(hit.region, b.infinite_region(), "{reach:?}");
+            assert!(
+                (hit.intersection.deviation() - 70.0).abs() < 1e-9,
+                "{reach:?}"
+            );
+        }
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

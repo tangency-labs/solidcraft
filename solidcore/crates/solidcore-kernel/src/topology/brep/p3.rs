@@ -1073,7 +1073,16 @@ pub fn topology_entity(serial: u64, key: ObjectKey) -> Option<EntityRef> {
 ///
 /// `InvalidInput` once the domain has issued every serial (`MAX_BREP_SERIAL`).
 pub fn notify_serial(context: &mut Context, b: &mut Brep) -> Result<u64> {
-    context.brep_serial(b.notify_identity_slot())
+    let before = b.notify_serial();
+    let serial = context.brep_serial(b.notify_identity_slot())?;
+    // (not upstream: owners are pointers there) a caller-named B-rep keeps geometry owned under
+    // the identities of an edit on another kernel ([`kernel_named_edit`]). The old serial can be
+    // another B-rep's in this domain, so that geometry takes the new one, as it would have had
+    // it were the edit made here.
+    if let Some(before) = before.filter(|&before| before != serial) {
+        rebind_geometry_owners(b, |e| topology_ref(before, e), |e| topology_ref(serial, e))?;
+    }
+    Ok(serial)
 }
 
 /// The context an edit's geometry identities come from: the one its notifications go

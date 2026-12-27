@@ -300,6 +300,9 @@ fn the_facing_check_gives_the_full_checks_verdict() {
     let g2 = fillet_g2_corners(&body, &edges, 5.0, &[]).unwrap();
     assert!(g2.validity_facing_out().is_empty(), "{:?}", g2.validity_facing_out());
     assert_eq!(g2.validity_facing_out(), g2.validity());
+    // no volume is worked out after it, as a measure has no trim left to make
+    assert!(crate::blend::trims_in_record(&g2));
+    assert!(measure(&g2).unwrap().volume > 0.0);
     let all: Vec<(usize, bool)> = (0..body.face_count()).map(|f| (f, true)).collect();
     let flipped = crate::surfaces::taken(&body, body.record(), &all).unwrap();
     let full = flipped.validity();

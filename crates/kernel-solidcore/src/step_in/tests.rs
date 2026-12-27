@@ -603,6 +603,20 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
 }
 
+/// A round of 0.0025 mm along that flat, 0.0010 mm wide where the flat turns least from the ring,
+/// builds: the file's spline lies 1.26e-4 mm off the ring, and at four times that, the round's
+/// tolerance, both its rails started at the edge's one vertex. It takes away far less than the
+/// spline's own share of the volume.
+#[test]
+fn a_round_narrower_than_the_rings_flat_edge_is_known_builds() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step")).unwrap();
+    let ring = &imp.bodies[0].body;
+    let rounded = fillet(ring, &[Vec3::new(23.0, 0.0, 4.0)], 0.0025).unwrap();
+    let (before, after) = (measure(ring).unwrap(), measure(&rounded).unwrap());
+    assert_eq!((after.faces, after.shells), (3, 1));
+    assert!((after.volume - before.volume).abs() < 0.06, "{} for {}", after.volume, before.volume);
+}
+
 /// The same ring with its flat's plane a hair off the edge round it (#39138), further than the
 /// 1e-5 mm the file states allows an exact pcurve: moved along x either way, or turned about y.
 /// The flat's loop still runs the way it did, so the ring is still the rest of the torus; from

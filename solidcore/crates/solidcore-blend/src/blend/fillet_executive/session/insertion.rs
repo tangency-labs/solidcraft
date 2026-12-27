@@ -265,14 +265,15 @@ pub struct TargetTopologyChanges<'a> {
     solvers: &'a [Option<SolverObject>],
     corners: &'a [FilletCorner],
     base_side: Option<usize>,
-    /// The split-off face most recently handed to [`Self::change_geometry`] or
-    /// [`Self::change_corner`] and a proved box holding it, computed once for all its
-    /// geometries and corners (#2811).
-    split_box: Option<(FaceId, Option<Extent3d>)>,
-    /// Number of geometries/corners that actually referenced the original face of the
-    /// current split face; building a proved box (which may clone the B-rep to check
-    /// missing trims) only pays off when several entities reference the split face.
-    split_matches: Option<(FaceId, usize)>,
+    /// Each split-off face handed to [`Self::change_geometry`] or [`Self::change_corner`]
+    /// with a proved box holding it, computed once for all its geometries and corners
+    /// (#2811). A split can make several faces, and each geometry asks for all of them in
+    /// turn, so one face's alone would be worked out anew, or never, for each geometry.
+    split_boxes: Vec<(FaceId, Option<Extent3d>)>,
+    /// By split-off face, the number of geometries/corners that actually referenced the
+    /// original face; building a proved box (which may clone the B-rep to check missing
+    /// trims) only pays off when several entities reference the split face.
+    split_matches: Vec<(FaceId, usize)>,
     /// [`crate::query::face::p1::proved_face_box`]'s copy of the target, where the trims
     /// a face's classification can make are made (one per B-rep, as that function asks).
     split_box_scratch: Option<Brep>,
@@ -352,8 +353,8 @@ impl<'a> TargetTopologyChanges<'a> {
             solvers,
             corners,
             base_side: None,
-            split_box: None,
-            split_matches: None,
+            split_boxes: Vec::new(),
+            split_matches: Vec::new(),
             split_box_scratch: None,
             domains: FaceDomains::default(),
             members: None,
@@ -403,11 +404,10 @@ impl<'a> TargetTopologyChanges<'a> {
     /// so it needs no classification (#2811). `None` when no box is proved (then the rail
     /// is classified as upstream); a saving only.
     fn new_face_box(&mut self, k: &Kernel, face: FaceId) -> Result<Option<Extent3d>> {
-        if let Some((cached, box_)) = self.split_box {
-            if cached == face {
-                return Ok(box_);
-            }
+        if let Some(&(_, box_)) = self.split_boxes.iter().find(|(f, _)| *f == face) {
+            return Ok(box_);
         }
+        crate::profile::profile_scope!(k, "blend::session::split_face_box");
         let box_ = match crate::query::face::p1::proved_face_box(
             k,
             &*self.target,
@@ -418,7 +418,7 @@ impl<'a> TargetTopologyChanges<'a> {
             Err(error) if error.is_unported_or_cancelled() => return Err(error),
             Err(_) => None,
         };
-        self.split_box = Some((face, box_));
+        self.split_boxes.push((face, box_));
         Ok(box_)
     }
     /// Records one geometry/corner referencing `old` for split face `new`, and returns
@@ -427,11 +427,14 @@ impl<'a> TargetTopologyChanges<'a> {
     /// side face touched by a single rail and its two end corners).
     fn new_face_box_for_match(&mut self, k: &Kernel, new: FaceId) -> Result<Option<Extent3d>> {
         const PROVED_BOX_MATCH_THRESHOLD: usize = 4;
-        let count = match self.split_matches {
-            Some((face, n)) if face == new => n + 1,
-            _ => 1,
+        let seen = self.split_matches.iter().position(|(f, _)| *f == new);
+        let count = if let Some((_, n)) = seen.and_then(|at| self.split_matches.get_mut(at)) {
+            *n += 1;
+            *n
+        } else {
+            self.split_matches.push((new, 1));
+            1
         };
-        self.split_matches = Some((new, count));
         if count < PROVED_BOX_MATCH_THRESHOLD {
             return Ok(None);
         }
@@ -575,6 +578,7 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             withheld.push((rail, edge.original_face()));
             edge.set_original_face(None);
         }
+        crate::profile::profile_scope!(k, "blend::session::split_rails");
         let result = self.pseudo.update_geom_split_face_apart_from(
             k,
             geometry,
@@ -619,6 +623,7 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         } else {
             None
         };
+        crate::profile::profile_scope!(k, "blend::session::split_corners");
         corner.update_split_face_with_breps_apart_from(
             k,
             self.pseudo,

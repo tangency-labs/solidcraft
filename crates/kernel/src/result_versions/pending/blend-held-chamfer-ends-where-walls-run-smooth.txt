@@ -1,0 +1,1 @@
+blend: a chamfer that holds its setbacks ends its run past the edge where the walls run smooth into each other, so one along the seam of two pipes can keep its size where it was built with one offset instead

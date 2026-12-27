@@ -6,6 +6,7 @@
 //! is refused with its reason.
 
 #![allow(
+    clippy::disallowed_methods, // closed-form oracles, not ops geometry
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
@@ -471,6 +472,114 @@ fn a_procedural_blend_face_grows_past_its_top_rail() {
         ),
     }
     assert!(k.work_counters.moved_edges_unproved() > 0);
+}
+
+/// A quarter cut from the curvature-continuous round of a cylinder's rim, one net turned about the
+/// axis, goes on along the rim to the half ring wherever that stays within the ring's own start and
+/// end, and up from the first two quarters to the whole ring: on the ring to the bounds, by a
+/// definition its net is proved on again. Any other ask, and one past the turn, is refused.
+#[test]
+fn a_quarter_of_a_curvature_rim_goes_on_round_to_its_ring() {
+    use solidcore::math::Vec3;
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::surface::extend::Continuity;
+    use solidcore::surface::side::BoxSide;
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    use solidcore::SolidError;
+    use solidcore_ops::{blend, make_cylinder, Blend, Corners};
+
+    common::all_fixes();
+    let b = make_cylinder([3.0, -2.0, 5.0], 10.0, 20.0).unwrap();
+    // (a quarter round from the seam, which ends on the rim too)
+    let rim = common::edge_at(&b, [3.0, 8.0, 25.0]);
+    blend(&b, Blend::Curvature, &[rim], &[1.5], &[], Corners::Filled).unwrap();
+    let (k, made) = common::kernel_copy(&b);
+    let ring = made
+        .face_list()
+        .iter()
+        .find_map(
+            |&f| match made.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::ProceduralBlend(ring) => Some((**ring).clone()),
+                _ => None,
+            },
+        )
+        .expect("the round keeps its definition");
+    let box_of = |s: &Surface| s.natural_uv_domain_with_nurb(&k).unwrap();
+    // (radius, height) and the way out from the axis
+    let place = |p: Vec3| {
+        let out = Vec3::new(p.x - 3.0, p.y + 2.0, 0.0);
+        ([out.length(), p.z], out * (1.0 / out.length()))
+    };
+    let whole = box_of(&Surface::from(ring.clone()));
+    let u = |q: f64| whole.min().x + q * (whole.max().x - whole.min().x);
+    let across = |q: f64| whole.min().y + q * (whole.max().y - whole.min().y);
+    let point = |s: &Surface, u: f64, v: f64| {
+        place(
+            s.evaluate_point(&k, solidcore::math::Point2::new(u, v))
+                .unwrap(),
+        )
+    };
+    let round = Surface::from(ring.clone());
+    let ([middle, _], _) = point(&round, u(0.0), across(0.5));
+    for start in [0.0, 0.25, 0.4] {
+        let (upto, _) = ring
+            .split_at(&k, u(start + 0.25), SurfParamType::U)
+            .unwrap();
+        let quarter = if start > 0.0 {
+            upto.split_at(&k, u(start), SurfParamType::U).unwrap().1
+        } else {
+            upto
+        };
+        let quarter = Surface::from(quarter);
+        let dom = box_of(&quarter);
+        for side in [BoxSide::UMax, BoxSide::UMin] {
+            let by = |turn: f64| {
+                let far = 2.0 * PI * middle * (turn - 0.25);
+                quarter.extended_by_distance(&k, &dom, side, Continuity::Natural, far)
+            };
+            let refused = |turn: f64| match by(turn) {
+                Err(SolidError::ExtendRefused { .. }) => {}
+                other => panic!("{start} {side:?} {turn}: {other:?}"),
+            };
+            for turn in [0.5, 1.0] {
+                let goes_on = if turn < 1.0 {
+                    start > 0.0 || side == BoxSide::UMax
+                } else {
+                    start < 0.4 && side == BoxSide::UMax
+                };
+                if !goes_on {
+                    refused(turn);
+                    continue;
+                }
+                let e = by(turn).unwrap().expect("extended");
+                let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+                    panic!("not a blend: {:?}", e.surface.kind());
+                };
+                assert!(out.recertify(&k).unwrap() <= out.bound());
+                assert!(out.bound() <= 4.1 * ring.bound(), "{}", out.bound());
+                let d = box_of(&e.surface);
+                for j in 0..=4 {
+                    let v = across(f64::from(j) / 4.0);
+                    let (on, _) = point(&round, u(0.0), v);
+                    for i in 0..=16 {
+                        let x = d.min().x + (d.max().x - d.min().x) * f64::from(i) / 16.0;
+                        let (at, _) = point(&e.surface, x, v);
+                        let off = (at[0] - on[0]).abs() + (at[1] - on[1]).abs();
+                        assert!(
+                            off <= 2.0 * (out.bound() + ring.bound()),
+                            "{start} {turn}: {off}"
+                        );
+                    }
+                    // half way round the ends point opposite ways, all the way the same
+                    let ends = [d.min().x, d.max().x].map(|x| point(&e.surface, x, v).1);
+                    let want = if turn < 1.0 { -1.0 } else { 1.0 };
+                    let miss = (ends[0] - ends[1] * want).length();
+                    assert!(miss < 1e-7, "{start} {turn}: {miss}");
+                }
+            }
+            refused(1.1);
+        }
+    }
 }
 
 /// Every continuation.

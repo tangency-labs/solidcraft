@@ -1492,6 +1492,9 @@ pub struct FilletBrep {
     /// Not upstream: the knees of the end ribs built at tangent ends
     /// ([`FilletBrep::note_end_rib_knee`]).
     end_rib_knees: Vec<EndRibKnee>,
+    /// Not upstream: the crossings of two blends worked out ahead of the corners that take
+    /// them ([`FilletBrep::work_out_crossings_ahead`]).
+    pub(super) crossings_ahead: super::crossings_ahead::CrossingsAhead,
 }
 
 /// Not upstream: the middle point of each of a list of B-rep edges, found at the first ask.
@@ -1583,6 +1586,7 @@ impl FilletBrep {
             geoms: Vec::new(),
             editing_enabled: true,
             end_rib_knees: Vec::new(),
+            crossings_ahead: super::crossings_ahead::CrossingsAhead::default(),
         }
     }
 
@@ -1878,9 +1882,25 @@ impl FilletBrep {
     ///
     /// [`SolidError::InvalidInput`] for an unknown id.
     pub fn geom_mut(&mut self, g: FilletGeomId) -> Result<&mut FilletGeom> {
+        // (the caller may write its surface)
+        self.crossings_ahead.forget(g);
         self.geoms
             .get_mut(g.0 as usize)
             .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))
+    }
+
+    /// Not upstream: `eu` added to the side edge uses of geometry `g`
+    /// ([`FilletGeom::add_side_fillet_edgeuse`]), its surface left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown id.
+    pub(super) fn add_side_edgeuse(&mut self, g: FilletGeomId, eu: EdgeuseId) -> Result<()> {
+        self.geoms
+            .get_mut(g.0 as usize)
+            .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))?
+            .add_side_fillet_edgeuse(eu);
+        Ok(())
     }
 
     // ---- SmFilletVertexuse ----------------------------------------------------------
@@ -2577,15 +2597,38 @@ impl FilletBrep {
         // more than the zone tolerance apart, the ones the face builder makes edges of their
         // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
         // an axis, still matches none and is refused as before.
+        //
+        // The stitch squeezes an edge as long as its two ends' tolerances added, and the vertex it
+        // keeps has its own until the tolerance update after the blend. So a vertex at which edges
+        // end at both of the curve's ends, which only that squeeze joins, holds it that far out.
         let from = curve_3d.evaluate_point(k, ivl.min())?;
         let to = curve_3d.evaluate_point(k, ivl.max())?;
         if from.distance(to) > fillet_brep.tolerance() {
             if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
+                let mut ends = Vec::new();
+                for &pe in edges {
+                    let edge = fillet_brep.edge(pe)?;
+                    let Some(c) = edge.curve.as_ref() else {
+                        continue;
+                    };
+                    let (start, end) = edge_unit::start_end_vertices(fillet_brep, pe)?;
+                    ends.push((start, c.evaluate_point(k, edge.interval.evaluate(0.0))?));
+                    ends.push((end, c.evaluate_point(k, edge.interval.evaluate(1.0))?));
+                }
                 for &v in fillet_brep.vertex_list() {
                     let vertex = fillet_brep.vertex(v)?;
+                    let ends_at = |at: Point3| {
+                        ends.iter()
+                            .any(|&(w, p)| w == Some(v) && p.distance(at) < scaled_zero)
+                    };
+                    let reach = if ends_at(from) && ends_at(to) {
+                        vertex.tolerance + fillet_brep.tolerance()
+                    } else {
+                        vertex.tolerance
+                    };
                     if hull
                         .iter()
-                        .all(|&(p, err)| p.distance(vertex.point) + err <= vertex.tolerance)
+                        .all(|&(p, err)| p.distance(vertex.point) + err <= reach)
                     {
                         return Ok(());
                     }
@@ -3378,23 +3421,39 @@ fn point_3d_classify(
     target_loops_only: bool,
     target_loops: Option<&[crate::topology::LoopId]>,
     ok_in_uv_space: bool,
+    domains: Option<&FaceDomains>,
 ) -> Result<(PointClassType, bool)> {
     let mut pc = PointClassification::<EntityRef>::new(zone_tol_3d);
-    let r = crate::query::face::p1::point_3d_classify(
-        k,
-        brep,
-        face,
-        pos,
-        zone_tol_3d,
-        check_boundaries_first,
-        &mut pc,
-        crate::query::face::p1::Point3dClassifyOptions {
-            guess_uv,
-            tgt_loops_only: target_loops_only,
-            tgt_loops: target_loops,
-            uv_space_okay: ok_in_uv_space,
-        },
-    );
+    let opts = crate::query::face::p1::Point3dClassifyOptions {
+        guess_uv,
+        tgt_loops_only: target_loops_only,
+        tgt_loops: target_loops,
+        uv_space_okay: ok_in_uv_space,
+    };
+    let kept = domains.and_then(|d| d.kept(k, brep, face));
+    let r = match &kept {
+        Some(kept) => crate::query::face::p1::point_3d_classify_kept(
+            k,
+            brep,
+            face,
+            pos,
+            zone_tol_3d,
+            check_boundaries_first,
+            &mut pc,
+            opts,
+            kept,
+        ),
+        None => crate::query::face::p1::point_3d_classify(
+            k,
+            brep,
+            face,
+            pos,
+            zone_tol_3d,
+            check_boundaries_first,
+            &mut pc,
+            opts,
+        ),
+    };
     match r {
         Ok(()) => Ok((pc.point_class(), true)),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -3419,16 +3478,76 @@ pub(crate) struct SplitHints<'a> {
 /// domain. On the pegboard of #6478 this was a pass over all edge uses of a face with hundreds
 /// of hole loops, about 12 times per split.
 #[derive(Default)]
-pub(crate) struct FaceDomains(std::cell::RefCell<Vec<(FaceId, Extent2d)>>);
+pub(crate) struct FaceDomains {
+    domains: std::cell::RefCell<Vec<(FaceId, Extent2d)>>,
+    /// What the split's point tests keep of each face. Every test went over all loops of both
+    /// faces twice (their coordinates, then the loops): on a plate of 100 holes whose blends
+    /// touch the outline's, 13,778 tests of about 0.1 ms.
+    faces: std::cell::RefCell<Vec<(FaceId, SplitFace)>>,
+}
+
+/// A face in a split's point tests.
+enum SplitFace {
+    /// Tested so often since it last changed, without anything kept.
+    Tested(usize),
+    /// It cannot be kept.
+    Plain,
+    Kept(Box<crate::query::face::p1::KeptFace>),
+}
 
 impl FaceDomains {
+    /// The point test of a face that makes what is kept of it: making it walks all the face's
+    /// loops, which a few tests do not pay back on a face with many holes.
+    const TESTS_WORTH_AN_INDEX: usize = 8;
+
     fn get(&self, k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
-        if let Some(&(_, d)) = self.0.borrow().iter().find(|(f, _)| *f == face) {
+        if let Some(&(_, d)) = self.domains.borrow().iter().find(|(f, _)| *f == face) {
             return Ok(d);
         }
         let d = face_trim_domain(k, brep, face)?;
-        self.0.borrow_mut().push((face, d));
+        self.domains.borrow_mut().push((face, d));
         Ok(d)
+    }
+
+    /// What is kept of `face` as `brep` is now, made at its test
+    /// [`Self::TESTS_WORTH_AN_INDEX`]; `None` where the point is to be tested without. (The first
+    /// test of a further face of the split can still make trims, and raise tolerances with them:
+    /// what was kept before is dropped then.)
+    fn kept(
+        &self,
+        k: &Kernel,
+        brep: &Brep,
+        face: FaceId,
+    ) -> Option<std::cell::Ref<'_, crate::query::face::p1::KeptFace>> {
+        {
+            let mut faces = self.faces.borrow_mut();
+            let at = faces.iter().position(|(f, _)| *f == face);
+            let Some((_, state)) = at.and_then(|at| faces.get_mut(at)) else {
+                faces.push((face, SplitFace::Tested(1)));
+                return None;
+            };
+            let tested = match &*state {
+                SplitFace::Kept(kept) if !kept.is_fresh(brep) => Some(1),
+                SplitFace::Tested(n) => Some(n + 1),
+                SplitFace::Plain | SplitFace::Kept(_) => None,
+            };
+            if let Some(tested) = tested {
+                *state = if tested < Self::TESTS_WORTH_AN_INDEX {
+                    SplitFace::Tested(tested)
+                } else {
+                    crate::profile::profile_scope!(k, "blend::split_face_index");
+                    crate::query::face::p1::KeptFace::new(k, brep, face)
+                        .map_or(SplitFace::Plain, |kept| SplitFace::Kept(Box::new(kept)))
+                };
+            }
+        }
+        std::cell::Ref::filter_map(self.faces.borrow(), |faces| {
+            faces.iter().find_map(|(f, state)| match state {
+                SplitFace::Kept(kept) if *f == face => Some(&**kept),
+                _ => None,
+            })
+        })
+        .ok()
     }
 }
 
@@ -3462,7 +3581,8 @@ pub fn classify_face_point(
 }
 
 /// [`classify_face_point`] reading the faces' domains from `domains`, the ones its split
-/// already worked out (#6478).
+/// already worked out (#6478). With them a point on both faces is `1`, not `3`: a split's
+/// updates only ask whether it is on `new_face` alone.
 pub(crate) fn classify_face_point_in(
     k: &Kernel,
     brep: &mut Brep,
@@ -3471,6 +3591,7 @@ pub(crate) fn classify_face_point_in(
     new_face: FaceId,
     domains: Option<&FaceDomains>,
 ) -> Result<i32> {
+    crate::profile::profile_scope!(k, "blend::split_face_point");
     k.work_counters.add_fillet_split_face_classification();
     let face_domain1 = match domains {
         Some(d) => d.get(k, brep, orig_face)?,
@@ -3529,13 +3650,17 @@ pub(crate) fn classify_face_point_in(
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
     let (class1, stat1) = point_3d_classify(
-        k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
+        k, brep, orig_face, pos, tol, true, guess_uv, false, None, true, domains,
     )?;
     let success1 = class1 != PointClassType::Unknown;
+    // on the original face the answer below is 1 or 3, whatever the new face says
+    if domains.is_some() && stat1 && success1 {
+        return Ok(1);
+    }
 
     let guess_uv = if success2 { Some(uv2) } else { None };
     let (class2, stat2) = point_3d_classify(
-        k, brep, new_face, pos, tol, true, guess_uv, false, None, true,
+        k, brep, new_face, pos, tol, true, guess_uv, false, None, true, domains,
     )?;
     let success2 = class2 != PointClassType::Unknown;
 

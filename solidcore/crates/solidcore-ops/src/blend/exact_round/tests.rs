@@ -106,6 +106,58 @@ fn rounds_it_does_not_cover_are_left_to_the_sessions() {
     assert!(round(&k, &rec, &edges, &radii).is_none());
 }
 
+/// What [`round_on`] asks of the kernel's body before it copies and records it refuses only what
+/// the record refuses: every edge and every two edges of a box, of the box with one of its edges
+/// rounded, and of a plate with a boss of drafted walls on its corner, which has concave edges and
+/// a vertex of four.
+#[test]
+fn edges_refused_before_the_record_are_refused_by_it() {
+    /// How many of `b`'s edges and pairs of edges are refused before the record.
+    fn sieved(k: &mut Kernel, b: &Brep) -> solidcore::Result<usize> {
+        let edges = b.edge_list().to_vec();
+        let mut n = 0;
+        for (i, &e) in edges.iter().enumerate() {
+            for &f in &edges[i..] {
+                let picked = if e == f { vec![e] } else { vec![e, f] };
+                if may_be_rounds(b, &picked)? && may_end(b, &picked)? {
+                    continue;
+                }
+                n += 1;
+                let (_, rec, _, at) = record_of(k, b, &picked)?.unwrap();
+                assert!(round(k, &rec, &at, &[0.5]).is_none(), "{picked:?}");
+            }
+        }
+        Ok(n)
+    }
+    let body = crate::make_box([0.0; 3], [10.0, 8.0, 6.0]).unwrap();
+    let refused = crate::session::measure_body("exact_round_sieve", &body, |k, b| {
+        let first = b.edge_list()[0];
+        let (rounded, _) = round_on(k, b, &[first], &[1.0])?.unwrap();
+        Ok(vec![sieved(k, b)?, sieved(k, &rounded)?])
+    })
+    .unwrap();
+    // the box's: the three pairs at each of its eight corners
+    assert_eq!(refused[0], 24);
+    assert!(refused[1] > 24, "{refused:?}");
+
+    let plate = crate::make_box([0.0; 3], [20.0, 6.0, 20.0]).unwrap();
+    let boss = crate::body::make_wedge([0.0, 6.0, 0.0], [8.0, 5.0, 8.0], [2.0, 6.0], [2.0, 6.0]);
+    let union = crate::boolean::BooleanOp::Union;
+    let part = crate::boolean::boolean(plate, boss.unwrap(), union)
+        .unwrap()
+        .unwrap();
+    let (refused, of_four) = crate::session::measure_body("exact_round_sieve", &part, |k, b| {
+        let mut of_four = 0;
+        for &v in b.vertex_list() {
+            of_four += usize::from(vertex::edges(b, v, None)?.len() == 4);
+        }
+        Ok(vec![sieved(k, b)?, of_four])
+    })
+    .map(|counts| (counts[0], counts[1]))
+    .unwrap();
+    assert!(refused > 0 && of_four > 0, "{refused} {of_four}");
+}
+
 /// The record of the convex polyhedron with corners `points` and faces `faces`, each a cycle
 /// of corners counter-clockwise about its outward normal: each face on its plane with the
 /// outward normal as the natural one, each edge a line used by its two faces.

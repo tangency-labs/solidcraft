@@ -386,6 +386,9 @@ impl FilletSolver {
         // init output
         *out = StepSolveOutcome::default();
 
+        // (not upstream) the start the caller knows, for this solve alone
+        let offered = ops.solver_mut().section_start.take();
+
         let uv_domains = [*uv_domain1, *uv_domain2];
 
         // First pass - just use first derivative of parameter space curves to get
@@ -725,49 +728,85 @@ impl FilletSolver {
         // set all boundaries as nonPeriodic
         let mut periodicities = vec![false; 4];
 
+        // the plane through the stepped centre point, normal to the tangent
+        let plane_abc = current.crv_deriv();
+        let plane_orig = current.crv_pos() + *step * plane_abc;
+        let plane_d = -plane_orig.dot(plane_abc);
+
+        // (not upstream) a variable radius's solve starts at the law's parameter the section's
+        // neighbour gives, as its feet do; the search of the edge's curve below is for a point
+        // without one, and for a solve that does not converge from it
+        let start = match offered.filter(|_| !out.clipped) {
+            Some(offered) => Some(offered),
+            None => match ops.variable_radius_mut() {
+                Some(law) => law.law_parameter_after(k, current, *step)?.map(|t| (uv, t)),
+                None => None,
+            },
+        };
+        if let Some((feet, t)) = start {
+            let feet = [
+                uv_domains[0].clamp_point(feet[0]),
+                uv_domains[1].clamp_point(feet[1]),
+            ];
+            let found = section_from_law(
+                ops,
+                k,
+                feet,
+                t,
+                &intervals,
+                &periodicities,
+                [plane_abc, plane_orig],
+            )?;
+            if let Some(x) = found {
+                out.found_good_point = true;
+                store_section(&x, 0, 2, next)?;
+                return ops.solver_mut().stamp_station_weights(k, next);
+            }
+        }
+
         // set 1st guess
         let mut guess_t = vec![uv[0].x, uv[0].y, uv[1].x, uv[1].y];
 
         // set solver initialization values
-        let mut surface1 = ops
-            .solver()
-            .surface(0)?
-            .ok_or_else(|| invalid("no first offset surface"))?
-            .surface
-            .clone();
         let do_surf2_calcs = false; // Don't do surface2 calculations
         let surf1_index = 0; // UV values of Surface1
         let mut surf2_index = 2; // UV values of Surface2
         let rail_index = 0;
 
         // given current inputs - place a good guess for upcoming solve in sGuessT
-        let initial = ops.load_initial_values(
-            k,
-            brep,
-            do_surf2_calcs,
-            rail_index,
-            &mut surface1,
-            surf1_index,
-            &mut intervals,
-            &mut periodicities,
-            &mut guess_t,
-        );
-        // upstream passes the solver's own surface: it keeps the extensions the
-        // evaluations made (also on a failure)
-        ops.solver_mut()
-            .surface_mut(0)?
-            .ok_or_else(|| invalid("no first offset surface"))?
-            .surface
-            .surface
-            .take_extension_of(&surface1.surface);
-        if let Some(iv) = initial? {
-            surf2_index = iv.surface2_index;
+        // (not upstream: a constant radius has no unknown beside the feet and loads nothing
+        // here, so its offset surface is not copied at every step)
+        if ops.constant_radii().is_none() {
+            let mut surface1 = ops
+                .solver()
+                .surface(0)?
+                .ok_or_else(|| invalid("no first offset surface"))?
+                .surface
+                .clone();
+            let initial = ops.load_initial_values(
+                k,
+                brep,
+                do_surf2_calcs,
+                rail_index,
+                &mut surface1,
+                surf1_index,
+                &mut intervals,
+                &mut periodicities,
+                &mut guess_t,
+            );
+            // upstream passes the solver's own surface: it keeps the extensions the
+            // evaluations made (also on a failure)
+            ops.solver_mut()
+                .surface_mut(0)?
+                .ok_or_else(|| invalid("no first offset surface"))?
+                .surface
+                .surface
+                .take_extension_of(&surface1.surface);
+            if let Some(iv) = initial? {
+                surf2_index = iv.surface2_index;
+            }
         }
 
-        // the plane through the stepped centre point, normal to the tangent
-        let plane_abc = current.crv_deriv();
-        let plane_orig = current.crv_pos() + *step * plane_abc;
-        let plane_d = -plane_orig.dot(plane_abc);
         let approx_tol_3d = ops.solver().this_approx_tol_3d();
         let mut eval_fun = SphereSolveFn {
             k,
@@ -792,35 +831,86 @@ impl FilletSolver {
         // when a solution was found - set output
         if solution.found {
             out.found_good_point = true;
-            let x = &solution.x;
-            let at = |i: usize| -> Result<f64> {
-                x.get(i)
-                    .copied()
-                    .ok_or_else(|| invalid("solution vector too short"))
-            };
-            *next.uv_pos_mut(SrfIndex::First) = Point2::new(at(surf1_index)?, at(surf1_index + 1)?);
-            *next.uv_pos_mut(SrfIndex::Second) =
-                Point2::new(at(surf2_index)?, at(surf2_index + 1)?);
-
-            // Load the other variables being solved for into the fillet point.
-            for (count, &v) in x.iter().skip(surf2_index + 2).enumerate() {
-                if count == MAX_USER_DOUBLES {
-                    return Err(SolidError::blend_solver(
-                        OP_S,
-                        SolverFailure::TooManySolverValues {
-                            limit: MAX_USER_DOUBLES,
-                        },
-                    ));
-                }
-                if let Some(slot) = next.user_doubles.get_mut(count) {
-                    *slot = v;
-                }
-            }
+            store_section(&solution.x, surf1_index, surf2_index, next)?;
             ops.solver_mut().stamp_station_weights(k, next)?;
         }
 
         Ok(())
     }
+}
+
+/// A section's solution `x` written into `next`: both feet, and the solver's further unknowns
+/// into its user doubles.
+pub(super) fn store_section(
+    x: &[f64],
+    surf1_index: usize,
+    surf2_index: usize,
+    next: &mut TsectPnt,
+) -> Result<()> {
+    let at = |i: usize| -> Result<f64> {
+        x.get(i)
+            .copied()
+            .ok_or_else(|| invalid("solution vector too short"))
+    };
+    *next.uv_pos_mut(SrfIndex::First) = Point2::new(at(surf1_index)?, at(surf1_index + 1)?);
+    *next.uv_pos_mut(SrfIndex::Second) = Point2::new(at(surf2_index)?, at(surf2_index + 1)?);
+
+    // Load the other variables being solved for into the fillet point.
+    for (count, &v) in x.iter().skip(surf2_index + 2).enumerate() {
+        if count == MAX_USER_DOUBLES {
+            return Err(SolidError::blend_solver(
+                "blend::fillet_solver::p3::step_solve",
+                SolverFailure::TooManySolverValues {
+                    limit: MAX_USER_DOUBLES,
+                },
+            ));
+        }
+        if let Some(slot) = next.user_doubles.get_mut(count) {
+            *slot = v;
+        }
+    }
+    Ok(())
+}
+
+/// Not upstream: the section of a variable radius on the plane `[normal, origin]`, solved from
+/// the feet `uv` and the law's parameter `t`: the same equations, intervals and acceptance as
+/// the solve from the searched foot. `None` for another solver, and where the solve does not
+/// converge from there or fails: that says nothing about the section, and the caller searches.
+///
+/// # Errors
+///
+/// A cancellation or an unported evaluation.
+pub(super) fn section_from_law(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    uv: [Point2; 2],
+    t: f64,
+    intervals: &ExtentNd,
+    periodicities: &[bool],
+    [normal, origin]: [Vec3; 2],
+) -> Result<Option<Vec<f64>>> {
+    let mut intervals = intervals.clone();
+    let mut periodicities = periodicities.to_vec();
+    let mut guess = vec![uv[0].x, uv[0].y, uv[1].x, uv[1].y];
+    let Some(law) = ops.variable_radius_mut() else {
+        return Ok(None);
+    };
+    let started = law.start_at_law_parameter(t, &mut intervals, &mut periodicities, &mut guess);
+    if ignored(started)?.is_none() {
+        return Ok(None);
+    }
+    let approx_tol_3d = ops.solver().this_approx_tol_3d();
+    let mut eval = SphereSolveFn {
+        k,
+        enfo: FilletSphereSolveEnfo::new(normal, -origin.dot(normal), ops),
+    };
+    let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
+    ls.set_desired_accuracy(EFF_ZERO_SQ);
+    ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
+    ls.set_maximum_iterations(30);
+    Ok(ignored(ls.solve_it(&guess, approx_tol_3d))?
+        .filter(|solution| solution.found)
+        .map(|solution| solution.x))
 }
 
 /// `SmIsoCurve(*GetSurface(lSurfIndex), eSurfParam, dIsoParam, TRUE, FALSE)` on a copy

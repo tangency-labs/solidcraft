@@ -1,0 +1,1 @@
+offset: a chamfer beside a wall made of one long rational span holds its setback along the whole edge, where it kept one offset

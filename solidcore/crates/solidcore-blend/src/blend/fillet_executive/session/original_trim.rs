@@ -16,7 +16,7 @@ use crate::kernel::Kernel;
 use crate::topology::{
     brep::{
         p1,
-        p3::{seed_records, topology_ref},
+        p3::{seed_records, seed_records_since, topology_ref},
     },
     topology_traverser::Entity,
     FaceId,
@@ -330,18 +330,21 @@ impl FilletSession<'_> {
         let mut selection = OriginalSurfaceSelection::default();
         let mut kept_by = Vec::new();
         let mut deleted_by = Vec::new();
-        let selected = self.executive.select_original_surfaces(
-            k,
-            &mut TrimAccess {
-                objects: &mut self.objects,
-                locks,
-                fillet_serial: serial,
-                kept_by: Some(&mut kept_by),
-                deleted_by: Some(&mut deleted_by),
-            },
-            &mut selection.kept,
-            &mut selection.deleted,
-        );
+        let selected = {
+            crate::profile::profile_scope!(k, "blend::session::select_original_faces");
+            self.executive.select_original_surfaces(
+                k,
+                &mut TrimAccess {
+                    objects: &mut self.objects,
+                    locks,
+                    fillet_serial: serial,
+                    kept_by: Some(&mut kept_by),
+                    deleted_by: Some(&mut deleted_by),
+                },
+                &mut selection.kept,
+                &mut selection.deleted,
+            )
+        };
         let selected_deleted = selection.deleted.clone();
         output.kept = selection
             .kept
@@ -442,6 +445,7 @@ impl FilletSession<'_> {
                 BlendFailure::TrimLoopDoesNotSeparate,
             ));
         }
+        crate::profile::profile_scope!(k, "blend::session::delete_original_faces");
         self.executive.delete_original_surface_faces(
             k,
             &mut DeleteAccess(&mut self.objects),
@@ -1023,7 +1027,7 @@ impl FilletSession<'_> {
         seed_records(&mut self.objects.notification_records, fillet, &|entity| {
             topology_ref(serial, entity)
         });
-        seed_records(
+        seed_records_since(
             &mut self.objects.notification_records,
             self.objects.target,
             &|entity| topology_ref(target_serial, entity),

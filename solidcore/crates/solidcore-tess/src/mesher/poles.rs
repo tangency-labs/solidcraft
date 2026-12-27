@@ -63,6 +63,11 @@ impl Face {
         self.eval
     }
 
+    /// How far off the surface's parameter range a node may lie, mm.
+    pub(crate) fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
     /// The kernel's form of the surface (the pole pass's).
     pub(crate) fn kernel(&self) -> &solidcore::eval::EvalSurface {
         &self.kernel

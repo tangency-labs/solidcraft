@@ -1,0 +1,1 @@
+blend: a curvature-continuous round of a whole circular rim between planes, cylinders and cones about its axis is one section turned in closed form, not a traced net, so its face moves by less than a tenth of the build tolerance and its edges are the exact circles

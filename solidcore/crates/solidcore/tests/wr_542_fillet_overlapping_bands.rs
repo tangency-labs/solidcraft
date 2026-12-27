@@ -131,6 +131,54 @@ fn hole_rims_far_apart_are_not_sampled_in_pairs() {
     assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
 }
 
+/// 3 x 3 holes of radius 3, 10 apart, every top rim chamfered 1: the rails are 2 apart, more
+/// than the 1.41 a strip 1 wide can reach, so no pair is sampled (each hole's with all its
+/// neighbours before the rails were bounded in pieces).
+#[test]
+fn hole_rims_just_clear_of_each_other_are_not_sampled_in_pairs() {
+    let mut k = Kernel::default();
+    let (mut b, rims) = plate(&mut k, [40.0, 40.0, 10.0], [3, 3], 3.0, 10.0);
+    k.work_counters.reset();
+    chamfer(&mut k, &mut b, &rims, 1.0);
+    assert_eq!(k.work_counters.band_pairs_sampled(), 0);
+}
+
+/// Holes 2 from two sides of a plate, chamfered 1 with the top's outline: the strips touch, and
+/// the outline's rail cuts the top into several faces. What the splits keep of the faces
+/// changes nothing: with the kernel's shortcuts off the body is the same.
+#[test]
+fn strips_that_touch_the_outlines_build_the_same_without_what_the_splits_keep() {
+    let build = |shortcuts: bool| {
+        let mut k = Kernel {
+            memoize_curve_caches: shortcuts,
+            ..Kernel::default()
+        };
+        let (mut b, mut picks) = plate(&mut k, [35.0, 35.0, 10.0], [3, 3], 3.0, 10.0);
+        picks.extend([
+            Point3::new(35.0, 17.0, 10.0),
+            Point3::new(17.0, 35.0, 10.0),
+            Point3::new(0.0, 17.0, 10.0),
+            Point3::new(17.0, 0.0, 10.0),
+        ]);
+        chamfer(&mut k, &mut b, &picks, 1.0);
+        let store = AttributeStore::default();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let volume = brep_volume(&k, &mut b, 1e-7, &attrs).unwrap();
+        let points: Vec<_> = b
+            .vertices()
+            .iter()
+            .map(|(id, v)| (id, v.point.x, v.point.y, v.point.z))
+            .collect();
+        ((b.faces().len(), b.edges().len()), points, volume)
+    };
+    let (kept, plain) = (build(true), build(false));
+    assert_eq!((kept.0, &kept.1), (plain.0, &plain.1));
+    assert!((kept.2 - plain.2).abs() <= 1e-9 * plain.2);
+}
+
 /// Two holes of radius 2 whose centres are 4.6 apart, both top rims chamfered 0.5 in one call:
 /// the strip of the top between them, 0.6 wide, is narrower than the two bands, so each rail
 /// runs inside the other's band and the band check refuses, as on main. The rims' boxes are

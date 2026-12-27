@@ -651,6 +651,22 @@ fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// A reduced round that clearly leaves more than a sliver is told by its rough volume: neither body
+/// is measured. The tube has 0.28 of its box, a tenth of which is what the round must leave.
+#[test]
+fn a_reduced_round_that_leaves_most_of_the_body_is_not_measured() {
+    let measured = |b: &Body| b.mass.lock().unwrap().values.is_some();
+    let outer = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+    let tube = boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)];
+    let before = measured(&tube);
+    let (radii, rounded) = fillet_max_each(&tube, &edges, 1.0, FilletTurn::Auto, Some(0.5)).unwrap().unwrap();
+    assert_eq!(radii, vec![0.5, 0.5]);
+    assert_eq!(measured(&tube), before);
+    assert!(!measured(&rounded));
+}
+
 /// #38866: a radius far wider than a strip builds (the round cuts across the strip beside its far
 /// corner and leaves a sliver), and a reduced fillet took it: 20.36 on a 32 x 7 x 5 strip, which
 /// left 0.0002 of its 1120 mm³. It now takes the largest radius whose rounds stay on both faces
@@ -1242,7 +1258,38 @@ fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
     assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
 }
 
-/// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
+/// A regular dodecahedron of inradius 3 grown by 1, rounded, by Steiner's formula as above (30
+/// edges turning by acos(1 / sqrt 5), 63.43 degrees). Each corner's ball is a triangle with
+/// sides of 63.43 degrees and angles of 72, more than the 110% of a side its sphere was
+/// revolved by, so the sphere ended short of the triangle's third corner.
+#[test]
+fn a_regular_dodecahedron_grown_keeps_tight_edges_at_its_corner_balls() {
+    let phi = (1.0 + 5f64.sqrt()) / 2.0;
+    let len = (1.0 + phi * phi).sqrt();
+    let mut faces = Vec::new();
+    for s in [-1.0, 1.0] {
+        for t in [-phi, phi] {
+            for n in [[0.0, s, t], [s, t, 0.0], [t, 0.0, s]] {
+                faces.push(HalfSpace { n: Vec3::new(n[0] / len, n[1] / len, n[2] / len), d: 3.0 });
+            }
+        }
+    }
+    let grown = offset_solid(&convex_polyhedron(&faces).unwrap(), 1.0, true).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 / ((25.0 + 11.0 * 5f64.sqrt()) / 10.0).sqrt();
+    let th = (1.0 / 5f64.sqrt()).det_acos();
+    // the area; the volume is a third of it times the inradius, so the same number
+    let s0 = 3.0 * (25.0 + 10.0 * 5f64.sqrt()).sqrt() * e * e;
+    let m = measure(&grown).unwrap();
+    let (want_v, want_a) = (2.0 * s0 + 15.0 * e * th + 4.0 * PI / 3.0, s0 + 30.0 * e * th + 4.0 * PI);
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = grown.record();
+    assert_eq!(record.faces.len(), 62);
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+}
+
+/// The regular tetrahedron of the first test above filleted r = 1 on all six edges, the fillet's
 /// rolling-ball corners at its four corners (the corner balls the change above builds, here
 /// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in
 /// the tetrahedron of inradius sqrt 3 - 1 (edge e' = e (1 - 1 / sqrt 3)), and the filleted body
@@ -4013,6 +4060,22 @@ fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     let quarter = |r: Region2| revolve(&Plane::XY, &[r], Vec2::ZERO, Vec2::Y, PI / 2.0).unwrap().pop().unwrap().outline_bounds();
     let (a, b) = (quarter(sliver), quarter(on_axis));
     assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
+}
+
+/// One edge's middle, from its polyline, is the one listing every edge gives it, to the bit.
+#[test]
+fn an_edges_middle_alone_is_the_one_all_edges_give() {
+    let pin = cylinder(Vec3::new(5.0, 0.0, 2.0), Vec3::new(0.3, 1.0, 0.1), 1.0, 30.0).unwrap();
+    let cut = crate::boolean(&box_solid(Vec3::ZERO, Vec3::new(10.0, 8.0, 4.0)).unwrap(), &pin, crate::BoolOp::Cut).unwrap().unwrap();
+    for body in [&pin, &cut] {
+        let lines = body.edge_polylines(0.02).unwrap();
+        let all = body.edges(0.02).unwrap();
+        assert_eq!(lines.len(), all.len());
+        for (e, line) in all.iter().zip(&lines) {
+            let mid = body.edge_mid_on_line(e.index, line);
+            assert_eq!([mid.x, mid.y, mid.z].map(f64::to_bits), [e.mid.x, e.mid.y, e.mid.z].map(f64::to_bits), "edge {}", e.index);
+        }
+    }
 }
 
 /// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick

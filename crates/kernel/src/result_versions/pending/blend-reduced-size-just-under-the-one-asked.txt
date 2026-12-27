@@ -1,0 +1,1 @@
+blend: a blend reduced to fit tries the size its refusal names within 1% of the size asked, and can end on another size where not every smaller size builds

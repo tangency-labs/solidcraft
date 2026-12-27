@@ -981,11 +981,38 @@ impl<O: ClassObject> CurveClassification<O> {
         if !core::ptr::eq(target, working) && working.dim() == target.dim() {
             let max_reach = max2(max2(tolerance, summed), contact_tol_3d(k));
             let s_box = *source_hull.get_or_init(|| working.interval_hull_box(k, &self.interval()));
-            if let (Some((s_lo, s_hi)), Some((e_lo, e_hi))) =
-                (s_box, target.interval_hull_box(k, &edge.interval))
-            {
-                if crate::curve::curve::p6::boxes_apart(s_lo, s_hi, e_lo, e_hi, max_reach) {
+            if let Some((s_lo, s_hi)) = s_box {
+                let apart = |(e_lo, e_hi): (Point3, Point3)| {
+                    crate::curve::curve::p6::boxes_apart(s_lo, s_hi, e_lo, e_hi, max_reach)
+                };
+                // An ellipse's whole box holds its box over the interval, and `boxes_apart` can
+                // only turn true as a box shrinks, so asking it first changes no answer. It
+                // settles a plate's other holes without their control points, asked for each
+                // hole again by every rail put on the plate.
+                if target.whole_ellipse_box().is_some_and(apart)
+                    || target
+                        .interval_hull_box(k, &edge.interval)
+                        .is_some_and(apart)
+                {
                     return Ok((Vec::new(), tolerance));
+                }
+            }
+            // The same separation at the same reach where the boxes meet but the curves do not: a
+            // blend's rail beside its circular rim, whose every leaf box meets the rim's wide ones.
+            if matches!(
+                (working.kind(), target.kind()),
+                (CurveKind::BSpline(_), CurveKind::Ellipse(_))
+                    | (CurveKind::Ellipse(_), CurveKind::BSpline(_))
+            ) {
+                let source = source_support
+                    .get_or_init(|| NativeSupport::curve(working, &self.interval()))
+                    .as_ref();
+                if let (Some(source), Some(target)) =
+                    (source, NativeSupport::curve(target, &edge.interval))
+                {
+                    if source.beyond(&target, max_reach) {
+                        return Ok((Vec::new(), tolerance));
+                    }
                 }
             }
         }

@@ -1,0 +1,1 @@
+blend: a curvature continuous round's section takes its area integral over Gauss's nodes instead of Simpson's, so its thumbweights, and with them its faces, can differ in the last digits (1e-13 of them; 2e-11 on a wedge under 3 degrees)

@@ -691,6 +691,58 @@ mod tests {
     use crate::intersect::point_class::PointClassType;
     use crate::math::Vec3;
 
+    /// Two planes meeting along x, asked for between points three tolerances off that line: no
+    /// curve passes through them within one tolerance, and the line is found all the same.
+    #[test]
+    fn an_end_section_is_found_from_crossings_a_little_off_it() {
+        use crate::math::Point3;
+        use crate::surface::{plane::p1::Plane, surface::Surface};
+        let (k, tol) = (Kernel::default(), 1e-6);
+        let made = |normal| {
+            let mut plane = Plane::from_normal(Point3::ZERO, normal);
+            plane.make_nurb().unwrap();
+            Surface::from(plane)
+        };
+        let off = |x| Point3::new(x, 0.0, 3.0 * tol);
+        let surfaces = [&made(Vec3::Z), &made(Vec3::Y)];
+        let cross = [off(-1.0), off(1.0)];
+        let found = end_sections_fit::end_section(&k, surfaces, cross, tol, 0.1).unwrap();
+        assert!(found.curve_3d.is_some());
+    }
+
+    /// A stretch of an end section is no miss only along the side edge, on the fillet: here the
+    /// edge from the origin along x and the fillet's surface z = 0.
+    #[test]
+    fn an_end_section_may_leave_a_crossing_along_its_side_edge_only() {
+        use crate::curve::line::Line;
+        use crate::math::Point3;
+        use crate::surface::{plane::p1::Plane, surface::Surface};
+        let k = Kernel::default();
+        let mut plane = Plane::from_normal(Point3::ZERO, Vec3::Z);
+        plane.make_nurb().unwrap();
+        let fillet = Surface::from(plane);
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let far = Point3::new(2.0, 0.0, 0.0);
+        let (v, w) = (
+            b.add_vertex(Point3::ZERO).unwrap(),
+            b.add_vertex(far).unwrap(),
+        );
+        let e = b.add_edge(v, w).unwrap();
+        let line = crate::curve::curve::Curve::from(Line::from_points(Point3::ZERO, far, 3));
+        let side = b.edge_mut(e).unwrap();
+        side.interval = line.natural_interval();
+        side.curve = Some(line);
+        let along = |from, to| {
+            end_sections_fit::leaves_along_side(&k, &b, &fillet, &[(e, w)], [from, to], 1e-4)
+                .unwrap()
+        };
+        let at = |x, y, z| Point3::new(x, y, z);
+        assert!(along(at(0.5, 0.0, 0.0), at(0.51, 5e-5, 5e-5)));
+        assert!(!along(at(0.5, 0.0, 0.0), at(0.5, 0.01, 0.0)));
+        assert!(!along(at(0.5, 0.0, 0.0), at(0.51, 0.0, 2e-4)));
+        assert!(!along(at(1.99, 0.0, 0.0), at(2.01, 0.0, 0.0)));
+    }
+
     /// A corner store resolving only corner types, through `F`; a blend corner (`NByTwo`)
     /// is one closed blend meeting itself.
     struct CornerTypes<F>(F);

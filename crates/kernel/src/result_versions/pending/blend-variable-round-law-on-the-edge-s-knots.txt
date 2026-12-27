@@ -1,0 +1,1 @@
+blend: a variable round takes its radius law and its edge from the same side of each of the edge's knots, so on an edge fitted with small kinks its faces can move by up to about 1e-5 mm there, onto their definition

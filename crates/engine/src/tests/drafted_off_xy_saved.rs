@@ -305,6 +305,7 @@ fn a_feature_refused_at_a_narrow_bump_names_it() {
     }
     // A size too large for the body, beside the bump or not, is refused for its size alone.
     let mut s = wall(0.3);
+    s.model.set_names_sizes(true);
     for (id, params, reason) in [
         ("solid.fillet", json!({"edges": [[8, 0, 5]], "radius": 50}), "it builds at a radius of 3.99 mm"),
         ("solid.chamfer", json!({"edges": [[8, 0, 5]], "distance": 50}), "the largest distance that fits is 11.99 mm"),

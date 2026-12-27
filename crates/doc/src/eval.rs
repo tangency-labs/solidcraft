@@ -1492,8 +1492,8 @@ pub struct SketchCopy {
 /// large for the geometry around them is reduced where it doesn't fit, to the largest that works
 /// for each group of edges sharing a face; the radius per edge is returned. With
 /// [`FilletFit::Taper`](crate::FilletFit::Taper) it tapers along each edge it doesn't fit. With
-/// the exact fit a radius too large is refused directly with the largest size SMLib reports
-/// without searching by retrying builds (#10849), after the two rounds of a step that use up its
+/// the exact fit a radius too large is refused directly with the largest size SMLib reports, where
+/// the evaluation asks for one ([`Model::set_names_sizes`]), without searching by retrying builds (#10849), after the two rounds of a step that use up its
 /// riser were tried as a pair ([`kernel::paired_riser_rounds`]): the other fits take a smaller
 /// radius there.
 /// Also the picks whose edges a round overflowing its faces removed whole ([`kernel::fillet_removing`]).
@@ -1548,7 +1548,7 @@ fn fillet_as_fitted(
             match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
-                None => Err(kernel::KernelError::TooLarge(why)),
+                None => Err(kernel::KernelError::TooLarge(kernel::without_fit_note(&why))),
             }
         }
         // A round can fail for its size without being refused as too large (it would swallow a boss
@@ -1695,6 +1695,33 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
     kernel::check_kept(body)
 }
 
+/// Whether a feature of `kind` too large for its edges is refused at once, without looking for the
+/// size that fits ([`Model::set_names_sizes`]).
+fn refused_at_once(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })
+}
+
+/// Whether `error`, the result `f` has, is such a refusal: one that names no size that fits.
+fn names_no_fit(f: &Feature, error: Option<&str>) -> bool {
+    refused_at_once(&f.kind) && error.is_some_and(|e| kernel::named_blend_fit(e).is_none())
+}
+
+/// Whether a chamfer refused now is refused without a search for the size that fits: a live
+/// preview's, and where the evaluation asks for none ([`refused_at_once`]). The search could end in
+/// a failure of its smallest size, which a fast run leaves to the certified one ([`no_size_builds`]):
+/// without it that run still follows, as it may build the chamfer, unless the fast run asked for no
+/// proof ([`kernel::rigor::ProofsWatch`]: read here to word the refusal, the rigor changes no step).
+fn size_left_out() -> bool {
+    if EVAL_VALIDATION.get() == kernel::Validation::Off {
+        return true;
+    }
+    let unnamed = kernel::sizes_are_unnamed();
+    if unnamed && kernel::rigor::rigor_to_hand_on() == kernel::rigor::Rigor::Fast {
+        kernel::rigor::worded_by_rigor();
+    }
+    unnamed
+}
+
 /// A blend's refusal as too large (`why`) with the largest `size` (radius, distance) that fits,
 /// as `search` finds it by building candidates ([`kernel::fillet_max_why`]). A size is named only
 /// when a candidate built at it: solidcore's own estimate (in `why`) is replaced by the size the
@@ -1708,7 +1735,7 @@ fn with_largest_fit(
     size: &str,
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> kernel::KernelError {
-    if EVAL_VALIDATION.get() == kernel::Validation::Off {
+    if size_left_out() {
         kernel::not_recordable();
         return kernel::KernelError::TooLarge(without_unusable_fit(&why, f64::INFINITY));
     }
@@ -5146,6 +5173,9 @@ pub struct Model {
     /// cache unless `proofs_cannot_change` settles it); `CertifiedDirect` skips the already-failed
     /// fast pass and runs certified directly (#29568).
     preview: PreviewRigor,
+    /// A fillet or chamfer refused as too large names the size that fits
+    /// ([`Model::set_names_sizes`]).
+    names_sizes: bool,
     /// Under `Validation::Off`, record each feature's steps for a later check
     /// ([`Model::set_records_unchecked`]).
     records_unchecked: bool,
@@ -8690,12 +8720,17 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
 /// body to be known from the bodies around the point alone.
 const BLEND_REACH: f64 = 1.0;
 
-/// The bodies a fillet or chamfer with no body named may pick ([`blend_target`]): those whose
-/// box reaches within [`BLEND_REACH`] of its first edge point. `None` when none of them has an
-/// edge that near, as a body further away could then be the nearest; or around a mesh body.
+/// The bodies a fillet or chamfer with no body named may pick ([`blend_target`]): the model's only
+/// body, or those whose box reaches within [`BLEND_REACH`] of its first edge point. `None` when
+/// none of them has an edge that near, as a body further away could then be the nearest; or
+/// around a mesh body.
 fn blend_candidates(st: &ModelState, edges: &[Vec3]) -> Option<Vec<usize>> {
     if edges.is_empty() {
         return None;
+    }
+    // One body alone is all a blend can read, as if it were named: none of its edges is sampled.
+    if let [only] = st.bodies.as_slice() {
+        return (!only.body.is_mesh()).then(|| vec![0]);
     }
     // Each pick finds its body among all of them: the read set is every body near any pick, and
     // a pick with no edge near it may take one anywhere.
@@ -12125,6 +12160,20 @@ impl Model {
         self.preview == PreviewRigor::CertifiedDirect
     }
 
+    /// Look for the largest size that fits a fillet or chamfer refused as too large, and name it in
+    /// the refusal. Off (the default), it is refused at once: the refusal says the bound its faces
+    /// give, where there is one, and a size only where it is known already. Looking for it builds
+    /// the blend again at one size after another, which can take a hundred times as long as the
+    /// refusal. What builds, and what a fillet reduced to fit takes, is the same either way.
+    pub fn set_names_sizes(&mut self, on: bool) {
+        self.names_sizes = on;
+    }
+
+    /// Whether this model names the size that fits ([`Model::set_names_sizes`]).
+    pub fn names_sizes(&self) -> bool {
+        self.names_sizes
+    }
+
     /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
     /// what each step combined kept on its result, unchecked ([`kernel::validating_recorded`]): a
     /// live preview's. An `each_feature` model offered this one's results
@@ -13352,7 +13401,12 @@ impl Model {
                 }
                 let posed = pose.is_none_or(|pose| self.poses.get(&f.id) == Some(&pose));
                 let current = |old: &&FeatureResult| {
-                    old.id == f.id && old.fingerprint == fp && !old.stale && posed && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                    old.id == f.id
+                        && old.fingerprint == fp
+                        && !old.stale
+                        && posed
+                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                        && !(self.names_sizes && names_no_fit(f, old.error.as_deref()))
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -13562,6 +13616,7 @@ impl Model {
                         .and_then(|mut m| m.state(key.whole).or_else(|| checked_build(&mut m, &key, f, ctx, validation)))
                         .or_else(|| kept.and_then(|k| k.get(key.whole)))
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
+                        .filter(|c| !(self.names_sizes && names_no_fit(f, c.error.as_deref())))
                 {
                     if let Some(k) = kept {
                         k.put(key.whole, &c, c.state.added_bytes(&state));
@@ -13678,6 +13733,7 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 ms: r.ms,
+                                stands: false,
                             };
                             let name = f.name.clone();
                             let pool = checks.threads();
@@ -13868,7 +13924,9 @@ impl Model {
                 // A detached refusal rewinds to the original inputs. Give it the same
                 // single certified retry as an inline refusal. Check the retry here
                 // so even a second refusal cannot rewind this feature again.
+                // (not where it is certain to end with the same refusal: that one is the result)
                 let retry_refused = was_refused
+                    && !refused.as_ref().is_some_and(overlap::Failure::is_final)
                     && self.preview == PreviewRigor::Off
                     && feature_rigor(doc, f) == kernel::rigor::Rigor::Fast
                     && !kernel::watch::cancelled()
@@ -13934,10 +13992,15 @@ impl Model {
                             let mut stopped = false;
                             // Its steps made its bodies: a failure after that is the check's.
                             let mut made = false;
+                            // Its own steps refused it, not a panic or a stop: where none of them asked
+                            // for the rigor, the certified run takes the same ones to the same refusal.
+                            let mut own_refusal = false;
+                            let watch = kernel::rigor::ProofsWatch::begin();
                             let r = kernel::rigor::second_try(check_refusal.is_some(), || {
                                 kernel::with_rigor(at, || {
                                     kernel::guard(&f.name, || {
                                         let _val_guard = EvalValidationGuard::new(validation);
+                                        let _sizes = kernel::unnamed_sizes(!self.names_sizes && refused_at_once(&f.kind));
                                         if let Ok(mut c) = self.cache.lock() {
                                             c.built += 1;
                                         }
@@ -13976,6 +14039,7 @@ impl Model {
                                             crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                             e => {
                                                 stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
+                                                own_refusal = !stopped;
                                                 kernel_error_code = feature_failure_code(&e);
                                                 settled = proofs_cannot_change(&f.kind, &e)
                                                     || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
@@ -14044,6 +14108,7 @@ impl Model {
                                     import_report: import_report.clone(),
                                     repair: repair.clone(),
                                     ms: ms_since(t0),
+                                    stands: refused_at_once(&f.kind) && retried.refused_either_way(),
                                 };
                                 let name = f.name.clone();
                                 let pool = checks.threads();
@@ -14052,7 +14117,21 @@ impl Model {
                             }
                             // A refusal the fast run worded by its rigor (a shell's thinner-wall
                             // hint) is not the certified run's, whatever its kind.
-                            let settled = settled && !retried.worded_by_rigor();
+                            // (blends only: a failed import, say, keeps its certified run)
+                            let alike = own_refusal
+                                && refused_at_once(&f.kind)
+                                && at == kernel::rigor::Rigor::Fast
+                                && !watch.asked()
+                                && !kernel::stop_token().is_some_and(|t| t.is_cancelled())
+                                && !kernel::watch::cancelled()
+                                && !crate::progress::cancelled();
+                            // The check refused what the fast run made for something of its input
+                            // the blend leaves alone at either rigor.
+                            let refused_again = made
+                                && refused_at_once(&f.kind)
+                                && retried.refused_either_way()
+                                && matches!(&r, Err(e) if !matches!(e, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_)));
+                            let settled = alike || refused_again || settled && !retried.worded_by_rigor();
                             drop(retried);
                             let again = r.is_err()
                                 && !settled
@@ -14073,6 +14152,7 @@ impl Model {
                                                 import_report: import_report.clone(),
                                                 repair: repair.clone(),
                                                 ms: 0.0,
+                                                stands: false,
                                             }
                                         });
                                     warning = notes.clone();
@@ -19420,7 +19500,8 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
     if body.is_some() || st.bodies.iter().filter(|b| !b.body.is_mesh()).count() < 2 {
         blend_target(st, body, pts).ok().map(|ti| vec![ti; pts.len()])
     } else {
-        pts.iter().map(|p| blend_target(st, &None, std::slice::from_ref(p)).ok()).collect()
+        let mut lines = PickLines::default();
+        pts.iter().map(|p| blend_target_on(st, &None, std::slice::from_ref(p), &mut lines).ok()).collect()
     }
 }
 
@@ -19516,16 +19597,31 @@ pub struct BlendPick {
 /// pick whose body or edge is not found is left out.
 pub fn blend_picks(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<BlendPick> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(&on) {
-        let Some(b) = st.bodies.get(*ti) else { continue };
-        let Ok(edges) = kernel::blend_edges(&b.body, std::slice::from_ref(p)) else { continue };
-        let Some(&index) = edges.first() else { continue };
-        let edge = crate::naming::edge_name_index(b).names.get(index).cloned().unwrap_or_default();
-        let distance = kernel::edge_distance(&b.body, index, *p).ok().flatten();
-        out.push(BlendPick { pick: *p, body: b.name.clone(), edge, index, distance, size: b.body.size() });
+    let mut out: Vec<Option<BlendPick>> = vec![None; pts.len()];
+    for (ti, b) in st.bodies.iter().enumerate() {
+        // A body's picks are resolved together: each lookup on its own reads every edge of the body.
+        let (idx, at): (Vec<usize>, Vec<Vec3>) = pts.iter().zip(&on).enumerate().filter(|(_, (_, t))| **t == ti).map(|(i, (p, _))| (i, *p)).unzip();
+        if at.is_empty() {
+            continue;
+        }
+        let edges: Vec<Option<usize>> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.into_iter().map(Some).collect(),
+            // One pick with no edge refuses them all: each of the others still has its edge.
+            Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
+        };
+        if edges.iter().all(Option::is_none) {
+            continue;
+        }
+        let names = crate::naming::edge_name_index(b);
+        let size = b.body.size();
+        for ((i, pick), index) in idx.into_iter().zip(at).zip(edges) {
+            let (Some(slot), Some(index)) = (out.get_mut(i), index) else { continue };
+            let edge = names.names.get(index).cloned().unwrap_or_default();
+            let distance = kernel::edge_distance(&b.body, index, pick).ok().flatten();
+            *slot = Some(BlendPick { pick, body: b.name.clone(), edge, index, distance, size });
+        }
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 /// The stored pick sits on the axis of a round, not on an edge. The nearest edge within a
@@ -19749,33 +19845,31 @@ fn no_solid_body_error(state: &ModelState) -> DocError {
 /// Never jumps to an unrelated distant body when several solid bodies exist and none has an edge
 /// within pick reach.
 pub fn blend_target(state: &ModelState, body: &Option<crate::BodyName>, edges: &[Vec3]) -> Result<usize> {
+    blend_target_on(state, body, edges, &mut PickLines::default())
+}
+
+/// [`blend_target`], with the edges sampled so far in this pass over a command's picks.
+fn blend_target_on(state: &ModelState, body: &Option<crate::BodyName>, edges: &[Vec3], lines: &mut PickLines) -> Result<usize> {
     if let Some(n) = body {
         return state.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
     }
     let p = edges.first().ok_or_else(|| DocError::Invalid("no edges selected".into()))?;
-    let mut solid_count = 0usize;
-    let mut sole_solid = 0usize;
+    let mut solids = state.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh());
+    match (solids.next(), solids.next()) {
+        (None, _) => return Err(no_solid_body_error(state)),
+        // The only solid is the target wherever the pick lies: none of its edges is sampled.
+        (Some((sole, _)), None) => return Ok(sole),
+        _ => {}
+    }
     let mut best: Option<(usize, f64)> = None;
     for (i, b) in state.bodies.iter().enumerate() {
-        if b.body.is_mesh() {
-            continue;
-        }
-        solid_count += 1;
-        sole_solid = i;
-        if let Some(d) = edge_within_reach(&mut PickLines::default(), i, b, *p)
+        if let Some(d) = edge_within_reach(lines, i, b, *p)
             && best.is_none_or(|(_, bd)| d < bd)
         {
             best = Some((i, d));
         }
     }
-    if let Some((i, _)) = best {
-        return Ok(i);
-    }
-    match solid_count {
-        0 => Err(no_solid_body_error(state)),
-        1 => Ok(sole_solid),
-        _ => Err(DocError::Invalid("none of the selected edges exist any more".into())),
-    }
+    best.map(|(i, _)| i).ok_or_else(|| DocError::Invalid("none of the selected edges exist any more".into()))
 }
 
 /// Whether `p` lies in the bounding box a reference recorded (with a little slack): an edge
@@ -20157,6 +20251,7 @@ pub(crate) fn blend_edges_on(
     sole_solid: bool,
     collect_lost: bool,
 ) -> Result<ResolvedBlendEdges> {
+    let _span = solidcraft_profile::span("doc", "blend_edges");
     let pick = |i: usize| edges.get(i).map(|p| p.0).unwrap_or(Vec3::ZERO);
     let explicit_body = matches!(
         &f.kind,
@@ -20492,9 +20587,14 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
 /// of the edge (an upstream edit moved the edge along it), where the edges meeting there are as
 /// near: then the edge's middle.
 fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
+    let tight = (mb.body.size() * 2e-3).max(1e-3);
+    // The mesh's edges end on the body's vertices: a point clear of those needs no mesh.
+    let clear = |v: &u32| mb.body.vertex_point(*v as usize).is_some_and(|at| p.dist(at) > tight);
+    if !mb.body.is_mesh() && mb.body.topology().edge_vertices(edge).is_some_and(|ends| ends.iter().all(clear)) {
+        return p;
+    }
     let m = mb.mesh();
     let Some(e) = m.edges.get(edge) else { return p };
-    let tight = (mb.body.size() * 2e-3).max(1e-3);
     let (Some(a), Some(b)) = (e.first(), e.last()) else { return p };
     if p.dist(*a) > tight && p.dist(*b) > tight {
         return p;
@@ -20669,9 +20769,12 @@ fn with_failing_edge_hint(
     if let Some(pick) = annotate_failing_pick(&msg, body, picked_edges) {
         return DocError::Kernel(failed.failed_and(&pick));
     }
-    if msg.contains("at (") || has_each_r || initial_elapsed > FAILING_PICK_INITIAL_LIMIT {
+    if msg.contains("at (") || has_each_r || initial_elapsed > FAILING_PICK_INITIAL_LIMIT || fit_left_to_certified_run() {
         return DocError::Kernel(failed);
     }
+    // Rounds of several edges roll past whatever the fillet asks (`eval_feature`): their picks are
+    // tried apart in the same way, and leave no edge kept that would build the whole fillet again.
+    let _past = matches!(f.kind, FeatureKind::Fillet { .. }).then(|| kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast));
     let probe_kind = match &f.kind {
         FeatureKind::Chamfer { distance2, angle, flip, .. } => match (distance2, angle) {
             (Some(expr), _) => match val(vals, expr, Kind::Length) {
@@ -37947,7 +38050,7 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
     }
 }
 
-/// Whether a chamfer's blend failure (status 1001) is left as it is for the certified run that
+/// Whether a blend failure (status 1001) is left as it is for the certified run that
 /// follows this fast run ([`kernel::rigor::CertifiedRetry`]): the proofs may build the chamfer
 /// the fast run failed (#25210), and a refusal as too large would end the feature without that
 /// run. A fast run's search for the distance that fits is worded by its rigor, so its refusal is
@@ -37971,6 +38074,8 @@ fn chamfer_with(
     angle: &Option<crate::Expr>,
     first: impl Into<kernel::FirstFace>,
 ) -> Result<kernel::Body> {
+    #[cfg(test)]
+    cost_tests::count(|c| c.chamfers += 1);
     let first = first.into();
     let side = match (distance2, angle) {
         (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
@@ -37983,7 +38088,7 @@ fn chamfer_with(
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(e) if e.wrapper_operation_failed() && !size_left_out() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
@@ -38001,13 +38106,16 @@ fn chamfer_with(
                     _ => return Err(e.into()),
                 }
             }
+            // (by an angle the kernel names its estimate, not a size it built)
+            Err(kernel::KernelError::TooLarge(why)) if matches!(s, kernel::ChamferSide::Angle(_)) && size_left_out() => {
+                return Err(kernel::KernelError::TooLarge(kernel::without_fit_note(&why)).into());
+            }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
             // So too where it names a distance by an angle that does not build: the kernel names its
             // estimate there, not a size it built.
             Err(kernel::KernelError::TooLarge(why))
-                if EVAL_VALIDATION.get() != kernel::Validation::Off
-                    && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
+                if (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) && !size_left_out() =>
             {
                 if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
                     && kernel::chamfer_angle_builds(b, edges, fits, a, first)
@@ -38049,7 +38157,7 @@ fn chamfer_with(
             // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            Err(e) if e.wrapper_operation_failed() && !size_left_out() => {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
@@ -38530,6 +38638,12 @@ thread_local! {
 #[cfg(test)]
 pub(crate) const KEEP_EDGES_FAIL_BODY: &str = "a chamfer cannot keep its edges here";
 
+thread_local! {
+    /// How many features of this thread blended several bodies side by side: on other threads, whose
+    /// counts of edges kept ([`kernel::FilletOverflowScope::kept_edges`]) this one does not see.
+    static BLENDED_BESIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a test forces a fillet keeping its edges to fail ([`KEEP_EDGES_FAIL`]).
 fn keep_edges_forced_to_fail() -> bool {
     #[cfg(test)]
@@ -38628,6 +38742,7 @@ fn eval_feature(
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
+    let beside = BLENDED_BESIDE.with(std::cell::Cell::get);
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
@@ -38636,10 +38751,11 @@ fn eval_feature(
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
-    // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
-    // several bodies blends them on others.
-    let kept =
-        forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
+    // A Chamfer over several bodies is always built again: the kernel counts what this thread kept,
+    // and those are blended on others.
+    let kept = forced
+        || (matches!(f.kind, FeatureKind::Chamfer { .. }) && BLENDED_BESIDE.with(std::cell::Cell::get) != beside)
+        || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
@@ -40932,6 +41048,7 @@ fn eval_feature_kind(
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
+                BLENDED_BESIDE.with(|n| n.set(n.get().wrapping_add(1)));
                 kernel::map_on_threads(&active_groups, 16, run_group)
                     .into_iter()
                     .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))

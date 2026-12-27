@@ -118,6 +118,98 @@ fn a_round_through_a_thin_wall_is_refused_as_breaking_through() {
     );
 }
 
+/// The thin wall of #1668 turned: a cup 32 out and 42 high, hollowed 2 mm from inside. Its section
+/// through the axis is that box's, so the top rim's round breaks through at the same radius. A
+/// hollow moved 0.5 off the axis is nearer the rim on one side: every place along the rim is judged
+/// there, and the size named is less.
+#[test]
+fn a_cups_rim_breaks_through_as_its_section_does_wherever_the_hollow_is() {
+    all_fixes();
+    let cup = |off: f64| {
+        built(|k| {
+            let outer = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 32.0, 42.0)?;
+            let inner = create_cylinder(k, Vec3::new(off, 0.0, -1.0), 30.0, 41.0)?;
+            boolean_difference(k, outer, inner)
+        })
+    };
+    let limit = 4.0 + 2.0 * std::f64::consts::SQRT_2;
+    let size = |b: &Body| match round(b, &[edge_at(b, [0.0, 32.0, 42.0])], &[8.0]) {
+        Err(Error::TooLarge {
+            size,
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let round_the_axis = size(&cup(0.0));
+    assert!(
+        round_the_axis < limit && limit - round_the_axis < 0.011,
+        "{round_the_axis} vs {limit}"
+    );
+    let off_it = size(&cup(0.5));
+    assert!(off_it < limit - 0.1, "{off_it} vs {limit}");
+}
+
+/// A shaft (radius 20, bore 5) with 12 equal square grooves, 2 deep and 2 wide, 3 apart: a few of
+/// its 24 outside rims stand for all; a blend of all is refused as that of three grooves' in its
+/// middle is, with the same reason and size; and chamfers that fit are all built, each a triangle
+/// 0.2 x 0.2 turned about the axis (Pappus).
+#[test]
+fn a_blend_of_many_equal_rims_is_refused_as_that_of_a_few_is() {
+    use solidcore::blend::alike_rims::{few_for_all, RimAsk};
+    all_fixes();
+    let groove = |i: i32| 3.0 + 5.0 * f64::from(i);
+    let shaft = built(|k| {
+        let mut shaft = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 20.0, groove(12))?;
+        let bore = create_cylinder(k, Vec3::new(0.0, 0.0, -1.0), 5.0, groove(12) + 2.0)?;
+        shaft = boolean_difference(k, shaft, bore)?;
+        for z in (0..12).map(groove) {
+            let ring = create_cylinder(k, Vec3::new(0.0, 0.0, z), 30.0, 2.0)?;
+            let core = create_cylinder(k, Vec3::new(0.0, 0.0, z - 1.0), 18.0, 4.0)?;
+            let ring = boolean_difference(k, ring, core)?;
+            shaft = boolean_difference(k, shaft, ring)?;
+        }
+        Ok(shaft)
+    });
+    let rims = |of: std::ops::Range<i32>| -> Vec<usize> {
+        of.map(groove)
+            .flat_map(|z| [z, z + 2.0].map(|z| edge_at(&shaft, [0.0, 20.0, z])))
+            .collect()
+    };
+    let (all, middle) = (rims(0..12), rims(5..8));
+    let (k, mut b) = kernel_copy(&shaft);
+    let edges: Vec<_> = all.iter().map(|&i| b.edge_list()[i]).collect();
+    let few = few_for_all(&k, &mut b, &edges, &[RimAsk::Ball(1.0); 24], &[]).unwrap();
+    // the first groove's rims, the second's lower one and the last's upper one
+    assert_eq!(few, Some(vec![0, 1, 2, 23]));
+    let asked = |c: &Body, kind: Blend, edges: &[usize], size: f64| {
+        let sizes = vec![size; edges.len()];
+        blend(c, kind, edges, &sizes, &[], Corners::Filled)
+    };
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let refused =
+            |edges: &[usize], z: f64| match asked(&shaft.copy().unwrap(), kind, edges, 3.5) {
+                Err(Error::TooLarge { size, why, .. }) => (size, format!("{why:?}")),
+                // (each names its own first edge)
+                Err(other) => {
+                    let text = other.to_string();
+                    let place = format!(", at the edge at (-20.000, 0.000, {z:.3})");
+                    let why = text.strip_suffix(&place).expect("at its first edge");
+                    (0.0, why.to_owned())
+                }
+                Ok(_) => panic!("{kind:?}: built"),
+            };
+        let ((of_all, why), (of_few, why_few)) =
+            (refused(&all, groove(0)), refused(&middle, groove(5)));
+        assert_eq!(why, why_few, "{kind:?}");
+        assert!((of_all - of_few).abs() < 1.0e-6, "{of_all} vs {of_few}");
+    }
+    let c = shaft.copy().unwrap();
+    asked(&c, Blend::Chamfer, &all, 0.2).unwrap();
+    let each = 2.0 * std::f64::consts::PI * (20.0 - 0.2 / 3.0) * 0.02;
+    close(volume(&shaft) - volume(&c), 24.0 * each);
+}
+
 /// #2852: a 3 mm U whose inside top edges are rounded R15 (centres (18, 32), (42, 32) in
 /// (x, z)): its outside rounds' arcs reach the inside rounds' at R = (18 sqrt2 - 15) /
 /// (sqrt2 - 1) = 25.2426. R30 is refused for breaking through, naming a radius just under

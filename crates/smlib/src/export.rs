@@ -116,8 +116,29 @@ impl Brep {
 
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
     pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
+        // the arrays its blend's judge made of this very body, already mapped
+        let mapped = match crate::core::blend::judged_export(self.core()) {
+            Some((_, Some(mapped))) => Ok(mapped),
+            Some((arrays, None)) => native_ordered(&arrays),
+            None => native_ordered(&self.arrays().map_err(ExportError::Smlib)?),
+        };
+        self.defined(mapped)
+    }
+
+    /// [`Brep::to_native_ordered`] for a blend's judge, which leaves what it made to the export of
+    /// the body it judged: with the flat arrays, and what they map to, before the definitions
+    /// (`None` where the record was not mapped from them).
+    pub(crate) fn to_native_for_judge(&self) -> Res<(b::Brep, Order, Arrays, Option<Mapped>)> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;
-        let r = match native_ordered(&arrays) {
+        let mapped = native_ordered(&arrays);
+        let kept = mapped.as_ref().ok().cloned();
+        let (record, order, _) = self.defined(mapped)?;
+        Ok((record, order, arrays, kept))
+    }
+
+    /// The record of this body from `mapped`, what [`native_ordered`] made of its arrays.
+    fn defined(&self, mapped: Res<Mapped>) -> Res<(b::Brep, Order, Report)> {
+        let r = match mapped {
             Ok((mut brep, report, order)) => {
                 self.with_definitions(&mut brep, &order)?;
                 Ok((brep, order, report))
@@ -236,6 +257,10 @@ impl Brep {
         Ok(())
     }
 }
+
+/// What a body's flat arrays map to ([`native_ordered`]): the record without its blends' and
+/// sweeps' definitions, what the mapping kept, and where the body's faces and edges went.
+pub(crate) type Mapped = (b::Brep, Report, Order);
 
 /// What the mapping could not put in its own kind, or turned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

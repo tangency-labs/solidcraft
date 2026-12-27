@@ -576,8 +576,8 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
         .results
         .iter()
         .filter_map(|r| {
-            let error = r.error.as_ref()?;
-            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+            r.error.as_ref().filter(|_| worked.contains(&r.id))?;
+            Some(FailingFeature { feature: r.name.clone(), error: s.failure_text(r.id)? })
         })
         .collect()
 }

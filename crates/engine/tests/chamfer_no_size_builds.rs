@@ -23,6 +23,7 @@ fn cube_with_a_rounded_corner() -> Session {
 #[test]
 fn a_chamfer_no_size_of_which_builds_says_why_not_too_large() {
     let mut s = cube_with_a_rounded_corner();
+    s.model.set_names_sizes(true);
     let e = s.execute("solid.chamfer", &json!({"edges": [[20, 0, 10]], "distance": 4})).expect_err("built").to_string();
     assert!(!e.contains("larger than the faces"), "{e}");
     assert!(!e.contains("not supported yet"), "{e}");

@@ -142,6 +142,19 @@ const OP_FACEUSE: &str = "boolean::merge::p2::make_faceuse";
 /// Copy a B-spline face with its pole and the parameterisation needed by its trims.
 fn copy_face_surface(k: &Kernel, b: &Brep, f: FaceId, surface: &Surface) -> Result<Surface> {
     let copy = surface.copy_and_add_analytics(k)?;
+    // A swept surface is evaluated from a curve. That curve would hold two breaks 2e-9 apart
+    // 1.2e-8 apart, with the control points as they were: the parameter then runs 6 times slower
+    // between them, and a trim made again across them turns back in itself (`SmBSplineCurve`
+    // test 11). The net's own copy keeps its breaks where they are.
+    if let (SurfaceKind::BSpline(net), None) = (surface.kind(), surface.procedural_definition()) {
+        if matches!(
+            copy.kind(),
+            SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::SurfOfRevolution(_)
+        ) && net.has_breaks_a_curve_would_move()
+        {
+            return surface.copy(k);
+        }
+    }
     if !matches!(surface.kind(), SurfaceKind::BSpline(_))
         || surface.procedural_definition().is_some()
         || !matches!(

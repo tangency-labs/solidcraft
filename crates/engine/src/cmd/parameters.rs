@@ -195,7 +195,11 @@ fn param_name<'a>(cmd: &str, p: &'a Value) -> Result<&'a str> {
 
 /// Features that fail (name and error).
 fn failing(s: &Session) -> Vec<FailedFeature> {
-    FailedFeature::of(&s.model.results)
+    let failed = |r: &solidcraft_doc::FeatureResult| {
+        let error = if r.error.is_some() { s.failure_text(r.id) } else { FailedFeature::message(r) }?;
+        Some(FailedFeature { feature: r.name.clone(), error })
+    };
+    s.model.results.iter().filter_map(failed).collect()
 }
 
 pub(super) fn known(s: &Session, name: &str) -> bool {

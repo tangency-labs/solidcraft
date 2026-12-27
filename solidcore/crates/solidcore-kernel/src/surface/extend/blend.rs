@@ -54,20 +54,33 @@
 //! solve, whose foot leaves a B-spline support's box (an analytic support continued is still itself), or whose span is not proved, works as one
 //! whose weights are not positive: the refusal names the longest that does.
 //!
+//! **Along the rim of a turned round** ([`along_turned`]): a G^2 round of a circular rim held as
+//! its section turned with its leader, a rational circle
+//! ([`crate::blend::fillet_section::turned_section`]), goes on by the same section turned
+//! further: the spans of that form past the side, exact, up to a whole turn. Where the leader ends
+//! before the turn does (a piece cut away from the ring's own start), the definition is turned
+//! about the axis by whole spans, which is the same round, so that one leader covers it. The bound
+//! is the whole net's certificate, made again.
+//!
 //! [`gn_certify_span`]: crate::blend::fillet_section::certificate::gn_certify_span
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::{keeps, op_err, solve, Continuity, Extended, Local, Made, H, OP, REL};
+use super::{
+    keeps, op_err, solve, Continuity, ExtendRefusal, Extended, Local, Made, Net, H, OP, REL, STOP,
+};
 use crate::blend::fillet_section::continuation::{
     growth, net_weights, section_degree, section_weight_range,
 };
-use crate::blend::fillet_section::recertify::recertify_with_thumbweight;
 use crate::blend::fillet_section::recertify::{
     net_distance, precision_floor, span_of_definition, DefinitionSpan,
 };
+use crate::blend::fillet_section::recertify::{rebound, recertify_with_thumbweight};
 use crate::blend::fillet_section::section::{param, param_in, GN_THUMBWEIGHT_EQUAL_AREA};
 use crate::blend::fillet_section::station::GnStation;
+use crate::blend::fillet_section::turned_section::{
+    over_a_turn, reads_back, AlongPiece, Turned, WholeTurn,
+};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::extent2d::Extent2d;
@@ -185,7 +198,7 @@ pub(super) fn blend_extended(
     if !bound.is_finite() {
         return Err(SolidError::ExtendRefused {
             operation: OP,
-            refusal: super::ExtendRefusal::NotExact,
+            refusal: ExtendRefusal::NotExact,
             distance: None,
         });
     }
@@ -245,6 +258,9 @@ fn along(
             reason: "a blend is extended along its spine only on its whole section",
         });
     };
+    if let Some(done) = along_turned(k, pb, dom, at, side, distance, [t0, t1])? {
+        return Ok(done);
+    }
     let def = pb.definition();
     let [seed, _] = &def.seeds;
     let sigma = seed.knots(None)?.0;
@@ -398,27 +414,8 @@ fn along(
     let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance)? else {
         return Ok(None);
     };
-    let surface = surface.ok_or_else(op_err)?;
-    let SurfaceKind::BSpline(net) = surface.kind() else {
-        return Err(SolidError::port_invariant(
-            OP,
-            "the extension is not a B-spline",
-        ));
-    };
-    let out_net = net.gw_nurb().ok_or_else(|| {
-        SolidError::surface(
-            OP,
-            SurfaceFailure::Defect {
-                why: "the blend's extension has no NURB, though `made` built it from a NURB",
-            },
-        )
-    })?;
-    if !keeps(source_net, out_net, side)? {
-        return Err(SolidError::port_invariant(
-            OP,
-            "the extension moved the source's net",
-        ));
-    }
+    let net = &grown_net(surface, source_net, side)?;
+    let out_net = net.gw_nurb().ok_or_else(op_err)?;
     // the met ask's definition again (the same solves and certificates, deterministic);
     // past the end station its seeds the feet's Hermite curves on its new span's
     // stations; each piece's bound against its span
@@ -445,6 +442,212 @@ fn along(
         dom: *dom,
         sides: BoxSide::ALL,
     }))
+}
+
+/// The net an extension along the spine was solved on, its source's part checked kept.
+fn grown_net(surface: Option<Surface>, source: &Net, side: BoxSide) -> Result<BSplineSurface> {
+    let surface = surface.ok_or_else(op_err)?;
+    let SurfaceKind::BSpline(net) = surface.kind() else {
+        return Err(SolidError::port_invariant(
+            OP,
+            "the extension is not a B-spline",
+        ));
+    };
+    let out = net.gw_nurb().ok_or_else(|| {
+        SolidError::surface(
+            OP,
+            SurfaceFailure::Defect {
+                why: "the blend's extension has no NURB, though `made` built it from a NURB",
+            },
+        )
+    })?;
+    if !keeps(source, out, side)? {
+        return Err(SolidError::port_invariant(
+            OP,
+            "the extension moved the source's net",
+        ));
+    }
+    Ok(net.clone())
+}
+
+/// `made`, or `None` where it failed other than by a cancel or an empty fuel tank.
+fn or_none<T>(made: Result<Option<T>>) -> Result<Option<T>> {
+    match made {
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        made => Ok(made.unwrap_or(None)),
+    }
+}
+
+/// [`over_a_turn`], its leader and seeds run on where the turn ends past them, with its form.
+fn whole_turn(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    far: f64,
+    up: bool,
+) -> Result<Option<(Turned, WholeTurn)>> {
+    let Some(mut whole) = over_a_turn(k, pb, far, up)? else {
+        return Ok(None);
+    };
+    // (a leader that reaches it is itself)
+    whole.blend = continued_definition(&whole.blend, whole.end, up)?;
+    Ok(Turned::of(k, &whole.blend)?.map(|form| (form, whole)))
+}
+
+/// [`along`] of a round whose net is its section turned with its leader (module docs), over the
+/// section's `t`; the outer `None` for any other net.
+#[allow(clippy::option_option, clippy::type_complexity)] // outer: no such net, inner: not carried on
+fn along_turned(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    dom: &Extent2d,
+    at: &Extent2d,
+    side: BoxSide,
+    distance: f64,
+    t: [f64; 2],
+) -> Result<Option<Option<Extended>>> {
+    let def = pb.definition();
+    if def.order != 2 || !def.leader.is_rational()? {
+        return Ok(None);
+    }
+    let Some(form) = or_none(Turned::of(k, pb))? else {
+        return Ok(None);
+    };
+    let source_net = pb.net.gw_nurb().ok_or_else(op_err)?;
+    let source = Local::of(source_net, side)?;
+    if source.p != def.leader.degree()? || source.rows.len() != form.width() || !source.rational {
+        return Ok(None);
+    }
+    let (a, b, _) = pb.definition_map();
+    let (lo, hi) = if side.is_u() {
+        (dom.min().x, dom.max().x)
+    } else {
+        (dom.min().y, dom.max().y)
+    };
+    let (near, far) = if side.is_high() { (hi, lo) } else { (lo, hi) };
+    let (near, far) = (a[0] + b[0] * near, a[0] + b[0] * far);
+    let (up, rate) = (near > far, b[0].abs());
+    let way = if up { rate } else { -rate };
+
+    let whole = or_none(whole_turn(k, pb, far, up))?;
+    let least = source.least_step()?;
+    let end = source.end()?;
+    // by the round's own definition where its leader reaches, else by that one
+    let pieces_of = |e: f64| -> Result<Option<((Vec<AlongPiece>, f64), bool)>> {
+        let ask = [near, near + way * e];
+        let own = form.along(&def.leader, ask, t, least * rate)?;
+        match (own, &whole) {
+            (Some(own), _) => Ok(Some((own, false))),
+            (None, Some((form, whole))) => {
+                let leader = &whole.blend.definition().leader;
+                let ask = ask.map(|s| s + whole.shift);
+                let pieces = form.along(leader, ask, t, least * rate)?;
+                Ok(pieces.map(|pieces| (pieces, true)))
+            }
+            (None, None) => Ok(None),
+        }
+    };
+    let made = |e: f64| -> Result<Option<Made>> {
+        let Some(((pieces, rounding), _)) = pieces_of(e)? else {
+            return Ok(None);
+        };
+        let mut ext: Vec<Vec<H>> = vec![Vec::new(); source.rows.len()];
+        let mut knots = Vec::new();
+        // each piece scaled to the weight of the row before it
+        let mut before = source
+            .rows
+            .first()
+            .and_then(|r| r.last())
+            .ok_or_else(op_err)?[3];
+        let (mut reached, mut err) = (end, 0.0_f64);
+        for (i, (net, length)) in pieces.iter().enumerate() {
+            let weight = |row: Option<&Vec<(Vec3, f64)>>| {
+                row.and_then(|r| r.first()).map(|x| x.1).ok_or_else(op_err)
+            };
+            let scale = before / weight(net.first())?;
+            for row in net.iter().skip(1) {
+                for (x, &(p, w)) in ext.iter_mut().zip(row) {
+                    x.push([p.x, p.y, p.z, w].map(|c| scale * c));
+                }
+            }
+            before = scale * weight(net.last())?;
+            err = err.max(scale * rounding);
+            reached += length / rate;
+            if i + 1 == pieces.len() {
+                knots.extend(vec![end + e; source.p + 1]);
+            } else {
+                knots.extend(vec![reached; source.p]);
+            }
+        }
+        let mut grown = source.joined(ext, &knots)?;
+        if !grown.is_positive() {
+            return Ok(None);
+        }
+        // (and the points' own rounding: a sum of three products, scaled)
+        grown.err = err + gamma(8) * grown.size();
+        grown.err_w = grown.err;
+        let bound = grown.bound();
+        let out = grown.surface(side)?;
+        Ok(Some((
+            Some(Surface::from(BSplineSurface::from_gw_nurb(&out))),
+            bound,
+        )))
+    };
+    let across =
+        |m: &Option<Surface>| match m.as_ref().map(|s| s.length_across_side(k, at, side, REL)) {
+            None | Some(Err(SolidError::NotConverged { .. })) => Ok(None),
+            Some(Ok(a)) => Ok(Some(a)),
+            Some(Err(e)) => Err(e),
+        };
+    let refused = |refusal, distance| {
+        Err(SolidError::ExtendRefused {
+            operation: OP,
+            refusal,
+            distance,
+        })
+    };
+    // no further than the turn the round leaves open, as Natural on a row that closes
+    if let Some((_, WholeTurn { turn, .. })) = &whole {
+        let left = (turn - (near - far).abs()) / rate;
+        if left < least {
+            return refused(ExtendRefusal::OverATurn, None);
+        }
+        let most = match made(left)? {
+            Some(m) => across(&m.0)?.filter(|a| a.converged),
+            None => None,
+        };
+        if let Some(most) = most.filter(|a| distance > a.enclosure.upper * (1.0 + STOP)) {
+            return refused(ExtendRefusal::OverATurn, Some(most.enclosure.lower));
+        }
+    }
+    let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance)? else {
+        return Ok(Some(None));
+    };
+    let net = grown_net(surface, source_net, side)?;
+    let e = Local::of(net.gw_nurb().ok_or_else(op_err)?, side)?.end()? - end;
+    let mut def = pb.def.clone();
+    if let (Some((_, true)), Some((_, whole))) = (pieces_of(e)?, &whole) {
+        def = whole.blend.def.clone();
+        def.map_a[0] += whole.shift;
+    }
+    let mut out = ProceduralBlend { net, def };
+    out.renew();
+    // the whole net proved again, as an edited one: its new part is the form to rounding, so its
+    // bound is the source's or the rounding of a longer net
+    let Some(bound) = rebound(k, &out, 4.0 * pb.bound())? else {
+        return refused(ExtendRefusal::NotExact, None);
+    };
+    out.def.bound = pb.bound().max(bound) * (1.0 + gamma(2));
+    if !reads_back(k, &out)? {
+        return refused(ExtendRefusal::NotExact, None);
+    }
+    Ok(Some(Some(Extended {
+        surface: Surface::from(out),
+        source: 0.0,
+        extension,
+        across: enclosure,
+        dom: *dom,
+        sides: BoxSide::ALL,
+    })))
 }
 
 /// One span of a definition an extension along its spine runs: the span, the part of it

@@ -25,6 +25,7 @@
 //! | [`curve_assert_valid`] | the virtual `SmCurve::AssertValid` of a free-standing curve |
 //! | `curves` (private) | `SmOffsetCurve`, `SmProjectedCurve`, `SmHermiteCurve`, `SmCrvOnSurf`, `SmCrvInVolume::AssertValid` |
 //! | `seams` (private) | the callees other packages port (see that module) |
+//! | `parts` (private) | not upstream: the geometric tests worked out ahead, beside each other |
 //!
 //! Deviations: object pointers are arena identities; the report helpers implement the
 //! release `SM_ASSERT_*_REPORT` macros (a test runs when the level is at least its
@@ -51,6 +52,7 @@ mod curves;
 mod edge;
 mod face;
 mod loops;
+mod parts;
 mod seams;
 pub(crate) use face::assert_test_face34;
 mod shell;
@@ -58,6 +60,7 @@ mod tangent_sections;
 mod vertex;
 
 pub(crate) use edge::edge_ends;
+pub(crate) use parts::Settled;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,7 +76,7 @@ use crate::geom::assert_array::{
 use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
-use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
+use crate::topology::{Brep, BrepId, EdgeuseId, FaceId, NamingScheme};
 
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
@@ -384,6 +387,21 @@ pub fn check_brep_scoped(
     Ok(check_brep_counted(k, b, level, scope)?.0)
 }
 
+/// (not upstream) Keeps `b`'s neighbourhoods as clean ([`crate::geom::check_memo`]) for a body whose
+/// whole check at `level` is known to have failed nothing (a result kept between runs), without
+/// running it: a check of `b`, or of a body that keeps some of its faces, then skips the tests
+/// that would pass again, as after a check made here. Not for a body checked at a stitch's scope.
+/// Nothing with [`Kernel::memoize_curve_caches`] off.
+pub fn note_checked(k: &Kernel, b: &Brep, level: CheckLevel) {
+    use crate::geom::check_memo;
+    let Some(salt) = check_memo::salt(k, false) else {
+        return;
+    };
+    let stars = check_memo::Stars::of(b, salt, level.code(), |f| trims_present(b, f));
+    check_memo::begin(k, stars);
+    check_memo::end(k, true, None);
+}
+
 /// (not upstream) [`check_brep_scoped`] in full, the verify mode: with every memo and
 /// result-invariant shortcut off ([`Kernel::memoize_curve_caches`] off for the call), so
 /// nothing an earlier check or operation worked out about `b`'s geometry
@@ -507,9 +525,10 @@ pub fn check_brep_local(
             array: Some(&mut reports),
             level: level.code(),
             stitched: false,
+            near: None,
         },
         keys: &keys,
-        given: &BTreeSet::new(),
+        given: &Settled::default(),
         index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
@@ -573,9 +592,10 @@ pub(crate) fn edges_read_in_radial_order(
             array: None,
             level: CheckLevel::Level0.code(),
             stitched: false,
+            near: None,
         },
         keys: &keys,
-        given: &BTreeSet::new(),
+        given: &Settled::default(),
         index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
@@ -608,7 +628,7 @@ fn check_brep_counted(
     let recorded = b.geometry_owner_keys().clone();
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
-    check_with_keys_counted(k, b, level, &keys, scope)
+    check_with_keys_counted(k, b, level, &keys, Some(&keys), scope)
 }
 
 /// The capi `smlib_brep_check(brep, level)`: [`validate_pointers`](super::validate_pointers) at `level` (its
@@ -653,19 +673,24 @@ pub fn check_brep_with_keys_scoped(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
 ) -> Result<BrepCheck> {
-    Ok(check_with_keys_counted(k, b, level, keys, scope)?.0)
+    Ok(check_with_keys_counted(k, b, level, keys, None, scope)?.0)
 }
 
 /// [`check_brep_with_keys_scoped`], also saying how many `ValidatePointers` passes its
-/// `AssertValid` ran (0 or 1).
+/// `AssertValid` ran (0 or 1). With `apart`, the same identities as `keys` in a form other
+/// threads may ask, the geometric tests of what no earlier check found clean are worked out
+/// ahead, beside each other ([`parts::settle`]); the passes below then run without those that
+/// passed.
 fn check_with_keys_counted(
     k: &mut Kernel,
     b: &mut Brep,
     level: CheckLevel,
     keys: &dyn Fn(EntityRef) -> ObjectRef,
+    apart: Option<&(dyn Fn(EntityRef) -> ObjectRef + Sync)>,
     scope: ValidityScope,
 ) -> Result<(BrepCheck, usize)> {
     use crate::geom::check_memo;
+    crate::profile::profile_scope!(k, "check::whole");
     let mut standing = standing_where_trims_lack(b)?;
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
@@ -693,14 +718,24 @@ fn check_with_keys_counted(
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
     let ran = match give_face_trims(k, standing.as_mut()) {
-        Ok(given) => check_once(
-            k,
-            standing.as_mut().unwrap_or(b),
-            level,
-            keys,
-            scope,
-            &given,
-        ),
+        Ok(given) => {
+            let b = standing.as_mut().unwrap_or(b);
+            // (without the memo every test runs here: the check's full, uncached mode)
+            let ahead = match apart {
+                Some(keys) if salt.is_some() => {
+                    let stitched = scope == ValidityScope::Stitched;
+                    crate::profile::profile_scope!(k, "check::parts_beside");
+                    parts::settle(k, b, level.code(), stitched, keys, &given)
+                }
+                _ => parts::Ahead::default(),
+            };
+            let settled = Settled {
+                given,
+                ahead,
+                ..Settled::default()
+            };
+            check_once(k, b, level, keys, scope, &settled)
+        }
         Err(e) => Err(e),
     };
     let b = standing.as_mut().unwrap_or(b);
@@ -723,29 +758,32 @@ fn check_with_keys_counted(
 
 /// One run of [`check_with_keys_counted`] on the body it checks, also saying whether the
 /// pointer check found every face whole. `given` names the faces [`give_face_trims`] built
-/// trims for.
+/// trims for, and says which geometric tests passed ahead.
 fn check_once(
     k: &mut Kernel,
     b: &mut Brep,
     level: CheckLevel,
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
-    given: &BTreeSet<FaceId>,
+    given: &Settled,
 ) -> Result<(BrepCheck, usize, bool)> {
     let mut pointer_reports = AssertArray::new();
     let before = b.write_stamps();
     let mut faces_whole = true;
-    let (pointers, exclusion_failed) = validate_pointers_traced(
-        k,
-        b,
-        Some(&mut pointer_reports),
-        level.code(),
-        false,
-        keys,
-        &mut faces_whole,
-        false,
-        given,
-    )?;
+    let (pointers, exclusion_failed) = {
+        crate::profile::profile_scope!(k, "check::pointers");
+        validate_pointers_traced(
+            k,
+            b,
+            Some(&mut pointer_reports),
+            level.code(),
+            false,
+            keys,
+            &mut faces_whole,
+            false,
+            given,
+        )?
+    };
     let pointers_repeat = !(k.memoize_curve_caches
         && pointers.is_passed()
         && !exclusion_failed
@@ -839,7 +877,10 @@ pub fn assert_valid_scoped(
         return Err(super::invalid("invalid assert test level"));
     }
     let mut standing = standing_where_trims_lack(b)?;
-    let given = give_face_trims(k, standing.as_mut())?;
+    let given = Settled {
+        given: give_face_trims(k, standing.as_mut())?,
+        ..Settled::default()
+    };
     let b = standing.as_mut().unwrap_or(b);
     assert_valid_with(k, b, reports, level, walk, keys, scope, true, &given)
 }
@@ -906,6 +947,8 @@ fn give_face_trims(k: &Kernel, standing: Option<&mut Brep>) -> Result<BTreeSet<F
     let Some(copy) = standing else {
         return Ok(given);
     };
+    // (a link it cannot follow is the check's to report)
+    let _ = drop_wide_edges_ahead(k, copy);
     for f in crate::topology::brep::faces(copy, None)? {
         if trims_present(copy, f) || crate::geom::check_memo::face_clean(k, f) {
             continue;
@@ -924,6 +967,78 @@ fn give_face_trims(k: &Kernel, standing: Option<&mut Brep>) -> Result<BTreeSet<F
     Ok(given)
 }
 
+/// Most parts [`drop_wide_edges_ahead`] shares its edge uses out over, each on its own copy.
+const MOST_WIDE_PARTS: usize = 32;
+
+/// (not upstream) On a body with an edge whose tolerance alone fails the check
+/// ([`edges_too_wide`](super::edges_too_wide)), its dear missing trims made beside each other on
+/// copies and thrown away: those of such edges, and those on a face evaluated from its definition
+/// (a station solve a sample). One edge use at a time, as one face can hold most of them. The
+/// kernel keeps each drop by its content (`topology::edgeuse::p3::UvDropMemo`), so
+/// [`give_face_trims`] then finds the same drops made. Nothing is written to `b`.
+///
+/// # Errors
+///
+/// Those of the links.
+fn drop_wide_edges_ahead(k: &Kernel, b: &Brep) -> Result<()> {
+    if !k.memoize_curve_caches || crate::beside::declines(k) {
+        return Ok(());
+    }
+    let wide: BTreeSet<_> = super::edges_too_wide(b)?.into_iter().collect();
+    if wide.is_empty() {
+        return Ok(());
+    }
+    let mut uses = Vec::new();
+    for &f in b.face_list() {
+        if trims_present(b, f) || crate::geom::check_memo::face_clean(k, f) {
+            continue;
+        }
+        let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        let surface = b.face(f)?.surface.as_ref();
+        let defined = surface.is_some_and(|s| s.procedural_definition().is_some());
+        for eu in crate::topology::edgeuse::p1::faceuse_edgeuses(b, fu, false, None)? {
+            if defined || b.edgeuse(eu)?.edge.is_some_and(|e| wide.contains(&e)) {
+                uses.push((f, eu));
+            }
+        }
+    }
+    if uses.len() < 2 {
+        return Ok(());
+    }
+    let parts = uses.len().min(MOST_WIDE_PARTS);
+    let _ = crate::beside::work_beside(k, parts, |wk, i| {
+        // (what a part cannot make, [`give_face_trims`] meets itself)
+        let _ = drop_uses(wk, b, uses.iter().skip(i).step_by(parts).copied());
+    });
+    Ok(())
+}
+
+/// One part of [`drop_wide_edges_ahead`]: the trims of `uses`, each with its face, on a copy of
+/// `b`, for the kernel's memo.
+///
+/// # Errors
+///
+/// Those of the copy; a cancellation.
+fn drop_uses(wk: &Kernel, b: &Brep, uses: impl Iterator<Item = (FaceId, EdgeuseId)>) -> Result<()> {
+    let k = wk.metadata_view(&wk.context);
+    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+    // a trimmed surface cache is one caller's at a time: each part keeps its own
+    for f in copy.face_list().to_vec() {
+        if let Some(surface) = copy.face_mut(f)?.surface.as_mut() {
+            surface.detach_for_edit();
+        }
+    }
+    for (f, eu) in uses {
+        k.check_cancelled("topology::brep::validation::check_brep")?;
+        let _ = k.with_held_trim_raise_ref(|k| {
+            crate::topology::face::p3::create_uv_trim_curve_of_use(k, &mut copy, f, eu)
+        });
+    }
+    Ok(())
+}
+
 /// [`assert_valid_scoped`]; without `pointers`, its `ValidatePointers` pass is taken as
 /// succeeding with no report (for [`check_brep_with_keys`], which has just run one that proves
 /// it). `given` names the faces [`give_face_trims`] built trims for.
@@ -937,7 +1052,7 @@ fn assert_valid_with(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
     pointers: bool,
-    given: &BTreeSet<FaceId>,
+    given: &Settled,
 ) -> Result<bool> {
     if level > LEVEL_GIVEN {
         return Err(super::invalid("invalid assert test level"));
@@ -948,6 +1063,7 @@ fn assert_valid_with(
             array: reports,
             level,
             stitched: scope == ValidityScope::Stitched,
+            near: None,
         },
         keys,
         given,
@@ -993,6 +1109,7 @@ pub fn validate_and_update_tolerances(
         array: reports,
         level,
         stitched: false,
+        near: None,
     };
     let (ok, gaps) = brep::validate_and_update(k, b, &mut rep, validate_only)?;
     if !ok {
@@ -1026,6 +1143,7 @@ pub(crate) fn update_tolerances_remembering(
         array: None,
         level,
         stitched: false,
+        near: None,
     };
     let (ok, gaps) = brep::validate_and_update_remembering(k, b, &mut rep, salt)?;
     if !ok {
@@ -1082,7 +1200,7 @@ pub fn curve_assert_valid(
 /// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
 #[derive(Default)]
 pub(super) struct NetGapCache {
-    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) sampled_edge_face: BTreeMap<EdgeuseId, f64>,
     pub(super) certified_vertex_face: BTreeMap<crate::topology::VertexuseId, f64>,
     pub(super) certified_vertex_edge:
         BTreeMap<(crate::topology::VertexId, crate::topology::EdgeId), f64>,
@@ -1148,7 +1266,8 @@ struct Cx<'a> {
     keys: &'a dyn Fn(EntityRef) -> ObjectRef,
     /// The faces whose trims the check built, or tried to, before its passes
     /// ([`give_face_trims`]), which its `ValidatePointers` checks on a copy.
-    given: &'a BTreeSet<FaceId>,
+    /// Also the geometric tests that passed ahead of the passes ([`parts::settle`]).
+    given: &'a Settled,
     index: base::Index,
     edge_sets: edge::EdgeSets,
     net_gaps: NetGapCache,
@@ -1168,6 +1287,18 @@ struct Rep<'a> {
     level: u8,
     /// The tolerance pass runs under [`ValidityScope::Stitched`].
     stitched: bool,
+    /// Not upstream: `Some` in the tests worked out ahead ([`parts`]), and then whether the
+    /// tolerance pass met a gap within its limit but nearer it than [`near_limit`] allows.
+    near: Option<bool>,
+}
+
+/// Not upstream: whether gap `gap`, within `limit`, is so near it that measuring it again could
+/// put it past. A gap is measured once in a check and read from there by the tests after it; the
+/// same gap measured in another order starts its solve from another guess or another use of the
+/// vertex, and ends a few roundings away: the solves stop at [`crate::math::EFF_ZERO`] times the
+/// size (1e-12), far below the 1e-9 left here, itself 1e-4 of the finest tolerance a body has.
+fn near_limit(gap: f64, limit: f64) -> bool {
+    gap <= limit && gap >= limit - (1e-4 * limit).max(1e-9)
 }
 
 /// The key of a curve or surface object (see the `seams` key note): the shim's
@@ -1177,7 +1308,7 @@ fn geometry_key(space: u64, index: u32) -> ObjectKey {
 }
 
 /// Identity given to the UV spline while the validator checks an edge use.
-fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
+fn uv_trim_reporter(edge_use: EdgeuseId) -> ObjectKey {
     geometry_key(UV_TRIM_SPACE, edge_use.index())
 }
 
@@ -1325,6 +1456,10 @@ impl Rep<'_> {
         test: Test<'_>,
         value: impl FnOnce() -> f64,
     ) -> Result<bool> {
+        if ok && self.near == Some(false) && test.class == class::BREP && test.list == 2 {
+            self.near = Some(near_limit(value(), test.tol));
+            return Ok(true);
+        }
         let Some(array) = self.array.as_deref_mut() else {
             return Ok(ok);
         };
@@ -1755,7 +1890,7 @@ mod tests {
             &keys,
             &mut whole,
             false,
-            &BTreeSet::new(),
+            &Settled::default(),
         );
         whole
     }
@@ -1784,6 +1919,220 @@ mod tests {
         .unwrap();
         let b = crate::boolean::api_brep::boolean_union(&mut k, bx, cyl).unwrap();
         (k, b)
+    }
+
+    /// A body changed at one face since a check that passed: the check that reads what the first
+    /// found clean and works the rest out beside each other says what the full one does, on the
+    /// sound body and on bodies broken in a face that did not change, in the one that did, and
+    /// between the two.
+    #[test]
+    fn a_check_after_a_change_says_what_a_full_one_does() {
+        use crate::math::Point3;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_primitives::create_cylinder_surface;
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let (mut k, mut b) = box_and_cylinder(true);
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        let first = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(first.is_valid(), "{:?}", first.lines());
+        let is_wall = |b: &Brep, f: FaceId| {
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            matches!(surface.kind(), SurfaceKind::Cone(_))
+        };
+        let walls: Vec<FaceId> = b.face_list().to_vec();
+        let wall = walls.into_iter().find(|&f| is_wall(&b, f)).unwrap();
+        b.face_mut(wall).unwrap().tolerance *= 1.5;
+
+        // the first line edge with the wall beside it (`on`), or with only faces beside it that
+        // share no vertex with the wall, moved off its faces: what is at a vertex of a face that
+        // fails is left to the check, so elsewhere nothing may be found clean ahead of it
+        let displaced = |on: bool| {
+            let mut b = b.clone_standing_for_self().unwrap();
+            let corners =
+                |f: FaceId| crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+            let of_wall = corners(wall);
+            let e = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    let curve = b.edge(e).unwrap().curve.as_ref().unwrap();
+                    let faces = crate::topology::edge::faces(&b, e, None).unwrap();
+                    let wanted = if on {
+                        faces.contains(&wall)
+                    } else {
+                        let shares = |&f: &FaceId| corners(f).iter().any(|v| of_wall.contains(v));
+                        !faces.iter().any(shares)
+                    };
+                    matches!(curve.kind(), crate::curve::curve::CurveKind::Line(_)) && wanted
+                })
+                .unwrap();
+            let interval = b.edge(e).unwrap().interval;
+            let old = b.edge(e).unwrap().curve.clone().unwrap();
+            let shift = Vec3::new(0.25, 0.25, 0.25);
+            let mut line = Curve::from(
+                create_line_segment(
+                    old.evaluate_point(&k, interval.min()).unwrap() + shift,
+                    old.evaluate_point(&k, interval.max()).unwrap() + shift,
+                )
+                .unwrap(),
+            );
+            line.set_owner(old.owner(), None);
+            b.edge_mut(e).unwrap().interval = line.natural_interval();
+            b.edge_mut(e).unwrap().curve = Some(line);
+            b
+        };
+        let wider = {
+            let mut b = b.clone_standing_for_self().unwrap();
+            let old = b.face(wall).unwrap().surface.clone().unwrap();
+            let cone = create_cylinder_surface(&k, Point3::new(10.0, 5.0, 0.0), 4.2, 10.0).unwrap();
+            let mut surface = Surface::from(cone);
+            surface.set_owner(old.owner());
+            surface.set_owner_zone_tol_3d(old.owner_zone_tol_3d());
+            b.face_mut(wall).unwrap().surface = Some(surface);
+            b
+        };
+        let bodies = [
+            ("sound", b.clone_standing_for_self().unwrap()),
+            ("an unchanged face", displaced(false)),
+            ("the changed face", wider),
+            ("between them", displaced(true)),
+        ];
+        let said = |c: Result<BrepCheck>| {
+            c.map(|c| (c.is_valid(), c.lines()))
+                .map_err(|e| e.to_string())
+        };
+        for (label, body) in bodies {
+            // what the parts say, whenever no other test's call holds the workers
+            if solidcore_par::threads() >= 2 {
+                let naming = body.naming();
+                let recorded = body.geometry_owner_keys().clone();
+                let keys = |e: EntityRef| {
+                    crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+                };
+                let none = BTreeSet::new();
+                // (asked again while another test's call holds the workers: nothing passes then)
+                let ahead = (0..2000)
+                    .map(|_| Settled {
+                        ahead: parts::settle(&k, &body, 2, false, &keys, &none),
+                        ..Settled::default()
+                    })
+                    .find(|settled| {
+                        let any = body.face_list().iter().any(|&f| settled.face(&k, f));
+                        if !any {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        any
+                    })
+                    .unwrap_or_default();
+                let (faces, edges) = (body.face_list(), body.edge_list());
+                let whole = ahead.region()
+                    && faces.iter().all(|&f| ahead.face(&k, f) && ahead.seams(f))
+                    && faces.iter().all(|&f| ahead.face_pointers(&k, f))
+                    && edges.iter().all(|&e| ahead.edge(&k, e))
+                    && body.vertex_list().iter().all(|&v| ahead.vertex(&k, v));
+                let any = faces.iter().any(|&f| ahead.face(&k, f));
+                assert!(any, "{label}: nothing passed ahead");
+                assert_eq!(whole, label == "sound", "{label}: the parts");
+            }
+            let mut fast = body.clone_standing_for_self().unwrap();
+            let mut full = body.clone_standing_for_self().unwrap();
+            let fast = said(check_brep(&mut k, &mut fast, CheckLevel::Level2));
+            let clean = k.check_memo.borrow().last_clean();
+            assert!(clean[0] > 0, "{label}: no face was known clean");
+            let mut fresh = Kernel::default();
+            let full = said(check_brep_full(
+                &mut fresh,
+                &mut full,
+                CheckLevel::Level2,
+                ValidityScope::Body,
+            ));
+            assert_eq!(fast, full, "{label}");
+            let valid = matches!(full, Ok((true, _)));
+            assert_eq!(valid, label == "sound", "{label}: {full:?}");
+        }
+    }
+
+    /// A body with an edge whose tolerance alone fails the check, its trims missing, is told the
+    /// same whether the dear trims are made ahead, one edge use beside the other, or not; and an
+    /// edge use's trim made alone is the one its face's trims hold.
+    #[test]
+    fn a_loose_edge_s_trims_made_ahead_change_no_finding() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            crate::math::Point3::ZERO,
+            10.0,
+            20.0,
+        )
+        .unwrap();
+        let faces = b.face_list().to_vec();
+        for &f in &faces {
+            crate::topology::trimming_tools::clear_uv_trim_curves(&mut b, f).unwrap();
+        }
+        let whole = |k: &Kernel| {
+            let mut whole = b.clone_standing_for_self().unwrap();
+            for &f in &faces {
+                crate::topology::trimming_tools::create_uv_trim_curves(k, &mut whole, f).unwrap();
+            }
+            whole
+        };
+        let whole = whole(&Kernel::default());
+        for &f in &faces {
+            let fu = crate::topology::face::p2::upward_faceuse(&b, f)
+                .unwrap()
+                .unwrap();
+            let uses = crate::topology::edgeuse::p1::faceuse_edgeuses(&b, fu, false, None).unwrap();
+            for eu in uses {
+                let mut one = b.clone_standing_for_self().unwrap();
+                crate::topology::face::p3::create_uv_trim_curve_of_use(
+                    &Kernel::default(),
+                    &mut one,
+                    f,
+                    eu,
+                )
+                .unwrap();
+                let trim = |b: &Brep| {
+                    let (c, _) = crate::topology::edgeuse::p1::uv_trim_curve(b, eu).unwrap();
+                    let c = c.unwrap();
+                    let ends = c.natural_interval();
+                    [0.0, 0.3, 1.0].map(|s| c.evaluate_point(&k, ends.evaluate(s)).unwrap())
+                };
+                let far = |(p, q): (Vec3, Vec3)| p.distance(q);
+                // (the face's own pass may move a trim's ends onto its neighbours', by rounding)
+                let apart = trim(&one).into_iter().zip(trim(&whole)).map(far);
+                assert!(apart.fold(0.0, f64::max) < 1e-9);
+            }
+        }
+        let loose = 1000.5 * b.tolerance();
+        for e in b.edge_list().to_vec() {
+            b.edge_mut(e).unwrap().tolerance = loose;
+        }
+        assert!(!super::super::edges_too_wide(&b).unwrap().is_empty());
+        let mut full = b.clone_standing_for_self().unwrap();
+        let fast = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let full = check_brep_full(
+            &mut Kernel::default(),
+            &mut full,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+        assert!(!fast.is_valid());
+        assert_eq!(fast.lines(), full.lines());
+    }
+
+    /// A gap within rounding of its limit does not pass ahead of a check; one clear of it, and one
+    /// past it, are as they were.
+    #[test]
+    fn a_gap_at_its_limit_is_left_to_the_check() {
+        let limit = 5.0e-6;
+        assert!(near_limit(limit, limit));
+        assert!(near_limit(limit - 5.0e-10, limit));
+        assert!(!near_limit(limit - 2.0e-9, limit));
+        assert!(!near_limit(0.0, limit));
+        assert!(!near_limit(limit * 1.01, limit));
     }
 
     /// The fields a check may write, entity by entity: edge use trims and gaps, edge and
@@ -1967,6 +2316,84 @@ mod tests {
                 "{level:?}: {:?}",
                 c.lines()
             );
+        }
+    }
+
+    /// The seam tests of a closed face (29, 31, 36) build the seam curve's cache at most once,
+    /// and say what they and the whole check say without the memo, on a sound body and on one
+    /// whose seam edge lies 0.5 mm off its face, which is refused.
+    #[test]
+    fn the_seam_tests_build_one_cache_and_still_refuse_a_moved_seam_edge() {
+        use crate::curve::curve::p5::ON_SURFACE_BUILDS;
+        use crate::surface::surface::{exact_pieces::exact_nurbs_surface, Surface, SurfaceKind};
+        let run = |memoize: bool, moved: bool| {
+            let mut k = Kernel {
+                memoize_curve_caches: memoize,
+                ..Kernel::default()
+            };
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                crate::math::Point3::ZERO,
+                4.0,
+                10.0,
+            )
+            .unwrap();
+            let wall = b
+                .face_list()
+                .iter()
+                .copied()
+                .find(|&f| {
+                    let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(surface.kind(), SurfaceKind::Cone(_))
+                })
+                .unwrap();
+            // the wall as the B-spline it is: its seam has no ruling to stand for it
+            let old = b.face(wall).unwrap().surface.as_ref().unwrap();
+            let net = exact_nurbs_surface(&k, old).unwrap().unwrap().into_owned();
+            let mut spline = Surface::from(net);
+            spline.set_owner(old.owner());
+            spline.set_owner_zone_tol_3d(old.owner_zone_tol_3d());
+            b.face_mut(wall).unwrap().surface = Some(spline);
+            if moved {
+                let seam = b
+                    .edge_list()
+                    .iter()
+                    .copied()
+                    .find(|&e| crate::topology::edge::face_on_both_sides(&b, e, wall).unwrap())
+                    .unwrap();
+                let interval = b.edge(seam).unwrap().interval;
+                let old = b.edge(seam).unwrap().curve.clone().unwrap();
+                let off = Vec3::new(0.5, 0.5, 0.0);
+                let line = BSplineCurve::create_line_segment(
+                    3,
+                    old.evaluate_point(&k, interval.min()).unwrap() + off,
+                    old.evaluate_point(&k, interval.max()).unwrap() + off,
+                )
+                .unwrap();
+                let mut line = Curve::from(line);
+                line.set_owner(old.owner(), None);
+                b.edge_mut(seam).unwrap().interval = line.natural_interval();
+                b.edge_mut(seam).unwrap().curve = Some(line);
+            }
+            let mut ask =
+                || crate::topology::face::p4::face_seam_problem(&k, &mut b, wall).unwrap();
+            // (the first may make trims and measure gaps, which build caches of their own)
+            ask();
+            ON_SURFACE_BUILDS.with(|n| n.set(0));
+            let problem = ask();
+            let builds = ON_SURFACE_BUILDS.with(std::cell::Cell::get);
+            let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+            (problem, builds, check)
+        };
+        for moved in [false, true] {
+            let (with, builds, check) = run(true, moved);
+            let (without, fresh_builds, full) = run(false, moved);
+            assert!(moved || builds <= 1, "{builds} builds");
+            assert!(builds <= fresh_builds, "{builds} > {fresh_builds}");
+            assert_eq!(with, without, "moved {moved}");
+            assert_eq!(check.is_valid(), full.is_valid(), "moved {moved}");
+            assert_eq!(check.lines(), full.lines(), "moved {moved}");
+            assert!(!moved || !check.is_valid(), "a moved seam edge passed");
         }
     }
 
@@ -2511,7 +2938,7 @@ mod tests {
             CheckLevel::Level2,
             &keys,
             ValidityScope::Body,
-            &BTreeSet::new(),
+            &Settled::default(),
         )
         .unwrap();
         assert!(check.is_valid(), "lines: {:?}", check.lines());

@@ -37,11 +37,34 @@ pub const CURVATURE_SHARE: f64 = 5e-3;
 /// [`crate::blend_smlib::fillet_setback_open`]): `hole` its edges in order, each with whether the
 /// face beside it runs it forwards; `radius` the corner's round's radius, which sets the
 /// curvature tolerance. The patch is a one-face sheet on the sheet's own edges.
-pub(crate) fn corner_patch(sheet: &Body, hole: &[(usize, bool)], radius: f64) -> Result<(Body, MatchedFill)> {
+/// `like`: the fill of a corner that looks like this one ([`kinds`]).
+pub(crate) fn corner_patch(sheet: &Body, hole: &[(usize, bool)], radius: f64, like: Option<&MatchedFill>) -> Result<(Body, MatchedFill)> {
     if !(radius.is_finite() && radius > 0.0) {
         return Err(KernelError::Invalid("a G2 corner's radius must be finite and positive".into()));
     }
-    crate::fill::matched_patch(sheet, hole, CURVATURE_SHARE / radius)
+    crate::fill::matched_patch(sheet, hole, CURVATURE_SHARE / radius, like)
+}
+
+/// For each of `holes`, the first of them that looks like it: as many edges, their ends as far
+/// apart. Only which patch to offer the others ([`corner_patch`]'s `like`), which decides by the
+/// equations themselves.
+pub(crate) fn kinds(sheet: &Body, holes: &[Vec<(usize, bool)>], radius: f64) -> Vec<usize> {
+    let rec = sheet.record();
+    let spans: Vec<Vec<f64>> = holes
+        .iter()
+        .map(|hole| {
+            let span = |&(e, _): &(usize, bool)| {
+                let [a, z] = rec.edges.get(e)?.vertices.map(|v| rec.vertices.get(v as usize));
+                let (a, z) = (a?.point, z?.point);
+                Some((0..3).map(|d| (a[d] - z[d]) * (a[d] - z[d])).sum::<f64>().sqrt())
+            };
+            let mut all: Vec<f64> = hole.iter().map(|e| span(e).unwrap_or(f64::NAN)).collect();
+            all.sort_by(f64::total_cmp);
+            all
+        })
+        .collect();
+    let alike = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6 * radius);
+    spans.iter().enumerate().map(|(k, own)| spans.iter().take(k).position(|other| alike(other, own)).unwrap_or(k)).collect()
 }
 
 #[cfg(test)]

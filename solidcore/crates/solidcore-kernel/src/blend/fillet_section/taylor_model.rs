@@ -262,6 +262,25 @@ impl<const N: usize> TmN<N> {
         add0(self.poly_range(), self.rem)
     }
 
+    /// The range over the part `t` of `[-1, 1]`: the polynomial by Horner's scheme in
+    /// intervals, plus the remainder. Over a short part it is near the function's own range,
+    /// where [`TmN::range`] adds up the terms' sizes.
+    #[must_use]
+    pub fn range_over(&self, t: Ivl) -> Ivl {
+        let mut r = ZERO;
+        for &cj in self.c.iter().rev() {
+            r = add0(mul0(r, t), cj);
+        }
+        add0(r, self.rem)
+    }
+
+    /// This held in `M` coefficients: the terms past them bounded over `[-1, 1]` into the
+    /// remainder.
+    #[must_use]
+    pub fn lowered<const M: usize>(&self) -> TmN<M> {
+        TmN::from_poly(&self.c, self.rem)
+    }
+
     /// The enclosure at one `t` in `[-1, 1]`: `sum_j c_j t^j + rem`.
     #[must_use]
     pub fn at(&self, t: f64) -> Ivl {
@@ -630,6 +649,25 @@ mod tests {
         assert!(d.mag() < 1e-14, "{d:?}");
         let r = a.range();
         assert!(r.lo <= 0.0 && r.hi >= 2.0);
+    }
+
+    /// The range over a part holds the polynomial's values there and is no wider than the
+    /// whole's; a model held in fewer coefficients still holds the same values.
+    #[test]
+    fn a_part_s_range_and_a_lowered_model_hold_the_values() {
+        // (1 - t^2)^2, the shape of a cubic Hermite curve's error
+        let (a, f) = poly(&[1.0, 0.0, -2.0, 0.0, 1.0]);
+        let low: TmN<2> = a.lowered();
+        for i in 0..8 {
+            let (lo, hi) = (-1.0 + 0.25 * f64::from(i), -0.75 + 0.25 * f64::from(i));
+            let part = a.range_over(Ivl::new(lo, hi));
+            assert!(part.hi <= 1.1, "{part:?}");
+            for j in 0..=10 {
+                let t = lo + 0.025 * f64::from(j);
+                assert!(contains(part, f(t)) && contains(low.range(), f(t)), "{t}");
+            }
+        }
+        assert!(a.range().hi >= 2.0);
     }
 
     /// A reciprocal or square root of a range holding 0 is unbounded or the plain interval

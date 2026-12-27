@@ -2861,6 +2861,27 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// What [`unnamed_sizes`] holds: nothing, as the stub names no size.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct UnnamedSizesScope;
+
+/// The stub refuses every blend, naming no size.
+pub fn unnamed_sizes(_on: bool) -> UnnamedSizesScope {
+    UnnamedSizesScope
+}
+
+/// The stub looks for no size.
+#[must_use]
+pub fn sizes_are_unnamed() -> bool {
+    true
+}
+
+/// `f` as it is: the stub starts no threads.
+pub fn on_one_core<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// `f` as it is: the stub refuses every blend.
 pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
     f()

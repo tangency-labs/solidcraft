@@ -410,6 +410,9 @@ pub struct PreviewState {
     /// The running job is a loft (see [`shapes_loft`]), its own body or the tool it joins, cuts
     /// or intersects with: once obsolete, it gets [`STALE_MOTION_MS`] as a joint pose does.
     running_loft: bool,
+    /// Fillets and chamfers left behind since a preview last finished: each doubles how long the
+    /// next may run before it is left behind ([`PreviewState::leave_stale_blend`]).
+    blends_left: i32,
     /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
     polled: Option<u64>,
     /// The inputs whose refusal was dropped when the inputs moved on. [`PreviewState::shown_key`]
@@ -431,6 +434,14 @@ pub struct PreviewState {
     /// Inputs whose fast preview ended with an unretried refusal and are waiting to retry
     /// certified once they stand still (#29568).
     certify_retry: Option<u64>,
+    /// The inputs refused for their size with none named that fits ([`size_unnamed`]), while the
+    /// largest that does is looked for or about to be.
+    size_sought: Option<u64>,
+    /// The inputs that search runs for, its answer and its stop. No preview waits for it: one left
+    /// for other inputs stays here, asked to stop, until its thread ends, so two never run.
+    size_search: Option<(u64, Receiver<WorkerResult>, Arc<Progress>)>,
+    /// The inputs whose search has ended, whether or not a size fits.
+    sized: Option<u64>,
     /// A plugin dialog's preview inputs (their key) and when they last changed: its run starts
     /// once they have stood for [`PLUGIN_QUIET_MS`].
     plugin_inputs: Option<(u64, f64)>,
@@ -550,6 +561,18 @@ impl PreviewState {
         let _ = tx.send(outcome);
         self.running = Some((key, done));
         true
+    }
+
+    /// Tests: wait until a running search for the size that fits has answered, and leave its answer
+    /// for the next frame, as [`PreviewState::wait_for_worker`] does a preview's.
+    #[cfg(test)]
+    pub(crate) fn wait_for_size(&mut self) {
+        let Some((key, rx, progress)) = self.size_search.take() else { return };
+        let (tx, done) = std::sync::mpsc::channel();
+        if let Ok(outcome) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            let _ = tx.send(outcome);
+        }
+        self.size_search = Some((key, done, progress));
     }
 
     /// Bodies the model scene should hide for the preview (empty while rolled back).
@@ -725,11 +748,14 @@ impl PreviewState {
         self.straight.clear();
         self.moving.clear();
         self.detach();
+        self.stop_sizing();
+        self.sized = None;
         self.running_tool = false;
         self.running_stream_key = None;
         self.stream_now = None;
         self.fit = None;
         self.inputs_since = None;
+        self.blends_left = 0;
         self.certify_retry = None;
         self.plugin_inputs = None;
         self.shown_key = None;
@@ -769,6 +795,7 @@ impl PreviewState {
     /// state (another slot, empty) would leave the old preview drawn over the next design.
     pub fn reset(&mut self) {
         self.detach();
+        self.stop_sizing();
         let (slot, key, detached, generation) = (std::mem::take(&mut self.slot), self.key, std::mem::take(&mut self.detached), self.generation);
         *self = PreviewState { slot, key, detached, layer_serial: self.layer_serial, generation, ..PreviewState::default() };
         self.set_scene(GpuScene::default());
@@ -1027,6 +1054,7 @@ impl PreviewState {
             };
             if let Some(outcome) = outcome {
                 self.running = None;
+                self.blends_left = 0;
                 let was_certified = self.running_certified;
                 self.note_fit(self.running_stream_key, &outcome.job);
                 let good = matches!(&outcome.job, Ok(b) if b.error.is_none());
@@ -1074,7 +1102,8 @@ impl PreviewState {
         let stale_motion = ((self.running_motion && stream_key.is_some()) || self.running_loft) && now - self.started >= STALE_MOTION_MS;
         // A size typed on within one setup (a radius "1" on the way to "10"): its result would
         // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
-        // (a button held), each finished result still shows while the next computes.
+        // (a button held), each finished result still shows while the next computes; a slow fillet
+        // or chamfer is left behind once the drag rests (`leave_stale_blend`).
         let typed_over = self.typing && !self.running_tool && !self.running_motion && stream_key.is_some() && self.running_stream_key == stream_key;
         // A plugin preview or certified retry for inputs since changed: its result would only be
         // dropped, so cancel it at once (#22297, #29568).
@@ -1083,6 +1112,47 @@ impl PreviewState {
             && self.detached.len() < DETACHED
         {
             self.detach();
+        }
+        self.poll_sizing(key);
+    }
+
+    /// Whether the largest size that fits the refused inputs is being looked for: their window
+    /// says so.
+    pub(crate) fn sizing(&self) -> bool {
+        self.size_sought.is_some()
+    }
+
+    /// Ask the search for the size that fits to stop.
+    fn stop_sizing(&mut self) {
+        self.size_sought = None;
+        if let Some((_, _, progress)) = &self.size_search {
+            progress.cancel();
+        }
+    }
+
+    /// Takes what the search for the size that fits inputs `key` found, in place of the refusal
+    /// shown without it. One for other inputs is asked to stop, and its answer dropped.
+    fn poll_sizing(&mut self, key: u64) {
+        let Some((k, rx, progress)) = &self.size_search else { return };
+        let current = *k == key && !progress.is_cancelled();
+        if !current {
+            progress.cancel();
+        }
+        let found = match rx.try_recv() {
+            Ok(outcome) => Some(outcome.job),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.size_search = None;
+        if !current {
+            return;
+        }
+        (self.size_sought, self.sized) = (None, Some(key));
+        if let Some(job) = found.filter(|_| self.shown_key == Some(key) && self.error.is_some()) {
+            // (the time shown stays the preview's own)
+            let ms = self.ms;
+            self.apply(key, job);
+            self.ms = ms;
         }
     }
 
@@ -1104,10 +1174,29 @@ impl PreviewState {
         self.running_certified = false;
     }
 
-    /// Whether inputs `key` have stood unchanged for [`CERTIFY_QUIET_MS`] (with no pointer drag
-    /// active) so a certified preview retry may start (#29568).
+    /// Whether inputs `key` have stood unchanged for [`CERTIFY_QUIET_MS`].
+    fn at_rest(&self, key: u64, now: f64) -> bool {
+        self.inputs_since.is_some_and(|(k, since)| k == key && now - since >= CERTIFY_QUIET_MS)
+    }
+
+    /// Whether inputs `key` have stood still with no pointer drag active, so a certified preview
+    /// retry may start (#29568).
     fn certify_ready(&self, key: u64, now: f64) -> bool {
-        self.typing && self.inputs_since.is_some_and(|(k, since)| k == key && now - since >= CERTIFY_QUIET_MS)
+        self.typing && self.at_rest(key, now)
+    }
+
+    /// Leaves behind a fillet or chamfer still computing, after `ran` ms, for a size the drag has
+    /// left, once the drag rests on another: past the largest size that fits, one search for it can
+    /// take many seconds, and the size under the pointer waited for all of it. While the size keeps
+    /// changing the job runs on, so its result still shows. Each job left behind doubles how long
+    /// the next may run until one finishes, so a drag that keeps stopping and moving on cannot
+    /// cancel every one of them.
+    fn leave_stale_blend(&mut self, key: u64, stream_key: Option<u64>, now: f64, ran: f64) {
+        let obsolete = self.running.as_ref().is_some_and(|(k, _)| *k != key) && stream_key.is_some() && self.running_stream_key == stream_key;
+        if obsolete && self.at_rest(key, now) && ran >= STALE_MOTION_MS * 2f64.det_powi(self.blends_left) && self.detached.len() < DETACHED {
+            self.detach();
+            self.blends_left += 1;
+        }
     }
 
     /// Whether a plugin preview for inputs `key` may start at `now`: once they have stood for
@@ -1166,13 +1255,16 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     Some(h.finish())
 }
 
+/// Whether `cmds` make or edit a feature whose command `is` accepts.
+fn makes(cmds: &[(String, Value)], is: impl Fn(&str) -> bool) -> bool {
+    cmds.iter().any(|(command, params)| {
+        is(if command == "timeline.redefine" { params.get("command").and_then(Value::as_str).unwrap_or_default() } else { command.as_str() })
+    })
+}
+
 /// Whether `cmds` make or edit a loft, whose connectors and end arrows stream ([`stream_key`]).
 fn shapes_loft(cmds: &[(String, Value)]) -> bool {
-    cmds.iter().any(|(command, params)| {
-        let command =
-            if command == "timeline.redefine" { params.get("command").and_then(Value::as_str).unwrap_or_default() } else { command.as_str() };
-        matches!(command, "solid.loft" | "surface.loft")
-    })
+    makes(cmds, |command| matches!(command, "solid.loft" | "surface.loft"))
 }
 
 /// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets,
@@ -1277,6 +1369,14 @@ fn rounds_edges(command: &str) -> bool {
     matches!(command, "solid.fillet" | "solid.chamfer" | "solid.vertex_chamfer")
 }
 
+/// Whether `error`, the refusal of `cmds`, is a fillet's or chamfer's for its size and names none
+/// that fits: it came at once, without looking for one ([`solidcraft_engine::doc::Model::set_names_sizes`]).
+/// A chamfer just past what fits fails in the kernel as an operation (its status 1001).
+fn size_unnamed(cmds: &[(String, Value)], error: &str) -> bool {
+    let chamfer = makes(cmds, |command| command == "solid.chamfer");
+    (chamfer || makes(cmds, |command| command == "solid.fillet")) && solidcraft_engine::blend_sizes::refused_without_size(chamfer, error)
+}
+
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1291,6 +1391,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
+        // a size being typed over: the one it was is no longer asked about
+        app.preview.stop_sizing();
         return;
     }
     step_align(app, ctx);
@@ -1422,13 +1524,17 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // waits, and the time the inputs were last seen to change, run on the clock the frames are
     // drawn on, so a scripted or tested run waits the same number of frames however fast the
     // machine is (#34316). The worker's own running time, and the check that cancels obsolete
-    // joint or loft work (`poll`), stay on the wall clock.
+    // joint, loft or blend work (`poll`, `leave_stale_blend`), stay on the wall clock.
     let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.note_inputs(key, now);
     pv.poll(key, stream_key);
+    if makes(&cmds, rounds_edges) {
+        let ran = crate::now_ms() - pv.started;
+        pv.leave_stale_blend(key, stream_key, now, ran);
+    }
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
@@ -1436,6 +1542,28 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
+    // A blend refused for its size at once: the largest that fits is looked for beside the window
+    // once the inputs have stood still, and completes the refusal, OK's own too.
+    // Not on the web, where there is no thread to look on: its window says nothing of one.
+    let unnamed = !cfg!(target_arch = "wasm32")
+        && fallback.is_none()
+        && joined.is_none()
+        && app.preview.shown_key == Some(key)
+        && app.preview.sized != Some(key)
+        && app.preview.error.as_deref().is_some_and(|e| size_unnamed(&cmds, e));
+    app.preview.size_sought = unnamed.then_some(key);
+    if unnamed {
+        if app.preview.size_search.is_none() && app.preview.at_rest(key, now) {
+            let scratch = app.session.scratch();
+            search_size(&mut app.preview, key, scratch, cmds.clone(), colors);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    } else if app.preview.sized == Some(key)
+        && let Some(named) = app.preview.error.as_ref().filter(|e| !size_unnamed(&cmds, e.as_str()))
+        && let Some(said) = app.dialog.as_mut().and_then(|d| d.error.as_mut()).filter(|e| size_unnamed(&cmds, e.as_str()))
+    {
+        said.clone_from(named);
+    }
     let pv = &mut app.preview;
     // The inputs are noted even when their result is the one shown: a return to them restarts
     // the wait for the next change.
@@ -1671,6 +1799,35 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
         }
         Err(e) => pv.apply(key, Err(e.to_string())),
     }
+}
+
+/// Look for the largest size that fits the refused blend `cmds`: evaluated once more, as OK would,
+/// with the size asked for. On one core, so that neither the window nor the next preview waits
+/// for one.
+#[cfg(not(target_arch = "wasm32"))]
+fn search_size(pv: &mut PreviewState, key: u64, mut scratch: Session, cmds: Vec<(String, Value)>, colors: Colors) {
+    use solidcraft_engine::kernel::kernel_thread;
+    scratch.model.set_names_sizes(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let progress = Arc::new(Progress::default());
+    let watched = progress.clone();
+    let spawned = kernel_thread("preview-size").spawn(move || {
+        let search = || compute_outcome(&scratch, &cmds, colors);
+        if let Some(outcome) = scratch.stop_token().within(|| solidcraft_engine::blend_sizes::in_turn(watched, search)) {
+            // (nobody waits any more: the window went on)
+            let _ = tx.send(outcome);
+        }
+    });
+    match spawned {
+        Ok(_) => pv.size_search = Some((key, rx, progress)),
+        Err(_) => pv.sized = Some(key),
+    }
+}
+
+/// Without threads the search would hold the page: the refusal stays without a size.
+#[cfg(target_arch = "wasm32")]
+fn search_size(pv: &mut PreviewState, key: u64, _scratch: Session, _cmds: Vec<(String, Value)>, _colors: Colors) {
+    pv.sized = Some(key);
 }
 
 /// No threads on the web: compute right away.
@@ -3941,6 +4098,65 @@ mod tests {
         assert!(pv.running.is_none() && progress.is_cancelled());
     }
 
+    /// A fillet or chamfer for a size the drag has left is left behind once the drag rests on
+    /// another size and the job has run for its budget, never while the size keeps changing. Each
+    /// one left behind doubles the budget of the next until one finishes, so a drag that keeps
+    /// stopping and moving on still sees a result.
+    #[test]
+    fn a_stale_blend_is_left_behind_once_the_drag_rests() {
+        let start = |pv: &mut PreviewState, key: u64| {
+            let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
+            let progress = Arc::new(Progress::default());
+            pv.running = Some((key, rx));
+            pv.running_progress = Some(progress.clone());
+            pv.running_stream_key = Some(42);
+            (tx, progress)
+        };
+        // One frame of a drag at `now`: the size `key` under the pointer, the job's time so far.
+        let frame = |pv: &mut PreviewState, key: u64, now: f64, ran: f64| {
+            pv.poll_at(key, Some(42), now);
+            pv.leave_stale_blend(key, Some(42), now, ran);
+        };
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv, 1);
+        // The size changes in every frame: the job is waited for, however long it takes.
+        for step in 0..100_u32 {
+            let t = f64::from(step) * 16.0;
+            frame(&mut pv, 2 + u64::from(step), t, 10.0 * STALE_MOTION_MS + t);
+        }
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "a moving drag waits for its running job");
+        // The drag rests on a size: within its budget the job runs on, past it the size starts.
+        frame(&mut pv, 500, 10_000.0, STALE_MOTION_MS);
+        frame(&mut pv, 500, 10_000.0 + CERTIFY_QUIET_MS - 1.0, STALE_MOTION_MS);
+        assert!(!progress.is_cancelled(), "the drag has not rested yet");
+        frame(&mut pv, 500, 10_000.0 + CERTIFY_QUIET_MS, STALE_MOTION_MS - 1.0);
+        assert!(!progress.is_cancelled(), "a job within its budget runs on");
+        frame(&mut pv, 500, 10_000.0 + CERTIFY_QUIET_MS, STALE_MOTION_MS);
+        assert!(pv.running.is_none() && progress.is_cancelled(), "the size under the pointer can start");
+
+        // The job of the size under the pointer is never left behind.
+        let (tx, progress) = start(&mut pv, 500);
+        frame(&mut pv, 500, 90_000.0, 100.0 * STALE_MOTION_MS);
+        assert!(pv.running.is_some() && !progress.is_cancelled());
+        // Moved on to rest elsewhere: this one gets twice the budget of the one before.
+        frame(&mut pv, 501, 100_000.0, STALE_MOTION_MS);
+        frame(&mut pv, 501, 100_000.0 + CERTIFY_QUIET_MS, 2.0 * STALE_MOTION_MS - 1.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "the second job has twice the budget");
+        // Finished: the next has the first budget again.
+        tx.send(WorkerResult::settled(Err("too large".into()))).unwrap();
+        frame(&mut pv, 501, 100_001.0 + CERTIFY_QUIET_MS, 2.0 * STALE_MOTION_MS);
+        assert!(pv.running.is_none());
+        let (_tx, progress) = start(&mut pv, 501);
+        frame(&mut pv, 502, 110_000.0, STALE_MOTION_MS);
+        frame(&mut pv, 502, 110_000.0 + CERTIFY_QUIET_MS, STALE_MOTION_MS);
+        assert!(progress.is_cancelled(), "a finished preview restores the budget");
+
+        // Only fillets and chamfers are asked, new or edited.
+        assert!(makes(&[("solid.fillet".into(), json!({}))], rounds_edges));
+        assert!(makes(&[("timeline.redefine".into(), json!({"command": "solid.chamfer"}))], rounds_edges));
+        assert!(!makes(&[("solid.extrude".into(), json!({}))], rounds_edges));
+    }
+
     /// A refusal cleared because the inputs moved on is not their answer when they come back
     /// (#28187): the preview computes them again, so a loft handle dropped back on a refused
     /// value is not taken as built, and the refusal shows again.
@@ -4058,6 +4274,65 @@ mod tests {
         pv.poll_at(4, Some(42), 700.0);
         assert_eq!(pv.certify_retry, None);
         assert_eq!(pv.error.as_deref(), Some("radius too large"));
+    }
+
+    /// The search for the size that fits a refused blend completes the refusal of its own inputs.
+    /// Other inputs, or the window closing, ask it to stop at once and its answer is dropped, and
+    /// no preview waits for it.
+    #[test]
+    fn a_search_for_the_size_that_fits_ends_with_its_inputs() {
+        const AT_ONCE: &str = "the fillet is larger than the faces beside its edges allow";
+        let named = || WorkerResult::settled(Err(format!("{AT_ONCE}; it builds at a radius of 3 mm")));
+        let start = |pv: &mut PreviewState| {
+            let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
+            let progress = Arc::new(Progress::default());
+            pv.apply(1, Err(AT_ONCE.into()));
+            pv.size_search = Some((1, rx, progress.clone()));
+            (tx, progress)
+        };
+        let mut pv = PreviewState::default();
+        let (tx, progress) = start(&mut pv);
+        pv.poll_at(1, Some(42), 100.0);
+        assert!(!progress.is_cancelled() && pv.error.as_deref() == Some(AT_ONCE), "the refusal shows meanwhile");
+        tx.send(named()).unwrap();
+        pv.poll_at(1, Some(42), 200.0);
+        assert!(pv.error.as_deref().is_some_and(|e| e.ends_with("3 mm")) && pv.sized == Some(1), "{:?}", pv.error);
+        assert_eq!(pv.largest_fit(), Some(solidcraft_engine::kernel::BlendFit::Radius(3.0)), "a drag stops there");
+
+        let mut pv = PreviewState::default();
+        let (tx, progress) = start(&mut pv);
+        pv.poll_at(2, Some(42), 100.0);
+        assert!(progress.is_cancelled(), "another size stops it");
+        assert!(pv.running.is_none() && pv.detached.is_empty(), "and the next preview need not wait");
+        tx.send(named()).unwrap();
+        pv.poll_at(2, Some(42), 200.0);
+        assert!(pv.size_search.is_none() && pv.error.is_none() && pv.sized.is_none(), "{:?}", pv.error);
+
+        for end in [PreviewState::clear, PreviewState::reset] {
+            let mut pv = PreviewState::default();
+            let (_tx, progress) = start(&mut pv);
+            end(&mut pv);
+            assert!(progress.is_cancelled() && !pv.sizing());
+        }
+    }
+
+    /// Only a fillet's or chamfer's refusal for its size that names none is searched for one.
+    #[test]
+    fn a_size_is_looked_for_only_where_a_blend_was_refused_for_it() {
+        let cmds = |command: &str| vec![(command.to_string(), serde_json::json!({}))];
+        let large = "the fillet is larger than the faces beside its edges allow; the geometry limits the radius to 4 mm; a smaller size may still fail at corners";
+        let failed = "SMLib chamfer: operation: the blend failed (status 1001): x";
+        for (command, error, sought) in [
+            ("solid.fillet", large, true),
+            ("solid.chamfer", large, true),
+            ("solid.chamfer", failed, true),
+            ("solid.fillet", failed, false),
+            ("solid.shell", large, false),
+            ("solid.fillet", "the fillet is larger than the faces beside its edges allow; it builds at a radius of 3 mm", false),
+            ("solid.fillet", "the edge is smooth", false),
+        ] {
+            assert_eq!(size_unnamed(&cmds(command), error), sought, "{command}: {error}");
+        }
     }
 
     #[test]

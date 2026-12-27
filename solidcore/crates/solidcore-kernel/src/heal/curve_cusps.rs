@@ -53,7 +53,7 @@ use crate::geom::vector2d::Point2;
 use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM, UNDEF_DOUBLE};
-use crate::nurbs::b_spline_curve::p3::EdgeEnds;
+use crate::nurbs::b_spline_curve::p3::{EdgeEnds, COSINE_TOL};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -187,6 +187,127 @@ pub fn heal_fitted_curves(
     heal_3d_edge_cusps(k, b, env, &mut out)?;
     heal_2d_uv_trim_cusps(k, b, env, &[13, 7], &mut out)?;
     Ok(out)
+}
+
+/// Whether an edge of `b` has a tail [`cut_kinked_tails`] cuts.
+///
+/// # Errors
+/// Those of the topology reads and of the curves' evaluations.
+pub fn has_kinked_tails(b: &Brep) -> Result<bool> {
+    for e in p1::edges(b, None)? {
+        if kinked_tail(b, e)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Cuts the 3D curve of each edge of `b`, and its UV trims with it, to the edge's interval where
+/// the curve kinks at a knot (`SmBSplineCurve::Test #8`) past an end of the edge or at one, and
+/// nowhere between them. A chamfer's rail that holds its setback turns where it runs off the end
+/// of a curved wall: the wall goes on straight there, so its curvature jumps. The edge ends at
+/// that place, but its curve goes on past it, and the check reads the whole curve. An end that
+/// lies the crossing's rounding before the kink, within half its vertex's tolerance, moves onto
+/// it. No tolerance changes. An edge that cannot be cut so is left as it is. Gives the edges cut.
+///
+/// # Errors
+/// A cancellation; those of the topology reads, the trims and the replacement.
+pub fn cut_kinked_tails(k: &Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>) -> Result<Vec<EdgeId>> {
+    let mut cut = Vec::new();
+    for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        let Some(ivl) = kinked_tail(b, e)? else {
+            continue;
+        };
+        let Some(piece) = b.edge(e)?.curve.clone() else {
+            continue;
+        };
+        let Some(piece) = curve_cut_to(k, &piece, &ivl)? else {
+            continue;
+        };
+        let ivl = piece.natural_interval();
+        let mut trims = Vec::new();
+        for (holder, trim) in save_uv_trims(b, e)? {
+            trims.push(curve_cut_to(k, &trim, &ivl)?.map(|trim| (holder, trim)));
+        }
+        let Some(trims) = trims.into_iter().collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        edge::replace_3d_curve(b, e, Some(piece), env)?;
+        restore_uv_trims(b, trims)?;
+        cut.push(e);
+    }
+    Ok(cut)
+}
+
+/// `curve` cut to `ivl` where it is a B-spline, else as it is (a line and the like kink nowhere);
+/// `None` where it does not cover `ivl` or the cut lands elsewhere.
+fn curve_cut_to(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result<Option<Curve>> {
+    let CurveKind::BSpline(bs) = curve.kind() else {
+        return Ok(Some(curve.clone()));
+    };
+    let near = |a: f64, z: f64| (a - z).abs() <= 100.0 * z.scaled_zero();
+    let piece = bs.trimmed(k, ivl.min(), ivl.max())?.filter(|piece| {
+        let got = piece.natural_interval();
+        near(got.min(), ivl.min()) && near(got.max(), ivl.max())
+    });
+    Ok(piece.map(Curve::from))
+}
+
+/// The interval [`cut_kinked_tails`] cuts edge `e` to; `None` for an edge whose curve kinks
+/// nowhere, or somewhere between the edge's ends.
+fn kinked_tail(b: &Brep, e: EdgeId) -> Result<Option<Extent1d>> {
+    let record = b.edge(e)?;
+    let Some(CurveKind::BSpline(bs)) = record.curve.as_ref().map(Curve::kind) else {
+        return Ok(None);
+    };
+    if bs.dim() != 3 || bs.nurb.is_none() {
+        return Ok(None);
+    }
+    let (ivl, nat) = (record.interval, bs.natural_interval());
+    if nat.min() >= ivl.min() - 100.0 * ivl.min().scaled_zero()
+        && nat.max() <= ivl.max() + 100.0 * ivl.max().scaled_zero()
+    {
+        return Ok(None);
+    }
+    let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
+        return Ok(None);
+    };
+    let degree = bs.degree()?;
+    let direction = |t: f64, after: bool| -> Result<Option<Vec3>> {
+        let derivatives = ignored(bs.evaluate(t, 1, after, false))?;
+        Ok(derivatives.and_then(|d| d.get(1)?.unitize().ok()))
+    };
+    let (knots, mults) = bs.knots(None)?;
+    let (mut lo, mut hi) = (ivl.min(), ivl.max());
+    let mut kinked = false;
+    for (&t, &mult) in knots.iter().zip(&mults) {
+        if mult < degree || t <= nat.min() || t >= nat.max() {
+            continue;
+        }
+        // (a curve that stands still there fails another test)
+        let (Some(before), Some(after)) = (direction(t, false)?, direction(t, true)?) else {
+            return Ok(None);
+        };
+        if before.dot(after) >= COSINE_TOL {
+            continue;
+        }
+        kinked = true;
+        if t > ivl.min() && t < ivl.max() {
+            let at_start = t - ivl.min() < ivl.max() - t;
+            let v = if at_start { start } else { end };
+            let off = vertex::point(b, v)?.distance(bs.evaluate_point(t)?);
+            if off > 0.5 * vertex::tolerance(b, v)? {
+                return Ok(None);
+            }
+            if at_start {
+                lo = lo.max(t);
+            } else {
+                hi = hi.min(t);
+            }
+        }
+    }
+    Ok((kinked && lo < hi).then(|| Extent1d::from_min_max(lo, hi)))
 }
 
 /// What [`split_sharp_edge_at`] did with its edge.
@@ -2763,6 +2884,41 @@ fn fit_clamped_cubic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A curve that turns 2 degrees past its edge's end is cut there, one that turns within its
+    /// edge is not, nor is one that goes on straight.
+    #[test]
+    fn a_kink_past_the_edges_end_is_cut_off_and_one_within_it_is_not() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            20.0,
+            30.0,
+        )
+        .unwrap();
+        let e = b.edge_list()[0];
+        let (start, end) = edge::start_end_vertices(&b, e).unwrap();
+        let p = vertex::point(&b, start.unwrap()).unwrap();
+        let q = vertex::point(&b, end.unwrap()).unwrap();
+        let along = q - p;
+        let tail = p - along + Vec3::new(along.y, along.z, along.x) * 0.035;
+        let mut cut = |tail: Point3, turn: Point3, ends: [f64; 2]| {
+            let points = [tail, turn, q]
+                .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+                .to_vec();
+            let c = NlCurve::new(points, 1, vec![-1.0, -1.0, 0.0, 1.0, 1.0]).unwrap();
+            let record = b.edge_mut(e).unwrap();
+            record.curve = Some(Curve::from(BSplineCurve::from_nurb(c, 3, false)));
+            record.interval = Extent1d::from_min_max(ends[0], ends[1]);
+            kinked_tail(&b, e).unwrap().map(|i| (i.min(), i.max()))
+        };
+        assert_eq!(cut(tail, p, [0.0, 1.0]), Some((0.0, 1.0)));
+        assert_eq!(cut(tail, p, [-1e-9, 1.0]), Some((0.0, 1.0)));
+        assert_eq!(cut(tail, p + along * 0.3, [-0.5, 1.0]), None);
+        assert_eq!(cut(p - along, p, [0.0, 1.0]), None);
+    }
 
     #[test]
     fn clamp_bspline_interior_keeps_endpoints_and_bounds_non_rational_cpts() {

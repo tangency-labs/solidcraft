@@ -85,6 +85,42 @@ fn a_setback_corner_hole_is_filled_g2_to_its_rounds_and_faces() {
     assert!(highest < 0.0);
 }
 
+/// The same hole at another corner of the box (mirrored, turned and moved): the first one's
+/// heights are its fill, the one its own search finds. A hole of another size is searched.
+#[test]
+fn an_equal_corner_takes_the_fill_of_the_first() {
+    let first = fill_matched(6, &mut setback_hole(5.0, 8.0, false), &spec()).unwrap();
+    for signs in [Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(-1.0, -1.0, -1.0)] {
+        let turned = |v: Vec3| Vec3::new(v.x * signs.x, v.y * signs.y, v.z * signs.z);
+        let mut hole = setback_hole(5.0, 8.0, false);
+        let mut there = |k: usize, ts: &[f64]| -> Result<Vec<Station>, String> {
+            let mut stations = hole(k, ts)?;
+            for s in &mut stations {
+                s.p = turned(s.p) + Vec3::new(60.0, 40.0, 20.0);
+                if let Some(a) = &mut s.across {
+                    a.leave = turned(a.leave);
+                    a.normal = turned(a.normal);
+                }
+            }
+            Ok(stations)
+        };
+        let taken = moved(6, &mut there, &first).expect("the first one's heights");
+        let own = fill_matched(6, &mut there, &spec()).unwrap();
+        assert_eq!((taken.spans, taken.stations), (own.spans, own.stations));
+        assert!((taken.fill.normal - own.fill.normal).len() == 0.0 && (taken.fill.origin - own.fill.origin).len() == 0.0);
+        let off = taken.heights.iter().zip(&own.heights).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-7, "{signs:?}: {off:e}");
+    }
+    assert!(moved(6, &mut setback_hole(5.0, 8.5, false), &first).is_none());
+    assert!(moved(6, &mut setback_hole(4.0, 6.4, false), &first).is_none());
+}
+
+/// `like`'s heights as the fill of these stations, where they are.
+fn moved(sides: usize, stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>, like: &MatchedFill) -> Option<MatchedFill> {
+    let mut sample = |ts: &[f64]| (0..sides).map(|k| stations(k, ts).map_err(SplineError::Invalid)).collect::<SplineResult<Vec<Vec<Station>>>>();
+    moved_fill(&mut sample, sides, &spec(), like)
+}
+
 #[test]
 fn a_setback_corner_hole_is_filled_g1_on_a_coarser_grid() {
     let f = fill_matched(6, &mut setback_hole(5.0, 8.0, false), &spec()).unwrap();
@@ -143,6 +179,28 @@ fn hostile_matched_fills_are_refused() {
             .collect())
     };
     assert!(matches!(fill_matched(3, &mut wall, &spec()), Err(SplineError::Unsupported(_))));
+}
+
+/// A loop's equations held by their entries alone tell how far heights are from solving them as
+/// their band does, to the bit.
+#[test]
+fn equations_held_by_their_entries_measure_as_their_band_does() {
+    let mut hole = setback_hole(5.0, 8.0, true);
+    let mut at = |shift: f64| -> Vec<Vec<Station>> {
+        let ts: Vec<f64> = (0..16).map(|i| (i as f64 + shift) / 16.0).collect();
+        (0..6).map(|k| hole(k, &ts).unwrap()).collect()
+    };
+    let (fit, check) = (at(0.0), at(0.5));
+    let on = Layout::new(&in_order(&fit, &check)).unwrap();
+    let grid = Grid::new(on.spans(16), on.lo, on.hi);
+    let [cu, cv] = grid.count;
+    let (band, rhs) = system(&grid, &on.rows, 1.0).unwrap();
+    let mut near = Near::new(cu, cu * cv).unwrap();
+    assert_eq!(equations(&grid, &on.rows, 1.0, &mut |r, s, v| near.add(r, s, v)).unwrap(), rhs);
+    let solved = band.clone().solve(rhs.clone()).unwrap();
+    for x in [solved, vec![1.0; cu * cv]] {
+        assert_eq!(near.backward_error(&x, &rhs).to_bits(), band.backward_error(&x, &rhs).to_bits());
+    }
 }
 
 /// How far the fill of `setback_hole(r, s)` rises past the planes it is G2 to, over the loop

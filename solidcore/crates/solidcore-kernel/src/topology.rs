@@ -165,6 +165,23 @@ impl<I, T> Default for Arena<I, T> {
 }
 
 impl<I: ArenaId, T> Arena<I, T> {
+    /// The arena with every item copied by `copy`, each in its slot.
+    ///
+    /// # Errors
+    /// The first one of `copy`.
+    fn try_copied(&self, copy: impl Fn(&T) -> Result<T>) -> Result<Self> {
+        let items = self
+            .items
+            .iter()
+            .map(|slot| slot.as_ref().map(&copy).transpose())
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            items,
+            live: self.live,
+            _id: PhantomData,
+        })
+    }
+
     /// Appends an item and returns its id.
     ///
     /// Fails with [`SolidError::InvalidInput`] if the arena already holds `u32::MAX`
@@ -1003,19 +1020,35 @@ impl Brep {
     /// clone: their curves) are shared copy-on-write instead of copied, so their curves
     /// keep their owners until a write copies the arena.
     fn copy(&self, share: bool) -> Self {
+        self.copy_with(
+            (*self.faces).clone(),
+            self.edges.copy(share),
+            self.edgeuses.copy(share),
+            (*self.deleted_surfaces).clone(),
+        )
+    }
+
+    /// [`Brep::copy`] around the fields that hold geometry, copied by the caller.
+    fn copy_with(
+        &self,
+        faces: Arena<FaceId, Face>,
+        edges: Shared<Arena<EdgeId, Edge>>,
+        edgeuses: Shared<Arena<EdgeuseId, Edgeuse>>,
+        deleted_surfaces: Vec<Surface>,
+    ) -> Self {
         // a copy is another value: its fields take an origin of their own
         let origin = Origin::new();
         Self {
             shells: Stamped::new((*self.shells).clone(), &origin),
-            faces: Stamped::new((*self.faces).clone(), &origin),
+            faces: Stamped::new(faces, &origin),
             loops: Stamped::new((*self.loops).clone(), &origin),
-            edges: Stamped::new(self.edges.copy(share), &origin),
+            edges: Stamped::new(edges, &origin),
             vertices: Stamped::new((*self.vertices).clone(), &origin),
             regions: Stamped::new((*self.regions).clone(), &origin),
             infinite_region: Stamped::new(*self.infinite_region, &origin),
             faceuses: Stamped::new((*self.faceuses).clone(), &origin),
             loopuses: Stamped::new((*self.loopuses).clone(), &origin),
-            edgeuses: Stamped::new(self.edgeuses.copy(share), &origin),
+            edgeuses: Stamped::new(edgeuses, &origin),
             vertexuses: Stamped::new((*self.vertexuses).clone(), &origin),
             validate_only: Stamped::new(*self.validate_only, &origin),
             tolerance: Stamped::new(*self.tolerance, &origin),
@@ -1028,7 +1061,7 @@ impl Brep {
             editing_enabled: Stamped::new(*self.editing_enabled, &origin),
             model_size_estimate: Stamped::new(*self.model_size_estimate, &origin),
             large_small_size_ratio: Stamped::new(*self.large_small_size_ratio, &origin),
-            deleted_surfaces: Stamped::new((*self.deleted_surfaces).clone(), &origin),
+            deleted_surfaces: Stamped::new(deleted_surfaces, &origin),
             surface_owner_cleared: Stamped::new((*self.surface_owner_cleared).clone(), &origin),
             naming: Stamped::new(*self.naming, &origin),
             locked_bounding_box: Stamped::new(*self.locked_bounding_box, &origin),
@@ -1591,30 +1624,57 @@ impl Brep {
     }
 
     /// [`Brep::clone_standing_for_self`], keeping the face surfaces' definitions when
-    /// `keep_definitions` says so.
+    /// `keep_definitions` says so. Each curve and surface is copied once, as the evaluation copy
+    /// the B-rep's copy holds.
     fn standing_copy(&self, keep_definitions: bool) -> Result<Self> {
-        let mut copy = self.copy(false);
-        for (id, edge) in self.edges.iter() {
-            if let Some(curve) = edge.curve.as_ref() {
-                copy.edge_mut(id)?.curve = Some(curve.clone_for_evaluation()?);
-            }
-        }
-        for (id, face) in self.faces.iter() {
-            if let Some(surface) = face.surface.as_ref() {
-                let made = if keep_definitions {
-                    surface.clone_for_evaluation_keeping_definition()?
-                } else {
-                    surface.clone_for_evaluation()?
-                };
-                copy.face_mut(id)?.surface = Some(made);
-            }
-        }
-        for (id, edgeuse) in self.edgeuses.iter() {
-            if let Some(curve) = edgeuse.uv_trim_curve.as_ref() {
-                copy.edgeuse_mut(id)?.uv_trim_curve = Some(curve.clone_for_evaluation()?);
-            }
-        }
-        Ok(copy)
+        let edges = self.edges.try_copied(|edge| {
+            let curve = edge.curve.as_ref();
+            Ok(Edge {
+                vertices: edge.vertices,
+                edgeuses: edge.edgeuses.clone(),
+                interval: edge.interval,
+                tolerance: edge.tolerance,
+                curve: curve.map(Curve::clone_for_evaluation).transpose()?,
+            })
+        })?;
+        let evaluation_copy = if keep_definitions {
+            Surface::clone_for_evaluation_keeping_definition
+        } else {
+            Surface::clone_for_evaluation
+        };
+        let faces = self.faces.try_copied(|face| {
+            let surface = face.surface.as_ref();
+            Ok(Face {
+                shell: face.shell,
+                loops: face.loops.clone(),
+                surface: surface.map(evaluation_copy).transpose()?,
+                faceuse: face.faceuse,
+                uv_domain: face.uv_domain,
+                rectangular_trim: face.rectangular_trim,
+                tolerance: face.tolerance,
+            })
+        })?;
+        let edgeuses = self.edgeuses.try_copied(|edgeuse| {
+            let trim = edgeuse.uv_trim_curve.as_ref();
+            Ok(Edgeuse {
+                edge: edgeuse.edge,
+                owner: edgeuse.owner,
+                ccw: edgeuse.ccw,
+                cw: edgeuse.cw,
+                vertexuse: edgeuse.vertexuse,
+                orientation: edgeuse.orientation,
+                uv_trim_curve: trim.map(Curve::clone_for_evaluation).transpose()?,
+                max_edge_face_gap: edgeuse.max_edge_face_gap,
+                edge_ccw_edge_gap: edgeuse.edge_ccw_edge_gap,
+                drop_curve_fail: edgeuse.drop_curve_fail.clone(),
+            })
+        })?;
+        Ok(self.copy_with(
+            faces,
+            Shared(Arc::new(edges)),
+            Shared(Arc::new(edgeuses)),
+            (*self.deleted_surfaces).clone(),
+        ))
     }
 
     /// A [`Brep::clone_standing_for_self`] to be edited as a trial of an operation on this

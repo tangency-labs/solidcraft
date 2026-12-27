@@ -1,0 +1,1 @@
+blend: a variable round's sections take the centre line's direction in closed form and start from their neighbour's place on the edge, so their stations and rails can differ in the last digits; a variable round near its tolerance can be built on other stations

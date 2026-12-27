@@ -98,6 +98,35 @@ fn holds(f: &Fillet, order: usize) {
     }
 }
 
+/// A ridge between two spline sheets that mirror each other, with "Certify geometry" off: both
+/// contacts cross a knot line of their sheets at the same place, where the sheets' third
+/// derivatives jump. The second sheet's pieces were left to rounding there, so the sampled
+/// error stopped falling as the spans were halved and the round was refused.
+#[test]
+fn a_curvature_round_between_mirrored_sheets_builds_sampled() {
+    let wave = |heights: [f64; 7], y: f64, z: f64| -> Curve {
+        let mut x = -8.0;
+        fit(&heights.map(|h| {
+            x += 8.0;
+            [x, y, z + h]
+        }))
+    };
+    let sheet = |y: f64| {
+        let ridge = wave([0.0, 0.6, -0.3, 0.7, 0.1, -0.5, 0.0], 0.0, 0.0);
+        let foot = wave([0.4, -0.2, 0.5, 0.0, 0.6, 0.1, -0.3], y, -12.0);
+        loft(&[vec![ridge], vec![foot]], 1, false).unwrap()
+    };
+    let how = FilletSheets {
+        tolerance: 1e-4,
+        ..how(Section::Curvature(2.0))
+    };
+    let f = solidcore_ops::session::certifying(false, || {
+        fillet_sheets(&sheet(20.0), &sheet(-20.0), &how)
+    })
+    .unwrap();
+    assert_eq!(f.fillet.to_record().unwrap().0.faces.len(), 1);
+}
+
 #[test]
 #[ignore = "the seams' proof of G1 all along the 6.4 m run takes 5 minutes optimised (45 since \
             #24764, tangency-labs/solidcraft#25105); run with --ignored under the goldens profile"]

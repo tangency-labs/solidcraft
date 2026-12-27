@@ -280,10 +280,13 @@ impl From<std::sync::Arc<Brep>> for RecordCell {
 /// and a body with a slot of its own (made anew, or rigidly moved) has neither: `(volume, area,
 /// centroid)`, and the inertia tensor about the centroid at unit density (mm⁵, world axes, row by
 /// row). The tensor is empty when the values were seeded from a saved cache, which keeps none.
+/// `rough`, kept beside them, is the volume's least and greatest as a blend's own test of its
+/// result worked it out ([`crate::blend::clearly_encloses_volume`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MassKept {
     pub(crate) values: Option<(f64, f64, Vec3)>,
     pub(crate) inertia: Option<[[f64; 3]; 3]>,
+    pub(crate) rough: Option<[f64; 2]>,
 }
 
 /// What a body's faces measured, by face index (`None`: not measured yet), measured once and
@@ -748,6 +751,7 @@ impl SharedDisplay {
             Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)),
             None => self.original.mesh_untimed(t),
         }
+        .map(std::sync::Arc::unwrap_or_clone)
     }
 }
 
@@ -2068,7 +2072,15 @@ impl Body {
         }
         let releases = self.smlib.releases();
         match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
-            Ok(b) => Ok(self.smlib.keep(b, releases)),
+            Ok(b) => {
+                if self.known.lock().is_ok_and(|mut k| std::mem::take(&mut k.passed_before)) {
+                    // (only spares later checks their work: where it fails they run in full)
+                    if let Err(e) = b.note_checked() {
+                        log::debug!("the kept check of a body was not noted: {e}");
+                    }
+                }
+                Ok(self.smlib.keep(b, releases))
+            }
             Err(e) => {
                 let why = refusal_of(&self.record, &e);
                 // A record that gave its form before is not refused by this failure. It says
@@ -2529,6 +2541,7 @@ impl Body {
         if let Some(form) = self.ops.get() {
             return Ok(form);
         }
+        let _span = solidcraft_profile::span("kernel", "ops_body");
         let releases = self.ops.releases();
         // solidcore-ops' calls on this body run with the kernel's fix set.
         solidcraft_smlib::start();
@@ -4118,32 +4131,34 @@ impl Body {
     /// cannot mesh is left out (logged with why; [`Body::unmeshed_faces`] counts it) and the rest
     /// meshed; a body none of whose faces mesh is an error that names the first and why.
     pub fn mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
+        self.mesh_shared(t).map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    /// [`Body::mesh`], shared with where it is kept, for a caller that only reads it.
+    pub(crate) fn mesh_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || self.mesh_untimed(t))
     }
 
-    fn mesh_untimed(&self, t: &MeshTolerance) -> Result<Mesh> {
+    fn mesh_untimed(&self, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
         if let Some(m) = &self.mesh {
-            return Ok(m.to_mesh());
+            return Ok(std::sync::Arc::new(m.to_mesh()));
         }
         if let Some(made) = self.held_mesh(t) {
-            return made;
+            return made.map(std::sync::Arc::new);
         }
         // A placed copy shows its original's mesh, moved: the part is meshed once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref() {
             let made = remembered(&shared.meshes, t, || shared.original_mesh(t))?;
             if let Some(placed) = placed_mesh(&made, m) {
-                return Ok(placed);
+                return Ok(std::sync::Arc::new(placed));
             }
         }
         match self.memo().filter(|memo| memo.meshes) {
-            Some(memo) => {
-                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?))?;
-                Ok(Mesh::clone(&kept))
-            }
+            Some(memo) => remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?)),
             // The meshes made lately are kept by record (`mesh_cache`): a feature asks for its
             // body's mesh at one tolerance several times, and the next feature for its result's.
             None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of_made(&*self.made_plan(t)?)),
-            None => self.mesh_of_made(&*self.made_plan(t)?),
+            None => self.mesh_of_made(&*self.made_plan(t)?).map(std::sync::Arc::new),
         }
     }
 
@@ -4221,7 +4236,8 @@ impl Body {
             return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
+        let (plan, stats) =
+            guard("mesh", || solidcore_tess::plan_reusing(&self.record, t, size, &crate::mesh_cache::FACES).map_err(crate::tess_error))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
         // it is reported, never silent.
         for f in &stats.lenient {
@@ -4279,6 +4295,7 @@ impl Body {
             return self.mesh(t);
         }
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
+            .map(std::sync::Arc::unwrap_or_clone)
     }
 
     /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
@@ -4288,7 +4305,7 @@ impl Body {
     /// asking for its faces' centres paid for them on a mesh nothing draws. A mesh already kept
     /// is read as it is. Only for a body meshed from its own plan
     /// ([`Body::mesh_flagged_for_itself`]).
-    fn triangles(&self, t: &MeshTolerance) -> Result<Mesh> {
+    fn triangles(&self, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || {
             crate::mesh_cache::triangles(self, t, || Ok(self.made_plan(t)?.plan.evaluate().0))
         })
@@ -4584,6 +4601,39 @@ impl Body {
     /// that read only the points (picking an edge, its ends), which run on every pick.
     pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
         self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// The polyline [`Body::edge_polylines`] gives edge `edge` at `tol`, the other edges of a B-rep
+    /// body not sampled. `None` past the body's edges.
+    pub fn edge_polyline(&self, edge: usize, tol: f64) -> Result<Option<Vec<Vec3>>> {
+        if self.mesh.is_some() {
+            return Ok(self.edge_polylines(tol)?.into_iter().nth(edge));
+        }
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(topology) = cell.topology()
+        {
+            if edge >= topology.edges.len() {
+                return Ok(None);
+            }
+            let exact = self.edge_exact(edge).ok_or_else(|| KernelError::Invalid(format!("edge {edge} has no curve")))?;
+            return edge_points(&edge_of_exact(exact), tol).map(Some);
+        }
+        self.record().edges.get(edge).map(|e| edge_points(e, tol)).transpose()
+    }
+
+    /// The middle [`Body::edges`] gives edge `edge` (its index there), from the polyline `points`
+    /// [`Body::edge_polylines`] gives it at the same chord: for a caller that asks for a few edges,
+    /// since a curved edge's middle takes measuring its length.
+    pub fn edge_mid_on_line(&self, edge: usize, points: &[Vec3]) -> Vec3 {
+        if self.mesh.is_some() {
+            return polyline_mid(points).0;
+        }
+        if let RecordCell::Held(cell) = &self.record
+            && cell.topology().is_some()
+        {
+            return self.edge_exact(edge).map_or_else(|| polyline_mid(points).0, |exact| edge_mid_length(&edge_of_exact(exact), points).0);
+        }
+        self.record().edges.get(edge).map_or_else(|| polyline_mid(points).0, |e| edge_mid_length(e, points).0)
     }
 
     /// Each edge's two ends, in record order: the first and last points of its
@@ -4932,7 +4982,7 @@ impl Body {
         let t = MeshTolerance::chord(tol);
         // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
         // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
-        let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
+        let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh_shared(&t)? };
         let mut of_face = vec![Vec::new(); self.face_count()];
         for (triangle, face) in m.triangle_indices().iter().zip(&m.tri_face) {
             if let Some(triangles) = of_face.get_mut(*face as usize) {

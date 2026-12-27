@@ -1949,6 +1949,23 @@ impl<'a> BrepQuery<'a> {
         Ok(Some(bp2::cache_entity(object)?))
     }
 
+    /// (Not upstream) Whether `point` lies on a vertex, edge or face of `b` within `tolerance`:
+    /// the boundary solve of [`Self::point_3d_classify`] alone, for a caller whose ray has told
+    /// the region.
+    ///
+    /// # Errors
+    ///
+    /// Those of the boundary solve.
+    pub fn on_boundary(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<bool> {
+        Ok(self.entity_at(k, b, point, tolerance)?.is_some())
+    }
+
     /// `SmBrep::Point3DClassify`: classifies `point` (zone tolerance
     /// `point_zone_tol_3d`) against `b`, the B-rep this query was built for. With
     /// `do_boundary_intersections` the lowest dimensional vertex, edge or face the point

@@ -887,6 +887,7 @@ pub(crate) fn end_cap_surface(
     vertex: VertexId,
     faces: [FaceId; 2],
 ) -> Result<Surface> {
+    crate::profile::profile_scope!(k, "blend::corner::end_cap");
     let nul = |why: &'static str| missing_defect(OP, why);
     let e = eu1::edge(target, fil_eu)?.ok_or_else(|| {
         nul("the blended edge use has no edge, though its solver was made for that edge")

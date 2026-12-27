@@ -129,6 +129,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 mod certify;
 mod convexity;
 mod curved;
+mod equal;
 mod face_plane;
 mod graph;
 mod kept;
@@ -138,6 +139,7 @@ mod scale;
 mod spring;
 
 pub use curved::{no_more_concave, round_end_curvature};
+pub use equal::CornerShape;
 pub use face_plane::{FacePlane, Hom2};
 pub use kept::{keep_curved_fills, KeptFills};
 pub use spring::{spring_curve, SpringCurve, SpringHalf};
@@ -2679,6 +2681,10 @@ pub struct Probe {
     /// ends the search. The fill, its refusal and its work are the same; for a caller that
     /// runs one fill at a time (not the scale search's workers).
     pub lower_beside: bool,
+    /// With `fill`, between planes: the degree at which the fill of an equal corner
+    /// ([`CornerShape::same_as`]) is certified, alone: certified there too, the fill is, number
+    /// for number, the one the search ends on.
+    pub degree: Option<usize>,
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the

@@ -1,0 +1,1 @@
+offset: a curvature-continuous round's face extended along its edge is proved with tighter bounds, so its continuation can be built on fewer spans

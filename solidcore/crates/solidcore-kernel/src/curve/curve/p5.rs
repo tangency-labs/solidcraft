@@ -144,6 +144,7 @@ use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::surface::p2::MAX_GEOMETRY_NESTING;
+use crate::surface::surface::SurfaceKind;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const OP_CLEANUP: &str = "curve::curve::p5::crvs_cleanup";
@@ -353,16 +354,21 @@ pub fn make_curve_cache_with_zone_tol<O: Copy + PartialEq>(
         return build_curve_cache(k, curve, handle, zone_tol_3d);
     }
     // not upstream: the memo of this build in the curve value (see CurveMemo)
+    let memo = match curve.kind() {
+        // kept on the curve itself, which the copies its drops run on share
+        CurveKind::CrvOnSurf(c) => c.curve_memo(),
+        _ => curve.memo(),
+    };
     let key = CurveMemoKey::of(k, curve, zone_tol_3d);
     if let Some(key) = &key {
-        if let Some(hit) = curve.memo().lookup(key, handle) {
+        if let Some(hit) = memo.lookup(key, handle) {
             return Ok(hit);
         }
     }
     let cache = build_curve_cache(k, curve, handle, zone_tol_3d)?;
     if let Some(key) = key {
         if let Some(neutral) = cache.retag::<()>(None) {
-            curve.memo().store(&key, neutral);
+            memo.store(&key, neutral);
         }
     }
     Ok(cache)
@@ -379,7 +385,7 @@ pub(crate) fn memoized_cache_top_box(
     curve: &Curve,
     zone_tol_3d: Option<f64>,
 ) -> Option<Extent3d> {
-    if k.context.proof_work().is_some() {
+    if k.context.proof_work().is_some() || matches!(curve.kind(), CurveKind::CrvOnSurf(_)) {
         return None;
     }
     let key = CurveMemoKey::of(k, curve, zone_tol_3d)?;
@@ -399,6 +405,8 @@ pub(crate) struct CurveMemoKey {
     /// The bits of the owner zone tolerance the build was given
     /// ([`make_curve_cache_with_zone_tol`]).
     owner_zone_tol_bits: Option<u64>,
+    /// What a build on a curve on a surface reads besides ([`Self::on_surface`]).
+    on_surface: Option<crate::geom::content::ContentId>,
 }
 
 impl CurveMemoKey {
@@ -408,13 +416,48 @@ impl CurveMemoKey {
     /// input: the build works on its own copy of the curve, which has none, and reads
     /// the owner only through `zone_tol_3d`.
     fn of(k: &Kernel, curve: &Curve, zone_tol_3d: Option<f64>) -> Option<Self> {
-        if !k.memoize_curve_caches || !memo_pure(curve) {
+        let key = Self::of_kernel(k)?.with_owner_zone_tol(zone_tol_3d);
+        let CurveKind::CrvOnSurf(c) = curve.kind() else {
+            return memo_pure(curve).then_some(key);
+        };
+        // A poll count or a fuel tank must not depend on what was built before.
+        if k.cancel
+            .as_ref()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+            || !matches!(
+                c.surface().kind(),
+                SurfaceKind::BSpline(_) | SurfaceKind::ProceduralBlend(_)
+            )
+            || !memo_pure(c.uv_curve())
+        {
             return None;
         }
-        Self::of_kernel(k).map(|key| Self {
-            owner_zone_tol_bits: zone_tol_3d.map(f64::to_bits),
-            ..key
-        })
+        // The first read of the knots counts their multiplicities otherwise than the later
+        // ones, and the build's chord tolerance follows that count: a copy is read, so the
+        // build still makes the first read on the curve itself. (An error is the build's.)
+        let (knots, mults) = if c.need_breaks() {
+            c.clone_exact_shared().knots(k, None).ok()?
+        } else {
+            c.knots(k, None).ok()?
+        };
+        Some(key.on_surface(k, &knots, &mults))
+    }
+
+    /// This key for a curve on a surface: with the accuracy the evaluations on the surface are
+    /// asked for ([`crate::surface::procedural_blend::NetScope`]: a blend answers with its net
+    /// or its definition) and the curve's knots, which are kept state of the curve.
+    pub(crate) fn on_surface(self, k: &Kernel, knots: &[f64], mults: &[usize]) -> Self {
+        let mut d = crate::geom::content::Digest::new();
+        d.f64(crate::surface::procedural_blend::NetScope::tolerance(k));
+        d.usize(knots.len());
+        d.f64s(knots);
+        for &m in mults {
+            d.usize(m);
+        }
+        Self {
+            on_surface: Some(d.finish()),
+            ..self
+        }
     }
 
     /// This key with the owner zone tolerance `zone_tol_3d` a build was given.
@@ -442,6 +485,7 @@ impl CurveMemoKey {
             context_flags: [c.doing_boolean()],
             fixes: k.fixes,
             owner_zone_tol_bits: None,
+            on_surface: None,
         })
     }
 
@@ -478,6 +522,7 @@ impl CurveMemoKey {
             context_flags,
             fixes,
             owner_zone_tol_bits,
+            on_surface,
         } = *self;
         d.tag(0x434D_4B31);
         d.f64(zone_tol_3d);
@@ -500,6 +545,10 @@ impl CurveMemoKey {
         if let Some(bits) = owner_zone_tol_bits {
             d.u64(bits);
         }
+        d.bool(on_surface.is_some());
+        if let Some(id) = on_surface {
+            d.u128(id);
+        }
     }
 }
 
@@ -508,7 +557,8 @@ impl CurveMemoKey {
 /// and conic curves, and offset, projected and composite curves made only of such
 /// curves. Curves on surfaces, iso curves and curves in volumes hold a surface or volume
 /// with cache state of its own (the shared surface cache slot, lazy break and offset
-/// caches), so they are never memoised. The walk uses an explicit stack and gives up
+/// caches), so they are not pure; a curve on a B-spline or blend surface is memoised with
+/// that state in its key ([`CurveMemoKey::of`]). The walk uses an explicit stack and gives up
 /// (no memo) past [`MAX_GEOMETRY_NESTING`] levels.
 fn memo_pure(curve: &Curve) -> bool {
     let mut stack: Vec<(&Curve, usize)> = vec![(curve, 0)];
@@ -688,6 +738,12 @@ impl CurveMemo {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The caches this thread built of curves on surfaces.
+    pub(crate) static ON_SURFACE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`make_curve_cache`]'s build, without the memo.
 fn build_curve_cache<O: Copy + PartialEq>(
     k: &Kernel,
@@ -695,6 +751,10 @@ fn build_curve_cache<O: Copy + PartialEq>(
     handle: Option<O>,
     zone_tol_3d: Option<f64>,
 ) -> Result<CurveCache<O>> {
+    #[cfg(test)]
+    if matches!(curve.kind(), CurveKind::CrvOnSurf(_)) {
+        ON_SURFACE_BUILDS.with(|n| n.set(n.get() + 1));
+    }
     // cast Object to SmCurve and get its interval
     let ivl = curve.natural_interval();
 
@@ -3531,6 +3591,100 @@ mod tests {
         );
         assert_eq!(first.tree().unwrap().owner_object().unwrap(), Some(7));
         assert_eq!(hit.tree().unwrap().owner_object().unwrap(), Some(-1));
+    }
+
+    /// A curve on a bilinear patch.
+    fn on_patch(k: &Kernel) -> crate::curve::crv_on_surf::CrvOnSurf {
+        let patch = crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        )
+        .unwrap();
+        crate::curve::crv_on_surf::CrvOnSurf::new(k, uv_line(0.9), patch.into(), None, 0).unwrap()
+    }
+
+    fn uv_line(end: f64) -> Curve {
+        let line = BSplineCurve::create_line_segment(
+            2,
+            Vec3::new(0.1, 0.2, 0.0),
+            Vec3::new(end, 0.7, 0.0),
+        );
+        Curve::from(line.unwrap())
+    }
+
+    /// The caches this thread builds of curves on surfaces in `work`.
+    fn builds_in(work: impl FnOnce()) -> usize {
+        let before = ON_SURFACE_BUILDS.with(std::cell::Cell::get);
+        work();
+        ON_SURFACE_BUILDS.with(std::cell::Cell::get) - before
+    }
+
+    /// Solves on a curve on a surface, on its copies and through its drops read one cache,
+    /// the one a fresh build gives; an edited copy builds its own. The kept cache does not
+    /// keep the curve's memo alive.
+    #[test]
+    fn a_curve_on_a_surface_builds_its_cache_once() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        let solve = |k: &Kernel, curve: &Curve| {
+            make_curve_cache(k, curve, Some(7u32)).unwrap();
+            make_curve_cache(k, &curve.clone(), Some(-1i64)).unwrap();
+            let CurveKind::CrvOnSurf(c) = curve.kind() else {
+                panic!("a curve on a surface")
+            };
+            // (as the curve's own drops: on a copy, and without a guess on the curve's cache)
+            Curve::from(CrvOnSurf::clone(c))
+                .drop_point_base_cached(
+                    k,
+                    &curve.natural_interval(),
+                    curve.evaluate_point(k, 0.4).unwrap(),
+                    None,
+                    1e-6,
+                    None,
+                    SolverOperation::Normalize,
+                    &mut None,
+                )
+                .unwrap();
+        };
+        let k = Kernel::default();
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let curve = Curve::from(on_patch(&k));
+        let fresh_curve = Curve::from(on_patch(&off));
+        assert_eq!(builds_in(|| solve(&k, &curve)), 1);
+        assert_eq!(builds_in(|| solve(&off, &fresh_curve)), 3);
+        let kept = make_curve_cache(&k, &curve, Some(7u32)).unwrap();
+        let fresh = make_curve_cache(&off, &fresh_curve, Some(7u32)).unwrap();
+        assert_eq!(kept.spans(), fresh.spans());
+        drop(kept);
+
+        let CurveKind::CrvOnSurf(c) = curve.kind() else {
+            panic!("a curve on a surface")
+        };
+        assert_eq!(Arc::strong_count(c.curve_memo().0.get().unwrap()), 1);
+        let mut edited = CrvOnSurf::clone(c);
+        edited.set_uv_curve(uv_line(0.5)).unwrap();
+        let edited = Curve::from(edited);
+        let own = |c: &Curve| drop(make_curve_cache(&k, c, Some(7u32)).unwrap());
+        assert_eq!(builds_in(|| own(&edited)), 1);
+        assert_eq!(builds_in(|| own(&curve)), 0);
+    }
+
+    /// The kept cache answers only the accuracy it was built for: a blend's net or its
+    /// definition ([`crate::surface::procedural_blend::NetScope`]).
+    #[test]
+    fn a_kept_cache_is_not_read_at_another_net_tolerance() {
+        use crate::surface::procedural_blend::NetScope;
+        let k = Kernel::default();
+        let curve = Curve::from(on_patch(&k));
+        let build = || drop(make_curve_cache(&k, &curve, Some(7u32)).unwrap());
+        assert_eq!(builds_in(build), 1);
+        assert_eq!(NetScope::with_net(&k, || builds_in(build)), 1);
+        assert_eq!(NetScope::with_net(&k, || builds_in(build)), 0);
+        assert_eq!(builds_in(build), 1);
     }
 
     #[test]

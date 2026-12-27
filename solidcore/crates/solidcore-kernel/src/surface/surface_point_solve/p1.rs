@@ -93,6 +93,7 @@ use crate::kernel::Kernel;
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
 use crate::surface::surface::p2::SurfaceEval;
 use crate::surface::surface::p7::chained;
@@ -1063,9 +1064,14 @@ impl<'s> SurfPtGlobalSolver<'s> {
         grid_pt0: &mut SurfaceEval<'s>,
     ) -> Result<Option<(SurfaceEval<'s>, f64)>> {
         let b = &self.base;
-        let pos0 = eval_value(grid_pt0, 0, 0)?;
-        let su0 = eval_value(grid_pt0, 1, 0)?;
-        let sv0 = eval_value(grid_pt0, 0, 1)?;
+        let [pos0, su0, sv0] = match first_values(grid_pt0) {
+            Some(first) => first,
+            None => [
+                eval_value(grid_pt0, 0, 0)?,
+                eval_value(grid_pt0, 1, 0)?,
+                eval_value(grid_pt0, 0, 1)?,
+            ],
+        };
         let gap = b.test_pt - pos0;
         let Ok(uv_step) = vec_lin_comb_two_vectors(su0, sv0, gap) else {
             return Ok(None); // Just forget this check.
@@ -1081,14 +1087,21 @@ impl<'s> SurfPtGlobalSolver<'s> {
         let max_step_sq = 0.10 * 0.10; // 10%, squared.
 
         if uv_step.length_squared() > max_step_sq * b.domain.size().length_squared() {
-            // watch out for failing Evaluations
-            if fails_eval(&mut new_grid_pt)? {
-                return Ok(Some((new_grid_pt, new_func_val))); // Just use the first result.
-            }
+            let [pos, su, sv] = if let Some(first) = first_values(&new_grid_pt) {
+                first
+            } else {
+                // watch out for failing Evaluations
+                if fails_eval(&mut new_grid_pt)? {
+                    return Ok(Some((new_grid_pt, new_func_val))); // Just use the first result.
+                }
+                [
+                    eval_value(&mut new_grid_pt, 0, 0)?,
+                    eval_value(&mut new_grid_pt, 1, 0)?,
+                    eval_value(&mut new_grid_pt, 0, 1)?,
+                ]
+            };
 
-            let gap = b.test_pt - eval_value(&mut new_grid_pt, 0, 0)?;
-            let su = eval_value(&mut new_grid_pt, 1, 0)?;
-            let sv = eval_value(&mut new_grid_pt, 0, 1)?;
+            let gap = b.test_pt - pos;
             let Ok(uv_step) = vec_lin_comb_two_vectors(su, sv, gap) else {
                 return Ok(Some((new_grid_pt, new_func_val))); // Just use the first result.
             };
@@ -1503,6 +1516,19 @@ fn eval_value(ev: &mut SurfaceEval<'_>, i: usize, j: usize) -> Result<Vec3> {
         .and_then(|r| r.get(j))
         .copied()
         .unwrap_or(Vec3::UNDEF))
+}
+
+/// The point and the first partials of an evaluator that has not evaluated yet, without the
+/// second ones `Eval()` makes with them: the same bits, as a zero partial's stand-in is made
+/// from the second ones either way. `None` where the surface does not give them so, or fails:
+/// `Eval()` decides there. (A [`SurfaceEval`] evaluates from the left.)
+fn first_values(ev: &SurfaceEval<'_>) -> Option<[Vec3; 3]> {
+    if ev.flags()[0] {
+        return None;
+    }
+    ev.surface()?
+        .first_partials_fast(ev.kernel, ev.uv(), Side::Left, Side::Left)
+        .ok()?
 }
 
 /// `SmSurfaceEval::FailsEval(FALSE)`: evaluates and reports a failure.
@@ -2587,6 +2613,59 @@ mod tests {
             g.pushing_boundary(&mut e, 1e-6).unwrap(),
             (false, SurfParamType::Neither)
         );
+    }
+
+    /// The grid search's first partials are bit for bit those of the whole evaluation, on a
+    /// polynomial and a rational surface and where a side is one point (its zero partial has a
+    /// stand-in made from the second ones).
+    #[test]
+    fn first_values_are_the_whole_evaluations() {
+        use crate::nurbs::srf_basic::Surface as NurbsSurface;
+        let k = Kernel::default();
+        let quadratic = |rational: bool, pole: bool| {
+            let net = (0..3)
+                .map(|i| {
+                    (0..3)
+                        .map(|j| {
+                            let (x, y) = (f64::from(i), f64::from(j));
+                            let w = if rational { 1.0 + 0.3 * y } else { 1.0 };
+                            let r = if pole { x } else { x + 1.0 };
+                            let z = if pole { x * x } else { 0.4 * x * y };
+                            let stored = if rational { w } else { NOW };
+                            CPoint::new(r * (1.0 + y) * w, r * y * y * w, z * w, stored)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nl = NurbsSurface::new(net, 2, 2, knots.clone(), knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nl, false))
+        };
+        let surfaces = [
+            bilinear(0.7),
+            quadratic(false, false),
+            quadratic(true, false),
+            quadratic(false, true),
+            quadratic(true, true),
+        ];
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        for s in &surfaces {
+            for u in [0.0, 0.3, 1.0] {
+                for v in [0.0, 0.6, 1.0] {
+                    let mut ev = SurfaceEval::with_uv(&k, Some(s), u, v);
+                    let first = first_values(&ev).unwrap();
+                    ev.eval().unwrap();
+                    let whole = ev.values();
+                    assert_eq!(
+                        first.map(bits),
+                        [whole[0][0], whole[1][0], whole[0][1]].map(bits),
+                        "({u}, {v})"
+                    );
+                    // evaluated already: nothing is evaluated again
+                    assert!(first_values(&ev).is_none());
+                }
+            }
+        }
     }
 
     #[test]

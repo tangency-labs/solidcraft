@@ -12,7 +12,12 @@
 //! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741);
 //! a blend that leaves a flat ring a hair wide beside a hole's rim or another blend, whichever
 //! way round the seams stand (SolidCraft #32350, #32351).
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+#![allow(
+    clippy::disallowed_methods, // closed-form oracles, not ops geometry
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)] // test helpers
 
 mod common;
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
@@ -47,6 +52,94 @@ fn prism(pts: &[(f64, f64)], h: f64) -> Body {
 
 fn wedge() -> Body {
     prism(&[(0.0, 0.0), (40.0, 0.0), (0.0, 20.0)], 15.0)
+}
+
+/// A shaft of radius 10 and length 21 about z with ten 90-degree grooves 0.5 deep, one from each
+/// odd height to the next, lands 1 wide between them: its rims lie at every whole height.
+fn grooved_shaft() -> Body {
+    let mut outline = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    for i in 0..10 {
+        let z = 2.0 * f64::from(i) + 1.0;
+        outline.extend([[10.0, 0.0, z], [9.5, 0.0, z + 0.5], [10.0, 0.0, z + 1.0]]);
+    }
+    outline.extend([[10.0, 0.0, 21.0], [0.0, 0.0, 21.0]]);
+    let sides: Vec<_> = (0..outline.len())
+        .map(|i| sweep::Curve::Line {
+            start: outline[i],
+            end: outline[(i + 1) % outline.len()],
+        })
+        .collect();
+    let turn = std::f64::consts::TAU;
+    sweep::revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
+}
+
+/// On [`grooved_shaft`]: a round and a chamfer of 10.02 of the end's rim, wider than the shaft, are
+/// refused with the shaft's radius as the bound, the body untouched. Chamfers of 5.01 on every rim
+/// are refused for the ball too wide for the shaft, and rounds of 5.01, wider than the lands, too.
+/// The chamfer 10.02 along the shaft at 30 degrees runs across four grooves into the fifth and ends
+/// on its near side: the part loses what lies outside that cone up to there.
+#[test]
+fn blends_wider_than_a_grooved_shaft_s_lands() {
+    all_fixes();
+    let whole = volume(&grooved_shaft());
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let b = grooved_shaft();
+        let end = edge_at(&b, [-10.0, 0.0, 0.0]);
+        let refused = blend(&b, kind, &[end], &[10.02], &[], Corners::Filled);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(RoomReason::BallDoesNotFit),
+                    ..
+                })
+            ),
+            "{kind:?}: {refused:?}"
+        );
+        assert!((volume(&b) - whole).abs() < 1e-9 * whole);
+    }
+    let b = grooved_shaft();
+    let rims: Vec<usize> = (0..=21)
+        .map(|z| edge_at(&b, [-10.0, 0.0, f64::from(z)]))
+        .collect();
+    let chamfers = blend(&b, Blend::Chamfer, &rims, &[5.01], &[], Corners::Filled);
+    assert!(
+        matches!(
+            chamfers,
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BallDoesNotFit),
+                ..
+            })
+        ),
+        "{chamfers:?}"
+    );
+    assert!(blend(&b, Blend::Round, &rims, &[5.01], &[], Corners::Filled).is_err());
+
+    let slope = det::tan(30_f64.to_radians());
+    let cone = |z: f64| 10.0 - (10.02 - z) * slope;
+    // the fifth groove's near side, 19 - z, meets the cone
+    let ends = (9.0 + 10.02 * slope) / (1.0 + slope);
+    let surface = |z: f64| 10.0 - (0.5 - ((z % 2.0) - 1.5).abs()).max(0.0);
+    let ring = |z: f64| surface(z) * surface(z) - cone(z) * cone(z);
+    let mut cuts: Vec<f64> = (0..5)
+        .flat_map(|i| [0.0, 1.0, 1.5].map(|z| 2.0 * f64::from(i) + z))
+        .filter(|&z| z < ends)
+        .collect();
+    cuts.push(ends);
+    // (Simpson's rule is exact on each: the radii are linear there)
+    let taken: f64 = cuts
+        .windows(2)
+        .map(|w| (w[1] - w[0]) / 6.0 * (ring(w[0]) + 4.0 * ring(0.5 * (w[0] + w[1])) + ring(w[1])))
+        .sum::<f64>()
+        * std::f64::consts::PI;
+    let end = edge_at(&b, [-10.0, 0.0, 0.0]);
+    let angle = ChamferSecond::Angle(30_f64.to_radians());
+    chamfer_sides_facing(&b, &[end], 10.02, angle, [0.0, 0.0, 1.0]).unwrap();
+    let left = volume(&b);
+    assert!(
+        (whole - taken - left).abs() < 1e-6,
+        "{left} of {whole} less {taken}"
+    );
 }
 
 fn holds(r: Room, exact: f64) {

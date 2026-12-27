@@ -24,7 +24,7 @@
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
-use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
+use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfCurves, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
 };
@@ -71,6 +71,137 @@ fn smos_max(a: f64, b: f64) -> f64 {
     } else {
         b
     }
+}
+
+/// The intersection of a fillet's and its end face's `surfaces` at the rails' crossings `cross`.
+/// A crossing can miss the curve by a little more than `tol`: the curve nearest the first one is
+/// then taken, and the caller holds both to its own limit, ten times `tol`.
+///
+/// The search of the whole surfaces can also leave the section in two pieces that meet between the
+/// crossings (#36578: at a knot line, beside a rail that runs almost along the end face's edge).
+/// Where the curve found misses a crossing by more than that limit, the section is traced from the
+/// first crossing towards the second, and taken where it comes nearer to both.
+///
+/// # Errors
+/// Those of [`srf_srf_intersection`].
+pub(super) fn end_section(
+    k: &Kernel,
+    [first, second]: [&Surface; 2],
+    [from, to]: [Point3; 2],
+    tol: f64,
+    ang_tol: f64,
+) -> Result<SrfSrfCurves> {
+    let meet = |ends: Option<[Point3; 2]>, mut heading: Option<Vec3>, ref_point| {
+        let opts = SrfSrfOptions {
+            ref_point,
+            ..SrfSrfOptions::default()
+        };
+        let [start, end] = ends.map_or([None; 2], |ends| ends.map(Some));
+        srf_srf_intersection(
+            k,
+            start,
+            end,
+            heading.as_mut(),
+            None,
+            first,
+            second,
+            tol,
+            ang_tol,
+            opts,
+        )
+    };
+    match meet(Some([from, to]), None, None) {
+        Err(e)
+            if matches!(
+                e.blend_failure(),
+                Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+            ) => {}
+        made => return made,
+    }
+    // how far the farther crossing is from a curve found
+    let miss = |found: &SrfSrfCurves| -> Result<f64> {
+        let Some(curve) = &found.curve_3d else {
+            return Ok(f64::INFINITY);
+        };
+        let mut most = 0.0;
+        for p in [from, to] {
+            let dropped = curve.drop_point(
+                k,
+                &curve.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if !dropped.success {
+                return Ok(f64::INFINITY);
+            }
+            most = smos_max(most, dropped.distance);
+        }
+        Ok(most)
+    };
+    let near = meet(None, None, Some(from))?;
+    let off = miss(&near)?;
+    if off <= 10.0 * tol {
+        return Ok(near);
+    }
+    match meet(Some([from, to]), Some(to - from), None) {
+        Ok(traced) if miss(&traced)? < off => Ok(traced),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        // (what is found so far stands, and the caller judges it)
+        Ok(_) | Err(_) => Ok(near),
+    }
+}
+
+/// Whether the stretch from a rail's crossing `from` to the end `to` of the end section found
+/// runs along the side edge the rail crosses (`run`, [`side_run`]), within `limit` of it and of
+/// the fillet's `surface`.
+///
+/// The fillet is tangent to the rail's face at the crossing, and the side edge lies in that
+/// face: at a distance `d` from the rail the two are only `d^2 / 2r` apart, so a fillet of
+/// radius `r` known to `tol` leaves the edge anywhere within `sqrt(2 r tol)` of the crossing,
+/// 0.009 for `r` 1 and `tol` 4e-5. The section may start there. What is missing of it is the end
+/// face's own edge, so no part of it runs off that face.
+///
+/// # Errors
+/// Those of the edge lookups and of the drops.
+pub(super) fn leaves_along_side(
+    k: &Kernel,
+    target: &Brep,
+    surface: &Surface,
+    run: &[(EdgeId, VertexId)],
+    [from, to]: [Point3; 2],
+    limit: f64,
+) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for i in 0..=4 {
+        let p = from + (to - from) * (f64::from(i) / 4.0);
+        let foot = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        if foot.gap > limit {
+            return Ok(false);
+        }
+        let mut on_side = false;
+        for &(e, _) in run {
+            let Some(curve) = edge::curve(target, e)? else {
+                continue;
+            };
+            let dropped = curve.drop_point(
+                k,
+                &edge::interval(target, e)?,
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            on_side |= dropped.success && dropped.distance <= limit;
+        }
+        if !on_side {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The operands of a rail's intersection with the round's section plane at an end of its
@@ -956,7 +1087,8 @@ impl FilletSolver {
     /// # Errors
     /// Missing rails, faces, edge uses or surfaces (upstream dereferences them); `SM_ERR`
     /// when a crossing does not drop onto the section within ten times the solver's
-    /// tolerance; those of the classifications, the concavity and tangency tests, the
+    /// tolerance, unless the section leaves it along the side edge there
+    /// ([`leaves_along_side`]); those of the classifications, the concavity and tangency tests, the
     /// intersection and the corner lookup.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub fn end_sections_fit_their_faces_with_ops(
@@ -1265,18 +1397,12 @@ impl FilletSolver {
                 };
                 let end_surface = end_surface.clone();
                 // the end section, and whether the end face holds it
-                let [from, to] = cross;
-                let curves = srf_srf_intersection(
+                let curves = end_section(
                     k,
-                    Some(from),
-                    Some(to),
-                    None,
-                    None,
-                    &fillet_surface,
-                    &end_surface,
+                    [&fillet_surface, &end_surface],
+                    cross,
                     approx_tol,
                     ang_tol,
-                    SrfSrfOptions::default(),
                 )?;
                 let section = curves.curve_3d.ok_or_else(|| {
                     SolidError::blend_null_defect(
@@ -1288,7 +1414,7 @@ impl FilletSolver {
                 // the section from one crossing to the other (the intersection may run
                 // on past them)
                 let mut ends = [0.0; 2];
-                for (p, at) in cross.iter().zip(ends.iter_mut()) {
+                for ((p, at), &side) in cross.iter().zip(ends.iter_mut()).zip(&sides) {
                     let dropped = section.drop_point(
                         k,
                         &section.natural_interval(),
@@ -1304,12 +1430,22 @@ impl FilletSolver {
                             SolverFailure::CrossingDoesNotDropOnEndSection,
                         ));
                     }
-                    if dropped.distance > 10.0 * approx_tol {
+                    let limit = 10.0 * approx_tol;
+                    if dropped.distance > limit
+                        && !leaves_along_side(
+                            k,
+                            target,
+                            &fillet_surface,
+                            &side_run(target, side, v)?,
+                            [*p, section.evaluate_point(k, dropped.parameter)?],
+                            limit,
+                        )?
+                    {
                         return Err(SolidError::blend_solver(
                             OP,
                             SolverFailure::CrossingOffEndSection {
                                 distance: dropped.distance,
-                                limit: 10.0 * approx_tol,
+                                limit,
                             },
                         ));
                     }

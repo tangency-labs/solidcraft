@@ -11,7 +11,7 @@
 //! kernel rig and any other caller that never asked keep the proofs, whatever the designs they
 //! open say.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::Rigor;
 
@@ -70,10 +70,29 @@ pub fn with_rigor_told<R>(rigor: Rigor, tell: impl Fn(Rigor), f: impl FnOnce() -
     f()
 }
 
-/// This thread's rigor ([`with_rigor_told`]; [`Rigor::Certified`] outside it).
+/// How often [`rigor`] was asked in this process ([`rigor_asked`]).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// This thread's rigor ([`with_rigor_told`]; [`Rigor::Certified`] outside it), counted as asked
+/// ([`rigor_asked`]).
 #[must_use]
 pub fn rigor() -> Rigor {
+    ASKED.fetch_add(1, Ordering::Relaxed);
+    rigor_to_hand_on()
+}
+
+/// [`rigor`] not counted as asked: only for handing it to another thread, or where the work is the
+/// same either way.
+#[must_use]
+pub fn rigor_to_hand_on() -> Rigor {
     RIGOR.with(std::cell::Cell::get)
+}
+
+/// How often any thread of this process asked for its [`rigor`]: work during which this did not
+/// change took no step on this side of the kernel that depends on it.
+#[must_use]
+pub fn rigor_asked() -> u64 {
+    ASKED.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -82,6 +101,9 @@ thread_local! {
     /// Work inside the [`CertifiedRetry`] scope worded its refusal by its rigor
     /// ([`worded_by_rigor`]).
     static WORDING_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The result this thread's work made last is refused by its check at either rigor
+    /// ([`note_refused_either_way`]).
+    static REFUSED_EITHER_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
@@ -96,6 +118,7 @@ impl CertifiedRetry {
     /// A failure of this thread's work from now on is run again certified when `retried`.
     pub fn follows(retried: bool) -> Self {
         WORDING_LEFT.with(|c| c.set(false));
+        REFUSED_EITHER_WAY.with(|c| c.set(false));
         Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
     }
 
@@ -106,6 +129,13 @@ impl CertifiedRetry {
     #[must_use]
     pub fn worded_by_rigor(&self) -> bool {
         WORDING_LEFT.with(std::cell::Cell::get)
+    }
+
+    /// Whether the check of the result the work inside this scope made last is certain to refuse
+    /// it, and that of the certified run's result too ([`note_refused_either_way`]).
+    #[must_use]
+    pub fn refused_either_way(&self) -> bool {
+        REFUSED_EITHER_WAY.with(std::cell::Cell::get)
     }
 }
 
@@ -152,6 +182,13 @@ pub fn within_retry<R>(retried: bool, f: impl FnOnce() -> R) -> (R, bool) {
 /// where none follows ([`CertifiedRetry::worded_by_rigor`]).
 pub fn worded_by_rigor() {
     WORDING_LEFT.with(|c| c.set(true));
+}
+
+/// Notes of the result this thread's work just made whether its check, still to come, refuses it
+/// for something the work left as its input has it, so that the same work certified ends with the
+/// same refusal ([`CertifiedRetry::refused_either_way`]). The last result noted counts.
+pub fn note_refused_either_way(on: bool) {
+    REFUSED_EITHER_WAY.with(|c| c.set(on));
 }
 
 /// What proving a body's unchecked faces gave: the certainty of every face looked at after the

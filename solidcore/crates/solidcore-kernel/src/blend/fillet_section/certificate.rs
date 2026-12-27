@@ -170,10 +170,14 @@
 //!   coefficients are bounded in the same norm ([`crate::geom::krawczyk::radii_in`]).
 //!   Krawczyk's theorem holds in any norm, so a piece proved either way is proved; where
 //!   the plain row sums are below 1 nothing changes, bit for bit.
+//! - **A chord's direct proof (not the fork's).** A section of order 0 on NURBS faces is proved
+//!   by the residual of the span's own cubics in the station equations ([`direct_bound`]); the
+//!   levels are left for a net proved again that it leaves open.
 //! - **Indices.** Knots and nets are read by checked indices (a knot or a coordinate
 //!   outside reads NaN, which shows in the result); the fork's indices stay inside.
 
 use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
+use super::feet_tm::{gn_direct_over, turns_back_over, DirectBound, SpanCubics};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
 use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
@@ -183,7 +187,8 @@ use super::station::{
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
-    gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
+    gn_half_angle, gn_invert, gn_target_over, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar,
+    TAY,
 };
 use super::taylor_model::{Tm, TmN};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
@@ -321,6 +326,80 @@ pub fn nurbs_partials_within_span_centred(
         Shift::Middle
     };
     partials_over_piece(cn, ku, kv, ua, ub, va, vb, lk, hull, shift)
+}
+
+/// A knot span this small a part of its knots is narrow ([`narrow_piece_origin`]). On a wall of
+/// 40 mm the rounding of the second partials takes the feet's contraction to 0.02 at a span this
+/// wide and past 1, where nothing is proved, at a tenth of it (it grows as the width squared
+/// shrinks); wider spans are left as they were, bit for bit.
+const NARROW_SPAN: f64 = 1e-6;
+
+/// Whether the span `k` of the knots `u` is narrow ([`NARROW_SPAN`]), not empty.
+fn is_narrow_span(u: &[f64], k: usize) -> bool {
+    let end = k.checked_add(1).and_then(|k| u.get(k));
+    match (u.first(), u.last(), u.get(k), end) {
+        (Some(first), Some(last), Some(lo), Some(hi)) => {
+            hi > lo && hi - lo < NARROW_SPAN * (last - first)
+        }
+        _ => false,
+    }
+}
+
+/// The point the enclosures of a face's piece `(ku, kv)` are taken about where one of its spans is
+/// narrow ([`NARROW_SPAN`]): its first control point. `None` for any other piece.
+///
+/// The second partials are sums of basis derivatives of the size `1 / width^2` with the control
+/// points: about the origin their rounding is that of the coordinates times it, some 50 times what
+/// Krawczyk's test allows on a strip of 7.6e-8 mm 20 mm off. A box of zero width loses as much, so
+/// no halving of the span is ever proved and the certificate spends its budget. The strip's control
+/// points lie within its own length of each other, and about one of them so does the rounding.
+pub(crate) fn narrow_piece_origin(cn: &Nurbs, ku: usize, kv: usize) -> Option<[f64; 3]> {
+    if !(is_narrow_span(&cn.u, ku) || is_narrow_span(&cn.v, kv)) {
+        return None;
+    }
+    let row = ku.checked_sub(cn.p)?.checked_mul(cn.nv)?;
+    let li = row.checked_add(kv.checked_sub(cn.q)?)?.checked_mul(4)?;
+    let w = pw_at(&cn.pw, li + 3);
+    let o = [0, 1, 2].map(|e| pw_at(&cn.pw, li + e) / w);
+    o.iter().all(|x| x.is_finite()).then_some(o)
+}
+
+/// [`nurbs_partials_over_piece`], a piece with a narrow span enclosed about its own first control
+/// point ([`narrow_piece_origin`]) and moved back: the same partials, any finite point sound.
+///
+/// # Errors
+///
+/// As [`nurbs_partials_over_piece`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn feet_partials_over_piece(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+) -> Result<Partials<Ivl>> {
+    let Some(o) = narrow_piece_origin(cn, ku, kv) else {
+        return nurbs_partials_over_piece(cn, ku, kv, ua, ub, va, vb, lk);
+    };
+    let about = Shift::ControlAbout(o);
+    let mut out = partials_over_piece(cn, ku, kv, ua, ub, va, vb, lk, None, about)?;
+    let [ox, oy, oz] = o.map(Ivl::from);
+    let mut p = out.at(0, 0);
+    p.x = p.x + ox;
+    p.y = p.y + oy;
+    p.z = p.z + oz;
+    out.set(0, 0, p);
+    Ok(out)
+}
+
+/// Whether `[lo, hi]` meets a narrow span of `knots` ([`NARROW_SPAN`]).
+fn meets_narrow_span(knots: &[f64], p: usize, n: usize, lo: f64, hi: f64) -> bool {
+    let first = span(knots, p, n, lo).saturating_sub(p + 1);
+    (first..=span(knots, p, n, hi))
+        .any(|k| is_narrow_span(knots, k) && knot(knots, k as isize + 1) >= lo)
 }
 
 /// `sm_LeaderSeriesOver`: the leader's point and unit tangent over `s` as series in sigma
@@ -661,7 +740,7 @@ pub fn face_partials_over(
     if let Some(d) = def {
         return definition_partials_over_box(k, d, cn, ku, kv, ua, ub, va, vb, lk);
     }
-    nurbs_partials_over_piece(cn, ku, kv, ua, ub, va, vb, lk)
+    feet_partials_over_piece(cn, ku, kv, ua, ub, va, vb, lk)
 }
 
 /// The failure of a hull over a box's parts that found none: [`knot_cuts`] returns at least
@@ -768,7 +847,8 @@ impl EndContinuation {
 /// end span's polynomial (the face's edge jet continued, the support there by its kind); the
 /// rest of the box is cut at the knot lines as [`nurbs_partials_over_box`] cuts it, and the
 /// enclosures' hull is taken. A box within the domain is exactly
-/// [`nurbs_partials_over_box`]'s.
+/// [`nurbs_partials_over_box`]'s, but for the pieces of a narrow span
+/// ([`feet_partials_over_piece`]).
 ///
 /// # Errors
 ///
@@ -789,7 +869,9 @@ pub fn nurbs_partials_over_box_ending(
     let (v0, v1) = (knot(&cn.v, cn.q as isize), knot(&cn.v, cn.nv as isize));
     let past = |lo: f64, hi: f64, d0: f64, d1: f64| lo < d0 || hi > d1;
     let (pu, pv) = (past(ua, ub, u0, u1), past(va, vb, v0, v1));
-    if !pu && !pv {
+    let narrow = meets_narrow_span(&cn.u, cn.p, cn.nu, ua, ub)
+        || meets_narrow_span(&cn.v, cn.q, cn.nv, va, vb);
+    if !pu && !pv && !narrow {
         return nurbs_partials_over_box(cn, ua, ub, va, vb, lk, continuity);
     }
     let refused = || SolidError::Unsupported {
@@ -821,7 +903,7 @@ pub fn nurbs_partials_over_box_ending(
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = nurbs_partials_over_piece(cn, ku, kv, a0, a1, b0, b1, lk)?;
+            let p = feet_partials_over_piece(cn, ku, kv, a0, a1, b0, b1, lk)?;
             // a part past an end of a cone may not reach its apex, the one point of the cone
             // on its axis: the part taken back to the end (its range in each direction
             // hulled with the domain's end it lies past) must be proved off the axis. That
@@ -1783,7 +1865,7 @@ fn enclose_over_cells(
                                 return Err(past_end());
                             }
                         }
-                        nurbs_partials_over_piece(n, ku, kv, ua, ub, va, vb, lk)
+                        feet_partials_over_piece(n, ku, kv, ua, ub, va, vb, lk)
                     }
                 }
             };
@@ -2743,7 +2825,7 @@ pub fn gn_row_terms_over(
     const K: usize = 4 + TAYLOR;
     let n = vary.n;
     let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
-    let tg = gn_target(&u);
+    let tg = gn_target_over(&u);
     let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
     };
@@ -4645,6 +4727,7 @@ pub fn gn_certify_span(
 /// fork's, which certifies every span from level 0). The default takes nothing: the span's
 /// certificate is then [`gn_certify_span`]'s.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, and what the span said
 pub struct SpanReuse<'a> {
     /// In: the finest proved level of the span this one is a half of.
     pub inherit: Option<&'a CertifiedLevel>,
@@ -4688,6 +4771,13 @@ pub struct SpanReuse<'a> {
     /// Out: how many levels two of their pieces ruled out ([`level_over_at`]): no other piece of
     /// them was enclosed.
     pub ruled_out: u32,
+    /// In: the levels alone, without the direct proof before them ([`direct_bound`]).
+    pub levels_only: bool,
+    /// In: the levels after the direct proof too, where that proves nothing of a span the caller
+    /// halves ([`Self::over_is_halved`]).
+    pub levels_too: bool,
+    /// Out: no cutting of the span proves it ([`super::feet_tm::turns_back_over`]).
+    pub never: bool,
 }
 
 /// Where a span's levels ended with its bound over the target ([`SpanReuse::ran_out`]).
@@ -4702,9 +4792,152 @@ pub struct SpanRanOut {
     pub worst: Option<f64>,
 }
 
+/// How far over the target, in targets, the direct proof of a span the caller halves
+/// ([`SpanReuse::over_is_halved`]) may be and still cut the span once: a cubic's error falls 16
+/// times when it is halved, so one this near is over by the model's own terms, if at all.
+const DIRECT_NEAR: f64 = 1.5;
+
+/// The most pieces the direct proof cuts a span into.
+const DIRECT_MOST_PIECES: usize = 256;
+
+/// What the direct proof says of a span ([`direct_bound`]).
+enum Direct {
+    /// The span's bound: at the target, or over it where no proof brings the span to it.
+    Settled(f64),
+    /// Neither: the bound it has, infinite where it proves none.
+    Open(f64),
+}
+
+/// The direct proof of a span of a section of order 0 on NURBS faces (a chamfer's), not the
+/// fork's: how far the net's rows and the uv curves are from the feet, from the residual of the
+/// span's own cubics in the station equations ([`super::feet_tm::gn_direct_over`]), where the
+/// levels ([`gn_certify_span_reusing`]) bound the feet's fourth derivatives. A held setback's
+/// derivatives are far from what their enclosures say, so its spans took up to 64 pieces with
+/// two enclosures and a Taylor model of order 6 each, and were halved to a fraction of the length
+/// their error asks for: 245 CPU seconds for one seam that some hundred spans follow.
+///
+/// It says no less than the levels do: the bound holds at every s of the span between the net's
+/// rows and the feet, and between the faces at their uv curves' points and the feet; the rows are
+/// the ones the net stores, those of the station it ends at on the pieces before it; and the feet
+/// are proved to be the stations' own branch.
+///
+/// The span is taken whole and, over the target, cut where it is over: to the finest level of the
+/// certificate, or for a caller that halves it only once and near the target. A span whose rows
+/// are off by more than the target at a point is settled there.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn direct_bound(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    faces: [&Surface; 2],
+    center: &BSplineCurve,
+    a: &GnStation,
+    b: &GnStation,
+    r: [f64; 2],
+    side: [f64; 2],
+    target: f64,
+    law: Option<&GnLaw<'_>>,
+    reuse: &mut SpanReuse<'_>,
+) -> Result<Direct> {
+    let mut end = *b;
+    if !end.sided {
+        let system = super::section::StationSystem {
+            faces,
+            leader: center,
+            r,
+            side,
+            tr: Trunc::new(1, 0)?,
+            n: 0,
+            equal_area: false,
+            law,
+        };
+        match system.solve_before(k, &mut end) {
+            Ok(()) => {}
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => return Ok(Direct::Open(f64::INFINITY)),
+        }
+    }
+    let rule = law.and_then(GnLaw::rule);
+    let cubics = SpanCubics::of(a, &end);
+    let mut at = span_at(faces_n, a, &end);
+    // (its feet as the span ending there takes them)
+    at.xb = [0, 1, 2, 3].map(|q| end.in_x(q).map_or(f64::NAN, |x| x.at(0, 0)));
+    let prove = |s: [f64; 2]| {
+        gn_direct_over(k, faces_n, leader_n, &cubics, &at, s, r, side, rule).map(|got| (s, got))
+    };
+    let finest = if reuse.over_is_halved {
+        1
+    } else {
+        SPAN_MAX_LEVEL.saturating_add(reuse.deeper)
+    };
+    reuse.pieces += 1;
+    let mut pieces = vec![prove([a.s, b.s])?];
+    let mut open = f64::INFINITY;
+    for level in 0..=finest {
+        let (mut bound, mut least) = (0.0_f64, 0.0_f64);
+        for (_, got) in &pieces {
+            bound = cmax(bound, got.as_ref().map_or(f64::INFINITY, |d| d.bound));
+            least = cmax(least, got.as_ref().map_or(0.0, |d| d.least));
+        }
+        if bound <= target {
+            let one_branch = pieces.windows(2).all(|w| match w {
+                [(_, Some(p)), (_, Some(q))] => p.runs_on_into(q),
+                _ => false,
+            });
+            let own = |piece: Option<&([f64; 2], Option<DirectBound>)>, last: bool| {
+                piece
+                    .and_then(|(_, got)| got.as_ref())
+                    .is_some_and(|d| d.meets_station(last))
+            };
+            return Ok(
+                if one_branch && own(pieces.first(), false) && own(pieces.last(), true) {
+                    Direct::Settled(bound)
+                } else {
+                    Direct::Open(f64::INFINITY)
+                },
+            );
+        }
+        if least > target {
+            return Ok(Direct::Settled(bound));
+        }
+        open = bound;
+        let far = reuse.over_is_halved && bound > DIRECT_NEAR * target;
+        if level == finest || far || pieces.len() > DIRECT_MOST_PIECES / 2 {
+            break;
+        }
+        let mut cut = Vec::new();
+        for (s, got) in pieces {
+            if got.as_ref().is_some_and(|d| d.bound <= target) {
+                cut.push((s, got));
+                continue;
+            }
+            let [lo, hi] = s;
+            let mid = 0.5 * (lo + hi);
+            reuse.pieces += 2;
+            cut.push(prove([lo, mid])?);
+            cut.push(prove([mid, hi])?);
+        }
+        pieces = cut;
+    }
+    // (a proved piece's Jacobian is regular: only an unproved span can turn back)
+    reuse.never = !open.is_finite() && turns_back_over(faces_n, leader_n, &at, r, side, rule);
+    Ok(Direct::Open(open))
+}
+
 /// The first level [`gn_certify_span_reusing`] looks at where the level before it failed before
 /// it takes the level whole ([`level_over_at`]): of 16 pieces, the two looked at are an eighth.
 const LOOK_FIRST_FROM: u32 = 4;
+
+/// The same for a chamfer's span the caller halves, whose levels follow a direct proof that left it
+/// open: the enclosure mostly fails there at the same place on every level, so from the first level
+/// of which two pieces are not the whole.
+const LOOK_FIRST_HALVED: u32 = 2;
 
 /// How far over the target, of it, a level's bound on two of its pieces has to be to rule the
 /// level out ([`level_over_at`]). The caller adds the target's own terms to a span's bound again,
@@ -4805,6 +5038,9 @@ enum Look {
 /// would not have certified either, without its other `2^level - 2` pieces. Where an evaluation
 /// fails, the whole level says what comes of it.
 ///
+/// `unproved_only`: only a level not proved is ruled out. One proved over the target is left to the
+/// whole level, for a caller that halves the span and gives its pieces to the halves.
+///
 /// # Errors
 ///
 /// A cancel.
@@ -4824,6 +5060,7 @@ fn level_over_at(
     at: f64,
     sc: &SpanCtx<'_, '_, '_>,
     lb: &mut f64,
+    unproved_only: bool,
 ) -> Result<Look> {
     let ctx = sc.level;
     let pieces = 1_usize << level;
@@ -4873,6 +5110,9 @@ fn level_over_at(
     }
     if acc.proved && acc.lazy.pending {
         resolve_pending(k, &mut acc, &mut own, sc, None, *lb)?;
+    }
+    if unproved_only && acc.proved {
+        return Ok(Look::Open);
     }
     if acc.proved {
         let (mut bound, mut last) = (f64::INFINITY, f64::INFINITY);
@@ -4924,6 +5164,29 @@ pub fn gn_certify_span_reusing(
     crate::profile::profile_scope!(k, "blend::certificate::gn_certify_span");
     // the series' orders are checked once (the fork leaves them to its callers)
     Trunc::new(4 + TAYLOR, n)?;
+    // a chamfer's chord: its span's own cubics put in its equations, and the levels only where
+    // that leaves the span open to a caller that cannot halve it (a net proved again)
+    reuse.never = false;
+    let prescribed = matches!(law, Some(GnLaw::Curve { .. }));
+    if n == 0 && !reuse.levels_only && vary.is_none() && defs.is_none() && !prescribed {
+        let direct = direct_bound(
+            k, faces_n, leader_n, faces, center, a, b, r, side, target, law, reuse,
+        )?;
+        match direct {
+            Direct::Settled(bound) => {
+                reuse.ran_out = None;
+                return Ok(bound);
+            }
+            Direct::Open(bound)
+                if reuse.never
+                    || (reuse.over_is_halved && (bound.is_finite() || !reuse.levels_too)) =>
+            {
+                reuse.ran_out = None;
+                return Ok(bound);
+            }
+            Direct::Open(_) => {}
+        }
+    }
     let mut bound_out = f64::INFINITY;
     let h = b.s - a.s;
     let mut last = f64::INFINITY;
@@ -5013,7 +5276,13 @@ pub fn gn_certify_span_reusing(
     // to a target, a level is looked at first where the one before it failed
     // ([`level_over_at`]); not where the thumbweight varies, whose range is met over every level
     // proved, nor on a blend by its definition, whose faces keep what the levels solve
-    let look_first = reuse.to_target && vary.is_none() && defs.is_none();
+    let look_halved = n == 0 && reuse.over_is_halved && reuse.levels_too && reuse.finest.is_none();
+    let look_first = (reuse.to_target || look_halved) && vary.is_none() && defs.is_none();
+    let look_from = if look_halved {
+        LOOK_FIRST_HALVED
+    } else {
+        LOOK_FIRST_FROM
+    };
     let mut worst = reuse.resume.and_then(|at| at.worst);
     reuse.ran_out = None;
     reuse.ruled_out = 0;
@@ -5118,11 +5387,28 @@ pub fn gn_certify_span_reusing(
             open = false;
             break;
         }
-        if let Some(at) = worst.filter(|_| look_first && level >= LOOK_FIRST_FROM) {
+        if let Some(at) = worst.filter(|_| look_first && level >= look_from) {
             let look = level_over_at(
-                k, faces_n, leader_n, faces, center, r, side, law, extra, &end_at, level, at, &sc,
+                k,
+                faces_n,
+                leader_n,
+                faces,
+                center,
+                r,
+                side,
+                law,
+                extra,
+                &end_at,
+                level,
+                at,
+                &sc,
                 &mut lb,
+                look_halved,
             )?;
+            // (as after a piece of a whole level)
+            if stop_over && lb > target {
+                return Ok(bound_out);
+            }
             match look {
                 Look::Open => {}
                 Look::Over(at) => {
@@ -5431,6 +5717,60 @@ mod tests {
         let a = nurbs_partials_within_span(&n, 3, 1, 0.9, 1.1, 0.2, 0.3, 3).unwrap();
         let b = nurbs_partials_over_piece(&n, 3, 1, 0.9, 1.1, 0.2, 0.3, 3).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// A quadratic wall 40 long whose last two spans are 1.67e-9 of its knots (the wall of
+    /// shell-close-knot-quadratic-wall.step): on the first of them the second partials enclosed
+    /// about the origin are lost in rounding even at a point, and about the piece's own control
+    /// point they are not; both hold the partials, also over a box. A wide span is as it was.
+    #[test]
+    fn a_narrow_span_keeps_its_second_partials() {
+        let (a, b) = (0.9999999966641075, 0.9999999983320538);
+        let mut pw = Vec::new();
+        for [x, y] in [
+            [40.0, 20.0],
+            [22.000000060046062, 25.999999979984647],
+            [1.4677926780660323e-07, 20.00000004003071],
+            [1.100844508660806e-07, 20.00000003002303],
+            [7.338963391442979e-08, 20.000000020015356],
+            [3.6694816962778987e-08, 20.00000001000768],
+            [0.0, 20.0],
+        ] {
+            for z in [0.0, 10.0] {
+                pw.extend([x, y, z, 1.0]);
+            }
+        }
+        let n = Nurbs {
+            p: 2,
+            q: 1,
+            nu: 7,
+            nv: 2,
+            u: vec![0.0, 0.0, 0.0, a, a, b, b, 1.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw,
+        };
+        let (u, v) = (0.5 * (a + b), 0.5);
+        let wide = |i: Ivl| 0.5 * (i.hi - i.lo);
+        let plain = nurbs_partials_over_piece(&n, 4, 1, u, u, v, v, 2).unwrap();
+        let own = feet_partials_over_piece(&n, 4, 1, u, u, v, v, 2).unwrap();
+        // (the contraction takes it times the radius over |S_u|^2, about 2000)
+        assert!(wide(plain.at(2, 0).y) > 5e3, "{:?}", plain.at(2, 0));
+        assert!(wide(own.at(2, 0).y) < 1.0, "{:?}", own.at(2, 0));
+        assert!(wide(own.at(2, 0).x) < 1.0, "{:?}", own.at(2, 0));
+        let at = nurbs_partials::<f64>(&n, 4, 1, u, v, 2);
+        let over = feet_partials_over_piece(&n, 4, 1, u - 4e-9, u + 4e-9, 0.4, 0.6, 2).unwrap();
+        for e in [&own, &over] {
+            for (i, j) in [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1)] {
+                let (x, i) = (at.at(i, j), e.at(i, j));
+                for (x, i) in [(x.x, i.x), (x.y, i.y), (x.z, i.z)] {
+                    let slack = 1e-6 * (1.0 + x.abs());
+                    assert!(i.lo - slack <= x && x <= i.hi + slack, "{x} not in {i:?}");
+                }
+            }
+        }
+        let as_before = nurbs_partials_over_piece(&n, 2, 1, 0.4, 0.5, 0.4, 0.6, 2).unwrap();
+        let first = feet_partials_over_piece(&n, 2, 1, 0.4, 0.5, 0.4, 0.6, 2).unwrap();
+        assert_eq!(first, as_before);
     }
 
     /// An order past the highest a `Partials` holds is refused with a typed error before
@@ -6739,6 +7079,150 @@ mod tests {
         )
     }
 
+    /// A chord's span is proved from its own cubics ([`direct_bound`]): its bound holds how far
+    /// they are from the feet in closed form at 39 places and is under four times it, for a ball
+    /// of a given radius and for the setbacks it holds between square walls. A span over its target
+    /// is said to be over after one piece, and rows moved by 1e-4 at one end are seen.
+    #[test]
+    fn a_chord_s_span_is_proved_from_its_own_cubics() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let (faces, nets, leader, side, feet) = rolled_ball(
+            &k,
+            false,
+            Vec3::new(40.0, -25.0, 10.0),
+            3.0,
+            r,
+            [10.0, 80.0],
+        );
+        let [f0, f1] = &faces;
+        let [n0, n1] = &nets;
+        let ln = NurbsCurve::of(&leader).unwrap();
+        let held = GnLaw::EqualSetback([r, r]);
+        for law in [None, Some(&held)] {
+            let station_at = |s: f64| {
+                let [fp, fc] = feet(s);
+                let ((pu, pv), (u, v)) = (nearest_uv(n0, fp), nearest_uv(n1, fc));
+                let opts = StationOptions {
+                    rule: law.and_then(GnLaw::rule),
+                    ..StationOptions::default()
+                };
+                let tr = Trunc::new(1, 0).unwrap();
+                let (seed, rr) = ([pu, pv, u, v], [r, r]);
+                gn_solve_station_with(&k, [f0, f1], &leader, s, seed, rr, side, tr, 1e-12, opts)
+                    .0
+                    .unwrap()
+                    .0
+            };
+            let certify = |a: &GnStation, b: &GnStation, target: f64| {
+                let mut reuse = SpanReuse {
+                    over_is_halved: true,
+                    ..SpanReuse::default()
+                };
+                let bound = gn_certify_span_reusing(
+                    &k,
+                    [n0, n1],
+                    &ln,
+                    [f0, f1],
+                    &leader,
+                    a,
+                    b,
+                    [r, r],
+                    side,
+                    0,
+                    target,
+                    None,
+                    law,
+                    None,
+                    &mut reuse,
+                )
+                .unwrap();
+                assert!(!reuse.never);
+                (bound, reuse.pieces)
+            };
+            for (sa, sb) in [(0.4, 0.6), (0.1, 0.2)] {
+                let (a, b) = (station_at(sa), station_at(sb));
+                let h = sb - sa;
+                let mut off = 0.0_f64;
+                for i in 1..40 {
+                    let w = f64::from(i) / 40.0;
+                    let own = feet(sa + w * h);
+                    for (f, p) in own.into_iter().enumerate() {
+                        let mut sq = 0.0;
+                        for (c, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+                            let (at, bt) = (&a.f[f].a[c], &b.f[f].a[c]);
+                            let (w2, v) = (w * w, 1.0 - w);
+                            let cubic = (1.0 + 2.0 * w) * v * v * at.at(0, 0)
+                                + w * v * v * h * at.at(1, 0)
+                                + w2 * (3.0 - 2.0 * w) * bt.at(0, 0)
+                                - w2 * v * h * bt.at(1, 0);
+                            sq += (cubic - x) * (cubic - x);
+                        }
+                        off = off.max(sq.sqrt());
+                    }
+                }
+                assert!(off > 1e-9, "{off:e}");
+                let (bound, pieces) = certify(&a, &b, 1.0);
+                assert!(off <= bound && bound < 4.0 * off, "{bound:e} for {off:e}");
+                assert_eq!(pieces, 1);
+                let (over, pieces) = certify(&a, &b, 0.1 * off);
+                assert!(over > 0.1 * off && pieces == 1, "{over:e}");
+                let mut moved = b;
+                (moved.sided, moved.xl, moved.fl, moved.vl) = (true, b.x, b.f, b.v);
+                let z = moved.fl[0].a[2].at(0, 0);
+                moved.fl[0].a[2].set(0, 0, z + 1e-4);
+                assert!(certify(&a, &moved, 1.0).0 >= 0.999e-4);
+            }
+            // the levels alone certify the same spans to the same bounds whether each is looked at
+            // first where the one before it failed or taken whole (as with `finest` set)
+            for (sa, sb) in [(0.05, 0.95), (0.1, 0.6), (0.4, 0.5)] {
+                let (a, b) = (station_at(sa), station_at(sb));
+                for target in [1.0, 1e-4, 1e-8] {
+                    let levels = |finest: Option<u32>| {
+                        let mut reuse = SpanReuse {
+                            over_is_halved: true,
+                            levels_only: true,
+                            levels_too: true,
+                            finest,
+                            ..SpanReuse::default()
+                        };
+                        gn_certify_span_reusing(
+                            &k,
+                            [n0, n1],
+                            &ln,
+                            [f0, f1],
+                            &leader,
+                            &a,
+                            &b,
+                            [r, r],
+                            side,
+                            0,
+                            target,
+                            None,
+                            law,
+                            None,
+                            &mut reuse,
+                        )
+                        .unwrap()
+                    };
+                    let (looked, whole) = (levels(None), levels(Some(SPAN_MAX_LEVEL)));
+                    assert_eq!(
+                        looked <= target,
+                        whole <= target,
+                        "{sa} to {sb}, {target:e}"
+                    );
+                    if whole <= target {
+                        assert_eq!(
+                            looked.to_bits(),
+                            whole.to_bits(),
+                            "{sa} to {sb}, {target:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The feet's Taylor models over a piece (`super::feet_tm::gn_enclose_tm`) hold every
     /// station sampled over it, on curved faces far from the origin (fixed seed): balls
     /// rolled between a plane and a rational cylinder or sphere (doubly curved), each
@@ -7250,6 +7734,7 @@ mod tests {
                 to_target: true,
                 deeper,
                 resume,
+                levels_only: true,
                 ..SpanReuse::default()
             };
             let bound = gn_certify_span_reusing(

@@ -122,8 +122,10 @@ mod planned_end;
 pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
+mod touching_mitre;
 mod touching_rails;
 mod trace_reach;
+mod traces_ahead;
 mod trim_at_creases;
 pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
@@ -138,6 +140,35 @@ thread_local! {
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+    /// The Ends counted by [`ends_a_notch_may_split`].
+    static ENDS_A_NOTCH_MAY_SPLIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The mitres counted by [`mitres_marched`].
+    static MITRES_MARCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many mitres this thread's sessions have marched from the touch of their two rounds
+/// (`touching_mitre`) and not left to the intersector: a count that only grows.
+#[must_use]
+pub fn mitres_marched() -> u64 {
+    MITRES_MARCHED.with(std::cell::Cell::get)
+}
+
+/// Counts one more of [`mitres_marched`].
+fn note_mitre_marched() {
+    MITRES_MARCHED.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// How many Ends this thread's sessions have made that
+/// [`FilletSession::set_split_ends_at_notches`] would have had looked at for a notch, and was off
+/// for. Only such an End reads it: a blend that came to none is built the same with it on.
+#[must_use]
+pub fn ends_a_notch_may_split() -> u64 {
+    ENDS_A_NOTCH_MAY_SPLIT.with(std::cell::Cell::get)
+}
+
+/// Counts one more of [`ends_a_notch_may_split`].
+pub(in crate::blend) fn note_end_a_notch_may_split() {
+    ENDS_A_NOTCH_MAY_SPLIT.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
@@ -462,7 +493,7 @@ impl OfFilletObject for TargetVertex {
 }
 
 /// An owned concrete solver, including its one authoritative mutable base.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SolverObject {
     /// `SmConstantRadiusFS` / its assisted implementation.
     ConstantRadius(Box<ConstantRadiusFs>),
@@ -677,6 +708,15 @@ struct SessionObjects<'target> {
     /// `None` where the caller asked none.
     chamfer_corner: Option<crate::blend::blend_corner::BlendChamferCorner>,
     band_cut_cache: Option<band_cuts::BandCutCache>,
+    /// (not upstream) The sections the balls' regularity was judged at, for the cut check, as
+    /// long as `band_cut_cache`.
+    ball_sections: ball_regular::StationSections,
+    /// (not upstream) The balls judged ahead of their turn ([`ball_regular::balls_ahead`]), by
+    /// solver, each until it is taken.
+    balls_ahead: BTreeMap<usize, ball_regular::BallAhead>,
+    /// (not upstream) The solvers traced ahead of the loop that takes them
+    /// ([`Self::trace_ahead`]).
+    traces_ahead: traces_ahead::TracesAhead,
     /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges by the ball
     /// ([`FilletSession::set_chamfers_as_before`]): equal distances, the chord between the
     /// contacts of the ball of that radius, kept as the linear section on offsets equal to the
@@ -765,8 +805,13 @@ impl SessionObjects<'_> {
             let Some(solver) = self.solvers.get_mut(i).and_then(Option::as_mut) else {
                 return Ok(false);
             };
-            let Some(sections) =
-                band_cuts::band_sections(k, self.target, solver, &mut self.band_cut_cache)?
+            let Some(sections) = band_cuts::band_sections(
+                k,
+                self.target,
+                solver,
+                &mut self.band_cut_cache,
+                &self.ball_sections,
+            )?
             else {
                 return Ok(false);
             };
@@ -955,6 +1000,23 @@ impl SessionObjects<'_> {
         }
         Ok(contact.overlapping)
     }
+    /// Every round, and every corner with a patch across a step, fitted within `cap`, what the
+    /// shortest such step leaves ([`Self::faces_bevel_gap_tolerance_cap`]).
+    fn fit_within_gap_steps(&mut self, cap: f64) {
+        // no finer than the round's edge is known, a quarter of its tolerance (`TOL_FACTOR`):
+        // the ends the corners already placed at the old tolerance stay within the reach (10
+        // times the tolerance and more) the traces look for them in
+        let tightened = |tol: f64| tol.min(cap.max(0.25 * tol));
+        for solver in self.solvers.iter_mut().flatten() {
+            let base = ball_regular::ops_of(solver).solver_mut();
+            base.approx_tol_3d = tightened(base.approx_tol_3d);
+        }
+        // the other corners keep the tolerance they judged their rails to meet at
+        for corner in self.corners.iter_mut().filter(|c| c.bevel_gap_patch) {
+            corner.approx_tol_3d = tightened(corner.approx_tol_3d);
+        }
+    }
+
     /// `pFilletSolver->CalcFilletGeom()`; the solver's `RecordFilletError` notes are
     /// replayed into the executive's record (`m_pExecutive->NoteFilletError`). Not upstream:
     /// the pieces of the solver's planned end are then made from the traced geometry
@@ -1414,16 +1476,42 @@ fn live_corner_vert_geom(
                 target,
             )
         }
-        FilletVertexType::FilletXFillet => pseudo.calc_fillet_int_fillet_with_context(
-            k,
-            fv,
-            CornerLookup::table(corners),
-            &SessionEdgeLookup {
-                solvers,
-                extended_surfaces,
-            },
-            target,
-        ),
+        FilletVertexType::FilletXFillet => {
+            // Not upstream: a mitre from the rounds' touch at their rails' crossing is marched
+            // from it, and this vertex is its end; every other crossing is searched for
+            if let Some(corner) = vertex.fillet_corner() {
+                let corner = CornerLookup::table(corners).corner(corner)?;
+                if corner.is_bevel_corner() {
+                    let tol = corner.approx_tol_3d;
+                    for e in crate::topology::vertex::edges(pseudo.brep(), fv, None)? {
+                        if pseudo.fillet_edge(e)?.fillet_edge_type()
+                            == crate::blend::fillet_geom::p1::FilletEdgeType::FilletXFillet
+                            && touching_mitre::touching_mitre(
+                                k,
+                                pseudo,
+                                e,
+                                tol,
+                                touching_mitre::MitreEnd::OnTheCurve,
+                            )?
+                        {
+                            pseudo
+                                .fillet_edge_mut(e)?
+                                .set_status(crate::blend::fillet_geom::p1::FilStatus::Processed);
+                        }
+                    }
+                }
+            }
+            pseudo.calc_fillet_int_fillet_with_context(
+                k,
+                fv,
+                CornerLookup::table(corners),
+                &SessionEdgeLookup {
+                    solvers,
+                    extended_surfaces,
+                },
+                target,
+            )
+        }
         FilletVertexType::RailXExtendedEdgeuse => pseudo
             .calc_rail_int_extended_edgeuse_with_context(
                 k,
@@ -2478,6 +2566,9 @@ impl<'target> FilletSession<'target> {
                 blend_face_marks: Vec::new(),
                 chamfer_corner: None,
                 band_cut_cache: None,
+                ball_sections: ball_regular::StationSections::default(),
+                balls_ahead: BTreeMap::new(),
+                traces_ahead: traces_ahead::TracesAhead::default(),
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
                 own_offset_chamfers: Vec::new(),
@@ -3226,7 +3317,10 @@ impl<'target> FilletSession<'target> {
         // it keeps the edges past a wall it is bigger than, before the corners trace it
         self.end_round_on_outline(k)?;
         // (not upstream) a round rolls over its faces' smooth far edges, the whole length
-        self.roll_over_tangent_edges(k)?;
+        {
+            crate::profile::profile_scope!(k, "blend::session::roll_over_tangent_edges");
+            self.roll_over_tangent_edges(k)?;
+        }
         let SessionObjects {
             target,
             solvers,
@@ -3335,6 +3429,7 @@ impl<'target> FilletSession<'target> {
                     )?;
                 }
                 let noted_before = roll_overs.len();
+                crate::profile::profile_scope!(k, "blend::session::create_corner");
                 let made = FilletCorner::create_noting_roll_overs(
                     k,
                     target,
@@ -3774,12 +3869,12 @@ impl<'target> FilletSession<'target> {
                 // edge at the vertex carries the highest order.
                 // (the turn choice is read here only, and only at a Turn: a session that
                 // comes to none makes every corner as it would with any other choice)
+                let corner_turn = resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if corner.blend.as_ref().is_some_and(|blend| {
                     blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
                 }) {
                     *met_a_turn = true;
                 }
-                let corner_turn = resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
                     corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
@@ -3876,6 +3971,7 @@ impl<'target> FilletSession<'target> {
         crate::blend::blend_corner::tight_corner::classify_tight_corners(
             k, target, &live, corners,
         )?;
+        crate::profile::profile_scope!(k, "blend::session::plan_end_supports");
         self.plan_end_supports(k)
     }
 
@@ -4086,6 +4182,7 @@ impl<'target> FilletSession<'target> {
             .executive
             .create_fillet_brep(k, &mut self.objects, error_info);
         self.objects.band_cut_cache = None;
+        self.objects.ball_sections = ball_regular::StationSections::default();
         res
     }
 
@@ -4334,6 +4431,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream: whether the filleting was refused where the blends' balls are judged. The
+    /// turn choices are read after the rounds are rolled over, and change corners only
+    /// ([`Self::met_a_turn`]); the balls are judged from the rounds alone. So the session with any
+    /// other choices is refused too.
+    #[must_use]
+    pub fn balls_refused(&self) -> bool {
+        self.executive.balls_refused
     }
 
     /// Not upstream (solidcraft#20018): whether a side whose rail comes onto its own face at a
@@ -4943,6 +5049,23 @@ impl<'target> FilletSession<'target> {
 const OP_NOTE_OPEN_END: &str = "blend::fillet_executive::session::note_open_end";
 
 impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
+    fn edges_ahead(&mut self, k: &mut Kernel) {
+        let Self {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            ..
+        } = self;
+        // (chamfers only: a pair of rounds is mostly marched from its touch instead)
+        let tolerances = |id: FilletSolverId| match solvers.get(id.0 as usize) {
+            Some(Some(SolverObject::ConstantDistance(solver))) => {
+                Some([solver.solver.approx_tol_3d, solver.solver.ang_tol_rad])
+            }
+            _ => None,
+        };
+        pseudo.work_out_crossings_ahead(k, CornerLookup::table(corners), &tolerances, target);
+    }
     fn edges_reach_rail_ends(&mut self, k: &Kernel) -> Result<bool> {
         let Self {
             target,
@@ -5005,8 +5128,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             set_back_fills,
             ..
         } = self;
-        let corner = corners
-            .get_mut(id.0 as usize)
+        let before = (id.0 as usize).min(corners.len());
+        let (earlier, rest) = corners.split_at_mut(before);
+        let corner = rest
+            .first_mut()
             .ok_or_else(|| invalid("corner is not live"))?;
         // Not the fork's: the Mitre turn that ends on its end face places Q, where its
         // crease meets that face, once both rounds are traced; its mitre and end ribs are
@@ -5063,7 +5188,8 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // two rounds. Cylinders take the plane conic above. Two rounds of one radius
                 // on one plane, their other faces square to it, take the mitre section by
                 // section, which ends at the rails' crossing, where the rounds touch and a
-                // trace is not determined; it is proved or refused. Any other pair is traced.
+                // trace is not determined; it is proved or refused. Any other pair that
+                // touches there is marched from the touch, and what is left is traced.
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
@@ -5076,6 +5202,14 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                             Err(err) if g2 && !err.is_cancelled() => {}
                             made => made?,
                         }
+                    } else {
+                        touching_mitre::touching_mitre(
+                            k,
+                            pseudo,
+                            e,
+                            corner.approx_tol_3d,
+                            touching_mitre::MitreEnd::Placed,
+                        )?;
                     }
                 }
             }
@@ -5147,6 +5281,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     corner,
                     &mut live,
                     set_back_fills,
+                    earlier,
                 )?
             };
             if let Err(refusal) = refused {
@@ -5839,6 +5974,26 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         trace_reach::extend_trace_to_its_rails(k, self.target, current)
     }
 
+    fn creation_balls_ahead(&mut self, k: &Kernel, solvers: &[FilletObject]) {
+        // (a tight corner's bridge is not judged)
+        let judged: Vec<usize> = solvers
+            .iter()
+            .filter_map(|solver| match solver {
+                FilletObject::Solver(id) if self.tight_corner_bridge_for_solver(*id).is_none() => {
+                    Some(id.0 as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        let slots = self.solvers.iter_mut().enumerate();
+        let live = slots
+            .filter(|(index, _)| judged.contains(index))
+            .filter_map(|(index, slot)| Some((index, slot.as_mut()?)));
+        self.balls_ahead = ball_regular::balls_ahead(k, self.target, live)
+            .into_iter()
+            .collect();
+    }
+
     fn creation_ball_is_regular(
         &mut self,
         k: &mut Kernel,
@@ -5853,7 +6008,17 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let const_radius = current.solver_type()? == FilletSolverType::ConstRadius;
-        let station = ball_regular::ball_is_regular(k, self.target, current)?;
+        if let Some(ahead) = self.balls_ahead.remove(&(id.0 as usize)) {
+            let (station, sections) = ahead.take(k)?;
+            self.ball_sections.add(sections);
+            return Ok((station, const_radius));
+        }
+        let station = ball_regular::ball_is_regular_keeping(
+            k,
+            self.target,
+            current,
+            &mut self.ball_sections,
+        )?;
         Ok((station, const_radius))
     }
 
@@ -6042,8 +6207,30 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         {
             return Ok(None);
         }
-        let Some(mut sections) =
-            band_cuts::band_sections(k, self.target, current, &mut self.band_cut_cache)?
+        // (not upstream) once one blend's sections had to be classified, those of the blends
+        // after it are classified beside each other
+        if self
+            .band_cut_cache
+            .as_ref()
+            .is_some_and(band_cuts::BandCutCache::looks_ahead)
+        {
+            if let Some(cache) = self.band_cut_cache.as_mut() {
+                let later = self.solvers.iter_mut().skip(id.0 as usize).flatten();
+                cache.middles_ahead(k, self.target, later, &self.ball_sections);
+            }
+        }
+        let current = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let Some(mut sections) = band_cuts::band_sections(
+            k,
+            self.target,
+            current,
+            &mut self.band_cut_cache,
+            &self.ball_sections,
+        )?
         else {
             return Ok(None);
         };
@@ -6105,6 +6292,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         &mut self,
         k: &mut Kernel,
         solver: FilletObject,
+        least: Option<f64>,
     ) -> Result<Option<crate::blend::fillet_executive::p3::SolverCut<FilletObject>>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -6136,6 +6324,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             current,
             Vec::new(),
             &mut self.band_cut_cache,
+            least,
         )?
         else {
             return Ok(None);
@@ -6152,9 +6341,22 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         //   set-back patch replaces the round there, and its shape is not known yet (the
         //   corners are made after this judgement);
         // - and only where both ends of its edge are closed square (`ConcaveFill::of_round`)
+        // and only beside a straight edge: along any other the judgement takes no fill, and is the
+        // one just made
+        let straight = crate::topology::edge::evaluation_curve(self.target, edge)?
+            .is_some_and(|c| matches!(c.kind(), crate::curve::curve::CurveKind::Line(_)));
+        // (the same rounds for every blend judged, this convex one never among them: found once)
+        let known = self
+            .band_cut_cache
+            .as_ref()
+            .and_then(|cache| cache.fills.clone());
         let mut fills = Vec::new();
-        if self.roll_over_ends.is_empty() {
+        if let (true, Some(known)) = (straight, &known) {
+            fills.clone_from(known);
+        } else if straight && self.roll_over_ends.is_empty() {
             let mut edges = Vec::new();
+            // how many of the blended edges end at each vertex
+            let mut ends_at: BTreeMap<VertexId, usize> = BTreeMap::new();
             for (index, solver) in self.solvers.iter().enumerate() {
                 // only a solver the executive loaded (`LoadFilletSolver` binds it to the
                 // executive): one allocated but never loaded is never built, so its round
@@ -6173,6 +6375,10 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                     .flatten()
                 {
                     edges.push((index, edge));
+                    let (s, e) = crate::topology::edge::start_end_vertices(self.target, edge)?;
+                    for v in [s, e.filter(|_| e != s)].into_iter().flatten() {
+                        *ends_at.entry(v).or_default() += 1;
+                    }
                 }
             }
             let set_back = |v: VertexId| {
@@ -6199,15 +6405,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 let (Some(start), Some(end)) = (start, end) else {
                     continue;
                 };
-                let mut alone = !set_back(start) && !set_back(end);
-                for &(j, edge) in &edges {
-                    if !alone || j == index {
-                        continue;
-                    }
-                    let (s, e) = crate::topology::edge::start_end_vertices(self.target, edge)?;
-                    alone = ![s, e].iter().flatten().any(|v| *v == start || *v == end);
-                }
-                if alone {
+                // (its own is one)
+                let only = |v: VertexId| ends_at.get(&v) == Some(&1);
+                if !set_back(start) && !set_back(end) && only(start) && only(end) {
                     candidates.push(index);
                 }
             }
@@ -6226,6 +6426,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                     fills.push(fill);
                 }
             }
+            if let Some(cache) = self.band_cut_cache.as_mut() {
+                cache.fills = Some(fills.clone());
+            }
         }
         let current = self
             .solvers
@@ -6241,6 +6444,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 current,
                 fills,
                 &mut self.band_cut_cache,
+                least,
             )? {
                 Some(cut) => cut,
                 None => return Ok(None),
@@ -6292,6 +6496,13 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 }
             }),
         )
+    }
+
+    fn creation_sized_by_radius(&self, solver: FilletObject) -> Result<bool> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        fit_size::sized_by_radius(self.solver(id)?)
     }
 
     fn creation_unseeded_wall_fit(
@@ -6599,10 +6810,24 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             let ops = ball_regular::ops_of(solver);
             if ops.solver().approx_tol_3d > tol {
                 ops.solver_mut().approx_tol_3d = tol;
+                super::p2::note_tolerances_lowered();
                 coarser = true;
             }
         }
         Ok(coarser)
+    }
+
+    fn creation_fit_within_gap_steps(
+        &mut self,
+        k: &Kernel,
+        corners: &[FilletObject],
+    ) -> Result<()> {
+        let cap = self.faces_bevel_gap_tolerance_cap(k, corners)?;
+        if let Some(cap) = cap {
+            super::p2::note_tolerances_lowered();
+            self.fit_within_gap_steps(cap.max(self.target.tolerance()));
+        }
+        Ok(())
     }
 
     fn creation_circle_tops(
@@ -7946,17 +8171,25 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
                     continue;
                 }
                 let edge_rec = self.pseudo.brep().edge(edge)?;
-                let Some(curve) = edge_rec.curve.as_ref() else {
-                    continue;
-                };
-                let ivl = if edge_rec.interval.length() > 0.0 {
-                    edge_rec.interval
+                let dist = if let Some(curve) = edge_rec.curve.as_ref() {
+                    let ivl = if edge_rec.interval.length() > 0.0 {
+                        edge_rec.interval
+                    } else {
+                        curve.natural_interval()
+                    };
+                    curve
+                        .evaluate_point(k, ivl.min())?
+                        .distance(curve.evaluate_point(k, ivl.max())?)
                 } else {
-                    curve.natural_interval()
+                    // before the corner's edges are calculated: the curve will join these two
+                    let ends = crate::topology::edge::start_end_vertices(self.pseudo.brep(), edge)?;
+                    let (Some(start), Some(end)) = ends else {
+                        continue;
+                    };
+                    self.pseudo
+                        .vertex_point(start)?
+                        .distance(self.pseudo.vertex_point(end)?)
                 };
-                let dist = curve
-                    .evaluate_point(k, ivl.min())?
-                    .distance(curve.evaluate_point(k, ivl.max())?);
                 if dist.is_finite() && dist > 0.0 {
                     min_len = Some(min_len.map_or(dist, |cur| cur.min(dist)));
                 }
@@ -8356,7 +8589,25 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
-        trimmed
+        trimmed?;
+        // (not upstream) whether these rails keep stations made one
+        // ([`Kernel::with_point_runs_joined`])
+        if k.joined_runs_cut_off() {
+            let zone_tol = crate::geom::tol::brep_zone_tol_3d(
+                k,
+                target,
+                crate::geom::tol::SmallTopoType::NormalSize,
+            );
+            for geom in object.base().fillet_geoms() {
+                let geom = pseudo.geom(geom)?;
+                for rail in [geom.rail(0), geom.rail(1)].into_iter().flatten() {
+                    if let Some(curve) = crate::topology::edge::curve(pseudo.brep(), rail)? {
+                        k.note_rail_keeping_a_run(curve, zone_tol)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     fn rails_rolled_on_their_faces(
         &mut self,
@@ -8372,6 +8623,9 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
 }
 
 impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
+    fn geometry_ahead(&mut self, k: &mut Kernel, executive: &FilletExecutive<FilletObject>) {
+        self.trace_ahead(k, executive);
+    }
     fn geometry_calculate(
         &mut self,
         k: &mut Kernel,
@@ -8381,6 +8635,10 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
         };
+        if let Some(note) = self.take_trace_ahead(id)? {
+            replay_solver_error(&mut executive.error, &note);
+            return self.apply_end_plans(k, id, executive);
+        }
         self.calc_solver_geometry(k, id, executive)
     }
     fn geometry_edge(&self, solver: FilletObject) -> Result<FilletObject> {
@@ -8558,6 +8816,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             executive,
             extended: None,
         };
+        crate::profile::profile_scope!(k, "blend::session::rails_fit");
         FilletSolver::rails_fit_their_faces_judged_with_ops(
             live_solver_ops(solver),
             k,
@@ -8575,6 +8834,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
     ) -> Result<Option<crate::blend::fillet_executive::p3::EndRun<FilletObject>>> {
         use crate::blend::fillet_executive::p3::{EndRun, FaceFit};
 
+        crate::profile::profile_scope!(k, "blend::session::mixed_end_run");
         let FilletObject::Solver(id) = object else {
             return Err(invalid("object is not a solver"));
         };
@@ -8651,6 +8911,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             executive,
             extended: None,
         };
+        crate::profile::profile_scope!(k, "blend::session::end_sections_fit");
         let (fit, past_corner) = FilletSolver::end_sections_fit_their_faces_with_ops(
             live_solver_ops(solver),
             k,
@@ -10270,36 +10531,59 @@ fn band_reach_bound(
             }
         }
     } else {
-        let span_len = (deg + 1).min(hull.len());
-        let inv = 1.0 / f64::from(u32::try_from(span_len).ok()?);
-        for start in 0..=hull.len().saturating_sub(span_len) {
-            let Some(win) = hull.get(start..start + span_len) else {
-                continue;
-            };
-            let mut cx = 0.0;
-            let mut cy = 0.0;
-            let mut cz = 0.0;
-            for (p, _) in win {
-                cx += p.x;
-                cy += p.y;
-                cz += p.z;
+        // A curve of few points (a hole's rim) is taken in pieces: over a whole circle one
+        // witness stands for a quarter of it or more, so a strip 1 wide round a hole of
+        // radius 3 reached 5.8, and all eight holes round it, 2 away, were sampled. The
+        // pieces cover the interval end to end, so together they hold the rail as `hull` does.
+        let mut hulls = Vec::new();
+        if hull.len() <= RAIL_SUBDIV && !is_exact_line_segment(rail) {
+            let mut lo = active_ivl.min();
+            for idx in 1..=RAIL_SUBDIV {
+                let hi = active_ivl.evaluate(idx as f64 / RAIL_SUBDIV as f64);
+                let piece = crate::geom::extent1d::Extent1d::from_raw(lo, hi);
+                let Some(points) = (lo < hi).then(|| rail.piece_hull_points(&piece)).flatten()
+                else {
+                    break;
+                };
+                hulls.push(points);
+                lo = hi;
             }
-            let center = crate::math::Point3::new(cx * inv, cy * inv, cz * inv);
-            let mut best_q = first_q;
-            let mut best_q_err = first_q_err;
-            let mut best_d2 = (center - best_q).length_squared();
-            for &(q, q_err) in e_pts.iter().skip(1) {
-                let d2 = (center - q).length_squared();
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_q = q;
-                    best_q_err = q_err;
+        }
+        if hulls.len() != RAIL_SUBDIV {
+            hulls = vec![hull];
+        }
+        for hull in &hulls {
+            let span_len = (deg + 1).min(hull.len());
+            let inv = 1.0 / f64::from(u32::try_from(span_len).ok()?);
+            for start in 0..=hull.len().saturating_sub(span_len) {
+                let Some(win) = hull.get(start..start + span_len) else {
+                    continue;
+                };
+                let mut cx = 0.0;
+                let mut cy = 0.0;
+                let mut cz = 0.0;
+                for (p, _) in win {
+                    cx += p.x;
+                    cy += p.y;
+                    cz += p.z;
                 }
-            }
-            for &(p, p_err) in win {
-                let d = distance_upper(p, best_q, p_err, best_q_err)?;
-                if d > w_rail {
-                    w_rail = d;
+                let center = crate::math::Point3::new(cx * inv, cy * inv, cz * inv);
+                let mut best_q = first_q;
+                let mut best_q_err = first_q_err;
+                let mut best_d2 = (center - best_q).length_squared();
+                for &(q, q_err) in e_pts.iter().skip(1) {
+                    let d2 = (center - q).length_squared();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_q = q;
+                        best_q_err = q_err;
+                    }
+                }
+                for &(p, p_err) in win {
+                    let d = distance_upper(p, best_q, p_err, best_q_err)?;
+                    if d > w_rail {
+                        w_rail = d;
+                    }
                 }
             }
         }
@@ -11871,8 +12155,10 @@ impl SessionObjects<'_> {
             setback_refusal,
             ..
         } = self;
-        let corner = corners
-            .get_mut(id.0 as usize)
+        let before = (id.0 as usize).min(corners.len());
+        let (earlier, rest) = corners.split_at_mut(before);
+        let corner = rest
+            .first_mut()
             .ok_or_else(|| invalid("corner is not live"))?;
         let refused = {
             let lookup = SweptSessionSolvers {
@@ -11888,6 +12174,7 @@ impl SessionObjects<'_> {
                     corner: id,
                     solvers: &lookup,
                     fills: set_back_fills,
+                    earlier,
                 },
             )?
         };
@@ -12145,6 +12432,7 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
         corner: FilletObject,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::session::corner_topology");
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
         };
@@ -12276,6 +12564,7 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
         corner: FilletObject,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::session::corner_vertex_geometry");
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
         };
@@ -12310,6 +12599,7 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
         };
         match self.calc_nx1_corner_vert_geom_rolling(k, id, rolled_end) {
             Err(e) if !e.is_unported_or_cancelled() => {
+                crate::profile::profile_scope!(k, "blend::session::judge_failed_corner");
                 let e = self.join_rail_missing_side_edge(k, id, executive, e)?;
                 let SessionObjects {
                     target,

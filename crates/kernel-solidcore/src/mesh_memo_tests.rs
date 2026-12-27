@@ -347,6 +347,21 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
+/// A rounded plate's plan takes the faces the round left alone from the plate's own plan
+/// (`mesh_cache::FACES`), and is the plan made with nothing kept, to the bit; so is its next size's.
+#[test]
+fn a_rounded_bodys_plan_reuses_the_faces_left_alone_and_is_the_plan_made_afresh() {
+    let body = plate();
+    let t = display_tolerance(body.size());
+    body.mesh_plan(&t).unwrap();
+    for radius in [0.5, 0.6] {
+        let round = crate::fillet(&body, &[Vec3::new(150.0, 200.0, 3.0)], radius).unwrap();
+        let (fresh, _) = solidcore_tess::plan(round.record(), &t, round.size()).unwrap();
+        assert_eq!(format!("{:?}", round.mesh_plan(&t).unwrap()), format!("{:?}", fresh.to_data()));
+        assert!(same_mesh(&round.mesh(&t).unwrap(), &round.mesh_of(&fresh.to_data()).unwrap()));
+    }
+}
+
 /// `Body::mesh_face_centres` reads the triangles of `Body::mesh` at its tolerance, to the bit,
 /// without the display edges' flags: its centres are the area-weighted ones saved piece numbers were
 /// given by, the unflagged triangles kept by record never stand in for a mesh (the next `mesh` is the

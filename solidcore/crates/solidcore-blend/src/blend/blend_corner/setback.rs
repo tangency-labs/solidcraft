@@ -95,7 +95,7 @@ use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
     fill_hole_probe, fill_hole_probe_with_spring_lifts, fill_hole_with_spring_lifts,
     model_end_reversal, model_rounds, past_crossing, same_nurb_form, spring_curve, unequal_radii,
-    Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
+    CornerShape, Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -215,6 +215,9 @@ pub struct SetbackCorner {
     /// certifies (the model's, or its next thousandth, or the growth's), so that the setback
     /// named builds when asked for.
     pub model_named: Option<f64>,
+    /// Not the fork: the planar G1 corner, where its model's fill is certified at the setbacks
+    /// themselves. A corner of the same blend equal to it is certified with it.
+    pub shape: Option<CornerShape>,
     /// Not the fork (solidcore#2343 (d)): beside a curved face, the spring curves the corner
     /// checked against its faces' other edges, one per face, at the setbacks it is built
     /// with (`springs_on_faces`, from the same vertices as the fill);
@@ -244,6 +247,7 @@ impl Default for SetbackCorner {
             least: Vec::new(),
             asked_overlap: None,
             model_named: None,
+            shape: None,
             springs: Vec::new(),
             fill: None,
             open: false,
@@ -1435,6 +1439,8 @@ pub struct SetbackTopologyEnv<'a> {
     pub solvers: &'a dyn BallSolvers,
     /// The executive's set-back fills (`m_vSetBackFills`).
     pub fills: &'a [SetBackFill],
+    /// The blend's corners before this one: one certified certifies those equal to it.
+    pub earlier: &'a [FilletCorner],
 }
 
 impl std::fmt::Debug for SetbackTopologyEnv<'_> {
@@ -1477,7 +1483,9 @@ pub fn make_setback_topology(
         corner: corner_id,
         solvers,
         fills,
+        earlier,
     } = env;
+    crate::profile::profile_scope!(k, "blend::corner::setback_topology");
     let nul = || missing_defect(OP_TOPOLOGY, WHY_PER_EDGE);
     let ring_not_set = || bad_input(OP_TOPOLOGY, CornerInput::RingNotSet, None);
     let all = corner.all_eus.clone().ok_or_else(ring_not_set)?;
@@ -1605,12 +1613,28 @@ pub fn make_setback_topology(
     // here, naming none. Beside a curved
     // face they grow with the real rounds instead (build_setback_fill). A corner left open
     // is not filled: its fill is not certified, nor its setbacks grown (the fork's ef57570).
-    if sb.fill_order == 1
+    let certifies = sb.fill_order == 1
         && !sb.overflows
         && asked_overlap.is_none()
         && !curved
-        && !asked.is_some_and(|a| a.open)
-    {
+        && !asked.is_some_and(|a| a.open);
+    let shape = if certifies {
+        CornerShape::of(&planes.planes, &planes.edges, &sbs, tol)
+    } else {
+        None
+    };
+    // An earlier corner certified at its own setbacks (a scale of 1, whatever the most each may
+    // grow to) certifies one equal to it at them: convexity does not change with the place.
+    let known = shape.as_ref().is_some_and(|shape| {
+        earlier
+            .iter()
+            .filter_map(|c| c.setback.as_ref()?.shape.as_ref())
+            .any(|other| other.same_as(shape))
+    });
+    if known {
+        sb.shape = shape;
+    } else if certifies {
+        crate::profile::profile_scope!(k, "blend::corner::certified_scale");
         let mut most = vec![0.0; n];
         for (i, m) in most.iter_mut().enumerate() {
             *m = if asked.is_some() {
@@ -1678,6 +1702,7 @@ pub fn make_setback_topology(
         for (s, &m) in sbs.iter_mut().zip(&most) {
             *s = smin(scale.scale * *s, m);
         }
+        sb.shape = shape.filter(|_| scale.scale == 1.0);
     }
     if sb.overflows {
         for (s, &r) in sbs.iter_mut().zip(&room) {
@@ -3606,7 +3631,8 @@ fn fill_cylindrical_setback<S: SetbackSolvers>(
 /// (solidcore#2343, the fork's 37c9e1d) a fill refused as uncertified grows its setbacks
 /// with the real rounds (`grow_curved`, placing the setback vertices again through
 /// `solvers`), and one not certified on the material's side of its curved faces is refused.
-/// `fills`: the executive's set-back fills (`GetSetBackFill`).
+/// `fills`: the executive's set-back fills (`GetSetBackFill`). `earlier` (not the fork): the
+/// blend's corners before this one ([`equal_fill_degree`]).
 ///
 /// # Errors
 ///
@@ -3621,7 +3647,9 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     corner: &mut FilletCorner,
     solvers: &mut S,
     fills: &[SetBackFill],
+    earlier: &[FilletCorner],
 ) -> Result<core::result::Result<(), SetbackRefusal>> {
+    crate::profile::profile_scope!(k, "blend::corner::setback_fill");
     let all = corner
         .all_eus
         .clone()
@@ -3801,15 +3829,20 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     } else if model_named.is_some() {
         named_fill(&mut stats)
     } else {
-        fill_hole_counted(
-            k,
-            &planes.planes,
-            &rounds_of(&surfaces, &sides),
-            order,
-            tol,
-            !open,
-            &mut stats,
-        )
+        let rounds = rounds_of(&surfaces, &sides);
+        // the degree an equal corner's fill is certified at, alone; where it gives none, the search
+        let known = equal_fill_degree(corner, earlier).and_then(|degree| {
+            let mut probe = Probe {
+                fill: true,
+                degree: Some(degree),
+                ..Probe::default()
+            };
+            fill_hole_probe(k, &planes.planes, &rounds, tol, &mut probe, &mut stats).ok()
+        });
+        match known {
+            Some(fill) => Ok(fill),
+            None => fill_hole_counted(k, &planes.planes, &rounds, order, tol, !open, &mut stats),
+        }
     };
     // whether the fill that builds is certified convex
     let mut certified = false;
@@ -3920,6 +3953,22 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         open,
         certified,
     )
+}
+
+/// Not the fork: the degree of the certified fill of a corner of `earlier` that `corner` is equal
+/// to ([`CornerShape::same_as`]), each at the setbacks it was certified at, not grown since. `None`
+/// where there is none.
+fn equal_fill_degree(corner: &FilletCorner, earlier: &[FilletCorner]) -> Option<usize> {
+    fn certified(c: &FilletCorner) -> Option<&CornerShape> {
+        let sb = c.setback.as_ref()?;
+        let shape = sb.shape.as_ref()?;
+        (shape.setbacks() == sb.setbacks).then_some(shape)
+    }
+    let own = certified(corner)?;
+    earlier.iter().find_map(|c| {
+        let fill = c.setback.as_ref()?.fill.as_ref()?;
+        certified(c)?.same_as(own).then_some(fill.degree)
+    })
 }
 
 /// Verify the fill and its extracted spring curves before changing the corner.

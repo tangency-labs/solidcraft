@@ -90,14 +90,17 @@ fn cancelled_retry_returns_cancelled_not_original_refusal() {
     // Count watch polls across a full retry so we can cancel mid-retry and during the final step.
     let counter = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit: usize::MAX });
     crate::watch::watching(counter.clone(), || fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect("uncancelled retry builds");
+    // A body of its own for each cancelled run: on one rounded before, the picks are kept and the
+    // watch is asked fewer times than counted, so the last one would never come.
     let total = counter.polls.load(Ordering::Relaxed);
     assert!(total >= 2, "expected watch polls during retry, got {total}");
 
     for limit in [0, total / 2, total - 1] {
         crate::failure::clear();
         let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
-        let err =
-            crate::watch::watching(watch, || fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect_err("cancelled retry must return an error");
+        let body = plate_with_hole_by_a_corner();
+        let made = crate::watch::watching(watch.clone(), || fillet_removing(&body, &picks, r, FilletTurn::Mitre));
+        let Err(err) = made else { panic!("limit={limit} of {total}: a body after {} polls", watch.polls.load(Ordering::Relaxed)) };
         assert!(err.to_string().contains("cancelled"), "limit={limit}: {err}");
         assert!(crate::failure::code_for(&err).is_none(), "limit={limit}: unexpected failure code {:?}", crate::failure::code_for(&err));
     }

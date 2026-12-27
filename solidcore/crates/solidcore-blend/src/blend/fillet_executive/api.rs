@@ -1935,12 +1935,39 @@ mod tests {
         let mut k = Kernel::default();
         let mut body = boxed(&mut k);
         let edge = p1::edges(&body, None).unwrap()[0];
-        let result = variable_radius_fillet(&mut k, &mut body, &[edge], 0.5, 30.0, 1, 1);
-        assert!(matches!(
-            result,
-            Err(ref e) if e.upstream_status() == Some(crate::error::SM_ERR)
-        ));
+        // (the ball at the far end is wider than every side of the 10 x 20 x 30 box)
+        let result = variable_radius_fillet(&mut k, &mut body, &[edge], 0.5, 100.0, 1, 1);
+        assert!(
+            matches!(
+                result,
+                Err(ref e) if e.upstream_status() == Some(crate::error::SM_ERR)
+            ),
+            "{result:?}"
+        );
         crate::topology::integrity::check(&body).unwrap();
         assert_eq!(p1::faces(&body, None).unwrap().len(), 6);
+    }
+
+    /// A radius that grows 1.475 a millimetre, up to one the box just takes: 0.5 to 30 along the 20
+    /// long edge at x = 10, z = 30, whose ball ends touching the bottom's edge. It was refused, the
+    /// centre line's tangent taken from two more sections not leading to the next. Where the round
+    /// leaves the box at x = 0, y = 20 was worked out apart from it: the ball centred at (10 - r, y,
+    /// 30 - r), r = 0.5 + 1.475 y, touches its envelope along the normals (a, b, c) of length one
+    /// with b = 1.475 (a + c - 1), and the point of it there is of the ball at y = 12.5778769.
+    #[test]
+    fn a_radius_growing_faster_than_its_edge_builds_up_to_the_box_s_own_size() {
+        let mut k = Kernel::default();
+        let mut body = boxed(&mut k);
+        let edge = p1::edges(&body, None).unwrap()[0];
+        variable_radius_fillet(&mut k, &mut body, &[edge], 0.5, 30.0, 1, 1).unwrap();
+        crate::topology::integrity::check(&body).unwrap();
+        assert_eq!(p1::faces(&body, None).unwrap().len(), 7);
+        let want = Vec3::new(0.0, 20.0, 25.979_579_458);
+        let off = body
+            .vertices()
+            .iter()
+            .map(|(_, v)| v.point.distance(want))
+            .fold(f64::INFINITY, f64::min);
+        assert!(off < 1e-6, "no vertex at {want:?}: {off:e} off");
     }
 }

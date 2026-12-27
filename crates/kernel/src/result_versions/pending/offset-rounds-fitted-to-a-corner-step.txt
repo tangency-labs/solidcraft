@@ -1,0 +1,1 @@
+offset: rounds made again on an offset body are fitted as finely as a small step at one of their corners needs

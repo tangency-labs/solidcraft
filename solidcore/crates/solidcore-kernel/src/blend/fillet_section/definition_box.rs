@@ -59,7 +59,7 @@ use super::series::{Trunc, VSer, MAX_S, V3};
 use super::station::{
     as_b_spline, gn_solve_station_with, knot, smax, Nurbs, Partials, StationOptions,
 };
-use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells, Tay, TAY};
+use super::tay::{gn_half_angle, gn_invert, gn_target_over, gn_wedge_cos, GnAreaCells, Tay, TAY};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -1197,7 +1197,7 @@ pub(crate) fn equal_area_w(
         Err(e) if e.is_defect() || e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     };
-    let tg = gn_target(&u);
+    let tg = gn_target_over(&u);
     let Some(w0) = gn_w_root(k, cells, guess, tg.at(0)) else {
         return Ok(None);
     };

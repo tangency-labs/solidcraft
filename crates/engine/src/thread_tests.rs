@@ -1876,7 +1876,9 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
     assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().passed());
     // the largest that fits is where the margin's reach r + 1.125 d meets the wall at 6.2:
     // (6.2 - 5.0528) / 1.125 = 1.0197
-    let e = chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
+    let mut s = block();
+    s.model.set_names_sizes(true);
+    let e = chamfer_refused(&mut s, [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
     assert!(e.contains("the largest distance that fits is 1.019 mm"), "{e}");
 }
 

@@ -714,6 +714,8 @@ fn collapse_short_runs(
     let mut grown = vec![0.0_f64; refit.bounds.len()];
     let mut changed = false;
     let mut from = f64::NEG_INFINITY;
+    // (each UV member's surface's bound, read from its net once for all the runs)
+    let mut bounds: Option<Vec<Option<MoveBound>>> = None;
     // (each pass collapses a run or moves past it: at most one pass per knot)
     let passes = curves.first().map_or(0, |(c, _)| c.knots().len());
     for _ in 0..passes {
@@ -723,7 +725,14 @@ fn collapse_short_runs(
         else {
             break;
         };
-        let collapsed = collapse_run(k, members, &curves, run).map(|(next, extra, over)| {
+        let bounds = bounds.get_or_insert_with(|| {
+            let of = |m: &TraceMember<'_>| match m {
+                TraceMember::Space(_) => None,
+                TraceMember::OnSurface(_, s) => surface_bound(k, s),
+            };
+            members.iter().map(of).collect()
+        });
+        let collapsed = collapse_run(members, bounds, &curves, run).map(|(next, extra, over)| {
             // (the extra over earlier collapses meeting these parameters: one ending where
             // this one starts moves nothing there, the joint's point is kept to the bit)
             let mut sum = extra;
@@ -810,10 +819,11 @@ fn short_run(knots: &[f64], min_span: f64, from: f64) -> Option<[f64; 2]> {
 
 /// The family `curves` (one clamped knot vector and degree) with the run `[a, b]` collapsed
 /// into one C0 joint (module docs), and each member's collapse bound (in space; for a UV
-/// member its image's); `None` where it cannot be collapsed or bounded so.
+/// member its image's, by its surface's bound in `bounds`); `None` where it cannot be collapsed
+/// or bounded so.
 fn collapse_run(
-    k: &Kernel,
     members: &[TraceMember<'_>],
+    bounds: &[Option<MoveBound>],
     curves: &[(NlCurve, u64)],
     [a, b]: [f64; 2],
 ) -> Option<(Family, Vec<f64>, [f64; 2])> {
@@ -846,7 +856,7 @@ fn collapse_run(
     let len = b - a;
     let mut out = Vec::new();
     let mut extra = Vec::new();
-    for (m, (c, dim)) in members.iter().zip(curves) {
+    for ((m, surface), (c, dim)) in members.iter().zip(bounds).zip(curves) {
         let r = if insert.is_empty() {
             c.clone()
         } else {
@@ -941,7 +951,7 @@ fn collapse_run(
         let collapsed = NlCurve::new(pts, p, knots).ok()?;
         let bound = match m {
             TraceMember::Space(_) => e,
-            TraceMember::OnSurface(_, s) => {
+            TraceMember::OnSurface(..) => {
                 // the box of the run's and the piece's points: the old curve over [a, far]
                 // lies in their hull, the new one over it in the hull of a part of them
                 let span = rp.get(ja.min(jf)..=jb.max(jf))?;
@@ -951,7 +961,8 @@ fn collapse_run(
                         span.iter().map(f).fold(f64::NEG_INFINITY, f64::max),
                     ]
                 };
-                let (su, sv, jump) = surface_bound(k, s)?
+                let (su, sv, jump) = surface
+                    .as_ref()?
                     .speed_over_across_knots(lo_hi(|q| q.x), lo_hi(|q| q.y))
                     .ok()?;
                 up(up(up(det::hypot(su, sv)) * e) + jump)

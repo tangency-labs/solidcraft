@@ -1529,6 +1529,36 @@ fn knife_edge_chamfers_by_the_ball() {
     }
 }
 
+/// The export of a judged blend takes what its judge exported and mapped, and is the export made
+/// afresh.
+#[test]
+fn a_judged_blends_export_is_the_one_made_afresh() {
+    let block = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let made = crate::Brep::made_core(blend(&block, kind, &[[5.0, 0.0, 0.0]], &[1.0], TOL, &[], &[], Corners::Filled).unwrap());
+        let kept = made.to_native_ordered().unwrap();
+        assert!(crate::Brep::judged(&kept.0).is_some(), "the judge's own form was kept");
+        // (given once: this one is exported and mapped again)
+        assert_eq!(made.to_native_ordered().unwrap(), kept);
+        assert!(crate::Brep::judged(&kept.0).is_none());
+    }
+}
+
+/// A blend that tags its own copy of the body is the blend of a tagged copy, with its history, and
+/// leaves no tag on the body.
+#[test]
+fn a_blend_tagging_its_own_copy_is_the_blend_of_a_tagged_copy() {
+    let block = crate::Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let round = |b: &crate::Brep| b.fillet(&[[5.0, 0.0, 0.0]], TOL, 1.0);
+    let own = block.blending_tagged(0, round).unwrap();
+    let of_tagged = round(&block.tagged(0).unwrap()).unwrap();
+    assert_eq!(own.history().unwrap(), of_tagged.history().unwrap());
+    assert!(own.history().unwrap().edges.iter().any(|e| !e.origins.is_empty()));
+    assert_eq!(own.to_native_ordered().unwrap(), of_tagged.to_native_ordered().unwrap());
+    let untagged = round(&block).unwrap().history().unwrap();
+    assert!(untagged.faces.iter().all(|f| f.origins.is_empty()));
+}
+
 /// PR #37330 / #36057: drafted trays rounded on the chamfer's upper edge chain through
 /// `solidcraft-smlib` (using `judged_as_kept` / `to_native_ordered`), covering the #36057
 /// tray plus all PR #37330 review regressions that built on main (0.69.0 / 0.70.0).

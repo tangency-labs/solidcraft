@@ -244,6 +244,21 @@ impl KnotLines {
         }
     }
 
+    /// [`KnotLines::of_trace`], the B-spline base of a surface of extrusion made where it is
+    /// missing: the lines of a drop at breaks
+    /// ([`Surface::drop_curve_at_breaks`]), whose wall a merge has just copied as an extrusion.
+    ///
+    /// # Errors
+    ///
+    /// As [`KnotLines::of_trace`], and those of making the base.
+    pub(super) fn with_base(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+        if matches!(surface.kind(), SurfaceKind::SurfOfExtrusion(_)) {
+            let base = surface.extrusion_base_with_nurb(k)?;
+            return Self::of_net(None, &base, uv_domain);
+        }
+        Self::of_trace(k, surface, uv_domain)
+    }
+
     /// The lines of the B-spline surface `b` inside `uv_domain`.
     fn of_net(k: Option<&Kernel>, b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
         const OP: &str = "intersect::surface_drop_lib::knot_lines::KnotLines::of_net";

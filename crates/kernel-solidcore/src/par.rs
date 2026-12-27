@@ -15,6 +15,12 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
     std::thread::Builder::new().name(name.to_owned()).stack_size(KERNEL_STACK)
 }
 
+/// `f` with its kernel work kept on this thread ([`solidcore_par::among`]: a share of one core), for
+/// work beside a window that has to stay quick.
+pub fn on_one_core<R>(f: impl FnOnce() -> R) -> R {
+    solidcore_par::among(usize::MAX, f)
+}
+
 /// Run `f` on every item, spread over plain threads (one per core, at most `max_threads`),
 /// each pulling the next item ([`solidcore_par::map`]: the browser build's worker pool where it
 /// has one); on the calling thread where there are no threads. Each call runs under [`crate::guard`] (a panic is that item's loss).
@@ -52,7 +58,7 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
             let traced = solidcraft_smlib::trace::current();
             let watch = crate::watch::current();
             let held_heal = crate::tolerance_heal::held_current();
-            let rigor = crate::rigor::rigor();
+            let rigor = crate::rigor::rigor_to_hand_on();
             pool.install(|| {
                 crate::rigor::with_rigor(rigor, || {
                     crate::tolerance_heal::within_held(held_heal, || {
@@ -82,17 +88,20 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
-    // caller's thread once all items are done.
+    // caller's thread once all items are done. Refusals leave the size out where the caller's do
+    // (`solidcore_ops::blend::unnamed_sizes`).
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
     let traced = solidcraft_smlib::trace::current();
     let watch = crate::watch::current();
     let held_heal = crate::tolerance_heal::held_current();
-    let rigor = crate::rigor::rigor();
+    let rigor = crate::rigor::rigor_to_hand_on();
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
+    let unnamed = solidcore_ops::blend::sizes_are_unnamed();
     let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
+        let _sizes = solidcore_ops::blend::unnamed_sizes(unnamed);
         let (r, w) = crate::rigor::within_retry(retried, || {
             crate::rigor::with_rigor(rigor, || {
                 crate::tolerance_heal::within_held(held_heal, || {
@@ -183,6 +192,19 @@ mod tests {
         for (i, r) in out.iter().enumerate() {
             assert_eq!(*r, (i != 7).then_some(3 * i as u32));
         }
+    }
+
+    #[test]
+    fn map_on_threads_carries_that_sizes_are_unnamed_and_one_core_starts_no_thread() {
+        use solidcore_ops::blend::{sizes_are_unnamed, unnamed_sizes};
+        let caller = std::thread::current().id();
+        for on in [true, false] {
+            let _sizes = unnamed_sizes(on);
+            assert_eq!(map_on_threads(&[1, 2, 3, 4], 4, |_| sizes_are_unnamed()), vec![Some(on); 4]);
+        }
+        assert!(!sizes_are_unnamed(), "the caller's own setting is back");
+        let ran = on_one_core(|| map_on_threads(&[1, 2, 3, 4], 4, |_| std::thread::current().id()));
+        assert!(ran.iter().all(|id| *id == Some(caller)), "{ran:?}");
     }
 
     /// `depth` frames of recursion, each holding 64 KiB on the stack, summing their depths: 80 is

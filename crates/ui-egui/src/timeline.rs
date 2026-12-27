@@ -1138,6 +1138,7 @@ pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
     }
     let feature = app.session.doc.features.iter().find(|f| f.id == id)?;
     let mut tip = feature_status_tip(&feature.name, feature.kind.type_name(), Some(result));
+    say_size_sought(app, id, &mut tip);
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
@@ -1236,6 +1237,34 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     app.session.settle_feature_checks(false);
     if app.session.model.checking_features() {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
+/// Look for the largest size that fits each fillet or chamfer that failed as too large, once the
+/// design has stood still, and put it into that feature's failure
+/// ([`solidcraft_engine::Session::tick_blend_sizes`]). Not while a window looks for its own size, nor
+/// while its OK is computed.
+pub(crate) fn tick_blend_sizes(app: &mut SolveApp, ctx: &egui::Context) {
+    let rest = (!app.preview.sizing() && app.applying.is_none()).then_some(std::time::Duration::from_millis(250));
+    if rest.is_none() {
+        for slot in app.docs.background_mut() {
+            slot.session.tick_blend_sizes(None);
+        }
+    }
+    if app.session.tick_blend_sizes(rest) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Says in `tip` that the largest size that fits failing feature `id` is being looked for.
+pub(crate) fn say_size_sought(app: &SolveApp, id: u64, tip: &mut StatusTip) {
+    if app.session.size_is_sought(id) {
+        let rest = std::mem::take(&mut tip.tail);
+        tip.tail = tr!("ui.blend_finding_size").to_string();
+        if !rest.is_empty() {
+            tip.tail.push('\n');
+            tip.tail.push_str(&rest);
+        }
     }
 }
 
@@ -2137,7 +2166,11 @@ impl history_bar::Contents for BarSteps<'_> {
                 let doc = &app.session.doc;
                 doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
             };
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let tip = || {
+                let mut tip = feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+                say_size_sought(app, *id, &mut tip);
+                tip
+            };
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,

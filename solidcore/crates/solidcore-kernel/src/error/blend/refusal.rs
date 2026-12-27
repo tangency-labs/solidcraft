@@ -14,6 +14,17 @@ use crate::{EntityRef, SolidError};
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum BlendRefusal {
+    /// A chamfer of a distance and an angle on an edge along which its faces' wedge changes,
+    /// where both were not held at every station and one pair of offsets would build it another
+    /// size than asked: a setback more than a tenth shorter or longer.
+    ChamferAngleNotHeld {
+        /// The edge.
+        edge: EdgeId,
+        /// The wedge the one pair of offsets would be measured at, radians.
+        measured: f64,
+        /// A wedge along the edge at which it is another size, radians.
+        there: f64,
+    },
     /// A chamfer's angle to its first face that runs out past the other face instead of
     /// meeting it: the chamfer's line and the other face meet only at an angle less than
     /// pi less the wedge between the faces. Radians, at the wedge the edge's chamfer is
@@ -249,6 +260,7 @@ impl BlendRefusal {
     #[allow(clippy::match_same_arms, reason = "one arm per cause")]
     pub const fn kind(&self) -> ErrorKind {
         match *self {
+            Self::ChamferAngleNotHeld { .. } => ErrorKind::Failed,
             Self::ChamferAngleTooLarge { .. } => ErrorKind::FilletTooLarge,
             Self::ContinuesInto { .. } => ErrorKind::TangentContinuationEnd,
             Self::EdgeNotBlendable { .. } => ErrorKind::InvalidInput,
@@ -278,6 +290,7 @@ impl BlendRefusal {
     #[allow(clippy::match_same_arms, reason = "one arm per cause, sorted by name")]
     pub const fn entity(&self) -> EntityRef {
         match *self {
+            Self::ChamferAngleNotHeld { edge, .. } => EntityRef::Edge(edge),
             Self::ChamferAngleTooLarge { edge, .. } => EntityRef::Edge(edge),
             Self::ContinuesInto { edge, .. } => EntityRef::Edge(edge),
             Self::EdgeNotBlendable { edge, .. } => EntityRef::Edge(edge),

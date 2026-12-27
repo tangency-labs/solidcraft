@@ -65,6 +65,18 @@ impl FilletSession<'_> {
         self.executive.set_classify_only(only);
     }
 
+    /// Not upstream (off by default): the filleting stops with an error once nothing refuses the
+    /// blends as larger than their faces, building nothing ([`Self::judged`]).
+    pub fn set_judge_only(&mut self, only: bool) {
+        self.executive.judge_only = only;
+    }
+
+    /// Not upstream: the filleting stopped so ([`Self::set_judge_only`]).
+    #[must_use]
+    pub fn judged(&self) -> bool {
+        self.executive.judged
+    }
+
     /// `GetOverflowEdges` (the fork's, tangency-labs/smlib `241f7ba`, WR-634): the target
     /// edges whose blends overflow, in solver order, when `do_fillet` stopped with
     /// [`crate::blend::fillet_geom::p1::FilletErrorType::OverflowFirst`]; empty otherwise

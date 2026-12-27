@@ -274,7 +274,7 @@ fn a_cliff_overflows_variable_round_holds_its_law_on_its_touch_circles() {
     // 0.492 (2 -> 11 on #16737's body) to 0.019 (0.061, 0.087, 0.078 for 2 -> 20, 30, 50),
     // and the old leak bound from 8.2e-3 to 3.1e-5 (MEASURED).
     //
-    // `want`'s 1e-12 pin holds for 2 -> 11 and 11 -> 2 (moved 9.0e-14, 2.2e-13). For
+    // `want` moved 9.0e-14 and 2.2e-13 for 2 -> 11 and 11 -> 2 (`pinned`). For
     // 2 -> 20, 30, 50 the volume moved 1.15e-8, 2.71e-8, 1.41e-7 from `want` (rel 2.1e-12,
     // 5.2e-12, 3.0e-11): checked within this body's own old leak bound, live.
     //
@@ -348,8 +348,11 @@ fn a_cliff_overflows_variable_round_holds_its_law_on_its_touch_circles() {
             l.worst_gap_over_tolerance,
             l.worst_fan_over_tolerance
         );
+        // (against the cone's own volume, not digits: `want` was 4e-11 of it off, and with the
+        // stations' tangents in closed form 2 -> 11 gives 5802.443145419751, 5.6e-13 off, and
+        // 11 -> 2 5802.443145422673, 5.6e-14 off)
         if pinned {
-            assert!(rel(v, want) < 1e-12, "{r0} -> {r1}: {v} vs {want}");
+            assert!(rel(v, closed) < 1e-12, "{r0} -> {r1}: {v} vs {closed}");
         }
         // `closed` is the cone's own volume to its print's half ulp (the section's closed form,
         // `cliff_closed_form`; ARGUED to 1.3e-10 by its quadrature's panel agreement, and a

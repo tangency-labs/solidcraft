@@ -2470,7 +2470,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
-        error: r.and_then(|r| r.error.clone()),
+        error: s.failure_text(f.id),
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(|r| r.info_note(&s.doc)),

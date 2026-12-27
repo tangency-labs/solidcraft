@@ -289,6 +289,14 @@ pub fn plan(b: &brep::Brep, t: &crate::MeshTolerance, size: f64) -> Result<(Tess
     plan_at(b, tol, turn, Purpose::Display)
 }
 
+/// [`plan`], with the faces planned lately taken from `memo` and those planned now kept in it: the
+/// same plan to the bit. Every edge is still sampled and every boundary read, which is what tells
+/// a face that changed.
+pub fn plan_reusing(b: &brep::Brep, t: &crate::MeshTolerance, size: f64, memo: &crate::FaceMemo) -> Result<(TessPlan, PlanStats)> {
+    let (tol, turn) = t.rules(size);
+    plan_with_stations(b, tol, turn, Purpose::Display, &[], Some(memo))
+}
+
 /// What the planner reads of a body before it plans any face, in the record's order: each face's
 /// surface (in the evaluator's parameters), target size and boundary loops in (u, v), every
 /// edge's shared nodes, and why each face left out is. [`plan_at`] plans the faces from it.
@@ -329,7 +337,7 @@ pub(crate) fn plan_at(
     turn: Option<size::Turn>,
     purpose: Purpose<'_>,
 ) -> Result<(TessPlan, PlanStats)> {
-    plan_with_stations(b, tol, turn, purpose, &[])
+    plan_with_stations(b, tol, turn, purpose, &[], None)
 }
 
 fn plan_with_stations(
@@ -338,6 +346,7 @@ fn plan_with_stations(
     turn: Option<size::Turn>,
     purpose: Purpose<'_>,
     stations: &[Vec<f64>],
+    memo: Option<&crate::FaceMemo>,
 ) -> Result<(TessPlan, PlanStats)> {
     let faces = &b.faces;
     let Prepared {
@@ -361,7 +370,7 @@ fn plan_with_stations(
         .count();
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
-    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
+    let plan_one = |fi: usize, purpose: Purpose<'_>, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -377,6 +386,19 @@ fn plan_with_stations(
             .iter()
             .find(|(f, _)| *f == fi)
             .map(|(_, why)| why.as_str());
+        let fwd = forward.get(fi).copied().unwrap_or(true);
+        let may_split = may_split && matches!(purpose, Purpose::Display);
+        // A face as it was in a body planned lately takes its plan, but for its number.
+        let memo = memo.filter(|_| refused.is_none() && matches!(purpose, Purpose::Display));
+        let key = memo.map(|memo| (memo, crate::memo::key(&fb.loops, &fb.lines, eval, fb.reach, *size, &rules, fwd, may_split)));
+        if let Some((memo, key)) = &key
+            && let Some(kept) = memo.get(key)
+            && eval.refusal().is_none()
+        {
+            let (fp, stats) = (*kept).clone();
+            let face = u32::try_from(fi).unwrap_or(u32::MAX);
+            return Ok((Planned::Face(FacePlan { face, ..fp }), stats));
+        }
         let result = plan_or_fill_split(
             fi,
             kind(face.parameters()),
@@ -388,7 +410,7 @@ fn plan_with_stations(
             fb.reach,
             refused,
             purpose,
-            may_split && matches!(purpose, Purpose::Display),
+            may_split,
         );
         // A point whose poles the kernel could not tell refuses the face: nothing is taken for
         // its answer. Read before the plan's own error, which may be a later symptom of it.
@@ -402,7 +424,6 @@ fn plan_with_stations(
             (Planned::Face(fp), stats) => (fp, stats),
             split => return Ok(split),
         };
-        let fwd = forward.get(fi).copied().unwrap_or(true);
         let mut fp = FacePlan {
             flip: !fwd,
             triangles: if fwd {
@@ -422,7 +443,11 @@ fn plan_with_stations(
         let (poles, averaged) = crate::pole::plan_poles(fi, eval.kernel(), &fp, fb.reach);
         let mut stats = stats;
         stats.averaged_poles = averaged;
-        Ok((Planned::Face(FacePlan { poles, ..fp }), stats))
+        let fp = FacePlan { poles, ..fp };
+        if let Some((memo, key)) = key {
+            memo.keep(key, &fp, &stats);
+        }
+        Ok((Planned::Face(fp), stats))
     };
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits

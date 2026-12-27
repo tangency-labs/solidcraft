@@ -1814,15 +1814,12 @@ fn split_closed(
     // If the oldRegion was the infiniteRegion,
     // figure out which child is the new InfiniteRegion, if requested.
     if infinite_half != InfiniteHalf::Stays && Some(old_region) == brep.infinite_region() {
-        // (not upstream) the half the caller's outside face use is in
+        // (not upstream) the half the caller's outside face use is in, where it is on the set
+        // of faces that closed: one on another piece of the old shell is still in the old
+        // region, whichever half its piece goes to below
         let known = match infinite_half {
-            InfiniteHalf::Of(outside) => brep
-                .faceuse(outside)
-                .ok()
-                .and_then(|faceuse| faceuse.shell)
-                .and_then(|shell| brep.shell(shell).ok())
-                .and_then(|shell| shell.region)
-                .filter(|region| [old_region, new_region].contains(region)),
+            InfiniteHalf::Of(outside) if replaced.contains(&outside) => Some(new_region),
+            InfiniteHalf::Of(outside) if other.contains(&outside) => Some(old_region),
             _ => None,
         };
         if let Some(region) = known {
@@ -2551,6 +2548,36 @@ pub(crate) fn every_shell_closed(brep: &Brep) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Not upstream: the face uses on the outside of `brep`, where it is one closed solid with
+/// nothing else in it: its infinite region, void, and one other region, not void, between
+/// closed face-use shells. An edit that reshapes the solid (a blend) keeps each of its face
+/// uses on the side it was on, and ids are never reused, so one still in the B-rep names the
+/// outside of the solid the edit's stitch closes ([`crate::heal::stitch::p1::Stitch::outside`]).
+/// Empty for every other B-rep (cavities, several solids, an open shell, a sheet), whose stitch
+/// searches with rays.
+///
+/// # Errors
+///
+/// Those of the region, shell and closure queries.
+pub fn outside_faceuses(brep: &Brep) -> Result<Vec<FaceuseId>> {
+    let regions = super::p1::regions(brep, None)?;
+    let [outer, inner] = regions.as_slice() else {
+        return Ok(Vec::new());
+    };
+    let outer_region = brep.region(*outer)?;
+    let [outside] = outer_region.shells.as_slice() else {
+        return Ok(Vec::new());
+    };
+    if brep.infinite_region() != Some(*outer)
+        || outer_region.is_void() != 1
+        || brep.region(*inner)?.is_void() != 0
+        || !every_shell_closed(brep)?
+    {
+        return Ok(Vec::new());
+    }
+    brep.shell(*outside)?.get_faceuses()
 }
 
 /// For each of `skins` (the region inside a closed skin, its shell on that side, and the one on the

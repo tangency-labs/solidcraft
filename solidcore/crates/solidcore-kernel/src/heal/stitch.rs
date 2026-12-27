@@ -8,6 +8,7 @@
 //! `StitchIntoShell`, `SplitEdgesWithVertices`, the one-list `StitchVertexPairs`).
 
 pub mod bounds;
+mod known_gap;
 pub mod p1;
 pub mod p2;
 

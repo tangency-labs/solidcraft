@@ -1,0 +1,1 @@
+offset: a chamfer by a distance and an angle holds both along the whole edge where the angle between its faces changes; it was built at one offset, narrower or wider than asked

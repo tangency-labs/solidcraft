@@ -461,7 +461,7 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // not upstream: the geometric tests of an edge whose neighbourhood passed them on a
     // body before are skipped ([`crate::geom::check_memo`]); the structural ones run
-    let geo = !crate::geom::check_memo::edge_clean(k, e);
+    let geo = !cx.given.edge(k, e);
 
     // Check all connected Edgeuses (`edge_ends` is computed lazily at most once for the edge
     // and its edgeuses, only if a curve or UV trim can actually read it).
@@ -550,7 +550,7 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // radial ordering of the faceuses round a manifold or spine edge
     if tedge::is_manifold(b, e)? || tedge::is_spine(b, e)? {
-        let geo = geo || !radial_faces_clean(k, b, e)?;
+        let geo = geo || !(cx.given.edge_gaps(e) || radial_faces_clean(k, b, e)?);
         rtn &= radial_order(k, b, cx, e, &vertices, &mut binormals, geo)?;
     }
 
@@ -1270,9 +1270,14 @@ fn uv_trim_checks(
 
 /// Whether edge use `eu`'s geometric tests run: its edge's neighbourhood has not passed
 /// them on a body before ([`crate::geom::check_memo`]).
-fn edgeuse_geometry_due(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<bool> {
+fn edgeuse_geometry_due(
+    k: &Kernel,
+    b: &Brep,
+    given: &super::Settled,
+    eu: EdgeuseId,
+) -> Result<bool> {
     Ok(match b.edgeuse(eu)?.edge {
-        Some(e) => !crate::geom::check_memo::edge_clean(k, e),
+        Some(e) => !given.edge(k, e),
         None => true,
     })
 }
@@ -1299,7 +1304,7 @@ fn edgeuse(
     let need = cx.rep.need(0);
     // not upstream: the geometric tests of a use of an edge whose neighbourhood passed
     // them on a body before are skipped ([`crate::geom::check_memo`])
-    let geo = edgeuse_geometry_due(k, b, eu)?;
+    let geo = edgeuse_geometry_due(k, b, cx.given, eu)?;
 
     // Edgeuse and the objects it attaches to need to share common contexts
     let record = b.edgeuse(eu)?;

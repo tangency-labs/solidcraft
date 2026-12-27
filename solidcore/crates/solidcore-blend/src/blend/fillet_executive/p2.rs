@@ -87,6 +87,7 @@ use crate::error::blend::BlendFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::solution_array::SolutionObject;
+use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Point3;
 use crate::intersect::point_class::ClassObject;
@@ -392,6 +393,32 @@ pub trait FilletParametersAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Object resolution or gap query failures.
     fn parameters_edge_gap(&mut self, k: &Kernel, edge: O) -> Result<f64>;
+    /// The tolerance a blend is approximated to along `edge` of a B-rep of tolerance `brep_tol`:
+    /// [`TOL_FACTOR`] times as finely as the edge is known [B332]:
+    /// how far the edge actually lies from its faces, at least the B-rep's tolerance, and
+    /// never more than the edge's stored tolerance (so no tolerance is widened). Upstream
+    /// took the stored tolerance, an upper bound that rounds compound: each made its new
+    /// edges at 4 times its edge's, and a round of those took 4 times again. An exact edge
+    /// carrying 2.6e-3 on a B-rep of 1e-5 gave the round's edges and vertices about 1e-2,
+    /// past the B-rep's bound on them (1000 times its tolerance), and the full check
+    /// refused the result.
+    ///
+    /// # Errors
+    /// Those of [`Self::parameters_edge_tolerance`] and [`Self::parameters_edge_gap`].
+    fn parameters_approx_tolerance(&mut self, k: &Kernel, edge: O, brep_tol: f64) -> Result<f64> {
+        // the tolerance geometry is fitted at along the edge (not one raised to cover its
+        // edge/face gap)
+        let stored = self.parameters_edge_tolerance(k, edge)?;
+        // An edge stored at the B-rep's tolerance or finer keeps it whatever its gap
+        // measures, so the gap (which evaluates the faces' surfaces, a reopened round's
+        // definition among them) is measured only where it can change the result.
+        let accuracy = if stored <= brep_tol {
+            stored
+        } else {
+            self.parameters_edge_gap(k, edge)?.max(brep_tol).min(stored)
+        };
+        Ok(TOL_FACTOR * accuracy)
+    }
     /// Construct and retain the concrete solver selected by its native spec.
     ///
     /// # Errors
@@ -533,7 +560,159 @@ pub struct FilletParameters<'a, O> {
 
 /// `SetFilletParameters`' factor from how accurately an edge is known to its solver's
 /// approximation tolerance (`TOL_FACTOR`, "works well in practice").
-const TOL_FACTOR: f64 = 4.0;
+pub(crate) const TOL_FACTOR: f64 = 4.0;
+
+/// The share of the check's limit on a tolerance ([`LARGE_SMALL_SIZE_RATIO`] times the B-rep's)
+/// a blend is held to ([`with_tolerances_in_check`]): half, as attaching a trim raises its edge to
+/// twice the trim's distance.
+const SHARE_OF_LIMIT: f64 = 0.5;
+
+thread_local! {
+    static PAST_CHECK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static IN_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STOP_PAST: std::cell::Cell<StopPast> = const { std::cell::Cell::new(StopPast::No) };
+    static LOWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHAMFERS_FINER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHAMFERS_AS_STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Not upstream: how many chamfers this thread has approximated finer than upstream though the
+/// check takes upstream's tolerance (a count that only grows; [`chamfer_fit_in_check`]).
+#[must_use]
+pub fn chamfers_made_finer() -> u64 {
+    CHAMFERS_FINER.with(std::cell::Cell::get)
+}
+
+/// Not upstream: `f` with this thread's chamfers approximated to upstream's tolerance wherever the
+/// check takes it ([`chamfer_fit_in_check`]).
+pub fn with_chamfers_as_stored<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHAMFERS_AS_STORED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CHAMFERS_AS_STORED.with(|c| c.replace(true)));
+    f()
+}
+
+/// Not upstream: which of two tolerances a chamfer is approximated to on a B-rep of tolerance
+/// `brep_tol`: `finer`, a round's, or under [`with_chamfers_as_stored`] upstream's `stored` where
+/// `factor` times that is one the check takes. A chamfer made finer where it need not be is counted
+/// ([`chamfers_made_finer`]).
+pub(crate) fn chamfer_fit_in_check(stored: f64, finer: f64, factor: f64, brep_tol: f64) -> f64 {
+    if !(finer < stored && stored * factor < LARGE_SMALL_SIZE_RATIO * brep_tol) {
+        return finer;
+    }
+    if CHAMFERS_AS_STORED.with(std::cell::Cell::get) {
+        return stored;
+    }
+    CHAMFERS_FINER.with(|n| n.set(n.get().wrapping_add(1)));
+    finer
+}
+
+/// What a tolerance the check refuses does to the session that meets it ([`stopping_past_check`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopPast {
+    /// Nothing: it is counted.
+    No,
+    /// It stops the session.
+    Asked,
+    /// It did.
+    Stopped,
+}
+
+/// Not upstream: `f`, the preparation of a session, stopped ([`SolidError::Cancelled`]) at the first
+/// blend that would be approximated to a tolerance the check refuses and could be held inside it
+/// ([`with_tolerances_in_check`]), where `stop` asks for it; and whether it was.
+pub fn stopping_past_check<T>(stop: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(StopPast);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOP_PAST.with(|c| c.set(self.0));
+        }
+    }
+    let asked = if stop { StopPast::Asked } else { StopPast::No };
+    let _restore = Restore(STOP_PAST.with(|c| c.replace(asked)));
+    let made = f();
+    let stopped = STOP_PAST.with(std::cell::Cell::get) == StopPast::Stopped;
+    (made, stopped)
+}
+
+/// Whether such a tolerance stops the session under way ([`stopping_past_check`]).
+pub(crate) fn stops_past_check() -> bool {
+    STOP_PAST.with(std::cell::Cell::get) == StopPast::Asked
+}
+
+/// Stops the session under way at the blend [`tolerance_in_check`] is asked for with the same values,
+/// where that is asked ([`stopping_past_check`]).
+///
+/// # Errors
+/// [`SolidError::Cancelled`] where it stops.
+pub(crate) fn stop_past_check(fit: f64, factor: f64, brep_tol: f64) -> Result<()> {
+    if !stops_past_check() || held_in_check(fit, factor, brep_tol).is_none() {
+        return Ok(());
+    }
+    STOP_PAST.with(|c| c.set(StopPast::Stopped));
+    Err(SolidError::Cancelled { operation: OP })
+}
+
+/// Not upstream: how often on this thread a session made its blends' tolerances finer after it set
+/// them (a count that only grows): such a session's faces need not carry the one it set.
+#[must_use]
+pub fn tolerances_lowered() -> u64 {
+    LOWERED.with(std::cell::Cell::get)
+}
+
+/// Counts one more ([`tolerances_lowered`]).
+pub(crate) fn note_tolerances_lowered() {
+    LOWERED.with(|n| n.set(n.get().wrapping_add(1)));
+}
+
+/// Not upstream: how many blends of an edge this thread has approximated to a tolerance the check
+/// refuses (a count that only grows). Their faces and edges carry it ([`tolerance_in_check`]).
+#[must_use]
+pub fn tolerances_past_check() -> u64 {
+    PAST_CHECK.with(std::cell::Cell::get)
+}
+
+/// Not upstream: `f` with this thread's blends approximated within what the check takes
+/// ([`tolerance_in_check`]).
+pub fn with_tolerances_in_check<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_CHECK.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_CHECK.with(|c| c.replace(true)));
+    f()
+}
+
+/// Not upstream: the tolerance a blend is approximated to, `factor` times `fit`
+/// ([`FilletParametersAccess::parameters_approx_tolerance`]) on a B-rep of tolerance `brep_tol`.
+/// The new faces and edges carry it, and the check refuses one of [`LARGE_SMALL_SIZE_RATIO`] times
+/// the B-rep's: an edge known to a 250th of that is blended past it. Such a blend is counted
+/// ([`tolerances_past_check`]), and under [`with_tolerances_in_check`] it is approximated to
+/// [`SHARE_OF_LIMIT`] of the limit, never finer than the edge is known.
+pub(crate) fn tolerance_in_check(fit: f64, factor: f64, brep_tol: f64) -> f64 {
+    match held_in_check(fit, factor, brep_tol) {
+        None => fit * factor,
+        Some(held) if IN_CHECK.with(std::cell::Cell::get) => held,
+        Some(_) => {
+            PAST_CHECK.with(|n| n.set(n.get().wrapping_add(1)));
+            fit * factor
+        }
+    }
+}
+
+/// The tolerance [`tolerance_in_check`] holds a blend to where `factor` times `fit` is one the check
+/// refuses; `None` where it takes that one, or no held one is inside the limit.
+fn held_in_check(fit: f64, factor: f64, brep_tol: f64) -> Option<f64> {
+    let (tol, limit) = (fit * factor, LARGE_SMALL_SIZE_RATIO * brep_tol);
+    let held = (SHARE_OF_LIMIT * limit).max(fit / TOL_FACTOR);
+    (tol.is_finite() && tol >= limit && held < limit).then_some(held)
+}
 
 /// Whether one list entry serves all `n` edges (`TRUE`), one serves each (`FALSE`),
 /// or neither (`UNSURE`, here `None`).
@@ -819,30 +998,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     .ok_or_else(|| first("radius list too short"))?;
             }
 
-            // The round is approximated TOL_FACTOR times as finely as its edge is known [B332]:
-            // how far the edge actually lies from its faces, at least the B-rep's tolerance, and
-            // never more than the edge's stored tolerance (so no tolerance is widened). Upstream
-            // took the stored tolerance, an upper bound that rounds compound: each made its new
-            // edges at 4 times its edge's, and a round of those took 4 times again. An exact edge
-            // carrying 2.6e-3 on a B-rep of 1e-5 gave the round's edges and vertices about 1e-2,
-            // past the B-rep's bound on them (1000 times its tolerance), and the full check
-            // refused the result.
-            // the tolerance geometry is fitted at along the edge (not one raised to cover its
-            // edge/face gap)
-            let stored = access.parameters_edge_tolerance(k, edge)?;
             let brep_tol = access.parameters_tolerance(k, brep, false)?;
-            // An edge stored at the B-rep's tolerance or finer keeps it whatever its gap
-            // measures, so the gap (which evaluates the faces' surfaces, a reopened round's
-            // definition among them) is measured only where it can change the result.
-            let accuracy = if stored <= brep_tol {
-                stored
-            } else {
-                access
-                    .parameters_edge_gap(k, edge)?
-                    .max(brep_tol)
-                    .min(stored)
-            };
-            let approx_tol = TOL_FACTOR * accuracy * self.tolerance_factor;
+            let fit = access.parameters_approx_tolerance(k, edge, brep_tol)?;
+            stop_past_check(fit, self.tolerance_factor, brep_tol)?;
+            let approx_tol = tolerance_in_check(fit, self.tolerance_factor, brep_tol);
 
             let spec = match radius_type {
                 FilletSolverType::ConstRadius => {
@@ -2244,6 +2403,63 @@ impl DirectTemporaryRadiusChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chamfer made finer than upstream's is counted, and made as upstream only where asked and
+    /// where the check (limit 5e-4 on a B-rep of 5e-7) takes that tolerance.
+    #[test]
+    fn a_chamfer_goes_back_to_the_stored_fit_only_inside_the_check() {
+        let brep = 5e-7;
+        let counted = chamfers_made_finer();
+        assert_eq!(chamfer_fit_in_check(4e-4, 4e-6, 1.0, brep), 4e-6);
+        assert_eq!(chamfers_made_finer(), counted + 1);
+        // past the limit, by itself or in the looser try, or no finer: never the stored one
+        assert_eq!(chamfer_fit_in_check(6e-4, 4e-6, 1.0, brep), 4e-6);
+        assert_eq!(chamfer_fit_in_check(4e-4, 4e-6, 4.0, brep), 4e-6);
+        assert_eq!(chamfer_fit_in_check(4e-4, 4e-4, 1.0, brep), 4e-4);
+        assert_eq!(chamfers_made_finer(), counted + 1);
+        with_chamfers_as_stored(|| {
+            assert_eq!(chamfer_fit_in_check(4e-4, 4e-6, 1.0, brep), 4e-4);
+            assert_eq!(chamfer_fit_in_check(6e-4, 4e-6, 1.0, brep), 4e-6);
+            assert_eq!(chamfer_fit_in_check(4e-4, 4e-6, 4.0, brep), 4e-6);
+        });
+        assert_eq!(chamfer_fit_in_check(4e-4, 4e-6, 1.0, brep), 4e-6);
+    }
+
+    /// A blend's tolerance is held inside the check's limit (5e-5 on a B-rep of 5e-8) only where
+    /// asked and only where it would pass it; else it is what it was, and one past it is counted.
+    #[test]
+    fn a_tolerance_the_check_refuses_is_counted_and_held_only_where_asked() {
+        let brep = 5e-8;
+        let counted = tolerances_past_check();
+        // an edge known to 1e-5: 4e-5 passes, the looser try's 1.6e-4 does not
+        assert_eq!(tolerance_in_check(4e-5, 1.0, brep), 4e-5);
+        assert_eq!(tolerances_past_check(), counted);
+        assert_eq!(tolerance_in_check(4e-5, 4.0, brep), 4e-5 * 4.0);
+        assert_eq!(tolerances_past_check(), counted + 1);
+        with_tolerances_in_check(|| {
+            assert_eq!(tolerance_in_check(4e-5, 1.0, brep), 4e-5);
+            assert_eq!(
+                tolerance_in_check(4.0 * 2.2e-5, 1.0, brep),
+                0.5 * (1000.0 * brep)
+            );
+            // never finer than the edge is known, and not where that is past the limit itself
+            assert_eq!(tolerance_in_check(4.0 * 3e-5, 1.0, brep), 4.0 * 3e-5 / 4.0);
+            assert_eq!(tolerance_in_check(4.0 * 6e-5, 1.0, brep), 4.0 * 6e-5);
+        });
+        assert_eq!(tolerances_past_check(), counted + 1);
+        // outside it as before
+        assert_eq!(tolerance_in_check(4.0 * 2.2e-5, 1.0, brep), 4.0 * 2.2e-5);
+        // it stops a session only where that is asked, and only where it could be held
+        let stops = |ask: bool, fit: f64| {
+            let (made, stopped) = stopping_past_check(ask, || stop_past_check(fit, 1.0, brep));
+            assert_eq!(made.is_err(), stopped);
+            stopped
+        };
+        assert!(stops(true, 4.0 * 2.2e-5));
+        assert!(!stops(false, 4.0 * 2.2e-5));
+        assert!(!stops(true, 4e-5) && !stops(true, 1.0));
+        assert!(stop_past_check(4.0 * 2.2e-5, 1.0, brep).is_ok());
+    }
 
     /// #13790: `SetFilletParameters` refuses a G^n section of an order outside 2 to 4 with
     /// a typed blend failure that keeps the `SM_ERR_INVALID_INPUT` status of the bare

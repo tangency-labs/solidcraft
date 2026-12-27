@@ -6675,6 +6675,7 @@ impl SolveApp {
         timeline::tick_last_edited(self);
         timeline::tick_kept_bodies(self);
         timeline::tick_feature_checks(self, ctx);
+        timeline::tick_blend_sizes(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
         context_menu::refresh_extract_trial(self, ctx);

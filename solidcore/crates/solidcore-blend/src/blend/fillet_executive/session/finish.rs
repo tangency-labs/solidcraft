@@ -187,6 +187,10 @@ pub(crate) struct OpenInput {
     /// The target's faces before filleting, sorted. Ids are never reused, so a face of
     /// the result that is not here was made by the fillet.
     faces: Vec<crate::topology::FaceId>,
+    /// The target's face uses on its outside before filleting, where it is one closed solid
+    /// ([`crate::topology::brep::p6::outside_faceuses`]): one the fillet left names the outside
+    /// of the result, which the stitch then need not find with rays.
+    outside: Vec<crate::topology::FaceuseId>,
     /// The orientation's failure, when an open result was kept in its place: the
     /// finished body must pass the level-2 check ([`OpenInput::check_kept`]).
     kept: Option<SolidError>,
@@ -373,8 +377,27 @@ impl OpenInput {
             boundary: pieces.into_iter().map(|(_, piece)| piece).collect(),
             edges,
             faces,
+            outside: crate::topology::brep::p6::outside_faceuses(target)?,
             kept: None,
         })
+    }
+
+    /// Whether the input was one closed solid and `result` has an open edge: no solid then, and
+    /// the cleanup after the stitch cannot make it one. That takes out only edges with four edge
+    /// uses (an open edge has two) and joins two edges at a vertex (two open ones into one).
+    ///
+    /// # Errors
+    /// Lookup failures.
+    fn left_open(&self, result: &Brep) -> Result<bool> {
+        if self.outside.is_empty() {
+            return Ok(false);
+        }
+        for edge in p1::edges(result, None)? {
+            if crate::topology::edgeuse::p1::edge_is_lamina(result, edge)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// WR-661: a body kept open in place of the orientation's failure must pass the
@@ -514,7 +537,7 @@ impl FinishAccess<'_, '_> {
             ..
         } = &mut *self.0;
         k.work_counters.add_target_record_seeding();
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records_since(notification_records, target, &key_of);
         crate::geom::context::Context::with_notification_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: notification_records,
@@ -583,6 +606,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         tolerance: f64,
         settings: StitchSettings,
     ) -> Result<StitchAttempt> {
+        crate::profile::profile_scope!(k, "blend::finish::stitch");
         Self::require_target(brep)?;
         let serial = self.0.target_serial;
         let key_of = |entity| p3::topology_ref(serial, entity);
@@ -606,6 +630,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             target,
             notification_records,
             attributes,
+            open_input,
             ..
         } = &mut *self.0;
         if k.context.issued_brep_serial(target.notify_identity_slot()) != Some(serial) {
@@ -615,7 +640,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let result = crate::geom::context::Context::with_notification_context(k, |k, context| {
             k.work_counters.add_target_record_seeding();
-            p3::seed_records(notification_records, target, &key_of);
+            p3::seed_records_since(notification_records, target, &key_of);
             let mut env = crate::topology::edge::NotifyEnv {
                 records: notification_records,
                 attributes,
@@ -637,6 +662,11 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 settings.validate_result,
             );
             stitch.query_identity = Some(identity);
+            stitch.outside = open_input
+                .outside
+                .iter()
+                .copied()
+                .find(|&faceuse| target.faceuse(faceuse).is_ok());
             stitch.edits = Some(&mut edits);
             stitch.ignore_problems = settings.ignore_problems;
             stitch.fast_edge_compare = settings.fast_edge_compare;
@@ -694,6 +724,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         k: &mut Kernel,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::finish::remove_topo_edges");
         let edges = executive
             .topo_edges
             .iter()
@@ -718,6 +749,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         executive: &mut FilletExecutive<FilletObject>,
         check_all_edges: bool,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::finish::boolean_post_process");
         let mut relations = crate::boolean::merge::p1::CleanupRelations::default();
         for edge in executive.intersection_edges.iter().flatten() {
             relations.edges.push(target_edge(*edge)?);
@@ -785,16 +817,20 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
         let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
+        let left_open = self.0.open_input.left_open(self.0.target)?;
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
-            crate::boolean::merge::p1::boolean_post_process_with_notifications(
-                k,
-                target,
-                &relations,
-                check_all_edges,
-                Some(&mut *env),
-            )?;
+            // (not upstream) merging faces is wasted on a body that is refused for its open edges
+            if !left_open {
+                crate::boolean::merge::p1::boolean_post_process_with_notifications(
+                    k,
+                    target,
+                    &relations,
+                    check_all_edges,
+                    Some(&mut *env),
+                )?;
+            }
             // As the boolean's merge places its own after its cleanup (#3090): a vertex the
             // fillet made on a target edge stands on that edge's curve, which may lie up to the
             // edge's tolerance off one of its faces, past the B-rep's intersection tolerance that
@@ -867,7 +903,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             ..
         } = &mut *self.0;
         k.work_counters.add_target_record_seeding();
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records_since(notification_records, target, &key_of);
         crate::geom::context::Context::with_notification_context(k, |_, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: notification_records,
@@ -884,6 +920,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
     /// a walk a face made a large part's fillet spend most of its time here. Each face
     /// still gets its own notification context, as before.
     fn finish_pre_edit_faces(&mut self, k: &mut Kernel, brep: FilletObject) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::finish::pre_edit_faces");
         Self::require_target(brep)?;
         let serial = self.0.target_serial;
         let key_of = |entity| p3::topology_ref(serial, entity);
@@ -895,7 +932,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         } = &mut *self.0;
         let faces = p1::faces(target, None)?;
         k.work_counters.add_target_record_seeding();
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records_since(notification_records, target, &key_of);
         for id in faces {
             let this = key_of(EntityRef::Face(id));
             // SmTypes.h:659: SM_NO_GET_BREP(face) expands to a null object.
@@ -929,6 +966,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         maybe_not_solid: &mut bool,
         just_unify: bool,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::finish::orient");
         Self::require_target(brep)?;
         let serial = self.0.target_serial;
         let key_of = |entity| p3::topology_ref(serial, entity);
@@ -939,7 +977,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             ..
         } = &mut *self.0;
         k.work_counters.add_target_record_seeding();
-        p3::seed_records(notification_records, target, &key_of);
+        p3::seed_records_since(notification_records, target, &key_of);
         let oriented =
             crate::geom::context::Context::with_notification_context(k, |k, context| {
                 let mut env = crate::topology::edge::NotifyEnv {
@@ -1635,6 +1673,7 @@ impl FilletSession<'_> {
     /// The post-merge tail on the live bodies, then the destruction of the temporary
     /// tags (upstream `SmObjsDelete`, on every result).
     fn finish_merge(&mut self, k: &mut Kernel) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::session::finish_merge");
         let handles = self
             .objects
             .merge_attributes
@@ -1749,9 +1788,13 @@ mod open_input_tests {
         let mut b = a_box(&mut k);
         let input = OpenInput::capture(&b).unwrap();
         assert!(input.boundary.is_empty());
+        assert!(!input.left_open(&b).unwrap());
         let face = p1::faces(&b, None).unwrap()[0];
         open(&mut k, &mut b, face);
         assert!(!input.keeps_open_result(&mut k, &mut b).unwrap());
+        // refused whatever the cleanup does, so that is skipped; a sheet's result has it
+        assert!(input.left_open(&b).unwrap());
+        assert!(!OpenInput::capture(&b).unwrap().left_open(&b).unwrap());
     }
 
     /// An open input whose result keeps its boundary and passes the level-2 check is kept;

@@ -41,7 +41,10 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use solidcore_kernel::{count_apart, work_out_beside, works_alone, Beside};
 
 use crate::blend::fillet_exact::{ball_zone_state, CollapsedBallZone};
 use crate::blend::fillet_executive::session::SolverObject;
@@ -53,8 +56,10 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+use crate::intersect::topology_solver::p2::face_box_holds_surface;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
@@ -65,7 +70,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep, EdgeId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
 
@@ -120,6 +125,11 @@ const RESOLUTION: f64 = 1.0 / (1u64 << (BISECTIONS + 4)) as f64;
 /// Not the fork's: how closely (relative) the two sections of a regular solver's margin search
 /// agree once that search has found the margin's least to its rounding.
 const MARGIN_SETTLED: f64 = 1.0e-10;
+
+/// Not the fork's: the golden-section steps after which the search for a limit's least may stop,
+/// once its two sections agree to [`MARGIN_SETTLED`]. The stretch left is a millionth of the one
+/// searched (0.618^28), and a limit is flat at its least, so that is within the square of it.
+const REFINE_SETTLED_STEPS: usize = 28;
 
 /// Not the fork's: the sections the stretch about the failing section is tried at, a ball of
 /// the least limit less [`LIMIT_SLACK`], before its golden-section search.
@@ -989,7 +999,7 @@ pub(crate) fn ball_section_from(
 }
 
 /// [`ball_section_at`] (`seeded`: from the edge's point dropped on each face first) or
-/// [`ball_section_from`] (from `guess` alone). `seeds`: the drops of one scan of this solver's
+/// [`ball_section_from`] (from `guess` alone). `seeds`: the drops of one check of this solver's
 /// edge ([`Seeds`]), found once for each edge point and pair of domains.
 #[allow(clippy::too_many_arguments)]
 fn ball_section_solved(
@@ -1005,6 +1015,45 @@ fn ball_section_solved(
 ) -> Result<Option<TsectPnt>> {
     k.work_counters.add_ball_section();
     let ops = ops_of(solver);
+    let (bases, domains) = bases_and_domains(k, &mut *ops)?;
+    let pv = edge_curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
+        return Ok(None);
+    };
+    if !(tangent.length() > EFF_ZERO) {
+        return Ok(None);
+    }
+    let normal = tangent.unitize()?;
+    let feet = if seeded {
+        // the contacts of a section beside this one, or of another radius here, lie near the
+        // feet; where the domain runs on past a seam a foot has two parameters, and the drop picks
+        let near = guess
+            .filter(|_| seam == SeamDomain::Wrapped)
+            .map(|g| [g.uv_pos(SrfIndex::First), g.uv_pos(SrfIndex::Second)]);
+        edge_feet(k, target, &mut *ops, &bases, &domains, point, near, seeds)?
+    } else {
+        None
+    };
+    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
+    // base across its seam, as a contact just past the seam lies on the same surface, where the
+    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
+    // the solves did
+    let saved = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = seam;
+    let solved = solve_section(ops, k, target, (point, normal), &domains, feet, guess);
+    ops.solver_mut().seam_domain = saved;
+    solved
+}
+
+/// The solver's two base surfaces and the domains the trace solves on: the natural ones, extended
+/// as for the trace.
+///
+/// # Errors
+/// A missing offset surface ([`SolverFailure::OffsetSurfaceMissing`]); those of the domains.
+fn bases_and_domains(
+    k: &Kernel,
+    ops: &mut dyn FilletSolverOps,
+) -> Result<([Surface; 2], [Extent2d; 2])> {
     let bases: [Surface; 2] = {
         let s0 = ops
             .solver()
@@ -1019,7 +1068,6 @@ fn ball_section_solved(
             s1.surface.base_surface().clone(),
         ]
     };
-    // the domains the trace solves on: the natural ones, extended as for the trace
     let mut domains: [Extent2d; 2] = [
         bases[0].natural_uv_domain_with_nurb(k)?,
         bases[1].natural_uv_domain_with_nurb(k)?,
@@ -1027,66 +1075,20 @@ fn ball_section_solved(
     for (base, domain) in bases.iter().zip(domains.iter_mut()) {
         ops.setup_offset_extension(k, base, domain)?;
     }
-    let pv = edge_curve.evaluate(k, t, 1, true, false)?;
-    let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
-        return Ok(None);
-    };
-    if !(tangent.length() > EFF_ZERO) {
-        return Ok(None);
-    }
-    let normal = tangent.unitize()?;
-    let mut guesses = [Point2::UNDEF; 2];
-    let mut dropped = seeded;
-    if seeded {
-        let key = seeds.map(|_| Seeds::key(point, &domains));
-        if let Some((kept, kept_dropped)) = seeds.zip(key).and_then(|(memo, key)| memo.get(&key)) {
-            guesses = kept;
-            dropped = kept_dropped;
-        } else {
-            seed_guesses(
-                k,
-                target,
-                &mut *ops,
-                &bases,
-                &domains,
-                point,
-                &mut guesses,
-                &mut dropped,
-            )?;
-            if let Some((memo, key)) = seeds.zip(key) {
-                memo.keep(key, guesses, dropped);
-            }
-        }
-    }
-    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
-    // base across its seam, as a contact just past the seam lies on the same surface, where the
-    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
-    // the solves did
-    let saved = ops.solver().seam_domain;
-    ops.solver_mut().seam_domain = seam;
-    let solved = solve_section(
-        ops,
-        k,
-        target,
-        (point, normal),
-        &domains,
-        dropped.then_some(guesses),
-        guess,
-    );
-    ops.solver_mut().seam_domain = saved;
-    solved
+    Ok((bases, domains))
 }
 
-/// The seeds of one scan of a solver's edge ([`ball_is_regular_scan`]): [`seed_guesses`]'s
-/// answer for each edge point and pair of domains it was asked for. The scan asks again at one
-/// point for each radius it tries there (a limit's bisection: some 40 radii), and the answer
-/// does not depend on the radius: the edge's point and the faces' base surfaces are the
-/// solver's own whatever its ball's radius, and the domains the drops run on, which may, are
-/// part of the key. A drop on a free-form face is a global solve, most of such a scan's time
-/// (`every-fillet-after-fillet-curvature-front-then-side-r3`: 95% of its seeds asked again).
-/// Kept only for the scan: its solver, target and edge stay the same throughout.
+/// The seeds of one check of a solver's edge ([`ball_is_regular`]): [`dropped_feet`]'s answer for
+/// each edge point and pair of domains it was asked for. The scan asks again at one point for
+/// each radius it tries there (a limit's bisection: some 40 radii) and the dip pass at the scan's
+/// own points, and the answer does not depend on the radius: the edge's point and the faces' base
+/// surfaces are the solver's own whatever its ball's radius, and the domains the drops run on,
+/// which may, are part of the key. A drop on a free-form face is a global solve, most of such a
+/// scan's time (`every-fillet-after-fillet-curvature-front-then-side-r3`: 95% of its seeds asked
+/// again). Kept only for the check: its solver, target and edge stay the same throughout.
+/// Ordered, so that [`Seeds::nearest`] gives the same answer in every run.
 #[derive(Default)]
-struct Seeds(RefCell<HashMap<SeedKey, ([Point2; 2], bool)>>);
+struct Seeds(RefCell<BTreeMap<SeedKey, Option<[Point2; 2]>>>);
 
 /// [`Seeds`]' key: the bits of the edge point and of the two domains.
 type SeedKey = [u64; 11];
@@ -1110,46 +1112,83 @@ impl Seeds {
         ]
     }
 
-    fn get(&self, key: &SeedKey) -> Option<([Point2; 2], bool)> {
-        self.0.borrow().get(key).copied()
+    fn keep(&self, key: SeedKey, feet: Option<[Point2; 2]>) {
+        self.0.borrow_mut().insert(key, feet);
     }
 
-    fn keep(&self, key: SeedKey, guesses: [Point2; 2], dropped: bool) {
-        self.0.borrow_mut().insert(key, (guesses, dropped));
+    /// The feet kept for the edge point nearest `point`.
+    fn nearest(&self, point: Point3) -> Option<[Point2; 2]> {
+        self.0
+            .borrow()
+            .iter()
+            .filter_map(|(key, feet)| {
+                let [x, y, z, ..] = *key;
+                let at = Point3::new(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+                feet.map(|feet| (point.distance(at), feet))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, feet)| feet)
     }
 }
 
-/// [`ball_section_at`]'s guesses: where a ball of radius 0 touches each face, dropped on its
-/// base; `dropped` false where a drop fails.
+/// [`dropped_feet`] at the edge's `point`, kept in `seeds` where given; the drops start near the
+/// feet kept for the nearest edge point, else at `near`.
 ///
 /// # Errors
-/// Those of the seeds and the drops.
+/// Those of [`dropped_feet`].
 #[allow(clippy::too_many_arguments)]
-fn seed_guesses(
+fn edge_feet(
     k: &Kernel,
     target: &mut Brep,
     ops: &mut dyn FilletSolverOps,
     bases: &[Surface; 2],
     domains: &[Extent2d; 2],
     point: Point3,
-    guesses: &mut [Point2; 2],
-    dropped: &mut bool,
-) -> Result<()> {
+    near: Option<[Point2; 2]>,
+    seeds: Option<&Seeds>,
+) -> Result<Option<[Point2; 2]>> {
+    let Some(seeds) = seeds else {
+        return dropped_feet(k, target, ops, bases, domains, point, near);
+    };
+    let key = Seeds::key(point, domains);
+    let kept = seeds.0.borrow().get(&key).copied();
+    if let Some(kept) = kept {
+        return Ok(kept);
+    }
+    let near = seeds.nearest(point).or(near);
+    let feet = dropped_feet(k, target, ops, bases, domains, point, near)?;
+    seeds.keep(key, feet);
+    Ok(feet)
+}
+
+/// [`ball_section_at`]'s guesses: where a ball of radius 0 touches each face, dropped on its
+/// base; `None` where a drop fails. `near`: about where the feet are ([`foot_near`]).
+///
+/// # Errors
+/// Those of the seeds and the drops.
+fn dropped_feet(
+    k: &Kernel,
+    target: &mut Brep,
+    ops: &mut dyn FilletSolverOps,
+    bases: &[Surface; 2],
+    domains: &[Extent2d; 2],
+    point: Point3,
+    near: Option<[Point2; 2]>,
+) -> Result<Option<[Point2; 2]>> {
     // where a ball of radius 0 touches each face: the edge's point, or for a rail rolled over a
     // smooth far edge of its face (`fillet_tangent_rollover`) that edge's point nearest it, on
     // the face beyond
     let seeds =
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
-    for (rail, (((base, domain), g), seed)) in bases
+    let tol = ops.solver().approx_tol_3d;
+    let mut feet = [Point2::UNDEF; 2];
+    for (rail, (((base, domain), foot), seed)) in bases
         .iter()
         .zip(domains)
-        .zip(guesses.iter_mut())
+        .zip(feet.iter_mut())
         .zip(seeds)
         .enumerate()
     {
-        if !*dropped {
-            break;
-        }
         let fan = ops
             .solver()
             .rolled_edges
@@ -1160,8 +1199,17 @@ fn seed_guesses(
         if let Some(guess) =
             crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, fan, seed.point)?
         {
-            *g = guess;
+            *foot = guess;
             continue;
+        }
+        let near = near
+            .and_then(|near| near.get(rail).copied())
+            .filter(|_| seed.seam_side.is_none());
+        if let Some(near) = near {
+            if let Some(found) = foot_near(k, base, seed.point, near, tol)? {
+                *foot = found;
+                continue;
+            }
         }
         let drop = base.drop_point::<NoObject>(
             k,
@@ -1172,14 +1220,52 @@ fn seed_guesses(
                 ..DropPointOptions::default()
             },
         )?;
-        *dropped = drop.success;
-        *g = drop.result_uv;
+        if !drop.success {
+            return Ok(None);
+        }
+        *foot = drop.result_uv;
     }
-    Ok(())
+    Ok(Some(feet))
+}
+
+/// The foot of `point` on the face's surface `base` by a local solve from `near`, a place on it
+/// near by, in place of a drop's search of the whole surface. Taken only where the foot lies on
+/// the point, within `tol` (what a section is solved to): no other foot is nearer by more than
+/// that. `None` where it does not, or for a plane, whose drop is a projection.
+///
+/// # Errors
+/// A cancellation; a solve that fails otherwise finds nothing, and the drop decides.
+fn foot_near(
+    k: &Kernel,
+    base: &Surface,
+    point: Point3,
+    near: Point2,
+    tol: f64,
+) -> Result<Option<Point2>> {
+    if matches!(base.kind(), SurfaceKind::Plane(_)) {
+        return Ok(None);
+    }
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let solve = match base.local_point_solve::<NoObject>(
+        k,
+        &domain,
+        SolverOperation::Minimize,
+        point,
+        near,
+    ) {
+        Ok(solve) => solve,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let foot = &solve.solution.start;
+    if solve.found && foot.solution_value <= tol {
+        return Ok(Some(Point2::new(foot.param(0)?, foot.param(1)?)));
+    }
+    Ok(None)
 }
 
 /// [`ball_section_at`]'s plane solves through `plane` (its point and normal) on `domains`: from
-/// `guesses` (the dropped seeds), and where that finds none, from `guess`'s contacts.
+/// `guesses` (the dropped feet), and where that finds none, from `guess`'s contacts.
 ///
 /// # Errors
 /// Those of the solves.
@@ -1227,9 +1313,10 @@ fn solve_section(
     Ok(found.then_some(section))
 }
 
-/// The section near the next one (`rNear`, `rbNear` of the fork).
+/// The section near the next one (`rNear`, `rbNear` of the fork), and whether the last
+/// [`regular_at`] found it (not one before it).
 #[derive(Debug, Clone, Default)]
-struct Near(Option<TsectPnt>);
+struct Near(Option<TsectPnt>, bool);
 
 /// `sm_RegularAt`: whether the solver's ball is regular at the section at the edge's `t`,
 /// with the ball's radius `radius` for a constant ball (0: the solver's own), its
@@ -1246,6 +1333,7 @@ fn regular_at(
     near: &mut Near,
     seeds: &Seeds,
 ) -> Result<(bool, BallStation)> {
+    near.1 = false;
     let mut station = BallStation::default();
     let mut own = 0.0;
     if radius > 0.0 {
@@ -1284,6 +1372,7 @@ fn regular_at(
         let _ = set_ball_radius(solver, own);
     }
     result?;
+    near.1 = found;
     let regular = if radius > 0.0 && !found {
         false // no section at the trial radius: not one that works
     } else {
@@ -1344,7 +1433,7 @@ impl SectionSymmetry {
 
 /// Whether `surface` is globally invariant under rotation about the line through `center`
 /// along unit `axis`: a plane orthogonal to `axis`, or a cone/cylinder coaxial with it.
-fn is_rotationally_invariant(surface: &Surface, center: Point3, axis: Vec3) -> bool {
+pub(crate) fn is_rotationally_invariant(surface: &Surface, center: Point3, axis: Vec3) -> bool {
     match surface.kind() {
         SurfaceKind::Plane(pl) => pl
             .evaluate_normal()
@@ -2120,6 +2209,10 @@ impl SymmetryDomains {
 /// dips along the edge ([`dip_pass`]), where it may fold over a stretch narrower than the
 /// stations' spacing.
 ///
+/// Between planes and cylinders the answer can follow from their radii
+/// ([`regular_in_closed_form`]): the sections are then only solved, not judged or searched
+/// between.
+///
 /// `target` holds the solver's edge use.
 ///
 /// # Errors
@@ -2131,9 +2224,34 @@ pub fn ball_is_regular(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<BallStation> {
-    let first = ball_is_regular_scan(k, target, solver)?;
+    ball_is_regular_keeping(k, target, solver, &mut StationSections::default())
+}
+
+/// [`ball_is_regular`], the sections it finds at its stations kept in `kept` for the check that
+/// asks for the same ones next ([`super::band_cuts::band_sections`]).
+///
+/// # Errors
+/// As [`ball_is_regular`].
+pub(crate) fn ball_is_regular_keeping(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    kept: &mut StationSections,
+) -> Result<BallStation> {
+    let seeds = Seeds::default();
+    if let Some(station) = wider_than_its_bore(k, target, solver)? {
+        return Ok(station);
+    }
+    let known = regular_in_closed_form(k, solver)?;
+    let first = ball_is_regular_scan(k, target, solver, &seeds, known, kept)?;
     let (rolls, on_edge) = rolls_a_ball(solver);
-    if !rolls
+    let edge = edge_of(target, solver)?;
+    // (one section all along has no dip)
+    let alike =
+        edge.is_some_and(|(curve, _, closed)| closed && turns_between_cones(solver, &curve));
+    if known
+        || alike
+        || !rolls
         || on_edge
         || first.law
         || !matches!(
@@ -2143,7 +2261,404 @@ pub fn ball_is_regular(
     {
         return Ok(first);
     }
-    dip_pass(k, target, solver, first)
+    dip_pass(k, target, solver, first, &seeds)
+}
+
+/// The most copies of the target made for one [`balls_ahead`]: solvers past it share one. A
+/// constant, so that the copies do not depend on the machine.
+const MOST_SHARES: usize = 8;
+
+/// The most edges of the target a copy may have for each solver judged on it: copying an edge
+/// with its faces takes some 6 to 20 us, judging a solver some 2 ms.
+const EDGES_A_SOLVER: usize = 100;
+
+/// What [`balls_ahead`] found for a solver: [`ball_is_regular_keeping`]'s answer, and the
+/// sections it kept.
+pub(crate) type BallAhead = Beside<Result<(BallStation, StationSections)>>;
+
+/// Whether [`ball_is_regular`] reads nothing of the target for this solver but its edge, and
+/// takes longer than a copy of the target may: a constant ball on its own two faces, not both
+/// planes.
+fn judged_apart(solver: &SolverObject) -> Result<bool> {
+    let base = solver.base();
+    if !matches!(solver, SolverObject::ConstantRadius(_))
+        || base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(false);
+    };
+    let flat = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+    Ok(!(flat(s0.surface.base_surface()) && flat(s1.surface.base_surface())))
+}
+
+/// [`ball_is_regular_keeping`] of those of `solvers` it judges from the solver and its edge alone
+/// ([`judged_apart`]), beside each other, each solver worked on in place as its own call would
+/// (a solve may extend its offsets), on copies of the target. The caller takes each answer in
+/// its turn. Empty where nothing is worked out beside.
+pub(crate) fn balls_ahead<'s>(
+    k: &Kernel,
+    target: &Brep,
+    solvers: impl Iterator<Item = (usize, &'s mut SolverObject)>,
+) -> Vec<(usize, BallAhead)> {
+    if works_alone(k) {
+        return Vec::new();
+    }
+    let apart: Vec<_> = solvers
+        .filter(|(_, solver)| {
+            judged_apart(solver).unwrap_or(false)
+                && !matches!(wider_than_its_bore(k, target, solver), Ok(Some(_)))
+        })
+        .collect();
+    if apart.len() < 2 {
+        return Vec::new();
+    }
+    let count = apart.len().min(MOST_SHARES);
+    // (a few blends on a large part: the copies would take longer than the judging)
+    if target.edges().len() > EDGES_A_SOLVER * (apart.len() / count) {
+        return Vec::new();
+    }
+    let mut dealt: Vec<Vec<(usize, &mut SolverObject)>> = Vec::new();
+    dealt.resize_with(count, Vec::new);
+    for (at, item) in apart.into_iter().enumerate() {
+        if let Some(share) = dealt.get_mut(at % count) {
+            share.push(item);
+        }
+    }
+    let shares: Vec<_> = dealt
+        .into_iter()
+        .filter_map(|share| {
+            Some(Mutex::new((
+                target.clone_for_trial_keeping_definitions().ok()?,
+                share,
+            )))
+        })
+        .collect();
+    let made = work_out_beside(k, shares.len(), |wk, i| {
+        let mut judged = Vec::new();
+        if let Some(Ok(mut share)) = shares.get(i).map(Mutex::lock) {
+            let (copy, solvers) = &mut *share;
+            for (index, solver) in solvers.iter_mut() {
+                let answer = count_apart(wk, |wk| {
+                    let mut kept = StationSections::default();
+                    ball_is_regular_keeping(wk, copy, solver, &mut kept)
+                        .map(|station| (station, kept))
+                });
+                judged.push((*index, answer));
+            }
+        }
+        judged
+    });
+    made.into_iter()
+        .flatten()
+        .flat_map(Beside::uncounted)
+        .collect()
+}
+
+/// What a section of [`StationSections`] was solved from: the solver's edge use and the keys of
+/// its two offset surfaces, the edge's `t` and the ball's radius, as bits.
+type StationKey = (Option<EdgeuseId>, [Option<u64>; 2], u64, u64);
+
+/// The sections of constant balls at their own radius, solved from the edge's point at the
+/// middles of the [`STEPS`] steps of each solver's edge, for the length of one check of the
+/// session's blends.
+#[derive(Debug, Default)]
+pub(crate) struct StationSections(BTreeMap<StationKey, TsectPnt>);
+
+impl StationSections {
+    fn key(solver: &SolverObject, t: f64, own: f64) -> Result<StationKey> {
+        let base = solver.base();
+        let surfaces = [
+            base.surface(0)?.map(|s| s.key),
+            base.surface(1)?.map(|s| s.key),
+        ];
+        Ok((base.edgeuse(0)?, surfaces, t.to_bits(), own.to_bits()))
+    }
+
+    /// Keeps `section`, the constant ball's at the edge's `t`; another solver's is not kept.
+    fn keep(&mut self, solver: &SolverObject, t: f64, section: &TsectPnt) -> Result<()> {
+        if let Some([own, _]) = constant_radii(solver) {
+            self.0.insert(Self::key(solver, t, own)?, section.clone());
+        }
+        Ok(())
+    }
+
+    /// The sections of `other` kept here too.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// The section kept for the ball of radius `own` at the edge's `t`.
+    ///
+    /// # Errors
+    /// Those of the solver's surfaces and edge use.
+    pub(crate) fn find(&self, solver: &SolverObject, t: f64, own: f64) -> Result<Option<TsectPnt>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.0.get(&Self::key(solver, t, own)?).cloned())
+    }
+}
+
+/// A face as [`ball_regular_between`] reads it.
+#[derive(Debug, Clone, Copy)]
+enum Wall {
+    /// A plane, by its unit normal.
+    Plane { normal: Vec3 },
+    /// A cylinder, by a point of its axis, the axis' unit direction and its radius; `outside`:
+    /// the ball rolls on its outer side.
+    Cylinder {
+        at: Point3,
+        axis: Vec3,
+        radius: f64,
+        outside: bool,
+    },
+}
+
+impl Wall {
+    /// The base surface of an offset towards the ball along its normal times `orientation`;
+    /// `None` for any other surface than a plane or a cylinder.
+    ///
+    /// # Errors
+    /// Those of the evaluations.
+    fn of(k: &Kernel, surface: &Surface, orientation: f64) -> Result<Option<Self>> {
+        if !face_box_holds_surface(surface) {
+            return Ok(None);
+        }
+        match surface.kind() {
+            SurfaceKind::Plane(plane) => Ok(plane
+                .evaluate_normal()
+                .unitize()
+                .ok()
+                .map(|normal| Self::Plane { normal })),
+            SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+                let frame = cone.canonical().origin;
+                let Ok(axis) = frame.z_axis().unitize() else {
+                    return Ok(None);
+                };
+                let domain = surface.natural_uv_domain_with_nurb(k)?;
+                let (lo, hi) = (domain.min(), domain.max());
+                let uv = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+                if !(uv.x.is_finite() && uv.y.is_finite()) {
+                    return Ok(None);
+                }
+                let from = surface.evaluate_point(k, uv)? - frame.origin();
+                let out = from - axis * from.dot(axis);
+                let toward = surface.evaluate_normal(k, uv, Side::Left, Side::Left)? * orientation;
+                let radius = out.length();
+                Ok((radius > EFF_ZERO).then_some(Self::Cylinder {
+                    at: frame.origin(),
+                    axis,
+                    radius,
+                    outside: toward.dot(out) > 0.0,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// How far above 0 the bound on a section's progress must stay for [`ball_regular_between`]:
+/// far more than the rounding of a judged section.
+const PROGRESS_SPARE: f64 = 1.0e-3;
+
+/// Whether every section of a ball of radius `r`, and of any smaller one, rolling on the two
+/// walls is regular, by a bound on the two checks of [`judge_ball_at`] that holds at every
+/// position of the ball:
+///
+/// - each face encloses the ball: a plane, and a cylinder the ball rolls outside, always; a
+///   cylinder it rolls inside where `r` is less than its radius `R`.
+/// - every point of the section is progressive. On the path of the centre `c`, run at unit speed
+///   with curvature vector `q`, a point `c + r u` of the section progresses by `1 - r u.q`. `u`
+///   lies between the contacts' directions `-n1` and `-n2` (`n` a face's unit normal towards the
+///   centre): `u = -(a n1 + b n2)`, `a, b >= 0`, and `a + b <= 1 / cos(f / 2)`, `f` the angle
+///   between `n1` and `n2`. The path lies on both faces' offsets, so `q.n` is the offset's
+///   curvature along it: 0 on a plane, 0 to `1 / (R - r)` inside a cylinder, and
+///   `-1 / (R + r)` to 0 outside. So `r u.q <= m / cos(f / 2)`, `m` the larger `r / (R + r)` of
+///   the cylinders rolled outside, 0 with none.
+///
+/// The angle `f` is bounded wherever the ball may lie. Against a plane the cylinder's normal is
+/// square to its axis `d`, so `|n1.n2| <= |n1 x d|`. Of two cylinders rolled outside, `w` the
+/// common perpendicular of the axes and `s` their distance, the part of `n1.n2` along `w` is
+/// `h (h - s) / ((R1 + r)(R2 + r)) >= -s^2 / (4 R1 R2)`, the rest at most `|d1.d2|`.
+/// `false` proves nothing.
+fn ball_regular_between(walls: [Wall; 2], r: f64) -> bool {
+    let mut most = 0.0;
+    for wall in walls {
+        if let Wall::Cylinder {
+            radius, outside, ..
+        } = wall
+        {
+            if outside {
+                most = smos_max(most, r / (radius + r));
+            } else if !(r < radius * (1.0 - 1.0e-6)) {
+                return false;
+            }
+        }
+    }
+    if !(most > 0.0) {
+        return r > 0.0;
+    }
+    let least_cos = match walls {
+        [Wall::Plane { normal }, Wall::Cylinder { axis, .. }]
+        | [Wall::Cylinder { axis, .. }, Wall::Plane { normal }] => -normal.cross(axis).length(),
+        [Wall::Cylinder {
+            at: p,
+            axis: d1,
+            radius: r1,
+            outside: true,
+        }, Wall::Cylinder {
+            at: q,
+            axis: d2,
+            radius: r2,
+            outside: true,
+        }] => {
+            // (near parallel axes have no common perpendicular to measure along)
+            let Some((sine, w)) = d1.cross(d2).length_and_unit() else {
+                return false;
+            };
+            if !(sine > 1.0e-3) {
+                return false;
+            }
+            let apart = (q - p).dot(w);
+            -apart * apart / (4.0 * r1 * r2) - d1.dot(d2).abs()
+        }
+        _ => return false,
+    };
+    let half = 0.5 * (1.0 + least_cos);
+    half > 0.0 && 1.0 - most / half.sqrt() > PROGRESS_SPARE
+}
+
+/// [`ball_regular_between`] for the solver's constant ball and its two faces; `false` where it
+/// rolls none, a rail is rolled onto another face or an edge, or a face is no plane or cylinder.
+/// What it proves holds between the stations of [`ball_is_regular`] as at them, and for the
+/// smaller balls its [`dip_pass`] tries.
+///
+/// # Errors
+/// Those of the solver's surfaces and the evaluations.
+fn regular_in_closed_form(k: &Kernel, solver: &SolverObject) -> Result<bool> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    let Some([r, _]) = constant_radii(solver).filter(|_| rolls && !on_edge) else {
+        return Ok(false);
+    };
+    let base = solver.base();
+    if base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(false);
+    };
+    let [o0, o1] = base.orientations;
+    let (Some(a), Some(b)) = (
+        Wall::of(k, s0.surface.base_surface(), o0)?,
+        Wall::of(k, s1.surface.base_surface(), o1)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(ball_regular_between([a, b], r))
+}
+
+/// The answer of [`ball_is_regular`] for a constant ball wider than the cylinder it rolls inside,
+/// from the radii alone: refused, the cylinder's radius `R` the limit. `None` where that is not
+/// the case or not proved.
+///
+/// A ball of radius `r > R` is not enclosed by the cylinder at any position. One of `r < R` is
+/// regular against a plane ([`ball_regular_between`]). Against a cone about the cylinder's axis
+/// that it rolls inside too, on an edge about that axis, its centre turns at `R - r > 0`
+/// from the axis; both contacts lie further out than the centre, so every point of the section
+/// between them does too: each moves on along the path, and the cone's radius of curvature at
+/// its contact, the way along the normal to the axis, is more than `r`. So every size below `R` is
+/// regular and the limit is `R`, given with the slack the bisection's has.
+///
+/// # Errors
+/// Those of the solver's surfaces and the evaluations.
+fn wider_than_its_bore(
+    k: &Kernel,
+    target: &Brep,
+    solver: &SolverObject,
+) -> Result<Option<BallStation>> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    let Some([r, _]) = constant_radii(solver).filter(|_| rolls && !on_edge) else {
+        return Ok(None);
+    };
+    let base = solver.base();
+    if base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let [o0, o1] = base.orientations;
+    let sides = [
+        (s0.surface.base_surface(), o0),
+        (s1.surface.base_surface(), o1),
+    ];
+    let walls = [
+        Wall::of(k, sides[0].0, sides[0].1)?,
+        Wall::of(k, sides[1].0, sides[1].1)?,
+    ];
+    let (bore, other, beside) = match walls {
+        [Some(Wall::Cylinder {
+            radius,
+            outside: false,
+            ..
+        }), other] => (radius, other, sides[1]),
+        [other, Some(Wall::Cylinder {
+            radius,
+            outside: false,
+            ..
+        })] => (radius, other, sides[0]),
+        _ => return Ok(None),
+    };
+    if !(r > bore * (1.0 + 1.0e-6)) {
+        return Ok(None);
+    }
+    match other {
+        Some(Wall::Plane { .. }) => {}
+        None => {
+            let SurfaceKind::Cone(cone) = beside.0.kind() else {
+                return Ok(None);
+            };
+            let Some((curve, _, _)) = edge_of(target, solver)? else {
+                return Ok(None);
+            };
+            if cone.is_cylinder() || !section_moves_rigidly(solver, &curve)? {
+                return Ok(None);
+            }
+            // the ball on the cone's inner side: its normal towards the ball leans to the axis
+            let frame = cone.canonical().origin;
+            let Ok(axis) = frame.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let domain = beside.0.natural_uv_domain_with_nurb(k)?;
+            let (lo, hi) = (domain.min(), domain.max());
+            let uv = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+            if !(uv.x.is_finite() && uv.y.is_finite()) {
+                return Ok(None);
+            }
+            let from = beside.0.evaluate_point(k, uv)? - frame.origin();
+            let out = from - axis * from.dot(axis);
+            let toward = beside.0.evaluate_normal(k, uv, Side::Left, Side::Left)? * beside.1;
+            if !(toward.dot(out) < 0.0) {
+                return Ok(None);
+            }
+        }
+        Some(Wall::Cylinder { .. }) => return Ok(None),
+    }
+    Ok(Some(BallStation {
+        check: BallCheck::NotEnclosed,
+        radius: r,
+        enclosed: 1.0 - r / bore,
+        works: bore * (1.0 - LIMIT_SLACK),
+        fits: bore,
+        ..BallStation::default()
+    }))
 }
 
 /// The solver's edge (its first edge use's): its evaluation curve, interval and whether it is
@@ -2177,11 +2692,15 @@ fn edge_of(target: &Brep, solver: &SolverObject) -> Result<Option<(Curve, Extent
     Ok(Some((curve, ivl, closed)))
 }
 
-/// [`ball_is_regular`]'s scan along the edge: the fork's `BallIsRegular`.
+/// [`ball_is_regular`]'s scan along the edge: the fork's `BallIsRegular`. `known`: the ball is
+/// regular by [`regular_in_closed_form`]. The sections found at the stations go into `kept`.
 fn ball_is_regular_scan(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
+    seeds: &Seeds,
+    known: bool,
+    kept: &mut StationSections,
 ) -> Result<BallStation> {
     let mut first = BallStation {
         check: BallCheck::Regular,
@@ -2192,7 +2711,6 @@ fn ball_is_regular_scan(
     };
     // a solver that rolls no ball (unequal offsets) has only its offsets judged (check 1)
     let (rolls, _) = rolls_a_ball(solver);
-    let seeds = Seeds::default();
     // Exact translational or rotational symmetry: every station along the edge has the same
     // principal curvatures and progressiveness up to a rigid isometry, so one regular midpoint
     // station whose transformed rail contacts are certified over the entire edge interval via
@@ -2205,7 +2723,7 @@ fn ball_is_regular_scan(
         let t_mid = ivl.evaluate(0.5);
         let mut mid_near = Near::default();
         let (regular, station) =
-            regular_at(k, target, solver, &curve, t_mid, 0.0, &mut mid_near, &seeds)?;
+            regular_at(k, target, solver, &curve, t_mid, 0.0, &mut mid_near, seeds)?;
         if regular && station.check == BallCheck::Regular {
             if let Some(pnt_mid) = mid_near.0.as_ref() {
                 let p_mid = curve.evaluate_point(k, t_mid)?;
@@ -2232,6 +2750,29 @@ fn ball_is_regular_scan(
             }
         }
     }
+    let station_t = |j: usize| ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
+    if known {
+        // the sections are solved all the same: the cut check asks for them, and a solve past a
+        // face's domain extends the solver's offset there, as the trace then finds it
+        let mut near: Option<TsectPnt> = None;
+        for t in (0..STEPS).map(station_t) {
+            if let Some(section) = ball_section_solved(
+                k,
+                target,
+                solver,
+                &curve,
+                t,
+                near.as_ref(),
+                SeamDomain::Wrapped,
+                true,
+                Some(seeds),
+            )? {
+                kept.keep(solver, t, &section)?;
+                near = Some(section);
+            }
+        }
+        return Ok(first);
+    }
     let mut sections: Vec<Near> = vec![Near::default(); STEPS];
 
     // a constant ball's largest regular radius at the section t (judged `at` at the ball's
@@ -2250,7 +2791,7 @@ fn ball_is_regular_scan(
         let mut s_lo = BallStation::default();
         let mut tr = 0.5 * radius;
         while tr > 1.0e-6 * radius {
-            let (ok, st) = regular_at(k, target, solver, &curve, t, tr, near, &seeds)?;
+            let (ok, st) = regular_at(k, target, solver, &curve, t, tr, near, seeds)?;
             if ok {
                 lo = tr;
                 s_lo = st;
@@ -2262,7 +2803,7 @@ fn ball_is_regular_scan(
         let mut i = 0;
         while i < BISECTIONS && lo > 0.0 {
             let mid = 0.5 * (lo + hi);
-            let (ok, st) = regular_at(k, target, solver, &curve, t, mid, near, &seeds)?;
+            let (ok, st) = regular_at(k, target, solver, &curve, t, mid, near, seeds)?;
             if ok {
                 lo = mid;
                 s_lo = st;
@@ -2305,7 +2846,7 @@ fn ball_is_regular_scan(
                 for _ in 0..BISECTIONS {
                     let mid = 0.5 * (lo + hi);
                     let (ok, st) =
-                        regular_at(k, target, solver, &curve, mid, 0.0, &mut near, &seeds)?;
+                        regular_at(k, target, solver, &curve, mid, 0.0, &mut near, seeds)?;
                     if ok {
                         lo = mid;
                     } else {
@@ -2340,13 +2881,13 @@ fn ball_is_regular_scan(
             let least = bisected.get();
             let floor = least * (1.0 - LIMIT_SLACK);
             // the ball of the least itself regular here: this section's limit is no less
-            if least > 0.0 && regular_at(k, target, solver, &curve, t, least, &mut probe, &seeds)?.0
+            if least > 0.0 && regular_at(k, target, solver, &curve, t, least, &mut probe, seeds)?.0
             {
                 *floor_near.borrow_mut() = probe;
                 return Ok(());
             }
             let mut probe = floor_near.borrow().clone();
-            if floor > 0.0 && regular_at(k, target, solver, &curve, t, floor, &mut probe, &seeds)?.0
+            if floor > 0.0 && regular_at(k, target, solver, &curve, t, floor, &mut probe, seeds)?.0
             {
                 // this section's limit lies at or above `floor`: bisected between `floor` and
                 // the least, to the bisection's own resolution, it lowers the least only by
@@ -2356,7 +2897,7 @@ fn ball_is_regular_scan(
                 let mut i = 0;
                 while i < BISECTIONS && hi - lo > lo * RESOLUTION {
                     let mid = 0.5 * (lo + hi);
-                    if regular_at(k, target, solver, &curve, t, mid, &mut probe, &seeds)?.0 {
+                    if regular_at(k, target, solver, &curve, t, mid, &mut probe, seeds)?.0 {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -2404,8 +2945,7 @@ fn ball_is_regular_scan(
         };
         let limit = |solver: &mut SolverObject, target: &mut Brep, t: f64| -> Result<f64> {
             let mut at = worst_near.clone();
-            let (_, station) =
-                regular_at(k, target, solver, &curve, wrap(t), 0.0, &mut at, &seeds)?;
+            let (_, station) = regular_at(k, target, solver, &curve, wrap(t), 0.0, &mut at, seeds)?;
             limit_at(solver, target, wrap(t), &station, &mut at)
         };
         // a cheap test first: where the ball of the least limit (less the slack) is regular at
@@ -2426,7 +2966,7 @@ fn ball_is_regular_scan(
             if !closed && (t < ivl.min() || t > ivl.max()) {
                 continue;
             }
-            if !regular_at(k, target, solver, &curve, wrap(t), floor, &mut at, &seeds)?.0 {
+            if !regular_at(k, target, solver, &curve, wrap(t), floor, &mut at, seeds)?.0 {
                 holds = false;
                 break;
             }
@@ -2453,8 +2993,12 @@ fn ball_is_regular_scan(
                     break;
                 }
                 *end = next;
-                let lim = limit(solver, target, next)?;
-                if !(lim < own) {
+                // the limit is below the ball's own radius where that ball is not regular: one
+                // solve tells, the limit itself is not needed
+                let mut at = worst_near.clone();
+                let (regular, station) =
+                    regular_at(k, target, solver, &curve, wrap(next), 0.0, &mut at, seeds)?;
+                if regular && !(station.radius < own) {
                     break;
                 }
                 step *= 2.0;
@@ -2465,7 +3009,14 @@ fn ball_is_regular_scan(
         let mut x2 = da + golden * (db - da);
         let mut f1 = limit(solver, target, x1)?;
         let mut f2 = limit(solver, target, x2)?;
-        for _ in 0..2 * BISECTIONS {
+        for i in 0..2 * BISECTIONS {
+            if i >= REFINE_SETTLED_STEPS
+                && f1 > 0.0
+                && f2 > 0.0
+                && (f1 - f2).abs() <= MARGIN_SETTLED * smos_max(f1, f2)
+            {
+                break;
+            }
             if f1 < f2 {
                 db = x2;
                 x2 = x1;
@@ -2487,14 +3038,22 @@ fn ball_is_regular_scan(
         Ok(())
     };
 
+    let alike = closed && turns_between_cones(solver, &curve);
     let mut ts: Vec<f64> = Vec::with_capacity(STEPS);
     let mut margins: [Vec<f64>; 2] = [Vec::with_capacity(STEPS), Vec::with_capacity(STEPS)];
     let mut passed = false;
     let mut passed_t = 0.0;
     let mut near = Near::default();
     for (j, section) in sections.iter_mut().enumerate() {
-        let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
-        let (regular, station) = regular_at(k, target, solver, &curve, t, 0.0, &mut near, &seeds)?;
+        // (one place answers for all: the middle one, the seams being at the edge's ends)
+        if alike && j != STEPS / 2 {
+            continue;
+        }
+        let t = station_t(j);
+        let (regular, station) = regular_at(k, target, solver, &curve, t, 0.0, &mut near, seeds)?;
+        if let Near(Some(found), true) = &near {
+            kept.keep(solver, t, found)?;
+        }
         *section = near.clone(); // this step's section, or the last one found before it
         ts.push(t);
         margins[0].push(station.enclosed);
@@ -2589,7 +3148,7 @@ fn ball_is_regular_scan(
 
     // every section regular: each margin's least between the sections about its least one,
     // unless every section is the same one moved along the edge
-    if section_moves_rigidly(solver, &curve)? {
+    if alike || section_moves_rigidly(solver, &curve)? {
         return Ok(first);
     }
     for (m, marg) in margins.iter().enumerate() {
@@ -2619,7 +3178,7 @@ fn ball_is_regular_scan(
         let mut margin =
             |solver: &mut SolverObject, target: &mut Brep, t: f64| -> Result<(f64, BallStation)> {
                 let (regular, station) =
-                    regular_at(k, target, solver, &curve, t, 0.0, &mut near, &seeds)?;
+                    regular_at(k, target, solver, &curve, t, 0.0, &mut near, seeds)?;
                 let mut v = if m == 0 {
                     station.enclosed
                 } else {
@@ -2726,7 +3285,7 @@ const HALVINGS: usize = 6;
 const DIP_BISECTIONS: usize = 24;
 
 /// The unit normals of the faces at the edge's `t`, each toward the ball: its base surface's
-/// normal at the seed [`ball_section_at`] drops on it (the edge point), by its offset's sign.
+/// normal at the foot [`ball_section_at`] starts from (the edge point's), by its offset's sign.
 /// `None` for a rail rolled over an edge (no face normal there) or a drop that fails.
 fn face_normals_at(
     k: &Kernel,
@@ -2734,51 +3293,30 @@ fn face_normals_at(
     solver: &mut SolverObject,
     edge_curve: &Curve,
     t: f64,
+    seeds: &Seeds,
 ) -> Result<Option<[Vec3; 2]>> {
     let ops = ops_of(solver);
     if ops.solver().rolled_edges.iter().any(Option::is_some) {
         return Ok(None);
     }
     let orientations = ops.solver().orientations;
-    let bases: [Surface; 2] = {
-        let s0 = ops
-            .solver()
-            .surface(0)?
-            .ok_or_else(offset_surface_missing)?;
-        let s1 = ops
-            .solver()
-            .surface(1)?
-            .ok_or_else(offset_surface_missing)?;
-        [
-            s0.surface.base_surface().clone(),
-            s1.surface.base_surface().clone(),
-        ]
+    let (bases, domains) = bases_and_domains(k, &mut *ops)?;
+    // the point as the scan evaluates it: its feet at this station are kept
+    let pv = edge_curve.evaluate(k, t, 1, true, false)?;
+    let Some(&point) = pv.first() else {
+        return Ok(None);
     };
-    let point = edge_curve.evaluate_point(k, t)?;
-    let seeds =
-        crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
+    let Some(feet) = edge_feet(k, target, ops, &bases, &domains, point, None, Some(seeds))? else {
+        return Ok(None);
+    };
     let mut normals = [Vec3::UNDEF; 2];
-    for (((base, seed), orientation), normal) in bases
+    for (((base, uv), orientation), normal) in bases
         .iter()
-        .zip(seeds)
+        .zip(feet)
         .zip(orientations)
         .zip(normals.iter_mut())
     {
-        let mut domain = base.natural_uv_domain_with_nurb(k)?;
-        ops.setup_offset_extension(k, base, &mut domain)?;
-        let drop = base.drop_point::<NoObject>(
-            k,
-            seed.point,
-            &domain,
-            &DropPointOptions {
-                tgt_seam_side: seed.seam_side,
-                ..DropPointOptions::default()
-            },
-        )?;
-        if !drop.success {
-            return Ok(None);
-        }
-        *normal = base.evaluate_normal(k, drop.result_uv, Side::Left, Side::Left)? * orientation;
+        *normal = base.evaluate_normal(k, uv, Side::Left, Side::Left)? * orientation;
     }
     Ok(Some(normals))
 }
@@ -2791,8 +3329,9 @@ fn wedge_at(
     solver: &mut SolverObject,
     edge_curve: &Curve,
     t: f64,
+    seeds: &Seeds,
 ) -> Result<Option<f64>> {
-    let Some([n0, n1]) = face_normals_at(k, target, solver, edge_curve, t)? else {
+    let Some([n0, n1]) = face_normals_at(k, target, solver, edge_curve, t, seeds)? else {
         return Ok(None);
     };
     let cos = smos_max(-1.0, smos_min(1.0, n0.dot(n1)));
@@ -2815,6 +3354,7 @@ struct DipTrial {
 /// The constant ball's section at the edge's `t` at the trial `radius`, its offsets back at the
 /// solver's own after; `near` the guess where the edge point's drops find none, then this
 /// section when it is good.
+#[allow(clippy::too_many_arguments)] // as `regular_at`
 fn dip_trial(
     k: &Kernel,
     target: &mut Brep,
@@ -2823,6 +3363,7 @@ fn dip_trial(
     t: f64,
     radius: f64,
     near: &mut Near,
+    seeds: &Seeds,
 ) -> Result<DipTrial> {
     let mut trial = DipTrial {
         good: false,
@@ -2834,7 +3375,7 @@ fn dip_trial(
         return Ok(trial);
     }
     let result = (|| -> Result<()> {
-        let Some(pnt) = ball_section_at(
+        let Some(pnt) = ball_section_solved(
             k,
             target,
             solver,
@@ -2842,6 +3383,8 @@ fn dip_trial(
             t,
             near.0.as_ref(),
             SeamDomain::Wrapped,
+            true,
+            Some(seeds),
         )?
         else {
             return Ok(());
@@ -2901,6 +3444,7 @@ fn dip_trial(
 /// another branch, and proves nothing. The limit stands only where the trial just above it was
 /// judged: a fold, or a face curving tighter than the ball. No section found is never proof
 /// (#16768).
+#[allow(clippy::too_many_arguments)] // as `regular_at`
 fn dip_limit(
     k: &Kernel,
     target: &mut Brep,
@@ -2909,6 +3453,7 @@ fn dip_limit(
     t: f64,
     wedge: f64,
     r: f64,
+    seeds: &Seeds,
 ) -> Result<Option<(f64, BallCheck)>> {
     let half = det::sin(0.5 * wedge.to_radians());
     if !(half > EFF_ZERO) {
@@ -2920,7 +3465,7 @@ fn dip_limit(
     let mut last: Option<(Point3, f64)> = None;
     for factor in QUICK {
         let radius = r * factor;
-        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near, seeds)?;
         let steady = last
             .is_none_or(|(centre, from)| centre.distance(trial.centre) <= step_limit(from, radius));
         if !trial.good || !steady {
@@ -2937,7 +3482,7 @@ fn dip_limit(
     let mut centre = Point3::UNDEF;
     let mut radius = 0.5 * r;
     for _ in 0..HALVINGS {
-        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near, seeds)?;
         if trial.good {
             lo = radius;
             centre = trial.centre;
@@ -2951,7 +3496,7 @@ fn dip_limit(
     let mut hi = None;
     for _ in 0..CLIMB_STEPS {
         let radius = smos_min(r, lo * CLIMB);
-        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near, seeds)?;
         if trial.good && centre.distance(trial.centre) <= step_limit(lo, radius) {
             if radius >= r {
                 return Ok(None); // regular up to the ball's radius
@@ -2968,7 +3513,7 @@ fn dip_limit(
     };
     for _ in 0..DIP_BISECTIONS {
         let mid = 0.5 * (lo + hi);
-        let trial = dip_trial(k, target, solver, edge_curve, t, mid, &mut near)?;
+        let trial = dip_trial(k, target, solver, edge_curve, t, mid, &mut near, seeds)?;
         if trial.good {
             if centre.distance(trial.centre) > step_limit(lo, lo * CLIMB) {
                 return Ok(None); // another branch
@@ -2997,6 +3542,7 @@ fn dip_pass(
     target: &mut Brep,
     solver: &mut SolverObject,
     first: BallStation,
+    seeds: &Seeds,
 ) -> Result<BallStation> {
     let Some((curve, ivl, closed)) = edge_of(target, solver)? else {
         return Ok(first);
@@ -3009,7 +3555,7 @@ fn dip_pass(
     let t_at = |j: usize| ivl.evaluate((j as f64 + 0.5) / n as f64);
     let mut wedges = Vec::new();
     for j in 0..n {
-        let Some(w) = wedge_at(k, target, solver, &curve, t_at(j))? else {
+        let Some(w) = wedge_at(k, target, solver, &curve, t_at(j), seeds)? else {
             return Ok(first);
         };
         wedges.push(w);
@@ -3029,10 +3575,11 @@ fn dip_pass(
     let mut result = first;
     for j in dips(&wedges, closed) {
         let (t_w, least) = golden_least(t_at(j) - step, t_at(j) + step, |t| {
-            Ok(wedge_at(k, target, solver, &curve, wrap(t))?.unwrap_or(BIG_DOUBLE))
+            Ok(wedge_at(k, target, solver, &curve, wrap(t), seeds)?.unwrap_or(BIG_DOUBLE))
         })?;
         let t_w = wrap(t_w);
-        let Some((works, check)) = dip_limit(k, target, solver, &curve, t_w, least, r)? else {
+        let Some((works, check)) = dip_limit(k, target, solver, &curve, t_w, least, r, seeds)?
+        else {
             continue;
         };
         let (lo, hi) = if closed {
@@ -3045,10 +3592,10 @@ fn dip_pass(
         };
         let (_, near_least) = golden_least(lo, hi, |t| {
             let t = wrap(t);
-            let Some(w) = wedge_at(k, target, solver, &curve, t)? else {
+            let Some(w) = wedge_at(k, target, solver, &curve, t, seeds)? else {
                 return Ok(r);
             };
-            Ok(dip_limit(k, target, solver, &curve, t, w, r)?.map_or(r, |(lo, _)| lo))
+            Ok(dip_limit(k, target, solver, &curve, t, w, r, seeds)?.map_or(r, |(lo, _)| lo))
         })?;
         let works = smos_min(works, near_least);
         if result.check == BallCheck::Regular || works < result.works * (1.0 - 1.0e-3) {
@@ -3134,6 +3681,34 @@ fn dips(wedges: &[f64], closed: bool) -> Vec<usize> {
                 && smos_min(peak(j, false), peak(j, true)) - here >= DIP_DEPTH
         })
         .collect()
+}
+
+/// Whether everything [`ball_is_regular`] reads at one section of the edge `curve` it reads at
+/// every other: offsets that do not change along the edge, both rolling on cones or cylinders about
+/// the axis of the circle `curve`. Turning about the axis takes each section to the next, past the
+/// faces' own ends too: a cone is carried on along its axis, by every section alike. (A plane is
+/// carried on towards the section asked, so beside one every section is.)
+fn turns_between_cones(solver: &SolverObject, curve: &Curve) -> bool {
+    let base = solver.base();
+    let CurveKind::Ellipse(e) = curve.kind() else {
+        return false;
+    };
+    let Ok(axis) = e.position.z_axis().unitize() else {
+        return false;
+    };
+    let centre = e.position.origin();
+    matches!(solver, SolverObject::ConstantRadius(_))
+        && !rolls_a_ball(solver).1
+        && e.radius_x == e.radius_y
+        && base.rolled_faces.iter().all(Option::is_none)
+        && base.rolled_edges.iter().all(Option::is_none)
+        && (0..2).all(|rail| {
+            base.surface(rail).ok().flatten().is_some_and(|s| {
+                let support = s.surface.base_surface();
+                matches!(support.kind(), SurfaceKind::Cone(_))
+                    && is_rotationally_invariant(support, centre, axis)
+            })
+        })
 }
 
 /// Whether the solver's ball section is one section moved along its edge (#21435): a constant
@@ -3261,6 +3836,87 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         assert!(solve4(&s, &[1.0; 4]).is_none());
+    }
+
+    /// The bound of [`ball_regular_between`] against the least progress of a ball's sections worked
+    /// out along the centre's path of two crossing bores (radii 5 and 4, axes square and `apart`
+    /// from each other, the ball outside both): never above it, and close enough to settle the
+    /// ball of 2 where the axes meet. A pin (radius 1) on a slope of 45 degrees takes a small ball
+    /// and leaves a large one open; a ball inside a bore of its own radius is never settled.
+    #[test]
+    fn a_ball_between_planes_and_cylinders_is_regular_by_their_radii() {
+        let bore = |at: Point3, axis: Vec3, radius: f64, outside: bool| Wall::Cylinder {
+            at,
+            axis,
+            radius,
+            outside,
+        };
+        let o = Point3::ZERO;
+        for (apart, r, settled) in [(0.0, 2.0, true), (3.0, 1.0, true), (9.0, 2.0, false)] {
+            let walls = [
+                bore(o, Vec3::X, 5.0, true),
+                bore(Point3::new(0.0, 0.0, apart), Vec3::Y, 4.0, true),
+            ];
+            assert_eq!(ball_regular_between(walls, r), settled, "{apart} {r}");
+            if !settled {
+                continue;
+            }
+            // the centre: y^2 + z^2 = (5 + r)^2, x^2 + (z - apart)^2 = (4 + r)^2
+            let (ra, rb) = (5.0 + r, 4.0 + r);
+            for i in 1..200 {
+                let z = (apart - rb) + 2.0 * rb * f64::from(i) / 200.0;
+                let (yy, xx) = (ra * ra - z * z, rb * rb - (z - apart) * (z - apart));
+                if !(yy > 1e-3 && xx > 1e-3) {
+                    continue;
+                }
+                let n1 = Vec3::new(0.0, yy.sqrt(), z) / ra;
+                let n2 = Vec3::new(xx.sqrt(), 0.0, z - apart) / rb;
+                let along = n1.cross(n2).unitize().unwrap();
+                // the path's curvature from its two offsets: q.n1 and q.n2
+                let q1 = -(along.y * along.y + along.z * along.z) / ra;
+                let q2 = -(along.x * along.x + along.z * along.z) / rb;
+                let cos = n1.dot(n2);
+                let q = (n1 * (q1 - q2 * cos) + n2 * (q2 - q1 * cos)) / (1.0 - cos * cos);
+                for j in 0..=16 {
+                    let s = f64::from(j) / 16.0;
+                    let u = (n1 * (s - 1.0) - n2 * s).unitize().unwrap();
+                    assert!(1.0 - r * u.dot(q) > PROGRESS_SPARE, "{apart} {r} {z} {s}");
+                }
+            }
+        }
+        let slope = Wall::Plane {
+            normal: Vec3::new(0.0, 1.0, 1.0).unitize().unwrap(),
+        };
+        let pin = bore(o, Vec3::Z, 1.0, true);
+        assert!(ball_regular_between([slope, pin], 0.5));
+        assert!(!ball_regular_between([pin, slope], 2.5));
+        let hole = bore(o, Vec3::Z, 1.0, false);
+        assert!(ball_regular_between([slope, hole], 0.9));
+        assert!(!ball_regular_between([slope, hole], 1.0));
+    }
+
+    /// On the twisted patch `S(u, v) = (2u - 1, 2v - 1, 2 (2u - 1)(2v - 1))` the foot of
+    /// `S(0.3, 0.6)` is found from a place beside it; a point 0.1 above the patch is left to the
+    /// drop, which searches the whole surface.
+    #[test]
+    fn a_foot_beside_a_known_one_is_taken_only_on_its_point() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        let patch = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(-1.0, -1.0, 2.0),
+                Point3::new(1.0, -1.0, -2.0),
+                Point3::new(-1.0, 1.0, -2.0),
+                Point3::new(1.0, 1.0, 2.0),
+            )
+            .unwrap(),
+        );
+        let (on, near) = (Point3::new(-0.4, 0.2, -0.16), Point2::new(0.25, 0.65));
+        let foot = foot_near(&k, &patch, on, near, 1e-6).unwrap().unwrap();
+        assert!((foot.x - 0.3).abs() < 1e-9 && (foot.y - 0.6).abs() < 1e-9);
+        let above = Point3::new(-0.4, 0.2, -0.06);
+        assert!(foot_near(&k, &patch, above, near, 1e-6).unwrap().is_none());
     }
 
     /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.

@@ -434,6 +434,14 @@ pub fn select_topology_to_keep<C: StitchCallback + ?Sized>(
         // When edge tolerances are smaller than the specified max gap size check
         // distances between edges and otherEdge->faces to see if they can be stitched
         if dist_between > (edge::tolerance(b, edge1)? + edge::tolerance(b, edge2)?) / 3.0 {
+            // (not upstream) two copies of one curve beside a blend are bounded from their trims
+            let (edges, faces) = ([edge1, edge2], [faces1.as_slice(), faces2.as_slice()]);
+            if let Some(choice) =
+                super::known_gap::one_curve_choice(k, b, edges, faces, dist_between)?
+            {
+                return Ok(choice);
+            }
+
             let mut e1_to_e2_faces = 0.0;
             let mut e2_to_e1_faces = 0.0;
 
@@ -792,7 +800,9 @@ pub trait StitchEditContext {
     ) -> Result<()>;
     /// Removes `faces` from the body.
     fn remove_faces(&mut self, k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<()>;
-    /// Glues edge `delete` onto `keep` in `orientation`, the two within `dist`.
+    /// Glues edge `delete` onto `keep` in `orientation`, the two within `dist`. `outside` is
+    /// the stitch's face use on the outside of the solid the glue may close
+    /// ([`Stitch::outside`]).
     fn glue_edges(
         &mut self,
         k: &mut Kernel,
@@ -803,6 +813,7 @@ pub trait StitchEditContext {
         nest: bool,
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
+        outside: Option<FaceuseId>,
     ) -> Result<()>;
     /// Squeezes edge `e` to its vertex `keep`.
     fn squeeze_edge(
@@ -904,14 +915,16 @@ impl StitchEditContext for BorrowedStitchEdits<'_, '_> {
         nest: bool,
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
+        outside: Option<FaceuseId>,
     ) -> Result<()> {
-        crate::topology::brep::p7::glue_edges_general(
+        crate::topology::brep::p7::glue_edges_general_searching(
             k,
             b,
             Some(keep),
             orientation,
             dist,
             nest,
+            outside.map_or(InfiniteHalf::Searched, InfiniteHalf::Of),
             Some(delete),
             inside,
             self.env,
@@ -1026,12 +1039,15 @@ pub struct Stitch<'c> {
     /// Find and set the infinite region after gluing (`m_bDoRegionNesting`).
     pub do_region_nesting: bool,
     /// A face use the caller knows to lie outside the one solid whose faces are stitched,
-    /// which are alone in the B-rep. The glue that closes the solid's shell splits the
+    /// which are alone in the B-rep: its maker's word on a new solid, or a face use of
+    /// [`outside_faceuses`](crate::topology::brep::p6::outside_faceuses) that an edit of a
+    /// solid left. The glue that closes the solid's shell splits the
     /// infinite region and makes the half this face use is in the infinite one, with no
-    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end (`do_region_nesting`) reads the
-    /// infinite region off it too where the B-rep is then that one closed solid, and
-    /// searches as ever otherwise. Not upstream, whose closing glue and end search.
-    pub(crate) outside: Option<FaceuseId>,
+    /// ray fired (`InfiniteHalf::Of`), where the face use is on that shell; the stitch's
+    /// end (`do_region_nesting`) reads the infinite region off it too where the B-rep is
+    /// then that one closed solid. Both search as ever otherwise. Not upstream, whose
+    /// closing glue and end search.
+    pub outside: Option<FaceuseId>,
     /// Validate pointers after stitching in validating builds (`m_bValidateResult`).
     pub validate_result: bool,
     /// Don't signal an error and quit when two edges fail to glue
@@ -1253,9 +1269,12 @@ impl<'c> Stitch<'c> {
         } else {
             Some(Self::join_cover(b, keep, delete)?)
         };
-        // (an edit context's glue searches at each closed shell, as upstream)
         if let Some(edits) = self.edits.as_deref_mut() {
-            edits.glue_edges(k, b, keep, orientation, dist, nest, delete, inside)?;
+            let outside = match half {
+                InfiniteHalf::Of(outside) => Some(outside),
+                InfiniteHalf::Stays | InfiniteHalf::Searched => None,
+            };
+            edits.glue_edges(k, b, keep, orientation, dist, nest, delete, inside, outside)?;
         } else if let Some(run) = run {
             run.glue(k, b, keep, orientation, dist, nest, half, delete, inside)?;
         } else {
@@ -1315,6 +1334,7 @@ impl<'c> Stitch<'c> {
         b: &mut Brep,
         outcome: Result<T>,
     ) -> Result<T> {
+        crate::profile::profile_scope!(k, "heal::stitch::covers");
         let pending = core::mem::take(&mut self.pending_covers);
         if matches!(&outcome, Err(err) if err.is_unported_or_cancelled()) {
             return outcome;
@@ -3278,6 +3298,7 @@ mod tests {
             _nest: bool,
             _delete: EdgeId,
             _inside: Option<&[FaceuseId]>,
+            _outside: Option<FaceuseId>,
         ) -> Result<()> {
             self.calls += 1;
             Err(self.error.clone())

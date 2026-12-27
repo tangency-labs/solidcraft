@@ -2305,6 +2305,7 @@ pub(crate) fn glue_edges_general_searching(
         let mut sector_eu: Option<EdgeuseId> = None;
         let mut sector_fu: Option<FaceuseId> = None;
         if do_region_nesting {
+            crate::profile::profile_scope!(k, "heal::stitch::glue_sector");
             if let Some(s) = ignored(ed::find_radial_sector(
                 k,
                 b,
@@ -2494,6 +2495,7 @@ pub(crate) fn glue_edges_general_searching(
     }
 
     if do_region_nesting {
+        crate::profile::profile_scope!(k, "heal::stitch::glue_split_region");
         // Both region-nesting statuses stay ignored, as upstream does (the fork's 60a8a51
         // `SER`s them). By now the edges are merged and their shells joined: a returned
         // status would report this committed glue as failed, and a stitch that goes on past

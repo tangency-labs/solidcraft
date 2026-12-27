@@ -851,10 +851,8 @@ impl FilletBrep {
         let fillet_geom2 = fillet_geom2.ok_or_else(|| broken_link(OP_FIF, EU_NO_GEOM))?;
 
         // add this FilletEdge->Edgeuses to FilletGeoms Side Edgeuse lists
-        self.geom_mut(fillet_geom1)?
-            .add_side_fillet_edgeuse(prim_eu);
-        self.geom_mut(fillet_geom2)?
-            .add_side_fillet_edgeuse(mate_eu);
+        self.add_side_edgeuse(fillet_geom1, prim_eu)?;
+        self.add_side_edgeuse(fillet_geom2, mate_eu)?;
 
         // get FilletEdge->Vertices
         let start_fv =
@@ -883,6 +881,24 @@ impl FilletBrep {
         if !end_processed {
             return self.calc_fillet_int_fillet_with_context(k, end_fv, corners, context, target);
         }
+
+        let solver_tols = |g: FilletGeomId| -> Result<[f64; 2]> {
+            let solver = self
+                .geom(g)?
+                .fillet_solver()
+                .ok_or_else(|| broken_link(OP_FIF, GEOM_NO_SOLVER))?;
+            let solver = context.solver(solver)?;
+            Ok([solver.approx_tol_3d, solver.ang_tol_rad])
+        };
+        // (not upstream: the crossing may be worked out already)
+        let ([approx1, ang1], [approx2, ang2]) =
+            (solver_tols(fillet_geom1)?, solver_tols(fillet_geom2)?);
+        let asked = super::crossings_ahead::key_between(
+            [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?],
+            smos_min(approx1, approx2),
+            smos_min(ang1, ang2),
+        );
+        let ahead = self.take_crossing(k, e, [fillet_geom1, fillet_geom2], asked);
 
         // get intersecting filletSurfaces and FilletSolvers
         let g1 = self.geom(fillet_geom1)?;
@@ -928,23 +944,30 @@ impl FilletBrep {
             // &sDir is both the start and the end direction: the two-point intersection
             // unitises it in place before it reads the end direction
             let end_dir = dir.unitize_or_z();
-            let xsect = srf_srf_intersection(
-                k,
-                Some(start_pnt),
-                Some(end_pnt),
-                Some(&mut dir),
-                Some(end_dir),
-                fillet_surface1,
-                fillet_surface2,
-                approx_tol,
-                ang_tol,
-                SrfSrfOptions {
-                    skip_two_pnts_intersection: false,
-                    ref_point: None,
-                    closed_by_start_direction: false,
-                    heading_side_only: false,
-                },
-            );
+            let xsect = match ahead {
+                Some(curves) => Ok(SrfSrfCurves {
+                    curve_3d: curves.curve_3d,
+                    uv_curve1: curves.uv_curve1,
+                    uv_curve2: curves.uv_curve2,
+                }),
+                None => srf_srf_intersection(
+                    k,
+                    Some(start_pnt),
+                    Some(end_pnt),
+                    Some(&mut dir),
+                    Some(end_dir),
+                    fillet_surface1,
+                    fillet_surface2,
+                    approx_tol,
+                    ang_tol,
+                    SrfSrfOptions {
+                        skip_two_pnts_intersection: false,
+                        ref_point: None,
+                        closed_by_start_direction: false,
+                        heading_side_only: false,
+                    },
+                ),
+            };
             let xsect = match xsect {
                 Err(err)
                     if matches!(

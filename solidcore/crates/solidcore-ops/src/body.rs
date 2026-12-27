@@ -23,7 +23,9 @@ use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_s
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
+use solidcore::topology::brep::validation::{
+    check_brep, edge_tolerance_too_wide, BrepCheck, CheckLevel,
+};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::edgeuse::p1 as edgeuse_p1;
@@ -1419,7 +1421,12 @@ impl Expect {
     pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
         #[cfg(test)]
         INPUT_CHECKS.with(|c| c.set(c.get() + 1));
-        let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
+        solidcore::profile::profile_scope!(k, "finish::input_check");
+        // (an edge's tolerance alone can fail the check, which first makes every trim the body
+        // lacks, and no failed check is remembered)
+        let valid = self.solid
+            && !edge_tolerance_too_wide(input)?
+            && level2(k, input)?.is_some_and(|c| c.is_valid());
         Ok(Expect { valid, ..self })
     }
 
@@ -1605,6 +1612,9 @@ thread_local! {
 /// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
 /// as before, which names the test the result fails (or keeps it), so a judge can only spare
 /// a check, never refuse a result the check passes.
+///
+/// What it made to say so (the record, the body built from it) it may leave for its caller
+/// ([`leave_judged`]), who takes it with [`Body::take_judged`] instead of making it again.
 #[derive(Clone, Copy)]
 pub struct FinishJudge(pub fn(Body) -> Option<bool>);
 
@@ -1622,36 +1632,117 @@ impl std::fmt::Debug for FinishJudge {
     }
 }
 
+/// What a [`FinishJudge`] made of the body it judged, for its caller ([`leave_judged`]).
+type Left = Box<dyn std::any::Any + Send>;
+
+/// The last result a judge passed on this thread: which B-rep it was, the settings it was judged
+/// under, and what the judge left of it.
+struct Passed {
+    stamps: solidcore::topology::WriteStamps,
+    judge: FinishJudge,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+    left: Option<Left>,
+}
+
+impl Passed {
+    /// Whether this is the pass of `body` as it is now, under this thread's settings: the very
+    /// B-rep judged, nothing written to it since ([`Brep::write_stamps`]).
+    fn is_of(&self, body: &Body) -> bool {
+        self.fixes == crate::session::current_fixes()
+            && self.certify == crate::session::proves()
+            && self.stamps == body.lock().write_stamps()
+    }
+}
+
+thread_local! {
+    /// On a judge's own thread: what it leaves ([`leave_judged`]).
+    static LEFT: std::cell::RefCell<Option<Left>> = const { std::cell::RefCell::new(None) };
+    /// On a blend's thread: the last result its judge passed, until its caller takes it
+    /// ([`Body::take_judged`]) or the next result is judged.
+    static PASSED: std::cell::RefCell<Option<Passed>> = const { std::cell::RefCell::new(None) };
+    /// [`results_judged`].
+    static JUDGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many results this thread's blends have asked a [`FinishJudge`] about (a count that only
+/// grows): each is one whole check of a result, on the judge's own thread.
+#[must_use]
+pub fn results_judged() -> u64 {
+    JUDGED.with(std::cell::Cell::get)
+}
+
+/// For a [`FinishJudge`], from inside it: leaves `left`, what it made of the body it judges, for
+/// the blend's caller ([`Body::take_judged`]). Kept only where the judge then passes the body.
+pub fn leave_judged(left: Box<dyn std::any::Any + Send>) {
+    LEFT.with(|l| l.replace(Some(left)));
+}
+
+impl Body {
+    /// What the judge of the last blend on this thread left of its result ([`leave_judged`]),
+    /// where this body is that result: the very B-rep it passed, nothing written to it since,
+    /// under the same fixes and "Certify geometry". Given once; asked for another body, or after
+    /// a change, it is dropped.
+    #[must_use]
+    pub fn take_judged(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        PASSED
+            .with(std::cell::RefCell::take)
+            .filter(|p| p.is_of(self))?
+            .left
+    }
+}
+
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
 /// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
-/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked. A pass is kept for the
+/// caller, with what the judge left ([`Body::take_judged`]).
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
 /// ([`Kernel::check_cancelled`]) when either stopped the judge.
 fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
+    solidcore::profile::profile_scope!(k, "finish::judge");
+    drop(PASSED.with(std::cell::RefCell::take));
     let copy = Body::from_kernel(brep_copy(k, b)?);
     let stop = k.cancel.clone();
-    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    let (verdict, left) = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
     k.check_cancelled("blend finish judge")?;
+    if verdict == Some(true) {
+        let passed = Passed {
+            stamps: b.write_stamps(),
+            judge,
+            fixes: k.fixes,
+            certify: k.certify_geometry,
+            left,
+        };
+        PASSED.with(|p| p.replace(Some(passed)));
+    }
     Ok(verdict)
 }
 
 /// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
 /// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
 /// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
-/// the blend's. `None` where it cannot say or its thread panicked.
+/// the blend's. `None` where it cannot say or its thread panicked. A body the same judge passed
+/// as the blend that built it finished, unchanged since, is not judged again.
 ///
 /// # Errors
 /// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
 pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
-    let verdict = judged_apart(
-        body,
-        judge,
-        crate::cancel::current(),
-        crate::session::current_fixes(),
-        crate::session::certifies(),
-    );
+    // (taken: the body goes with this call, so nobody asks for what the judge left of it)
+    let passed = PASSED.with(std::cell::RefCell::take);
+    let verdict = if passed.is_some_and(|p| p.judge == judge && p.is_of(&body)) {
+        Some(true)
+    } else {
+        judged_apart(
+            body,
+            judge,
+            crate::cancel::current(),
+            crate::session::current_fixes(),
+            crate::session::certifies(),
+        )
+        .0
+    };
     if crate::cancel::is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -1659,14 +1750,16 @@ pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Opt
 }
 
 /// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
-/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+/// `fixes` and "Certify geometry" `certify`, and what it left ([`leave_judged`]). `None` where it
+/// cannot say or its thread panicked.
 fn judged_apart(
     copy: Body,
     judge: FinishJudge,
     stop: Option<solidcore::kernel::CancelToken>,
     fixes: solidcore::kernel::UpstreamFixes,
     certify: bool,
-) -> Option<bool> {
+) -> (Option<bool>, Option<Left>) {
+    JUDGED.with(|n| n.set(n.get().wrapping_add(1)));
     let fuel = crate::fuel::current();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
@@ -1680,15 +1773,15 @@ fn judged_apart(
                         })
                     })
                 };
-                match &stop {
+                let verdict = match &stop {
                     Some(token) => crate::cancel::within(token, run),
                     None => run(),
-                }
+                };
+                (verdict, LEFT.with(std::cell::RefCell::take))
             })
-            .ok()?
-            .join()
             .ok()
-            .flatten()
+            .and_then(|judging| judging.join().ok())
+            .unwrap_or_default()
     })
 }
 
@@ -1714,6 +1807,7 @@ fn invalid_as_held(
             return Ok(None);
         }
     }
+    solidcore::profile::profile_scope!(k, "finish::level_2");
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
@@ -2134,6 +2228,54 @@ mod tests {
             with_body("second", &body, |_, _| Ok(()))
         });
         assert_eq!(r, Ok(()));
+    }
+
+    /// What a blend's judge leaves is given for the very result it passed, once: not for a copy
+    /// of it, not once the result was written to, not under another "Certify geometry", and not
+    /// where the judge does not pass the result.
+    #[test]
+    fn what_a_judge_leaves_is_given_only_for_the_result_it_passed() {
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn passes(copy: Body) -> Option<bool> {
+            leave_judged(Box::new(copy.counts().unwrap()[0]));
+            Some(true)
+        }
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn fails(copy: Body) -> Option<bool> {
+            leave_judged(Box::new(copy.counts().unwrap()[0]));
+            Some(false)
+        }
+        let rounded = |judge: fn(Body) -> Option<bool>| {
+            let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+            let options = crate::BlendOptions {
+                judge: Some(FinishJudge(judge)),
+                ..crate::BlendOptions::default()
+            };
+            crate::blend_with(
+                &b,
+                crate::Blend::Round,
+                &[0],
+                &[1.0],
+                &[],
+                crate::Corners::Filled,
+                options,
+            )
+            .unwrap();
+            b
+        };
+        let faces = |left: Option<Left>| left.map(|l| *l.downcast::<usize>().unwrap());
+        let b = rounded(passes);
+        assert_eq!(faces(b.take_judged()), Some(7));
+        assert_eq!(faces(b.take_judged()), None, "given once");
+        let b = rounded(passes);
+        assert_eq!(faces(b.copy().unwrap().take_judged()), None, "a copy");
+        let b = rounded(passes);
+        b.lock().set_validate_only(true);
+        assert_eq!(faces(b.take_judged()), None, "written to since");
+        let b = rounded(passes);
+        let other = crate::session::certifying(false, || b.take_judged());
+        assert_eq!(faces(other), None, "another setting");
+        assert_eq!(faces(rounded(fails).take_judged()), None, "not passed");
     }
 
     /// The faces of `b` without their UV trims.

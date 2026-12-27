@@ -127,6 +127,7 @@ use crate::blend::fillet_geom::p1::{set_rail_curve, FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{compute_uv_vectors, FilletSolver};
 use crate::blend::fillet_solver::p3::StepSolveOutcome;
 use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_standard_solver::touch_circle::note_per_end_run_on;
 use crate::blend::law_corners::LawCornerPieces;
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p3::PointSolveOptions;
@@ -528,6 +529,26 @@ pub trait FilletSolverOps {
         point: &mut TsectPnt,
     ) -> Result<bool>;
 
+    /// Not upstream: where the next section asked of the solver lies, between its solved
+    /// sections `from` and `to` (`step` apart along the trace) at `share` of the way, with its
+    /// feet near `uv`: the solver starts that one solve there. A start only: the solve's own
+    /// equations and the caller's checks decide. Nothing by default.
+    ///
+    /// # Errors
+    ///
+    /// The solver's (a cancellation).
+    fn start_next_section(
+        &mut self,
+        _k: &Kernel,
+        _uv: [Point2; 2],
+        _from: &TsectPnt,
+        _to: &TsectPnt,
+        _step: f64,
+        _share: f64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// `SetSurfacesToZeroOffset()`: saves the offsets of the solver's offset surfaces
     /// and sets them to zero (`void` upstream).
     ///
@@ -569,6 +590,27 @@ pub trait FilletSolverOps {
         Ok(None)
     }
 
+    /// Not upstream: whether the solver holds a chamfer's setbacks at every station and the two
+    /// faces at `point` run smoothly into each other: the radius that holds them grows without
+    /// bound there. `false` by default.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn held_walls_are_smooth(&self, _point: &TsectPnt) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Not upstream: whether the run-on of a chamfer that holds its setbacks at every station has done its work at `point`: both contacts are well past the ends of their faces'
+    /// surfaces, and the surfaces' continuations are closing on each other. `false` by default.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn held_run_on_is_over(&self, _k: &Kernel, _point: &TsectPnt) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Minimum radius allowed on a curved-support extension at `point`, if capped above
     /// tolerance.
     ///
@@ -577,6 +619,12 @@ pub trait FilletSolverOps {
     /// The solver's failure.
     fn extension_radius_floor(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
         Ok(None)
+    }
+
+    /// Not upstream: whether the trace of a variable round whose ends run on by themselves may
+    /// end at `point`; `true` where that is not known (the default).
+    fn per_end_run_on_ends(&mut self, _point: &TsectPnt) -> bool {
+        true
     }
 
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
@@ -1772,10 +1820,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let Ok(corners) = solver.radius_corner_parameters() else {
             return Ok(());
         };
+        // (asked once, not for each corner: each asking reads the whole law)
+        if solver.is_at_radius_corner(tsect) {
+            return Ok(());
+        }
         for &corner in &corners {
-            if solver.is_at_radius_corner(tsect)
-                || (corner - from_param) * (corner - to_param) >= 0.0
-            {
+            if (corner - from_param) * (corner - to_param) >= 0.0 {
                 continue;
             }
 
@@ -1874,17 +1924,46 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(out);
         }
 
+        // Not upstream: so does a chamfer that holds its setbacks where the continued faces come
+        // smooth to each other. Its contacts never meet, but its centre runs off without bound
+        // while they stand still, and the trace walked to its point limit. No shorter step from
+        // here does better, so it ends at once. Faces that were smooth at the point before too
+        // are not running together here, and go on as before.
+        if si.on_extension() && solver.held_walls_are_smooth(tsect)? {
+            if let Some(&before) = si.curve_points().iter().rev().nth(1) {
+                if !solver.held_walls_are_smooth(si.point(before)?)? {
+                    out.terminal_contact = true;
+                    return Ok(out);
+                }
+            }
+        }
+
+        // Not upstream: and one that holds its setbacks, before the continued faces run
+        // together. Such faces never quite come smooth to each other: its centre goes out a
+        // hundred times the setbacks, turns back there in a hairpin and comes in again, and no
+        // rounding lets the proof of its section close on that turn (20 s on a loft's long edge).
+        if si.on_extension() && solver.held_run_on_is_over(k, tsect)? {
+            out.terminal_contact = true;
+            return Ok(out);
+        }
+
         // On an extension of a variable-radius trace where at least one support face is
         // curved, stop once the extrapolated radius pinches to zero (below tolerance
         // after having been above it, or non-positive): offsetting a curved surface past
         // `r = 0` switches the offset onto the opposite side and flips the rails across
         // the intersection edge, blowing up skinning. Two planar faces form a straight
         // double cone through `r = 0` and keep their existing continuation.
-        let check_curved_pinch = si.on_extension()
-            && solver.has_variable_radius_law()
+        let curved_extension = si.on_extension()
             && solver.offset_radii_can_change()?
             && !(is_planar_support(k, si.surface(SrfIndex::First), si.this_approx_tol_3d)
                 && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d));
+        let check_curved_pinch = curved_extension && solver.has_variable_radius_law();
+        // A trace that is not stopped so notes where it would have been: a refused round is
+        // built with its run-on stopped per end only where that is another round.
+        let watched = curved_extension && !check_curved_pinch;
+        if watched && solver.per_end_run_on_ends(tsect) {
+            note_per_end_run_on();
+        }
         let tsect_radius = if check_curved_pinch {
             solver.offset_radius_at(tsect)?
         } else {
@@ -1959,6 +2038,21 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // quit when NR iteration can't find a next step value
         if !step.found_answer {
             return Ok(out);
+        }
+
+        if watched {
+            let along = |p: &TsectPnt| p.user_doubles.first().copied();
+            let before = match si.curve_points().iter().rev().nth(1) {
+                Some(&before) => along(si.point(before)?),
+                None => None,
+            };
+            let turned = match (before, along(tsect), along(next_tsp)) {
+                (Some(a), Some(b), Some(c)) => (c - b) * (b - a) < 0.0,
+                _ => false,
+            };
+            if turned || solver.per_end_run_on_ends(next_tsp) {
+                note_per_end_run_on();
+            }
         }
 
         // On an extension of a variable-radius trace with a curved support face, never
@@ -2225,6 +2319,14 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 let mut part_flags = StepSolve::default();
                 let mut part = TsectPnt::new();
                 solver.reload_surface_offsets()?;
+                // (the middle, tested first, is solved from the span's start alone, so that a
+                // span that ends on another branch is still caught; the others start from the
+                // spans' own feet, a Newton step or two off)
+                if param != 0.5 {
+                    let [a, b] = [uv_crv0.evaluate_point(param), uv_crv1.evaluate_point(param)];
+                    let feet = [Point2::new(a.x, a.y), Point2::new(b.x, b.y)];
+                    solver.start_next_section(k, feet, tsect, next_tsp, step_size, param)?;
+                }
                 solver.step_solve(
                     k,
                     tsect,
@@ -2247,6 +2349,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     si.uv_domains[1].clamp_point(part.uv_pos(SrfIndex::Second)),
                 )?;
                 for (rail, contact) in rails.into_iter().zip([contact0, contact1]) {
+                    // (within the tolerance at the section's own parameter already: the rail's
+                    // nearest point is no farther)
+                    if rail.evaluate_point(param).distance_squared(contact) <= tol_sq {
+                        continue;
+                    }
                     let rail_curve = Curve::from(*rail);
                     let (on, sol) = rail_curve.local_point_solve::<()>(
                         k,
@@ -3067,6 +3174,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let uv1 = mid_pnt.uv_pos(SrfIndex::First);
         let uv2 = mid_pnt.uv_pos(SrfIndex::Second);
         let plane_normal = mid_pnt.crv_deriv().unitize()?;
+        let span = pj1.curve_parameter - pj.curve_parameter;
+        solver.start_next_section(k, [uv1, uv2], pj, pj1, span, frac)?;
 
         // find filletPoint on given plane satisfying geometry
         //   requirements implemented in derived SmFilletSolver class
@@ -3944,6 +4053,16 @@ mod tests {
     impl FilletSolverOps for ClipSolver {
         type FilletGeom = ();
 
+        /// A test marks such a point with a 1 in its first user double.
+        fn held_walls_are_smooth(&self, point: &TsectPnt) -> Result<bool> {
+            Ok(point.user_doubles.first() == Some(&1.0))
+        }
+
+        /// A test marks such a point with a 2 there.
+        fn held_run_on_is_over(&self, _k: &Kernel, point: &TsectPnt) -> Result<bool> {
+            Ok(point.user_doubles.first() == Some(&2.0))
+        }
+
         fn point_on_plane_solve(
             &mut self,
             _k: &Kernel,
@@ -4208,6 +4327,52 @@ mod tests {
         let r = fi.compute_next_point(&mut s, k, p, 0.5, n).unwrap();
         assert!(r.found_good_point && r.clipped);
         assert_eq!(fi.base.base.point(n).unwrap().curve_parameter, 0.05);
+    }
+
+    /// A held chamfer's trace ends at the first point on its extension where the faces run
+    /// smoothly into each other. Before the extension, and where they were smooth at the point
+    /// before too, it goes on. So it ends where the solver says the run-on is over (a 2).
+    #[test]
+    fn a_held_chamfer_s_extension_ends_where_its_walls_run_smooth() {
+        let k = &Kernel::default();
+        let (a, b) = surfaces();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        for (before, here, extending, ends) in [
+            (0.0, 0.0, true, false),
+            (0.0, 1.0, true, true),
+            (1.0, 1.0, true, false),
+            (0.0, 1.0, false, false),
+            (0.0, 2.0, true, true),
+            (0.0, 2.0, false, false),
+        ] {
+            let mut fi: FilletIntersector<'_, '_, NoSurfaceHandle, ()> =
+                FilletIntersector::new(k, &a, &d, &b, &d, None).unwrap();
+            let mut last = None;
+            for (u, t, mark) in [(0.1, 0.0, before), (0.2, 0.1, here)] {
+                let mut point = pnt([u, 0.0], [u, 0.0], [1.0, 0.0, 0.0], t);
+                point.user_doubles[0] = mark;
+                let id = fi.base.base.alloc_point(point);
+                fi.base.base.add_point_to_curve(id).unwrap();
+                last = Some(id);
+            }
+            let next = fi.base.base.alloc_point(TsectPnt::new());
+            if !extending {
+                fi.base.base.end_point = Some(next);
+            }
+            let mut s = ClipSolver {
+                clip: 0.2,
+                fail: false,
+                unclipped_landing: None,
+            };
+            let r = fi
+                .compute_next_point(&mut s, k, last.unwrap(), 0.5, next)
+                .unwrap();
+            assert_eq!(
+                (r.terminal_contact, r.found_good_point),
+                (ends, !ends),
+                "before {before}, here {here}, extending {extending}"
+            );
+        }
     }
 
     #[test]

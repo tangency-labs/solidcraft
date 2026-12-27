@@ -1,0 +1,1 @@
+offset: a point dropped on a curve that lies on a round starts from that round at the accuracy asked for, not at the one an earlier drop asked for; the last digits can differ

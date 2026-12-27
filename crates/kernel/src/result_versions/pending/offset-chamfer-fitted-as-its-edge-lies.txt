@@ -1,0 +1,1 @@
+offset: a chamfer of an edge whose tolerance is near the widest the check takes is fitted to the edge's distance from its faces, as a round is; it was fitted to four times that tolerance and refused

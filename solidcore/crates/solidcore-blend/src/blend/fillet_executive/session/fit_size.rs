@@ -37,8 +37,9 @@ use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
-    ball_section_at, ops_of, rolls_a_ball, set_ball_radius,
+    ball_section_at, is_rotationally_invariant, ops_of, rolls_a_ball, set_ball_radius,
 };
+use crate::blend::fillet_executive::session::tangent_rollover::largest_held_by_rim;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_executive::FitKind;
 use crate::blend::fillet_geom::p1::FilletBrep;
@@ -54,16 +55,22 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
+use crate::intersect::topology_solver::p2::face_box_holds_surface;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::api_queries::edge_bounding_box;
+use crate::query::distance_bound::plane_distance_lower_bound;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use solidcore_kernel::{count_apart, work_out_beside, works_alone, Beside};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 const OP: &str = "blend::fillet_executive::session::fit_size";
 
@@ -782,7 +789,26 @@ impl BallSearch {
         };
         let mut lo = 0.0;
         let mut h_lo = h_0;
-        for i in 1..=STEPS {
+        let mut first = 1;
+        // over a plane `h` is a line from `h_0`: where it stays above 0 there is no ball, and
+        // else the steps before its root are above 0
+        if matches!(base_j.kind(), SurfaceKind::Plane(_)) {
+            let falls = ratio_j - side_j * ratio_k * n.dot(nj0);
+            if h_0 - max * falls > 1.0e-9 * (1.0 + q.max_dimension() + reach) {
+                return Ok(None);
+            }
+            // (a cast of a number out of range is held to the range)
+            let before = ((h_0 / falls * STEPS as f64 / max).floor() as usize).min(STEPS);
+            if before > 1 {
+                let at = max * (before - 1) as f64 / STEPS as f64;
+                if let Some(h_at) = h(solver, at)?.filter(|&h_at| h_at > 0.0) {
+                    lo = at;
+                    h_lo = h_at;
+                    first = before;
+                }
+            }
+        }
+        for i in first..=STEPS {
             let hi = max * i as f64 / STEPS as f64;
             let Some(h_hi) = h(solver, hi)? else {
                 break;
@@ -1589,6 +1615,9 @@ fn meets_surface_of(
 /// on another sheet of the rolled-onto face's surface (beyond a boss, against the extension
 /// of the other face). Such a solver of another kind than a constant ball is not sized.
 ///
+/// Not the fork's: where the least bound is a ledge's rim that holds larger rounds, and the size
+/// asked is past those too, the size is the largest the rim holds ([`largest_held_by_rim`]).
+///
 /// # Errors
 ///
 /// Those of [`ball_through`], [`rolls_through`] and the topology lookups.
@@ -1598,7 +1627,174 @@ pub fn largest_size_on_its_faces(
     solver: &mut SolverObject,
     only: Option<FaceId>,
 ) -> Result<Option<FaceFit<FaceId>>> {
-    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+    match least_bound_on_its_faces(k, target, solver, only)? {
+        Some(bound) => fit_of_bound(k, target, solver, only, bound),
+        None => Ok(None),
+    }
+}
+
+/// The least size [`largest_size_on_its_faces`] finds on the boundary of a blend's faces.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LeastBound {
+    size: f64,
+    kind: FitKind,
+    /// The face, the point of its boundary and the edge there.
+    face: FaceId,
+    at: Option<Point3>,
+    edge: EdgeId,
+}
+
+/// Whether `solver`'s blend is sized by its radius ([`Sizing::kind`]), and so a size
+/// [`largest_size_on_its_faces`] finds is one.
+///
+/// # Errors
+/// Those of the solver's lookups.
+pub(super) fn sized_by_radius(solver: &SolverObject) -> Result<bool> {
+    Ok(sizing_of(solver)?.is_some_and(|s| s.kind == FitKind::Radius))
+}
+
+/// An edge of the blend's faces that can bound its size ([`least_bound_on_its_faces`]).
+struct BoundaryEdge {
+    rail: usize,
+    face: FaceId,
+    edge: EdgeId,
+    curve: crate::curve::curve::Curve,
+    ivl: Extent1d,
+    /// The tolerance the curve lies on its face within.
+    off: f64,
+    /// No ball through a point of the edge is smaller, and none gives a smaller size.
+    least_ball: f64,
+    least_size: f64,
+}
+
+/// [`distance_to_support`] of `edge` from the station before the `j`th of [`STEPS`] to the one
+/// after it: all of the edge that a search starting at that station asks.
+///
+/// # Errors
+/// Those of [`distance_to_support`].
+fn distance_about_station(
+    k: &Kernel,
+    solver: &SolverObject,
+    edge: &BoundaryEdge,
+    j: usize,
+) -> Result<f64> {
+    let at = |j: usize| edge.ivl.evaluate(j as f64 / STEPS as f64);
+    let about = Extent1d::from_min_max(at(j.saturating_sub(1)), at((j + 1).min(STEPS)));
+    distance_to_support(k, solver, 1 - edge.rail, &edge.curve, &about, edge.off)
+}
+
+/// A lower bound of the distance from `curve` over `ivl` to the whole plane or cone the
+/// `solver`'s ball touches on its side `lk`: that from the middle of the curve's box, less the
+/// box's half diagonal, ten tolerances and the rounding. 0 or less where none is known.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn distance_to_support(
+    k: &Kernel,
+    solver: &SolverObject,
+    lk: usize,
+    curve: &crate::curve::curve::Curve,
+    ivl: &Extent1d,
+    tolerance: f64,
+) -> Result<f64> {
+    // (a side rolled onto a sharp edge: the ball touches the edge, not the pipe about it)
+    let rolled = solver.base().rolled_edges.get(lk).copied().flatten();
+    if rolled.is_some() {
+        return Ok(0.0);
+    }
+    let Some(slot) = solver.base().surface(lk)? else {
+        return Ok(0.0);
+    };
+    let support = slot.surface.base_surface();
+    if !face_box_holds_surface(support) {
+        return Ok(0.0);
+    }
+    let request = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let bbox = curve.calculate_bounding_box(k, ivl, request, false);
+    let Some(bbox) = bbox.ok().and_then(|b| b.normal) else {
+        return Ok(0.0);
+    };
+    let half = (bbox.max() - bbox.min()) * 0.5;
+    let middle = bbox.min() + half;
+    let (far, reach) = match support.kind() {
+        // (the box reaches this far across a plane, less than its half diagonal)
+        SurfaceKind::Plane(plane) => {
+            let (_, n, _) = plane.is_planar();
+            let across = half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs();
+            (plane_distance_lower_bound(plane, middle), across)
+        }
+        SurfaceKind::Cone(cone) => (cone.distance_lower_bound(middle), half.length()),
+        _ => (None, 0.0),
+    };
+    let rounding = 1.0e-9 * (1.0 + middle.max_dimension() + half.length());
+    Ok(far.map_or(0.0, |d| d - reach - 10.0 * tolerance - rounding))
+}
+
+/// Whether every point of `on` gives the `solver`'s blend one size. The filleted edge `blended` is a
+/// whole circle, both faces it rolls on are cones or cylinders about its axis, and `on` is a circle
+/// about that axis too: turning all of it about the axis changes only which point is asked. (Not
+/// beside a plane, which a search at one point extends towards that point only.)
+///
+/// # Errors
+/// Those of the solver's surfaces and the topology lookups.
+fn sized_alike_all_round(
+    target: &Brep,
+    solver: &SolverObject,
+    blended: EdgeId,
+    on: &BoundaryEdge,
+) -> Result<bool> {
+    let base = solver.base();
+    if base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+        || !edge::is_closed(target, blended)?
+    {
+        return Ok(false);
+    }
+    let (Some((centre, axis, _)), Some((other, along, _))) = (
+        edge::curve(target, blended)?.and_then(circle_of),
+        circle_of(&on.curve),
+    ) else {
+        return Ok(false);
+    };
+    let (Ok(axis), Ok(along)) = (axis.unitize(), along.unitize()) else {
+        return Ok(false);
+    };
+    let off = other - centre;
+    if along.cross(axis).length() > EFF_ZERO
+        || off.cross(axis).length() > EFF_ZERO * (1.0 + off.length())
+    {
+        return Ok(false);
+    }
+    for rail in 0..2 {
+        let turns = base.surface(rail)?.is_some_and(|s| {
+            let support = s.surface.base_surface();
+            matches!(support.kind(), SurfaceKind::Cone(_))
+                && is_rotationally_invariant(support, centre, axis)
+        });
+        if !turns {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The search of [`largest_size_on_its_faces`] over the boundaries of the blend's faces.
+///
+/// The edges that can hold the least size are searched first, and what cannot hold a smaller one
+/// than found is not: the answer is that of searching every edge at every station in turn.
+///
+/// # Errors
+/// Those of [`largest_size_on_its_faces`].
+pub(super) fn least_bound_on_its_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    only: Option<FaceId>,
+) -> Result<Option<LeastBound>> {
     let Some(Sizing {
         kind,
         ratio,
@@ -1628,6 +1824,22 @@ pub fn largest_size_on_its_faces(
     // touching both surfaces at that point at once, which bounds nothing the rails reach
     let pair = [eu::face(target, eu0)?, eu::face(target, eu1)?];
     let tolerance = target.tolerance();
+    // A ball through a point of an edge touches the other support as well. Its centre is
+    // `rho |r0|` from the point and `rho |r1|` from that support, so the support is at most
+    // `rho (|r0| + |r1|)` away; it is at most the chord away too, and a setback held at a
+    // station is at least half its chord ([`held_setback`]).
+    let [r0, r1] = ratio;
+    let bounds = |far: f64| -> (f64, f64) {
+        let far = far.max(0.0);
+        let ball = far / (r0.abs() + r1.abs());
+        let size = match station {
+            Some(own) => 0.5 * far / own,
+            None if kind == FitKind::Chord => far,
+            None => ball,
+        };
+        (ball, size)
+    };
+    let mut boundary: Vec<BoundaryEdge> = Vec::new();
     // (T-7073, #36895) a chamfer held at every station is refused by this size, so it must be the
     // shape's, wherever its surfaces are split: a split bounds no rail, and a side edge at an end
     // of the filleted edge is one edge past each split of it. Its far piece can come back onto the
@@ -1691,49 +1903,150 @@ pub fn largest_size_on_its_faces(
             if rail_ends.contains(&p0) || rail_ends.contains(&p1) {
                 continue; // a side edge at an end of the rail: the rail ends on it
             }
-            let curve = curve.clone();
             let ivl = edge::interval(target, e)?;
-            let mut rho_at = |solver: &mut SolverObject, t: f64| -> Result<f64> {
-                let q = curve.evaluate_point(k, ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
-                if confirm {
-                    // a ball of a solver with a rolled rail (a constant ball): no bound where
-                    // the solver does not roll it, kept where its section is not found
-                    let through =
-                        search.ball_through_at(k, &*target, solver, rail, q, max, Some(ratio))?;
-                    let Some((rho, _, at)) = through else {
-                        return Ok(BIG_DOUBLE);
-                    };
-                    return Ok(match rolls_through(k, target, solver, rail, q, rho, at)? {
-                        Some(false) => BIG_DOUBLE,
-                        Some(true) | None => rho,
-                    });
-                }
-                Ok(
-                    match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => match station {
-                            // (T-7073) the factor of its own setback it holds there
-                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
-                            None if kind == FitKind::Chord => chord,
-                            None => rho,
-                        },
-                        None => BIG_DOUBLE,
-                    },
-                )
+            let mut on = BoundaryEdge {
+                rail,
+                face,
+                edge: e,
+                off: tolerance.max(edge::tolerance(target, e)?),
+                curve,
+                ivl,
+                least_ball: 0.0,
+                least_size: 0.0,
             };
-            let mut least = BIG_DOUBLE;
-            let mut at = 0.0;
-            for j in 0..=STEPS {
-                let rho = rho_at(solver, j as f64 / STEPS as f64)?;
-                if rho < least {
-                    least = rho;
-                    at = j as f64 / STEPS as f64;
+            let mut far = distance_to_support(k, solver, 1 - rail, &on.curve, &ivl, on.off)?;
+            if !(far > 0.0) {
+                // (a long edge's box holds the support where none of its parts' does)
+                far = f64::INFINITY;
+                for j in 0..=STEPS {
+                    far = far.min(distance_about_station(k, solver, &on, j)?);
+                    if !(far > 0.0) {
+                        break;
+                    }
                 }
             }
-            if !(least < BIG_DOUBLE) {
+            (on.least_ball, on.least_size) = bounds(far);
+            boundary.push(on);
+        }
+    }
+    let mut order: Vec<usize> = (0..boundary.len()).collect();
+    order.sort_by(|&a, &b| {
+        let low = |i: usize| boundary.get(i).map_or(0.0, |on| on.least_size);
+        low(a).total_cmp(&low(b)).then(a.cmp(&b))
+    });
+    // the least bound, and the place of its edge: of equal ones the first edge's
+    let mut found: Option<(LeastBound, usize)> = None;
+    for place in order {
+        let Some(on) = boundary.get(place) else {
+            continue;
+        };
+        let smallest = found.map(|(least, at)| (least.size, at));
+        if on.least_ball > max
+            || smallest.is_some_and(|(size, at)| {
+                on.least_size > size || (on.least_size >= size && place > at)
+            })
+        {
+            continue;
+        }
+        let rail = on.rail;
+        let alike = sized_alike_all_round(target, solver, blended, on)?;
+        let mut rho_at = |solver: &mut SolverObject, t: f64| -> Result<f64> {
+            let q = on
+                .curve
+                .evaluate_point(k, on.ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
+            if confirm {
+                // a ball of a solver with a rolled rail (a constant ball): no bound where
+                // the solver does not roll it, kept where its section is not found
+                let through =
+                    search.ball_through_at(k, &*target, solver, rail, q, max, Some(ratio))?;
+                let Some((rho, _, at)) = through else {
+                    return Ok(BIG_DOUBLE);
+                };
+                return Ok(match rolls_through(k, target, solver, rail, q, rho, at)? {
+                    Some(false) => BIG_DOUBLE,
+                    Some(true) | None => rho,
+                });
+            }
+            Ok(
+                match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
+                    Some((rho, chord)) => match station {
+                        // (T-7073) the factor of its own setback it holds there
+                        Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
+                        None if kind == FitKind::Chord => chord,
+                        None => rho,
+                    },
+                    None => BIG_DOUBLE,
+                },
+            )
+        };
+        if alike {
+            // (its middle, the seams being at its ends; where that says nothing, as any other)
+            let size = rho_at(solver, 0.5)?;
+            if size < BIG_DOUBLE {
+                if smallest.is_none_or(|(least, at)| size < least || (size <= least && place < at))
+                {
+                    found = Some((
+                        LeastBound {
+                            size,
+                            kind,
+                            face: on.face,
+                            at: Some(on.curve.evaluate_point(k, on.ivl.evaluate(0.5))?),
+                            edge: on.edge,
+                        },
+                        place,
+                    ));
+                }
                 continue;
             }
+        }
+        let mut least = BIG_DOUBLE;
+        let mut least_station = 0;
+        // the stations about which no size is as small as the one found, with the least there
+        let mut passed: Vec<(usize, f64)> = Vec::new();
+        for j in 0..=STEPS {
+            let (ball, size) = bounds(distance_about_station(k, solver, on, j)?);
+            if ball > max {
+                continue; // no ball is looked for that large
+            }
+            if smallest.is_some_and(|(found, _)| size > found) {
+                passed.push((j, size));
+                continue;
+            }
+            let rho = rho_at(solver, j as f64 / STEPS as f64)?;
+            if rho < least {
+                least = rho;
+                least_station = j;
+            }
+        }
+        if !(least < BIG_DOUBLE) {
+            continue;
+        }
+        if smallest.is_some_and(|(found, _)| least > found) {
+            // The search goes on about the station of the least size. Where that is one passed,
+            // no size about it is as small as the one found.
+            let mut from_passed = false;
+            for (j, size) in passed {
+                if size > least {
+                    continue;
+                }
+                let rho = rho_at(solver, j as f64 / STEPS as f64)?;
+                if rho < least || (rho <= least && j < least_station) {
+                    from_passed = true;
+                    break;
+                }
+            }
+            if from_passed {
+                continue;
+            }
+        }
+        let mut least_at = least_station as f64 / STEPS as f64;
+        // (no size is below 0)
+        if least > 0.0 {
             let step = 1.0 / STEPS as f64;
-            let (mut a, mut b) = (smos_max(0.0, at - step), smos_min(1.0, at + step));
+            let (mut a, mut b) = (
+                smos_max(0.0, least_at - step),
+                smos_min(1.0, least_at + step),
+            );
             let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
             let mut x1 = b - golden * (b - a);
             let mut x2 = a + golden * (b - a);
@@ -1755,7 +2068,6 @@ pub fn largest_size_on_its_faces(
                 }
             }
             // where it is least: the boundary point of the least of the three
-            let mut least_at = at;
             if f1 < least {
                 least = f1;
                 least_at = x1;
@@ -1764,20 +2076,56 @@ pub fn largest_size_on_its_faces(
                 least = f2;
                 least_at = x2;
             }
-            if found.is_none_or(|(r, _, _, _)| least < r) {
-                let t = ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
-                found = Some((least, face, Some(curve.evaluate_point(k, t)?), e));
-            }
+        }
+        if smallest.is_none_or(|(size, at)| least < size || (least <= size && place < at)) {
+            let t = on.ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
+            found = Some((
+                LeastBound {
+                    size: least,
+                    kind,
+                    face: on.face,
+                    at: Some(on.curve.evaluate_point(k, t)?),
+                    edge: on.edge,
+                },
+                place,
+            ));
         }
     }
-    let Some((size, face, at, bound)) = found else {
-        return Ok(None);
-    };
+    Ok(found.map(|(bound, _)| bound))
+}
+
+/// What [`largest_size_on_its_faces`] says of the least bound its search found.
+///
+/// # Errors
+/// Those of [`largest_size_on_its_faces`].
+pub(super) fn fit_of_bound(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    only: Option<FaceId>,
+    bound: LeastBound,
+) -> Result<Option<FaceFit<FaceId>>> {
+    let LeastBound {
+        size,
+        kind,
+        face,
+        at,
+        edge: bound,
+    } = bound;
+    let tangency = solver.base().tangency_tolerance;
+    let confirm = solver.base().rolled_faces.iter().any(Option::is_some);
     // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
     // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
     // sheet's free edge) counts as not smooth, so the fit still returns its size as before
     let smooth_bound =
         test_manifold_tangent_rollover(k, target, bound, tangency).is_ok_and(|(rolls, _)| rolls);
+    // not the fork's: that edge, a ledge's rim, can hold larger rounds, though not one as large as
+    // asked
+    if only.is_none() && kind == FitKind::Radius && !smooth_bound && !confirm {
+        if let Some(held) = largest_held_by_rim(k, target, solver, face, bound)? {
+            return Ok(Some(held));
+        }
+    }
     Ok(Some(FaceFit {
         size,
         kind,
@@ -1785,6 +2133,71 @@ pub fn largest_size_on_its_faces(
         at,
         smooth_bound,
     }))
+}
+
+/// The most copies of the target made for one [`bounds_ahead`]: solvers past it share one. A
+/// constant, so that the copies do not depend on the machine.
+const MOST_SHARES: usize = 8;
+
+/// The most edges of the target a copy may have for each solver bounded on it: copying an edge
+/// with its faces takes some 6 to 20 us, bounding a chamfer held at every station milliseconds.
+const EDGES_A_SOLVER: usize = 100;
+
+/// [`least_bound_on_its_faces`] worked out by [`bounds_ahead`].
+pub(super) type BoundAhead = Beside<Result<Option<LeastBound>>>;
+
+/// [`least_bound_on_its_faces`] of each of `solvers` over all its faces, beside each other, each
+/// solver worked on in place as its own call would (a search may extend its offsets), on copies
+/// of the target. The caller takes each answer in its turn. One that writes to its copy, which
+/// the target must get too, is left out, and so is all that share does after it.
+pub(super) fn bounds_ahead<'s>(
+    k: &Kernel,
+    target: &Brep,
+    solvers: impl Iterator<Item = (usize, &'s mut SolverObject)>,
+) -> BTreeMap<usize, BoundAhead> {
+    let mut found = BTreeMap::new();
+    if works_alone(k) {
+        return found;
+    }
+    let solvers: Vec<_> = solvers.collect();
+    let count = solvers.len().min(MOST_SHARES);
+    // (a few blends on a large part: the copies would take longer than the searches)
+    if count < 2 || target.edges().len() > EDGES_A_SOLVER * (solvers.len() / count) {
+        return found;
+    }
+    let mut dealt: Vec<Vec<(usize, &mut SolverObject)>> = Vec::new();
+    dealt.resize_with(count, Vec::new);
+    for (at, item) in solvers.into_iter().enumerate() {
+        if let Some(share) = dealt.get_mut(at % count) {
+            share.push(item);
+        }
+    }
+    let shares: Vec<_> = dealt
+        .into_iter()
+        .filter_map(|share| {
+            Some(Mutex::new((
+                target.clone_for_trial_keeping_definitions().ok()?,
+                share,
+            )))
+        })
+        .collect();
+    let made = work_out_beside(k, shares.len(), |wk, i| {
+        let mut bounds = Vec::new();
+        if let Some(Ok(mut share)) = shares.get(i).map(Mutex::lock) {
+            let (copy, solvers) = &mut *share;
+            let before = copy.write_stamps();
+            for (index, solver) in solvers.iter_mut() {
+                let bound = count_apart(wk, |wk| least_bound_on_its_faces(wk, copy, solver, None));
+                if copy.write_stamps() != before {
+                    break;
+                }
+                bounds.push((*index, bound));
+            }
+        }
+        bounds
+    });
+    found.extend(made.into_iter().flatten().flat_map(Beside::uncounted));
+    found
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): whether the
@@ -3243,7 +3656,7 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
     let Some(frame) = knife_frame(k, target, e)? else {
         return Ok(None);
     };
-    let mut supports = std::collections::BTreeMap::new();
+    let mut supports = BTreeMap::new();
     for &f in target.face_list() {
         let fits = match support_of(target, f)? {
             Some(p @ Support::Plane(..)) => Some(p),
@@ -3587,6 +4000,103 @@ mod tests {
         assert!((at(-TIP, 0.0) - TIP * TIP / (4.0 * R)).abs() <= 1e-12 * TIP * TIP);
         assert!((at(-R, -R) - R).abs() <= 1e-12 * R);
         assert!((at(-TIP, -R) - 184.033_068_783_068_8).abs() < 1e-9);
+    }
+
+    /// The sphere's bound of an edge's distance to a support never passes the edge's points'.
+    #[test]
+    fn the_distance_to_a_support_is_never_past_the_edges_nearest_point() {
+        use crate::blend::fillet_executive::session::SolverObject;
+        use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
+        use crate::blend::fillet_standard_solver::p1::constant_radius_from_edgeuse;
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::{edge, edgeuse::p1 as eu};
+
+        let mut k = crate::Kernel::default();
+        let mut b = create_box(&mut k, crate::Point3::ZERO, 40.0, 30.0, 10.0).unwrap();
+        let edges: Vec<_> = b.edges().ids().collect();
+        let edgeuse = eu::primary_edgeuse(&b, edges[0]).unwrap().unwrap();
+        let mut pseudo = FilletBrep::new();
+        let solver = constant_radius_from_edgeuse(
+            &k,
+            &mut b,
+            &mut pseudo,
+            FilletSolverId(0),
+            1e-6,
+            0.5,
+            0.03,
+            1.0,
+            edgeuse,
+            None,
+        )
+        .unwrap();
+        let solver = SolverObject::ConstantRadius(Box::new(solver));
+        let mut most = 0.0_f64;
+        for lk in 0..2 {
+            let slot = solver.base().surface(lk).unwrap().unwrap();
+            let SurfaceKind::Plane(plane) = slot.surface.base_surface().kind() else {
+                panic!("a box's face is a plane")
+            };
+            let (at, normal, _) = plane.is_planar();
+            for &e in &edges {
+                let curve = edge::evaluation_curve(&b, e).unwrap().unwrap().clone();
+                let ivl = edge::interval(&b, e).unwrap();
+                let far = super::distance_to_support(&k, &solver, lk, &curve, &ivl, 1e-6).unwrap();
+                for t in [0.0, 0.5, 1.0] {
+                    let q = curve.evaluate_point(&k, ivl.evaluate(t)).unwrap();
+                    assert!(far <= (q - at).dot(normal).abs(), "side {lk}: {far}");
+                }
+                most = most.max(far);
+            }
+        }
+        assert!(most > 20.0, "{most}");
+    }
+
+    /// The least size a box's rounds are bounded at is the width of the narrower face beside the
+    /// edge, whichever edge is asked first and whichever edges are left out by their distance.
+    #[test]
+    fn a_box_edge_is_bounded_by_its_narrower_face() {
+        use crate::blend::fillet_executive::session::SolverObject;
+        use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
+        use crate::blend::fillet_standard_solver::p1::constant_radius_from_edgeuse;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{edge, edgeuse::p1 as eu};
+
+        let mut k = crate::Kernel::default();
+        let mut b = create_box(&mut k, crate::Point3::ZERO, 40.0, 30.0, 10.0).unwrap();
+        let edges: Vec<_> = b.edges().ids().collect();
+        for (i, &e) in edges.iter().enumerate() {
+            let curve = edge::evaluation_curve(&b, e).unwrap().unwrap();
+            let ivl = edge::interval(&b, e).unwrap();
+            let along = curve.evaluate_point(&k, ivl.max()).unwrap()
+                - curve.evaluate_point(&k, ivl.min()).unwrap();
+            let width = [(along.x, 40.0_f64), (along.y, 30.0), (along.z, 10.0)]
+                .into_iter()
+                .filter(|(d, _)| d.abs() < 1e-6)
+                .map(|(_, w)| w)
+                .fold(f64::INFINITY, f64::min);
+            let edgeuse = eu::primary_edgeuse(&b, e).unwrap().unwrap();
+            let mut pseudo = FilletBrep::new();
+            let solver = constant_radius_from_edgeuse(
+                &k,
+                &mut b,
+                &mut pseudo,
+                FilletSolverId(0),
+                1e-6,
+                0.5,
+                0.03,
+                0.75 * width,
+                edgeuse,
+                None,
+            )
+            .unwrap();
+            let mut solver = SolverObject::ConstantRadius(Box::new(solver));
+            let bound = super::least_bound_on_its_faces(&k, &mut b, &mut solver, None)
+                .unwrap()
+                .unwrap();
+            let size = bound.size;
+            assert!((size - width).abs() < 1e-6, "edge {i}: {size}");
+        }
     }
 
     /// A face index past the solver's two is the caller's input, refused before it is read:

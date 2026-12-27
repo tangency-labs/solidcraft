@@ -6,7 +6,8 @@
 //! holds the grid, the order of the candidates and the budget. It reads no clock, so the size
 //! found is the same on every computer and however busy it is.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::math::det;
 
@@ -95,7 +96,9 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
 /// refusal) is usually within a step or two of it: that size is tried next (unless it is within 1% of the
 /// size refused, which says nothing of where the largest lies), and once it builds the sizes
 /// above it are tried 1, 2, 4, ... steps up until one is refused, so a close estimate settles the
-/// search in two or three blends where bisection takes eleven or more. Where building is monotone
+/// search in two or three blends where bisection takes eleven or more. A `hint` within 1% of the
+/// request waits until a size has built, then is tried once in the same way: a request a little
+/// past the limit then takes a few blends too. Where building is monotone
 /// in the size (everything below the largest that fits builds), the size found is the one
 /// bisection finds; it never depends on how the bracket narrowed.
 ///
@@ -135,10 +138,13 @@ pub fn largest_that_fits<B, E>(
     // ball is as wide as a face it rolls on) says only that the size was refused, and the blend
     // just under such a limit can be the slowest to try: on the engine fuzzer's seed-2 design a
     // 2.99 mm round ran 834 s before it failed, where bisection's 1.5 mm took 2 s.
-    let lead = |estimate: f64, refused: f64| {
-        (estimate < 0.99 * refused).then(|| (estimate / q * (1.0 + 1e-12)).floor() as u64)
-    };
+    let below = |estimate: f64| (estimate / q * (1.0 + 1e-12)).floor() as u64;
+    let lead = |estimate: f64, refused: f64| (estimate < 0.99 * refused).then(|| below(estimate));
     let mut next_hint = hint.and_then(|e| lead(e, size));
+    // The request's own estimate where it is that close. Once a size builds (the first midpoint, as
+    // a rule) the largest may well lie next to the request, and bisection would end there: the
+    // estimate is tried then, once.
+    let mut close_hint = hint.filter(|_| next_hint.is_none()).map(below);
     // Steps up from `lo` while climbing from a built estimate.
     let mut climb: Option<u64> = None;
     // Share the budget between exploration and refinement. Reserve enough calls to bisect the
@@ -150,10 +156,9 @@ pub fn largest_that_fits<B, E>(
         let cap =
             2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
         let guided = if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
-            match next_hint
-                .take()
-                .filter(|h| lo < *h && *h < hi && !attempted.contains(h))
-            {
+            let untried = |h: &u64| lo < *h && *h < hi && !attempted.contains(h);
+            let close = close_hint.take_if(|_| best.is_some()).filter(untried);
+            match next_hint.take().filter(untried).or(close) {
                 Some(h) => Some((h, true)),
                 None => climb.map(|step| (lo.saturating_add(step).min(hi - 1), false)),
             }
@@ -334,6 +339,68 @@ pub fn largest_that_fits_near<B, E>(
     let mut search = largest_that_fits(size, None, budget, blend, refusal)?;
     search.tried += tried;
     Ok(search)
+}
+
+/// How many sizes refused, with none built, make [`sizes_ahead`] follow the refusals first.
+const REFUSED_FIRST: usize = 4;
+
+/// (not upstream) The sizes `search` may ask for next, at most `most`, where `tried` holds what
+/// became of those it asked for (`None`: built): first the one it asks for now, then those it asks
+/// for if that one builds and if it does not, and so on. None once it has all it asks for.
+///
+/// For a caller that tries sizes beside each other, ahead of a search that asks for one after
+/// another: `search` runs the search with the outcomes it is given for its candidates
+/// ([`largest_that_fits`], say, a refusal its own failure), so the sizes are the search's own, and
+/// what it finds from them is what it finds alone. Which of two outcomes is followed says only which
+/// sizes are tried ahead: a size over one refused is taken as refused, one under one built as built.
+/// Once [`REFUSED_FIRST`] sizes are refused and none is built, the sizes asked for if all of them are
+/// refused come before the others: most such searches end with nothing built, one size at a time.
+pub fn sizes_ahead(
+    search: impl Fn(&dyn Fn(f64) -> Result<(), FitRefusal>),
+    tried: &[(f64, Option<FitRefusal>)],
+    most: usize,
+) -> Vec<f64> {
+    let failing = tried.len() >= REFUSED_FIRST && tried.iter().all(|(_, made)| made.is_some());
+    let mut ahead: Vec<f64> = Vec::new();
+    let mut paths = VecDeque::from([tried.to_vec()]);
+    // (two paths can come to one size, so the paths have an end of their own)
+    for _ in 0..most.saturating_mul(16) {
+        let Some(path) = paths.pop_front().filter(|_| ahead.len() < most) else {
+            break;
+        };
+        let asked = Cell::new(None);
+        search(
+            &|at| match path.iter().find(|(n, _)| n.to_bits() == at.to_bits()) {
+                Some((_, None)) => Ok(()),
+                Some((_, Some(refusal))) => Err(*refusal),
+                None => {
+                    asked.set(Some(at));
+                    Err(FitRefusal::Stop)
+                }
+            },
+        );
+        let Some(at) = asked.get() else { continue };
+        if !ahead.iter().any(|n| n.to_bits() == at.to_bits()) {
+            ahead.push(at);
+        }
+        let over = path.iter().any(|(n, made)| *n < at && made.is_some());
+        let under = path.iter().any(|(n, made)| *n > at && made.is_none());
+        for (made, follow) in [
+            (None, under || !over),
+            (Some(FitRefusal::Failed), over || !under),
+        ] {
+            if follow {
+                let mut next = path.clone();
+                next.push((at, made));
+                if failing && made.is_some() {
+                    paths.push_front(next);
+                } else {
+                    paths.push_back(next);
+                }
+            }
+        }
+    }
+    ahead
 }
 
 #[cfg(test)]

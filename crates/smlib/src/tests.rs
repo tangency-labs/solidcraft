@@ -171,6 +171,13 @@ const NO_KERNEL: &[&str] = &[
     "cut_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // the same, told failing
+    "with_input_failing",
+    // edges too loose for the check, read off the body: `false` where they cannot be read
+    "edge_too_loose",
+    "keeps_a_loose_edge_of",
+    // the tags the next blend's own copy takes: the blend's kernel calls answer, and `tagged`'s
+    "blending_tagged",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
     "from_profile",
     // what an error already in hand stands for, no kernel call
@@ -267,6 +274,7 @@ const ANSWERING: &[&str] = &[
     "refuting_point",
     "mass_properties",
     "clearly_encloses_volume",
+    "volume_range",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
@@ -276,6 +284,7 @@ const ANSWERING: &[&str] = &[
     "tagged",
     "history",
     "check",
+    "note_checked",
     "check_local",
     "face_flat_corners",
     "has_trim_pole_at_middle",
@@ -489,6 +498,7 @@ fn every_entry_point_answers() {
     );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
+    says("volume_range", a.volume_range());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };
@@ -498,6 +508,7 @@ fn every_entry_point_answers() {
     says("is_manifold_solid", a.is_manifold_solid());
     says("history", says("tagged", a.tagged(0)).unwrap().history());
     says("check", a.check(CheckLevel::All));
+    says("note_checked", a.note_checked());
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
     says("face_flat_corners", a.face_flat_corners(0));
