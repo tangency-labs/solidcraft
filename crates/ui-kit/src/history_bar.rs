@@ -100,6 +100,18 @@ pub enum Action {
     Menu { step: u64, at: Pos2 },
     /// A step dropped in `slot`; `before` as for [`Action::Seek`].
     Reorder { step: u64, slot: usize, before: bool },
+    /// A chip of the app's own ([`Strip::movable`]) dropped in `slot`; `before` as for
+    /// [`Action::Seek`].
+    MoveChip { chip: egui::Id, slot: usize, before: bool },
+    /// A step or a chip dropped on the app's chip `into`, which takes it.
+    PutInto { item: Item, into: egui::Id },
+}
+
+/// What a drag on the bar carries: a step, or a chip of the app's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Step(u64),
+    Chip(egui::Id),
 }
 
 /// What the app draws in the strip.
@@ -147,7 +159,32 @@ struct Tail {
 #[derive(Clone, Debug, PartialEq)]
 enum Drag {
     Marker,
-    Step(u64),
+    Item(Item),
+}
+
+/// A chip of the app's own that can be dragged, and whether it takes what is dropped on it.
+#[derive(Clone, Copy, Debug)]
+struct Movable {
+    chip: egui::Id,
+    rect: Rect,
+    takes: bool,
+}
+
+/// How much of a chip's left end still means the place before it, on a chip that takes drops.
+const BEFORE_CHIP: f32 = 6.0;
+
+/// The chip a drag of `drag` at screen x lands on: the dragged one itself (nothing moves), or one
+/// that takes it.
+fn chip_at(movable: &[Movable], drag: &Drag, x: f32) -> Option<Movable> {
+    let Drag::Item(item) = drag else { return None };
+    movable
+        .iter()
+        .find(|m| {
+            let own = *item == Item::Chip(m.chip);
+            let left = if own { m.rect.left() } else { m.rect.left() + BEFORE_CHIP };
+            (own || m.takes) && (left..=m.rect.right()).contains(&x)
+        })
+        .copied()
 }
 
 #[cfg(test)]
@@ -178,6 +215,8 @@ pub struct Strip<'u, 'b> {
     /// Each open tray: where it starts, its place under the chips, its depth, and the slot after
     /// the steps it holds (none when it holds none).
     trays: Vec<(f32, egui::layers::ShapeIdx, usize, Option<usize>)>,
+    /// The app's chips that can be dragged.
+    movable: Vec<Movable>,
     drag: Option<Drag>,
     hovered: Option<u64>,
     edit: Option<u64>,
@@ -248,6 +287,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         heads: Vec::new(),
         tails: Vec::new(),
         trays: Vec::new(),
+        movable: Vec::new(),
         drag,
         hovered: None,
         edit: None,
@@ -261,7 +301,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     if bar.marker >= bar.steps && strip.marker_rect.is_none() {
         strip.marker_rect = Some(end_marker);
     }
-    let Strip { ui, painter: p, x: end, xs, folded, heads, tails, marker_rect, mut drag, hovered, edit, mut actions, .. } = strip;
+    let Strip { ui, painter: p, x: end, xs, folded, heads, tails, movable, marker_rect, mut drag, hovered, edit, mut actions, .. } = strip;
     let marker = bar.marker;
     let drop_end = end_marker.center().x;
     // Between chips, only the four-point gap grabs the marker. The painted circle may
@@ -305,8 +345,14 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     // At the marker's slot, which side of the marker the pointer is on: before it, a dropped
     // step stays in the model; after it, the step is rolled back.
     let before_marker = |slot: usize, x: f32| slot < marker || (slot == marker && marker_rect.is_none_or(|mr| x < mr.center().x));
+    // On a chip that takes the dragged one, the chip is outlined instead of a place beside it.
+    let onto = drag.as_ref().zip(pointer).and_then(|(dg, pp)| chip_at(&movable, dg, pp.x));
+    if let Some(chip) = onto.filter(|m| m.takes && drag != Some(Drag::Item(Item::Chip(m.chip)))) {
+        p.rect_stroke(chip.rect, t.control_radius, egui::Stroke::new(t.space_2, bar.drag_accent.color), egui::StrokeKind::Inside);
+    }
     // The marker dropped where it already is needs no bar: the marker shows the spot.
     if let (Some(dg), Some(pp)) = (drag.as_ref(), pointer)
+        && onto.is_none()
         && let (local, stop) = slot_at(&xs, &folded, &heads, &tails, drop_end, pp.x)
         && !(matches!(dg, Drag::Marker) && local == marker)
     {
@@ -336,7 +382,13 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         match dg {
             Drag::Marker if sought == Some(slot) => {}
             Drag::Marker => actions.push(Action::Seek { slot, before }),
-            Drag::Step(step) => actions.push(Action::Reorder { step, slot, before }),
+            Drag::Item(item) => match (onto, item) {
+                (Some(on), item) if on.takes && item != Item::Chip(on.chip) => actions.push(Action::PutInto { item, into: on.chip }),
+                // Let go on itself, a chip stays where it is.
+                (Some(_), _) => {}
+                (None, Item::Step(step)) => actions.push(Action::Reorder { step, slot, before }),
+                (None, Item::Chip(chip)) => actions.push(Action::MoveChip { chip, slot, before }),
+            },
         }
     }
     ui.data_mut(|d| match drag {
@@ -467,7 +519,7 @@ impl Strip<'_, '_> {
             Some(name) => solidcraft_ui_registry::publish_shared_handle(name, br.center()),
             None => solidcraft_ui_registry::publish_handle(&format!("{}{}", self.bar.handles.step, step.label), br.center()),
         }
-        let dragged = self.drag == Some(Drag::Step(step.id));
+        let dragged = self.drag == Some(Drag::Item(Item::Step(step.id)));
         // Out of view and not dragged, the chip is left out unless it has the focus or a popup is
         // open; its id is worked out only to compare with a focused one.
         if !self.ui.clip_rect().intersects(br) && !dragged {
@@ -512,7 +564,7 @@ impl Strip<'_, '_> {
             self.painter.circle_filled(pos2(br.center().x, br.bottom() + t.space_3), t.space_2, self.bar.accent.color);
         }
         if self.bar.reorder && resp.drag_started() {
-            self.drag = Some(Drag::Step(step.id));
+            self.drag = Some(Drag::Item(Item::Step(step.id)));
         }
         let resp = resp.backing_on_hover_ui(|ui| (step.tip)().show(ui));
         if resp.clicked() {
@@ -570,6 +622,26 @@ impl Strip<'_, '_> {
             self.folded.push((rect, start));
         }
         rect
+    }
+
+    /// The chip of the app's own being dragged.
+    pub fn dragged_chip(&self) -> Option<egui::Id> {
+        match self.drag {
+            Some(Drag::Item(Item::Chip(chip))) => Some(chip),
+            _ => None,
+        }
+    }
+
+    /// Lets the app's chip just drawn at `rect` be dragged as steps are: `grabbed` when a drag of
+    /// it starts now. With `takes`, a step or chip dropped on it goes into it
+    /// ([`Action::PutInto`]) unless dropped on its left end, which stays the place before it.
+    pub fn movable(&mut self, chip: egui::Id, rect: Rect, grabbed: bool, takes: bool) {
+        if self.bar.reorder {
+            self.movable.push(Movable { chip, rect, takes });
+            if grabbed {
+                self.drag = Some(Drag::Item(Item::Chip(chip)));
+            }
+        }
     }
 
     /// Ends the innermost open tray here, returning its right edge: a drop at its last slot left

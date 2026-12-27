@@ -1409,7 +1409,7 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `next`, the design with the features `moving` already listed in the folder `target`, with them
 /// moved next to what the folder holds besides them, or, when it holds nothing, next to what the
-/// nearest folder around it holds, or to each other. They go after it when one of them stands
+/// nearest folder around it holds, or to each other and the folders they were in. They go after it when one of them stands
 /// after its first feature, else before it, and to its other side when that would break a feature.
 /// They are active or rolled back as the feature they land next to. Returns the design and the
 /// model the move was checked on.
@@ -1429,7 +1429,9 @@ fn move_beside_folder(
         folder = s.doc.timeline_groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
     }
     if beside.is_empty() {
-        beside.clone_from(moving);
+        // Clear of the folders they leave, which they would split.
+        beside = group_feature_ids(&s.doc, &outermost_folders(&s.doc, moving));
+        beside.extend(moving.iter().copied());
     }
     let features = &s.doc.features;
     let place = |ids: &std::collections::BTreeSet<u64>| {
@@ -1447,6 +1449,23 @@ fn move_beside_folder(
     let (after, before) = ((last.saturating_add(1), last), (first, first));
     let (one, other) = if moving_last < first { (before, after) } else { (after, before) };
     go(one.0, one.1).or_else(|refusal| go(other.0, other.1).map_err(|_| refusal))
+}
+
+/// The outermost timeline folders around `features`.
+fn outermost_folders(doc: &Document, features: &std::collections::BTreeSet<u64>) -> Vec<ObjectId> {
+    let parents: BTreeMap<ObjectId, Option<ObjectId>> = doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+    let holding = doc.timeline_groups.iter().filter(|group| group.features.iter().any(|feature| features.contains(feature)));
+    holding
+        .map(|group| {
+            let mut id = group.id;
+            // Bounded, so a loop of parents in a damaged design ends.
+            for _ in 0..parents.len() {
+                let Some(parent) = parents.get(&id).copied().flatten() else { break };
+                id = parent;
+            }
+            id
+        })
+        .collect()
 }
 
 /// Moves each feature of `leaving` (those that just left their folder for the top level) that still

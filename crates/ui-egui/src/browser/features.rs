@@ -249,7 +249,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
             for &folder in chain.get(kept..).unwrap_or_default() {
                 if !hidden && let Some(folder) = folders.iter().find(|f| f.id == folder) {
                     window.catch_up(rows.ui());
-                    folder_row(app, rows, folder, depth + 1 + around.len());
+                    folder_row(app, rows, folder, depth + 1 + around.len(), None);
                     window.catch_up(rows.ui());
                 }
                 hidden = hidden || !crate::timeline_folders::is_open(app, folder, true);
@@ -283,6 +283,8 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     let drag_id = rows.ui().scope_id().with(("sc_browser_history_drag", &scope));
     let mut dragged = app.tree.content.current_mut().feature_drags.get(&drag_id).cloned();
     let mut drops: Vec<DropSlot> = Vec::new();
+    // Each folder's header, which takes rows dropped on it, and its first feature's position.
+    let mut headers: Vec<(Rect, ObjectId, usize)> = Vec::new();
     // The marker is drawn and dragged only in the active component's History: in every other
     // folder it would sit at the end of each one and clutter the tree. Another component rolled
     // back shows where with a faint marker that doesn't drag.
@@ -331,7 +333,9 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
                 // Headers are few: always built, like the marker row.
                 if let Some(folder) = folders.iter().find(|f| f.id == folder) {
                     window.catch_up(rows.ui());
-                    folder_row(app, rows, folder, depth + 1 + around.len());
+                    if let Some(rect) = folder_row(app, rows, folder, depth + 1 + around.len(), Some(&mut dragged)) {
+                        headers.push((rect, folder.id, outside.position));
+                    }
                     window.catch_up(rows.ui());
                 }
                 hidden = !crate::timeline_folders::is_open(app, folder, true);
@@ -401,7 +405,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     if let Some(resp) = &marker_resp {
         drag_marker(app, rows.ui(), resp, &slots, marker);
     }
-    drag_rows(app, rows.ui(), &plan, drag_id, dragged, &drops, marker_y);
+    drag_rows(app, rows.ui(), &plan, drag_id, dragged, &drops, &headers, marker_y);
 }
 
 /// Whether this History folder is the active component's, the one the marker is shown in: the
@@ -602,6 +606,9 @@ fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<
     }
 }
 
+/// How much of a folder header's top and bottom still means the place before or after it.
+const HEADER_EDGE: f32 = crate::ui_kit::TREE_ROW_HEIGHT / 4.0;
+
 /// The timeline folders around `feature`, outermost first.
 fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<ObjectId> {
     let mut chain = Vec::new();
@@ -619,8 +626,9 @@ fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<ObjectId> {
 }
 
 /// A timeline folder's header (#7221): the vertical History's fold, a click picks it, a double
-/// or slow second click or F2 renames it in the row, and its menu is the vertical History's.
-fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folder: &TimelineGroup, depth: usize) {
+/// or slow second click or F2 renames it in the row, and its menu is the vertical History's. In the
+/// History (`drag`), a drag of the row moves the folder (#33865). Returns where the row is.
+fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folder: &TimelineGroup, depth: usize, drag: Option<&mut Option<FeatureDrag>>) -> Option<Rect> {
     let open = crate::timeline_folders::is_open(app, folder.id, true);
     let selected = app.tree.picked_timeline_groups.contains(&folder.id);
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
@@ -687,6 +695,22 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folder: &TimelineGroup, d
             }
         }
     }
+    if let Some(drag) = drag
+        && !r.on_control
+        && let Some(resp) = r.resp.as_ref().filter(|resp| resp.drag_started())
+        && !app.menu.rename.as_ref().is_some_and(|rename| rename.inline && rename.what == what)
+        && let Some(source) = crate::semantic_content::current_source(app)
+    {
+        let origin_x = drag_origin_x(rows.ui(), resp);
+        let (features, groups) = crate::timeline_left::drag_folders(app, folder.id);
+        *drag = Some(FeatureDrag { source, features, groups, origin_x });
+    }
+    r.rect
+}
+
+/// Where across the rows the drag of `resp` started.
+fn drag_origin_x(ui: &egui::Ui, resp: &egui::Response) -> f32 {
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).map_or(0.0, |p| p.x)
 }
 
 /// Pick a folder as the vertical History does: on its own, or added and taken away with Ctrl.
@@ -967,12 +991,13 @@ fn feature_row(
     // In the History: a drag of the row (not of its fold arrow or eye) moves the feature (#9565).
     if let Some(drag) = drag
         && !r.on_control
-        && r.resp.as_ref().is_some_and(egui::Response::drag_started)
+        && let Some(resp) = r.resp.as_ref().filter(|resp| resp.drag_started())
         && let Some(source) = crate::semantic_content::current_source(app)
     {
-        let origin_x =
-            rows.ui().input(|i| i.pointer.press_origin()).or(r.resp.as_ref().and_then(egui::Response::interact_pointer_pos)).map_or(0.0, |p| p.x);
-        *drag = Some(FeatureDrag { source, features: crate::timeline_left::drag_features(app, id, selected), origin_x });
+        let origin_x = drag_origin_x(rows.ui(), resp);
+        let features = crate::timeline_left::drag_features(app, id, selected);
+        // Folders picked with the feature move with it, as in the vertical History.
+        *drag = Some(FeatureDrag { source, features, groups: app.tree.picked_timeline_groups.clone(), origin_x });
     }
     r.fold
 }
@@ -1037,8 +1062,11 @@ fn drag_marker(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, slots: 
     }
 }
 
-/// Dragging feature rows shows where they land with the History's drop bar; letting go moves them
-/// with the History's own move, before or behind the marker by the side of it they land on.
+/// Dragging feature and folder rows shows where they land with the History's drop bar; letting go
+/// moves them with the History's own move, before or behind the marker by the side of it they land
+/// on. On a folder's header, folders go into the folder: first when it is open, last when it is
+/// closed.
+#[allow(clippy::too_many_arguments)]
 fn drag_rows(
     app: &mut SolveApp,
     ui: &egui::Ui,
@@ -1046,6 +1074,7 @@ fn drag_rows(
     drag_id: egui::Id,
     dragged: Option<FeatureDrag>,
     drops: &[DropSlot],
+    headers: &[(Rect, ObjectId, usize)],
     marker_y: f32,
 ) {
     let Some(drag) = dragged else { return };
@@ -1078,17 +1107,43 @@ fn drag_rows(
         .filter(|p| ui.max_rect().x_range().contains(p.x) && p.y >= top - reach && p.y <= bottom + reach)
         .and_then(|p| drops.iter().min_by(|a, b| (a.y - p.y).abs().total_cmp(&(b.y - p.y).abs())).copied());
     let right = ui.ctx().pointer_latest_pos().map_or(0.0, |p| p.x - drag.origin_x);
+    let folders = &app.session.doc.timeline_groups;
+    // A folder never goes into itself or a folder in it.
+    let holds = |target: ObjectId| crate::timeline_left::can_hold(folders, &drag.groups, target);
+    // On a header, but for the edges that stay the places before and after it.
+    let header = slot
+        .filter(|_| !drag.groups.is_empty())
+        .and(ui.ctx().pointer_latest_pos())
+        .and_then(|p| headers.iter().find(|(rect, ..)| rect.shrink2(vec2(0.0, HEADER_EDGE)).y_range().contains(p.y)).copied());
     if released {
-        if let Some(drop) = slot {
-            let (group, _) = drop_group(&app.session.doc.timeline_groups, drop, right);
-            crate::timeline_left::drop_items(app, plan, &drag.features, &[], group, drop.position, drop.y < marker_y);
+        if let Some((rect, folder, first)) = header {
+            if holds(folder) {
+                let last = || {
+                    let inside = crate::timeline_left::folder_features(app, &[folder]);
+                    inside.last().and_then(|id| app.session.doc.feature_index(*id)).map_or(first, |index| index + 1)
+                };
+                let position = if crate::timeline_folders::is_open(app, folder, true) { first } else { last() };
+                crate::timeline_left::drop_items(app, plan, &drag.features, &drag.groups, Some(folder), position, rect.center().y < marker_y);
+            }
+        } else if let Some(drop) = slot {
+            let (group, _) = drop_group(folders, drop, right);
+            if group.is_none_or(holds) {
+                crate::timeline_left::drop_items(app, plan, &drag.features, &drag.groups, group, drop.position, drop.y < marker_y);
+            }
         }
         return;
     }
-    if let Some(drop) = slot {
+    if let Some((rect, folder, _)) = header {
+        if holds(folder) {
+            let t = Tokens::get();
+            ui.painter().rect_stroke(rect.shrink(1.0), t.radius_sm.saturating_sub(1), Stroke::new(2.0, t.sketch_accent), egui::StrokeKind::Inside);
+        }
+    } else if let Some(drop) = slot
+        && let (group, steps) = drop_group(folders, drop, right)
+        && group.is_none_or(holds)
+    {
         let rect = ui.max_rect();
         // Kept in a folder at its end, the bar starts one step in per folder (#24336).
-        let (_, steps) = drop_group(&app.session.doc.timeline_groups, drop, right);
         crate::ui_kit::history_drop_bar(
             ui.painter(),
             Rect::from_min_max(pos2((rect.left() + 4.0 + steps as f32 * INDENT).min(rect.right() - 5.0), drop.y), pos2(rect.right() - 5.0, drop.y)),
@@ -2818,6 +2873,60 @@ mod tests {
         assert!(crate::context_menu::rename_selection(&mut h.app, Pos2::ZERO), "F2 renames the picked folder");
         h.frames(2);
         assert!(h.app.menu.rename.as_ref().is_some_and(|rename| rename.inline), "in its row, not in a box");
+    }
+
+    /// #33865: in the History in the browser a folder's header row is dragged as one block: past a
+    /// feature, onto another folder's header into that folder (last, when it is closed), and out
+    /// again; never into itself.
+    #[test]
+    fn browser_history_folders_drag_to_reorder_nest_and_come_out() {
+        let mut h = Harness::new();
+        for (i, name) in ["One", "Two", "Three", "Four"].into_iter().enumerate() {
+            h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[10 * i, 0, 0],"name":name,"operation":"new_body"})).unwrap();
+        }
+        let group = |h: &mut Harness, name: &str, feature: &str| {
+            ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[feature],"name":name})).unwrap()["group"]).unwrap()
+        };
+        let (first, second) = (group(&mut h, "First", "Two"), group(&mut h, "Second", "Four"));
+        h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
+        h.frames(3);
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let parent = |h: &Harness, id| h.app.session.doc.timeline_groups.iter().find(|g| g.id == id).unwrap().parent;
+        let row = |h: &Harness, name: &str| {
+            let id = h.app.session.doc.find_feature(name).unwrap().id;
+            crate::scenario::handle_at(&format!("row:browser-feature:c0:{id}")).unwrap()
+        };
+        let header = |name: &str| crate::scenario::handle_at(&format!("browser-history-folder:{name}")).unwrap();
+        let drag = |h: &mut Harness, from: Pos2, to: Pos2| {
+            h.step(&json!({"drag":[[from.x, from.y],[to.x, to.y]]})).unwrap();
+            settle_heavy(h);
+            h.frames(2);
+        };
+
+        // Above One, the folder first in the history.
+        let to = row(&h, "One") - vec2(0.0, 11.0);
+        drag(&mut h, header("Second"), to);
+        assert_eq!(order(&h), ["Four", "One", "Two", "Three"]);
+        assert_eq!(parent(&h, second), None);
+
+        // On the closed First: last in it, and it opens.
+        crate::timeline_folders::set_open(&mut h.app, first, false);
+        h.frames(2);
+        drag(&mut h, header("Second"), header("First"));
+        assert_eq!(order(&h), ["One", "Two", "Four", "Three"]);
+        assert_eq!(parent(&h, second), Some(first));
+        assert!(crate::timeline_folders::is_open(&h.app, first, true));
+
+        // First onto Second, which is in it: nothing moves.
+        let before = h.app.session.doc.to_json();
+        drag(&mut h, header("First"), header("Second"));
+        assert_eq!(h.app.session.doc.to_json(), before);
+
+        // Below Three: out of the folder.
+        let to = row(&h, "Three") + vec2(0.0, 12.0);
+        drag(&mut h, header("Second"), to);
+        assert_eq!(order(&h), ["One", "Two", "Three", "Four"]);
+        assert_eq!(parent(&h, second), None);
     }
 
     /// #7221: a closed folder carries the worst mark of its features, Find in Timeline opens the

@@ -2028,6 +2028,15 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
                 let within: Vec<ObjectId> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
                 crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past, &within);
             }
+            // A folder moves as one block, by the same rules (#33865).
+            history_bar::Action::MoveChip { chip, slot, before } => {
+                let x = ui.input(|i| i.pointer.hover_pos()).map_or(f32::NEG_INFINITY, |p| p.x);
+                let past: Vec<ObjectId> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
+                let within: Vec<ObjectId> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
+                let target = history.folders.at_slot(position(slot, before), &past, &within);
+                crate::timeline_folders::drop_folder(app, chip, target, position(slot, before), before);
+            }
+            history_bar::Action::PutInto { item, into } => crate::timeline_folders::put_into(app, item, into),
         }
     }
 }
@@ -2107,9 +2116,18 @@ impl history_bar::Contents for BarSteps<'_> {
                     continue;
                 }
                 crate::timeline_fold::Entry::Folder(folder) => {
+                    let chip = crate::timeline_folders::chip_id(folder.id);
+                    let dragged = s.dragged_chip();
+                    let accent = if dragged == Some(chip) { crate::workspace::tab_accent(&t, "SKETCH") } else { strip.accent };
+                    let strip = crate::timeline_fold::Strip { accent, ..*strip };
+                    let mut grabbed = false;
                     let rect = s.chip(folder.start, folder.end, folder.open, folder.depth, |ui, p, at| {
-                        crate::timeline_folders::folder_chip(app, ui, p, at, &folder, history, strip)
+                        let (width, drag) = crate::timeline_folders::folder_chip(app, ui, p, at, &folder, history, &strip);
+                        grabbed = drag;
+                        width
                     });
+                    let takes = crate::timeline_folders::chip_takes(&app.session.doc.timeline_groups, &folder, dragged);
+                    s.movable(chip, rect, grabbed, takes);
                     if folder.open {
                         self.heads.push((folder.id, rect.left()));
                         open.push(Some(folder.id));
@@ -5322,6 +5340,64 @@ mod tests {
         h.settle();
         assert_eq!(order(&h), ["A", "B", "C", "D", "E"]);
         assert!(folder_names(&h, &[("Mid", &["B", "C", "D"])]), "dropped after the last feature in the tray, it joins it: {:?}", folders(&h));
+    }
+
+    /// A folder's chip is dragged as one block: past another feature, into another folder dropped
+    /// on its folded chip, and out again dropped past its tray. A place that breaks a feature is
+    /// refused (#33865).
+    #[test]
+    fn folder_chips_drag_to_reorder_nest_and_come_out() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = boxes(&["A", "B", "C", "D", "E", "F"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "One", "features": ["B"]})).unwrap();
+        h.app.run("timeline.group", json!({"name": "Two", "features": ["D", "E"]})).unwrap();
+        h.frames(2);
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let parent = |h: &Harness, name: &str| {
+            let groups = &h.app.session.doc.timeline_groups;
+            let up = groups.iter().find(|g| g.name == name).unwrap().parent;
+            up.map(|id| groups.iter().find(|g| g.id == id).unwrap().name.clone())
+        };
+
+        // Before A: the folder goes with what it holds.
+        let (two, a) = (handle_at("timeline-folder-chip:Two").unwrap(), handle_at("timeline:A").unwrap());
+        h.step(&json!({"drag": [[two.x, two.y], [a.x - 12.0, a.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["D", "E", "A", "B", "C", "F"]);
+        assert!(folder_names(&h, &[("One", &["B"]), ("Two", &["D", "E"])]), "{:?}", folders(&h));
+
+        // On the folded chip of One: into it, and One opens.
+        let (two, one) = (handle_at("timeline-folder-chip:Two").unwrap(), handle_at("timeline-folder-chip:One").unwrap());
+        h.step(&json!({"drag": [[two.x, two.y], [one.x, one.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "D", "E", "B", "C", "F"], "from before One: to its start, as Move to Folder");
+        assert_eq!(parent(&h, "Two").as_deref(), Some("One"));
+        assert!(handle_at("timeline-folder-chip:Two").is_some(), "One shows what it took");
+
+        // One into Two, which is in it: nothing moves.
+        let before = h.app.session.doc.to_json();
+        let (two, one) = (handle_at("timeline-folder-chip:Two").unwrap(), handle_at("timeline-folder-chip:One").unwrap());
+        h.step(&json!({"drag": [[one.x, one.y], [two.x, two.y]]})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.to_json(), before);
+
+        // Past the tray, at the end of the history: out of the folder.
+        let f = handle_at("timeline:F").unwrap();
+        h.step(&json!({"drag": [[two.x, two.y], [f.x + 13.0, f.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "F", "D", "E"]);
+        assert_eq!(parent(&h, "Two"), None);
+
+        // A folder of what rounds A can't go before A.
+        h.app.run("solid.fillet", json!({"edges": [[2.5, 0, 5]], "radius": 1, "name": "Round"})).unwrap();
+        h.app.run("timeline.group", json!({"name": "Rounds", "features": ["Round"]})).unwrap();
+        h.settle();
+        let before = h.app.session.doc.to_json();
+        let (rounds, a) = (rect_of("timeline-folder-chip:Rounds").unwrap().center(), handle_at("timeline:A").unwrap());
+        h.step(&json!({"drag": [[rounds.x, rounds.y], [a.x - 12.0, a.y]]})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.to_json(), before, "refused, nothing changes");
     }
 
     /// An assembly's STEP file (here one cylinder placed twice) shows as one folded chip named

@@ -1528,6 +1528,14 @@ fn features_moved_into_a_folder_go_next_to_what_it_holds() {
     assert_eq!(feature_names(&s), ["B", "D", "A", "C"]);
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == last).unwrap().parent, Some(first));
 
+    // From the middle of a folder into an empty one: right after the folder it leaves.
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let full = new_folder(&mut s, json!({"name": "Full", "features": ["A", "B", "C"]}));
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["B"], "group": empty}));
+    assert_eq!(feature_names(&s), ["A", "C", "B", "D"]);
+    assert_eq!((folder_names(&s, full), folder_names(&s, empty)), (vec!["A".to_string(), "C".into()], vec!["B".to_string()]));
+
     // Behind the history marker, a feature that joins an active folder becomes active with it.
     let mut s = boxes(&["A", "B", "C", "D"]);
     let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));

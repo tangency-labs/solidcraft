@@ -433,6 +433,11 @@ selected features, in the History or in the Browser's Features folder:
   SolidCraft refuses the move when a feature would fail in its new place.
 - **Move out of Folder** takes them out again.
 
+You can also drag features and folders in the History. A folder moves as one block with everything
+in it. Dropped on another folder it goes into that folder, and dropped past a folder's end it comes
+out again. A move that would put a feature before something it is built on is refused, and nothing
+changes.
+
 The same entries are in a folder's own menu, and **New Folder** and **Move to Folder** are in the
 command search. A folder can hold joints as well as features; closing it hides both.
 

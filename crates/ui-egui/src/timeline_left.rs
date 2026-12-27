@@ -85,7 +85,12 @@ fn nearest_vertical_slot(slots: &[VerticalSlot], y: f32) -> Option<VerticalSlot>
 }
 
 fn valid_folder_target(items: &DragItems, groups: &[solidcraft_engine::doc::TimelineGroup], target: ObjectId) -> bool {
-    !items.groups.iter().any(|source| *source == target || group_is_descendant(groups, target, *source))
+    can_hold(groups, &items.groups, target)
+}
+
+/// Whether folder `target` can take the folders `moving`: it is none of them, nor inside one.
+pub(crate) fn can_hold(groups: &[solidcraft_engine::doc::TimelineGroup], moving: &[ObjectId], target: ObjectId) -> bool {
+    !moving.iter().any(|source| *source == target || group_is_descendant(groups, target, *source))
 }
 
 /// Resolve the folder implied by a vertical drop. A folder row is always a target. At a
@@ -177,6 +182,15 @@ pub(crate) fn drag_features(app: &mut SolveApp, id: u64, selected: bool) -> Vec<
         select_only(app, TimelineItem::Feature(id));
     }
     selected_feature_ids(app)
+}
+
+/// The features and folders a drag starting on folder `id`'s row moves: what is picked, with the
+/// folder picked first when it isn't. Shared with the History in the browser (#33865).
+pub(crate) fn drag_folders(app: &mut SolveApp, id: ObjectId) -> (Vec<u64>, Vec<ObjectId>) {
+    if !app.tree.picked_timeline_groups.contains(&id) {
+        select_only(app, TimelineItem::Group(id));
+    }
+    (selected_feature_ids(app), app.tree.picked_timeline_groups.clone())
 }
 
 /// Drops dragged History items at timeline `position`, into folder `group` (`None`: the timeline
@@ -777,11 +791,9 @@ fn vertical_group_row(
         select_item(app, ui, TimelineItem::Group(group.id), order);
     }
     if !renaming && response.drag_started() {
-        if !app.tree.picked_timeline_groups.contains(&group.id) {
-            select_only(app, TimelineItem::Group(group.id));
-        }
+        let (features, groups) = drag_folders(app, group.id);
         let origin_x = drag_press_x(&response, rect.center().x);
-        *drag = Some(Drag::Items(selected_drag_items(app, origin_x, group.parent)));
+        *drag = Some(Drag::Items(DragItems { features, groups, origin_x, source_group: group.parent }));
     }
     if !renaming && response.double_clicked() {
         start_folder_rename(app, group.id);
