@@ -9001,6 +9001,85 @@ fn a_join_the_other_way_round_does_not_leave_out_the_crests_of_a_wave() {
     }
 }
 
+/// Two more plates with a wavy side joined to a box along it, 436 and 14 mm long. As the crossings are
+/// read first, each join is refused. Read another way it came out as a closed, valid solid without one
+/// of the crests past the box: 298.5 and 0.059 mm³ less. A join holds all of both, or it is refused.
+/// The union is the box, and the plate's thickness times the area of the crests.
+#[test]
+fn a_join_read_another_way_does_not_leave_out_the_crests_of_a_wave() {
+    let long = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.2813062167523668,
+        -0.5344164176923719,
+        0.5245131369606824,
+        0.5472333830678895,
+        -0.37191292950347576,
+        0.0,
+        0.4130206129784542,
+        0.5449862106047382,
+        0.06281055810612567,
+        0.40948771682191143,
+    ];
+    let short = [0.0, 0.0, 0.0, 0.004000290189372176, 0.0, -5.919391936141813e-05];
+    for (ys, step) in [(&long[..], 33.56023479756943), (&short[..], 2.732775465473492)] {
+        let (spans, end) = (ys.len() - 3, step * (ys.len() - 1) as f64);
+        let points: Vec<[f64; 2]> = ys.iter().enumerate().map(|(i, &y)| [step * i as f64, y]).collect();
+        let knots: Vec<usize> = [0; 3].into_iter().chain(0..=spans).chain([spans; 3]).collect();
+        let mut s = crate::session();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.spline.control_knots", json!({"points": points, "degree": 3, "knots": knots})),
+            ("sketch.line", json!({"points": [[0, ys[0]], [0, -3.0 * step], [end, -3.0 * step], [end, ys[ys.len() - 1]]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 2.0 * step, "body_name": "Plate"})),
+            (
+                "solid.box",
+                json!({"corner": [-step, -5.0 * step, -step], "length": end + 2.0 * step, "width": 5.0 * step, "height": 4.0 * step, "operation": "new", "body_name": "Box"}),
+            ),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let joined = s.execute("solid.combine", &json!({"target": "Plate", "tools": ["Box"], "operation": "join"}));
+        if joined.is_ok() {
+            let want = 20.0 * step * step * (end + 2.0 * step) + 2.0 * step * step * area_of_the_crests(ys);
+            let got = volume(&s, "Plate");
+            assert!((got - want).abs() < 1e-8 * want, "{got} expected {want}");
+        }
+    }
+}
+
+/// A box's face cuts a plate along its wavy side, which it runs beside for 20 mm, at most 0.02 mm off
+/// but at the end. As the crossings are read first, the cut is refused; read another way it is right,
+/// and is taken: the check that nothing was left out does not rely on a ray that runs along the wave.
+/// The plate is 0.5 thick, and what is left of it is the area above both the wave and the box's face.
+#[test]
+fn a_cut_along_a_shallow_wave_read_another_way_is_taken() {
+    let (step, top) = (20.73317048841343 / 3.0, 3.3538676875220337);
+    let ys = [0.0068700747403677214, -0.014273632060206855, 0.029651538318262498, -0.0616001803473141];
+    let end = 3.0 * step;
+    let points: Vec<[f64; 2]> = ys.iter().enumerate().map(|(i, &y)| [step * i as f64, y]).collect();
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.spline.control_point", json!({"points": points})),
+        ("sketch.line", json!({"points": [[end, ys[3]], [end, top], [0, top], [0, ys[0]]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.5, "body_name": "Plate"})),
+        (
+            "solid.box",
+            json!({"corner": [-1, -2.2573780702956934, -1], "length": end + 2.0, "width": 2.2573780702956934, "height": 2.5, "operation": "new", "body_name": "Box"}),
+        ),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let (got, want) = (volume(&s, "Plate"), 0.5 * (top * end - step * area_of_the_crests(&ys)));
+    assert!((got - want).abs() < 1e-6, "{got} expected {want}");
+}
+
 /// #36480: contacts one reading cannot settle. Closed forms: over `[-10, 10]` with knots at -0.05
 /// and 0.05 and only the end heights not 0, the side is `((|x| - 0.05) / 9.95)^3` times that end's
 /// height beyond the flat piece, 9.95 / 4 of area on each side; `a (x / 20)^4` over `[-20, 20]`

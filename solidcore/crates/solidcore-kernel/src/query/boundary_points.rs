@@ -31,7 +31,8 @@ const FACE_POINTS: u32 = 9;
 /// edges of `against` and by [`EDGE_PIECES`] equal steps, and those of a [`FACE_POINTS`] square grid
 /// over each face's domain that lie inside the face. An edge meets a face or an edge within
 /// `tolerance`: one that passes over the rim of a face by less is cut there, by the rim's edge.
-/// Both are read through clones that share their surface caches, and left as they are.
+/// Both are read through clones that share their surface caches, and left as they are. Edges and
+/// faces clear of one of the boxes `near` by more than `tolerance` are left out.
 ///
 /// # Errors
 ///
@@ -42,7 +43,9 @@ pub fn boundary_points(
     b: &Brep,
     against: &Brep,
     tolerance: f64,
+    near: &[Extent3d],
 ) -> Result<Vec<Point3>> {
+    let away = |bounds: &Extent3d| near.iter().any(|n| bounds.are_disjoint(n, tolerance));
     let mut b = b.clone_sharing_surface_caches();
     let mut against = against.clone_sharing_surface_caches();
     let mut walls: Vec<(FaceId, Extent3d)> = Vec::new();
@@ -67,12 +70,15 @@ pub fn boundary_points(
         };
         let interval = edge.interval;
         let curve = curve.copy(k)?;
-        let near = edge_box(k, &b, e)?;
+        let bounds = edge_box(k, &b, e)?;
+        if away(&bounds) {
+            continue;
+        }
         let mut cuts: Vec<f64> = (0..=EDGE_PIECES)
             .map(|i| interval.evaluate(f64::from(i) / f64::from(EDGE_PIECES)))
             .collect();
         for (f, wall) in &walls {
-            if near.are_disjoint(wall, tolerance) {
+            if bounds.are_disjoint(wall, tolerance) {
                 continue;
             }
             for c in curve_face_contacts(k, &curve, &mut against, *f, tolerance)? {
@@ -80,7 +86,7 @@ pub fn boundary_points(
             }
         }
         for (rim, along, near_rim) in &rims {
-            if near.are_disjoint(near_rim, tolerance) {
+            if bounds.are_disjoint(near_rim, tolerance) {
                 continue;
             }
             let met = curve_contacts(k, &curve, &interval, rim, along, tolerance)?;
@@ -97,6 +103,9 @@ pub fn boundary_points(
     }
     for f in b.face_list().to_vec() {
         k.check_cancelled("query::boundary_points")?;
+        if !near.is_empty() && away(&calculate_bounding_box(k, &mut b, f, false)?) {
+            continue;
+        }
         let face = b.face(f)?;
         let Some(surface) = face.surface.as_ref() else {
             continue;

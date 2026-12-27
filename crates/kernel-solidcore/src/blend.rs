@@ -1091,8 +1091,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             solidcore_ops::CarryOnBool::Intersect => crate::BoolOp::Intersect,
         };
         // refused here, the round goes on to its own next way
-        let made = solidcore_ops::session::choosing_as_before(|| crate::boolean(&a.body, &b.body, op))?;
-        Ok(made.map(|body| {
+        Ok(solidcore_ops::session::choosing_as_before(|| crate::boolean(&a.body, &b.body, op))?.map(|body| {
             let from = match (body.history(), &a.from, &b.from) {
                 (Some(h), Some(a), Some(b)) => crate::boolean_record::composed(h.clone().over(&[a, b])),
                 _ => None,

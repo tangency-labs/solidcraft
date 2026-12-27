@@ -26,7 +26,9 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, crest_reach_3d, skin_reach_3d, zone_tol3d, SmallTopoType,
+};
 use solidcore::heal::curve_cusps::{
     has_sharp_edge_curve, heal_crossing_cusps, heal_curve_cusps as kernel_heal_curve_cusps,
     CurveCuspHealed,
@@ -34,6 +36,7 @@ use solidcore::heal::curve_cusps::{
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -52,9 +55,13 @@ use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
-use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking, BallReading, Kinks};
+use crate::body::{
+    finish_under, finish_under_or_keep, make_box, Body, Contract, Expect, Outward, Proof,
+};
+use crate::measure::{locate_points_with_tolerances, AlongAxis, LocateFailure, Located};
+use crate::session::{
+    failed_so_far, failure_back, read_locked, run_on, run_taking, BallReading, Kinks,
+};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 mod touching;
@@ -227,19 +234,59 @@ fn operation(op: BooleanOp) -> BooleanOperation {
     }
 }
 
+/// Whether `body` has a wall within `reach` of `at`: a face reads as that near, or a cube about `at`
+/// that lies within `reach` of it is partly material. The cube tells where the faces do not: a joined
+/// tube's chamfer can read as not there for most of its length while the body is right
+/// (tangency-labs/solidcraft#39348). `false` where the cube cannot be cut.
+///
+/// # Errors
+/// Those of [`Body::to_record`] and [`Body::face_distances_within`]; a stop of the work.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "where to put the cube and how full it came out: a question to the kernel, not a geometric quantity (docs/layers.md)"
+)]
+fn has_wall_within(body: &Body, at: [f64; 3], reach: f64) -> Result<bool> {
+    let order = body.to_record()?.1;
+    let near = body.face_distances_within(&order, &[at], reach)?;
+    if near.iter().flatten().flatten().any(|d| *d <= reach) {
+        return Ok(true);
+    }
+    // (its corners lie 0.87 of its side from its middle)
+    let side = reach;
+    let before = failed_so_far();
+    let held = make_box(at.map(|x| x - side / 2.0), [side; 3])
+        .and_then(|cube| boolean(body.copy()?, cube, BooleanOp::Intersect))
+        .and_then(|part| part.map_or(Ok(0.0), |p| Ok(p.mass_properties(1e-6)?.volume)));
+    match held {
+        Ok(volume) => {
+            let share = volume / (side * side * side);
+            Ok(share > 1e-3 && share < 1.0 - 1e-3)
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => {
+            failure_back(before);
+            Ok(false)
+        }
+    }
+}
+
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
 /// boundary of one of the two goes through the other's material or its void, clear of its boundary,
 /// or that is clear of both boundaries. The result's boundary, its material or its void is known there
 /// from the two alone. A point that does not lie so, or that the kernel cannot place, shows nothing.
+/// Nor does one the result's boundary is known to go through where the result has a wall within
+/// `reach` of it: the operation moved its wall by that little (0: only as far as
+/// [`Body::locate_points`] allows for).
 ///
 /// # Errors
-/// Those of [`Body::locate_points`].
+/// Those of [`Body::locate_points`], and with a `reach` those of [`Body::face_distances_within`].
 pub fn refuting_point(
     a: &Body,
     b: &Body,
     op: BooleanOp,
     result: Option<&Body>,
     points: &[[f64; 3]],
+    reach: f64,
 ) -> Result<Option<[f64; 3]>> {
     if points.is_empty() {
         return Ok(None);
@@ -247,25 +294,17 @@ pub fn refuting_point(
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
     let in_result = result.map(|r| r.locate_points(points)).transpose()?;
     for (i, point) in points.iter().enumerate() {
-        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
+        let of = |located: &[Result<PointLocation>]| {
+            located
+                .get(i)
+                .and_then(|l| l.as_ref().ok())
+                .and_then(|&l| side_of(l))
+        };
+        let (Some(of_a), Some(of_b)) = (of(&in_a), of(&in_b)) else {
             continue;
         };
-        // whether the result has material where each of the two does or does not
-        let made = |in_a: bool, in_b: bool| match op {
-            BooleanOp::Union => in_a || in_b,
-            BooleanOp::Intersect => in_a && in_b,
-            BooleanOp::Subtract => in_a && !in_b,
-        };
-        // on a boundary, the result there on either side of it
-        let sides = match (material_at(*of_a), material_at(*of_b)) {
-            (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
-            (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
-                [made(true, in_b), made(false, in_b)]
-            }
-            (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
-                [made(in_a, true), made(in_a, false)]
-            }
-            _ => continue,
+        let Some(sides) = sides_there(op, &[of_a, of_b]) else {
+            continue;
         };
         let known = match sides {
             [true, true] => PointLocation::Inside,
@@ -280,20 +319,147 @@ pub fn refuting_point(
             },
         };
         if *found != known {
+            if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, &known) {
+                if has_wall_within(result, *point, reach)? {
+                    continue;
+                }
+            }
             return Ok(Some(*point));
         }
     }
     Ok(None)
 }
 
-/// Whether a body has material at a point located in it: `None` on its boundary, or where that is
-/// not told.
-const fn material_at(location: PointLocation) -> Option<bool> {
+/// Where a point lies in a body: `Some(true)` in its material, `Some(false)` in its void, `None` on
+/// its boundary.
+type Side = Option<bool>;
+
+/// The [`Side`] of a point located in a body; `None` where that is not told.
+const fn side_of(location: PointLocation) -> Option<Side> {
     match location {
-        PointLocation::Inside => Some(true),
-        PointLocation::Outside => Some(false),
-        _ => None,
+        PointLocation::Inside => Some(Some(true)),
+        PointLocation::Outside => Some(Some(false)),
+        PointLocation::OnBoundary => Some(None),
+        PointLocation::Unsure { .. } => None,
     }
+}
+
+/// Whether the result of `op` has material on either side of the boundary that a point is on, which
+/// lies in the operands as `of` says, in order; the same twice for a point clear of them all. `None`
+/// for one on the boundaries of more than one, where the result there is not known from the sides.
+fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
+    if of.iter().filter(|side| side.is_none()).count() > 1 {
+        return None;
+    }
+    let made = |on_boundary: bool| {
+        let mut has = of.iter().map(|side| side.unwrap_or(on_boundary));
+        match op {
+            BooleanOp::Union => has.any(|m| m),
+            BooleanOp::Intersect => has.all(|m| m),
+            BooleanOp::Subtract => has.next().unwrap_or(false) && !has.any(|m| m),
+        }
+    };
+    Some([made(true), made(false)])
+}
+
+/// Whether `result` is what `op` makes of `bodies` (a difference: the first less the others), to
+/// within [`crest_reach_3d`], asked at points of the operands' whole boundaries
+/// ([`boundary_points`]), as [`refuting_point`] is at given ones. Only those the result does not have
+/// on its own boundary are looked for in the other operands. An intersection of the boundaries
+/// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
+/// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
+/// edges and faces in reach of both are asked. Points that cannot be made are no such proof, and a
+/// point that cannot be located shows nothing. One that speaks against the result is looked at again
+/// along each axis ([`AlongAxis`]), as a ray along two faces that nearly touch is not to be relied
+/// on: it is cleared where one axis places it as `op` says, and only so.
+///
+/// # Errors
+/// A cancellation or a spent work budget; the kernel's error from a copy.
+pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result<bool> {
+    let named: Vec<(&'static str, &Body)> = bodies.iter().map(|&b| ("operand", b)).collect();
+    run_on("SmApiBoolean", &named, |k| {
+        let made = read_locked(result, |b| brep_copy(k, b))?;
+        let mut of = Vec::with_capacity(bodies.len());
+        let (mut skin, mut reach, mut near) = (0.0_f64, 0.0_f64, Vec::new());
+        for body in bodies {
+            let b = read_locked(body, |b| brep_copy(k, b))?;
+            let zone = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            skin = skin.max(skin_reach_3d(zone));
+            reach = reach.max(crest_reach_3d(zone));
+            if bodies.len() == 2 {
+                near.push(brep_bounding_box(k, &b, false)?);
+            }
+            of.push(b);
+        }
+        // the points of the operands' boundaries, each with the operand it is of
+        let (mut points, mut owners) = (Vec::new(), Vec::new());
+        for (owner, b) in of.iter().enumerate() {
+            match boundary_points(k, b, &made, skin_reach_3d(skin), &near) {
+                Ok(more) => {
+                    points.extend(more.iter().map(|p| ([p.x, p.y, p.z], reach)));
+                    owners.resize(points.len(), owner);
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(false),
+            }
+        }
+        let side = |l: std::result::Result<Located, LocateFailure>| match l {
+            Ok(Located::OnBoundary) => Some(None),
+            Ok(Located::InRegion { material, .. }) => material.map(Some),
+            Err(_) => None,
+        };
+        // one on the result's boundary tells nothing, and one on its own operand's is known to be
+        let in_result = locate_points_with_tolerances(k, &made, &points);
+        k.check_cancelled("SmApiBoolean")?;
+        let judged: Vec<(([f64; 3], f64), usize, bool)> = points
+            .iter()
+            .zip(&owners)
+            .zip(in_result)
+            .filter_map(|((&p, &owner), l)| Some((p, owner, side(l)??)))
+            .collect();
+        let mut at: Vec<Vec<Option<Side>>> = vec![vec![Some(None); of.len()]; judged.len()];
+        for (i, b) in of.iter().enumerate() {
+            let others: Vec<_> = judged.iter().filter(|j| j.1 != i).map(|j| j.0).collect();
+            let rows = judged.iter().zip(&mut at).filter(|(j, _)| j.1 != i);
+            for ((_, row), l) in rows.zip(locate_points_with_tolerances(k, b, &others)) {
+                if let Some(found) = row.get_mut(i) {
+                    *found = side(l);
+                }
+            }
+            k.check_cancelled("SmApiBoolean")?;
+        }
+        let holds =
+            |at: &[Side], material: bool| sides_there(op, at).is_none_or(|s| s == [material; 2]);
+        let mut made_along = AlongAxis::of(k, &made);
+        let mut of_along: Vec<_> = of.iter().map(|b| AlongAxis::of(k, b)).collect();
+        for (&((p, _), _, material), at) in judged.iter().zip(at) {
+            let at: Option<Vec<Side>> = at.into_iter().collect();
+            let Some(at) = at.filter(|at| !holds(at, material)) else {
+                continue;
+            };
+            let mut cleared = false;
+            for axis in 0..3 {
+                let Some(Some(material)) = side(made_along.locate(k, p, axis)) else {
+                    continue;
+                };
+                // (a boundary the point is on stays its boundary)
+                let along: Option<Vec<Side>> = at
+                    .iter()
+                    .zip(&mut of_along)
+                    .map(|(at, b)| at.map_or(Some(None), |_| side(b.locate(k, p, axis))))
+                    .collect();
+                if along.is_some_and(|along| holds(&along, material)) {
+                    cleared = true;
+                    break;
+                }
+            }
+            k.check_cancelled("SmApiBoolean")?;
+            if !cleared {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1170,7 +1336,7 @@ impl Held {
         for b in &self.operands {
             let skin = skin_reach_3d(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
             for (of, against, material) in [(b, result, true), (result, b, false)] {
-                let points = match boundary_points(k, of, against, skin_reach_3d(skin)) {
+                let points = match boundary_points(k, of, against, skin_reach_3d(skin), &[]) {
                     Ok(points) => points,
                     Err(e) if e.is_cancelled() => return Err(e),
                     Err(_) => return Ok(false),
@@ -1705,7 +1871,7 @@ mod tests {
 
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
-    use crate::{make_box, make_cylinder, CheckLevel};
+    use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
 
     fn all_fixes() {
@@ -1929,7 +2095,7 @@ mod tests {
         let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
         let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
         let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
-            refuting_point(&a, &b, op, result, points).unwrap()
+            refuting_point(&a, &b, op, result, points, 0.0).unwrap()
         };
         for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
             let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
@@ -1965,6 +2131,46 @@ mod tests {
             refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
             Some(both)
         );
+    }
+
+    /// Two unit cubes, the second moved by half along x: each right answer agrees with them all round,
+    /// and the first cube, the second or the two halves of their union apart do not.
+    #[test]
+    fn a_result_that_lost_or_kept_a_part_does_not_hold_all_round() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert!(holds_all_round(&[&a, &b], op, &right.unwrap()).unwrap());
+            for wrong in [&a, &b] {
+                assert!(!holds_all_round(&[&a, &b], op, wrong).unwrap(), "{op:?}");
+            }
+        }
+        let c = cube([0.0, 0.5, 0.0]);
+        let two = union_all(vec![a.copy().unwrap(), b.copy().unwrap()]).unwrap();
+        let three = union_all(vec![two.copy().unwrap(), c.copy().unwrap()]).unwrap();
+        assert!(holds_all_round(&[&a, &b, &c], BooleanOp::Union, &three).unwrap());
+        assert!(!holds_all_round(&[&a, &b, &c], BooleanOp::Union, &two).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#39348: the start face of two joined cubes, moved in by a hundredth, is
+    /// that face for a point on it where walls may lie two hundredths off, and no nearer than it is.
+    /// Moved in by a tenth it is not, nor is a body with nothing there.
+    #[test]
+    fn a_wall_within_reach_of_where_it_belongs_shows_nothing() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let start = [0.0, 0.5, 0.5];
+        let refuted = |moved: f64, reach: f64| {
+            let result = make_box([moved, 0.0, 0.0], [1.5 - moved, 1.0, 1.0]).unwrap();
+            refuting_point(&a, &b, BooleanOp::Union, Some(&result), &[start], reach).unwrap()
+        };
+        assert_eq!(refuted(0.01, 0.0), Some(start));
+        assert_eq!(refuted(0.01, 0.005), Some(start));
+        assert_eq!(refuted(0.01, 0.02), None);
+        assert_eq!(refuted(0.1, 0.02), Some(start));
+        let empty = refuting_point(&a, &b, BooleanOp::Union, None, &[start], 0.02).unwrap();
+        assert_eq!(empty, Some(start));
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each

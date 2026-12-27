@@ -633,6 +633,15 @@ pub fn skin_reach_3d(zone: f64) -> f64 {
     2.0 * zone
 }
 
+/// The tolerance at which a place is located to tell material an answer left out, or kept, from how
+/// far its edges stray where two surfaces nearly touch: ten times [`skin_reach_3d`]. Two bodies
+/// tilted by a hair meet in edges that far from both; a part lower than that is not told. Not
+/// upstream.
+#[must_use]
+pub fn crest_reach_3d(zone: f64) -> f64 {
+    10.0 * skin_reach_3d(zone)
+}
+
 /// Whether two places `distance` apart, on objects with zone tolerances `zone1` and
 /// `zone2`, coincide: `distance` is within [`coincidence_reach_3d`]. Not upstream: the
 /// one reading of the coincidence rule ([`coincidence_tol_3d`]). A NaN distance, or a NaN
