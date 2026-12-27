@@ -1753,6 +1753,29 @@ fn a_reduced_foot_round_saved_by_0_70_0_builds_at_another_radius_and_height() {
     has_volume(&mut s, whole + 200.0 * PI, "a taller boss at 1.6");
 }
 
+/// `slot-end-round-reduce-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`): the
+/// leaning slot of [`leaning_slot_round_reports_its_curvature_limit_through_commands`], its end arc
+/// asked for 0.65 with fit reduce, which gave 0.635. No ball wider than the end wall's tip radius,
+/// 4.5 * 40^2 / (40^2 + 98.67^2) = 0.635158, fits. This version builds nearer to it (#40839), so a
+/// new round is reduced to 0.6351. The saved one keeps its size and volume.
+#[test]
+fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size_though_a_new_one_is_larger() {
+    let tip = 4.5 * 1600.0 / (1600.0 + 98.67 * 98.67);
+    let (mut s, said) = opened_as_saved("slot-end-round-reduce-0.74.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    let saved = volume(&mut s);
+    assert!((saved - 9738.30735114765).abs() < 1e-6, "{saved}");
+    assert_eq!(radii(&s, "End round"), Some(vec![0.635]));
+    assert!(warning(&s, "End round").contains("as it was saved"), "{}", warning(&s, "End round"));
+
+    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.3"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": "0.65"}}));
+    let new = radii(&s, "End round").unwrap_or_default();
+    assert!(matches!(new[..], [r] if r > 0.635 && r < tip), "{new:?}, no more than {tip}");
+    assert!(volume(&mut s) < saved, "a larger round takes more off: {} vs {saved}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// `three-boss-foot-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0: a big boss on a plate with
 /// two bosses of 4 and one of 2 standing out of it by 1.5, 1 and 1. The big boss's seam parts one
 /// arc of its foot in two, and one of the two pieces is picked with the other two arcs, without
