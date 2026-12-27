@@ -568,7 +568,7 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve. In a local operation the trace can fail far from the edge, where a surface folds
   over itself: it is then made once more over the part of each surface near the edge
-  (`near_edge`, twice the face's reach).
+  (`near_edge`, twice the reach proved for that edge, or the face's where the edge has none).
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent
@@ -828,6 +828,21 @@ polynomial piece: where a net's curvature jumps at a knot, its offset's partials
 keep their plane. Walls moved unlike are apart and stay refused. At the edge's end the path, carried
 on, is cut by the third face's plane or quadric (`touching_nets_meet`). A B-spline wall tangent to a
 plane is not covered.
+
+**Walls moved far.** Newton for the point where the moved surfaces meet starts at the old edge or
+vertex. Where a move is large beside the angle the walls meet at (a cleft), the new meeting is too
+far for that start. It is then followed from the old meeting as the offset grows from the old
+distance to the new one (`followed`, `reach/net.rs`): a choice of start only, the root it ends at
+is proved like any other. At a corner this start is the last one tried (`CornerStart::Carried`).
+Walls that touch along their edge also cross somewhere far off, and followed first it found that
+crossing: 41 away, for a corner that moves 2.
+
+**What a face does not use of its surface.** A moved wall's surface can fold over itself beyond the
+face. The face is sound and the check of its whole net is not, so the body was refused. After such a
+refusal the control points that no part of the face depends on are laid out again
+(`local_operation/unfold.rs`), and curves that turn too sharply are made again by the certified heal
+(`heal/curve_cusps.rs`), within the tolerances the body has. The body is then judged again by the
+same gate. No point of a face moves, and a body that passes at first is left alone.
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the

@@ -28447,7 +28447,7 @@ fn walls_of_a_pointed_dome_move_together_far_into_the_cavity() {
         ))
     };
     for d in [8.0, 12.0] {
-        walls_move_to_their_distance(dome(), 23.0, 2, d, [14.0, 16.0, 18.0]);
+        walls_move_to_their_distance(&dome(), 23.0, 2, d, [14.0, 16.0, 18.0]);
     }
 }
 
@@ -28465,7 +28465,7 @@ fn two_rows_of_walls_round_a_pointed_cup_move_together_to_their_distance() {
         above_the_floor(both.unwrap().unwrap())
     };
     for d in [2.0, 3.0] {
-        walls_move_to_their_distance(cup(), 29.0, 4, d, [10.0, 19.0, 22.0]);
+        walls_move_to_their_distance(&cup(), 29.0, 4, d, [10.0, 19.0, 22.0]);
     }
 }
 
@@ -28473,25 +28473,25 @@ fn two_rows_of_walls_round_a_pointed_cup_move_together_to_their_distance() {
 /// outer ones.
 fn pointed_dome_walls_move_by(d: f64) {
     all_fixes();
-    walls_move_to_their_distance(top_of_a_dome(true, 0.5), 19.0, 2, d, [6.0, 9.0, 12.0]);
+    walls_move_to_their_distance(&top_of_a_dome(true, 0.5), 19.0, 2, d, [6.0, 9.0, 12.0]);
 }
 
 /// Shells `b` 3 mm open at its top (the face above `open`), moves its `count` inner walls by `d` and
 /// holds them, at each of `heights`, to `3 + d` from the outer ones.
-fn walls_move_to_their_distance(b: Body, open: f64, count: usize, d: f64, heights: [f64; 3]) {
-    let o = order(&b);
-    let top = face(&b, &o, |bx| bx.min().z > open);
-    shell(&b, &o, &[top], -3.0).unwrap();
-    let o = order(&b);
-    let walls = inner_walls(&b, &o, count);
+fn walls_move_to_their_distance(b: &Body, open: f64, count: usize, d: f64, heights: [f64; 3]) {
+    let o = order(b);
+    let top = face(b, &o, |bx| bx.min().z > open);
+    shell(b, &o, &[top], -3.0).unwrap();
+    let o = order(b);
+    let walls = inner_walls(b, &o, count);
     let counts = b.counts().unwrap();
-    offset_faces(&b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+    offset_faces(b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
     assert!(b.is_manifold_solid().unwrap());
     let report = b.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
     assert_eq!(b.counts().unwrap(), counts);
-    let o = order(&b);
-    let walls = inner_walls(&b, &o, count);
+    let o = order(b);
+    let walls = inner_walls(b, &o, count);
     let outer: Vec<usize> = {
         let (k, brep) = (Kernel::default(), b.lock());
         (0..o.faces.len())

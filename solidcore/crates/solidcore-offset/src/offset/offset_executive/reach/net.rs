@@ -4188,6 +4188,9 @@ enum Way {
     Part(f64, f64),
 }
 
+/// The columns of an `N` by `N` matrix.
+type Square<T, const N: usize> = [[T; N]; N];
+
 /// The root of `system` at 1 followed from `root`, one near its root at 0, in steps: a meeting
 /// of nets followed as they move. A choice of start only. `None` where a step finds no root.
 ///
@@ -4197,7 +4200,7 @@ enum Way {
 fn followed<const N: usize>(
     mut root: [f64; N],
     system: &dyn Fn([f64; N], f64) -> Result<Linearised<N>>,
-    inverse: &(dyn Fn(&[[f64; N]; N]) -> Option<[[f64; N]; N]> + 'static),
+    inverse: &(dyn Fn(&Square<f64, N>) -> Option<Square<f64, N>> + 'static),
 ) -> Result<Option<[f64; N]>> {
     for step in 1..=CROSSING_STEPS {
         let s = f64::from(step) / f64::from(CROSSING_STEPS);
@@ -4234,7 +4237,7 @@ fn krawczyk_across<const N: usize>(
     mid: [f64; N],
     c: [[f64; N]; N],
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
-    jacobian: &dyn Fn([Ivl; N], Knots) -> Result<Option<[[Ivl; N]; N]>>,
+    jacobian: &dyn Fn([Ivl; N], Knots) -> Result<Option<Square<Ivl, N>>>,
 ) -> Result<Option<[Ivl; N]>> {
     if let Some(found) = krawczyk(mid, c, value, &|y| jacobian(y, Knots::Together))? {
         return Ok(Some(found));
@@ -4274,7 +4277,7 @@ fn krawczyk_across<const N: usize>(
                 scale.get(i).copied().unwrap_or(1.0),
             );
             z.get(i)
-                .map_or(Ivl::from(m), |&z| Ivl::from(m) + Ivl::from(s) * z)
+                .map_or_else(|| Ivl::from(m), |&z| Ivl::from(m) + Ivl::from(s) * z)
         })
     };
     let mut scaled = c;
