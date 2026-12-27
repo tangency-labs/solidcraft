@@ -3,7 +3,7 @@
 //! costs nothing here.
 
 use super::*;
-use cad_geom::hole_wall::{Drilled, Recess, between_holes};
+use cad_geom::hole_wall::{Drilled, Recess, between_holes, reach};
 
 /// What to say of hole `f`, drilled at `spots` along `dir`, when it leaves less than its `min_wall`
 /// beside it, under it or between two of its own holes. `None` when it asks for no wall or leaves
@@ -36,7 +36,7 @@ pub(super) fn hole_wall_warning(
     let under = least * (1.0 - 1e-9) - 1e-7;
     let found = match measured(doc, vals, st, f, spots, dir, under, &targets) {
         Ok(found) => found,
-        Err(DocError::Kernel(why)) => return not_checked(&why.to_string()),
+        Err(DocError::Kernel(why)) if !matches!(why, kernel::KernelError::Stopped(_)) => return not_checked(&why.to_string()),
         Err(why) => return Err(why),
     };
     Ok(found.words(least, spots.len()))
@@ -65,12 +65,13 @@ impl Walls {
         .into_iter()
         .flatten()
         .collect();
+        // Spots past the ones looked at are said, not passed over, also when the others are fine.
+        let unchecked = spots > HOLE_OPENING_SPOTS;
         if parts.is_empty() {
-            return None;
+            return unchecked.then(|| format!("only the first {HOLE_OPENING_SPOTS} of {spots} holes are checked for the wall round them"));
         }
         let which = if spots > 1 { format!("{} of {spots} holes: ", self.thin.len()) } else { String::new() };
-        // Spots past the ones looked at are said, not passed over.
-        let rest = if spots > HOLE_OPENING_SPOTS { format!(" (only the first {HOLE_OPENING_SPOTS} holes are checked)") } else { String::new() };
+        let rest = if unchecked { format!(" (only the first {HOLE_OPENING_SPOTS} holes are checked)") } else { String::new() };
         Some(format!("{which}{}, and {} mm was asked for{rest}", parts.join(", "), show_mm(least)))
     }
 }
@@ -126,8 +127,9 @@ fn measured(
 
 /// The outline ([`cad_geom::hole_wall`]) of hole `f` at `at`, and whether it comes out of the
 /// bodies it cuts. Its depths are the ones the hole is cut to: to an object, from the hole's own
-/// position (`shift` along the axis from the face it enters), or through all of `targets`. `None`
-/// where the hole meets none of them.
+/// position (`shift` along the axis from the face it enters), or through all of `targets`. Where
+/// its axis runs beside them the hole may still cut into their side: it then goes as far as they
+/// reach. `None` where they end before it starts.
 #[allow(clippy::too_many_arguments)]
 fn hole_outline(
     doc: &Document,
@@ -141,9 +143,20 @@ fn hole_outline(
     targets: &[&ModelBody],
 ) -> Result<Option<(Vec<[f64; 2]>, bool)>> {
     let FeatureKind::Hole { diameter, depth, hole, far, .. } = &f.kind else { return Ok(None) };
+    // The drill its thread comes to now, as the cut takes it.
+    let diameter = &hole_diameter(doc, vals, f, diameter)?;
     let length = |e: &crate::Expr| val(vals, e, Kind::Length);
     let half_angle = |e: &crate::Expr| val(vals, e, Kind::Angle).map(|a| a / 2.0);
-    let Some(exit) = hole_axis_end(targets, &at, dir) else { return Ok(None) };
+    let exit = match hole_axis_end(targets, &at, dir) {
+        Some(exit) => exit,
+        None if far.is_some() => {
+            return Err(kernel::KernelError::Invalid("its axis meets no face for the far seat to be measured from".into()).into());
+        }
+        None => match targets.iter().map(|b| reach(&b.body.outline_bounds(), at, dir)).reduce(f64::max) {
+            Some(far) if far > 0.0 => far,
+            _ => return Ok(None),
+        },
+    };
     let depth = match hole_depth_to(st, &at, dir, to, depth)? {
         Some(e) => Some(length(&e)? - if to.is_none() { shift } else { 0.0 }),
         None => None,
@@ -178,4 +191,19 @@ fn hole_outline(
     let tip = if blind.is_some() { tip.map(half_angle).transpose()? } else { None };
     let outline = Drilled { radius, start: clear, end, near, far: far.filter(|_| blind.is_none()), tip }.outline();
     Ok((outline.len() > 1).then_some((outline, blind.is_none())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Holes past the ones looked at are said when every hole looked at is fine, too.
+    #[test]
+    fn holes_not_looked_at_are_said() {
+        assert_eq!(Walls::default().words(2.0, HOLE_OPENING_SPOTS), None);
+        let words = Walls::default().words(2.0, HOLE_OPENING_SPOTS + 1).unwrap();
+        assert_eq!(words, "only the first 200 of 201 holes are checked for the wall round them");
+        let thin = Walls { side: Some(1.0), thin: [3].into(), ..Walls::default() };
+        assert!(thin.words(2.0, HOLE_OPENING_SPOTS + 1).unwrap().ends_with("(only the first 200 holes are checked)"));
+    }
 }

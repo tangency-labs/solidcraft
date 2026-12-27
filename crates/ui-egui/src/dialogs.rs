@@ -12205,6 +12205,17 @@ fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<
 }
 
 /// [`dialog_commands`] as each window builds them.
+/// Whether `text` is a least wall `solid.hole` takes: a length over nought, a formula read with the
+/// design's unit for its bare numbers, as the command reads it.
+pub(crate) fn least_wall_is_a_length(doc: &solidcraft_engine::doc::Document, text: &str) -> bool {
+    let wall = if solidcraft_engine::doc::expr::is_literal(text) {
+        doc.eval(text, ValueKind::Length)
+    } else {
+        solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), text, ValueKind::Length)
+    };
+    wall.is_ok_and(|w| w.is_finite() && w > 0.0)
+}
+
 fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
     let need = |i: usize, what: &str| -> Result<(), String> { if sels(d, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) } };
@@ -13682,7 +13693,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 let min_wall = opts.min_wall.trim();
                 if !min_wall.is_empty() {
-                    if !app.session.doc.eval(min_wall, ValueKind::Length).is_ok_and(|t| t.is_finite() && t > 0.0) {
+                    if !least_wall_is_a_length(&app.session.doc, min_wall) {
                         return Err("the least wall must be a length over 0, such as 1.6 mm, or empty for no check".into());
                     }
                     params["min_wall"] = json!(min_wall);
@@ -19276,6 +19287,14 @@ mod refused_ok_tests {
         assert_eq!(type_in("1.6 mm").unwrap()[0].1["min_wall"], "1.6 mm");
         for bad in ["0 mm", "-1 mm", "abc", "30 deg"] {
             assert!(type_in(bad).is_err_and(|why| why.to_string().contains("least wall")), "{bad:?}");
+        }
+        // A bare number beside a parameter is in the design's unit, as the command reads it: in an
+        // inch design 1 - w is 0.9 in, not 1 mm less 2.54 mm.
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "0.1 in"})).unwrap();
+        for (text, taken) in [("1 - w", true), ("1 in - w", true), ("0.05 - w", false)] {
+            assert_eq!(least_wall_is_a_length(&h.app.session.doc, text), taken, "{text}");
         }
 
         let mut h = Harness::new();

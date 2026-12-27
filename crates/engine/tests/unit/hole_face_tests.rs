@@ -4081,3 +4081,43 @@ fn a_least_wall_has_to_be_a_length_over_zero() {
         assert_eq!(s.doc.to_json(), before, "{wall}");
     }
 }
+
+/// #12378: what the hole meets away from its axis and past its bore is found too: a hole whose
+/// axis runs beside the block and cuts into its side, a drill point that comes out under a bore
+/// that does not, a bore of 0.4 mm that crosses the hole's wall between the lines it is looked at
+/// along, and the wall at a tapped hole's drill of today when its thread is a text parameter.
+#[test]
+fn the_least_wall_sees_past_the_axis_and_the_bore() {
+    let mut s =
+        drilled_block(-1.0, 20.0, json!({"position": [-1, 20, 20.1], "from_position": true, "direction": [0, 0, -1], "depth": 15, "min_wall": 2}));
+    assert_eq!(said(&s, "H"), "the hole breaks out through its side, and 2 mm was asked for");
+    // It did cut: a segment of the circle, over the depth in the block.
+    assert!(volume(&mut s) < 48_000.0 - 100.0);
+
+    // The drill point is 3 / tan 59 deg = 1.8026 mm high.
+    let pointed = |depth: f64| json!({"diameter": 6, "type": "drilled", "tip_angle": "118 deg", "depth": depth, "min_wall": 2});
+    assert_eq!(said(&drilled_block(30.0, 20.0, pointed(19.0)), "H"), "the hole breaks out through its floor, and 2 mm was asked for");
+    let left = said(&drilled_block(30.0, 20.0, pointed(17.0)), "H");
+    assert!(left.starts_with("the floor under the hole is 1.197 mm"), "{left}");
+    // A pocket's floor passed on the way is not the hole's: 9 mm are left under its point.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [20, -1, 14], "length": 20, "width": 42, "height": 3, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 6, "depth": 11, "min_wall": 2, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.cylinder", json!({"base": [31, 20.975, 12], "axis": "X", "radius": 0.2, "height": 29, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 1, "name": "H"}));
+    assert_eq!(said(&s, "H"), "the hole breaks out through its side, and 1 mm was asked for");
+
+    // Tap drills: 5 mm for M6, 6.8 mm for M8, so 2.5 and 1.6 mm to the face at x = 0.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [5, 20, 20], "thread": "bolt", "min_wall": 2, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    change(&mut s, "bolt", "M8");
+    assert!(said(&s, "H").contains("the wall beside the hole is 1.6 mm, and 2 mm was asked for"), "{}", said(&s, "H"));
+}

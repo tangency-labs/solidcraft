@@ -10,6 +10,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 use cad_values::Vec3;
 
+use crate::Aabb3;
 use crate::det::DetMath;
 use crate::prelude::*;
 
@@ -93,6 +94,10 @@ impl Drilled {
         {
             let height = r / half.det_tan();
             if height.is_finite() && height > r * 1e-6 {
+                // A recess cut off by the end is wider than the drill point under it.
+                if out.last().is_some_and(|p| p[0] > r) {
+                    out.push([r, self.end]);
+                }
                 out.push([0.0, self.end + height]);
             }
         }
@@ -206,13 +211,70 @@ pub fn wall_point(start: Vec3, dir: Vec3, turn: f64, radius: f64, depth: f64) ->
     (start + dir * depth + out * radius, out)
 }
 
-/// An outline's cylinders: each one's radius and the depths it runs between.
+/// How far round the hole through `start` along the unit `dir` the point `p` lies, as the `turn`
+/// of [`wall_point`]: moved `step` along `towards` first. `None` for a point on the axis.
 #[must_use]
-pub fn cylinders(outline: &[[f64; 2]]) -> Vec<(f64, [f64; 2])> {
+pub fn turn_of(start: Vec3, dir: Vec3, p: Vec3, towards: Vec3, step: f64) -> Option<f64> {
+    let off = p + towards * step - start;
+    let u = dir.any_perp();
+    let out = (off - dir * off.dot(dir)).normalized()?;
+    Some(out.dot(dir.cross(u)).det_atan2(out.dot(u)) / TAU)
+}
+
+/// Whether a face the hole meets at `p`, with the unit normal `normal` out of the material there,
+/// is one it comes out through past `end`, the end of its bore: the face looks the way the hole
+/// goes, and its plane crosses the axis deeper than the bore reaches.
+#[must_use]
+pub fn opens_floor(start: Vec3, dir: Vec3, end: f64, p: Vec3, normal: Vec3) -> bool {
+    let along = normal.dot(dir);
+    along >= FRAC_1_SQRT_2 && (p - start).dot(normal) / along >= end
+}
+
+/// How far along the unit `dir` from `at` the farthest corner of `bounds` lies; negative when all
+/// of it is behind, and minus infinity for empty bounds.
+#[must_use]
+pub fn reach(bounds: &Aabb3, at: Vec3, dir: Vec3) -> f64 {
+    if bounds.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let (near, far) = (bounds.min - at, bounds.max - at);
+    (near.x * dir.x).max(far.x * dir.x)
+        + (near.y * dir.y).max(far.y * dir.y)
+        + (near.z * dir.z).max(far.z * dir.z)
+}
+
+/// One stretch of a hole's wall, a cylinder or a cone: its radii at the two depths it runs
+/// between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    /// Its radius at each end (mm).
+    pub radii: [f64; 2],
+    /// Where it starts and ends along the hole (mm), the end deeper.
+    pub depths: [f64; 2],
+}
+
+impl Band {
+    /// The point of this stretch at `depth`, `turn` of a whole turn round the hole through `start`
+    /// along the unit `dir`, and the direction square to the wall there, out of the hole.
+    #[must_use]
+    pub fn point(&self, start: Vec3, dir: Vec3, turn: f64, depth: f64) -> (Vec3, Vec3) {
+        let [[r0, r1], [d0, d1]] = [self.radii, self.depths];
+        let slope = (r1 - r0) / (d1 - d0);
+        let (at, out) = wall_point(start, dir, turn, r0 + slope * (depth - d0), depth);
+        (at, (out - dir * slope).normalized().unwrap_or(out))
+    }
+}
+
+/// The stretches of an outline that run down the hole; the flat steps between them have no depth.
+#[must_use]
+pub fn bands(outline: &[[f64; 2]]) -> Vec<Band> {
     outline
         .windows(2)
         .filter_map(|pair| match pair {
-            [[r0, d0], [r1, d1]] if r0 == r1 && *r0 > 0.0 && d1 > d0 => Some((*r0, [*d0, *d1])),
+            [[r0, d0], [r1, d1]] if d1 > d0 => Some(Band {
+                radii: [*r0, *r1],
+                depths: [*d0, *d1],
+            }),
             _ => None,
         })
         .collect()
@@ -371,6 +433,16 @@ mod tests {
             .outline(),
             &[[5.0, 0.5], [5.0, 1.0], [3.0, 3.0]],
         );
+        // With a drill point under it: the point starts at the bore's radius, not at the cone's.
+        close(
+            Drilled {
+                near: cone,
+                tip: Some(quarter),
+                ..drilled(2.0, 3.0)
+            }
+            .outline(),
+            &[[5.0, 0.0], [5.0, 1.0], [3.0, 3.0], [2.0, 3.0], [0.0, 5.0]],
+        );
         assert!(drilled(0.0, 10.0).outline().is_empty() && drilled(2.0, 0.0).outline().is_empty());
     }
 
@@ -398,6 +470,47 @@ mod tests {
         assert!((gap(Vec3::new(10.0, 0.0, -5.0)).unwrap().0 - 4.0).abs() < 1e-12);
         assert!(gap(Vec3::new(7.0, 0.0, 0.0)).unwrap().0 < 0.0);
         assert!(gap(Vec3::new(10.0, 0.0, -30.0)).is_none() && gap(Vec3::ZERO).is_none());
+    }
+
+    /// A cone's stretch gives the point at its radius for the depth and the direction square to the
+    /// cone; a point of the wall gives back its own turn; and only a face that looks down and
+    /// crosses the axis past the bore's end opens the floor.
+    #[test]
+    fn stretches_of_the_wall_and_the_floor_under_them() {
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        let outline = [[4.0, 0.0], [2.0, 2.0], [2.0, 9.0], [0.0, 11.0]];
+        let all = bands(&outline);
+        assert_eq!(all.len(), 3);
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for (band, depth, radius, down) in [
+            (0, 1.0, 3.0, half),
+            (1, 5.0, 2.0, 0.0),
+            (2, 10.0, 1.0, half),
+        ] {
+            let (at, out) = all[band].point(Vec3::ZERO, dir, 0.3, depth);
+            let (want, round) = wall_point(Vec3::ZERO, dir, 0.3, radius, depth);
+            assert!((at - want).len() < 1e-12, "{at:?}, not {want:?}");
+            assert!(
+                (out.dot(dir) - down).abs() < 1e-12 && out.dot(round) > 0.5,
+                "{out:?}"
+            );
+            let turn = turn_of(Vec3::ZERO, dir, at, Vec3::ZERO, 0.0).unwrap();
+            assert!((turn - 0.3).abs() < 1e-12, "{turn}");
+        }
+        assert!(turn_of(Vec3::ZERO, dir, dir * 3.0, Vec3::ZERO, 0.0).is_none());
+        let slab = Aabb3 {
+            min: Vec3::new(-1.0, -1.0, -20.0),
+            max: Vec3::new(1.0, 1.0, -5.0),
+        };
+        assert!((reach(&slab, Vec3::ZERO, dir) - 20.0).abs() < 1e-12);
+        assert!(reach(&slab, Vec3::ZERO, dir * -1.0) < 0.0);
+        let down = |z: f64, normal: Vec3| {
+            opens_floor(Vec3::ZERO, dir, 9.0, Vec3::new(1.0, 0.0, z), normal)
+        };
+        assert!(down(-10.0, dir), "past the bore, by the drill point");
+        assert!(!down(-4.0, dir), "the far side of a wall on the way");
+        assert!(!down(-10.0, dir * -1.0), "a face it goes in through");
+        assert!(!down(-10.0, Vec3::new(1.0, 0.0, 0.0)), "a wall beside it");
     }
 
     /// A nearest point counts as the hole's side only out from the axis, as its end only within 45

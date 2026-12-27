@@ -98,6 +98,9 @@ struct Preset {
     /// Older presets have none: a simple or tapped hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clearance: Option<Clearance>,
+    /// The least wall the hole must leave; none, as in older presets: not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_wall: Option<String>,
 }
 
 fn valid_text(text: &str, max: usize) -> bool {
@@ -153,6 +156,7 @@ impl Preset {
             || self.thread_options.depth.as_ref().is_some_and(|text| !valid_text(text, MAX_EXPRESSION))
             || self.thread_options.ease_out.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || self.thread_options.drill.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
+            || self.min_wall.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || (self.thread_options.ease_out.is_some() && !(self.tapped && self.thread_options.modeled))
             || !["right", "left"].contains(&self.thread_options.handedness.as_str())
             || self.thread_options.unknown.len() > 8
@@ -261,6 +265,7 @@ impl Preset {
             } else {
                 None
             },
+            min_wall: Some(opts.min_wall.trim()).filter(|w| !w.is_empty()).map(|w| portable_length(w, true)).transpose()?,
         };
         preset.validate()?;
         Ok(preset)
@@ -301,6 +306,7 @@ impl Preset {
             || (!self.tapped && self.clearance.is_none() && !length(&self.diameter))
             || self.clearance.as_ref().and_then(|c| c.diameter.as_deref()).is_some_and(|text| !length(text))
             || (self.extent == Extent::Distance && !length(&self.depth))
+            || self.min_wall.as_deref().is_some_and(|text| !crate::dialogs::least_wall_is_a_length(doc, text))
             || (self.extent != Extent::All && (self.angled_bottom || self.style == Style::Drilled) && !angle(&self.tip_angle))
             || (self.tapped && crate::dialogs_thread::check_hole_thread(&self.thread).is_err())
             || self.thread_options.ease_out.as_deref().is_some_and(|text| !named_runout(text) && !length(text))
@@ -342,6 +348,7 @@ impl Preset {
         opts.angled = self.angled_bottom || self.style == Style::Drilled;
         opts.tip_angle.clone_from(&self.tip_angle);
         opts.all = self.extent == Extent::All;
+        opts.min_wall = self.min_wall.clone().unwrap_or_default();
         opts.tapped = self.tapped;
         opts.thread.clone_from(&self.thread);
         opts.custom_thread = None;
@@ -666,6 +673,35 @@ mod tests {
         let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
         assert_eq!(*opts.refs, *references);
         assert_eq!(dialog.inputs, inputs);
+    }
+
+    /// A preset keeps the least wall with its unit, checked as the command checks it; one saved
+    /// before there was any asks for none.
+    #[test]
+    fn hole_presets_keep_the_least_wall() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let open = || Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let plain = serde_json::to_value(Preset::capture(&open(), "Plain", &doc).unwrap()).unwrap();
+        assert!(plain.get("min_wall").is_none(), "none asked for, none saved: {plain}");
+        let mut dialog = open();
+        let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        opts.min_wall = "1.6".into();
+        let insert = Preset::capture(&dialog, "Insert", &doc).unwrap();
+        assert_eq!(insert.validate_active(&doc), Ok(()));
+        let saved = serde_json::to_value(&insert).unwrap();
+        assert_eq!(saved["min_wall"], "1.6 mm", "with the unit of the design it was typed in");
+        let recalled = |saved: serde_json::Value, into: &mut Dialog| {
+            serde_json::from_value::<Preset>(saved).unwrap().recall(into).unwrap();
+            let Kind::Hole { opts, .. } = &into.kind else { panic!("expected Hole") };
+            opts.min_wall.clone()
+        };
+        let mut fresh = open();
+        assert_eq!(recalled(saved, &mut fresh), "1.6 mm");
+        assert_eq!(recalled(plain, &mut fresh), "", "an older preset asks for no wall");
+        let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        opts.min_wall = "0 mm".into();
+        assert!(Preset::capture(&dialog, "Zero", &doc).unwrap().validate_active(&doc).is_err());
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;
