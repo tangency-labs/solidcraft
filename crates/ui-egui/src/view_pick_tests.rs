@@ -1071,3 +1071,59 @@ fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
     std::sync::Arc::make_mut(&mut h.app.session.doc).welds[0].id = stem.feature;
     assert!(!crate::viewport::weld_bead(&h.app, &stem));
 }
+
+/// While a preview is up, the original round it is what is picked: a face of it lights under the
+/// pointer, a click adds it, and it stays tinted once picked. Before, the body the picks were on
+/// was not drawn at all, so after the first pick there was nothing to aim at. A picked face whose
+/// row in the dialog is under the pointer lights as hovered.
+#[test]
+fn a_changed_bodys_original_lights_and_takes_more_picks() {
+    use crate::viewport::build_highlight;
+
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30,"body_name":"Block"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    let t = solidcraft_theme::Tokens::get();
+    let (picked, hovered) = (t.sel_face, t.body);
+    // The corners the highlight draws see-through in `colour`.
+    let tinted = |h: &Harness, colour: egui::Color32| -> usize {
+        let scene = build_highlight(&h.app).merged();
+        let [r, g, b, _] = colour.to_srgba_unmultiplied();
+        scene
+            .tris
+            .chunks(crate::gpu::TRI_SIZE)
+            .filter_map(|v| v.get(24..28)?.try_into().ok().map(u32::from_le_bytes))
+            .filter(|i| scene.palette.get(crate::gpu::PaletteIndex(*i)).is_some_and(|c| c[..3] == [r, g, b] && c[3] < 255))
+            .count()
+    };
+    h.step(&json!({"start":"solid.shell"})).unwrap();
+    h.step(&json!({"click":{"world":[30,20,30]}})).unwrap();
+    h.settle();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.active && h.app.preview.shows_original("Block"), "{:?}", h.app.preview.error);
+    // The front face, under the pointer: a rectangle, two triangles.
+    h.step(&json!({"move":{"world":[30,0,12]}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!((tinted(&h, picked), tinted(&h, hovered)), (6, 6), "the top as picked, the front as hovered");
+    h.step(&json!({"click":{"world":[30,0,12]}})).unwrap();
+    h.settle();
+    h.frames_after_preview(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "the click adds it");
+    assert_eq!((tinted(&h, picked), tinted(&h, hovered)), (12, 0), "both as picked");
+    // The first one's row under the pointer.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.list_hover = Some((0, d.inputs[0].items[0].clone()));
+    h.app.viewport.hover = Some(crate::viewport::Hit::Face {
+        body: "Block".into(),
+        index: match &h.app.dialog.as_ref().unwrap().inputs[0].items[0] {
+            solidcraft_engine::Sel::Face { index, .. } => *index,
+            other => panic!("a face, not {other:?}"),
+        },
+        point: Vec3::new(30.0, 20.0, 30.0),
+    });
+    assert_eq!((tinted(&h, picked), tinted(&h, hovered)), (6, 6), "its row lights it as hovered");
+}
