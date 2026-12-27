@@ -2649,6 +2649,8 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
     let ends = far_end_points(out, body, tol)?;
     let counts = crate::record::counts(&[target]);
     let cant = |why: String| KernelError::Invalid(format!("the face of the body the surface extends up to can't be grown to meet it: {why}"));
+    // A build that failed says why the face can't be grown; one that was stopped is told as stopped.
+    let failed_to = |e: KernelError| if matches!(e, KernelError::Stopped(_)) { e } else { cant(e.to_string()) };
     // The target grown so far, its history over `[target]`.
     let mut grown: Option<Body> = None;
     for _ in 0..GROW_ROUNDS {
@@ -2674,7 +2676,7 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
             let gap = || cant("part of the extension's far end crosses a gap or notch in it".into());
             let Some(g) = grown else { return Err(gap()) };
             let met = ExtendOptions { limit: ExtendLimit::UpToBody(&g), ..*opts };
-            let (_, extended) = extend_meeting(body, at, &met, &mut Vec::new()).map_err(|e| cant(e.to_string()))?;
+            let (_, extended) = extend_meeting(body, at, &met, &mut Vec::new()).map_err(failed_to)?;
             if !extended.is_empty() {
                 return Err(gap());
             }
@@ -2685,7 +2687,7 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
         let picks = past.iter().map(|(e, d)| Ok((edge_middle(cur.record(), *e)?, *d))).collect::<Result<Vec<_>>>()?;
         for (at, d) in picks {
             let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(d), neighbours: true, angle: 0.0 };
-            let next = extend_surface(grown.as_ref().unwrap_or(target), &[at], &opts).map_err(|e| cant(e.to_string()))?;
+            let next = extend_surface(grown.as_ref().unwrap_or(target), &[at], &opts).map_err(failed_to)?;
             grown = Some(match grown {
                 Some(prev) => crate::record::after(next, &prev, &counts),
                 None => next,
@@ -5144,6 +5146,12 @@ mod tests {
         let (out, grown, notes) = extend_surface_growing_target(&c, &side, &with(ExtendMode::Tangent, ExtendLimit::UpToBody(&wall), true)).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         ends(&out, 1, "grown");
+        // Stopped while the wall grows, it is told as stopped, not as a wall that can't be grown.
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let opts = with(ExtendMode::Tangent, ExtendLimit::UpToBody(&wall), true);
+        let stopped = stop.within(|| grown_target(&wall, &[0], &out, &c, &side, &opts)).map(|_| ());
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
         let grown = grown.unwrap();
         assert!(rel(area(&grown), 200.0) < 1e-6, "{}", area(&grown));
         let bb = measure(&grown).unwrap().bbox;
