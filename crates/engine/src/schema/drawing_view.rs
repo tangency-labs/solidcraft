@@ -690,6 +690,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
+    /// Hatch thin faces in this section view instead of painting them solid. Not available for offset sections.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub hatch_thin_faces: Option<bool>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -767,7 +771,9 @@ pub struct LabelSet {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LabelResult {
     pub letter: String,
+    /// The words before its letter as the sheet prints them: built-in words in the drawing's language.
     pub words: String,
+    /// The words before its scale, printed the same way.
     pub scale_words: String,
     pub name: String,
     pub show_letter: bool,
@@ -959,6 +965,9 @@ pub struct InspectResult {
     /// Whether a detail view draws its region's outline round itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
+    /// Whether thin faces are hatched, for section views that offer the choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hatch_thin_faces: Option<bool>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
