@@ -1,1 +1,0 @@
-blend: an inside corner chamfer ends on both mitred foot chamfer faces (#41791)
