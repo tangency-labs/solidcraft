@@ -9386,14 +9386,17 @@ mod tests {
         }
     }
 
-    fn fan_wall(end: [f64; 2], via: Option<[f64; 2]>, height: f64) -> Body {
-        let section = if let Some(mid) = via {
+    fn fan_section(end: [f64; 2], via: Option<[f64; 2]>) -> Seg2 {
+        if let Some(mid) = via {
             let ([x, y], radius, sweep) = solidcore_ops::sketch_arc::three_point_circle([0., 0.], end, mid).unwrap();
             Seg2::Arc { center: Vec2::new(x, y), radius, start: (-y).det_atan2(-x), sweep: sweep.copysign(Vec2::from(mid).cross(end.into())) }
         } else {
             Seg2::Line { a: Vec2::ZERO, b: end.into() }
-        };
-        extrude_sheet(&Plane::XY, &[vec![section]], 0., height).unwrap()
+        }
+    }
+
+    fn fan_wall(end: [f64; 2], via: Option<[f64; 2]>, height: f64) -> Body {
+        extrude_sheet(&Plane::XY, &[vec![fan_section(end, via)]], 0., height).unwrap()
     }
 
     // Intersect the concentric arc offsets and parallel lines in the
@@ -9405,6 +9408,80 @@ mod tests {
         assert!(!wall.is_surface() && wall.validity().is_empty());
         let actual = measure(&wall).unwrap().volume;
         assert!(rel(actual, volume) < 1e-6, "{actual} vs {volume}");
+    }
+
+    // Walk all 4! pick orders. Intersect the offset lines and circles
+    // in the section, integrate their strip union and multiply by height.
+    fn check_four_rim_orders(walls: [Body; 4], distance: f64, volumes: [f64; 2]) {
+        let mut order = [0, 1, 2, 3];
+        for _ in 0..4 {
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    let sewn = stitch(&order.map(|i| &walls[i]), 0.).unwrap();
+                    for (d, expected) in [-distance, distance].into_iter().zip(volumes) {
+                        let wall = thicken(&sewn, d, false).unwrap();
+                        assert!(!wall.is_surface() && wall.validity().is_empty());
+                        let v = measure(&wall).unwrap().volume;
+                        assert!((v - expected).abs() < 0.0005, "{order:?} {d}: {v} vs {expected}");
+                    }
+                    order[2..].reverse();
+                }
+                order[1..].rotate_left(1);
+            }
+            order.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn thicken_wide_curved_corners_in_every_order() {
+        // The 170° corner encloses the 120° one in the tangent
+        // section. Pairing across the other gaps leaves just 15° and 35°.
+        let h = 18.642;
+        check_four_rim_orders(
+            [
+                fan_wall([15.845, 9.799], Some([8.764, 3.538]), h),
+                fan_wall([-9.832, 3.551], Some([-5.593, -0.099]), h),
+                fan_wall([23.178, -9.969], None, h),
+                fan_wall([-12.597, 0.769], Some([-6.44, -1.932]), h),
+            ],
+            0.5,
+            [627.947, 640.672],
+        );
+    }
+
+    #[test]
+    fn thicken_a_short_turning_rim_in_every_order() {
+        let h = 33.767;
+        let toward = |end, via| extrude_sheet(&Plane::XY, &[vec![fan_section(end, via).reversed()]], 0., h).unwrap();
+        check_four_rim_orders(
+            [
+                toward([-20.144, -15.324], Some([-11.034, -6.397])),
+                fan_wall([8.802, 12.56], Some([3.959, 6.59]), h),
+                toward([-25.93, 9.418], None),
+                fan_wall([3.564, 8.084], Some([1.12, 4.334]), h),
+            ],
+            1.6,
+            [3905.31649, 3972.53095],
+        );
+    }
+
+    #[test]
+    fn thicken_with_the_returning_arc_free() {
+        // Rims 3 and 4 still have their initial radial order at the
+        // shorter end, but their inward offsets meet twice. Leave 4 free.
+        let h = 9.503;
+        let first = fan_section([23.816, -8.923], Some([11.226, -6.281])).reversed();
+        check_fan_wall(
+            &[
+                extrude_sheet(&Plane::XY, &[vec![first]], 0., h).unwrap(),
+                fan_wall([-11.541, 8.775], Some([-6.208, 3.812]), h),
+                fan_wall([-9.884, -1.5], None, h),
+                fan_wall([1.855, -22.082], None, h),
+                fan_wall([2.412, -19.483], Some([3.821, -9.418]), h),
+            ],
+            0.5,
+            435.902171,
+        );
     }
 
     // The first two arcs start 19.21 degrees apart but their
