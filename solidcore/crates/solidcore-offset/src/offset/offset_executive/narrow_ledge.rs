@@ -421,8 +421,10 @@ impl OffsetExecutive {
         if (area.dot(normal) < 0.0) != turned {
             corners.reverse();
             // the last side stays between the first and the last corner
-            sides.reverse();
-            sides.rotate_left(1);
+            if let Some(last) = sides.pop() {
+                sides.reverse();
+                sides.push(last);
+            }
         }
         let origin = surface.evaluate_point(kernel, base)?;
         let along_u = surface.evaluate_point(kernel, Point2::new(base.x + 1.0, base.y))? - origin;
