@@ -183,7 +183,7 @@ impl BodyEdges {
         let Some((level, cands)) = best else {
             // A numbered name needs the reference's point, which there is none of here.
             let unnumbered = wanted.len() == name.len();
-            return unnumbered.then(|| edge_by_former_faces(&self.faces, &self.mesh.edge_faces, wanted)).flatten().map(EdgeMatch::Edge);
+            return unnumbered.then(|| edge_by_former_faces(&self.faces, &self.view.edge_faces, wanted)).flatten().map(EdgeMatch::Edge);
         };
         let one = match cands.as_slice() {
             [i] if level >= Match::Piece => Some(*i),

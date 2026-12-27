@@ -22010,7 +22010,7 @@ impl ModelBody {
         let mut neighbours = Vec::new();
         for &(edge, _) in ring {
             let adjacent = topology.edge_faces(edge as usize);
-            self.body.edge_line(edge as usize)?;
+            kernel::edge_line(&self.body, edge as usize)?;
             let other = adjacent.iter().copied().find(|f| *f != strip)?;
             if adjacent.len() != 2 || neighbours.contains(&other) {
                 return None;
@@ -22056,7 +22056,7 @@ impl ModelBody {
         let stage = self.remade(Traced::step(healed, &[&self.traced()]));
         let edges = stage.shared_edges(*kept.get(&a).ok_or_else(failed)?, *kept.get(&b).ok_or_else(failed)?);
         let &[edge] = edges.as_slice() else { return Err(failed()) };
-        stage.body.edge_line(edge).ok_or_else(failed)?;
+        kernel::edge_line(&stage.body, edge).ok_or_else(failed)?;
         let mid = kernel::edge_middle(&stage.body, edge)?.ok_or_else(failed)?;
         // A single exact round, without extending another face to accommodate an
         // overflow. Even a successful round can consume a support at its limit.
