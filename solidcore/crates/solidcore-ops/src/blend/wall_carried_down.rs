@@ -44,7 +44,7 @@ fn xyz(p: Vec3) -> [f64; 3] {
 }
 
 /// A tool of the plan as a body.
-fn prism(tool: &Prism) -> Result<Body> {
+pub(super) fn prism(tool: &Prism) -> Result<Body> {
     let profile: Vec<Curve> = tool
         .profile
         .iter()
