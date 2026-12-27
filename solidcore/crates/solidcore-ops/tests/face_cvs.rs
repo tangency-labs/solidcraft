@@ -423,6 +423,69 @@ fn every_corner_of_a_flat_triangle_or_quadrilateral_takes_its_upright_edge_along
     }
 }
 
+/// The corner two points of a flat triangle's net lie on, moved by an Edit Face field, on
+/// triangles whose sizes left those two points a few 1e-9 or less apart while flat faces' nets
+/// were not exact: the field moves each point by itself, the upright edge followed one of them, and
+/// the body was refused. Up and down, at both ends of the prism, from each corner the loop can
+/// start at: a corner's rise adds a third of the area times it.
+#[test]
+fn a_flat_triangle_s_corner_moves_whatever_its_sizes() {
+    use solidcore::nurbs::offset_field::Locks;
+    use solidcore_ops::surface_cvs::{field_face, field_of_moves};
+    let height = 40.0;
+    for outline in [
+        [[0.0, 0.0], [60.0, 0.0], [0.0, 47.7]],
+        [[0.0, 0.0], [33.3, 7.1], [12.9, 41.7]],
+        [[-3.7, 1.9], [17.3, -8.3], [9.1, 23.9]],
+        [[0.1, 0.2], [2.7, 0.3], [0.4, 1.9]],
+        [[1.1, 2.3], [613.7, 48.9], [271.3, 519.7]],
+    ] {
+        for first in 0..3 {
+            let corners: [[f64; 2]; 3] = std::array::from_fn(|k| outline[(first + k) % 3]);
+            let [a, b, c] = corners;
+            let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0;
+            let sides: Vec<Curve3> = [(a, b), (b, c), (c, a)]
+                .into_iter()
+                .map(|(p, q)| Curve3::Line {
+                    start: [p[0], p[1], 0.0],
+                    end: [q[0], q[1], 0.0],
+                })
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            let prism = extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+            let before = record(&prism);
+            for z in [0.0, height] {
+                let face = face_at_height(&before, z);
+                let net = face_net(&before, face).unwrap();
+                for corner in corners {
+                    let here: Vec<((usize, usize), [f64; 3])> = net
+                        .points
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| near(**p, [corner[0], corner[1], z], 1e-7))
+                        .map(|(n, p)| ((n / net.cols, n % net.cols), *p))
+                        .collect();
+                    for by in [0.125, -0.125] {
+                        let what = format!("{corners:?} at {z}: {corner:?} by {by}");
+                        let moves: Vec<_> =
+                            here.iter().map(|&(at, _)| (at, [0.0, 0.0, by])).collect();
+                        let field =
+                            field_of_moves(&before, face, &moves, Locks::default()).unwrap();
+                        let after = field_face(&before, face, &field)
+                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        lines_reach_their_vertices(&after);
+                        let body = holds_its_record(&before, &after, face);
+                        let rise = if z > 0.0 { by } else { -by } * area / 3.0;
+                        let want = area * height + rise;
+                        let v = body.volume(1e-9).unwrap();
+                        assert!((v - want).abs() <= 1e-6 * want, "{what}: {v} {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A 2 x 3 x 1 box's top corner CV moved down to z = -3, through the bottom: the top's bilinear
 /// patch crosses the bottom face there, so the body would no longer bound a solid (it measured no
 /// volume and failed the kernel's pointer test before moves were gated). The move is refused
