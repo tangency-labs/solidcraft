@@ -30,6 +30,7 @@ mod isolated;
 mod left_recess;
 mod meeting_index;
 mod merge;
+pub(in crate::offset) mod narrow_ledge;
 mod normal_sweep;
 mod open_lens;
 mod open_splits;

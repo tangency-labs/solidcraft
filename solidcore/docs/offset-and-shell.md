@@ -711,6 +711,19 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+- **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`,
+  solidcraft#41714). Where an open face stands on a flat ledge and a side turns down from the
+  ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
+  ledge's inset between them winds round the other way. It is under the opening, so it was kept
+  as a floor of the hollow, and left the hollow nearer to the side than the wall. The hollow
+  ends at the ledge's own level there: the piece is moved back to it, and the side's inset is
+  carried on up to it. Where two such ledges meet, as at a rib flush with the side, both move,
+  with the line they share. Only planes square on the ledge are read, and only where the side's
+  wall runs straight on: a rib whose front stands elsewhere than the side makes a corner no
+  straight piece closes, and is left as it was. `wall_room::wall_kept` lets the hollow be as near to
+  the side as the ledge is wide, at the edge the two share and nowhere else
+  (`a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them`,
+  `solidcore-ops/tests/shell_leg_beside_slot.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
