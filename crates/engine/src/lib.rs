@@ -8954,7 +8954,12 @@ impl Session {
         self.row_failures = computed.row_failures;
         self.row_checks = computed.row_checks;
         self.kept_sketches = computed.kept_sketches;
-        self.sync_section_sources();
+        if !self.section_sources.is_empty() {
+            // The scratch copy has no section. Only the live view can tell which picked cuts moved.
+            let section_before = self.section_state();
+            self.sync_section_sources();
+            self.drop_moved_cut_faces(&section_before);
+        }
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.noted_patterns = computed.noted_patterns;

@@ -6511,6 +6511,31 @@ fn a_picked_cut_face_goes_with_its_section() {
     assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
 }
 
+/// Moving a slice by its thickness puts the opposite wall at the picked point (#41997).
+#[test]
+fn editing_the_plane_of_a_slice_drops_the_old_cut_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Datum", "base": "XY", "offset": 10}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Other", "base": "YZ", "offset": 10}));
+    run(&mut s, "inspect.section", json!({"plane": "Datum", "follow": true, "slice": 10, "save": "Slice"}));
+    run(&mut s, "select.set", json!({"items": [{"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 15]}]}));
+    let picked = s.selection[0].clone();
+    assert!(s.cut_face(&picked).unwrap().plane.normal().z > 0.0);
+
+    let edit = |s: &mut Session, feature: &str| {
+        let commands = [("timeline.edit".to_string(), json!({"feature": feature, "set": {"plane": {"distance": "20"}}}))];
+        let prepared = s.scratch().compute_commands(&commands, None).unwrap();
+        s.accept_commands(prepared).unwrap();
+    };
+    edit(&mut s, "Other");
+    assert_eq!(s.selection.as_slice(), std::slice::from_ref(&picked), "the section stayed put");
+    edit(&mut s, "Datum");
+    assert_eq!(s.section[0].origin.z, 20.0);
+    assert!(s.cut_face(&picked).unwrap().plane.normal().z < 0.0, "the lower wall now passes through the same point");
+    assert!(s.selection.is_empty(), "the lower wall must not inherit the selection");
+}
+
 /// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
 /// once another plane, through the same point, has the plane's place, and while it is hidden.
 #[test]
