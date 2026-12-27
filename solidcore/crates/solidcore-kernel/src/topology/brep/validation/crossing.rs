@@ -36,6 +36,7 @@
 
 use std::cell::Cell;
 
+use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent3d::Extent3d;
@@ -65,7 +66,7 @@ pub(super) fn min_crossing_sin() -> f64 {
 /// can belong to different edge uses at a vertex.
 #[derive(Clone, Copy)]
 pub(in crate::topology) struct TrimBranch<'a> {
-    curve: &'a crate::curve::curve::Curve,
+    curve: &'a Curve,
     at: f64,
     forward: bool,
     pub(in crate::topology) tangent: Vec3,
@@ -74,7 +75,7 @@ pub(in crate::topology) struct TrimBranch<'a> {
 impl<'a> TrimBranch<'a> {
     pub(in crate::topology) fn new(
         k: &Kernel,
-        curve: &'a crate::curve::curve::Curve,
+        curve: &'a Curve,
         at: f64,
         forward: bool,
     ) -> Result<Option<Self>> {
