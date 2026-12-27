@@ -17805,6 +17805,8 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             }
         }
         operands.push(tool_in(&tool, into_keep)?);
+        // Where each absorbed body goes in the kept one's frame, for its thread records.
+        let mut moved: Vec<(String, Mat)> = Vec::new();
         for name in met.iter().skip(1) {
             if let Some(b) = by_name.get(name.as_str()).copied() {
                 // A body placed differently from the one kept joins it where it is shown.
@@ -17814,6 +17816,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
                 };
                 let m = from.map(|from| crate::mat_mul(&into_keep.unwrap_or(crate::IDENTITY), &from)).filter(|m| !crate::is_identity(m));
                 operands.push(tool_in(&b.traced(), m)?);
+                moved.extend(m.map(|m| (name.clone(), m)));
             }
             if let Some(pos) = pending.iter().position(|p| p.keep == *name) {
                 for (queued, _) in pending.remove(pos).tools {
@@ -17832,6 +17835,11 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         state.bodies.retain(|b| !absorbed.contains(&b.name));
         for t in state.threads.iter_mut().chain(state.modelled_threads.values_mut().flatten()).filter(|t| absorbed.contains(&t.body)) {
+            if let Some((_, m)) = moved.iter().find(|(name, _)| *name == t.body)
+                && let Some(there) = t.moved(m)
+            {
+                *t = there;
+            }
             t.body = keep.clone();
         }
         live.retain(|n| !absorbed.contains(n));

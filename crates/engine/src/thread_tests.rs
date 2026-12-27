@@ -2059,6 +2059,11 @@ fn threads_go_with_the_bodies_a_join_takes_in() {
         run(&mut s, "component.capture_position", json!({}));
         run(&mut s, "solid.combine", combine.clone());
         assert_eq!(listed_threads_at(&mut s), both(30, 20), "{modeled}: placed component");
+
+        // A feature that joins it, naming both bodies, carries its thread the same way.
+        run(&mut s, "timeline.delete", json!({"feature": "Combine1"}));
+        run(&mut s, "solid.box", json!({"corner": [15, 0, 0], "length": 20, "width": 10, "height": 10, "operation": "join", "targets": ["A", "B"]}));
+        assert_eq!(listed_threads_at(&mut s), both(30, 20), "{modeled}: joined by a feature");
     }
 }
 
@@ -2083,10 +2088,10 @@ fn a_thread_stays_on_its_own_body_where_the_neighbour_is_as_near_its_axis() {
             let threads = listed_threads_at(&mut s);
             assert_eq!(threads.len(), 1, "{target}: {threads:?}");
             let (body, ..) = &threads[0];
-            let state = s.model.state();
-            let body = state.bodies.iter().find(|b| b.name == *body).expect("the body listed is there");
-            let lo = body.body.outline_bounds().min;
-            assert!((lo.x - (face[0])).abs() < 1e-3, "{target}: listed on {} from x {}", body.name, lo.x);
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let listed_on = measured["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == body.as_str());
+            let from = listed_on.and_then(|b| b["bbox"]["min"][0].as_f64());
+            assert!(from.is_some_and(|x| (x - face[0]).abs() < 1e-3), "{target}: listed on {body} from x {from:?}");
         }
     }
 
