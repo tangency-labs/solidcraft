@@ -4746,6 +4746,137 @@ fn a_torus_carried_on_before_turns_round_its_axis_as_one_with_its_label() {
     }
 }
 
+/// The torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
+/// tube, one arc about 5 degrees.
+fn torus_of_one_arc(kk: &Kernel) -> Surface {
+    use crate::surface::torus::{Torus, TorusOptions};
+    Surface::from(
+        Torus::create_canonical(
+            kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -40.0, 90.0, 50.0)),
+        )
+        .unwrap(),
+    )
+}
+
+/// How far a side of a torus carried on round its tube before still goes with its ends apart. The one
+/// arc of [`torus_of_one_arc`] runs to infinity opposite its middle, at 185 (or -175) degrees, also
+/// once it was carried on.
+/// - The high side carried on 12 (68.7549 degrees, to 118.7549) leaves 201.2451 open. Asked 36 again
+///   (206 degrees) it has 66.2451 left on its arc, and goes nine tenths of that, 59.6206 degrees or
+///   10.405755; the low side goes 0.4999 of what is open, 100.6024 degrees or 17.558431.
+/// - The low side asked 36 goes nine tenths of 135 degrees at first, 121.5 or 21.205750, and then of
+///   the 13.5 left: 12.15 degrees or 2.120575. The high side goes 0.4999 of the 148.5 open, 74.2352
+///   degrees or 12.956478.
+#[test]
+fn a_torus_carried_on_again_stops_short_of_where_its_first_arc_ends() {
+    let kk = k();
+    let on = |s: &Surface, sides: &[BoxSide], by: f64| {
+        s.extended_sides_apart(&kk, None, sides, Continuity::Natural, by, NotExact::Named)
+            .unwrap()
+    };
+    let along = |e: &ExtendedSides, i: usize| match e.sides[i] {
+        SideExtension::Extended(a) | SideExtension::UpToLimit(a) => a.enclosure.mid(),
+        other => panic!("{i}: {other:?}"),
+    };
+    let (low, high) = (BoxSide::VMin, BoxSide::VMax);
+    let s = torus_of_one_arc(&kk);
+    let left = 0.75 * PI - 1.2;
+    let once = on(&s, &[high], 12.0);
+    let again = on(&once.surface, &[low, high], 36.0);
+    let wide = 0.4999 * (1.5 * PI - 1.2);
+    for (i, want) in [(2, 10.0 * wide), (3, 9.0 * left)] {
+        assert!((along(&again, i) - want).abs() < 1e-8, "{i}: {want}");
+    }
+    let once = on(&s, &[low], 36.0);
+    assert!((along(&once, 2) - 9.0 * 0.75 * PI).abs() < 1e-8);
+    let again = on(&once.surface, &[low, high], 36.0);
+    for (i, want) in [(2, 0.9 * 0.75 * PI), (3, 4.999 * 0.825 * PI)] {
+        assert!((along(&again, i) - want).abs() < 1e-8, "{i}: {want}");
+    }
+}
+
+/// A side round the tube of a torus an earlier step carried on, moved by just the distance: the high
+/// side of [`torus_of_one_arc`] was carried on 2 (0.2 of a radian), which leaves `3 PI / 2 - 0.2` open.
+/// Moved 6, and 25, which is 143.2 degrees and past where the one arc of the source ends (135 degrees
+/// past the low side, 123.5 past the high one), every point of the new side is on the torus that much
+/// farther round the tube, the surface's first derivatives go on across the old side, and it can be
+/// carried on again. All of what is open is refused, named.
+#[test]
+fn a_side_round_the_tube_moves_farther_than_its_arc_goes() {
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let kk = k();
+    let s = torus_of_one_arc(&kk)
+        .extended_sides_apart(
+            &kk,
+            None,
+            &[BoxSide::VMax],
+            Continuity::Natural,
+            2.0,
+            NotExact::Named,
+        )
+        .unwrap()
+        .surface;
+    let form = TorusForm::read(&kk, &s).unwrap().expect("a torus");
+    let open = 1.5 * PI - 0.2;
+    assert!((form.tube_open_length() - 10.0 * open).abs() < 1e-8);
+    let was = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let ends = [
+        (BoxSide::VMin, (-40.0_f64).to_radians(), -1.0),
+        (BoxSide::VMax, 50.0_f64.to_radians() + 0.2, 1.0),
+    ];
+    for (side, from, way) in ends {
+        for by in [6.0, 25.0] {
+            let what = format!("{side:?} {by}");
+            let moved = form
+                .moved_round_the_tube(&kk, &s, side, by)
+                .unwrap()
+                .expect("moved");
+            let now = moved.natural_uv_domain_with_nurb(&kk).unwrap();
+            let (sin, cos) = det::sin_cos(from + way * by / 10.0);
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let p = moved.evaluate_point(&kk, side.point(&now, t)).unwrap();
+                let rho = det::hypot(p.x, p.y);
+                assert!((rho - 20.0 - 10.0 * cos).abs() < 1e-8, "{what} {t}: {p:?}");
+                assert!((p.z - 10.0 * sin).abs() < 1e-8, "{what} {t}: {p:?}");
+            }
+            for i in 0..=20 {
+                let p = moved
+                    .evaluate_point(&kk, now.evaluate(0.4, f64::from(i) / 20.0))
+                    .unwrap();
+                let off = det::hypot(det::hypot(p.x, p.y) - 20.0, p.z) - 10.0;
+                assert!(off.abs() < 1e-9, "{what}: {off} off the torus");
+            }
+            let at = side.point(&was, 0.4);
+            let across = |v: f64| {
+                let d = moved
+                    .evaluate(&kk, Point2::new(at.x, v), 0, 1, EvaluateFlags::default())
+                    .unwrap();
+                d[0][1]
+            };
+            let (a, b) = (across(at.y - 1e-7), across(at.y + 1e-7));
+            assert!((a - b).length() < 1e-4 * a.length(), "{what}: {a:?} {b:?}");
+            let again = TorusForm::read(&kk, &moved).unwrap().expect("a torus");
+            let left = 10.0 * open - by;
+            assert!((again.tube_open_length() - left).abs() < 1e-8, "{what}");
+        }
+        let refused = form.moved_round_the_tube(&kk, &s, side, 10.0 * open + 0.1);
+        let Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::OverATurn,
+            distance: Some(named),
+            ..
+        }) = refused
+        else {
+            panic!("{side:?}: moved over all that is open");
+        };
+        assert!((named - 10.0 * open).abs() < 1e-8, "{side:?}: {named}");
+    }
+}
+
 /// A torus of radii 20 and 10 over 10 degrees of its tube, one arc, leaves 350 open. The arc's
 /// parameters run to infinity opposite its middle, 175 degrees past either end, which is half of what
 /// is open too. Asked 40 along the tube (229.2 degrees) with its ends apart, each side runs on for nine
