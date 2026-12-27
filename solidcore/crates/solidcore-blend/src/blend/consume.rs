@@ -97,12 +97,9 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         let interval = edge::interval(b, e)?;
         kept.push(curve.evaluate_point(k, interval.evaluate(0.5))?);
     }
-    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(part > 0.0 && part.is_finite()) {
+    let Some(part) = part_size(k, b)? else {
         return Ok(None);
-    }
+    };
     let tolerance = (part * 1e-9).max(1e-9);
     let mut sharp = Vec::new();
     for e in b.edge_list().to_vec() {
@@ -129,7 +126,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         kept,
         sharp,
         tolerance,
-        outside: part * part * part * 1e-12,
+        outside: nothing_of(part),
     }))
 }
 
@@ -187,9 +184,29 @@ fn is_slit(b: &mut Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
+/// The size of `b`, its box's diagonal; `None` where it has none.
+///
+/// # Errors
+/// The kernel's errors from the bounding box.
+pub fn part_size(k: &Kernel, b: &mut Brep) -> Result<Option<f64>> {
+    let part = calculate_bounding_box(k, b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    Ok((part > 0.0 && part.is_finite()).then_some(part))
+}
+
+/// The volume read as none on a part of size `part` ([`part_size`]): a trillionth of its cube.
+#[must_use]
+pub fn nothing_of(part: f64) -> f64 {
+    part * part * part * 1e-12
+}
+
 /// What the round of radius `size` of `e` takes off, from where the edge starts to where it ends;
 /// `None` where that is no prism ([`bars`]).
-fn own_round(k: &Kernel, b: &mut Brep, e: EdgeId, size: f64) -> Result<Option<RunOut>> {
+///
+/// # Errors
+/// The kernel's errors from the edge's curve, its faces and its ends.
+pub fn own_round(k: &Kernel, b: &mut Brep, e: EdgeId, size: f64) -> Result<Option<RunOut>> {
     let Some([start, _, end]) = points_on(k, b, e)? else {
         return Ok(None);
     };

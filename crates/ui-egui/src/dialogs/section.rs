@@ -1,6 +1,8 @@
 //! Section Analysis builds one temporary frame from the same exact geometry as Construct.
 //! The picker, hover ghost and command all ask the same resolver. No construction features
 //! or names are made by an inspection.
+pub(super) mod follow;
+
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Hit, Kind, Sel, Session, SolveApp, Vec3, section_cut, section_shown, sels};
 use crate::selection::{self, SelInput};
@@ -14,6 +16,10 @@ use solidcraft_engine::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Placement {
+    follow: Option<follow::Binding>,
+    frame: Option<Plane>,
+    reattach: bool,
+    keep_world: bool,
     pub(crate) normal: bool,
     /// Next point pick: add a reference, locate the pivot, or translate the cut.
     pub(crate) target: usize,
@@ -34,7 +40,7 @@ impl Placement {
     }
 
     pub(super) fn for_edit(&self) -> Box<Self> {
-        Box::new(Self { normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
+        Box::new(Self { follow: self.follow.clone(), normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
     }
 }
 
@@ -157,6 +163,9 @@ fn resolve(s: &Session, items: &[Sel], placement: &Placement) -> Result<Option<P
 
 pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, String> {
     let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    if let Some(frame) = placement.frame {
+        return Ok(frame);
+    }
     let items = sels(d, 0);
     if items.is_empty()
         && let Some(p) = d.extra.get("plane")
@@ -180,19 +189,25 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
     }
 }
 
-pub(super) fn remove(d: &mut Dialog, row: usize) {
+pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
     let Kind::Section { placement, .. } = &mut d.kind else { return };
     if let Some(input) = d.inputs.first_mut()
         && row < input.items.len()
     {
         input.items.remove(row);
         placement.point_types.retain(|(sel, _)| input.items.contains(sel));
+        let following = placement.follow.is_some();
+        placement.frame = None;
         placement.replace = Some(row);
         placement.target = 0;
         placement.xy = None;
         d.error = None;
         d.extra.remove("pivot");
+        d.extra.remove("plane");
         sync_list(d);
+        if following {
+            follow::follow(s, d);
+        }
     }
 }
 
@@ -225,6 +240,10 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
 pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
     let Kind::Section { placement, .. } = &d.kind else { return };
     d.error = None;
+    if placement.reattach {
+        follow::pick(s, d, &sel);
+        return;
+    }
     if placement.target != 0 || (sels(d, 0).is_empty() && d.extra.contains_key("plane") && matches!(reference(s, &sel), Some(Reference::Point(_)))) {
         let Some(Reference::Point(p)) = reference(s, &sel) else {
             d.error = Some(tr!("section.refs_snap").into());
@@ -248,6 +267,16 @@ pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
 pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     let Kind::Section { placement, .. } = &d.kind else { return };
     d.error = None;
+    if placement.reattach {
+        if let [sel] = items.as_slice() {
+            follow::pick(s, d, sel);
+        }
+        return;
+    }
+    let following = placement.follow.is_some();
+    let previous = sels(d, 0);
+    let removed =
+        if items.len() < previous.len() { previous.iter().position(|old| !items.iter().any(|item| selection::same_item(old, item))) } else { None };
     let frame = match resolve(s, &items, placement) {
         Ok(frame) => frame,
         Err(e) => {
@@ -257,9 +286,10 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     };
     if let Kind::Section { placement, .. } = &mut d.kind {
         placement.point_types.retain(|(sel, _)| items.contains(sel));
+        placement.frame = None;
         placement.last = frame.or(placement.last);
         placement.xy = None;
-        placement.replace = None;
+        placement.replace = removed;
         if items.is_empty() {
             **placement = Placement::default();
         }
@@ -270,6 +300,9 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
         input.items = items;
     }
     sync_list(d);
+    if following && !sels(d, 0).is_empty() {
+        follow::follow(s, d);
+    }
 }
 
 pub(super) fn set_pivot(d: &mut Dialog, p: Vec3) {
@@ -302,8 +335,11 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
-    let depth = crate::length_input::eval(&s.doc, offset, ValueKind::Length).ok()?;
-    let cut = if placement.target != 0
+    let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
+    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    let cut = if placement.reattach {
+        super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
+    } else if placement.target != 0
         || (sels(d, 0).is_empty() && d.extra.contains_key("plane") && matches!(reference(s, item), Some(Reference::Point(_))))
     {
         let Reference::Point(p) = reference(s, item)? else { return None };
@@ -376,7 +412,13 @@ fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
 
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let s = &app.session;
+    follow::rows(s, d, host);
     let items = sels(d, 0);
+    if matches!(&d.kind, Kind::Section { placement,.. } if placement.follow.is_none() && !placement.reattach)
+        && matches!(items.first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ"))
+    {
+        render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
+    }
     let one_axis = items.iter().filter(|x| matches!(reference(s, x), Some(Reference::Axis(_)))).count() == 1
         && !items.iter().any(|x| matches!(reference(s, x), Some(Reference::Support(_))));
     let reference_pivot = one_axis || items.len() > 1;
