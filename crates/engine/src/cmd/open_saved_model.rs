@@ -3443,7 +3443,7 @@ mod tests {
         let [was, now] = [&saved, &rebuilt].map(|state| state.body("Plate").unwrap());
         let pads = |b: &solidcraft_kernel::Body| (0..b.face_count()).filter(|i| !super::analytic(b, *i)).count();
         assert_eq!((pads(&was.body), pads(&now.body)), (64, 64));
-        let [moved, _] = super::other_surfaces(&was.body, &now.body, 1e-6);
+        let [moved, _] = super::other_surfaces(&was.body, &now.body, super::SNUG, super::SNUG);
         assert!(moved.len() >= 60, "the pads come back in another order: {}", moved.len());
         for (x, y) in [(was, now), (now, was)] {
             RIM_POINTS.with(|n| n.set(0));
