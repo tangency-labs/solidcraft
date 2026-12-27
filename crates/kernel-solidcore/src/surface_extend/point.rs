@@ -682,12 +682,20 @@ mod tests {
         }
     }
 
-    /// An arc of 350° up to 9.9° further would leave a gap of 0.017 mm to its own start: refused, as
-    /// closing round on itself.
+    /// An arc of 350° up to 9.995° further would leave a gap of 0.0009 mm to its own start: refused, as
+    /// closing round on itself. Up to 9.9° it leaves 0.017 mm, and is built: 100 x 359.9° in radians. What
+    /// counts as closed is told by the turn, not by the sheet's size: on one ten times as high, up to
+    /// 9° further leaves 0.17 mm and is built as well.
     #[test]
     fn a_point_that_leaves_no_gap_to_a_full_turn_is_refused() {
-        let out = up_to(&round(350.0), &[on_round(350.0, 5.0)], on_round(359.9, 5.0), ExtendMode::Natural, 0.0);
-        refused(out, "a full turn", "350 + 9.9");
+        let at = [on_round(350.0, 5.0)];
+        refused(up_to(&round(350.0), &at, on_round(359.995, 5.0), ExtendMode::Natural, 0.0), "a full turn", "350 + 9.995");
+        let out = up_to(&round(350.0), &at, on_round(359.9, 5.0), ExtendMode::Natural, 0.0).unwrap();
+        assert!(rel(area(&out), 100.0 * 359.9f64.to_radians()) < 1e-6, "{}", area(&out));
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 350f64.to_radians() };
+        let tall = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 100.0).unwrap();
+        let out = up_to(&tall, &at, on_round(359.0, 5.0), ExtendMode::Natural, 0.0).unwrap();
+        assert!(rel(area(&out), 1000.0 * 359f64.to_radians()) < 1e-6, "{}", area(&out));
     }
 
     /// A flat U: 20 x 5 at the foot, a left leg to y = 10 and a right one to y = 20, both 5 wide, 200. The
@@ -755,20 +763,22 @@ mod tests {
     }
 
     /// A curvature extension of a cylinder is the cylinder, and the kernel lets it run on past the
-    /// sheet's own start. The first length tried is a tenth of the sheet's size, 60° of a radius of 10 on a
-    /// sheet 100 high: too long wherever the gap is less, and a shorter one is found. The area is
-    /// radius x height x angle at any size, from either end; past a full turn there is none to find.
+    /// sheet's own start: a length that gets there is too long, and a shorter one is found. The first one
+    /// comes from the distance to the point, not from the sheet's size: a tenth of a sheet 100 high is 10,
+    /// 573° of a radius of 1. The area is radius x height x angle at any size, from either end, as it is
+    /// for a natural extension; past a full turn there is none to find.
     #[test]
     fn a_curvature_extension_stops_short_of_the_sheets_own_start() {
-        for (radius, height) in [(10.0, 10.0), (0.1, 0.1), (1000.0, 1000.0), (10.0, 100.0)] {
-            for (sweep, d) in [(330.0, 25.0), (340.0, 15.0), (350.0, 2.0), (350.0, 5.0), (350.0, 8.0), (355.0, 3.0)] {
+        for (radius, height) in [(10.0, 10.0), (0.1, 0.1), (1000.0, 1000.0), (10.0, 100.0), (1.0, 100.0)] {
+            for (sweep, d) in [(20.0, 5.0), (90.0, 20.0), (330.0, 25.0), (340.0, 15.0), (350.0, 2.0), (350.0, 5.0), (350.0, 8.0), (355.0, 3.0)] {
                 let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: f64::to_radians(sweep) };
                 let s = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, height).unwrap();
                 let on = |deg: f64| Vec3::new(radius * deg.to_radians().det_cos(), radius * deg.to_radians().det_sin(), 0.5 * height);
                 let want = radius * height * f64::to_radians(sweep + d);
-                for (at, to) in [(sweep, sweep + d), (0.0, -d)] {
-                    let what = format!("radius {radius}, height {height}, {sweep}: {at} to {to}");
-                    let out = up_to(&s, &[on(at)], on(to), ExtendMode::Curvature, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let ends = [(sweep, sweep + d), (0.0, -d)];
+                for ((at, to), mode) in ends.into_iter().flat_map(|e| [(e, ExtendMode::Natural), (e, ExtendMode::Curvature)]) {
+                    let what = format!("radius {radius}, height {height}, {sweep}: {at} to {to}, {mode:?}");
+                    let out = up_to(&s, &[on(at)], on(to), mode, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
                     assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
                     assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
                 }
@@ -856,6 +866,34 @@ mod tests {
                 let out = up_to(&cone, &[at(side, sweep)], at(side, sweep + d), mode, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(rel(area(&out), want) < 1e-5, "{what}: {} vs {want}", area(&out));
                 assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+            }
+        }
+    }
+
+    /// A narrow cone, radius 1 at the foot and 0.4 at 100 up, extended from either end up to a point at
+    /// radius 0.7, `d` further round. Drawn it is π (1 + 0.4) x side x sweep / 360; the strip added is
+    /// side / 0.6 ∫ r asin(c / r) dr from 0.4 to 1, c = 0.7 sin d, as for the quarter of a cone above. At
+    /// 350° + 5° the narrow end ends at 358.8°.
+    #[test]
+    fn a_narrow_cone_extended_from_either_end() {
+        let part = |r: f64, c: f64| 0.5 * r * r * (c / r).det_asin() + 0.5 * c * (r * r - c * c).sqrt();
+        let side = 0.6f64.det_hypot(100.0);
+        for (sweep, d) in [(90.0, 20.0), (30.0, 5.0), (350.0, 5.0)] {
+            let line = vec![Seg2::Line { a: Vec2::new(1.0, 0.0), b: Vec2::new(0.4, 100.0) }];
+            let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            let cone = crate::revolve_sheet(&xz, &[line], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, f64::to_radians(sweep)).unwrap();
+            let at = |way: f64, deg: f64| Vec3::new(0.7 * deg.to_radians().det_cos(), way * 0.7 * deg.to_radians().det_sin(), 50.0);
+            // Which way round it was turned: a point 1° inside its end is on it.
+            let way = if holds(&cone, at(1.0, sweep - 1.0)) && holds(&cone, at(1.0, 1.0)) { 1.0 } else { -1.0 };
+            let c = 0.7 * f64::to_radians(d).det_sin();
+            let want = 0.7 * side * f64::to_radians(sweep) + (part(1.0, c) - part(0.4, c)) * side / 0.6;
+            for (from, to) in [(sweep, sweep + d), (0.0, -d)] {
+                for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+                    let what = format!("{sweep}: {from} to {to}, {mode:?}");
+                    let out = up_to(&cone, &[at(way, from)], at(way, to), mode, 0.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(rel(area(&out), want) < 1e-5, "{what}: {} vs {want}", area(&out));
+                    assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
+                }
             }
         }
     }
