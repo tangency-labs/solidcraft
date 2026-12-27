@@ -548,15 +548,19 @@ has its own *pose*.
 - **For translators:** the occurrence is flexible, not the bodies in it.
 ### folder
 
-One of the browser's fixed sections of a component: Bodies, Sketches, Construction, Joints.
+One of the browser's fixed sections of a component: Bodies, Sketches, Construction, Joints; or a
+named container of features and joints that someone makes in the History.
 
-A folder is part of every component and can't be renamed or removed. A container that someone
-makes is a *group*.
+A fixed folder is part of every component and can't be renamed or removed. A History folder is made
+with New Folder, holds features next to each other in the History, and has no effect on the geometry.
+A container that someone makes for bodies, sketches or other browser items is a *group*.
 
 - **In SolidCraft:** the `folder` parameter of `browser.group`, `browser.order` and
-  `browser.visibility` (`bodies`, `sketches`, `construction`).
-- **Don't use:** folder for a group.
-- **Elsewhere:** folder, node.
+  `browser.visibility` (`bodies`, `sketches`, `construction`); History folders: `timeline.group` (New
+  Folder), `timeline.ungroup`, `timeline.rename_group`, `timeline.move_to_group` (Move to Folder), the
+  `timeline_groups` design-file key.
+- **Don't use:** feature folder, feature group; folder for a group of browser items.
+- **Elsewhere:** folder, group, node.
 - **For translators:** not a group and not a folder on disk.
 
 ### Form Extrude
@@ -639,16 +643,16 @@ Radius of the surface neighbourhood used to estimate illumination from nearby ph
 
 ### group
 
-A named container that someone makes, in the browser or in the timeline, to keep items together.
+A named container that someone makes in the browser to keep items together. The container of
+features in the History is a *folder*, though its commands and parameters say `group`.
 
 A group changes only how items are listed. It has no effect on the geometry or the order in which
 features are computed.
 
-- **In SolidCraft:** `browser.group`, `browser.ungroup`, `browser.rename_group`; `timeline.group`,
-  `timeline.ungroup`, `timeline.rename_group`, `timeline.move_to_group`; the `group` parameter key;
-  the `groups` parameter of `timeline.delete` and `timeline.suppress` (a group with all its features);
-  the `browser_groups` and `timeline_groups` design-file keys.
-- **Don't use:** feature folder, folder (for a group).
+- **In SolidCraft:** `browser.group`, `browser.ungroup`, `browser.rename_group`; the `browser_groups`
+  design-file key. For a History folder: the `group` parameter key and the `groups` parameter of
+  `timeline.delete` and `timeline.suppress` (a folder with all its features).
+- **Don't use:** folder (for a group of browser items).
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
@@ -1258,6 +1262,19 @@ the feature follows its edges when the part changes.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
 
+### removed section
+
+The cut face of a cutting line drawn alone, at a place of its own on the drawing sheet.
+
+It keeps the letter of its cutting line and may have a scale of its own. Nothing of the part behind
+the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "removed"`; the Section View panel's Removed;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** detached section, moved section.
+- **Elsewhere:** removed section, removed cross-section.
+- **For translators:** "removed" is moved out of the view, not deleted.
+
 ### restore state
 
 The unsuppress mode in which unsuppressing a feature in the 2D Timeline leaves suppressed the
@@ -1284,6 +1301,19 @@ showing the text it showed: the row's revision, or the text typed over it.
 - **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
 - **Elsewhere:** revision triangle, revision balloon.
 - **For translators:** not a version of the design and not a label in the Browser.
+
+### revolved section
+
+The cut face of a cutting line drawn alone, turned about that line into the view it cuts.
+
+It has a thin outline and no letter, and stays at its cutting line as the view moves and the part
+changes. Nothing of the part behind the cut is drawn.
+
+- **In SolidCraft:** `drawing.view.section` with `cut_only: "revolved"`; the Section View panel's Revolved;
+  the drawing's `cut_only_sections` file key.
+- **Don't use:** rotated section, turned section.
+- **Elsewhere:** revolved section, rotated cross-section.
+- **For translators:** not a section of a Revolve feature, and not a view turned on its sheet.
 
 ### rigid occurrence
 
