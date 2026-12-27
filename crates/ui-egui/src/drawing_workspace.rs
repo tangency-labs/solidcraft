@@ -3151,7 +3151,6 @@ mod tests {
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING ANNOTATE", "drawing.gdt", Tool::Gdt(None)),
             ("DRAWING ANNOTATE", "drawing.datum", Tool::Datum(None)),
-            ("DRAWING ANNOTATE", "drawing.edge_indication", Tool::EdgeIndication(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
             ("DRAWING REVIEW", "drawing.revision.tag.add.planned", Tool::RevisionTag(None)),
@@ -3167,6 +3166,16 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
+        // Edge Indication is a row of its group's menu, not a button (#37705).
+        close_panel(&mut h.app);
+        h.app.ui.tab = "DRAWING ANNOTATE".into();
+        h.frames(4);
+        for handle in ["panel:DRAWING ANNOTATE:SYMBOLS", "menu:drawing.edge_indication"] {
+            h.step(&serde_json::json!({"click":{"handle":handle}})).unwrap();
+            h.frames(4);
+        }
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::EdgeIndication(None)), "its row opens its panel");
+        assert!(!crate::toolbar::coming_soon(&h.app, solidcraft_engine::find_command("drawing.edge_indication").unwrap()));
         let auxiliary = solidcraft_engine::find_command("drawing.view.auxiliary.planned").unwrap();
         assert!(crate::toolbar::coming_soon(&h.app, auxiliary), "Auxiliary View opens nothing yet: faded, coming soon");
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
