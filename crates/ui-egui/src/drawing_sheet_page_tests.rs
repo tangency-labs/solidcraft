@@ -8252,6 +8252,46 @@ mod still_sheet_on_the_gpu {
         assert_eq!(maker.asks(), 0);
     }
 
+    /// A zoom over a sheet with a shaded view's picture draws the lines under and over it anew at each step,
+    /// sharp, with the picture in its place: no picture of the ink is made or stretched (#38674). Nor is one
+    /// of the whole sheet from before the view had its picture, which would leave the view's out.
+    #[test]
+    fn a_zoom_over_a_shaded_view_stretches_no_picture_of_the_ink() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (ctx, mut pictures) = (egui::Context::default(), PictureTextures::default());
+        pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+        let paint = |marks: &Marks, scale: f64, gpu: Option<&crate::gpu::mesh_picture::MeshPictures>| {
+            let at = OnScreen { scale, ..at() };
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], gpu))
+        };
+        let check = |marks: &Marks, scale: f64, what: &str| {
+            let (shapes, shown) = paint(marks, scale, Some(&maker));
+            let textures = mesh_textures(&shapes);
+            assert!(!textures.iter().any(|id| matches!(id, egui::TextureId::User(_))), "{what}, at {scale}: {textures:?}");
+            let views = textures.iter().filter(|id| **id != egui::TextureId::default()).count();
+            assert_eq!(views, 1, "{what}, at {scale}: the view's own picture, among {textures:?}");
+            let (_, fresh) = paint(&Marks::of(&views_around_a_picture(6.0, true), 1, 0.01), scale, None);
+            assert!(largest_difference(&fresh, &shown) <= 1, "{what}, at {scale}: as drawn for that scale");
+        };
+
+        let marks = Marks::of(&views_around_a_picture(6.0, true), 1, 0.01);
+        for scale in [4.0, 4.4, 6.0, 3.0, 1.2] {
+            check(&marks, scale, "zoomed");
+        }
+        assert_eq!(maker.asks(), 0, "no picture of the ink");
+
+        let plain = Marks::for_sheet(&views_around_a_picture(6.0, false), 1, 0.01, true, None);
+        for scale in [1.2, 6.0] {
+            (0..10).for_each(|_| drop(paint(&plain, scale, Some(&maker))));
+        }
+        assert!(plain.whole.lock().unwrap().is_some(), "the picture of the whole sheet is kept");
+        let shaded = Marks::for_sheet(&views_around_a_picture(6.0, true), 1, 0.01, true, Some(plain));
+        for scale in [6.0, 3.0] {
+            check(&shaded, scale, "after a sheet without the picture");
+        }
+    }
+
     /// When the device is lost the sheet paints its kept meshes; the maker for the new device draws the
     /// picture again on it, never showing the old device's texture.
     #[test]
