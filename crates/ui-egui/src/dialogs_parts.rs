@@ -976,6 +976,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: true,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: false,
             hole: None,
