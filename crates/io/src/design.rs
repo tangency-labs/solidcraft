@@ -498,7 +498,7 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for feature in &doc.features {
+    for feature in &solidcraft_doc::in_file(doc).features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large

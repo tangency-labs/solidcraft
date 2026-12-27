@@ -1674,7 +1674,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     faces.len()
                 )));
             } else {
-                Some(face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?)
+                let mut each = face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<Vec<_>>>()?;
+                make_rounded_ones_equal(&mut each);
+                Some(each)
             };
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
@@ -3909,6 +3911,22 @@ fn space_connector_points(
         out.push(points);
     }
     Ok(out)
+}
+
+/// Make those of `distances` equal that differ by the rounding of an expression alone (`3.3` and
+/// `1.1*3`, 4e-16 mm apart): two faces that meet smoothly, and two picks on one face, take one distance.
+fn make_rounded_ones_equal(distances: &mut [f64]) {
+    // far below any length a design is made to, far above the rounding of the longest
+    const ROUNDING: f64 = 1e-9;
+    let mut in_order: Vec<&mut f64> = distances.iter_mut().collect();
+    in_order.sort_by(|a, b| a.total_cmp(b));
+    let mut last = f64::NEG_INFINITY;
+    for distance in in_order {
+        if *distance - last <= ROUNDING {
+            *distance = last;
+        }
+        last = *distance;
+    }
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc

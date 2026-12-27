@@ -49,7 +49,7 @@ pub fn offset_surface_with(
 /// (tangency-labs/solidcraft#34044): one per face, a face listed twice at the same distance
 /// taken once. Across a sharp edge two faces at different distances meet where their offsets
 /// do, each extended or trimmed to that edge, as at one distance; two faces that meet smoothly
-/// at different distances never meet and are refused with [`OffsetCorners::Extended`] (with
+/// at different distances to one side never meet and are refused with [`OffsetCorners::Extended`] (with
 /// [`OffsetCorners::Apart`] they move apart, as every face does there). One distance for every
 /// face is [`offset_surface_with`] at it.
 ///
@@ -1139,7 +1139,8 @@ mod tests {
     /// A plane and a cylinder meeting smoothly at different distances, 2 and 4, lie 2 apart along
     /// their whole shared edge and never meet: joined, refused naming both faces and the gap;
     /// apart, each face moves on its own (2 faces, unsewn). At one distance they stay sewn, as
-    /// before.
+    /// before. Not moved to one side (2 and -2, or 0 and 4) they are moved apart with the note that sharp
+    /// ones have.
     #[test]
     fn faces_meeting_smoothly_at_different_distances_are_refused_joined_and_move_apart_apart() {
         let sheet = tangent_sheet();
@@ -1149,6 +1150,12 @@ mod tests {
         assert_eq!((apart.face_count(), edges(&apart)), (2, 8), "the two offsets share no edge");
         let sewn = offset_surface_each(&sheet, &[0, 1], &[2.0, 2.0], 0.01, OffsetCorners::Extended).unwrap().0;
         assert_eq!(edges(&sewn), edges(&sheet));
+        for distances in [[2.0, -2.0], [0.0, 4.0]] {
+            let (out, notes) = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Extended).unwrap();
+            assert_eq!((out.face_count(), edges(&out)), (2, 8), "{distances:?}");
+            let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+            assert_eq!(note.defect.as_str(), OffsetKeptApart::SIDES_DIFFER, "{distances:?}");
+        }
     }
 
     /// Faces of one sheet whose distances do not all move them to one side (one at 0 beside one

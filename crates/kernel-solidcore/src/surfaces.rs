@@ -3057,7 +3057,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
 /// [`offset_faces_joined`] with each face `picked[k]` moved by its own `distances[k]`
 /// (tangency-labs/solidcraft#34044). Across a sharp edge two faces meet where their offsets do,
 /// each extended or trimmed to that edge, as at one distance (which this is, given one distance
-/// for every face). Two picked faces that meet smoothly and are given different distances are
+/// for every face). Two picked faces that meet smoothly and are given different distances to one side are
 /// refused, naming them: their offsets lie apart along the whole edge and never meet. A component
 /// whose distances are not all of one sign (a face at zero beside moved ones, or faces moved to
 /// both sides) is moved apart, said ([`OffsetKeptApart::SIDES_DIFFER`]): the joined construction
@@ -5999,7 +5999,8 @@ mod imp {
     /// are given different distances and meet smoothly there (tangency-labs/solidcraft#34044): their offsets
     /// are parallel along the edge, as far apart as the distances differ, and no corner joins
     /// them. Smooth is as the joined construction classifies the pair (`SmBrep::turns_sharply`
-    /// on the two faces alone); pairs at one distance are not looked at.
+    /// on the two faces alone); pairs at one distance are not looked at, nor are pairs not moved to
+    /// one side, whose component is moved apart, said ([`sides_differ`]).
     pub(super) fn smooth_at_different_distances(body: &Body, at: &BTreeMap<usize, f64>) -> Result<()> {
         let (r, unchecked) = (body.record(), body.unchecked_faces());
         let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -6008,7 +6009,8 @@ mod imp {
             let [x, y] = e.uses.as_slice() else { continue };
             let (a, b) = (x.face.min(y.face) as usize, x.face.max(y.face) as usize);
             let (Some(&da), Some(&db)) = (at.get(&a), at.get(&b)) else { continue };
-            if a == b || da == db || !seen.insert((a, b)) {
+            let one_side = (da > 0.0 && db > 0.0) || (da < 0.0 && db < 0.0);
+            if a == b || da == db || !one_side || !seen.insert((a, b)) {
                 continue;
             }
             // the two faces alone, copying only their own edges and vertices (#35565 review)

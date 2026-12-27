@@ -12,3 +12,8 @@
 //! moves by `distance`, as that build showed. Where they are the same, the model that build saved
 //! with the design (every face moved by `distance`) is not taken for the feature's, nor kept as the
 //! saved body: the design is evaluated.
+//! `inputs` beside them has the design's `units` and the parameter `names` of `face_distances`. A
+//! release that changes the units leaves a distance it can't read as it was written: a list with one that is
+//! another length in the new units (`1/4`, in inches and then in millimetres) is dropped in the same way. It
+//! saves no names for them either: they get the ones in `names` back where nothing else has them. They are the
+//! feature's last inputs, after the tolerance, so that the names that release does save stay right.

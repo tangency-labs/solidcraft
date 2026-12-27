@@ -10013,6 +10013,13 @@ mod tests {
             json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}),
         );
         assert_eq!(shells(&t, "Apart"), 2);
+        // 3.3 and 1.1*3, which differ by rounding alone (3.3000000000000003), are one distance: one sheet
+        // of 20 × 10 and a quarter cylinder r 13.3, 200 + 66.5π; so are they for two picks on one chain
+        for (name, chain) in [("Rounded", false), ("Chained", true)] {
+            let params = json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": ["3.3", "1.1*3"], "chain": chain, "body_name": name});
+            run(&mut t, "surface.offset", params);
+            assert!((area(&t, name) - 200.0 - 66.5 * std::f64::consts::PI).abs() < 1e-6 && shells(&t, name) == 1, "{}", area(&t, name));
+        }
         // with `chain` each of those picks is both faces, which can't take two distances, joined
         // or apart: refused by name, never moved by one after the other
         for corners in ["extended", "apart"] {
@@ -10036,6 +10043,8 @@ mod tests {
         run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
         run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "2"}}));
         assert!((bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "unchanged: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "0.2 cm"}}));
+        assert!((area(&c, "O") - 460.0).abs() < 1e-9 && (bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "the same length: {:?}", bbox(&c, "O"));
         run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": 1}}));
         let b = bbox(&c, "O");
         assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
@@ -10112,6 +10121,40 @@ mod tests {
             let id = put_back.doc.find_feature(name).unwrap().id;
             let error = put_back.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
             assert!(error.as_ref().is_some_and(|e| e.contains(why)), "{name}: {error:?}");
+        }
+    }
+
+    /// `surface-offset-each-units-0.74.0.sc`: a design in inches with the L of
+    /// `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 + d2) at d1 and d2, offset three times,
+    /// and a 5 × 5 mm box `d5 + 10 mm` long. The 0.74.0 release CLI, which reads only the first distance,
+    /// changed its units to millimetres and saved it.
+    /// - `Quarter`, 2 mm and `1/4`: that was 6.35 mm and is 0.25 mm in the new units (422.5 mm²). Its list
+    ///   is dropped, with a warning, and both faces are moved by 2 mm as in that release: 440 mm².
+    /// - `First`, 1 mm and 3 mm (440 mm²), and `Second`, 2 mm and 6 mm (480 mm²), say their units and
+    ///   stay. That release saved the names of their distance and tolerance alone. `Second` is the
+    ///   earlier one in the timeline and would now get d4 and d5, the lowest free names, and the box be
+    ///   6 + 10 mm long (400 mm³). Each has its own back: 3 + 10 mm, 325 mm³.
+    #[test]
+    fn distances_per_face_keep_their_size_and_name_after_0_74_0_changed_the_units() {
+        for windowed in [false, true] {
+            let (s, opened) = opened_as_designed("surface-offset-each-units-0.74.0.sc", windowed);
+            for (name, want) in [("Quarter", 440.0), ("First", 440.0), ("Second", 480.0)] {
+                assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            }
+            assert!((volume(&s, "Box") - 325.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+            let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let saved: Value = serde_json::from_reader(archive.by_name("document.json").unwrap()).unwrap();
+            for (name, names) in
+                [("Quarter", json!(["d10"])), ("First", json!(["d2", "d3", "d4", "d5"])), ("Second", json!(["d6", "d7", "d8", "d9"]))]
+            {
+                let f = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+                assert_eq!(f["param_names"], names, "{f}");
+                let kept = name != "Quarter";
+                assert_eq!((f.get("face_distances").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
+                let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
+                assert_eq!(warned, !kept, "{name}: {opened}");
+            }
         }
     }
 

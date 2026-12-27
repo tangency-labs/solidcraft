@@ -4519,13 +4519,6 @@ pub enum FeatureKind {
         body: Option<BodyName>,
         #[walk(length = "Distance")]
         distance: Expr,
-        /// Each pick's own distance (#34044), one per point of `faces` in its order (with
-        /// `chain`, for the pick's whole chain); `distance` is then the first. Empty, every face
-        /// moves by `distance`, as features saved before it do
-        /// (`format/pending/surface-offset-face-distances.rs`).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[walk(length = |_i: usize, _n: usize| "Face distance")]
-        face_distances: Vec<Expr>,
         /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
         /// design.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4535,6 +4528,15 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Each pick's own distance (#34044), one per point of `faces` in its order (with
+        /// `chain`, for the pick's whole chain); `distance` is then the first. Empty, every face
+        /// moves by `distance`, as features saved before it do
+        /// (`format/pending/surface-offset-face-distances.rs`).
+        /// After the tolerance: a build that doesn't read these saves the names of the inputs by their
+        /// order, and would give the first of these names to it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Face distance")]
+        face_distances: Vec<Expr>,
         /// A result whose shells close stays a surface body (#21969). New features save it;
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8524,6 +8526,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
 
 /// The document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")] // the derived fns are its own, called by the impls after it
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
@@ -8619,7 +8622,7 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features", serialize_with = "crate::pick_distances::serialize_features")]
+    #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9295,6 +9298,19 @@ fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>
 
 fn default_units() -> String {
     "mm".into()
+}
+
+/// As its file holds it ([`crate::pick_distances::in_file`]).
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Document::serialize(&crate::pick_distances::in_file(self), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Document::deserialize(deserializer)
+    }
 }
 
 impl Default for Document {

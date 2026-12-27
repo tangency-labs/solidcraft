@@ -2682,12 +2682,20 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // A Surface Offset given a new `distance` alone moves every face by it (#34044): its list of
     // distances per face goes, as a `timeline.redefine` with a new distance drops it.
-    if matches!(&f.kind, FeatureKind::SurfaceOffset { face_distances, .. } if !face_distances.is_empty())
+    // The one it has, written as another length (`2 mm` for a stored `2`), changes nothing.
+    if let FeatureKind::SurfaceOffset { distance, face_distances, .. } = &f.kind
+        && !face_distances.is_empty()
         && set.get("face_distances").is_none()
-        && set.get("distance").is_some_and(|d| Some(d) != before.get("distance"))
+        && let Some(given) = set.get("distance").cloned()
         && let Some(m) = set.as_object_mut()
     {
-        m.insert("face_distances".into(), Value::Array(Vec::new()));
+        // (a field set here is as the design has it: a bare number is millimetres in any units)
+        let as_stored = given.as_str().map(|e| if solidcraft_doc::expr::is_bare_number(e) { format!("{e} mm") } else { e.to_owned() });
+        if as_stored.is_some_and(|given| super::varying_size::is_stored_length(s, Some(&json!(given)), distance)) {
+            m.insert("distance".into(), json!(distance));
+        } else {
+            m.insert("face_distances".into(), Value::Array(Vec::new()));
+        }
     }
     // A new list of distances per face: `distance` is its first entry, as `surface.offset` saves
     // it, so an edit naming only the list moves `distance` with it and one naming both agrees.
