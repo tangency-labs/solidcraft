@@ -10,7 +10,7 @@
 //! A circle that runs past a plane, or a line past a cylinder or a cone, by no more than the
 //! contact tolerance touches it at one point (docs/booleans.md §6), and where one of the two
 //! ends between the crossings that point is its end. The curve in which the two faces meet
-//! then starts at the touch too (`ellipse_trim_intervals_in_contact`, `surface/cone/p2.rs`).
+//! then starts at the touch too (`ellipse_trim_intervals_on`, `surface/cone/p2.rs`).
 //! It runs beside the edge from there and crosses it at the old crossing, up to `2√(2rδ)` on
 //! for the overlap δ and the circle's radius r. That crossing is part of the one contact: a
 //! point there gave the curve a vertex which the edges, read as touching, do not have (1e-4

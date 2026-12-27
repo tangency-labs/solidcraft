@@ -2554,7 +2554,7 @@ pub fn ellipse_trim_intervals(
     uv_domain: &Extent2d,
     tol: f64,
 ) -> Result<Vec<Extent1d>> {
-    ellipse_trim_intervals_in_contact(
+    ellipse_trim_intervals_on(
         k,
         ellipse_origin,
         ellipse_x_axis,
@@ -2567,15 +2567,49 @@ pub fn ellipse_trim_intervals(
         uv_domain,
         tol,
         0.0,
+        Lies::OnWall,
     )
 }
 
-/// [`ellipse_trim_intervals`] where an ellipse that runs past a trim circle by up to
+/// How the ellipse of [`ellipse_trim_intervals_on`] is known to lie to the cone's wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lies {
+    /// On it: a point off it by more than the tolerance is no point of the cone.
+    OnWall,
+    /// Beside it by no more than its caller accepted, which can be past the tolerance.
+    Beside,
+}
+
+/// The point of the cylinder's wall nearest to `point`, whose angle and height it has;
+/// `point` itself on the axis, or for a cone that is no cylinder.
+fn foot_on_cylinder(cone: &Cone, point: Point3) -> Point3 {
+    if !cone.is_cylinder() {
+        return point;
+    }
+    let position = cone.rev.position;
+    let (origin, axis) = (position.origin(), position.z_axis());
+    let on_axis = origin + (point - origin).dot(axis) * axis;
+    match (point - on_axis).unitize() {
+        Ok(out) => on_axis + cone.bot_radius() * out,
+        Err(_) => point,
+    }
+}
+
+/// [`ellipse_trim_intervals`] of an ellipse that lies to the wall as `lies` says. Not upstream
+/// (tangency-labs/solidcraft#40994): two crossing cylinders whose radii and whose axes are each
+/// within the tolerance of each other meet in the ellipses of equal ones. Those lie on the
+/// first wall, and off the second by up to the two differences together. A segment's midpoint past
+/// the tolerance off the second wall was read as outside its face: the midpoint is opposite the
+/// seam, so where the walls are farthest apart there, both ellipses were left out whole, and an
+/// intersection gave back the first cylinder. Beside the wall the midpoint's nearest point on it is
+/// asked, for only its angle and height decide whether the face has it.
+///
+/// Also not upstream: an ellipse that runs past a trim circle by up to
 /// `contact_tol` (not proved past it, `within_contact_tol`), with an end of the sweep
 /// between its two crossings of that circle, touches the circle at that end and is not cut
 /// at a crossing; zero is upstream's.
 ///
-/// Not upstream: the ellipse's plane, a hair inside the trim circle, crosses it at two
+/// The ellipse's plane, a hair inside the trim circle, crosses it at two
 /// points `2√(2rδ)` apart for the circle's radius `r` and the overlap δ. The edges on that
 /// circle and on the plane's side touch at one point by the contact rule
 /// (docs/booleans.md §6), and where the sweep ends between the crossings that point is its
@@ -2586,9 +2620,9 @@ pub fn ellipse_trim_intervals(
 ///
 /// # Errors
 ///
-/// As [`ellipse_trim_intervals`].
+/// Those of [`ellipse_trim_intervals`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream function
-pub(super) fn ellipse_trim_intervals_in_contact(
+pub(super) fn ellipse_trim_intervals_on(
     k: &Kernel,
     ellipse_origin: Point3,
     ellipse_x_axis: Vec3,
@@ -2601,6 +2635,7 @@ pub(super) fn ellipse_trim_intervals_in_contact(
     uv_domain: &Extent2d,
     tol: f64,
     contact_tol: f64,
+    lies: Lies,
 ) -> Result<Vec<Extent1d>> {
     // init output
     let mut ivls = Vec::new();
@@ -2880,6 +2915,10 @@ pub(super) fn ellipse_trim_intervals_in_contact(
         // classify nonDegenerate interval midPoint
         let mid_ang_deg = (end_ang_deg + start_ang_deg) / 2.0;
         let mid_point = full_ellipse.evaluate_step_point(mid_ang_deg)?;
+        let mid_point = match lies {
+            Lies::Beside => foot_on_cylinder(cone, mid_point),
+            Lies::OnWall => mid_point,
+        };
 
         // Remember if segment MidPointUV is within cone trim boundaries
         inside.push(
@@ -4567,7 +4606,7 @@ mod tests {
         cyl.make_nurb(&k).unwrap();
         // x = r - lens - z / 10: on the axis at z = 10 (r - lens), lowest at x = r
         let x_axis = Vec3::new(1.0, 0.0, -10.0) * (1.0 / 101.0_f64.sqrt());
-        let ivls = ellipse_trim_intervals_in_contact(
+        let ivls = ellipse_trim_intervals_on(
             &k,
             Vec3::new(0.0, 0.0, 10.0 * (r - lens)),
             x_axis,
@@ -4580,6 +4619,7 @@ mod tests {
             &cyl.rev().base().natural_uv_domain(),
             5e-6,
             contact,
+            Lies::OnWall,
         )
         .unwrap();
         // at the angle t the ellipse is at z = 10 (r - lens - r cos t), 0 on the rim
