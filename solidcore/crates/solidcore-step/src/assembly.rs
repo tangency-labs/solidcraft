@@ -101,14 +101,14 @@ struct UseEndNeed {
 
 /// The least record tolerance the record check takes for a vertex at `at` with a gap of `gap`: the
 /// kernel's zone is half of it.
-fn least_vertex_tolerance(gap: f64, at: Vec3) -> f64 {
+pub(crate) fn least_vertex_tolerance(gap: f64, at: Vec3) -> f64 {
     2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, solidcore::geom::vector3d::Vec3::new(at.x, at.y, at.z))
 }
 
 /// [`UseEndNeed`] of each vertex of `brep`, read from a file that states `stated` mm. Where a gap
 /// asks for more than that, `on_face` gives the point of the face's surface a use ends at, from
-/// the end of its edge's curve and the point its stored pcurve gives.
-fn use_end_needs(brep: &Brep, stated: f64, on_face: impl Fn(&SurfaceEval, Vec3, Vec3) -> Option<Vec3>) -> Vec<UseEndNeed> {
+/// the end of its edge's curve and where its stored pcurve ends; `None` is that pcurve's point.
+fn use_end_needs(brep: &Brep, stated: f64, on_face: impl Fn(&SurfaceEval, Vec3, [f64; 2]) -> Option<Vec3>) -> Vec<UseEndNeed> {
     let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
     let mut needs = vec![UseEndNeed::default(); brep.vertices.len()];
     for face in &brep.faces {
@@ -123,9 +123,10 @@ fn use_end_needs(brep: &Brep, stated: f64, on_face: impl Fn(&SurfaceEval, Vec3, 
                     let gap = end.dist(p);
                     let mut least = least_vertex_tolerance(gap, p);
                     let mut cover = vertex_cover(gap, stated);
-                    let stored = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q));
-                    let asks = |s: Vec3| least.max(least_vertex_tolerance(s.dist(p), p)) > stated;
-                    if let Some(s) = stored.and_then(|s| if asks(s) { on_face(&surface, end, s) } else { Some(s) }) {
+                    let stored = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q).map(|s| (q, s)));
+                    if let Some((q, stored)) = stored {
+                        let asks = least.max(least_vertex_tolerance(stored.dist(p), p)) > stated;
+                        let s = if asks { on_face(&surface, end, q).unwrap_or(stored) } else { stored };
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
                         cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
                         if least <= edge_gap {
@@ -151,14 +152,16 @@ const STATED_GAP_MARGIN: f64 = 1.02;
 /// check asks: `own`, or more where a vertex lies off its edges' ends, or a lone vertex loop's off
 /// its face, by a gap the reader covers only up to the stated accuracy ([`cover_use_ends`]). A
 /// use ends at the nearest point of its face's surface here: the reader makes the pcurves again.
+/// Every edge counts as written; the writer leaves a ball's seam out only where it is not needed.
 pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
-    let nearest = |surface: &SurfaceEval, p: Vec3| surface.project(p, None, f64::INFINITY).and_then(|q| surface.point(q));
-    let at_ends = use_end_needs(brep, own, |surface, end, _| nearest(surface, end)).into_iter().filter(|n| n.cover < n.least).map(|n| n.least);
+    let nearest = |surface: &SurfaceEval, p: Vec3, near: Option<[f64; 2]>| surface.project(p, near, f64::INFINITY).and_then(|q| surface.point(q));
+    let at_ends =
+        use_end_needs(brep, own, |surface, end, near| nearest(surface, end, Some(near))).into_iter().filter(|n| n.cover < n.least).map(|n| n.least);
     let alone = brep.faces.iter().flat_map(|face| face.loops.iter().map(move |l| (face, l))).filter_map(|(face, l)| {
         let Loop::Vertex { vertex } = l else { return None };
         let p = v3(brep.vertices.get(*vertex as usize)?.point);
         let surface = SurfaceEval::new(face.parameters()).ok()?;
-        Some(least_vertex_tolerance(nearest(&surface, p)?.dist(p), p))
+        Some(least_vertex_tolerance(nearest(&surface, p, None)?.dist(p), p))
     });
     at_ends.chain(alone).filter(|least| *least > own).map(|least| STATED_GAP_MARGIN * least).fold(own, f64::max)
 }
@@ -186,7 +189,7 @@ pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
 /// The edges whose gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
-    let need: Vec<f64> = use_end_needs(brep, stated, |_, _, stored| Some(stored)).into_iter().map(|n| n.cover).collect();
+    let need: Vec<f64> = use_end_needs(brep, stated, |_, _, _| None).into_iter().map(|n| n.cover).collect();
     // Each vertex's distance to the nearest vertex it shares an edge with.
     let mut apart = vec![f64::INFINITY; brep.vertices.len()];
     for e in &brep.edges {

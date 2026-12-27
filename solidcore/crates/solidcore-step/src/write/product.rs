@@ -627,7 +627,7 @@ const LOOSEST_OVER_ACCURACY: f64 = 100.0;
 
 /// The accuracy a body is written with, at least [`MIN_UNCERTAINTY`]: the largest of its record's
 /// tolerance, a hundredth ([`LOOSEST_OVER_ACCURACY`]) of its loosest edge's or vertex's, and what
-/// a reader needs to cover the vertices that lie off their edges' ends
+/// a reader needs to cover the vertices that lie off their edges' ends or their face
 /// ([`crate::assembly::accuracy_for_vertices`]). Never more than its loosest tolerance.
 ///
 /// STEP keeps no tolerance per edge, and a reader takes the one accuracy for every face of the

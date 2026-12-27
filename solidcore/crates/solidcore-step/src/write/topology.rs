@@ -840,9 +840,9 @@ impl BrepWriter<'_, '_, '_> {
     /// it. `None`, the seam then written as the edge it is, for a face with any other loop (a
     /// hole's rim beside the seam: readers find that face), and unless the edge is this loop's alone,
     /// nothing else meets its ends (a face's bounds share no vertex; an edge a split left there
-    /// is a real one), it is a meridian of the STEP sphere within its tolerance, its ends lie at
-    /// the poles within the accuracy the body is written with (a reader takes the lone vertex for
-    /// a pole's only up to that, #42543), and nothing in the file refers to it
+    /// is a real one), it is a meridian of the STEP sphere within its tolerance, the accuracy the
+    /// body is written with covers its ends' distances from the poles (without the seam a reader
+    /// covers the lone vertex only up to that, #42543), and nothing in the file refers to it
     /// ([`BrepWriter::keep_edge`]).
     fn sphere_pole(&self, surface: &Surface, loops: &[Loop]) -> Option<u32> {
         let (Surface::Sphere { position, radius }, [Loop::Edges { edges }]) = (surface, loops) else { return None };
@@ -858,8 +858,12 @@ impl BrepWriter<'_, '_, '_> {
         let at = |v: u32| self.b.vertices.get(v as usize).map(|x| (x.point, x.tolerance.max(self.b.tolerance)));
         let axis = unit(position.axis, "sphere").ok()?;
         let stated = super::product::accuracy(self.b);
-        let near_pole =
-            |v: u32, side: f64| at(v).is_some_and(|(p, tol)| norm(sub(sub(p, position.origin), scale(axis, side * radius))) <= tol.min(stated));
+        let near_pole = |v: u32, side: f64| {
+            at(v).is_some_and(|(p, tol)| {
+                let off = norm(sub(sub(p, position.origin), scale(axis, side * radius)));
+                off <= tol && crate::assembly::least_vertex_tolerance(off, p.into()) <= stated
+            })
+        };
         let [a, b] = edge.vertices;
         let pole = if near_pole(a, 1.0) && near_pole(b, -1.0) {
             a
