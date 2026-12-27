@@ -624,6 +624,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   until the face is extended, and neither raises the edge by more than upstream's distance.
   Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
   own distance, as any trim does, and the edge spans the gap there.
+- **Beside a tangent edge already mated** an edge ends where that edge's offset does. Only the
+  end that stands for the corner the two edges share counts (`MatchedEnds`, paired in the
+  parameters when the offset edges are matched to the input's): the far corner can lie on the
+  curve too, where the face between them is a lens whose offset is empty.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
