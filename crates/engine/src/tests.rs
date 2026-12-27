@@ -2823,6 +2823,8 @@ mod join_copies_saved;
 mod join_cylinder_sliver_saved;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
+mod joined_body_made_a_part;
+mod joined_body_used_up;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
@@ -2865,6 +2867,7 @@ mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
+mod old_body_picks_saved;
 mod old_sections_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2912,6 +2915,7 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_off_centre_reducer;
 mod shell_one_face_round;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
@@ -2921,6 +2925,7 @@ mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
+mod sketch_line_beside_a_projected_edge;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -2930,6 +2935,7 @@ mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
+mod step_loose_edge_saved;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
@@ -4466,6 +4472,15 @@ fn silhouette_pixels(v: &Value) -> usize {
         .iter()
         .map(|row| row.as_array().unwrap().iter().map(|span| (span[1].as_u64().unwrap() - span[0].as_u64().unwrap()) as usize).sum::<usize>())
         .sum()
+}
+
+#[test]
+fn silhouette_scale_keeps_the_size_of_a_small_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+    let out = run(&mut s, "inspect.silhouette", json!({}));
+    let size = out["width"].as_f64().unwrap() * out["mm_per_px"].as_f64().unwrap();
+    assert!((size - 1.0).abs() < 1e-5, "width x mm_per_px = {size}");
 }
 
 #[test]

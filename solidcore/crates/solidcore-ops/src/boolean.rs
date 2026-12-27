@@ -274,14 +274,56 @@ pub fn refuting_point(
     points: &[[f64; 3]],
     reach: f64,
 ) -> Result<Option<[f64; 3]>> {
+    let told = told_at(a, b, op, result, points)?;
+    for (point, told) in points.iter().zip(told) {
+        let Some((known, _)) = told.filter(|(known, found)| known != found) else {
+            continue;
+        };
+        if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, known) {
+            if has_wall_within(result, *point, reach)? {
+                continue;
+            }
+        }
+        return Ok(Some(*point));
+    }
+    Ok(None)
+}
+
+/// Whether every one of `points` shows that `result` is right there, as [`refuting_point`] tells it:
+/// `false` too where one shows nothing (tangency-labs/solidcraft#41551, review).
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn right_at_every_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<bool> {
+    let told = told_at(a, b, op, result, points)?;
+    Ok(told
+        .iter()
+        .all(|t| t.is_some_and(|(known, found)| known == found)))
+}
+
+/// Where each of `points` is in `a` op `b` by the two alone, and where it is in `result`: `None` for
+/// one that shows nothing ([`refuting_point`]).
+fn told_at(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<Vec<Option<(PointLocation, PointLocation)>>> {
     if points.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
     let in_result = result.map(|r| r.locate_points(points)).transpose()?;
-    for (i, point) in points.iter().enumerate() {
+    let at = |i: usize| {
         let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
-            continue;
+            return None;
         };
         // whether the result has material where each of the two does or does not
         let made = |in_a: bool, in_b: bool| match op {
@@ -298,7 +340,7 @@ pub fn refuting_point(
             (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
                 [made(in_a, true), made(in_a, false)]
             }
-            _ => continue,
+            _ => return None,
         };
         let known = match sides {
             [true, true] => PointLocation::Inside,
@@ -306,22 +348,15 @@ pub fn refuting_point(
             _ => PointLocation::OnBoundary,
         };
         let found = match &in_result {
-            None => &PointLocation::Outside,
+            None => PointLocation::Outside,
             Some(located) => match located.get(i) {
-                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => continue,
-                Some(Ok(found)) => found,
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => return None,
+                Some(Ok(found)) => *found,
             },
         };
-        if *found != known {
-            if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, &known) {
-                if has_wall_within(result, *point, reach)? {
-                    continue;
-                }
-            }
-            return Ok(Some(*point));
-        }
-    }
-    Ok(None)
+        Some((known, found))
+    };
+    Ok((0..points.len()).map(at).collect())
 }
 
 /// Whether a body has material at a point located in it: `None` on its boundary, or where that is
@@ -2150,6 +2185,14 @@ mod tests {
             refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
             Some(both)
         );
+        // #41551: a point that shows nothing does not show that a result is right either
+        let right = |result: Option<&Body>, points: &[[f64; 3]]| {
+            right_at_every_point(&a, &b, BooleanOp::Intersect, result, points).unwrap()
+        };
+        let made = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Intersect).unwrap();
+        assert!(right(made.as_ref(), &[inside, clear, both]));
+        assert!(!right(made.as_ref(), &[inside, on_both]));
+        assert!(!right(None, &[clear, inside]));
     }
 
     /// tangency-labs/solidcraft#39348: the start face of two joined cubes, moved in by a hundredth, is
