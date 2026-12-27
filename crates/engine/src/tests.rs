@@ -4475,6 +4475,15 @@ fn silhouette_pixels(v: &Value) -> usize {
 }
 
 #[test]
+fn silhouette_scale_keeps_the_size_of_a_small_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+    let out = run(&mut s, "inspect.silhouette", json!({}));
+    let size = out["width"].as_f64().unwrap() * out["mm_per_px"].as_f64().unwrap();
+    assert!((size - 1.0).abs() < 1e-5, "width x mm_per_px = {size}");
+}
+
+#[test]
 fn silhouette_box_standard_views_and_full_mask() {
     let mut s = Session::default();
     silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
