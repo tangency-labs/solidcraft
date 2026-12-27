@@ -5844,11 +5844,7 @@ fn blend_routes(
             )
         }) {
             Ok(Some(made)) => {
-                return Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                });
+                return Ok(made);
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
@@ -5886,11 +5882,7 @@ fn blend_routes(
             Ok(Some(made)) => {
                 EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
                 FAR_EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
-                return Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                });
+                return Ok(made);
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
@@ -5919,11 +5911,7 @@ fn blend_routes(
                 options.judge,
                 RunOutPlan::OverlappingRounds,
             )? {
-                return Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                });
+                return Ok(made);
             }
         }
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
@@ -5939,11 +5927,7 @@ fn blend_routes(
             )
         }) {
             Ok(Some(made)) => {
-                return Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                });
+                return Ok(made);
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
@@ -6509,11 +6493,7 @@ fn blend_routes(
                 )
             }) {
                 Ok(Some(made)) => {
-                    return Ok(Blended {
-                        dropped: vec![false; edges.len()],
-                        holes: Vec::new(),
-                        made,
-                    });
+                    return Ok(made);
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e);
@@ -6539,11 +6519,7 @@ fn blend_routes(
                     )
                 }) {
                     Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
+                        return Ok(made);
                     }
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
@@ -6638,11 +6614,7 @@ fn blend_routes(
                     )
                 }) {
                     Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
+                        return Ok(made);
                     }
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
@@ -8805,7 +8777,7 @@ fn in_turns(
                     options.judge,
                     RunOutPlan::PastSwallowedStrip,
                 )? {
-                    Some(made) => Ok(made),
+                    Some(blend) => Ok(blend.made),
                     None => return Ok(None),
                 }
             }
@@ -11809,7 +11781,7 @@ fn blend_running_out(
     contract: Contract,
     judge: Option<FinishJudge>,
     which: RunOutPlan,
-) -> Result<Option<Vec<usize>>> {
+) -> Result<Option<Blended>> {
     use solidcore::blend::run_out::{
         plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
@@ -11904,7 +11876,7 @@ fn blend_running_out(
         clipped,
         expect,
         contract,
-        (kind, which),
+        (kind, which, edges.len()),
     );
     // The executive would put the second round on a different support.
     // An unresolved intersection must leave the original body intact.
@@ -11930,8 +11902,8 @@ fn cut_runs(
     mut clipped: HashMap<usize, (Body, f64)>,
     expect: Expect,
     contract: Contract,
-    (kind, which): (solidcore::blend::run_out::RunOutKind, RunOutPlan),
-) -> Result<Option<Vec<usize>>> {
+    (kind, which, picks): (solidcore::blend::run_out::RunOutKind, RunOutPlan, usize),
+) -> Result<Option<Blended>> {
     use solidcore::blend::run_out::RunOutKind;
     // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
@@ -12177,6 +12149,7 @@ fn cut_runs(
     }
     // Check the made faces (what the booleans left of the prisms' marked faces, however a
     // face was cut or covered), then read their indices again off the finished body.
+    let mut dropped = vec![which == RunOutPlan::OverlappingRounds; picks];
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
         let made_faces = |b: &Brep| -> Vec<(usize, FaceId)> {
             let faces = b.face_list().iter().copied().enumerate();
@@ -12198,13 +12171,31 @@ fn cut_runs(
             return Ok(Err(e));
         }
         let made = made_faces(b);
+        if which == RunOutPlan::OverlappingRounds {
+            // A later cut may have removed the entire face of an earlier one.
+            for &(_, f) in &made {
+                for i in b
+                    .entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .filter_map(|(_, attr)| attr.application_value::<RunOutMade>()?.0)
+                {
+                    if let Some(flag) = dropped.get_mut(i) {
+                        *flag = false;
+                    }
+                }
+            }
+        }
         without_run_out_marks(b)?;
         Ok(Ok(made.into_iter().map(|(i, _)| i).collect()))
     })??;
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(made))
+    Ok(Some(Blended {
+        made,
+        dropped,
+        holes: Vec::new(),
+    }))
 }
 
 /// The blends of narrow flat strips' two long edges that swallow them, where what they take off is
@@ -12264,11 +12255,7 @@ fn blend_swallowed_strips(
         measured => measured,
     };
     match made {
-        Ok(Some(made)) => Ok(Some(Blended {
-            dropped: vec![false; asked.edges.len()],
-            holes: Vec::new(),
-            made,
-        })),
+        Ok(Some(made)) => Ok(Some(made)),
         Err(
             e @ (Error::Cancelled
             | Error::OutOfFuel { .. }
@@ -12413,7 +12400,7 @@ fn strips_then_the_rest(
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
-) -> Result<Option<Vec<usize>>> {
+) -> Result<Option<Blended>> {
     use solidcore::blend::run_out::{overlaps_past_pairs, swallowed_strips, RunOutKind};
     let Asked {
         order,
@@ -12495,7 +12482,11 @@ fn strips_then_the_rest(
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
-            Ok(Some(made))
+            Ok(Some(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         // an edge the strips' chamfers took away or cut back: all from the part as it was
@@ -12865,7 +12856,11 @@ impl Prism {
                     {
                         b.add_attribute(
                             EntityRef::Face(f),
-                            Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                            Attribute::application(
+                                RUN_OUT_MADE_ID,
+                                Behavior::Copy,
+                                RunOutMade(p.round_pick),
+                            ),
                         )?;
                         break;
                     }
@@ -12884,8 +12879,8 @@ const RUN_OUT_MADE_ID: u64 = ids::USER_1 - 10;
 /// split, merge and copy of the booleans that build the run-out, so the faces carrying it on
 /// the result are what is left of the blend's face and of its stopped ends. A face of the
 /// part that one of them lies on stays the part's own: it takes no mark.
-#[derive(Debug, Clone, PartialEq)]
-struct RunOutMade;
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RunOutMade(Option<usize>);
 
 impl AttributeHandlers for RunOutMade {
     fn coincident(
@@ -12899,17 +12894,16 @@ impl AttributeHandlers for RunOutMade {
 }
 
 /// The mark [`RunOutMade`] on `f`, if it carries one.
-fn run_out_mark(b: &Brep, f: FaceId) -> Option<AttributeHandle> {
+fn run_out_mark(b: &Brep, f: FaceId) -> Option<(AttributeHandle, RunOutMade)> {
     b.entity_attributes(EntityRef::Face(f))
-        .iter()
-        .find(|(_, a)| a.attribute_id() == RUN_OUT_MADE_ID)
-        .map(|&(h, _)| h)
+        .into_iter()
+        .find_map(|(h, a)| a.application_value::<RunOutMade>().map(|mark| (h, *mark)))
 }
 
 /// `b` with [`RunOutMade`] off its faces.
 fn without_run_out_marks(b: &mut Brep) -> solidcore::Result<()> {
     for f in b.face_list().to_vec() {
-        while let Some(h) = run_out_mark(b, f) {
+        while let Some((h, _)) = run_out_mark(b, f) {
             b.remove_attribute(EntityRef::Face(f), h)?;
         }
     }
@@ -12924,12 +12918,12 @@ fn without_run_out_marks(b: &mut Brep) -> solidcore::Result<()> {
 /// The kernel's errors from the record and the marks.
 fn marked_pieces(within: &Body) -> Result<Vec<(Body, Vec<Vec3>)>> {
     let (record, order) = within.to_record()?;
-    let marked: Vec<bool> = {
+    let marked: Vec<Option<RunOutMade>> = {
         let b = within.lock();
         order
             .faces
             .iter()
-            .map(|&f| run_out_mark(&b, f).is_some())
+            .map(|&f| run_out_mark(&b, f).map(|(_, mark)| mark))
             .collect()
     };
     let mut pieces = Vec::new();
@@ -12941,10 +12935,10 @@ fn marked_pieces(within: &Body) -> Result<Vec<(Body, Vec<Vec3>)>> {
         }
         let mut b = piece.lock();
         for (&f, &from) in made.faces.iter().zip(&part.faces) {
-            if *marked.get(from as usize).ok_or(Error::Exception)? {
+            if let Some(mark) = *marked.get(from as usize).ok_or(Error::Exception)? {
                 b.add_attribute(
                     EntityRef::Face(f),
-                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, mark),
                 )
                 .map_err(status)?;
             }
@@ -13881,7 +13875,7 @@ fn cut_where_refused(
             which,
         )
     }) {
-        Ok(Some(made)) => Ok(made),
+        Ok(Some(blend)) => Ok(blend.made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => {
             crate::session::note_back(note);

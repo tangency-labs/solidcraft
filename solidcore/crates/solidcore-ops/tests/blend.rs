@@ -25914,6 +25914,22 @@ fn tube_chamfered(b: &Body, before: usize, area: f64, d: f64, how: &str) {
     assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6, "{how} {d}");
 }
 
+/// Two upright seams of an uncapped square tube. Each quarter cylinder
+/// replaces two strips of width r on the walls, over the full height.
+#[test]
+fn two_rounds_on_an_open_sheet_keep_the_free_ends() {
+    all_fixes();
+    let b = tube_sheet(false);
+    let edges = [[0.0, 0.0, 5.0], [80.0, 0.0, 5.0]].map(|p| edge_at(&b, p));
+    let r = 5.0;
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false; 2]);
+    assert_eq!(tube_faces(&b), 6);
+    tube_level2_clean(&b);
+    let want = 10.0 * (4.0 * 80.0 - 4.0 * r + PI * r);
+    assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6);
+}
+
 #[test]
 fn a_corner_of_a_two_shell_sheet_chamfers_beside_a_closed_rim() {
     let input = tube_sheet(true);
@@ -38492,10 +38508,9 @@ fn an_edge_a_larger_overflowing_round_takes_off_whole_has_its_own_round_too() {
 }
 
 /// Three rounds on a 12.74 x 8.64 x 5.8 block: R7 and R3.37 on the two long bottom edges, 8.64 apart, so
-/// they run through each other, and R2.7 on the front left upright, which the R7 takes off whole. The
-/// two together already come out wrong (tangency-labs/solidcraft#40783: 454.63, where the block less all three rounds' regions
-/// is 471.86). The upright's own round on top of that is further off (452.44), so it is not added and is
-/// still reported as left out. Its volume is not pinned: it is wrong.
+/// they run through each other, and R2.7 on the front left upright. At z = 5.8 the R7 arc only reaches
+/// y = 7 - sqrt(49 - 1.2^2) = 0.1036 mm, so the R2.7 upright still removes 2.195 mm^3 of material; all
+/// three rounds now build to the exact intersection volume (472.2911839 mm^3).
 #[test]
 fn an_edge_taken_by_rounds_that_run_through_each_other_is_still_reported_left_out() {
     all_fixes();
@@ -38504,13 +38519,66 @@ fn an_edge_taken_by_rounds_that_run_through_each_other_is_still_reported_left_ou
     let edges = at.map(|p| nearest_edge(&b, p));
     let sizes = [2.7, 7.0, 3.37];
     let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, [true, false, false]);
+    assert_eq!(made.dropped, [false; 3]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&b), 472.291_183_908) < 1e-6,
+        "got {}",
+        volume(&b)
+    );
     // the R3.37 made to clear the R7 (7 + 1.6 < 8.64): the upright's round is built
     let b = make_box([0.0; 3], [12.74, 8.64, 5.8]).unwrap();
     let edges = at.map(|p| nearest_edge(&b, p));
     let sizes = [2.7, 7.0, 1.6];
     let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, [false; 3]);
+}
+
+/// Two bottom rounds cross over the 8-wide floor; at z = 4 the R5.0 round already
+/// cuts y < 5 - sqrt(24) = 0.10102 mm, completely swallowing an R0.08 upright pick.
+/// That consumed pick is reported dropped in selection order.
+#[test]
+fn crossing_rounds_report_the_taken_pick_in_selection_order() {
+    all_fixes();
+    let picks = [[6.0, 0.0, 0.0], [6.0, 8.0, 0.0], [0.0, 0.0, 2.0]];
+    let radii = [5.0, 3.5, 0.08];
+    let want = two_round_volume([4.0, 8.0, 12.0], [5.0, 3.5]);
+    for order in [[0, 1, 2], [1, 2, 0]] {
+        let b = make_box([0.0; 3], [12.0, 8.0, 4.0]).unwrap();
+        let edges = order.map(|i| edge_at(&b, picks[i]));
+        let sizes = order.map(|i| radii[i]);
+        let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, order.map(|i| i == 2));
+        assert_eq!(made.made.len(), 2);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert!(rel(volume(&b), want) < 1e-9);
+    }
+}
+
+/// Four overlapping rounds (bottom front/back, top front, and upright) stay
+/// order-independent and keep the upright round.
+#[test]
+fn crossing_bottom_rounds_with_upright_and_top_round_are_order_independent() {
+    all_fixes();
+    let picks = [
+        [6.37, 0.0, 0.0],
+        [6.37, 8.64, 0.0],
+        [6.37, 0.0, 5.8],
+        [0.0, 0.0, 2.9],
+    ];
+    let radii = [7.0, 3.37, 1.0, 2.7];
+    let mut first = None;
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+        let b = make_box([0.0; 3], [12.74, 8.64, 5.8]).unwrap();
+        let edges = order.map(|i| edge_at(&b, picks[i]));
+        let sizes = order.map(|i| radii[i]);
+        let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, [false; 4], "order {order:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = volume(&b);
+        let base = *first.get_or_insert(v);
+        assert!(rel(v, base) < 1e-7, "order {order:?}: {v} vs {base}");
+    }
 }
 
 /// tangency-labs/solidcraft#33725 (the truth catalogue's `pin-mitre-drops-a-round`): the cube

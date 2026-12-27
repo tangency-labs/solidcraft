@@ -151,6 +151,8 @@ pub enum RunOutSection {
 /// Call the planner again when the selection or the body changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunOut {
+    /// Original selection index for a cut from [`plan_overlapping_rounds`].
+    pub round_pick: Option<usize>,
     /// The section's plane's origin: the edge's start.
     pub origin: Point3,
     /// The section's x direction: into the first face, square to the edge.
@@ -1012,7 +1014,12 @@ pub fn plan_overlapping_rounds(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    if edges.len() < 2 || edges.len() != each.len() {
+    // These cuts intersect prisms with the original material. On a sheet
+    // even a straight seam can end at an edge with no material side.
+    if edges.len() < 2
+        || edges.len() != each.len()
+        || !crate::topology::brep::p2::is_manifold_solid(b)?
+    {
         return Ok(None);
     }
     let Some((wedges, mut plans, tolerance)) =
@@ -1093,11 +1100,12 @@ pub fn plan_overlapping_rounds(
     if !overlap {
         return Ok(None);
     }
-    for p in &mut plans {
+    for (i, p) in plans.iter_mut().enumerate() {
         if !convex_within(k, b, p, tolerance)? {
             return Ok(None);
         }
         p.cut_together = true;
+        p.round_pick = Some(i);
     }
     // Make the shorter cuts before the longer ones can take their edges.
     plans.sort_by(|a, b| a.reach.total_cmp(&b.reach));
@@ -3753,6 +3761,7 @@ pub fn plan_sized_chamfer_cut(
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
+        round_pick: None,
         picks: [0., length],
         shared: false,
         inside: at(cut.inside),
@@ -5026,6 +5035,7 @@ pub(crate) fn one(
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
+        round_pick: None,
         picks: [0., length],
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
