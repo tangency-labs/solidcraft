@@ -19,6 +19,7 @@ pub mod certified_sheets;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;
+mod covered_opening;
 mod covered_recess;
 mod crossing_loops;
 mod edgeuse;

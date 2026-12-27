@@ -1671,7 +1671,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145).
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
         }
         _ => (Vec::new(), Vec::new()),
     };
@@ -1807,6 +1807,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);

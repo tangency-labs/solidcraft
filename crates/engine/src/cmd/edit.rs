@@ -3216,6 +3216,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     } else if f.kind.edge_path().is_some() {
         nf.edge_names.clear();
     }
+    // Picked again, also at the same points: a saved feature takes the body picked now. An edit that
+    // sends no pick keeps it on its body.
+    nf.exact_box_pick = f.exact_box_pick && !FeatureKind::BODY_PICKS.iter().any(|field| sets_path(set, field)) && f.kind.finds_body_as(&nf.kind);
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
     // A pick the edit leaves as it was keeps the name it has: its point may be where the edge was,
@@ -3259,12 +3262,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             Some(s.model.state_before(id))
         };
-        let fresh = before.as_ref().map(|st| solidcraft_doc::surface_edge_names(&s.doc, st, nf.component, &nf.kind)).unwrap_or_default();
+        let named =
+            |exact: bool| before.as_ref().map(|st| solidcraft_doc::surface_edge_names(&s.doc, st, nf.component, &nf.kind, exact)).unwrap_or_default();
+        let fresh = named(nf.exact_box_pick);
+        // Picks sent again with no body named may take a saved feature to another body
+        // (`exact_box_pick`): there they are named anew.
+        let same_body = nf.exact_box_pick == f.exact_box_pick || named(f.exact_box_pick) == fresh;
         // Whether a pick sent is a saved one whose edge is still there. A Patch's loop and its edges
         // with a continuity of their own are apart, and its picks may lie on several bodies.
         let patch = matches!(nf.kind, FeatureKind::Patch { .. });
         let on_its_edge = |list: usize, (body, point): &(Option<String>, cad_values::Vec3), name: &String| {
-            (!patch || was.1.get(list).is_some_and(|(_, had)| had.contains(point)))
+            same_body
+                && (!patch || was.1.get(list).is_some_and(|(_, had)| had.contains(point)))
                 && before.as_ref().is_some_and(|st| {
                     let mut on = st.bodies.iter().filter(|m| patch || body.as_ref().is_none_or(|named| *named == m.name));
                     on.any(|m| solidcraft_doc::naming::locate_edge(m, name, *point).is_ok())
@@ -3420,7 +3429,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "bend edges"));
         } else {
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::sheet::bend_edge_names(&s.model.state_before(id), body, &solidcraft_doc::plain(a));
+            let before = s.model.state_before(id);
+            let mut names = solidcraft_doc::sheet::bend_edge_names(&before, body, &solidcraft_doc::plain(a));
+            // A point sent as it was saved means the bend's own edge while that edge is there: by
+            // now another edge, or none, may lie at the point.
+            if body == was
+                && let Some(made_on) = before.body(body)
+            {
+                for (name, point) in names.iter_mut().zip(solidcraft_doc::plain(a)) {
+                    let saved = b.iter().position(|w| w.0 == point).and_then(|k| f.edge_names.get(k));
+                    if let Some(saved) = saved.filter(|n| !n.is_empty() && solidcraft_doc::naming::locate_edge(made_on, n, point).is_ok()) {
+                        name.clone_from(saved);
+                    }
+                }
+            }
+            nf.edge_names = names;
         }
     }
     // Profiles picked by index or point are kept by their curves, as when the feature was made.
@@ -7275,6 +7298,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
         slot.sheet_by_order = new.sheet_by_order;
+        // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
+        slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
+        if slot.exact_box_pick {
+            let names = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), slot.component, &slot.kind, true);
+            if !names.is_empty() {
+                slot.edge_names = names;
+            }
+        }
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
