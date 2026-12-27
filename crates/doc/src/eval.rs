@@ -2947,11 +2947,16 @@ impl ModelState {
                         b.mirrored_mesh = None;
                         b.mesh_placement = None;
                     }
-                    // An imported look outlives the operations on the body.
+                    // An imported look outlives the operations on the body. An operation that hands
+                    // on the body's colour alone (Split Face) gives it no look of its own: the
+                    // imported one has that colour, and the opacity and the faces' colours too.
                     if b.body.paint().is_none()
-                        && b.body.color().is_none()
                         && let Some(old) = olds().next()
+                        && (b.body.color().is_none() || (old.body.paint().is_some() && old.body.color() == b.body.color()))
                     {
+                        if b.body.color().is_some() {
+                            b.body = b.body.clone().with_color(None);
+                        }
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
                     b.bytes = b.body.retained_bytes();
