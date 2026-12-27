@@ -42,6 +42,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     // What a copy has not.
     ("component.links", "resolves linked files against the design's file path, which a copy has not"),
     ("doc.info", "reads the design's file, which a copy has not"),
+    ("file.copy_with_links.list", "reads the design's file and those it links, which a copy has not"),
     ("inspect.section.list", "lists the section views shown, which a copy has not"),
     ("view.status_items", "reads the status bar's items, which a copy has not"),
     ("inspect.overhang.report", "at most 64 bodies and 10 000 faces; fills the build plate cache the overhang view reuses"),
