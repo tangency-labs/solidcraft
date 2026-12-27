@@ -13,7 +13,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
-use solidcraft_doc::drawing::centre_line::{CentreLine, CentrePoint};
+use solidcraft_doc::drawing::centre_line::{CentreLine, LineEnds};
 use solidcraft_doc::drawing::centre_mark::{CentreMark, MarkRim};
 use solidcraft_doc::drawing::dimension::{CornerPick, ModelEdge, Reference, Status};
 use solidcraft_doc::ids;
@@ -132,18 +132,14 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
         return Err(bad(cmd, "it names a hole twice"));
     }
     // A centre line joins the holes' centres, which it saves as points of its own.
-    let centres = match (request.holes.as_slice(), rims.as_slice()) {
-        ([a, b], [on_a, on_b]) => {
-            let centre = |hole: &OrFlatHole<EdgeParam>, rim: &MarkRim| match (hole, rim) {
-                (_, MarkRim::Flat(hole)) => Ok(CentrePoint::Flat(hole.clone())),
-                (OrFlatHole::Model(edge), MarkRim::Edge(_)) => s
-                    .doc
-                    .corner_reference(&s.model, &CornerPick::Centre(edge.pick.clone()), &edge.path)
-                    .map(CentrePoint::Model)
-                    .map_err(|e| bad(cmd, e.to_string())),
-                (OrFlatHole::Hole(_), MarkRim::Edge(_)) => Err(bad(cmd, "a flat pattern's hole has no model edge")),
+    let runs = match (request.holes.as_slice(), rims.as_slice()) {
+        (_, [MarkRim::Flat(a), MarkRim::Flat(b)]) => Some(LineEnds::Cutouts { a: a.clone(), b: b.clone() }),
+        ([OrFlatHole::Model(a), OrFlatHole::Model(b)], _) => {
+            let centre = |edge: &EdgeParam| {
+                let pick = CornerPick::Centre(edge.pick.clone());
+                s.doc.corner_reference(&s.model, &pick, &edge.path).map_err(|e| bad(cmd, e.to_string()))
             };
-            Some((centre(a, on_a)?, centre(b, on_b)?))
+            Some(LineEnds::Points { a: centre(a)?, b: centre(b)? })
         }
         _ => None,
     };
@@ -157,13 +153,13 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     } else {
         for edge in rims {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None });
+            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None, along: None });
             probe.add_centre_marks([mark.clone()]);
             made.marks.push(mark);
         }
-        if let Some((a, b)) = centres {
+        if let Some(runs) = runs {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm, end_overshoot_mm: None }));
+            made.lines.push(Arc::new(CentreLine { id, view, runs, overshoot_mm, end_overshoot_mm: None }));
             probe.add_centre_lines(made.lines.clone());
         }
     }
