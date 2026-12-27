@@ -11107,7 +11107,7 @@ fn a_shoulder_cone_flatter_than_smlib_names_a_cone_imports_closed() {
 
 /// A shoulder whose cone's semi-angle is a rounding error from zero — the 3.49E-14 rad a
 /// leadscrew file writes, and the 6.9e-13 of SolidCraft's own export (#33823) — is read as the
-/// cylinder it is within the file's tolerance, and the shaft closes with its volume of
+/// cylinder it is but for that rounding, and the shaft closes with its volume of
 /// revolution.
 #[test]
 fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
@@ -11146,7 +11146,7 @@ fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
 /// The same shoulder written as two faces instead of one band: each half wall is a face of one
 /// loop — the lower half circle, the ruling up at one split, the upper half circle back and the
 /// ruling down at the other — so the cone is two one-loop faces that wind nothing round the
-/// axis. Both read as the cylinders they are within the file's tolerance, and the shaft closes
+/// axis. Both read as the cylinders they are but for a rounding, and the shaft closes
 /// with its volume of revolution (#33823).
 #[test]
 fn a_shaft_shoulder_cone_split_in_two_imports_closed() {
@@ -15379,4 +15379,31 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
             }
         }
     }
+}
+
+/// The flat top of #4006, a plane written as a cone a rounding from it, stays a plane in a file
+/// that states a coarse accuracy and whose rims lie 2e-6 mm off it (#42542).
+#[test]
+fn a_plane_written_as_a_cone_stays_a_plane_with_its_rims_a_little_off() {
+    let file = include_str!("../../../../tests/kernel-cases/import/4006-plane-written-as-cone-of-nearly-right-angle/input.step");
+    let mut text = file.replace("LENGTH_MEASURE(1E-06)", "LENGTH_MEASURE(1E-03)");
+    for point in [
+        "#22=CARTESIAN_POINT('',(0.0,0.0,",
+        "#27=CARTESIAN_POINT('',(10.0,0.0,",
+        "#38=CARTESIAN_POINT('',(0.0,0.0,",
+        "#43=CARTESIAN_POINT('',(4.0,0.0,",
+    ] {
+        assert_eq!(text.matches(&format!("{point}3.0))")).count(), 1, "{point}");
+        text = text.replace(&format!("{point}3.0))"), &format!("{point}3.000002))"));
+    }
+    let read = |text: &str| {
+        let imp = step_import(text).unwrap();
+        assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{:?}", imp.warnings);
+        let faces = &imp.bodies[0].body.record().faces;
+        let planes = faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })).count();
+        (planes, faces.len(), measure(&imp.bodies[0].body).unwrap().volume)
+    };
+    let (exact, off) = (read(file), read(&text));
+    assert_eq!((off.0, off.1), (exact.0, exact.1));
+    assert!((off.2 / exact.2 - 1.0).abs() < 1e-5, "{} for {}", off.2, exact.2);
 }

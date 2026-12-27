@@ -547,7 +547,7 @@ pub struct Assembly<'t> {
     pub(crate) beside: Option<&'t dyn crate::topology::Beside>,
     /// The faces' pcurves made ahead ([`ahead`]).
     ahead: ahead::Ahead,
-    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// Whether a cone face within a rounding of its cylinder is simplified to that
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
@@ -601,7 +601,7 @@ impl<'t> Assembly<'t> {
         self
     }
 
-    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// This assembly, keeping a cone face that is within a rounding of its cylinder as the
     /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
     /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
     /// plane is still read as that plane.
@@ -1001,7 +1001,7 @@ impl<'t> Assembly<'t> {
     /// opposite the definition's own (stated on each kind). The reader then adds the face on it
     /// ([`Assembly::add_face`]) with its bounds and side relative to that natural normal. A
     /// sweep or revolution's profile is bounded where the face's boundary needs it, and a cone
-    /// that stays within the tolerance of the plane across its axis over the boundary is that
+    /// that stays within a rounding of the plane across its axis over the boundary is that
     /// plane. The STEP reader reads its swept surfaces and cones by the same code.
     pub fn swept_surface(&self, surface: &SweptSurface, bounds: &[Bound]) -> R<(BSurface, bool)> {
         crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol, self.cone_simplification)

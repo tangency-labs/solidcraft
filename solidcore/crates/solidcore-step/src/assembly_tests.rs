@@ -578,6 +578,37 @@ fn a_cone_of_nearly_a_right_angle_is_its_plane_and_a_steeper_one_a_cone() {
     assert!(matches!(steep, BSurface::Cone { .. }) && !reversed, "{steep:?}");
 }
 
+/// A cone is read as its plane by its own climb over the face, not by how far the file's edges
+/// miss it (#42542): in a file good to 1e-3 mm a square whose edges lie 2e-6 mm off a cone a
+/// rounding from its plane is that plane, as is one whose right angle is written with seven
+/// decimals, however wide; a cone that climbs 7e-5 mm over the square stays a cone, and so does
+/// one whose edges lie further off than the file's accuracy.
+#[test]
+fn a_cone_is_its_plane_by_its_own_climb_not_its_edges_misfit() {
+    let right = std::f64::consts::FRAC_PI_2;
+    for (half_angle, side, off, plane) in [
+        (right - 7e-12, 10.0, 2e-6, true),
+        (1.5707963, 10.0, 0.0, true),
+        (1.5707963, 1000.0, 2e-6, true),
+        (right - 1e-5, 10.0, 0.0, false),
+        (right - 7e-12, 10.0, 2e-3, false),
+    ] {
+        let mut asm = Assembly::new(1e-3, None);
+        let h = 0.5 * side;
+        let v: Vec<u32> = [[-h, -h, off], [h, -h, off], [h, h, off], [-h, h, off]].into_iter().map(|p| asm.add_vertex(p).unwrap()).collect();
+        let uses: Vec<(u32, bool)> = (0..4)
+            .map(|i| {
+                let (a, z) = (v[i], v[(i + 1) % 4]);
+                let line = BCurve::Line { start: asm.point(a).unwrap(), end: asm.point(z).unwrap() };
+                (asm.add_edge(i as u64, line, [0.0, 1.0], [a, z]).unwrap().0, true)
+            })
+            .collect();
+        let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let (surface, _) = asm.swept_surface(&SweptSurface::Cone { frame, radius: 1.0, half_angle }, &[Bound::Edges(uses)]).unwrap();
+        assert_eq!(matches!(surface, BSurface::Plane { .. }), plane, "{half_angle} {side} {off}: {surface:?}");
+    }
+}
+
 /// An edge on a periodic spline whose interval runs past the spline's range and across its seam
 /// (a producer evaluating it modulo its period) is the same piece of curve: a degree-one square
 /// on knots -1..5 is at (5, 0, 0) at parameter 4.5, a period on from 0.5.
