@@ -802,8 +802,9 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
     let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle) {
         Ok(r) => r,
+        Err(e) if stopped() => return Err(refused(NAME, None, e)),
         Err(e) => {
-            let past = match along.filter(|_| went_past(&e) && !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())) {
+            let past = match along.filter(|_| went_past(&e)) {
                 Some(along) => crate::swept_face::past_a_neighbour(b, &[chosen], along)?,
                 None => None,
             };
