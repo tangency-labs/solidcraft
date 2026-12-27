@@ -1351,9 +1351,17 @@ impl Reading {
         let mut angles_said: HashSet<Option<u64>> = HashSet::new();
         // The plies, cores and stock materials a laminate table places, said with the table.
         let mut layer_products: HashSet<u64> = HashSet::new();
+        let scans = imp
+            .read
+            .meshes
+            .iter()
+            .filter(|m| matches!(m.kind, scx_step::tessellated::MeshKind::PointCloud | scx_step::tessellated::MeshKind::Scan))
+            .count();
         for w in &imp.read.report.warnings {
             match w {
                 scx_step::ImportWarning::NoBodies => {}
+                // Scans alone are said below.
+                scx_step::ImportWarning::OnlyMeshes { meshes } if *meshes == scans => {}
                 // Where the file's meshes gave bodies of their own, it isn't without shape.
                 scx_step::ImportWarning::OnlyMeshes { .. } if !bodies.is_empty() => {}
                 // Of scx's list of meshes, which the import doesn't use: the ones it does come from
@@ -1438,6 +1446,11 @@ impl Reading {
         if let Some(said) = &free_note {
             self.note(IssueKind::File, None, 0, said.clone());
         }
+        // A scan's points are no solid or surface (scx reads them since d9d18e1004; nothing here shows them).
+        let scan_note = (scans > 0).then(|| format!("{scans} 3D scan(s) or point cloud(s) not imported: points without faces can't be imported yet"));
+        if let Some(said) = &scan_note {
+            self.note(IssueKind::File, None, 0, said.clone());
+        }
         // A unit the file doesn't name, for a body read in it: the same words for every such body. A
         // representation written without a context (`$`) is read in millimetres and radians, as main
         // reads it, and nothing is said.
@@ -1499,6 +1512,8 @@ impl Reading {
                 failures.join("; ")
             } else if let Some(free) = free.filter(|free| free.only) {
                 format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
+            } else if let Some(said) = &scan_note {
+                said.clone()
             } else {
                 // The note on free curves is not why nothing was built.
                 warnings.iter().find(|w| free_note.as_ref() != Some(w)).cloned().unwrap_or_else(|| "the file has no solids".into())

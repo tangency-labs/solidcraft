@@ -12772,6 +12772,24 @@ fn free_curves_beside_a_solid_are_warned_of_and_an_edges_curve_is_not_counted() 
     assert!(said[0].starts_with("2 free curve(s) (\"Guides\", \"Spine\") not imported"), "{said:?}");
 }
 
+/// A 3D scan beside a solid is left out and said; a file of a scan alone is refused saying so.
+#[test]
+fn a_scan_is_not_imported_and_said() {
+    let scan = "#120=POINT_CLOUD_DATASET('scan 1',((1.,0.,0.),(0.,2.,0.),(0.,0.,3.)));\n\
+                #121=SCAN_DATA_SHAPE_REPRESENTATION('',(#120),$);\n";
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    let imp = step_import(&ball.replace(TAIL, &format!("{scan}{TAIL}"))).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // 4/3 pi 2^3
+    let volume = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!(rel(volume, 32.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {volume}");
+    let said = imp.warnings.iter().filter(|w| w.starts_with("1 3D scan(s) or point cloud(s) not imported")).count();
+    assert_eq!(said, 1, "{:?}", imp.warnings);
+
+    let error = step_import(&format!("{HEAD}{scan}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (1 3D scan(s) or point cloud(s) not imported"), "{error}");
+}
+
 #[test]
 fn free_curves_in_a_complex_set_or_a_bounded_surface_curve_are_counted() {
     // The set of a complex instance keeps its list in the GEOMETRIC_SET record. #121 is one
