@@ -414,6 +414,7 @@ pub(crate) mod ui_surfaces;
 pub use solidcraft_ui_kit::prefs_window;
 #[cfg(test)]
 mod preselect_tests;
+pub(crate) mod press_pull;
 pub mod preview;
 #[cfg(test)]
 mod preview_placement_tests;
@@ -450,6 +451,7 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
+pub(crate) mod section_look_at;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -1629,6 +1631,19 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// Tells the threads drawing the Home pictures to stop, without waiting for them: for a host about
+    /// to start the app again, which may end this process at once. Only the mark of a recent design cut off
+    /// by it is waited for, shortly: left behind, it would keep the design from being built at the next start.
+    /// [`Self::finish_gpu_work`] or dropping the app then waits for the threads.
+    ///
+    /// `within` is how long it waits for the mark. A host that closes calls this first with no wait at all, before
+    /// anything a build needs is shut down: a design that finds no renderer then would be marked as having no
+    /// picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_home_pictures(&self, within: std::time::Duration) {
+        home::stop_pictures_within(&self.home, within);
+    }
+
     /// For a host that ends the process without dropping the app: waits for the GPU work
     /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
     /// off can crash the graphics driver.
@@ -3990,24 +4005,7 @@ impl SolveApp {
         }
         if id == "view.normal_to" {
             if self.run(id, json!({"camera": self.cam})).is_ok() {
-                if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
-                    // Match the established follow-view up-axis semantics before
-                    // calculating the exact full-domain projection offset.
-                    if !render_workspace::active(self) {
-                        camera.up = self.cam.up;
-                    }
-                    let bounds = viewport::selection_bounds(self);
-                    let centred = if render_workspace::active(self) {
-                        render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
-                    } else {
-                        viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
-                    };
-                    if let Some(centred) = centred {
-                        self.session.camera = Some(centred);
-                    }
-                }
-                self.follow_view_request(true);
-                self.home.open = false;
+                self.show_normal_view(viewport::selection_bounds(self));
             }
             return;
         }
@@ -4120,6 +4118,11 @@ impl SolveApp {
                 | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
+            return;
+        }
+        // They act on the selected features and folders, and the ribbon keeps its tab.
+        if matches!(id, "timeline.group" | "timeline.move_to_group") {
+            timeline_folders::start(self, id, opener);
             return;
         }
         // A display choice opens its choices, as the navigation bar's menus do: run with no
@@ -4486,7 +4489,7 @@ impl SolveApp {
         }
         // Press Pull: edges get a fillet, a fillet's round face or a chamfer's flat one reopens
         // its feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
-        // faces an offset, planar faces and profiles an extrude.
+        // faces an offset, flat faces an offset or an extrude (#20226), profiles an extrude.
         if id == "solid.press_pull" {
             if let Some(pending) = &mut self.pending_feature_edit {
                 pending.then_start(id);
@@ -4510,22 +4513,7 @@ impl SolveApp {
             if curved {
                 return self.start("solid.offset_face");
             }
-            let empty = sel.is_empty();
-            self.start("solid.extrude");
-            let mut press_pull_panel = false;
-            if let Some(d) = &mut self.dialog {
-                // Opened by Press Pull, so the dialog says so, whatever was picked (#11705).
-                d.press_pull = true;
-                if empty && let Some(input) = d.inputs.first_mut() {
-                    input.accept |= selection::FACES | selection::EDGES;
-                }
-                press_pull_panel = true;
-            }
-            // The panel is the Extrude one, but Press Pull is the command that runs: the ribbon
-            // shows Press Pull as the running command, and Repeat repeats it (#14359).
-            if press_pull_panel && let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
-                self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
-            }
+            press_pull::open(self);
             return;
         }
         let interactive = self.interactive(id);
@@ -6593,6 +6581,28 @@ impl SolveApp {
         self.pending_fit = Some((from, bounds, true, false));
     }
 
+    /// Show the camera `view.normal_to` turned to, what it faces in the middle of the free view:
+    /// the box `bounds`, else the camera's target.
+    pub(crate) fn show_normal_view(&mut self, bounds: Option<solidcraft_engine::geom::Aabb3>) {
+        if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
+            // Match the established follow-view up-axis semantics before
+            // calculating the exact full-domain projection offset.
+            if !render_workspace::active(self) {
+                camera.up = self.cam.up;
+            }
+            let centred = if render_workspace::active(self) {
+                render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
+            } else {
+                viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
+            };
+            if let Some(centred) = centred {
+                self.session.camera = Some(centred);
+            }
+        }
+        self.follow_view_request(true);
+        self.home.open = false;
+    }
+
     /// Move the viewport to the camera a command asked for (`view.apply`): animated like a view
     /// change, or at once (control requests, so a screenshot right after shows it).
     pub fn follow_view_request(&mut self, animate: bool) {
@@ -8330,6 +8340,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_driven",
     "tab.view.move_to_window",
     "timeline.edit",
+    "timeline.move_to_group",
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
