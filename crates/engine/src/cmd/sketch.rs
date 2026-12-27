@@ -33,8 +33,8 @@ use crate::schema::sketch_session::{
     UnlinkCurveGroupResult,
 };
 use crate::schema::sketch_shapes::{
-    ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
-    EdgeCenterRectCorners, EdgeCenterRectResult, EdgeCenterRectSides, LineParams, PointParams, PointResult, PolygonCircumscribedParams,
+    ArcCenterPointParams, ArcThreePointParams, CenterArcResult, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created,
+    DrawResult, EdgeCenterRectCorners, EdgeCenterRectResult, EdgeCenterRectSides, LineParams, PointParams, PointResult, PolygonCircumscribedParams,
     PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams, RectResult, RectRoundedParams,
     RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
@@ -238,8 +238,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("arc_center")
         .enabled(in_sketch)
         .contract(&ARC_CENTER_POINT_CONTRACT)
-        .output(output_schema_for::<DrawResult>)
-        .params(concat!("center, start, end (counter-clockwise from start; clockwise?: bool for clockwise) | center, start, sweep: signed degrees (with end: it must lie on the sweep's ray, within 1e-3 rad, else refused; clockwise: true beside a positive sweep is refused, clockwise: false beside a negative sweep is accepted and ignored); construction?: bool", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .output(output_schema_for::<CenterArcResult>)
+        .params(concat!("center, start, end (only its direction from center counts: the arc keeps the radius of start, the reply's end says where it stops, and \"<arc id>.end\" starts the next curve there; counter-clockwise from start; clockwise?: bool for clockwise) | center, start, sweep: signed degrees (with end: it must lie on the sweep's ray, within 1e-3 rad, else refused; clockwise: true beside a positive sweep is refused, clockwise: false beside a negative sweep is accepted and ignored); construction?: bool", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.polygon.inscribed", "Inscribed Polygon", crate::checked!("sketch.polygon.inscribed", polygon_inscribed))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
+        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -391,7 +391,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created), or for 3D points, lines, arcs and splines a plane: xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face; or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -423,7 +423,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -955,15 +955,23 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
-/// took it the rest of the way.
+/// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
+/// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
+/// its radius, and an arc that was a hair long still loses its radius to nothing.
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
-    let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
-        Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
-        Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+    let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
+        match sk.curves.get(i).map(|c| &c.kind) {
+            Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
+            Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
+            Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
+            _ => [None; 2],
+        }
     };
     (0..before.curves.len().min(after.curves.len()))
-        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a)))
+        .find(|&i| {
+            let (b, a) = (sizes(before, i), sizes(after, i));
+            b.iter().zip(&a).any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a)))
+        })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
@@ -1000,6 +1008,36 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
         return None;
     }
     Some(sk.radius(first)?.max(sk.radius(second)?))
+}
+
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -2180,7 +2218,7 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
 /// not the whole session the person had drawn.
 pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> Result<Value> {
     // Leaving the sketch closes the group open in it, in the edit's last step.
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let id = s.active_sketch.take();
     s.sketching_view = None;
     let profiles = id.and_then(|i| s.model.state().sketch(i).map(|ss| ss.profiles.len())).unwrap_or(0);
@@ -2253,29 +2291,48 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
-    for step in s.undo.get_mut(start..).unwrap_or_default() {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
+    // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+}
+
+/// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
+/// (and further-future model redo steps built on it) whose open patterned seed cannot close
+/// cleanly so Redo can never restore a detached pattern copy.
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+    let mut poisoned_model = false;
+    let mut keep = vec![true; redo.len()];
+    for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
+        if poisoned_model && step.part.is_none() {
+            *retain = false;
+        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+            *retain = false;
+            poisoned_model = true;
         }
     }
-    for step in &mut s.redo {
-        if step.active_sketch == Some(entry.sketch) {
-            complete_edit_step(step, marker);
-        }
-    }
+    let mut idx = 0;
+    redo.retain(|_| {
+        let ok = keep[idx];
+        idx += 1;
+        ok
+    });
 }
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
+fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
     doc.marker = marker.filter(|m| *m < doc.features.len());
-    super::sketch_group::close_open_groups(doc);
+    // A drawing step restores only its drawing, never this model sketch.
+    if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
+        return false;
+    }
     step.active_sketch = None;
     step.sketching_view = None;
     step.sketch_restore_marker = None;
     step.sketch_entry = None;
+    true
 }
 
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete
@@ -2319,22 +2376,14 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();
     }
-    // Redo of a step undone while editing must not reopen a finished temporary rollback.
-    for snap in &mut s.redo {
-        if snap.active_sketch == Some(entry.sketch) {
-            let doc = Arc::make_mut(&mut snap.doc);
-            doc.marker = marker.filter(|m| *m < doc.features.len());
-            super::sketch_group::close_open_groups(doc);
-            snap.active_sketch = None;
-            snap.sketching_view = None;
-            snap.sketch_restore_marker = None;
-            snap.sketch_entry = None;
-        }
-    }
+    // Redo of a step undone while editing must not reopen a finished temporary rollback or
+    // normalize an unclosable open patterned seed into a detached pattern.
+    complete_redo_steps(&mut s.redo, entry.sketch, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2650,9 +2699,10 @@ pub(super) fn corner_arg(doc: &solidcraft_doc::Document, sk: &Sketch, p: &Value,
 }
 
 /// How the text form of a snap begins: a midpoint, a point on a curve, a crossing of two curves, a
-/// model vertex. Read by `is_snap`, the rectangle corners' schema pattern and the rectangle tools'
-/// `held`; `snap_points` and the other drawing tools still keep their own copies.
-pub const SNAP_PREFIXES: [&str; 4] = ["mid:", "on:", "x:", "vertex:"];
+/// model vertex, or another sketch's point or line midpoint. Read by `is_snap`, the rectangle
+/// corners' schema pattern and the rectangle tools' `held`; `snap_points` and the other drawing
+/// tools still keep their own copies.
+pub const SNAP_PREFIXES: [&str; 5] = ["mid:", "on:", "x:", "vertex:", "sketch:"];
 
 /// Whether a point argument is a snap `sketch_project::snap_points` turns into a point: a click
 /// snapped while drawing (`"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`)
@@ -3096,8 +3146,28 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// Whether a radius and a diameter given for one circle name the same size, to 1e-4 of it (the
+/// sketch's own point tolerance scaled by the size), so a diameter rounded to four or five
+/// figures still agrees.
+fn radius_and_diameter_agree(radius: f64, diameter: f64) -> bool {
+    (2.0 * radius - diameter).abs() <= 1e-4 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
+}
+
+fn radius_and_diameter_differ(cmd: &str, radius: f64, diameter: f64) -> crate::EngineError {
+    bad(
+        cmd,
+        format!(
+            "`radius` {radius} is a diameter of {}, not the `diameter` {diameter}: give `radius` or `diameter`, not two sizes that differ",
+            2.0 * radius
+        ),
+    )
+}
+
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
+        // Both numbers: the radius is used, so a diameter that is not twice it would be dropped
+        // without a word. Refused when they differ.
+        (Some(r), Some(d)) if !radius_and_diameter_agree(r, d) => return Err(radius_and_diameter_differ(cmd, r, d)),
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
         (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
@@ -3127,6 +3197,15 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
+    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
+    // the design's unit, so they must say the same size. (A number beside an expression has no
+    // common unit to compare in here.)
+    if radius_given && p.get("diameter").is_some_and(Value::is_string) {
+        let d = length_expr(s, p, "diameter", cmd)?.0;
+        if !radius_and_diameter_agree(r, d) {
+            return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+    }
     if r >= 1e8 {
         return Err(bad(cmd, "radius must be less than 1e8"));
     }
@@ -3404,6 +3483,8 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
     let sweep = p.get("sweep").filter(|v| !v.is_null()).map(|_| number_or(p, "sweep", 0.0, cmd)).transpose()?;
+    // Where the arc ends, and what to say when that is not the `end` given (#38824).
+    let (mut real_end, mut warnings) = (None, Vec::new());
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -3471,14 +3552,19 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
                 ci
             };
             mark_construction(sk, &[ci], p);
+            real_end = Some(end);
+            // An `end` beside the sweep agrees with its direction, and may still be off the radius.
+            if p.get("end").is_some_and(|v| !v.is_null()) {
+                warnings.extend(arc_end_warning(&cid, end, req_parg_in(sk, doc, p, "end", cmd, paper)?.pos()));
+            }
             return Ok((ids_of(sk, &[ci]), Vec::new()));
         }
         let b = req_parg_in(sk, doc, p, "end", cmd, paper)?;
+        let r = a.pos().dist(c.pos());
+        let end = c.pos() + (b.pos() - c.pos()).normalized().ok_or_else(|| bad(cmd, "`end` must not be on `center`"))? * r;
         // Clockwise from start to end (#6645): stored counter-clockwise from the end and reversed,
         // as a negative sweep is. The start keeps the radius and `<id>.start`.
         let ci = if bool_(p, "clockwise").unwrap_or(false) {
-            let r = a.pos().dist(c.pos());
-            let end = c.pos() + (b.pos() - c.pos()).normalized().ok_or_else(|| bad(cmd, "`end` must not be on `center`"))? * r;
             let cid = match &id {
                 Some(i) => i.clone(),
                 None => sk.fresh("a")?,
@@ -3500,9 +3586,30 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
             sk.add_arc(c.pos(), a.pos(), b.pos(), [c.idx(), a.idx(), b.idx()], id.as_deref())?
         };
         mark_construction(sk, &[ci], p);
-        Ok((ids_of(sk, &[ci]), Vec::new()))
+        let ids = ids_of(sk, &[ci]);
+        // A point of the sketch given as the end is the arc's end itself, wherever the solve puts it.
+        if b.idx().is_none() {
+            real_end = Some(end);
+            if let Some(arc) = ids.first() {
+                warnings.extend(arc_end_warning(arc, end, b.pos()));
+            }
+        }
+        Ok((ids, Vec::new()))
     })?;
-    draw_reply(out, info)
+    let drawn = DrawResult { curves: out.0, constraints: out.1, sketch: info, created: None, param_warnings: Vec::new() };
+    serde_json::to_value(CenterArcResult { drawn, end: real_end.map(|p| [p.x, p.y]), warnings }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What to say when the arc `arc` ends at `end`, farther from the `end` a caller gave than the
+/// sketch joins endpoints by itself (#38824).
+fn arc_end_warning(arc: &str, end: Vec2, given: Vec2) -> Option<String> {
+    let off = given.dist(end);
+    (off > solidcraft_sketch::ENDPOINT_JOIN_TOL).then(|| {
+        format!(
+            "the arc ends at [{:.6}, {:.6}], {off:.6} mm from the `end` given, [{}, {}]: `end` only sets the direction, and the arc keeps its own radius. Start the next curve at \"{arc}.end\" to join it",
+            end.x, end.y, given.x, given.y
+        )
+    })
 }
 
 /// A polygon's corners on a circle of `r_vertex` round `center`, `n` of them, the first at angle
@@ -4145,7 +4252,8 @@ fn apply_in_order_with_size(
                 return Err(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
             }
             if let Some(curve) = shrunk(sk, &trial) {
-                return Err(bad(cmd, shrink_message(&trial, &curve)));
+                let why = collinear_refusal(sk, new, None);
+                return Err(bad(cmd, why.unwrap_or_else(|| shrink_message(&trial, &curve))));
             }
             *sk = trial;
             return Ok(());
@@ -4169,10 +4277,11 @@ fn apply_in_order_with_size(
         .collect();
     let conflicts = if conflicts.is_empty() { conflict_probe(sk, new) } else { conflicts };
     let conflicts = if conflicts.is_empty() { direction_conflicts(sk, new) } else { conflicts };
+    if let Some(why) = collinear_refusal(sk, new, Some(&conflicts)) {
+        return Err(bad(cmd, why));
+    }
     if !conflicts.is_empty() {
-        let names: Vec<String> =
-            conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
-        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
+        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names_of(sk, &conflicts))));
     }
     if cmd == "sketch.constraint.tangent"
         && let ([Ent::Curve(a)], Ent::Curve(b)) = (first, second)
@@ -4181,6 +4290,81 @@ fn apply_in_order_with_size(
         return Err(bad(cmd, solidcraft_ui_text::format_with_shared_english("sketch.tangent_handles_needed", &[("spline", spline)])));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// Constraints `ids` named for a refusal (see [`named`]), comma-separated.
+fn names_of(sk: &Sketch, ids: &[String]) -> String {
+    let names: Vec<String> = ids.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
+    names.join(", ")
+}
+
+/// Why the just-added Collinear (one of `new`) is refused, in plain words before the constraints
+/// it conflicts with (#36002): "`l1` and `l2` cannot lie on one line while `l1` is horizontal,
+/// `l2` is vertical and they meet at a corner". Constraints that hold the two lines square to each
+/// other rule it out by themselves and are the ones named, else `conflicts` (probed for when not
+/// given). `None` for another kind of constraint, or when nothing can be named.
+fn collinear_refusal(sk: &Sketch, new: &[String], conflicts: Option<&[String]>) -> Option<String> {
+    let (a, b) = sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Collinear { a, b } => Some((a, b)),
+        _ => None,
+    })?;
+    let held = |f: &dyn Fn(&ConstraintKind) -> bool| sk.constraints.iter().find(|c| !c.driven && f(&c.kind)).map(|c| c.id.clone());
+    let level = |x: usize| held(&|k| matches!(k, ConstraintKind::Horizontal { l } if *l == x));
+    let plumb = |x: usize| held(&|k| matches!(k, ConstraintKind::Vertical { l } if *l == x));
+    let square = held(&|k| matches!(k, ConstraintKind::Perpendicular { a: x, b: y } if (*x, *y) == (a, b) || (*x, *y) == (b, a)));
+    let ids = match (square, level(a).zip(plumb(b)).or_else(|| plumb(a).zip(level(b)))) {
+        (Some(id), _) => vec![id],
+        (None, Some((x, y))) => vec![x, y],
+        (None, None) => conflicts.map_or_else(|| conflict_probe(sk, new), <[String]>::to_vec),
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    let (line_a, line_b) = (sk.curves.get(a)?, sk.curves.get(b)?);
+    let mut reasons: Vec<String> = Vec::new();
+    for c in ids.iter().filter_map(|id| sk.constraints.iter().find(|c| &c.id == id)) {
+        if let Some(reason) = in_plain_words(sk, &c.kind)
+            && !reasons.contains(&reason)
+        {
+            reasons.push(reason);
+        }
+    }
+    reasons.extend([line_a, line_b].into_iter().filter(|c| c.fixed && c.link.is_none()).map(|c| format!("`{}` is fixed", c.id)));
+    let ends = line_b.kind.point_ids();
+    if line_a.kind.point_ids().iter().any(|p| ends.contains(p)) {
+        reasons.push("they meet at a corner".into());
+    }
+    let why = match reasons.split_last() {
+        None => "the sketch holds them apart".to_string(),
+        Some((one, [])) => one.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "that conflicts with the sketch: `{}` and `{}` cannot lie on one line while {why}; it conflicts with {}",
+        line_a.id,
+        line_b.id,
+        names_of(sk, &ids)
+    ))
+}
+
+/// What a constraint does to its entities, for a sentence: "`l1` is horizontal". `None` for the
+/// kinds with no short wording, which a refusal still names by type.
+fn in_plain_words(sk: &Sketch, kind: &ConstraintKind) -> Option<String> {
+    let point = |p: usize| sk.points.get(p).map(|p| format!("`{}`", p.id));
+    let curve = |c: usize| sk.curves.get(c).map(|c| format!("`{}`", c.id));
+    Some(match *kind {
+        ConstraintKind::Horizontal { l } => format!("{} is horizontal", curve(l)?),
+        ConstraintKind::Vertical { l } => format!("{} is vertical", curve(l)?),
+        ConstraintKind::Parallel { a, b } => format!("{} and {} are parallel", curve(a)?, curve(b)?),
+        ConstraintKind::Perpendicular { a, b } => format!("{} and {} are perpendicular", curve(a)?, curve(b)?),
+        ConstraintKind::Coincident { p, q } => format!("{} and {} are joined", point(p)?, point(q)?),
+        ConstraintKind::PointOnCurve { p, c } => format!("{} is held on {}", point(p)?, curve(c)?),
+        ConstraintKind::Fix { p } => format!("{} is fixed", point(p)?),
+        ConstraintKind::Angle { a, b, .. } => format!("the angle between {} and {} is dimensioned", curve(a)?, curve(b)?),
+        ConstraintKind::LineAngle { l, .. } => format!("the angle of {} is dimensioned", curve(l)?),
+        ConstraintKind::PointLineDistance { p, l, .. } => format!("the distance from {} to {} is dimensioned", point(p)?, curve(l)?),
+        _ => return None,
+    })
 }
 
 /// A two-point fit spline with both ends held cannot turn to meet a projected line.
@@ -5381,6 +5565,9 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
     let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
     let mode_left_out = p.get("mode").is_none();
+    if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
+        return Ok(reply);
+    }
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
@@ -6954,7 +7141,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         && ids.iter().all(|wire| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()))
     {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
-        return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), released_patterns: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
     // and the link stays for its other edges, as when Trim takes a whole projected edge.
@@ -6990,7 +7180,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
@@ -7101,9 +7293,20 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
             .map(|l| (l.id.clone(), size(sk, &l.id)))
             .collect();
+        // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
+        // nothing and the sketch would not evaluate.
+        let flat = |sk: &Sketch| {
+            sk.curves.iter().map(|c| c.id.clone()).chain(sk.points.iter().map(|q| q.id.clone())).collect::<std::collections::BTreeSet<_>>()
+        };
+        let held_2d = if sk.wire_constraints.is_empty() { Default::default() } else { flat(sk) };
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
+        if !held_2d.is_empty() {
+            for id in held_2d.difference(&flat(sk)) {
+                sk.drop_wire_constraints_on(id);
+            }
+        }
         // The link's names stay one for one with the curves it keeps, in their order: a later
         // delete finds its curves by them, and an update matches the fresh edges to them
         // (`update_link_named_pieces`). A curve without a recorded name leaves none.
@@ -7132,7 +7335,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, param_warnings: Vec::new() })
+    let released_patterns =
+        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
 fn reflect_across_line(p: Vec2, a: Vec2, b: Vec2) -> Option<Vec2> {
@@ -7831,7 +8036,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
+        let solved = s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,

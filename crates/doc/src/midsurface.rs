@@ -23,8 +23,8 @@
 //! the build's own joining makes them, with each line's ends, and the ones it does not make, with
 //! why. Every decision is made on
 //! the exact faces: the overlap is an exact region boolean, "is anything in between?" an exact
-//! ray, a rim's width the exact points of its edges against the wall (solidcore's
-//! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
+//! ray. A rim is checked against its walls at edge points and, on a flat face, an interior point
+//! (solidcore's `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
 //! areas, projections) is
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
@@ -46,7 +46,7 @@ use solidcraft_kernel::midsurface::{
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch,
+    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -349,7 +349,7 @@ pub struct Leftover {
     pub face: usize,
     /// Why it is in no pair.
     pub reason: Reason,
-    /// For a rim: for the points of its edges, the sets of pairs (indices into
+    /// For a rim: for the points checked on it, the sets of pairs (indices into
     /// [`Analysis::pairs`]) whose walls hold them, each set once. The rim is covered when every
     /// set has a built pair: a rim two walls share is not covered by one of them alone.
     held_by: Vec<Vec<usize>>,
@@ -1814,7 +1814,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     for face in (0..n).filter(|f| !in_pair(*f)) {
         let flat = flats.get(face).and_then(Option::as_ref);
         let round = rounds.faces.get(face).and_then(Option::as_ref);
-        let (rim, held_by) = rim_of(body, &q, face, &pairs, tol)?;
+        let (rim, held_by) = rim_of(body, &q, face, flat, &pairs, tol)?;
         let near = nearest.get(face).copied().unwrap_or_default();
         let read = near != Nearest::default() || unchecked.get(face).is_some_and(Option::is_some);
         let reason = if !rim.is_empty() {
@@ -2127,9 +2127,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
 }
 
 /// The pairs (indices) whose walls hold face `face`, when it borders them and every point of its
-/// edges lies in one of them: the face is no wider than those walls, their rim. With them, the
+/// edges we check, plus an interior point on a flat face, lies in one of them. With them, the
 /// distinct sets of those pairs that hold each point (see [`Leftover`]). Empty otherwise.
-fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
+fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let none = || (Vec::new(), Vec::new());
     let edges = face_edges(q, face);
     let mut near: Vec<usize> = Vec::new();
@@ -2146,10 +2146,14 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
         return Ok(none());
     }
     // The edges' exact points: their ends and seven between (an arc's bulge shows).
-    let Some(points) = edge_points(q, face) else { return Ok(none()) };
+    let Some(mut points) = edge_points(q, face) else { return Ok(none()) };
     if points.is_empty() {
         return Ok(none());
     }
+    // A tray's walls hold every edge of its floor, but leave the middle uncovered.
+    // Use an interior point verified on the exact trimmed face so a polyline scan
+    // cannot miss a thin curved rim (like a narrow tube end) and drop it.
+    points.extend(inside_point(body, q, face, flat, None, tol).filter(|&p| q.face_contains(face, vec3(p), tol)));
     let slack = tol * 100.0;
     // A freeform wall's material is read on its two faces by the kernel, all the points at once
     // first: a wall that holds them all is asked no more. A point it cannot read is not held;
@@ -4146,6 +4150,49 @@ fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, (line, target): (
     })
 }
 
+/// The moves made on a sheet's sides, in an order the kernel makes them in.
+type Moves = Vec<(usize, Line, Target)>;
+
+/// [`join_side`] for a side the kernel does not move since a side beside it has no length
+/// ([`CLOSED_UP`]): the moves made on the sheet (`moves`) again from the corners `before` them,
+/// this one first. Beside a wall whose thick part is twice its thin part, the edge along the thick
+/// part moves onto the line the thin part's edge still lies on, and the step between them has no
+/// length until that one moves too (#38813). The sheet changes only when every move is made; a
+/// side moved before stays where it is.
+fn join_side_first(
+    sheet: &mut Sheet,
+    before: &[[f64; 3]],
+    k: usize,
+    (line, target): (&Line, Target),
+    matching: f64,
+    moves: &mut Moves,
+) -> Result<Side> {
+    if moves.iter().any(|(side, ..)| *side == k) {
+        return Ok(Side::Kept(CLOSED_UP));
+    }
+    let now = std::mem::replace(&mut sheet.corners, before.to_vec());
+    moves.insert(0, (k, *line, target));
+    let mut made = Ok(true);
+    for (side, line, target) in moves.iter() {
+        made = join_side(sheet, before, *side, (line, *target), matching, false).map(|went| matches!(went, Side::Moved | Side::Joined));
+        if !matches!(made, Ok(true)) {
+            break;
+        }
+    }
+    if matches!(made, Ok(true)) {
+        return Ok(Side::Moved);
+    }
+    sheet.corners = now;
+    moves.remove(0);
+    made.map(|_| Side::Kept(CLOSED_UP))
+}
+
+/// The length of side `k` of `corners`, from its first corner to the next.
+fn side_length(corners: &[[f64; 3]], k: usize) -> f64 {
+    let (Some(a), Some(b)) = (corners.get(k), corners.get((k + 1) % corners.len().max(1))) else { return 0.0 };
+    Vec3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]).length()
+}
+
 /// A move the kernel did not make when it was first tried ([`Side::Kept`]), tried again once the
 /// others are made: side `k` of sheet `n` (an index into the sheets built) onto `line`, for the
 /// joint of flat pairs (owner, other) or for the face closing the wall.
@@ -4679,6 +4726,7 @@ fn join_flat(
     // The moves not made yet, tried again after the others; the sides moved onto joint lines.
     let mut waiting: Vec<Waiting> = Vec::new();
     let mut placed: Placed = HashMap::new();
+    let mut moves: Vec<Moves> = vec![Moves::new(); built.len()];
     for e in 0..body.edge_count() {
         let on = q.edge_faces(e);
         let [fa, fb] = on.as_slice() else { continue };
@@ -4766,6 +4814,9 @@ fn join_flat(
                                 if let Some(b) = by_joint.get_mut(n) {
                                     *b = true;
                                 }
+                                if let Some(m) = moves.get_mut(n) {
+                                    m.push((k, joint, Target::Joint));
+                                }
                                 moved_off(&mut placed, sheet, n, k, &mut out)?;
                                 placed.entry((n, k)).or_default().push((joint, (owner_index, other)));
                             }
@@ -4824,7 +4875,12 @@ fn join_flat(
                     };
                     for k in sides_of(n).iter().copied() {
                         match join_side(sheet, before, k, (&line, Target::Rim), matching, by_joint.get(n).copied().unwrap_or(false)) {
-                            Ok(Side::Moved) => moved_off(&mut placed, sheet, n, k, &mut out)?,
+                            Ok(Side::Moved) => {
+                                if let Some(m) = moves.get_mut(n) {
+                                    m.push((k, line, Target::Rim));
+                                }
+                                moved_off(&mut placed, sheet, n, k, &mut out)?;
+                            }
                             Ok(Side::Joined) => {}
                             Ok(Side::Apart) => say(sheet, rim_note(g, RIM_NOT_PARALLEL)),
                             Ok(Side::Kept(_)) => waiting.push(Waiting { n, k, line, on: WaitingFor::Rim(g) }),
@@ -4837,18 +4893,29 @@ fn join_flat(
             }
         }
     }
-    // The moves that waited, again while any is made; those still not made keep their sides.
+    // The moves that waited, again while any is made, and when none is, once more ahead of the moves
+    // made on their sheet ([`join_side_first`]); those still not made keep their sides.
+    let mut first = false;
+    let mut short: Vec<(usize, usize, usize, usize)> = Vec::new();
     loop {
         let mut still: Vec<(Waiting, &'static str)> = Vec::new();
         let mut made = false;
         for w in std::mem::take(&mut waiting) {
-            let (Some(before), Some((_, sheet))) = (original.get(w.n), built.get_mut(w.n)) else { continue };
+            let (Some(before), Some((_, sheet)), Some(moves)) = (original.get(w.n), built.get_mut(w.n), moves.get_mut(w.n)) else { continue };
             let target = match w.on {
                 WaitingFor::Joint(..) => Target::Joint,
                 WaitingFor::Rim(_) => Target::Rim,
             };
             let joint = by_joint.get(w.n).copied().unwrap_or(false);
-            match (join_side(sheet, before, w.k, (&w.line, target), matching, joint), w.on) {
+            let went = match join_side(sheet, before, w.k, (&w.line, target), matching, joint) {
+                Ok(Side::Kept(CLOSED_UP)) if first => join_side_first(sheet, before, w.k, (&w.line, target), matching, moves),
+                Ok(Side::Moved) => {
+                    moves.push((w.k, w.line, target));
+                    Ok(Side::Moved)
+                }
+                went => went,
+            };
+            match (went, w.on) {
                 (Ok(side @ (Side::Moved | Side::Joined)), WaitingFor::Joint(owner, other)) => {
                     made = true;
                     if matches!(side, Side::Moved)
@@ -4875,13 +4942,17 @@ fn join_flat(
                 (Err(e), WaitingFor::Rim(g)) => say(sheet, rim_note(g, &format!("{e}, so the sheet keeps its own edge there"))),
             }
         }
-        if made && !still.is_empty() {
+        if !still.is_empty() && (made || !first) {
+            first = !made;
             waiting = still.into_iter().map(|(w, _)| w).collect();
             continue;
         }
         for (w, why) in still {
             match w.on {
-                WaitingFor::Joint(owner, other) => out.keep(owner, other, why),
+                WaitingFor::Joint(owner, other) => {
+                    out.keep(owner, other, why);
+                    short.push((owner, other, w.n, w.k));
+                }
                 WaitingFor::Rim(g) => {
                     if let Some((_, sheet)) = built.get_mut(w.n) {
                         say(sheet, rim_note(g, why));
@@ -4894,7 +4965,10 @@ fn join_flat(
     // A sheet not joined to another (on no edge, or moved off their line since) is joined when a
     // side of it lies on the line their halfway planes meet in, within the zone tolerance: a
     // rib's foot moved onto it on one floor pair's edge lies on the other floor pair's line too.
-    for (owner, other, joined) in out.meets.iter_mut().filter(|m| !m.2) {
+    // It is not joined, whatever other side lies there, where a side meant for that line kept its
+    // place off it (`short`): beside a wall that steps, along one length of it and not another.
+    let is_short = |o: usize, x: usize| short.iter().any(|(a, b, ..)| (*a, *b) == (o, x));
+    for (owner, other, joined) in out.meets.iter_mut().filter(|m| !m.2 || is_short(m.0, m.1)) {
         let (Some(po), Some(pw)) = (pairs.get(*owner), pairs.get(*other)) else { continue };
         let line = match planes_meeting(&po.mid, &pw.mid) {
             Ok(Some(line)) => line,
@@ -4905,9 +4979,14 @@ fn join_flat(
         for n in sheets_of.get(*owner).map_or(none, Vec::as_slice) {
             let Some((_, sheet)) = built.get(*n) else { continue };
             match ms::sides_on_line(&sheet.corners, &line) {
-                Ok(on) if !on.is_empty() => {
-                    *joined = true;
-                    break;
+                Ok(on) => {
+                    // (a side of no length leaves no gap)
+                    let gap = |k: usize| !on.contains(&k) && side_length(&sheet.corners, k) > matching;
+                    if short.iter().any(|(o, x, m, k)| (o, x, m) == (&*owner, &*other, n) && gap(*k)) {
+                        *joined = false;
+                        break;
+                    }
+                    *joined |= !on.is_empty();
                 }
                 Err(e) if stops(&e) => return Err(ops_error("which sides of a sheet lie on a joint line", e)),
                 _ => {}
@@ -5167,7 +5246,7 @@ impl Completeness {
 /// Where each face of the analysed body went when `built` (pairs of `analysis`) are built.
 pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
     let built_index = |i: &usize| analysis.pairs.get(*i).is_some_and(|p| built.iter().any(|b| b.faces == p.faces));
-    // A rim is covered when every point of its edges lies in a built wall: a rim two walls share
+    // A rim is covered when every point checked lies in a built wall: a rim two walls share
     // (an L bracket's end) is not covered by one of them alone.
     let rim_covered = |l: &Leftover| !l.held_by.is_empty() && l.held_by.iter().all(|set| set.iter().any(built_index));
     let mut c = Completeness { faces: analysis.faces, ..Completeness::default() };
@@ -5193,7 +5272,11 @@ pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
             }
             Some(Reason::Rim { .. }) => c.reported.push((f, "the rim of a wall that was not built".to_string())),
             Some(Reason::NotPlanar) => c.reported.push((f, "curved, neither a plane nor a cylinder: not covered".to_string())),
-            Some(Reason::OutOfRange { gap }) => c.reported.push((f, format!("its facing face is past the thickness limit ({gap:.3} mm away)"))),
+            Some(Reason::OutOfRange { gap }) => {
+                let at_least = (gap * 1000.0 - 1e-6).ceil().max(0.0) / 1000.0;
+                c.reported
+                    .push((f, format!("its facing face is past the thickness limit. To check it, set max_thickness to at least {at_least:.3} mm")));
+            }
             Some(Reason::TooThin { gap }) => {
                 c.reported.push((f, format!("its facing face is nearer than the thinnest wall asked for ({gap:.3} mm away)")));
             }
@@ -5495,48 +5578,89 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
     planar_regions_boolean(std::slice::from_ref(&outline), &holes, BoolOp::Cut, slack).map_err(what)
 }
 
+/// The planar patches of the flat or curved `sheet`, its straight outline through `corners`: one,
+/// or several where its holes cut the outline.
+fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]]) -> Result<Vec<Body>> {
+    let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
+    // The sheet's own frame: its corners and holes are read in it.
+    let plane = sheet.frame;
+    let frame = frame_of(&plane);
+    // Corners the joints brought together are one corner.
+    let pts = distinct_corners(&frame, corners)?;
+    if !sheet.curved && pts.len() < 3 {
+        return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
+    }
+    let outer = if sheet.curved { sheet.outline.clone() } else { Loop2::polygon(&pts) };
+    let region = Region2 { outer, holes: sheet.holes.clone() };
+    // A curved outline is never moved by a joint: its holes stay where the pair put them.
+    let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
+    regions.iter().map(|r| patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))).collect()
+}
+
+/// Where each sheet comes in the body sewn from `patches` (each with the sheet it is of): the
+/// place of its first face. `None` where they do not sew, or the sewing keeps no history.
+fn sewn_places(patches: &[(usize, Body)], sheets: usize) -> Option<Vec<usize>> {
+    let refs: Vec<&Body> = patches.iter().map(|(_, b)| b).collect();
+    let mut places = vec![usize::MAX; sheets];
+    for (at, patch) in stitch_order(&refs, 0.0).ok()??.into_iter().enumerate() {
+        if let Some(place) = patches.get(patch).and_then(|(sheet, _)| places.get_mut(*sheet)) {
+            *place = (*place).min(at);
+        }
+    }
+    Some(places)
+}
+
 /// The surface bodies of `sheets`: one, sewn where they meet, when `sew`; otherwise a body per
 /// sheet, joined to none. Sheets that close up when sewn (a sealed hollow box's six walls) give a
 /// solid, as every sewing does (`surface.stitch`): the same faces, with the side they bound.
 pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
-    let mut patches: Vec<Body> = Vec::with_capacity(sheets.len());
-    for sheet in sheets.iter().filter(|s| !s.collapsed) {
+    let mut patches: Vec<(usize, Body)> = Vec::with_capacity(sheets.len());
+    // The patches with every slit left in, `None` where they do not build.
+    let mut slit: Option<Vec<(usize, Body)>> = Some(Vec::new());
+    let mut any_slit = false;
+    for (k, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.collapsed) {
         if let Some(made) = &sheet.body {
-            patches.push(made.clone());
+            patches.push((k, made.clone()));
+            if let Some(slit) = &mut slit {
+                slit.push((k, made.clone()));
+            }
             continue;
         }
         // A polygon has three corners at least; a curved outline may be one arc (a full circle).
         if (sheet.curved && sheet.outline.segs.is_empty()) || (!sheet.curved && sheet.corners.len() < 3) {
             return Err(bad("a sheet needs an outline: three corners at least, or a curved edge".into()));
         }
-        // The sheet's own frame: its corners and holes are read in it.
-        let plane = sheet.frame;
-        let frame = frame_of(&plane);
         // A wall that starts at the sheet's edge and stops inside it leaves a slit in the outline
         // (both sides of its foot are on its halfway plane): the sheet runs on under it, whole.
         let whole = if sheet.curved { None } else { ms::without_slits(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? };
-        let corners = whole.as_ref().unwrap_or(&sheet.corners);
-        // Corners the joints brought together are one corner.
-        let pts = distinct_corners(&frame, corners)?;
-        if !sheet.curved && pts.len() < 3 {
-            return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
-        }
-        let outer = if sheet.curved { sheet.outline.clone() } else { Loop2::polygon(&pts) };
-        let region = Region2 { outer, holes: sheet.holes.clone() };
-        // A curved outline is never moved by a joint: its holes stay where the pair put them.
-        let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
-        for r in &regions {
-            patches.push(patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))?);
-        }
+        let made = sheet_patches(sheet, whole.as_ref().unwrap_or(&sheet.corners))?;
+        slit = slit.and_then(|mut slit| {
+            let with_slit = if whole.is_some() { sheet_patches(sheet, &sheet.corners).ok()? } else { made.clone() };
+            slit.extend(with_slit.into_iter().map(|b| (k, b)));
+            Some(slit)
+        });
+        any_slit |= whole.is_some();
+        patches.extend(made.into_iter().map(|b| (k, b)));
     }
     match patches.as_slice() {
         [] => Err(bad("no sheets to make a body of".into())),
-        [_] => Ok(patches),
-        _ if !sew => Ok(patches),
+        [_] => Ok(patches.into_iter().map(|(_, b)| b).collect()),
+        _ if !sew => Ok(patches.into_iter().map(|(_, b)| b).collect()),
         many => {
-            let refs: Vec<&Body> = many.iter().collect();
-            Ok(vec![stitch(&refs, 0.0).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
+            let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
+            // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and the faces came in the
+            // order that gave. A saved design picks a sheet by its number, so where the sheets
+            // sewed that way they keep those numbers (#39192).
+            let places = if any_slit { slit.and_then(|slit| sewn_places(&slit, sheets.len())) } else { None };
+            let sewn = match places {
+                Some(places) => {
+                    let rank: Vec<usize> = many.iter().map(|(k, _)| places.get(*k).copied().unwrap_or(usize::MAX)).collect();
+                    stitch_ranked(&refs, 0.0, &rank)
+                }
+                None => stitch(&refs, 0.0),
+            };
+            Ok(vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }
     }
 }
@@ -7839,6 +7963,39 @@ mod tests {
     }
 
     #[test]
+    fn a_trays_floor_past_the_thickness_limit_is_not_a_rim() {
+        let part = cut(&cuboid([0.0; 3], [102.0, 82.0, 22.5]), &cuboid([2.0, 2.0, 2.5], [100.0, 80.0, 23.5]));
+        let limit = suggested_max_thickness(&part, 0.0).unwrap().unwrap();
+        assert!((limit - 2.25).abs() < 1e-6);
+        let a = analyze(&part, &opts(limit)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let c = completeness(&a, &chosen);
+        assert_eq!((c.paired.len(), c.rims.len(), c.reported.len()), (8, 1, 2), "{c:?}");
+        assert_eq!(a.leftovers.iter().filter(|l| matches!(l.reason, Reason::OutOfRange { gap } if (gap - 2.5).abs() < 1e-6)).count(), 2);
+        let notes = report_chosen(&a, &chosen, &built);
+        assert!(notes.iter().any(|n| n.contains("max_thickness to at least 2.500 mm")), "{notes:?}");
+        // Floor 100 x 80, wall perimeter 360 and height 20 plus half the floor thickness.
+        let full = analyze(&part, &opts(3.0)).unwrap();
+        let all = sheets(&part, &confident(&full)).unwrap();
+        assert!((sheet_area(&all) - 15650.0).abs() < 1e-6);
+        assert!(report(&full, &all).is_empty());
+
+        // A very thin annular end rim (0.199 / 0.200 mm tube, 0.2 mm long) must stay a covered
+        // rim even when a coarse 2D polyline interior scan lands in the bore.
+        let tube = cut(
+            &solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 0.200, 0.2).unwrap(),
+            &solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -0.1), Vec3::Z, 0.199, 0.4).unwrap(),
+        );
+        let ta = analyze(&tube, &opts(0.01)).unwrap();
+        let tchosen = confident(&ta);
+        let tbuilt = sheets(&tube, &tchosen).unwrap();
+        let tc = completeness(&ta, &tchosen);
+        assert_eq!((tc.paired.len(), tc.rims.len(), tc.reported.len()), (2, 2, 0), "{tc:?}");
+        assert!(report_chosen(&ta, &tchosen, &tbuilt).is_empty());
+    }
+
+    #[test]
     fn an_open_trays_walls_meet_each_other_and_its_floor_in_corners() {
         // Halfway planes: the floor's z = 1, the walls' x = 1, x = 59, y = 1 and y = 39. Every two
         // walls meet in an L: the floor and each wall along its foot on z = 1, and each two walls
@@ -9774,6 +9931,50 @@ mod tests {
         assert_eq!(sheet.corners, corners);
         assert!(matches!(join_side(&mut sheet, &corners, 0, (&at(2.0), Target::Joint), 1e-4, false).unwrap(), Side::Moved));
         assert_eq!(sheet.corners[..2], [[0.0, 2.0, 0.0], [10.0, 2.0, 0.0]]);
+    }
+
+    /// #38813: a floor's edge beside a wall 3 thick (y = 0 to 3) that is 6 thick from x = 10 to 20
+    /// (y = 0 to 6). Its halfway planes are y = 1.5 and y = 3, where the thin lengths' edges lie. The
+    /// edge along the thick length moved before the last thin one leaves the step at x = 20 no
+    /// length; moved again with that one first, each edge ends on its own line.
+    #[test]
+    fn a_side_beside_a_step_another_move_closed_up_is_moved_first() {
+        let before: Vec<[f64; 3]> = [(0.0, 3.0), (10.0, 3.0), (10.0, 6.0), (20.0, 6.0), (20.0, 3.0), (30.0, 3.0), (30.0, 30.0), (0.0, 30.0)]
+            .map(|(x, y)| [x, y, 0.0])
+            .to_vec();
+        let mut sheet = Sheet {
+            body: None,
+            faces: [0, 1],
+            thickness: 1.0,
+            corners: before.clone(),
+            outline: Loop2::polygon(&before.iter().map(|c| Vec2::new(c[0], c[1])).collect::<Vec<_>>()),
+            curved: false,
+            collapsed: false,
+            normal: [0.0, 0.0, 1.0],
+            frame: Plane::XY,
+            holes: vec![],
+            notes: vec![],
+        };
+        let at = |y: f64| Line { point: [0.0, y, 0.0], direction: [1.0, 0.0, 0.0] };
+        let mut moves = Moves::new();
+        for (k, y) in [(0, 1.5), (2, 3.0)] {
+            assert!(matches!(join_side(&mut sheet, &before, k, (&at(y), Target::Joint), 1e-4, false).unwrap(), Side::Moved));
+            moves.push((k, at(y), Target::Joint));
+        }
+        let stuck = sheet.corners.clone();
+        assert!(matches!(join_side(&mut sheet, &before, 4, (&at(1.5), Target::Joint), 1e-4, false).unwrap(), Side::Kept(CLOSED_UP)));
+        // A side that is on another line already is not taken off it.
+        assert!(matches!(join_side_first(&mut sheet, &before, 2, (&at(1.5), Target::Joint), 1e-4, &mut moves).unwrap(), Side::Kept(CLOSED_UP)));
+        // One the kernel never makes (across the sheet's direction) changes nothing.
+        let across = Line { point: [25.0, 0.0, 0.0], direction: [0.0, 1.0, 0.0] };
+        assert!(matches!(join_side_first(&mut sheet, &before, 4, (&across, Target::Joint), 1e-4, &mut moves).unwrap(), Side::Kept(CLOSED_UP)));
+        assert_eq!((&sheet.corners, moves.len()), (&stuck, 2));
+        assert!(matches!(join_side_first(&mut sheet, &before, 4, (&at(1.5), Target::Joint), 1e-4, &mut moves).unwrap(), Side::Moved));
+        assert_eq!(moves.len(), 3);
+        // 30 x 30 = 900, less 1.5 along the thin lengths' 20 and 3 along the thick one's 10.
+        assert!((area(&sheet.corners) - 840.0).abs() < 1e-9, "{:?}", sheet.corners);
+        let ys: Vec<f64> = sheet.corners.iter().map(|c| c[1]).collect();
+        assert_eq!(ys, [1.5, 1.5, 3.0, 3.0, 1.5, 1.5, 30.0, 30.0]);
     }
 
     #[test]

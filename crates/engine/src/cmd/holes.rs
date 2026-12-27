@@ -73,10 +73,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
     .params(
         "body?: name (default every solid body); within?: {min:[x,y,z], max:[x,y,z]} (world mm, as inspect.measure: only the holes whose entry point lies in the box, its boundary included; groups and quantity count those only; outside_within says how many were left out); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
          → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
-         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
+         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), thread_depth? (mm of the hole's depth the thread covers: a `thread_depth` past the wall counts as the whole wall), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
          stages?: [{kind: cylinder|cone, from, to (depths from the entry), diameter (at from), end_diameter? and angle_deg? (a cone's)}] (the whole profile, only when diameter, counterbore and countersink don't describe all of it), \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
-         groups: [{diameter, depth, through, thread?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
+         groups: [{diameter, depth, through, thread?, thread_depth?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
          angle_tolerance_deg; unchecked: [{body, reason}] (mesh bodies). Read from the exact faces of the final bodies (after mirrors, patterns and moves), whatever made the holes; nothing is changed",
     )];
 
@@ -99,6 +99,12 @@ struct ConeFace {
     half: f64,
 }
 
+/// The wide end and crest radius of a cone joined to a modelled bore.
+struct ThreadSeat {
+    entry: Vec3,
+    radius: f64,
+}
+
 /// A plane face of a body, with its outward normal.
 struct PlaneFace {
     face: usize,
@@ -109,6 +115,7 @@ struct PlaneFace {
 /// The cone and plane faces of a body, read once for all its holes.
 struct BodyFaces {
     cones: Vec<ConeFace>,
+    thread_seats: HashMap<usize, ThreadSeat>,
     planes: Vec<PlaneFace>,
     /// Every face's box from the kernel, read at the first hole that measures a plane face.
     boxes: OnceCell<Option<Vec<Aabb3>>>,
@@ -116,7 +123,7 @@ struct BodyFaces {
 
 impl BodyFaces {
     fn of(body: &Body) -> Self {
-        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new(), boxes: OnceCell::new() };
+        let mut out = BodyFaces { cones: Vec::new(), thread_seats: HashMap::new(), planes: Vec::new(), boxes: OnceCell::new() };
         for face in 0..body.face_count() {
             match solidcraft_kernel::face_surface(body, face) {
                 Some(FaceSurface::Cone { apex, axis, half_angle }) => out.cones.push(ConeFace { face, apex, axis: axis.vec(), half: half_angle }),
@@ -244,6 +251,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
                     depth: f.hole.depth,
                     through: f.hole.through,
                     thread: f.hole.thread.as_ref().map(|t| t.designation.clone()),
+                    thread_depth: f.hole.thread_depth,
                     counterbore: f.hole.counterbore.clone(),
                     countersink: f.hole.countersink.clone(),
                     stages: f.hole.stages.clone(),
@@ -270,6 +278,7 @@ pub(super) fn stacks_of(doc: &Document, st: &ModelState, bodies: &[&ModelBody], 
         .map(|b| {
             let Some(threads) = body_threads.get(b.name.as_str()) else { return Vec::new() };
             threaded_bores(doc, b, threads, &mut Sources::default())
+                .bores
                 .into_iter()
                 .map(|t| hole_stacks::Bore {
                     point: t.at,
@@ -293,7 +302,7 @@ fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], to
     let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[&b.body], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
     let mut sources = Sources::default();
-    let mut bores = threaded_bores(doc, b, threads, &mut sources);
+    let ThreadedBores { mut bores, seats } = threaded_bores(doc, b, threads, &mut sources);
     bores.extend(read.lone.iter().map(|l| Bore { at: l.at, axis: l.axis, d: l.d, depth: l.depth, crest: None }));
     if bores.is_empty() {
         return Ok(Vec::new());
@@ -301,7 +310,7 @@ fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], to
     if bores.len() > MAX_BORES {
         return Err(format!("more than {MAX_BORES} bores"));
     }
-    let faces = BodyFaces::of(&b.body);
+    let faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut open: Vec<_> = runs
@@ -321,10 +330,17 @@ fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], to
     Ok(found)
 }
 
+#[derive(Default)]
+struct ThreadedBores {
+    bores: Vec<Bore>,
+    /// Indexed by the cone face that extends the bore.
+    seats: HashMap<usize, ThreadSeat>,
+}
+
 /// A modeled thread breaks the bore wall into strips. Find the cylindrical strips beside each
 /// surviving flank made by the Thread or Hole feature. The record identifies the thread, but
 /// its radius predates sizing and its length may cover only part of the hole.
-fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], sources: &mut Sources) -> Vec<Bore> {
+fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], sources: &mut Sources) -> ThreadedBores {
     let mut by_feature: HashMap<u64, Vec<&ThreadInfo>> = HashMap::new();
     for &(t, modeled) in threads {
         if modeled {
@@ -332,7 +348,7 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
         }
     }
     if by_feature.is_empty() {
-        return Vec::new();
+        return ThreadedBores::default();
     }
     let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     // A flank can be one face or a chain of half-turn faces. Walk each connected flank
@@ -353,7 +369,7 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
             flanks.insert(face, id);
         }
     }
-    let mut bores = Vec::new();
+    let mut found = ThreadedBores::default();
     while let Some((first, id)) = flanks.pop_first() {
         let mut pending = vec![first];
         let mut neighbours = BTreeSet::new();
@@ -374,20 +390,30 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
                 Some((face, origin, axis.vec(), radius))
             })
             .collect();
-        if let Some(bore) = by_feature.get(&id).into_iter().flatten().find_map(|t| threaded_bore(&b.body, &cylinders, t)) {
-            bores.push(bore);
-            if bores.len() > MAX_BORES {
+        if let Some(bore) = by_feature.get(&id).into_iter().flatten().find_map(|t| threaded_bore(&b.body, &cylinders, t, &mut found.seats)) {
+            found.bores.push(bore);
+            if found.bores.len() > MAX_BORES {
                 break;
             }
         }
     }
-    bores
+    found
+}
+
+/// The wide end of the trimmed cone, queried through the kernel API.
+/// On a rod the outer boundary is a space curve, so a circular edge can be
+/// the inner thread root well inside the seat.
+fn cone_end(body: &Body, face: usize, out: Vec3) -> Option<Vec3> {
+    let (cone, _) = solidcraft_kernel::cone_face(body, face)?;
+    let axis = cone.axis.vec();
+    let dist = if cosine(axis, out) > 0.0 { cone.end } else { cone.start };
+    Some(cone.axis_point + axis * dist)
 }
 
 /// The smaller cylinders beside the flank carry the crests. Their circular rim arcs give
 /// the ends of the whole bore, including any unthreaded length. The usual coaxial grouping
 /// joins the two flanks and any plain stretch the round-hole reader also found.
-fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &ThreadInfo) -> Option<Bore> {
+fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &ThreadInfo, seats: &mut HashMap<usize, ThreadSeat>) -> Option<Bore> {
     let axis = t.axis.vec();
     let cylinders: Vec<_> = neighbours
         .iter()
@@ -396,13 +422,19 @@ fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &Threa
         })
         .collect();
     let &(crest, radius) = cylinders.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let coaxial_rim = |edge| {
+        let circle = solidcraft_kernel::edge_circle(body, edge)?;
+        (cosine(axis, circle.axis.vec()).abs() >= PARALLEL && off_line(t.axis_point, axis, circle.center) <= COAXIAL_MM).then_some((
+            along(t.axis_point, axis, circle.center),
+            circle.center,
+            edge,
+        ))
+    };
     let mut rims = cylinders
         .iter()
         .filter(|(_, r)| (*r - radius).abs() <= body.tolerance())
         .flat_map(|(face, _)| solidcraft_kernel::face_edge_indices(body, *face))
-        .filter_map(|edge| solidcraft_kernel::edge_circle(body, edge))
-        .filter(|rim| cosine(axis, rim.axis.vec()).abs() >= PARALLEL && off_line(t.axis_point, axis, rim.center) <= COAXIAL_MM)
-        .map(|rim| (along(t.axis_point, axis, rim.center), rim.center));
+        .filter_map(coaxial_rim);
     let first = rims.next()?;
     let (mut low, mut high) = (first, first);
     for rim in rims {
@@ -415,6 +447,38 @@ fn threaded_bore(body: &Body, neighbours: &[(usize, Vec3, Vec3, f64)], t: &Threa
     }
     if high.0 <= low.0 || high.0 <= t.start || low.0 >= t.end {
         return None;
+    }
+    // Like a plain bore, run through a countersink to its wide rim. The groove
+    // can split the cone across its seam and leave just arcs of the shared
+    // crest circle. Follow only connected faces opening out from that circle.
+    for (end, out) in [(&mut low, -axis), (&mut high, axis)] {
+        let (_, center, edge) = *end;
+        let mut outer_face = None;
+        let mut pending = body.topology().edge_faces(edge);
+        let mut seen = BTreeSet::new();
+        while let Some(face) = pending.pop() {
+            if !seen.insert(face) {
+                continue;
+            }
+            let Some(FaceSurface::Cone { apex, axis: dir, half_angle }) = solidcraft_kernel::face_surface(body, face) else { continue };
+            if cosine(dir.vec(), out) < PARALLEL
+                || off_line(center, out, apex) > COAXIAL_MM
+                || (solidcraft_kernel::cone_radius(along(apex, out, center), half_angle) - radius).abs() > COAXIAL_MM
+            {
+                continue;
+            }
+            pending.extend(solidcraft_kernel::face_neighbours(body, face));
+            if let Some(outer) = cone_end(body, face, out)
+                && along(end.1, out, outer) > 0.0
+            {
+                end.0 = along(t.axis_point, axis, outer);
+                end.1 = outer;
+                outer_face = Some(face);
+            }
+        }
+        if let Some(face) = outer_face {
+            seats.insert(face, ThreadSeat { entry: end.1, radius });
+        }
     }
     // Use the round-hole reader's entry convention even when the thread runs the other way.
     let into = -Vec3::from(affine::canonical_axis_direction(arr(axis)));
@@ -788,6 +852,13 @@ fn one_hole(
         Some((f, None)) => (Some(f), thread_from_state(threads, entry, into, hi - lo, dmin, None)),
         None => (None, thread_from_state(threads, entry, into, hi - lo, dmin, None)),
     };
+    let thread_depth = thread.as_ref().and_then(|t| {
+        let size = solidcraft_doc::read_thread(&t.designation).ok().map(|s| (s.major_diameter, s.pitch));
+        // The record outlives a later cut into its wall: only what is left of the narrowest
+        // wall counts.
+        let walls: Vec<[f64; 2]> = profile.steps.iter().filter(|s| same_width(s.d, dmin)).map(|s| [s.from, s.to]).collect();
+        threaded_depth(threads, &walls, entry, into, hi - lo, dmin, size).map(round)
+    });
     let hole = Hole {
         body: b.name.clone(),
         center: round3(entry),
@@ -796,6 +867,7 @@ fn one_hole(
         depth: round(hi - lo),
         through,
         thread,
+        thread_depth,
         counterbore,
         countersink,
         stages,
@@ -804,11 +876,12 @@ fn one_hole(
         off_normal: deviation.is_some_and(|d| d > tolerance),
     };
     let key = format!(
-        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
         micrometres(hole.diameter),
         micrometres(hole.depth),
         hole.through,
         hole.thread.as_ref().map(|t| (&t.designation, &t.hand, &t.class)),
+        hole.thread_depth.map(micrometres),
         hole.counterbore.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.depth))),
         hole.countersink.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.angle_deg))),
         profile.key(),
@@ -896,7 +969,8 @@ fn point_key(p: Vec3) -> [u64; 3] {
 /// The countersink or chamfer a hole entered at `entry` (going `into` the material, `radius` the
 /// wall's) opens out of, as its diameter at the entry and its included angle in degrees. It is a
 /// cone on the hole's axis whose apex lies in the material and which is wider than the wall at the
-/// entry; the face is confirmed by a point on the cone's surface half way down it, and with
+/// entry. A seat traced from a thread crest is already confirmed at its wide end: probing
+/// it could hit the groove instead. Other faces are confirmed by a point halfway down, and with
 /// `from_rim` by one just below its rim too: the cone starts at `entry`, not deeper down past
 /// another step of the hole that its surface, carried on, would also reach.
 fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64, from_rim: bool) -> Option<(f64, f64)> {
@@ -912,6 +986,13 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
         let wide = solidcraft_kernel::cone_radius(apex_in, c.half);
         if wide <= radius * (1.0 + WIDER) {
             continue;
+        }
+        if let Some(seat) = faces.thread_seats.get(&c.face)
+            && (seat.radius - radius).abs() <= COAXIAL_MM
+            && along(entry, into, seat.entry).abs() <= COAXIAL_MM
+            && cosine(c.axis, into) < 0.0
+        {
+            return Some((wide * 2.0, c.half.to_degrees() * 2.0));
         }
         let length = (wide - radius) / slope;
         let on_cone = |t: f64| {
@@ -1031,6 +1112,47 @@ fn thread_from_state(
         solidcraft_doc::thread_forms::ThreadHand::Both => "both",
     };
     Some(HoleThread { designation: best.designation.clone(), hand: hand.into(), class: best.class.clone(), modeled })
+}
+
+/// How much of a hole's depth the thread records on its axis cover, in mm: each record's stretch
+/// cut to `walls` (the runs of the hole's threadable wall, as depths from the entry), stretches
+/// that overlap counted once, so a gap between records or walls is left out.
+/// With `size` (major diameter and pitch, mm), only threads of that size. `None` with no record.
+fn threaded_depth(
+    threads: &[(&ThreadInfo, bool)],
+    walls: &[[f64; 2]],
+    entry: Vec3,
+    into: Vec3,
+    depth: f64,
+    diameter: f64,
+    size: Option<(f64, f64)>,
+) -> Option<f64> {
+    let hole_axis = (arr(entry), arr(into), (0.0, depth));
+    let mut runs: Vec<(f64, f64)> = threads
+        .iter()
+        // As in `thread_from_state`: a wider drill removes a modelled thread, not its record.
+        .filter(|(t, modeled)| !*modeled || diameter < t.major_diameter)
+        .filter(|(t, _)| size.is_none_or(|(major, pitch)| (t.major_diameter - major).abs() < 1e-6 && (t.pitch - pitch).abs() < 1e-6))
+        .filter_map(|&(t, _)| {
+            let thread_axis = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
+            if !(solidcraft_kernel::coaxial_overlap(hole_axis, thread_axis, COAXIAL_MM, 1e-3) > 1e-6) {
+                return None;
+            }
+            let from = along(entry, into, t.axis_point);
+            let way = cosine(t.axis.vec(), into).signum();
+            let (a, c) = (from + way * t.start, from + way * t.end);
+            Some((a.min(c), a.max(c)))
+        })
+        .flat_map(|(a, c)| walls.iter().map(move |&[from, to]| (a.max(from), c.min(to))))
+        .filter(|(from, to)| to > from)
+        .collect();
+    runs.sort_by(|a, c| a.0.total_cmp(&c.0));
+    let (mut total, mut reached) = (None, 0.0_f64);
+    for (from, to) in runs {
+        *total.get_or_insert(0.0) += (to - from.max(reached)).max(0.0);
+        reached = reached.max(to);
+    }
+    total
 }
 
 /// The ends of a body's holes classified in one batch answer as the calls a point made before
