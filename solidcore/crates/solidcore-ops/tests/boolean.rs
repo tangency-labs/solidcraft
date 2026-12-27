@@ -23890,3 +23890,127 @@ fn a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans() {
         }
     }
 }
+
+/// solidcraft#41755 (its comment): a ball and a rod, the rod's wall a hair outside or inside the
+/// ball at one spot. Their crossing passes that spot in two arms a few hundredths of a millimetre
+/// apart, and the trace went across it on one curve and turned back before it on another: with the
+/// ball first, Intersect kept the end of the rod outside the ball (half as much again as there is)
+/// and Subtract kept what it should take, and other pairs were refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
+    all_fixes();
+    let unit = |a: [f64; 3]| a.map(|c| c / dot3(a, a).sqrt());
+    let along = |p: [f64; 3], d: [f64; 3], t: f64| [0, 1, 2].map(|c| p[c] + d[c] * t);
+    // the ball's centre and radius; the rod's foot, axis, radius and length
+    let issue = (
+        ([21.35, -56.48, 4.04], 87.111),
+        (
+            [62.67423797823463, -180.23648408453937, -33.31065333459056],
+            [
+                -0.33952632060920995,
+                0.9405757819951873,
+                0.006251074924674315,
+            ],
+        ),
+        (50.440889781397864, 261.333),
+    );
+    let mut pairs = vec![issue];
+    // a rod through a ball at the origin, its wall `gap` outside the ball on one side
+    let gaps = [-3.6e-6, -5.7e-7, -8.5e-8, 8.4e-8, 8.0e-7, 2.5e-6];
+    for (big, small, axis, to, gaps) in [
+        (
+            61.635,
+            22.676,
+            [0.31, -0.52, 0.8],
+            [0.9, 0.2, 0.1],
+            &gaps[..],
+        ),
+        (
+            27.987,
+            22.536,
+            [-0.7, 0.1, 0.4],
+            [0.2, 0.5, -0.8],
+            &gaps[..],
+        ),
+        (8.216, 7.505, [0.2, 0.9, -0.3], [-0.6, 0.3, 0.5], &gaps[5..]),
+    ] {
+        for &gap in gaps {
+            let axis = unit(axis);
+            let side = unit(along(to, axis, -dot3(to, axis)));
+            let line = along([0.0; 3], side, big + gap - small);
+            let foot = along(line, axis, -1.5 * big);
+            pairs.push((([0.0; 3], big), (foot, axis), (small, 3.1 * big)));
+        }
+    }
+    for ((centre, big), (foot, axis), (small, height)) in pairs {
+        let ball = || make_sphere(centre, big).unwrap();
+        let rod = || {
+            let rim = Curve::Arc {
+                center: foot,
+                axis,
+                reference: {
+                    let x = if axis[0].abs() < 0.6 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    unit(along(x, axis, -dot3(x, axis)))
+                },
+                radius: small,
+                start: 0.0,
+                end: TAU,
+            };
+            extrude(&[rim], axis, height, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        // the common part: the ball's height over the rod's section, summed over rings
+        let off = along(foot, centre, -1.0);
+        let apart = (dot3(off, off) - dot3(off, axis).powi(2)).sqrt();
+        let (rings, steps) = (1500, 360);
+        let mut common = 0.0;
+        for i in 0..rings {
+            let out = small * (f64::from(i) + 0.5) / f64::from(rings);
+            for j in 0..steps {
+                let turn = TAU * (f64::from(j) + 0.5) / f64::from(steps);
+                let from = apart * apart + out * out + 2.0 * apart * out * turn.cos();
+                common += 2.0 * (big * big - from).max(0.0).sqrt() * out;
+            }
+        }
+        common *= small / f64::from(rings) * TAU / f64::from(steps);
+        let whole_ball = 4.0 / 3.0 * PI * big.powi(3);
+        let whole_rod = PI * small * small * height;
+        let gap = apart + small - big;
+        for (what, made, want) in [
+            (
+                "ball and rod",
+                boolean(ball(), rod(), BooleanOp::Intersect),
+                common,
+            ),
+            (
+                "rod and ball",
+                boolean(rod(), ball(), BooleanOp::Intersect),
+                common,
+            ),
+            (
+                "ball less rod",
+                boolean(ball(), rod(), BooleanOp::Subtract),
+                whole_ball - common,
+            ),
+            (
+                "rod less ball",
+                boolean(rod(), ball(), BooleanOp::Subtract),
+                whole_rod - common,
+            ),
+        ] {
+            let on = format!("{what}, radii {big} and {small}, {gap:e} apart");
+            let made = made.unwrap_or_else(|e| panic!("{on}: {e}")).unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{on}: {}", report.text);
+            let got = made.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4 * common,
+                "{on}: {got}, not {want}"
+            );
+        }
+    }
+}

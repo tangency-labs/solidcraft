@@ -1179,6 +1179,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             &mut deviations,
         )?;
 
+        let mut near_passes = Vec::new();
         // not upstream (#25935): end crossing curves that stopped short of a singular point
         // on it, then (WR-77; the fork's sm_SplitCurvesAtSingularPoints) split crossing
         // curves at singular points (parallel normals) they pass through
@@ -1208,6 +1209,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+                &mut near_passes,
             )?;
         }
 
@@ -1226,6 +1228,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+                near_passes,
             )?;
         }
 

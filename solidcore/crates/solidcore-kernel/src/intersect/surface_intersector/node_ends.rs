@@ -60,6 +60,14 @@
 //! ([`one_branch`]); and where a second trace of a branch is a short piece that stops in the open,
 //! it goes, for it would be left as an edge with a loose end ([`is_spur`]).
 //!
+//! Inside both domains a curve does not end at such a near node but passes it (#41755). The two
+//! surfaces there are a gap under the tolerance apart, so on which side a branch turns off is
+//! settled by less than the trace holds to: a ball and a rod whose wall runs 1.3e-6 mm outside it
+//! were traced once straight across and twice turning off 0.018 mm before it, three curves over
+//! two curves' way, and the boolean kept the wrong end of the rod. [`cut_at_near_nodes`] cuts
+//! every curve that passes a near node there, runs both pieces into it by the same span, and
+//! keeps one of two pieces that are one branch: what the surfaces are given when they touch.
+//!
 //! Upstream: none.
 
 use crate::curve::curve::p6::DropPointCaches;
@@ -78,7 +86,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
-use super::singular_splits::{branch_lines, singular_point};
+use super::singular_splits::{branch_lines, singular_point, NearPass};
 use super::tangent_curves::{along_one_line, node_reach};
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
@@ -183,6 +191,55 @@ impl Pieces {
         ]);
         points.extend_from_slice(self.points.get(3 * i + 3..)?);
         Some(Self { knots, points })
+    }
+
+    /// The curve up to `at` and the curve from there on; `None` where `at` is not inside it. An
+    /// `at` nearer to a station than a short span ([`CRAWL_SHARE`]) of the span it is in cuts at
+    /// that station.
+    fn cut(&self, at: f64) -> Option<(Self, Self)> {
+        let i = self.knots.windows(2).position(|w| {
+            w.first().is_some_and(|&a| a <= at) && w.last().is_some_and(|&b| at < b)
+        })?;
+        let (a, b) = (*self.knots.get(i)?, *self.knots.get(i + 1)?);
+        let share = (at - a) / (b - a);
+        let station = if share < CRAWL_SHARE {
+            Some(i)
+        } else if 1.0 - share < CRAWL_SHARE {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(m) = station {
+            if m == 0 || m + 1 == self.knots.len() {
+                return None;
+            }
+            let lead = Self {
+                knots: self.knots.get(..=m)?.to_vec(),
+                points: self.points.get(..=3 * m)?.to_vec(),
+            };
+            let tail = Self {
+                knots: self.knots.get(m..)?.to_vec(),
+                points: self.points.get(3 * m..)?.to_vec(),
+            };
+            return Some((lead, tail));
+        }
+        let &[p0, p1, p2, p3] = self.points.get(3 * i..3 * i + 4)? else {
+            return None;
+        };
+        let mix = |p: Point3, q: Point3| p + (q - p) * share;
+        let (p01, p12, p23) = (mix(p0, p1), mix(p1, p2), mix(p2, p3));
+        let (p012, p123) = (mix(p01, p12), mix(p12, p23));
+        let p = mix(p012, p123);
+        let mut knots = self.knots.get(..=i)?.to_vec();
+        knots.push(at);
+        let mut points = self.points.get(..=3 * i)?.to_vec();
+        points.extend_from_slice(&[p01, p012, p]);
+        let lead = Self { knots, points };
+        let mut knots = vec![at];
+        knots.extend_from_slice(self.knots.get(i + 1..)?);
+        let mut points = vec![p, p123, p23];
+        points.extend_from_slice(self.points.get(3 * i + 3..)?);
+        Some((lead, Self { knots, points }))
     }
 }
 
@@ -754,6 +811,53 @@ fn near_node(
     Ok(Some(node))
 }
 
+/// A near node ([`near_node`]) that the end of a crossing curve is to run into.
+struct NearEnd<'a, 's> {
+    node: &'a TcPt,
+    /// It solves stations on branches: not for touching points.
+    tracer: &'a TangentTracer<'s>,
+    /// The least distance from the node at which the new span may leave the curve, where
+    /// [`CLEAR_OF_NODE`] asks for less.
+    clear: f64,
+    /// Whether the span arrives along the node's branch ([`along_branch`]): it holds over a
+    /// longer way than the parabola it is otherwise.
+    along_branch: bool,
+}
+
+/// The derivatives with which a crossing curve and its two UV curves come from `station` into the
+/// near node along the branch there that lies nearest its way, `speed` fast.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn along_branch(
+    k: &Kernel,
+    near: &NearEnd<'_, '_>,
+    station: Point3,
+    speed: f64,
+    start: bool,
+) -> Result<Option<[Vec3; 3]>> {
+    let x = &near.node.x;
+    let way = (near.node.p - station) * if start { -1.0 } else { 1.0 };
+    let Some([a, b]) = branch_lines(k, near.tracer, x)? else {
+        return Ok(None);
+    };
+    let line = if a.dot(way).abs() >= b.dot(way).abs() {
+        a
+    } else {
+        b
+    };
+    let d3 = line * if line.dot(way) < 0.0 { -speed } else { speed };
+    let Some([du1, dv1, du2, dv2]) = near.tracer.drop_dir(k, x, d3)? else {
+        return Ok(None);
+    };
+    Ok(Some([
+        d3,
+        Vec3::new(du1, dv1, 0.0),
+        Vec3::new(du2, dv2, 0.0),
+    ]))
+}
+
 /// What [`end_at_nodes`] makes of one end of crossing curve `ii`: its three curves with the new
 /// end span and the deviation measured on it, `None` where the end is left as traced. The span
 /// ends where the curve does, at a node another of `ends` meets it at, or in the near node
@@ -768,7 +872,7 @@ fn new_end(
     ends: &[End],
     ii: usize,
     start: bool,
-    near: Option<(&TcPt, &TangentTracer<'_>)>,
+    near: Option<&NearEnd<'_, '_>>,
 ) -> Result<Option<(Curve, Curve, Curve, f64)>> {
     let (Some(p3), Some(q1), Some(q2)) = (pieces(c3)?, pieces(u1)?, pieces(u2)?) else {
         return Ok(None);
@@ -791,8 +895,10 @@ fn new_end(
             .any(|e| e.point.distance(end3) <= tol_3d && !(e.curve == ii && e.point == end3))
     };
     let (m, end3, e1, e2) = match near {
-        Some((node, _)) => {
-            let clear = CLEAR_OF_NODE * end3.distance(node.p);
+        Some(NearEnd {
+            node, clear: least, ..
+        }) => {
+            let clear = (CLEAR_OF_NODE * end3.distance(node.p)).max(*least);
             let [a, b, c, d] = node.x;
             let (n1, n2) = (Point3::new(a, b, 0.0), Point3::new(c, d, 0.0));
             (clear_of(&p3, start, crawl, node.p, clear), node.p, n1, n2)
@@ -804,8 +910,9 @@ fn new_end(
         return Ok(None);
     };
     let mut cut = None;
-    if let (Some((node, tracer)), Some(end)) = (near, p3.end(start)) {
-        let clear = CLEAR_OF_NODE * end.distance(node.p);
+    if let (Some(near), Some(end)) = (near, p3.end(start)) {
+        let NearEnd { node, tracer, .. } = near;
+        let clear = (CLEAR_OF_NODE * end.distance(node.p)).max(near.clear);
         let due = if crawl == Some(m) {
             None
         } else {
@@ -832,9 +939,17 @@ fn new_end(
     // The traced curve ran to its own end, not to the near node, and crawled there: its end
     // parameter says nothing of the way from the station to the node. A parabola that leaves with
     // the curve's speed and has the chord's length to go takes the chord over that speed.
+    let mut arriving = None;
     let t = match (near, p3.knots.get(m)) {
-        (Some((node, _)), Some(&t0)) => {
+        (Some(near), Some(&t0)) => {
+            let node = near.node;
             let (station, d3) = point_and_tangent(k, c3, t0, start)?;
+            if near.along_branch {
+                arriving = along_branch(k, near, station, d3.length(), start)?;
+                if arriving.is_none() {
+                    return Ok(None);
+                }
+            }
             let way = node.p.distance(station) / d3.length();
             if !(way.is_finite() && way > 0.0) {
                 return Ok(None);
@@ -850,7 +965,7 @@ fn new_end(
     let to = Target {
         t,
         ends: [end3, e1, e2],
-        arriving: None,
+        arriving,
     };
     let curves = (c3, u1, u2);
     let made = span_from(
@@ -1142,7 +1257,7 @@ fn replace_end(
     ends: &[End],
     ii: usize,
     start: bool,
-    near: Option<(&TcPt, &TangentTracer<'_>)>,
+    near: Option<&NearEnd<'_, '_>>,
     curves_3d: &mut [Curve],
     uv1_curves: &mut [Curve],
     uv2_curves: &mut [Curve],
@@ -1517,7 +1632,12 @@ fn end_at_near_nodes(
                     ends,
                     end.curve,
                     end.start,
-                    Some((node, &tracer)),
+                    Some(&NearEnd {
+                        node,
+                        tracer: &tracer,
+                        clear: 0.0,
+                        along_branch: false,
+                    }),
                     &mut c,
                     &mut u1,
                     &mut u2,
@@ -1559,6 +1679,240 @@ fn end_at_near_nodes(
     drop_items(curve_types, &spurs);
     drop_items(deviations, &spurs);
     Ok(())
+}
+
+/// See the module docs: the curves that pass beside one near node ([`NearPass`]) are cut there and
+/// their pieces end on it, all of them or none. Which way a trace turned beside the node says
+/// nothing within the tolerance, and two traces that turned different ways cover a branch twice,
+/// or cross with no end where they do: ended on the node, each piece is one branch's, and of two
+/// that are the same branch's ([`same_branch`]) one goes.
+///
+/// # Errors
+///
+/// A cancellation.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn cut_at_near_nodes(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    uv_domains: [Extent2d; 2],
+    size: f64,
+    mut passes: Vec<NearPass>,
+    curves_3d: &mut Vec<Curve>,
+    uv1_curves: &mut Vec<Curve>,
+    uv2_curves: &mut Vec<Curve>,
+    curve_types: &mut Vec<TsectCurveType>,
+    deviations: &mut Vec<f64>,
+) -> Result<()> {
+    let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
+    // it solves stations on branches, where the surfaces cross
+    tracer.tangent = false;
+    let reach = node_reach(tol_3d, size);
+    // from the last parameter down: a cut curve keeps its leading part
+    passes.sort_by(|a, b| b.t.total_cmp(&a.t));
+    while let Some(at) = passes.first().map(|pass| pass.node.p) {
+        let (beside, rest): (Vec<_>, Vec<_>) = passes
+            .into_iter()
+            .partition(|pass| pass.node.p.distance(at) <= tol_3d);
+        passes = rest;
+        let mut arrays = [curves_3d.clone(), uv1_curves.clone(), uv2_curves.clone()];
+        let (mut types, mut devs) = (curve_types.clone(), deviations.clone());
+        // each cut with the pieces that end and start there
+        let mut cuts: Vec<(&NearPass, usize, usize)> = Vec::new();
+        for pass in &beside {
+            let Some(tail) = soft(cut_curve(&mut arrays, &mut devs, pass))?.flatten() else {
+                break;
+            };
+            types.extend(curve_types.get(pass.curve).copied());
+            // a curve that passes the node twice: what led to the later cut is the new tail
+            for (_, lead, _) in &mut cuts {
+                if *lead == pass.curve {
+                    *lead = tail;
+                }
+            }
+            cuts.push((pass, pass.curve, tail));
+        }
+        if cuts.len() != beside.len() || types.len() != devs.len() {
+            continue;
+        }
+        let [c, u1, u2] = &mut arrays;
+        let crossing = |i: usize| types.get(i).is_some_and(|t| is_crossing(*t));
+        let ends = crossing_ends(k, c, crossing)?;
+        let mut all = true;
+        for (pass, lead, tail) in &cuts {
+            for (piece, start) in [(*lead, false), (*tail, true)] {
+                // a span too short for the check gives way to a longer one
+                let mut made = false;
+                for clear in [0.0, reach, 4.0 * reach, 16.0 * reach] {
+                    let near = NearEnd {
+                        node: &pass.node,
+                        tracer: &tracer,
+                        clear,
+                        along_branch: true,
+                    };
+                    made = all
+                        && replace_end(
+                            k,
+                            srf1,
+                            srf2,
+                            tol_3d,
+                            &uv_domains,
+                            &ends,
+                            piece,
+                            start,
+                            Some(&near),
+                            c,
+                            u1,
+                            u2,
+                            &mut devs,
+                        )?;
+                    if made || !all {
+                        break;
+                    }
+                }
+                all = made;
+            }
+        }
+        if !all {
+            continue;
+        }
+        let ends = crossing_ends(k, c, crossing)?;
+        let mut caches = DropPointCaches::default();
+        let mut twice: Vec<usize> = Vec::new();
+        for (i, a) in ends.iter().enumerate() {
+            for b in ends.iter().skip(i + 1) {
+                if a.curve != b.curve
+                    && !twice.contains(&a.curve)
+                    && !twice.contains(&b.curve)
+                    && a.point.distance(at) <= tol_3d
+                    && same_branch(
+                        k,
+                        [srf1, srf2],
+                        tol_3d,
+                        &uv_domains,
+                        [a, b],
+                        CLEAR_OF_NODE * reach,
+                        &ends,
+                        [c, u1, u2],
+                        &mut caches,
+                    )?
+                {
+                    twice.push(b.curve);
+                }
+            }
+        }
+        // the curves no pass cut stay themselves: a copied curve has lost its owner
+        let cut: Vec<usize> = beside.iter().map(|pass| pass.curve).collect();
+        let [c, u1, u2] = arrays;
+        for (to, from) in [
+            (&mut *curves_3d, c),
+            (&mut *uv1_curves, u1),
+            (&mut *uv2_curves, u2),
+        ] {
+            let mut from = from;
+            let tails = from.split_off(to.len());
+            put(to, from, &cut);
+            to.extend(tails);
+        }
+        *curve_types = types;
+        *deviations = devs;
+        // the passes still to come name the curves by their places
+        for pass in &mut passes {
+            if let Some((.., tail)) = cuts
+                .iter()
+                .filter(|(p, ..)| p.curve == pass.curve && p.t < pass.t)
+                .max_by(|(p, ..), (q, ..)| p.t.total_cmp(&q.t))
+            {
+                pass.curve = *tail;
+            }
+        }
+        passes.retain(|pass| !twice.contains(&pass.curve));
+        for pass in &mut passes {
+            pass.curve -= twice.iter().filter(|&&i| i < pass.curve).count();
+        }
+        drop_items(curves_3d, &twice);
+        drop_items(uv1_curves, &twice);
+        drop_items(uv2_curves, &twice);
+        drop_items(curve_types, &twice);
+        drop_items(deviations, &twice);
+    }
+    Ok(())
+}
+
+/// Cuts the curve `pass` names there, in the 3D and the two UV `arrays`: it keeps the leading
+/// part, and the tail comes last in each. The tail's place, `None` where the curve is not one the
+/// trace wrote ([`Pieces`]).
+///
+/// # Errors
+///
+/// Those of building the pieces.
+fn cut_curve(
+    arrays: &mut [Vec<Curve>; 3],
+    deviations: &mut Vec<f64>,
+    pass: &NearPass,
+) -> Result<Option<usize>> {
+    let place = deviations.len();
+    let Some(&deviation) = deviations.get(pass.curve) else {
+        return Ok(None);
+    };
+    for (curves, dim) in arrays.iter_mut().zip([3, 2, 2]) {
+        let Some(c) = curves.get_mut(pass.curve) else {
+            return Ok(None);
+        };
+        let Some((lead, tail)) = pieces(c)?.and_then(|p| p.cut(pass.t)) else {
+            return Ok(None);
+        };
+        *c = curve_of(dim, &lead.knots, &lead.points)?;
+        curves.push(curve_of(dim, &tail.knots, &tail.points)?);
+    }
+    deviations.push(deviation);
+    Ok(Some(place))
+}
+
+/// Whether the two curves with the ends `a` and `b` at one node are one branch traced twice: they
+/// leave it as one ([`one_branch`]), their other ends meet, and all along the surfaces lie within
+/// `tol_3d` of each other from one across to the other.
+///
+/// # Errors
+///
+/// A cancellation.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn same_branch(
+    k: &Kernel,
+    srfs: [&Surface; 2],
+    tol_3d: f64,
+    uv_domains: &[Extent2d; 2],
+    [a, b]: [&End; 2],
+    clear: f64,
+    ends: &[End],
+    arrays: [&[Curve]; 3],
+    caches: &mut DropPointCaches,
+) -> Result<bool> {
+    let [curves_3d, ..] = arrays;
+    let other = |e: &End| ends.iter().find(|o| o.curve == e.curve && !o.is(e));
+    let (Some(far_a), Some(far_b)) = (other(a), other(b)) else {
+        return Ok(false);
+    };
+    if far_a.point.distance(far_b.point) > tol_3d || !one_branch(curves_3d, a, b, tol_3d, clear)? {
+        return Ok(false);
+    }
+    let gap = gap_across(
+        k,
+        srfs,
+        uv_domains,
+        tol_3d,
+        b.curve,
+        &[a.curve],
+        arrays,
+        caches,
+    );
+    Ok(soft(gap)?.flatten().is_some_and(|g| g <= tol_3d))
+}
+
+/// Whether a curve of the type `t` crosses, and may end at a node.
+const fn is_crossing(t: TsectCurveType) -> bool {
+    matches!(t, TsectCurveType::Crossing | TsectCurveType::NearTangent)
 }
 
 /// The two ends of every curve `crossing` names, to find the ends another curve meets (a curve
@@ -1604,16 +1958,26 @@ pub(crate) fn end_at_nodes(
     uv2_curves: &mut Vec<Curve>,
     curve_types: &mut Vec<TsectCurveType>,
     deviations: &mut Vec<f64>,
+    near_passes: Vec<NearPass>,
 ) -> Result<()> {
     if !(tol_3d.is_finite() && tol_3d > 0.0) {
         return Ok(());
     }
-    let crossing = |i: usize| {
-        matches!(
-            curve_types.get(i),
-            Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
-        )
-    };
+    cut_at_near_nodes(
+        k,
+        srf1,
+        srf2,
+        tol_3d,
+        uv_domains,
+        size,
+        near_passes,
+        curves_3d,
+        uv1_curves,
+        uv2_curves,
+        curve_types,
+        deviations,
+    )?;
+    let crossing = |i: usize| curve_types.get(i).is_some_and(|t| is_crossing(*t));
     let ends = crossing_ends(k, curves_3d, crossing)?;
     for ii in 0..curves_3d.len() {
         if !crossing(ii) {
