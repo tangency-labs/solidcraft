@@ -431,14 +431,20 @@ still take what lies within the sum of both operands' tolerances for one. For th
 operands are read at an eighth of that distance before the faces are paired, where each passes its
 check there (`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). Two such cylinders, as a
 rod through a bore of its own radius, cross in two lines and leave a crescent on either side, whose
-thickness is the distance (`distinct_parallel_cylinders`; two rods end to end have none, only rims). The lines run nearly along both walls, so
-where a seam lies beside one of them the finer tolerance parts what the operands' own took for one
-line, and the boolean can be refused. `boolean_with` of two solids therefore runs first with the
-operands tightened to resolve the crescent (`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes
-a sound body that has every piece of the operands, and otherwise puts both operands back and does
-what it does for any others (tests `a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis` and
-`a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins`). The other entry points (the
-copying union and intersection, unions of a list, imprints, trims) do not make that run.
+thickness is the distance (`distinct_parallel_cylinders`; two rods end to end meet in their rims alone
+and have none). The lines run nearly along both walls, so where a seam lies beside one of them the
+finer tolerance parts what the operands' own took for one line, and the boolean can be refused.
+`boolean_with` of two solids therefore runs first with the operands tightened to resolve the crescent
+(`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes a sound body that has every piece of the
+operands, and otherwise puts both operands back and does what it does for any others (tests
+`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis` and
+`a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins`). The other entry points (the copying
+union and intersection, unions of a list, imprints, trims) do not make that run.
+
+![A ring seen along its axis with a rod of the bore's radius in it, the rod's axis d to the right of the bore's, drawn far too large. The two circles cross at the top and the bottom. On the right the rod reaches into the ring by a crescent d thick, on the left the same crescent is a gap. Beside it, two bars over the distance d. Before: up to 0.00001 mm one wall, from there to 0.00002 mm some steps take the two for one wall and others for two, past that two walls. Now: up to 0.00001 mm one wall, past it two.](booleans/walls-a-hair-apart.svg)
+
+*Look at the band between 0.00001 and 0.00002 mm: the steps of the boolean disagreed there on whether
+the crescent is there, and both operands are now read finely enough to see it.*
 
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its
