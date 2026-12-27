@@ -1537,9 +1537,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
-    // A section's cut face: edit its plane, or turn it off (the whole section when it has only
+    // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
     // that one).
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
+        // A name of its own: a flat face still selected has its Look At further down.
+        v.push(act("ui.lookAtSection", "Look At Section", "lookat").with(json!({ "section": plane })));
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
@@ -3708,7 +3710,7 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
-    if crate::browser::toggle_picked_folder(app) {
+    if crate::browser::toggle_picked_folder(app) || crate::section_look_at::toggle_picked(app) {
         return;
     }
     let paths: Vec<Vec<u64>> =
@@ -3914,6 +3916,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             let renamed = app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ());
             if renamed.is_ok() {
                 crate::browser::follow_renamed_row(app, &r.what, RenameWhat::SavedSection(name.clone()));
+                crate::section_look_at::follow_rename(app, s, &name);
             }
             renamed
         }
@@ -4853,6 +4856,7 @@ mod tests {
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
+            "ui.lookAtSection",
             "ui.nav",
             "ui.customOpacity",
         ] {

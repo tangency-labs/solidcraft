@@ -4882,6 +4882,81 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
     well_made(&b, "five corners", [6, 13, 9], 14_763_083.0 / 60_000.0);
 }
 
+/// Two sections standing on one line, the shorter base inside the longer one
+/// (tangency-labs/solidcraft#40869). The wall between the bases has no area and is left out, and
+/// the longer base is split where the shorter one ends, so the caps meet along the line. In these
+/// cases a corner on the line comes out of the skin one unit in the last place beside it, where
+/// the stitch did not look for the base to split: "the result is not a closed solid".
+///
+/// Volumes by the divergence theorem over the ruled walls (the caps' planes hold the origin and
+/// add nothing): triangles 8 high on bases of 10 and 8, 96; with one end shared, 304/3; trapezoids
+/// 8 high with a top of 2, 416/3. Half discs of radius `R` = 5 and `r` = 4 about one centre: at
+/// `u` of the way and angle `t` the wall's integrand is `R r (R - u (R - r)) sin t`, so the volume
+/// is 1/3 * 20 * 9/2 * 2 = 60. The faces are the two caps and the walls that have an area.
+#[test]
+fn a_loft_between_sections_of_two_lengths_on_one_line_closes() {
+    rig_fixes();
+    let flat = |pts: &[[f64; 2]]| -> Vec<Curve> {
+        polygon(&pts.iter().map(|p| [p[0], p[1], 0.0]).collect::<Vec<_>>())
+    };
+    let up = |pts: &[[f64; 2]]| -> Vec<Curve> {
+        polygon(&pts.iter().map(|p| [p[0], 0.0, p[1]]).collect::<Vec<_>>())
+    };
+    let half = |axis: [f64; 3], radius: f64| {
+        vec![
+            line([-radius, 0.0, 0.0], [radius, 0.0, 0.0]),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis,
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: 0.0,
+                end: PI,
+            },
+        ]
+    };
+    let ten = [[-5.0, 0.0], [5.0, 0.0], [0.0, 8.0]];
+    let top_ten = [[-5.0, 0.0], [5.0, 0.0], [1.0, 8.0], [-1.0, 8.0]];
+    let top_eight = [[-4.0, 0.0], [4.0, 0.0], [1.0, 8.0], [-1.0, 8.0]];
+    for (case, first, second, count, volume) in [
+        (
+            "triangles",
+            flat(&ten),
+            up(&[[-4.0, 0.0], [4.0, 0.0], [0.0, 8.0]]),
+            4,
+            96.0,
+        ),
+        (
+            "triangles sharing an end",
+            flat(&ten),
+            up(&[[-4.0, 0.0], [5.0, 0.0], [0.0, 8.0]]),
+            4,
+            304.0 / 3.0,
+        ),
+        ("trapezoids", flat(&top_ten), up(&top_eight), 5, 416.0 / 3.0),
+        (
+            "half discs",
+            half(Z, 5.0),
+            half([0.0, -1.0, 0.0], 4.0),
+            3,
+            60.0,
+        ),
+    ] {
+        for sections in [
+            [first.clone(), second.clone()],
+            [second.clone(), first.clone()],
+        ] {
+            let leaves = [LoftLeave::default(); 2];
+            let b = loft_leaving(&sections, 1, true, leaves, false)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(faces(&b), count, "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert!(rel(b.volume(1e-8).unwrap(), volume) < 1e-9, "{case}");
+        }
+    }
+}
+
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
 /// make the sides bilinear B-spline surfaces), and the frustum's volume.
 #[test]
@@ -8701,6 +8776,84 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
         "expected joined ring volume {want_vol}, got {ring_vol}"
     );
+}
+
+/// A loft between an outline and the same outline turned about the x axis. A line that crosses the
+/// axis makes a wall of two triangles that touch there, one of them the other way up: refused also
+/// with other walls beside it, as a sheet and as a solid (tangency-labs/solidcraft#41818). Lines
+/// that end on the axis or stay on one side of it build, with the areas of flat quadrilaterals
+/// and triangles.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's sections and closed forms
+fn a_loft_whose_line_crosses_the_line_it_turns_about_is_refused_beside_other_walls() {
+    let turn = 0.625_f64;
+    let section = |p: &[[f64; 2]], a: f64| -> Vec<Curve> {
+        let at = |q: &[f64; 2]| [q[0], q[1] * a.cos(), q[1] * a.sin()];
+        p.windows(2).map(|w| line(at(&w[0]), at(&w[1]))).collect()
+    };
+    // the wall of a line from (0, y0) to (dx, y1) on one side of the axis: a trapezoid with the
+    // parallel sides 2 y sin(a / 2)
+    let wall = |dx: f64, y0: f64, y1: f64| {
+        let (s, c) = (turn / 2.0).sin_cos();
+        s * (y0 + y1).abs() * dx.hypot((y1 - y0) * c)
+    };
+    let refused = |r: Result<Body, Error>, what: &str| {
+        let e = r.expect_err(what);
+        assert!(
+            matches!(
+                e,
+                Error::Refused {
+                    operation: "loft",
+                    reason: "the loft's walls fold"
+                }
+            ),
+            "{what}: {e:?}"
+        );
+    };
+    for outline in [
+        vec![[-12.0, -2.8], [-11.0, 1.9], [-7.0, 5.0]],
+        vec![[-7.0, 5.0], [-11.0, 1.9], [-12.0, -2.8]],
+        vec![[-15.0, 3.0], [-12.0, 2.8], [-11.0, -0.1], [-7.0, -5.0]],
+    ] {
+        let two = [section(&outline, 0.0), section(&outline, turn)];
+        refused(loft_sheet(&two, 1).map(|r| r.0), "two sections");
+        let three = [&two[..], &[section(&outline, 2.0 * turn)]].concat();
+        refused(loft_sheet(&three, 1).map(|r| r.0), "three sections");
+    }
+    let box_at = |low: f64| {
+        let corners = [[0.0, low], [10.0, low], [10.0, 6.0], [0.0, 6.0], [0.0, low]];
+        [section(&corners, 0.0), section(&corners, turn)]
+    };
+    refused(loft(&box_at(-1.0), 1, true), "a solid across the axis");
+    let solid = loft(&box_at(1.0), 1, true).expect("a solid beside the axis");
+    let want = 10.0 * 0.5 * turn.sin() * (36.0 - 1.0);
+    let got = solid.volume(1e-9).unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+
+    for (outline, want) in [
+        (
+            [[-12.0, 0.5], [-11.0, 1.9], [-7.0, 5.0]],
+            wall(1.0, 0.5, 1.9) + wall(4.0, 1.9, 5.0),
+        ),
+        (
+            [[-12.0, -2.8], [-11.0, 0.0], [-7.0, 5.0]],
+            wall(1.0, 2.8, 0.0) + wall(4.0, 0.0, 5.0),
+        ),
+    ] {
+        let (sheet, _) = loft_sheet(&[section(&outline, 0.0), section(&outline, turn)], 1)
+            .expect("no line crosses the axis");
+        let got = sheet.area(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+
+    // a step whose edge turns round between the sections still builds
+    let step = |x: f64, w: f64, h: f64| -> Vec<Curve> {
+        let p = [[10.0, 0.0], [10.0, h], [w, h], [w, 10.0]];
+        p.windows(2)
+            .map(|q| line([x, q[0][0], q[0][1]], [x, q[1][0], q[1][1]]))
+            .collect()
+    };
+    loft_sheet(&[step(0.0, 8.0, 5.0), step(30.0, 12.0, 7.0)], 1).expect("a step");
 }
 
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
