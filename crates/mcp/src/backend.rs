@@ -170,6 +170,11 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// [`Backend::design_state`] of the design `document` names, where several can be open. A
+    /// backend with one design has only that one to report.
+    fn design_state_of(&mut self, _document: &Value) -> Option<DesignState> {
+        self.design_state()
+    }
     /// The design's revisions around the last [`Backend::call`], as the app said them with its
     /// reply. Nothing is known of a session in this process, which no one else edits.
     fn last_revisions(&self) -> Revisions {

@@ -1500,8 +1500,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.set_cancel_flag(cancel);
     }
 
+    /// The design this call names, not the one the app shows: a checkpoint's bookmark, a rollback
+    /// and a picture's restore go by its id and revision.
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
-        self.inner.design_state()
+        self.inner.design_state_of(&self.document)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
