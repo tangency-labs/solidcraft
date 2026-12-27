@@ -19,6 +19,7 @@
 //! and topological edges/vertices of [`Arrangement::complex`]; deterministic `BTreeMap` /
 //! `BTreeSet` / `Vec` ordering; cancellation polled in loops.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_kernel::error::offset::{OffsetFailure, WallContact};
@@ -564,7 +565,7 @@ where
                 }
             }
         }
-        comp_cells.sort();
+        comp_cells.sort_erased();
         on_finish_component(comp_cells, incident_pieces)?;
     }
 
@@ -744,7 +745,7 @@ pub fn label_arrangement(
                 }
             }
         }
-        shell_pieces.sort();
+        shell_pieces.sort_erased();
 
         let mut all_border_cavity = true;
         let mut touched_cavities: BTreeSet<usize> = BTreeSet::new();

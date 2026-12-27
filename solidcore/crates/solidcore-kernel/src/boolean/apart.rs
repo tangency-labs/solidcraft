@@ -43,6 +43,7 @@ use crate::kernel::Kernel;
 use crate::query::face::p1::{probe, proved_face_box};
 use crate::topology::shell::ShellType;
 use crate::topology::{vertex, Brep, FaceId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "boolean::apart";
 
@@ -133,7 +134,7 @@ fn all_apart(k: &Kernel, ours: &[Extent3d], theirs: &[Extent3d], margin: f64) ->
         .map(|x| (false, x))
         .chain(theirs.iter().map(|x| (true, x)))
         .collect();
-    order.sort_by(|p, q| p.1.min().x.total_cmp(&q.1.min().x));
+    order.sort_by_erased(|p, q| p.1.min().x.total_cmp(&q.1.min().x));
     for (n, &(side, a)) in order.iter().enumerate() {
         k.check_cancelled(OP)?;
         for &(other, b) in order.iter().skip(n + 1) {

@@ -624,9 +624,7 @@ pub trait OriginalSurfaceDeletionAccess<O: IntersectorObject> {
         faces: &[O],
     ) -> Result<()>;
 }
-impl<O: IntersectorObject, A: ExecutiveAccess<O>> OriginalSurfaceDeletionAccess<O>
-    for A
-{
+impl<O: IntersectorObject, A: ExecutiveAccess<O>> OriginalSurfaceDeletionAccess<O> for A {
     fn original_managed_faces(&self, body: O) -> Result<Vec<O>> {
         self.faces(body)
     }
@@ -2123,9 +2121,7 @@ where
 }
 
 /// Live operations for the post-vertex corner topology-adjustment stage.
-pub trait CornerAdjustmentAccess<O: IntersectorObject>:
-    CornerVertexAccess<O>
-{
+pub trait CornerAdjustmentAccess<O: IntersectorObject>: CornerVertexAccess<O> {
     /// Check and fix the actual corner's degeneracy.
     ///
     /// # Errors
@@ -2818,9 +2814,7 @@ where
 }
 
 /// Actual surface-owner resolution and face shrinking after fillet construction.
-pub trait FaceShrinkAccess<O: IntersectorObject>:
-    FaceConstructionAccess<O>
-{
+pub trait FaceShrinkAccess<O: IntersectorObject>: FaceConstructionAccess<O> {
     /// Resolve the actual face owning this geometry's surface.
     /// # Errors
     /// Missing actual geometry or owning-body context.
@@ -2845,9 +2839,7 @@ where
 }
 
 /// Actual attribute attachment and stitching of the intermediate fillet body.
-pub trait FaceStitchAccess<O: IntersectorObject>:
-    FaceConstructionAccess<O>
-{
+pub trait FaceStitchAccess<O: IntersectorObject>: FaceConstructionAccess<O> {
     /// Enumerate actual owning edges.
     /// # Errors
     /// Actual body resolution or traversal errors.

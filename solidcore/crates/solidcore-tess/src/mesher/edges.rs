@@ -1,6 +1,7 @@
 //! Edge nodes: every edge of a body sampled once, so the faces on either side share the very
 //! same boundary points (watertight by construction).
 
+use cad_geom::sort::SliceSort as _;
 use solidcore::Vec3;
 use solidcore_record::brep::{self, Curve};
 use solidcore::eval::CurveEval;
@@ -426,7 +427,7 @@ pub(crate) fn insert_parameters(b: &brep::Brep, ei: usize, nodes: &mut Nodes, pa
         return Err(fail("invalid bounded parameter stations"));
     }
     let mut extra = parameters.to_vec();
-    extra.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut extra);
     extra.dedup();
     extra.retain(|t| nodes.params.binary_search_by(|p| p.total_cmp(t)).is_err());
     let count = nodes.params.len().checked_add(extra.len()).ok_or_else(|| fail("node count overflow"))?;
@@ -441,7 +442,7 @@ pub(crate) fn insert_parameters(b: &brep::Brep, ei: usize, nodes: &mut Nodes, pa
         let point = curve.point(parameter).filter(|point| point.is_finite()).ok_or_else(|| fail("curve station does not evaluate"))?;
         all.push((parameter, point));
     }
-    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     nodes.params = all.iter().map(|&(parameter, _)| parameter).collect();
     nodes.points = all.into_iter().map(|(_, point)| point).collect();
     Ok(())
@@ -519,7 +520,7 @@ fn insert(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64], shaping: boo
     let fail = |why: String| TessError::Failed(format!("tessellation: edge {ei}: {why}"));
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let mut ts: Vec<f64> = ts.iter().copied().filter(|t| t.is_finite()).collect();
-    ts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut ts);
     ts.dedup();
     let curve = match edge.curve {
         Curve::Line { .. } => None,
@@ -571,7 +572,7 @@ fn insert(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64], shaping: boo
 /// [`MAX_EDGE_NODES`] nodes is an error naming the edge.
 pub(crate) fn snap(ei: usize, nodes: &mut Nodes, add: &[(f64, Vec3)]) -> Result<()> {
     let mut add: Vec<(f64, Vec3)> = add.iter().copied().filter(|(t, p)| t.is_finite() && p.is_finite()).collect();
-    add.sort_by(|a, b| a.0.total_cmp(&b.0));
+    add.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     add.dedup_by(|a, b| a.0 == b.0);
     if nodes.points.len() + add.len() > MAX_EDGE_NODES {
         return Err(TessError::Failed(format!("tessellation: edge {ei}: more than {MAX_EDGE_NODES} nodes")));

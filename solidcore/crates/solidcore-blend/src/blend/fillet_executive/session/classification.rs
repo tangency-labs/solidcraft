@@ -234,7 +234,10 @@ impl<'a> ObjectsMut<'a> {
             Some(self.classified)
         } else if std::ptr::eq(brep, self.pseudo) {
             Some(FilletBody::Pseudo)
-        } else if self.other_base.is_some_and(|other| std::ptr::eq(brep, other)) {
+        } else if self
+            .other_base
+            .is_some_and(|other| std::ptr::eq(brep, other))
+        {
             Some(match self.classified {
                 FilletBody::SecondBase => FilletBody::Target,
                 FilletBody::Target | FilletBody::Pseudo => FilletBody::SecondBase,
@@ -306,9 +309,13 @@ impl ClassGeometry<FilletClassObject> for ObjectsMut<'_> {
         ))
     }
     fn owner_entity(&self, owner: ObjectRef) -> Option<(&Brep, EntityRef)> {
-        for brep in [Some(&*self.classified_brep), Some(self.pseudo), self.other_base]
-            .into_iter()
-            .flatten()
+        for brep in [
+            Some(&*self.classified_brep),
+            Some(self.pseudo),
+            self.other_base,
+        ]
+        .into_iter()
+        .flatten()
         {
             let Some(serial) = brep.notify_serial() else {
                 continue;

@@ -12,6 +12,7 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use crate::curve::curve::{Curve, CurveKind};
@@ -672,7 +673,7 @@ impl Balls {
             by_x.push((x.point, x.tolerance));
         }
         // (a stable sort, so equal x keep the vertices' order; NaN last)
-        by_x.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        by_x.sort_by_erased(|a, b| a.0.x.total_cmp(&b.0.x));
         let widest = by_x.iter().fold(0.0f64, |w, &(_, tol)| w.max(tol));
         Ok(Self { by_x, widest })
     }

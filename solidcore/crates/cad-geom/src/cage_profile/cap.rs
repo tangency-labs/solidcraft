@@ -1,6 +1,7 @@
 //! The grid of quads that fills a flat ring of controls.
 use crate::det;
 use crate::ring::Ring;
+use crate::sort::SliceSort as _;
 use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
@@ -62,7 +63,7 @@ pub(super) fn grid(ring: &[Vec3], normal: Vec3) -> Option<Cap> {
             [on_weak, along.abs_diff(half - along), start, along]
         })
         .collect();
-    layouts.sort_unstable();
+    layouts.sort_erased();
     layouts
         .into_iter()
         .find_map(|[_, _, start, along]| filled(ring, start, along, normal))

@@ -51,6 +51,7 @@
 //! tangent to that edge, or within the contact tolerance of it, solidcraft#22785), and the
 //! offset, which moves that touching vertex along both loops, refused the edge as vanishing.
 
+use solidcore_kernel::sort::{btree_set_from, SliceSort as _};
 use std::collections::BTreeSet;
 
 use crate::blend::feature_executive::{defeature_and_rebuild, remove_patch_rims, RebuildBrepType};
@@ -427,7 +428,7 @@ fn on_a_plane(b: &Brep, faces: &[FaceId]) -> Result<bool> {
 /// one), and the edges between them are concave, so the walk never crosses into it.
 fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
     let all = b.faces().ids().count();
-    let mut found: BTreeSet<FaceId> = BTreeSet::from([seed]);
+    let mut found: BTreeSet<FaceId> = btree_set_from([seed]);
     let mut tangent_rim = false;
     let mut todo = vec![seed];
     while let Some(f) = todo.pop() {
@@ -618,7 +619,7 @@ fn features(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<FaceId>>> {
             found.push(faces);
         }
     }
-    found.sort_by_key(Vec::len);
+    found.sort_by_key_erased(Vec::len);
     Ok(found)
 }
 

@@ -10,6 +10,7 @@
 //! recorded as swept higher are squeezed, using one quarter of the body tolerance.
 //! Isolated open-edge inner slit loops have no area and are deleted by Euler edits.
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::BTreeSet;
 
 use super::access::SweepAccess;
@@ -33,7 +34,7 @@ impl TopologySweep {
                 Some(SweepEntity::Face(id, face)) if *id == body => Some(*face),
                 _ => None,
             })
-            .collect();
+            .collect_btree_set();
         let result = access.with_brep_mut(body, |kernel, brep, _, env| {
             regularize_body(kernel, brep, &faces, env)
         });

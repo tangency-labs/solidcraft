@@ -41,6 +41,7 @@
 //! themselves, each having the others on its left ([`Assembly::complete_sphere_outside`]).
 
 use crate::vec::Vec3Geom as _;
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -174,7 +175,7 @@ impl Turns {
 /// (the smallest radius that angle is measured at); `None` otherwise.
 fn widest_free(samples: &[[f64; 2]], k: usize, radius: f64, tol: f64) -> Option<f64> {
     let mut angles: Vec<f64> = samples.iter().filter_map(|q| q.get(k)).map(|a| a.rem_euclid(TAU)).collect();
-    angles.sort_by(f64::total_cmp);
+    solidcore::sort::f64_total(&mut angles);
     let (first, last) = (*angles.first()?, *angles.last()?);
     let mut best = (first + TAU - last, last);
     for pair in angles.windows(2) {
@@ -1086,7 +1087,7 @@ impl Assembly<'_> {
                 wloops.push(WindingLoop { li, side, lo, hi });
             }
         }
-        wloops.sort_by(|a, b| a.lo.total_cmp(&b.lo).then(a.hi.total_cmp(&b.hi)).then(a.li.cmp(&b.li)));
+        wloops.sort_by_erased(|a, b| a.lo.total_cmp(&b.lo).then(a.hi.total_cmp(&b.hi)).then(a.li.cmp(&b.li)));
 
         let mut pieces: Vec<BandPiece> = Vec::new();
         if let Some(per) = period_across {
@@ -1374,7 +1375,7 @@ impl Assembly<'_> {
             }
             let mut edges: Vec<u32> =
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
-            edges.sort_unstable();
+            edges.sort_erased();
             edges.dedup();
             for e in edges {
                 // The pieces still to look at: the edge, then each piece a split leaves.
@@ -3497,7 +3498,7 @@ impl Assembly<'_> {
                 let Some(&(_, _, _, u_meridian, _)) = valid.then(|| meridians.iter().max_by(|a, b| a.4.total_cmp(&b.4))).flatten() else {
                     continue;
                 };
-                meridians.sort_by(|a, b| a.2.total_cmp(&b.2));
+                meridians.sort_by_erased(|a, b| a.2.total_cmp(&b.2));
                 let up: Vec<(u32, bool)> = meridians.iter().map(|&(e, fwd, _, _, _)| (e, fwd)).collect();
                 let (Some(&first), Some(&last)) = (up.first(), up.last()) else { continue };
                 if !self.on_meridian_at(&up, &ax, &eval, u_meridian)? || !self.at(self.start(first)?, south)? || !self.at(self.end(last)?, north)? {
@@ -4468,7 +4469,7 @@ impl Assembly<'_> {
         let arcs = loops.iter().flat_map(|(_, uses)| uses.iter().flat_map(|w| w.pieces.iter().map(Piece::blocked)));
         let arcs = arcs.chain(points.iter().map(|&p| frame.point_arc(p, self.tol)));
         let mut ends: Vec<f64> = arcs.flat_map(|[a, b]| [a.rem_euclid(TAU), b.rem_euclid(TAU)]).filter(|a| a.is_finite()).collect();
-        ends.sort_by(f64::total_cmp);
+        solidcore::sort::f64_total(&mut ends);
         ends.dedup();
         // (width, middle) of each range between two ends, round the turn.
         let mut ranges: Vec<(f64, f64)> = Vec::new();
@@ -4478,7 +4479,7 @@ impl Assembly<'_> {
                 ranges.push((b - a, a + 0.5 * (b - a)));
             }
         }
-        ranges.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.total_cmp(&y.1)));
+        ranges.sort_by_erased(|x, y| y.0.total_cmp(&x.0).then(x.1.total_cmp(&y.1)));
         // (height, loop, edge, point, parameter of the edge's form) where the ruling meets a loop.
         type Crossing = (f64, usize, u32, Vec3, f64);
         let mut chosen: Option<Vec<Crossing>> = None;
@@ -4501,7 +4502,7 @@ impl Assembly<'_> {
                     }
                 }
             }
-            crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
+            crossings.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
             let n = crossings.len();
             let loop_at = |k: usize| crossings.get(k).map(|c| c.1);
             let mut others: Vec<usize> = Vec::new();
@@ -4539,7 +4540,7 @@ impl Assembly<'_> {
                 }
             }
         }
-        cuts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        cuts.sort_by_erased(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
         *splits += cuts.len();
         if *splits > MAX_SPLITS {
             return Err(format!("more than {MAX_SPLITS} edges split for seams"));
@@ -5400,7 +5401,7 @@ fn overlapping_pairs(pieces: &[Piece]) -> Vec<(usize, usize)> {
             laid.push((start + shift, start + shift + (b - a), i));
         }
     }
-    laid.sort_by(|x, y| x.0.total_cmp(&y.0));
+    laid.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut open: Vec<(f64, usize)> = Vec::new();
     let mut pairs = std::collections::BTreeSet::new();
     for (start, end, i) in laid {
@@ -5456,7 +5457,7 @@ impl Blocked {
                 [s, s + (b - a)]
             })
             .collect();
-        arcs.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        arcs.sort_by_erased(|x, y| x[0].total_cmp(&y[0]));
         let mut merged: Vec<[f64; 2]> = Vec::new();
         for [a, b] in arcs {
             match merged.last_mut() {

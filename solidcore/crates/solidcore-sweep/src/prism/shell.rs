@@ -44,6 +44,7 @@ use crate::{Brep, FaceId, Kernel, SolidError};
 use solidcore_kernel::boolean::api_brep as sm;
 use solidcore_kernel::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
 use solidcore_kernel::intersect::point_class::{PointClassType, PointClassification};
+use solidcore_kernel::sort::SliceSort as _;
 use solidcore_kernel::EntityRef;
 
 /// The most section segments the route takes: it classifies one point per segment against each
@@ -158,7 +159,7 @@ pub(crate) fn route(
     };
     sources.push(bottom);
     let mut sorted = sources.clone();
-    sorted.sort_unstable();
+    sorted.sort_erased();
     sorted.dedup();
     if sorted.len() != sources.len()
         || sorted.contains(&open)

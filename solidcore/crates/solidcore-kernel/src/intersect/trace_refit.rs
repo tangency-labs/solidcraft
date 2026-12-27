@@ -135,6 +135,7 @@ use crate::nurbs::crv_fit::shared::{fit_shared_knots_spaced, HeldKnot};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::surface::surface::Surface;
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "intersect::trace_refit::refit_trace";
 
@@ -528,7 +529,7 @@ fn refit_round_spans(
         return Err(refusal);
     };
     // the runs of kept spans, in order
-    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    spans.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut runs: Vec<[f64; 2]> = Vec::new();
     for &(a, b, _) in &spans {
         match runs.last_mut() {

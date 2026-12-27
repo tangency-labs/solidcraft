@@ -7,6 +7,7 @@
 //! the two lines inside the face join the pieces into closed loops. Both lines are one curve
 //! on the surface, so their nodes are made once and shared: the face stays closed across it.
 
+use cad_geom::sort::SliceSort as _;
 use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
 
@@ -162,8 +163,8 @@ pub(crate) fn cut(s: &EvalSurface, loops: &[Loop], d: usize, per: f64, rules: &R
         }
         if b[0] == x0 { left.push((leave, i, false)) } else { right.push((leave, i, false)) }
     }
-    left.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
-    right.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    left.sort_by_erased(|a, b| a.0.y.total_cmp(&b.0.y));
+    right.sort_by_erased(|a, b| a.0.y.total_cmp(&b.0.y));
     if left.len() != right.len() || !left.len().is_multiple_of(2) {
         return None;
     }
@@ -279,7 +280,7 @@ fn cut_position(loops: &[Loop], per: f64) -> Option<f64> {
     if xs.is_empty() {
         return None;
     }
-    xs.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut xs);
     let mut best = (0.0, f64::NEG_INFINITY);
     for (i, x) in xs.iter().enumerate() {
         let Some(next) = xs.get(i + 1).copied().or_else(|| xs.first().map(|f| f + per)) else { continue };

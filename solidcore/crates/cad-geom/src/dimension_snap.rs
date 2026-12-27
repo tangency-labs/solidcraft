@@ -7,6 +7,7 @@
 //! nearest one within a zone ([`snapped`]). They are given for the text's centre, the point the
 //! drag moves, so the line stands where the snap says once the text is there.
 
+use crate::sort::SliceSort as _;
 use cad_values::{Seg2, Vec2};
 
 use crate::vec_geom::Vec2Geom;
@@ -259,7 +260,7 @@ pub fn across_snaps(
         });
     }
     let mut near: Vec<f64> = beside.iter().copied().filter(|x| x.is_finite()).collect();
-    near.sort_by(|x, y| (x - own).abs().total_cmp(&(y - own).abs()));
+    near.sort_by_erased(|x, y| (x - own).abs().total_cmp(&(y - own).abs()));
     near.truncate(MAX_NEIGHBOURS);
     if usable(distances.spacing) {
         for &line in &near {
@@ -272,7 +273,7 @@ pub fn across_snaps(
             }
         }
     }
-    near.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut near);
     near.dedup_by(|x, y| (*x - *y).abs() <= SAME_MM);
     for pair in near.windows(2) {
         let &[low, high] = pair else { continue };
@@ -286,14 +287,14 @@ pub fn across_snaps(
     // One per place, the first kind kept, and none where a line beside it already stands: any line
     // beside it, not only the nearest ones the snaps came from.
     let mut taken: Vec<f64> = beside.iter().copied().filter(|x| x.is_finite()).collect();
-    taken.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut taken);
     let stands_at = |at: f64| {
         taken
             .get(taken.partition_point(|&line| line < at - SAME_MM))
             .is_some_and(|&line| line <= at + SAME_MM)
     };
     out.retain(|s| s.at.is_finite() && !stands_at(s.at));
-    out.sort_by(|x, y| x.at.total_cmp(&y.at).then(x.kind.cmp(&y.kind)));
+    out.sort_by_erased(|x, y| x.at.total_cmp(&y.at).then(x.kind.cmp(&y.kind)));
     out.dedup_by(|later, kept| (later.at - kept.at).abs() <= SAME_MM);
     out
 }

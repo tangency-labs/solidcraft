@@ -12,6 +12,7 @@
 //! Built for the offset family ([`Made::Offset`], [`Made::Local`]) and usable as it is for any
 //! call that edits one body in place ([`Made::Plain`]).
 
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
@@ -32,7 +33,7 @@ impl Operand {
     fn joined(&self, other: &Self) -> Self {
         let mut v = self.0.clone();
         v.extend(&other.0);
-        v.sort_unstable();
+        v.sort_erased();
         v.dedup();
         Operand(v)
     }

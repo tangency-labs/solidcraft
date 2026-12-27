@@ -136,6 +136,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::plane::Coincidence;
 use crate::surface::surface::p7::SpGlobalSolver;
 use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use cad_geom::sort::SliceSort as _;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -3455,7 +3456,7 @@ impl Surface {
         // the combining below wants the solutions in curve parameter order (one gap,
         // no range and no crossing added is the solver's own order, kept as it was)
         if gaps.len() != 1 || !sols.is_empty() || added {
-            found.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+            found.sort_by_erased(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
         }
         sols.reset();
         for sol in &found {

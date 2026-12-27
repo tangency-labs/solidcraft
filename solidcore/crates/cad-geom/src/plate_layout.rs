@@ -17,6 +17,7 @@
 //! References: I. Kåsa, "A circle fitting procedure and its error analysis", IEEE Trans. Instrum.
 //! Meas. 25(1), 1976 (the least-squares circle of [`circle_fit`]).
 
+use crate::sort::SliceSort as _;
 use std::f64::consts::TAU;
 
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
@@ -281,7 +282,7 @@ pub(crate) fn line_crossings(seg: &Seg2, origin: Vec2, normal: Vec2) -> Vec<f64>
     };
     let len = seg_length(seg);
     ts.retain(|&t| t * len > EPS && (1.0 - t) * len > EPS);
-    ts.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut ts);
     ts
 }
 
@@ -289,7 +290,7 @@ pub(crate) fn line_crossings(seg: &Seg2, origin: Vec2, normal: Vec2) -> Vec<f64>
 /// shorter (by [`seg_length`]).
 #[must_use]
 pub(crate) fn seg_cuts(seg: &Seg2, mut ts: Vec<f64>) -> Vec<(f64, f64)> {
-    ts.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut ts);
     let len = seg_length(seg);
     let starts = std::iter::once(0.0).chain(ts.iter().copied());
     let ends = ts.iter().copied().chain(std::iter::once(1.0));
@@ -510,7 +511,7 @@ fn rays(arms: &[Arm]) -> Vec<Ray> {
                 .chain(a.strip.start.is_none().then(|| ray(-a.strip.dir, a)))
         })
         .collect();
-    rays.sort_by(|a, b| a.angle.total_cmp(&b.angle));
+    rays.sort_by_erased(|a, b| a.angle.total_cmp(&b.angle));
     rays
 }
 

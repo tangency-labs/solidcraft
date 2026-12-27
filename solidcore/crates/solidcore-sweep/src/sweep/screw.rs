@@ -1812,7 +1812,7 @@ fn sweep_meeting_turns(
     if radius.iter().any(|&r| r > 0.0) && (0.5 * TAU - frac).abs() * reach > tol_b {
         breaks.push(0.5 * TAU);
     }
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut breaks);
     breaks.dedup_by(|later, kept| (*later - *kept).abs() <= eps);
     let h = span_width(m.pitch.abs() / TAU, tolerance)?;
     let mut intervals: Vec<(f64, f64, Stations)> = Vec::new();
@@ -1944,7 +1944,7 @@ fn sweep_pieces(
         half += 0.5 * TAU;
     }
     breaks.push(total);
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut breaks);
     let rise = m.pitch.abs() / TAU;
     let h = span_width(rise, tolerance)?;
     let mut pieces = Vec::new();

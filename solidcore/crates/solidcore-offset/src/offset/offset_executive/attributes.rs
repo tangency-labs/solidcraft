@@ -24,6 +24,7 @@
 //! standalone attribute without users survives in the result's store too. No
 //! recursion.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::BTreeMap;
 
 use super::p2::OffsetNotifications;
@@ -109,7 +110,7 @@ pub(crate) fn write_back_attributes(
     let names: BTreeMap<ObjectKey, ObjectKey> = live_entities(result)
         .into_iter()
         .map(|e| (key_of(e).key, loopuse::notify_ref(e).key))
-        .collect();
+        .collect_btree_map();
     let mut own = store.clone();
     own.retain_rekeyed(&|key| names.get(&key).copied())?;
     // a merge's `SM_AI_SURFACEMAP` belongs to the face's surface upstream

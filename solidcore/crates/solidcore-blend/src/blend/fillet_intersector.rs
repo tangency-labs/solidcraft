@@ -119,6 +119,7 @@
 //!   recursion.
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
+use solidcore_kernel::sort::SliceSort as _;
 mod skin_bound;
 pub(crate) use skin_bound::round_within_radius;
 
@@ -3018,7 +3019,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             }
         }
         // (in span order, as the stations are merged)
-        splits.sort_by_key(|(j, ..)| *j);
+        splits.sort_by_key_erased(|(j, ..)| *j);
         solver.reload_surface_offsets()?;
         Ok(SkinCheck {
             splits,

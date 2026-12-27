@@ -126,6 +126,7 @@ use crate::topology::{
     VertexId, VertexuseId,
 };
 use crate::EntityRef;
+use cad_geom::sort::CollectBTree as _;
 
 const OP: &str = "heal::heal_data::p2";
 const OP_EDGE: &str = "heal::heal_data::p2::EdgeProps::set_props";
@@ -3702,7 +3703,7 @@ impl<O: LoopObject> HealData<O> {
     /// tests and goldens). A raise is taken only then ([`HealData::gap_holding_body_tolerance`]).
     fn targets_whole_body(&self, b: &Brep) -> bool {
         fn covers<T: Ord>(body: &[T], targets: &[T]) -> bool {
-            let targets: std::collections::BTreeSet<&T> = targets.iter().collect();
+            let targets: std::collections::BTreeSet<&T> = targets.iter().collect_btree_set();
             body.iter().all(|x| targets.contains(x))
         }
         covers(b.vertex_list(), &self.tgt_vertices)

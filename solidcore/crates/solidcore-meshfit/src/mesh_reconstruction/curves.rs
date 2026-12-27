@@ -107,7 +107,7 @@ pub(super) fn hints(mesh: &TriMesh, axis: Vec3, tolerance: f64, epsilon: f64) ->
             levels.push(h.iter().sum::<f64>() / 3.);
         }
     }
-    levels.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut levels);
     levels.dedup_by(|a, b| (*a - *b).abs() <= epsilon * 3.);
     if levels.len() > 64 {
         return Vec::new();

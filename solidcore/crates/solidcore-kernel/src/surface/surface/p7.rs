@@ -1595,7 +1595,7 @@ impl Surface {
             }
             points.extend(knots.iter().copied());
             points.retain(|x| x.is_finite());
-            points.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut points);
             points.dedup();
             for pair in points.windows(2) {
                 let [a, b] = [pair.first().copied(), pair.get(1).copied()];

@@ -1035,7 +1035,7 @@ fn pieces(
         .copied()
         .filter(|&u| u > lo && u < hi && !holds(u))
         .collect();
-    missing.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut missing);
     missing.dedup();
     let refined = if missing.is_empty() {
         c.clone()

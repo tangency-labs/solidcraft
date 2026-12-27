@@ -9,6 +9,7 @@ use super::{
     orient, Result,
 };
 use crate::error::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeSet;
 
 /// Compare directions without changing the original corner attributes. Scaling
@@ -289,7 +290,7 @@ fn prepare(
                 continue;
             }
             let mut face = [a, b, c];
-            face.sort_unstable();
+            face.sort_erased();
             faces.push((face, i));
         }
         sort_records(&mut faces, cancel)?;

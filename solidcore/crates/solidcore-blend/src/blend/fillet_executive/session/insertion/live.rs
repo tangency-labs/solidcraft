@@ -71,7 +71,11 @@ pub(super) struct LiveGeometryInsertion<'a> {
     pub(super) target_serial: u64,
     /// A surface/surface fillet's second base B-rep, its identity and its own
     /// intersector (lent to the second rails' merges by `with_rail_base`).
-    pub(super) second_base: Option<(&'a mut Brep, u64, &'a mut TopologyIntersector<OperandObject>)>,
+    pub(super) second_base: Option<(
+        &'a mut Brep,
+        u64,
+        &'a mut TopologyIntersector<OperandObject>,
+    )>,
     /// The body the current merge's base face is recorded as in error notes.
     pub(super) base_label: FilletBody,
 }
@@ -502,9 +506,11 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
             }
             // `RegisterExistingSSI(pBaseFace->GetSurface(), pFilletSurface, ..)` with a
             // surface no face owns: stored, never matched by a face loop's query.
-            Some(InsertionSurface::Owned(g)) => {
-                self.register_bound_handle(target, face, Some(handle::pack_owned_fillet_surface(*g)))
-            }
+            Some(InsertionSurface::Owned(g)) => self.register_bound_handle(
+                target,
+                face,
+                Some(handle::pack_owned_fillet_surface(*g)),
+            ),
             None => self.register_bound_intersection(target, face, None),
         }
     }

@@ -123,6 +123,7 @@
 //!   not withhold it.
 //! - **Recursion.** None.
 
+use cad_geom::sort::SliceSort as _;
 use std::borrow::Cow;
 
 use crate::blend::fillet_section::certificate::{
@@ -4059,7 +4060,7 @@ fn native_edge_on_iso(
             .copied()
             .filter(|t| *t > domain.min() && *t < domain.max()),
     );
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     if cuts.len() > 4096 {
         return Ok(false);
@@ -4543,7 +4544,7 @@ impl<O: ClassObject> SeamProofs<O> {
             .filter(|(seen, _)| *seen == run)
             .map(|(_, held)| (held.min(), held.max()))
             .collect();
-        held.sort_by(|x, y| x.0.total_cmp(&y.0));
+        held.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
         let mut gaps = Vec::new();
         let mut from = a;
         for (c, d) in held {

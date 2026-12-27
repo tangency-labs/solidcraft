@@ -16,6 +16,7 @@ use crate::topology::edgeuse::p3::fit_tolerance;
 use crate::topology::edgeuse::p3::raised_trim_bound;
 use crate::topology::edgeuse::p3::structured_trim_deviation_bound;
 use crate::topology::edgeuse::p3::trim_deviation_bound;
+use solidcore_kernel::sort::CollectBTree as _;
 
 /// #20373: a settle round's bound of a stitched round profile's circle trim is the
 /// structured bound, taken at once ([`structured_trim_deviation_bound`]), not the
@@ -217,7 +218,7 @@ fn fit_tolerance_memoizes_uncached_gaps_including_defined_spline_faces() {
     let distinct_faces: std::collections::BTreeSet<_> = eus
         .iter()
         .filter_map(|&eu| eu1::face(&b, eu).unwrap())
-        .collect();
+        .collect_btree_set();
     let expected_faces = u64::try_from(distinct_faces.len()).unwrap();
     assert!(expected_faces >= 2, "edge should bound two faces");
 

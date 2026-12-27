@@ -37,6 +37,7 @@ use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, MAX_DEGREE};
 use solidcore::nurbs::math::{MatrixType, RealMatrix};
 use solidcore::query::continuity;
+use solidcore::sort::SliceSort as _;
 use solidcore::{Point3, SolidError, Vec3};
 use solidcore_record::brep::{check_curve, check_interval, Budget, Curve, Invalid, Natural};
 
@@ -1525,7 +1526,7 @@ pub fn stretch_cvs(
         .iter()
         .map(|&i| canonical(i))
         .collect::<Result<_>>()?;
-    picked.sort_unstable();
+    picked.sort_erased();
     picked.dedup();
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let given: Vec<Point3> = points.iter().map(|p| v(*p)).collect();

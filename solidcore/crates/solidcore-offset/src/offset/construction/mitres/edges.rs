@@ -36,6 +36,7 @@
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
 //!   in refinement and branch loops.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::BTreeSet;
 
 use solidcore_kernel::curve::curve::p1::GlobalPointSolveOptions;
@@ -767,7 +768,7 @@ pub fn sharp_mitre_curves(
             }
         }));
     }
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    scored.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     Ok(scored.into_iter().map(|(_, c, ivl)| (c, ivl)).collect())
 }
 

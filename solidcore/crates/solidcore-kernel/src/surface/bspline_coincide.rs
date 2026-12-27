@@ -1705,8 +1705,8 @@ fn certify_directed_proximity(
 ) -> Option<f64> {
     let mut b_u_knots = collect_piece_breaks(&b.pieces, true);
     let mut b_v_knots = collect_piece_breaks(&b.pieces, false);
-    b_u_knots.sort_by(f64::total_cmp);
-    b_v_knots.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut b_u_knots);
+    cad_geom::sort::f64_total(&mut b_v_knots);
 
     let b_u_eps = knot_merge_eps(b.domain[0], b.domain[1]);
     let b_v_eps = knot_merge_eps(b.domain[2], b.domain[3]);
@@ -2389,7 +2389,7 @@ fn collect_piece_breaks(pieces: &[BezCell], is_u: bool) -> Vec<f64> {
             out.push(p.v1);
         }
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup();
     out
 }
@@ -3572,7 +3572,7 @@ impl AxisExtraction {
             .copied()
             .filter(|&t| t >= start && t <= end)
             .collect();
-        values.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut values);
         values.dedup();
         let mut insertions = Vec::new();
         for t in values {
@@ -3734,7 +3734,7 @@ fn build_common_grid_checked(
             }
         }
     }
-    raw.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut raw);
     let mut merged: Vec<f64> = Vec::new();
     for x in raw {
         match merged.last_mut() {

@@ -80,6 +80,7 @@ use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::face::{p2 as face2, p3 as face3, p4 as face4};
 use crate::topology::{Brep, FaceId};
+use cad_geom::sort::SliceSort as _;
 
 const OP_PLANE: &str = "topology::brep::planar_section::create_plane_from_bbox";
 const OP_SECTION: &str = "topology::brep::planar_section::create_planar_section_curves";
@@ -423,7 +424,7 @@ pub fn create_planar_section_curves(
     // whole-body section linear in the number of faces
     let subset: Option<Vec<FaceId>> = opts.subset_faces.as_ref().map(|selected| {
         let mut sorted = selected.clone();
-        sorted.sort_unstable();
+        cad_geom::sort::SliceSort::sort_erased(sorted.as_mut_slice());
         sorted.dedup();
         sorted
     });
@@ -799,7 +800,7 @@ fn distinct_pieces(k: &Kernel, pieces: Vec<Curve>, tol: f64) -> Result<Vec<Curve
     for (i, piece) in pieces.iter().enumerate() {
         longest_first.push((piece.length(k, &piece.natural_interval(), tol)?, i));
     }
-    longest_first.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    longest_first.sort_by_erased(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut kept: Vec<usize> = Vec::new();
     for (_, i) in longest_first {
         let Some(piece) = pieces.get(i) else {

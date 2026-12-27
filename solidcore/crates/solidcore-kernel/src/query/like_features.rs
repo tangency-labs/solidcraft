@@ -298,7 +298,7 @@ fn round_feature(
         .iter()
         .filter_map(|i| walls.get(*i).map(|w| w.face))
         .collect();
-    faces.sort_unstable();
+    cad_geom::sort::usize_ord(&mut faces);
     faces.dedup();
     Some(RoundFeature {
         faces,

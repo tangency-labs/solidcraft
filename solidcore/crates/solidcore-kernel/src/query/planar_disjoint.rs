@@ -804,7 +804,7 @@ fn check_edges(
                     params.push(t);
                 }
             }
-            params.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut params);
             let merged = dedup_sorted(&params, (eps / len).max(1e-12));
             for pair in merged.windows(2) {
                 let (Some(&t0), Some(&t1)) = (pair.first(), pair.get(1)) else {
@@ -1181,7 +1181,7 @@ fn scanline_intervals_2d(loops: &[Vec<[f64; 2]>], y: f64) -> Vec<(f64, f64)> {
             }
         }
     }
-    xs.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut xs);
     let mut out = Vec::new();
     let mut iter = xs.into_iter();
     while let (Some(x0), Some(x1)) = (iter.next(), iter.next()) {
@@ -1225,7 +1225,7 @@ fn face_interior_point_3d(k: &Kernel, face: &PlanarFace, eps: f64) -> Result<Opt
             }
         }
     }
-    ys.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut ys);
     let ys = dedup_sorted(&ys, eps);
     let mut best: Option<(f64, [f64; 2])> = None;
     for (band_idx, pair) in ys.windows(2).enumerate() {
@@ -1341,7 +1341,7 @@ fn polygons_2d_interiors_overlap(
             }
         }
     }
-    ys.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut ys);
     let ys = dedup_sorted(&ys, eps);
     for (band_idx, pair) in ys.windows(2).enumerate() {
         if band_idx % CANCEL_STRIDE == 0 {
@@ -1405,7 +1405,7 @@ fn clip_line_to_face_2d(
     if params.len() < 2 {
         return Some(Vec::new());
     }
-    params.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut params);
     let params = dedup_sorted(&params, eps);
 
     let mut out = Vec::new();

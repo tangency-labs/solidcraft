@@ -173,6 +173,7 @@ use crate::topology::edgeuse::p1::{self as eu1, primary_edgeuse};
 use crate::topology::{
     edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, Vertex, VertexId, Vertexuse, VertexuseId,
 };
+use solidcore_kernel::sort::SliceSort as _;
 
 use super::p1::{
     clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, EndRibKnee, FilStatus,
@@ -1814,7 +1815,7 @@ impl FilletBrep {
                         // The status is ignored upstream (no `SER`). Each geometry's
                         // `GetFilletSolver()` is resolved here for the adjusting path.
                         let solver_of = |g: FilletGeomId| -> Result<Option<&FilletSolver>> {
-                            self.geom(g)?.fillet_solver().map(|sid| resolve(sid)).transpose()
+                            self.geom(g)?.fillet_solver().map(resolve).transpose()
                         };
                         let solvers = [solver_of(g1)?, solver_of(g2)?];
                         // fork 9b7cd48 passes this on (SER)
@@ -4662,7 +4663,7 @@ fn snap_rail_end_to_knot(
             }
         })
         .collect();
-    inward.sort_by(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
+    inward.sort_by_erased(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
     inward.dedup();
     if inward.is_empty() {
         return Ok(param);

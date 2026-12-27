@@ -1,6 +1,7 @@
 //! Coordinate stencils used by an editable Catmull–Clark cage.
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::math::det;
+use solidcore_kernel::sort::{btree_set_from, CollectBTree as _, SliceSort as _};
 use solidcore_kernel::Vec3;
 use std::collections::BTreeSet;
 
@@ -98,7 +99,7 @@ fn validate_step_incidence(
     let mut forward = vec![None; edges.len()];
     let mut unique_faces = BTreeSet::new();
     for (face_id, face) in faces.iter().enumerate() {
-        let distinct: BTreeSet<_> = face.iter().copied().collect();
+        let distinct: BTreeSet<_> = face.iter().copied().collect_btree_set();
         if distinct.len() != face.len()
             || distinct.iter().any(|&id| id >= count)
             || !unique_faces.insert(distinct)
@@ -155,7 +156,7 @@ fn validate_step_incidence(
             .iter()
             .filter_map(|&id| edges.get(id))
             .flat_map(|edge| edge.faces.into_iter().flatten())
-            .collect();
+            .collect_btree_set();
         if fan.is_empty() || fan.len() > 64 {
             return Err(bad("invalid subdivision vertex fan"));
         }
@@ -290,7 +291,7 @@ pub fn step_points(
         } else {
             return Err(bad("nonmanifold subdivision boundary"));
         };
-        creases.sort_by(|a, b| b.0.total_cmp(&a.0));
+        creases.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
         let corner = *corners
             .get(vertex)
             .ok_or_else(|| bad("invalid corner sharpness"))?;
@@ -515,7 +516,7 @@ pub fn regular_net(
     let (f1, b1, c1) = across(b, c)?;
     let (f2, c2, d2) = across(c, d)?;
     let (f3, d3, a3) = across(d, a)?;
-    let beside = BTreeSet::from([f0, f1, f2, f3]);
+    let beside = btree_set_from([f0, f1, f2, f3]);
     if beside.len() != 4 {
         return None;
     }

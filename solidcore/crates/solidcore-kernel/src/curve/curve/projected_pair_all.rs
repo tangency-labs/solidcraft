@@ -26,6 +26,7 @@ use crate::geom::solution_array::{
 };
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "curve::curve::projected_pair_all";
 
@@ -339,7 +340,7 @@ pub(super) fn accumulate<O: SolutionObject>(
         .map(|candidate| candidate.lower)
         .fold(0.0_f64, f64::max);
     let exclusion_cutoff = (Ivl::from(best_lower) - Ivl::from(tolerance)).lo;
-    retained.sort_by(|a, b| b.reported.total_cmp(&a.reported));
+    retained.sort_by_erased(|a, b| b.reported.total_cmp(&a.reported));
     let mut accumulation = AllSolutions {
         base: GlobalSolver::new(),
         curves: query.curves,

@@ -4,6 +4,7 @@
 
 use crate::Refused;
 use crate::interval::{Interval, norm3_upper, round_up};
+use crate::sort::SliceSort as _;
 use crate::vector;
 use cad_values::Vec2;
 
@@ -1257,7 +1258,7 @@ pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f6
         (1usize, ext[1], [0.0, 1.0, 0.0]),
         (2usize, ext[2], [0.0, 0.0, 1.0]),
     ];
-    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    axes.sort_by_erased(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let r0 = axes[0].2;
     let mut r1 = axes[1].2;
     let mut r2 = axes[2].2;

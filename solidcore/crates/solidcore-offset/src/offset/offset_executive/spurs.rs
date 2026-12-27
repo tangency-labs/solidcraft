@@ -41,6 +41,7 @@ use crate::topology::face::p2 as face;
 use crate::topology::face::p3::uv_loop_orientation;
 use crate::topology::topology;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "offset::offset_executive::spurs";
 
@@ -532,7 +533,7 @@ fn plan(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Vec<Span>>>> {
     if cuts.is_empty() {
         return Ok(None);
     }
-    cuts.sort_by(|x, y| x.1.total_cmp(&y.1));
+    cuts.sort_by_erased(|x, y| x.1.total_cmp(&y.1));
     let mut spans = Vec::new();
     for &source in &uses {
         let e = required(eu::edge(b, source)?, EDGE_MISSING, f)?;
@@ -814,7 +815,7 @@ pub(super) fn repair(
                 }
             }
             exec.replace_face_relations(f, &made_faces)?;
-            pairs.sort_unstable();
+            pairs.sort_erased();
             pairs.dedup();
             for (source, target) in pairs {
                 topology::notify(

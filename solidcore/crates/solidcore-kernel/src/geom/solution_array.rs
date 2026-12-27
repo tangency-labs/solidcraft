@@ -121,6 +121,7 @@ use crate::geom::object;
 use crate::geom::tree::NodeId;
 use crate::limits::try_reserve_total;
 use crate::math::{max3, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use cad_geom::sort::SliceSort as _;
 
 /// `SM_SA_MAX_TREES`: most objects (and tree nodes) a solution refers to.
 pub const MAX_TREES: usize = 5;
@@ -260,7 +261,7 @@ impl SideRecord {
         if spans.is_empty() {
             return Self::Undecided(vec![[f64::NEG_INFINITY, f64::INFINITY]]);
         }
-        spans.sort_by(|[a, _], [b, _]| a.total_cmp(b));
+        spans.sort_by_erased(|[a, _], [b, _]| a.total_cmp(b));
         let mut merged: Vec<[f64; 2]> = Vec::new();
         for [lo, hi] in spans {
             match merged.last_mut() {

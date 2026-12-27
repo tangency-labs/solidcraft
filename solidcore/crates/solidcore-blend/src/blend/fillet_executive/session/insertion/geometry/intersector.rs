@@ -202,7 +202,12 @@ impl ti::IntersectorBrep<OperandObject> for InsertionGeometry<'_> {
             brep::p1::update_vertex_edge_intervals(k, b, env, id)
         })
     }
-    fn set_vertex_point(&mut self, _k: &Kernel, object: OperandObject, point: Point3) -> Result<()> {
+    fn set_vertex_point(
+        &mut self,
+        _k: &Kernel,
+        object: OperandObject,
+        point: Point3,
+    ) -> Result<()> {
         let (role, id) = vid(object)?;
         self.with_edit(role, |b, env| {
             vertex::set_point(
@@ -313,7 +318,10 @@ impl ti::IntersectorBrep<OperandObject> for InsertionGeometry<'_> {
             .map(|e| Self::handle(r, EntityRef::Edge(e)))
             .collect())
     }
-    fn edge_primary_edgeuse_orientation(&self, object: OperandObject) -> Result<Option<OrientType>> {
+    fn edge_primary_edgeuse_orientation(
+        &self,
+        object: OperandObject,
+    ) -> Result<Option<OrientType>> {
         let (r, e) = eid(object)?;
         let b = self.body(r);
         edgeuse::p1::primary_edgeuse(b, e)?

@@ -1388,7 +1388,8 @@ mod tests {
                             context,
                         },
                     )?;
-                let foreign = handle::pack_topology(InsertionBody::Pseudo, EntityRef::Vertex(vertex));
+                let foreign =
+                    handle::pack_topology(InsertionBody::Pseudo, EntityRef::Vertex(vertex));
                 let own = handle::pack_topology(InsertionBody::Target, EntityRef::Vertex(vertex));
                 let rejected = crate::topology::proto_topology::p3::BrepGlue::glue_vertices(
                     &mut view,
@@ -1429,7 +1430,9 @@ mod tests {
         let binding = curves.binding_at(store_id, slot).unwrap();
         assert_eq!(curves.checked(binding).unwrap().owner(), owner);
         assert!(InsertionCurves::default().get(binding).is_none());
-        assert!(InsertionCurves::default().get_slot(store_id, slot).is_none());
+        assert!(InsertionCurves::default()
+            .get_slot(store_id, slot)
+            .is_none());
         assert!(records.contains_key(&caller.key));
         assert!(events
             .lock()

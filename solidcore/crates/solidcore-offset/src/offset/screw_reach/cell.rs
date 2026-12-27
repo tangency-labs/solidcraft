@@ -11,12 +11,13 @@ use super::{bad, Result};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::topology::edgeuse::p1 as uses;
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
+use solidcore_kernel::sort::{btree_set_from, CollectBTree as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A candidate disk boundary in its material region's traversal order.
 /// It does not assert anything about the geometry of the member faces.
 pub(super) fn disk_boundary(body: &Brep, faces: &[FaceId]) -> Result<Vec<EdgeuseId>> {
-    let members: BTreeSet<_> = faces.iter().copied().collect();
+    let members: BTreeSet<_> = faces.iter().copied().collect_btree_set();
     if members.is_empty() || members.len() != faces.len() {
         return Err(bad("thread support group is empty or repeats a face"));
     }
@@ -75,7 +76,7 @@ pub(super) fn disk_boundary(body: &Brep, faces: &[FaceId]) -> Result<Vec<Edgeuse
     let first_face = *faces
         .first()
         .ok_or_else(|| bad("thread support group is empty"))?;
-    let mut reached = BTreeSet::from([first_face]);
+    let mut reached = btree_set_from([first_face]);
     let mut pending = vec![first_face];
     while let Some(face) = pending.pop() {
         if let Some(neighbors) = adjacency.get(&face) {
@@ -213,7 +214,7 @@ pub(super) fn four_chains(
     let [a, b, c, d] = runs.as_slice() else {
         return Err(bad("thread family does not have four boundary chains"));
     };
-    if [*a, *b, *c, *d].into_iter().collect::<BTreeSet<_>>() != BTreeSet::from([0, 1, 2, 3])
+    if [*a, *b, *c, *d].into_iter().collect_btree_set() != btree_set_from([0, 1, 2, 3])
         || (*a < 2) == (*b < 2)
         || (*b < 2) == (*c < 2)
         || (*c < 2) == (*d < 2)

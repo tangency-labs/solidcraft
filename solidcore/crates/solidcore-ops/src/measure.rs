@@ -38,6 +38,7 @@ use solidcore::query::face_normal_angle::{
     normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
 };
 use solidcore::query::farthest_point::farthest_point;
+use solidcore::sort::SliceSort as _;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
@@ -1732,7 +1733,7 @@ impl Body {
             })
             .collect::<Result<Vec<_>>>()?;
         // ties (one point, one distance) in the record's face order
-        hits.sort_by(|p, q| p.distance.total_cmp(&q.distance).then(p.face.cmp(&q.face)));
+        hits.sort_by_erased(|p, q| p.distance.total_cmp(&q.distance).then(p.face.cmp(&q.face)));
         Ok(hits)
     }
 
@@ -2737,7 +2738,7 @@ impl Body {
                     }
                 }
             }
-            cuts.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut cuts);
             Ok(Ok(cuts))
         })?
     }

@@ -24,6 +24,7 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::{p3, p5, sheet};
 use crate::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
 use crate::topology::{edge, vertex, Brep, FaceId};
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
@@ -522,7 +523,7 @@ impl Closure {
                 rims.push(e);
             }
         }
-        rim_vertices.sort_unstable();
+        rim_vertices.sort_erased();
         rim_vertices.dedup();
         p5::remove_topological_joins(k, base, &rims, &rim_vertices)?;
         let remaining = supports

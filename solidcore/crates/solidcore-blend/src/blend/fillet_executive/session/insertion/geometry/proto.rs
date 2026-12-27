@@ -1,6 +1,6 @@
 //! The existing proto-topology algorithms over actual insertion bodies.
 
-use super::{ClassGeometry, Curve, EntityRef, OperandObject, InsertionGeometry, Point3, Result};
+use super::{ClassGeometry, Curve, EntityRef, InsertionGeometry, OperandObject, Point3, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::intersect::curve_class::CurveClassification;

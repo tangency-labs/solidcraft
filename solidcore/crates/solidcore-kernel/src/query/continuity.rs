@@ -57,6 +57,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::{Brep, EdgeId, FaceId, FaceuseId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "query::continuity";
 
@@ -918,7 +919,7 @@ pub fn seam_normal_angle_within(
 /// a curve, a face without a surface or a face use; those of [`seam_normal_angle`].
 pub fn edge_seam_normal_angle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
     let mut fs = crate::topology::edge::faces(b, e, None)?;
-    fs.sort();
+    fs.sort_erased();
     fs.dedup();
     let &[fa, fb] = fs.as_slice() else {
         return Err(SolidError::invalid_input(

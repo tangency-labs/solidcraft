@@ -110,6 +110,7 @@ use crate::query::continuity::SEAM_PARTS;
 use crate::query::curve_surface_gap::{correspondence, piece_bound as gap_piece, NetSurface};
 use crate::surface::surface::Surface;
 use crate::topology::{Brep, EdgeId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "query::seam_bound";
 
@@ -837,7 +838,7 @@ fn apex_cones(
         .filter(|x| *x > along.lo && *x < along.hi)
         .collect();
     lines.extend(ls);
-    lines.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut lines);
     lines.dedup();
     let parts = cut(along, &lines);
     let mut eta = round_up(2.0 * w_off).max(round_up(width * 1.0e-6));
@@ -1191,7 +1192,7 @@ fn stations(interval: Extent1d) -> Vec<f64> {
             ts.push(interval.evaluate(s));
         }
     }
-    ts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut ts);
     ts.dedup();
     ts
 }
@@ -1428,7 +1429,7 @@ pub fn edge_seam_angle_enclosure(
     below: f64,
 ) -> Result<Option<SeamAngleEnclosure>> {
     let mut fs = crate::topology::edge::faces(b, e, None)?;
-    fs.sort();
+    fs.sort_erased();
     fs.dedup();
     let &[fa, fb] = fs.as_slice() else {
         return Err(SolidError::invalid_input(

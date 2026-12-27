@@ -15,6 +15,7 @@ use crate::threads::num::py_round;
 use crate::threads::oracle::{fill_catalogue_row, Cell, Row, CATALOGUE_TAP_DRILL_COLUMNS};
 use crate::threads::types::Side;
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation a failure of this module names.
 const OP: &str = "threads::metric::oracle";
@@ -139,7 +140,7 @@ pub const LARGE_COLLECTED_OVER_100: [(u32, u32); 11] = [
 pub const SMALL_ADDED_FROM_ISO_261: [(u32, u32); 2] = [(2600, 150), (3800, 150)];
 
 fn sorted(mut v: Vec<Thread>) -> Vec<Thread> {
-    v.sort_by_key(|t| (t.diameter, t.pitch));
+    v.sort_by_key_erased(|t| (t.diameter, t.pitch));
     v
 }
 
@@ -345,7 +346,7 @@ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
     let mut rows = Vec::new();
     for (item, series) in CATALOGUE_ITEMS {
         let mut threads: Vec<Thread> = series.iter().flat_map(|s| s.threads()).collect();
-        threads.sort_by(|a, b| a.diameter.cmp(&b.diameter).then(b.pitch.cmp(&a.pitch)));
+        threads.sort_by_erased(|a, b| a.diameter.cmp(&b.diameter).then(b.pitch.cmp(&a.pitch)));
         for t in threads {
             let (d, p) = (t.diameter(), t.pitch());
             let mj = t.profile() == Profile::Mj;

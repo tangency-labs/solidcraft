@@ -350,7 +350,11 @@ mod tests {
         );
         view.intermediate.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(line_owned_by(named));
         assert_eq!(
-            curve_edge(&view, handle::pack_uv_curve(InsertionBody::Intermediate, eu)).unwrap(),
+            curve_edge(
+                &view,
+                handle::pack_uv_curve(InsertionBody::Intermediate, eu)
+            )
+            .unwrap(),
             Some(handle::pack_topology(
                 InsertionBody::Intermediate,
                 EntityRef::Edge(view.intermediate.edgeuse(eu).unwrap().edge.unwrap()),
@@ -371,7 +375,8 @@ mod tests {
         assert_eq!(curve_edge(&view, edge_curve).unwrap(), None);
         // A curve link no insertion object holds, and an edge no insertion body
         // holds, are broken handles, not missing ports.
-        let error = curve_edge(&view, handle::pack_insertion_curve(store_id, lost.slot())).unwrap_err();
+        let error =
+            curve_edge(&view, handle::pack_insertion_curve(store_id, lost.slot())).unwrap_err();
         assert!(!error.is_unported());
         let foreign_edge = ObjectRef {
             type_code: edge_ref.type_code,

@@ -15,6 +15,7 @@ use super::{Curve, Curve2, CurveEval, Surface, SurfaceEval};
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::knots::joints;
+use cad_geom::sort::SliceSort as _;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_8, TAU};
 
 /// Most Hermite pieces of a folded pcurve.
@@ -214,7 +215,7 @@ pub fn folded_pcurve(
         let i = ts.partition_point(|t| *t <= k).saturating_sub(1);
         breaks.push((k, angle_near(k, *angles.get(i)?)?));
     }
-    breaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    breaks.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     breaks.push((t1, *angles.last()?));
     let size = points.iter().fold(1.0f64, |m, h| {
         [h[0], h[1], h[2]]

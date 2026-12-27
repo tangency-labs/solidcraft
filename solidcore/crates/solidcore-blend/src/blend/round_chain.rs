@@ -9,6 +9,7 @@
 //! (their cross sections meet there). Across an edge along a round, a round of the same radius
 //! is a face it rolls on (a round on a round): a support.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
@@ -183,7 +184,7 @@ pub fn round_chain(
     let Some(radius) = radius else {
         return Ok(Err(NotARound::NoPicks));
     };
-    let mut chain: BTreeSet<FaceId> = picks.iter().copied().collect();
+    let mut chain: BTreeSet<FaceId> = picks.iter().copied().collect_btree_set();
     let mut supports = BTreeSet::new();
     let mut visit: Vec<FaceId> = picks.to_vec();
     let mut tangent: HashMap<EdgeId, bool> = HashMap::new();

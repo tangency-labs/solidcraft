@@ -65,6 +65,7 @@ use crate::topology::face::p2::{loops, outer_faceuse};
 use crate::topology::loopuse::loop_edges;
 use crate::topology::{edge, face};
 use crate::{Brep, EdgeId, FaceId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "query::offset_wall::read_wall";
 
@@ -520,7 +521,7 @@ pub fn wall_candidates(
         let e = face_bounding_box(k, b, f, true)?;
         boxes.push((i, e));
     }
-    boxes.sort_by(|p, q| p.1.min.x.total_cmp(&q.1.min.x));
+    boxes.sort_by_erased(|p, q| p.1.min.x.total_cmp(&q.1.min.x));
     let mut out = Vec::new();
     for (n, (i, ei)) in boxes.iter().enumerate() {
         for (j, ej) in boxes.iter().skip(n + 1) {
@@ -536,7 +537,7 @@ pub fn wall_candidates(
             }
         }
     }
-    out.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(out.as_mut_slice());
     Ok(out)
 }
 

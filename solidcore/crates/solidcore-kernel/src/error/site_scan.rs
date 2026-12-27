@@ -34,6 +34,7 @@
 //! [`Builder::Shared`] helper of the files that call it.
 
 use super::bare_scan::{crate_library_files, is_ident, library_code, match_close};
+use cad_geom::sort::SliceSort as _;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -793,7 +794,7 @@ fn forwards_to(scan: &Scan, defs: &[Def], occ: &Occurrence) -> Option<(usize, Op
     let mut enclosing: Vec<usize> = (0..defs.len())
         .filter(|&d| defs[d].body.contains(&occ.at))
         .collect();
-    enclosing.sort_by_key(|&d| std::cmp::Reverse(defs[d].body.start));
+    enclosing.sort_by_key_erased(|&d| std::cmp::Reverse(defs[d].body.start));
     match scan.wrappers {
         // the innermost enclosing definition that has the phrase as a parameter
         Wrappers::Phrase => enclosing.into_iter().find_map(|d| {
@@ -888,7 +889,7 @@ pub(in crate::error) fn sites_in(scan: &Scan, code: &str, file: &str) -> Vec<Sit
             }),
         }
     }
-    sites.sort_by(|a, b| (a.line, &a.via).cmp(&(b.line, &b.via)));
+    sites.sort_by_erased(|a, b| (a.line, &a.via).cmp(&(b.line, &b.via)));
     sites
 }
 
@@ -930,7 +931,7 @@ fn crate_sources() -> &'static [(String, String)] {
                 out.push((format!("{name}/src/{relative}"), library_code(&text)));
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by_erased(|a, b| a.0.cmp(&b.0));
         out
     })
 }

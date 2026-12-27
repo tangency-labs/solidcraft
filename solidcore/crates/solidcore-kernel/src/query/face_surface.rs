@@ -27,6 +27,7 @@ use crate::surface::surface::{Surface, SurfaceIntersection};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::face;
 use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
+use cad_geom::sort::SliceSort as _;
 
 /// Intersect a face's surface over its UV domain with an independent tool surface
 /// over `tool_domain`, using the face's trimmed cache. Both surfaces' boundary
@@ -133,7 +134,7 @@ pub fn face_line_hits(
             point: o + d * parameter,
         });
     }
-    hits.sort_by(|x, y| x.parameter.total_cmp(&y.parameter));
+    hits.sort_by_erased(|x, y| x.parameter.total_cmp(&y.parameter));
     hits.dedup_by(|later, kept| later.point.distance(kept.point) <= tolerance);
     Ok(hits)
 }

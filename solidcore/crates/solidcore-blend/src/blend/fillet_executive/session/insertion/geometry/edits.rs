@@ -1,6 +1,6 @@
 //! Existing notified topology edits on the provider's actual bodies.
 
-use super::{invalid, EntityRef, OperandObject, InsertionBody, InsertionGeometry, Result};
+use super::{invalid, EntityRef, InsertionBody, InsertionGeometry, OperandObject, Result};
 use crate::topology::proto_topology::p3::BrepGlue;
 use crate::topology::{EdgeId, VertexId};
 use crate::Kernel;
@@ -197,7 +197,8 @@ impl crate::intersect::curve_class::p6::MergeIntervalBrep<OperandObject> for Ins
     fn merge_context_with_curve_identity(
         &mut self,
         object: OperandObject,
-    ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, OperandObject>> {
+    ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, OperandObject>>
+    {
         let (role, target) = Self::topology(object)?;
         if !matches!(
             target,

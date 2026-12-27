@@ -7,6 +7,7 @@
 use crate::basis::{binomial, local_basis, Side};
 use crate::find_span;
 use crate::MAX_SPLINE_DEGREE;
+use cad_geom::sort::SliceSort as _;
 
 /// Most knots a parameter-line knot vector takes.
 pub const MAX_KNOTS: usize = 1 << 14;
@@ -407,7 +408,7 @@ pub fn extract<C>(
         n.checked_ilog2()
             .ok_or_else(|| Error::Invalid("missing parameter-line cuts".into()))? as usize;
     charge(remaining, n.saturating_mul(2 * (1 + log)))?;
-    crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crossings.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     let mut cuts = vec![(0.0, a)];
     let mut axes = [false; 2];
     for (t, d, knot) in crossings {

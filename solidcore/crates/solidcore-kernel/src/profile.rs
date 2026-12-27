@@ -39,6 +39,8 @@
 //! absent.
 
 #[cfg(feature = "profile")]
+use cad_geom::sort::SliceSort as _;
+#[cfg(feature = "profile")]
 pub use enabled::*;
 
 /// Opens a profiler scope named `$name` (a `&'static str`, by convention the module path
@@ -487,7 +489,7 @@ mod enabled {
                     *e = e.saturating_add(*s);
                 }
             }
-            summary.sort_by(|a, b| b.self_ns.cmp(&a.self_ns).then(a.name.cmp(b.name)));
+            summary.sort_by_erased(|a, b| b.self_ns.cmp(&a.self_ns).then(a.name.cmp(b.name)));
             Self { scopes, summary }
         }
 

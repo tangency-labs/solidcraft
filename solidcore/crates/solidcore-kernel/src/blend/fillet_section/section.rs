@@ -57,6 +57,8 @@ use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
 use crate::surface::surface::{Surface, SurfaceKind};
+use cad_geom::sort::CollectBTree as _;
+use cad_geom::sort::SliceSort as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -1780,7 +1782,7 @@ impl GnSectionFsg {
                 pts.push((t, [w0.x, w0.y, w1.x, w1.y, cp]));
             }
             // (std::sort by `<`)
-            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pts.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
             let (Some(&(t_front, _)), Some(&(t_back, _))) = (pts.first(), pts.last()) else {
                 // "the round's stations have no length"
                 return Err(SolidError::blend(
@@ -1829,7 +1831,7 @@ impl GnSectionFsg {
                     }
                 }
             }
-            at.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut at);
             for &aj in &at {
                 if ss.last().is_some_and(|&b| aj - b <= 1.0e-9 * law_scale) {
                     continue;
@@ -1880,7 +1882,7 @@ impl GnSectionFsg {
             ss.extend(c.knots(None)?.0);
         }
         if law_round.is_none() {
-            ss.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut ss);
             let mut unique: Vec<f64> = Vec::new();
             for &s in &ss {
                 if unique.last().is_none_or(|&b| s - b > 1.0e-9 * scale) {
@@ -2667,7 +2669,7 @@ impl GnSectionFsg {
                 if let Some(last) = stations.last() {
                     next.push(*last);
                 }
-                next.sort_by(|a, b| a.s.total_cmp(&b.s));
+                next.sort_by_erased(|a, b| a.s.total_cmp(&b.s));
                 stations = next;
             }
         }
@@ -3418,7 +3420,7 @@ fn sampled_errors_ahead(
                 },
             )
         })
-        .collect()
+        .collect_btree_map()
 }
 
 /// The blend counts a worker's kernel added from `before` (its copy of the caller's, as

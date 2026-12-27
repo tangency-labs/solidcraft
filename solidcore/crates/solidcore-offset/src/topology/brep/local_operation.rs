@@ -66,6 +66,7 @@
 //! lifts to one edge, where it was refused as a seam opened.
 
 use crate::math::det;
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -888,7 +889,7 @@ fn wall_heights(
         }
     }
     let mut heights: Vec<f64> = rims.iter().map(|&(h, _)| h).collect();
-    heights.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut heights);
     heights.dedup();
     let [low, high] = heights.as_slice() else {
         return Ok(None);
@@ -1159,7 +1160,7 @@ fn complete_cylinder_boundary(
     // meet it, but still come one after another, none over another, inside the side.
     let cut = !found.cuts.is_empty();
     let covers = |rim: &mut Vec<(f64, f64)>| {
-        rim.sort_by(|p, q| p.0.total_cmp(&q.0));
+        rim.sort_by_erased(|p, q| p.0.total_cmp(&q.0));
         let mut at: Option<f64> = None;
         for &(from, to) in rim.iter() {
             let joined = if cut {
@@ -2475,7 +2476,7 @@ fn local_operation_on(
         .attributed_entities()
         .into_iter()
         .map(|e| (notifications.original_key_of)(e).key)
-        .collect();
+        .collect_btree_set();
     p2::seed_brep_attributes(
         notifications.attributes,
         b.attribute_store().clone(),

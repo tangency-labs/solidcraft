@@ -26,6 +26,7 @@ use solidcore::query::continuity::{
     CurvatureAt,
 };
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
+use solidcore::sort::SliceSort as _;
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::{edge, Brep, BrepId, EdgeId, FaceId, FaceuseId};
@@ -174,7 +175,7 @@ pub(crate) fn tooth(c: CurvatureAt) -> CombTooth {
 /// two faces (an open boundary, or a periodic face's own seam).
 fn two_faces(b: &Brep, e: EdgeId) -> solidcore::Result<Option<[FaceId; 2]>> {
     let mut fs = edge::faces(b, e, None)?;
-    fs.sort();
+    fs.sort_erased();
     fs.dedup();
     Ok(match fs.as_slice() {
         &[x, y] => Some([x, y]),
@@ -339,7 +340,7 @@ impl Body {
             }
         } else {
             let mut sorted = edges.to_vec();
-            sorted.sort_unstable();
+            sorted.sort_erased();
             sorted.dedup();
             for i in sorted {
                 picked.push((i, order::edge(order, i)?));

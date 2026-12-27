@@ -61,6 +61,7 @@
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
+use solidcore_kernel::sort::{btree_set_from, CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use super::difference;
@@ -483,7 +484,7 @@ fn attempt(
             .flatten()
             .copied()
             .collect();
-        out.sort_unstable();
+        out.sort_erased();
         return Ok(Attempt::Lost(out));
     }
     // The facets as given, over the welded corners: step 7 keeps the way a nested shell was
@@ -686,7 +687,7 @@ fn one_pass(
     });
     // The corners of the fills undone as flat: the pieces round them are kept below, however
     // small, so that the mesh is refused with them rather than closed without them.
-    let uncertain: BTreeSet<u32> = removed_fill.iter().flatten().copied().collect();
+    let uncertain: BTreeSet<u32> = removed_fill.iter().flatten().copied().collect_btree_set();
     // What the last pass left: a later pass sees the same sheets again.
     report.sheets_left_open = sheets.len();
     report.triangles_added += hole_of.len();
@@ -774,13 +775,13 @@ fn merge_crowded_folds(
         .filter_map(|f| tris.get(*f))
         .flatten()
         .copied()
-        .collect();
+        .collect_btree_set();
     let corners: BTreeSet<u32> = tris
         .iter()
         .filter(|t| t.iter().any(|c| hot.contains(c)))
         .flatten()
         .copied()
-        .collect();
+        .collect_btree_set();
     if corners.len() > MOST_FOLD_CORNERS {
         return BTreeMap::new();
     }
@@ -1149,7 +1150,7 @@ fn split_at_corners(
                     }
                 }
             }
-            found.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            found.sort_by_erased(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             found.dedup_by_key(|f| f.1);
             found.into_iter().map(|(_, c)| c).collect()
         };
@@ -1213,7 +1214,7 @@ fn split_at_corners(
 /// of what is left one stays. Returns how many went.
 /// A facet's corners sorted: the key its copies share, whichever way they run.
 fn sorted_tri(mut t: Tri) -> Tri {
-    t.sort_unstable();
+    t.sort_erased();
     t
 }
 
@@ -1242,7 +1243,7 @@ fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
     let mut keep: BTreeMap<Tri, Option<bool>> = count
         .into_iter()
         .map(|(t, (f, b))| (t, (f != b).then_some(f > b)))
-        .collect();
+        .collect_btree_map();
     tris.retain(|t| match keep.get_mut(&sorted(*t)) {
         Some(slot) if *slot == Some(forward(*t)) => {
             *slot = None;
@@ -1275,10 +1276,10 @@ fn fill_holes(
     }
     // A fill that would lay a facet on one the mesh has closes nothing: it doubles a sheet.
     let sorted = |mut t: Tri| {
-        t.sort_unstable();
+        t.sort_erased();
         t
     };
-    let existing: BTreeSet<Tri> = tris.iter().map(|t| sorted(*t)).collect();
+    let existing: BTreeSet<Tri> = tris.iter().map(|t| sorted(*t)).collect_btree_set();
     let mut filled = Vec::new();
     for hole in loops(onward).0 {
         stop()?;
@@ -1901,7 +1902,7 @@ fn shells_sharing_edges(
         if i % 1024 == 0 && cancelled() {
             return Err(RepairError::Cancelled);
         }
-        groups_at_edge.sort_unstable();
+        groups_at_edge.sort_erased();
         let join = match groups_at_edge.as_slice() {
             [a, b, c, d] if a == b && b != c && c == d => continue,
             [a, b, c, d] if a == b && b != c && c != d => (c, d),
@@ -2088,7 +2089,7 @@ fn closed_pieces(points: &[V3], tris: &[Tri]) -> Closed {
     let piece = pieces(tris);
     let measured = measure(points, tris, &piece);
     let sorted = |mut t: Tri| {
-        t.sort_unstable();
+        t.sort_erased();
         t
     };
     // How many facets over each three corners look each way, by the way they run round them
@@ -2146,7 +2147,7 @@ fn lost_to_map(
         return Vec::new();
     }
     let sorted = |mut t: Tri| {
-        t.sort_unstable();
+        t.sort_erased();
         t
     };
     // Whether a facet runs round its sorted corners the way they are sorted.
@@ -2460,11 +2461,11 @@ fn remove_slivers(
                         .flatten()
                         .copied()
                         .filter(|c| *c != from && *c != to)
-                        .collect();
+                        .collect_btree_set();
                     let common: BTreeSet<u32> = neighbours(from)
                         .intersection(&neighbours(to))
                         .copied()
-                        .collect();
+                        .collect_btree_set();
                     if uses.get(&key(from, to)) != Some(&2) || across.len() != 2 || common != across
                     {
                         continue;
@@ -2689,7 +2690,7 @@ fn unfold(
                 continue;
             };
             // The patch grows a ring at a time until its rim is one simple loop.
-            let mut patch: BTreeSet<usize> = BTreeSet::from([seed]);
+            let mut patch: BTreeSet<usize> = btree_set_from([seed]);
             let mut laid = None;
             for _ in 0..MOST_FOLD_RINGS {
                 let ring: Vec<usize> = patch
@@ -2793,7 +2794,7 @@ fn lay_flat(
         return None;
     }
     // The rim: directed edges of the patch whose reverse is not in it.
-    let inside: BTreeSet<(u32, u32)> = members.iter().flat_map(|t| sides(*t)).collect();
+    let inside: BTreeSet<(u32, u32)> = members.iter().flat_map(|t| sides(*t)).collect_btree_set();
     let mut next: BTreeMap<u32, u32> = BTreeMap::new();
     for (a, b) in members.iter().flat_map(|t| sides(*t)) {
         if !inside.contains(&(b, a)) && next.insert(a, b).is_some() {
@@ -2814,7 +2815,7 @@ fn lay_flat(
         return None;
     }
     // Corners inside the patch must be used by nothing else.
-    let on_rim: BTreeSet<u32> = rim.iter().copied().collect();
+    let on_rim: BTreeSet<u32> = rim.iter().copied().collect_btree_set();
     for c in members.iter().flatten().filter(|c| !on_rim.contains(c)) {
         if around
             .get(c)
@@ -2953,12 +2954,12 @@ fn remove_debris(points: &[V3], tris: &mut Vec<Tri>, keep: &BTreeSet<u32>) -> us
         .zip(&piece)
         .filter(|(t, _)| t.iter().any(|c| keep.contains(c)))
         .map(|(_, of)| *of)
-        .collect();
+        .collect_btree_set();
     let debris: BTreeSet<usize> = measured
         .iter()
         .filter(|(of, p)| p.open && p.area < DEBRIS_SHARE * total && !kept.contains(*of))
         .map(|(of, _)| *of)
-        .collect();
+        .collect_btree_set();
     if debris.is_empty() || piece.iter().all(|of| debris.contains(of)) {
         return 0;
     }
@@ -3155,7 +3156,7 @@ fn by_nesting(
             charge(work, 1, cancelled)?;
             keyed.push((corners_in_order(points, *t), *t));
         }
-        keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
+        keyed.sort_by_erased(|(a, _), (b, _)| cmp_corners(a, b));
         charge(work, keyed.len() as u64, cancelled)?;
         probe_order
             .borrow_mut()
@@ -3225,7 +3226,7 @@ fn by_nesting(
                 // each facet's corners in their sorted order, as the facets are (above)
                 let in_order = mine.iter().flat_map(|t| {
                     let mut c = *t;
-                    c.sort_by(|i, j| {
+                    c.sort_by_erased(|i, j| {
                         cmp_point(
                             &points.get(*i as usize).copied().unwrap_or_default(),
                             &points.get(*j as usize).copied().unwrap_or_default(),
@@ -3528,7 +3529,7 @@ fn by_nesting(
         // surface) cannot be placed: where it lies is not told, and it keeps the way it was
         // given.
         let mut pending = vec![me];
-        let mut waiting: BTreeSet<usize> = BTreeSet::from([me]);
+        let mut waiting: BTreeSet<usize> = btree_set_from([me]);
         while let Some(&at) = pending.last() {
             if placed.contains_key(&at) {
                 pending.pop();
@@ -3740,9 +3741,9 @@ impl ShellTree {
                 continue;
             }
             if by_centre {
-                shells.sort_by(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
+                shells.sort_by_erased(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
             } else {
-                shells.sort_by(|a, b| size(*a).total_cmp(&size(*b)));
+                shells.sort_by_erased(|a, b| size(*a).total_cmp(&size(*b)));
             }
             let half = shells.len() >> 1;
             let second: Vec<usize> = shells.iter().skip(half).copied().collect();
@@ -3794,7 +3795,7 @@ fn cmp_point(a: &V3, b: &V3) -> std::cmp::Ordering {
 /// A corner missing from `points` reads as the origin.
 fn corners_in_order(points: &[V3], t: Tri) -> [V3; 3] {
     let mut c = t.map(|i| points.get(i as usize).copied().unwrap_or_default());
-    c.sort_by(cmp_point);
+    c.sort_by_erased(cmp_point);
     c
 }
 
@@ -4305,7 +4306,7 @@ impl FacetGrid {
                 });
                 continue;
             }
-            mine.sort_by(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
+            mine.sort_by_erased(|a, b| centre(*a, axis).total_cmp(&centre(*b, axis)));
             let half = mine.len() >> 1;
             let second: Vec<usize> = mine.iter().skip(half).copied().collect();
             mine.truncate(half);
@@ -4361,7 +4362,7 @@ impl FacetGrid {
             }
         }
         // A point on the wall between two slabs of one shadow is in both.
-        found.sort_unstable();
+        found.sort_erased();
         found.dedup();
         if found.len() > most {
             return Ok(None);
@@ -4503,7 +4504,7 @@ fn in_facet(points: &[V3], t: Tri, at: V3) -> Option<bool> {
     let n = cross(sub(b, a), sub(c, a));
     let size = |i: usize| n.get(i).map_or(0.0, |v| v.abs());
     let mut axes = [2usize, 0, 1];
-    axes.sort_by(|i, j| size(*j).total_cmp(&size(*i)));
+    axes.sort_by_erased(|i, j| size(*j).total_cmp(&size(*i)));
     let flat = |p: V3, along: usize| match along {
         0 => [p[1], p[2]],
         1 => [p[2], p[0]],

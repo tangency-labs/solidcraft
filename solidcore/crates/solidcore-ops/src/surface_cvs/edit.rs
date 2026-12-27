@@ -50,6 +50,7 @@
 //! its tolerance can still pass through another face of a thin solid, and that is refused, not
 //! returned.
 
+use solidcore::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::math::EFF_ZERO_PARAM;
@@ -584,7 +585,7 @@ pub fn edit_faces(
         .iter()
         .chain(&seams_after)
         .map(|(&e, &(_, angle))| (e, angle))
-        .collect();
+        .collect_btree_map();
     if let Some((edges_before, seams_before)) = before {
         for (was, now) in [(edges_before, &edges_after), (seams_before, &seams_after)] {
             for (&e, &(order, angle)) in &was {

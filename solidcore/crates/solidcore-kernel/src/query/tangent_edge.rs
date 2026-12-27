@@ -2047,7 +2047,7 @@ impl Pair {
         for u in [&a, &c] {
             breaks.extend(u.nurb.knots().iter().copied().filter(|&t| t > t0 && t < t1));
         }
-        breaks.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut breaks);
         breaks.dedup();
         let nodes = degree + 1;
         let mut pair = Self {
@@ -3859,7 +3859,7 @@ pub fn tube_regularity(
             .copied()
             .filter(|&t| t > ivl.min() && t < ivl.max()),
     );
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut breaks);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
     // a circle between two surfaces turned about its axis: `max u . k` is one value all along
@@ -4253,7 +4253,7 @@ pub fn side_along(
     let mut breaks = vec![t0, t1];
     breaks.extend(u.nurb.knots().iter().copied().filter(|&t| t > t0 && t < t1));
     breaks.extend(cn.u.iter().copied().filter(|&t| t > t0 && t < t1));
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut breaks);
     breaks.dedup();
     // `F` and `H = W^2 C'` over `s` (`None` where either is not enclosed)
     let factors = |u: &Use, s: Ivl| -> Result<Option<(I3, I3)>> {
@@ -4489,7 +4489,7 @@ fn crease_turns_with(
     let (t0, t1) = (ivl.min(), ivl.max());
     let mut breaks = pair.breaks.clone();
     breaks.extend(cn.u.iter().copied().filter(|&t| t > t0 && t < t1));
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut breaks);
     breaks.dedup();
     if breaks.len().saturating_mul(TURN_SAMPLES) > MAX_POINTS {
         return Err(unsupported(

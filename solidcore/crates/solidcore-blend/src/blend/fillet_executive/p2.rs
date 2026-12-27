@@ -71,6 +71,7 @@
 //! - Calls into units that are not ported return [`SolidError::Unported`] through the
 //!   adapter defaults of [`ExecutiveAccess`].
 
+use super::p3::IntersectorObject;
 use crate::blend::fillet_executive::p1::{SmoothSequenceAccess, SolverLoadingAccess};
 use crate::blend::fillet_executive::p3::{
     ContextMark, ErrorInfo, ExecutionOptions, ExecutiveAccess, FilletExecutive,
@@ -85,7 +86,6 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
-use super::p3::IntersectorObject;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Point3;
@@ -355,9 +355,7 @@ pub enum SolverSpec<'a, O> {
 
 /// Live construction and topology operations used by `SetFilletParameters`.
 /// Full executive adapters retain their behavior through exact delegation.
-pub trait FilletParametersAccess<O: IntersectorObject>:
-    SolverLoadingAccess<O>
-{
+pub trait FilletParametersAccess<O: IntersectorObject>: SolverLoadingAccess<O> {
     /// The actual B-rep tolerance (or its approximation tolerance).
     ///
     /// # Errors

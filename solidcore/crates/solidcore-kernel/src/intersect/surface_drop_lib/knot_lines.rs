@@ -71,6 +71,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+use cad_geom::sort::SliceSort as _;
 
 /// The cosine of one degree: the surface is smooth across a knot line where its normals
 /// on the two sides agree within that angle (`SmSurface::CalculateContinuities`' limit
@@ -403,7 +404,7 @@ impl KnotLines {
                 }
             }
         }
-        out.sort_by(|(fa, _), (fb, _)| fa.total_cmp(fb));
+        out.sort_by_erased(|(fa, _), (fb, _)| fa.total_cmp(fb));
         out
     }
 

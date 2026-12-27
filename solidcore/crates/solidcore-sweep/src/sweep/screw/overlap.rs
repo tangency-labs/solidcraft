@@ -414,7 +414,7 @@ pub(super) fn arrange(
         let (start, end) = (item(&ivs, i)?.min(), item(&ivs, i)?.max());
         let end_pt = item(&curves, i)?.evaluate_point(k, end)?;
         let mut ts = std::mem::take(slot(&mut params, i)?);
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut ts);
         let mut cuts = vec![start];
         let mut last = (start, item(&curves, i)?.evaluate_point(k, start)?);
         for t in ts {

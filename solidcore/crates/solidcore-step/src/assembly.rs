@@ -25,6 +25,7 @@
 //! outer loop runs counter-clockwise), and whether the face's side is that normal.
 
 use crate::vec::Vec3Geom as _;
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -978,7 +979,7 @@ impl<'t> Assembly<'t> {
             }
         }
         let mut edges: Vec<u32> = count.keys().copied().collect();
-        edges.sort_unstable();
+        edges.sort_erased();
         for e in edges {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
@@ -1918,7 +1919,7 @@ impl<'t> Assembly<'t> {
                 turned_faces.push(fmap(index(f)?)?);
             }
         }
-        turned_faces.sort_unstable();
+        turned_faces.sort_erased();
 
         // Vertex loops: their vertex's distance from the surface is its tolerance.
         for &f in &face_order {
@@ -2406,7 +2407,7 @@ impl<'t> Assembly<'t> {
         }
         let mut pairs: Vec<(u32, u32)> =
             by_vertices.into_values().filter_map(|mut v| if let [a, b] = v.as_mut_slice() { Some((*a.min(b), *a.max(b))) } else { None }).collect();
-        pairs.sort_unstable();
+        pairs.sort_erased();
         // Each edge is in at most one pair, so no redirect meets another: all are applied in one pass.
         let mut redirect: HashMap<u32, (u32, bool)> = HashMap::new();
         for (a, b) in pairs {
@@ -3213,7 +3214,7 @@ impl<'t> Assembly<'t> {
             let label = face.surface.clone();
             let mut edges: Vec<u32> =
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
-            edges.sort_unstable();
+            edges.sort_erased();
             edges.dedup();
             if !matches!(self.face_extent(fi), Ok(Some(e)) if crate::kernel::form::winds(e)) {
                 continue;

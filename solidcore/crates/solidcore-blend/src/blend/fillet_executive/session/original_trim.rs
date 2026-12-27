@@ -204,21 +204,19 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             .intermediate
             .as_mut()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        let mate =
-            |edge| match executive
-                .intersector
-                .brep_mate(Some(super::insertion::handle::pack_topology(
-                    super::insertion::geometry::InsertionBody::Intermediate,
-                    EntityRef::Edge(edge),
-                )))
-                .and_then(super::insertion::handle::unpack_topology)
-            {
-                Some((
-                    super::insertion::geometry::InsertionBody::Target,
-                    EntityRef::Edge(edge),
-                )) => Some(edge),
-                _ => None,
-            };
+        let mate = |edge| match executive
+            .intersector
+            .brep_mate(Some(super::insertion::handle::pack_topology(
+                super::insertion::geometry::InsertionBody::Intermediate,
+                EntityRef::Edge(edge),
+            )))
+            .and_then(super::insertion::handle::unpack_topology)
+        {
+            Some((super::insertion::geometry::InsertionBody::Target, EntityRef::Edge(edge))) => {
+                Some(edge)
+            }
+            _ => None,
+        };
         let key = |edge| topology_ref(self.fillet_serial, EntityRef::Edge(edge));
         let env = TrimOriginalSurfacesEnv {
             brep_mate: &mate,
@@ -1135,14 +1133,12 @@ impl FilletSession<'_> {
             target_serial: self.objects.target_serial,
         };
         for vertex in p1::vertices(self.objects.target, None)? {
-            if let Some(mate) = self
-                .executive
-                .intersector
-                .other_mate(Some(super::insertion::handle::pack_topology(
+            if let Some(mate) = self.executive.intersector.other_mate(Some(
+                super::insertion::handle::pack_topology(
                     super::insertion::geometry::InsertionBody::Target,
                     EntityRef::Vertex(vertex),
-                )))
-            {
+                ),
+            )) {
                 let Some((
                     super::insertion::geometry::InsertionBody::Intermediate,
                     EntityRef::Vertex(other),
@@ -1158,14 +1154,12 @@ impl FilletSession<'_> {
             }
         }
         for edge in p1::edges(self.objects.target, None)? {
-            if let Some(mate) = self
-                .executive
-                .intersector
-                .other_mate(Some(super::insertion::handle::pack_topology(
+            if let Some(mate) = self.executive.intersector.other_mate(Some(
+                super::insertion::handle::pack_topology(
                     super::insertion::geometry::InsertionBody::Target,
                     EntityRef::Edge(edge),
-                )))
-            {
+                ),
+            )) {
                 let Some((
                     super::insertion::geometry::InsertionBody::Intermediate,
                     EntityRef::Edge(other),

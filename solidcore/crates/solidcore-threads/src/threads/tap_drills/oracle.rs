@@ -16,6 +16,7 @@ use crate::threads::{
     whitworth,
 };
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation a failure of this module names.
 const OP: &str = "threads::tap_drills::oracle";
@@ -435,7 +436,7 @@ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
             .position(|i| *i == text_of(r, "item"))
             .unwrap_or(CATALOGUE_ORDER.len())
     };
-    all.sort_by_key(order);
+    all.sort_by_key_erased(order);
     let mut out = Vec::with_capacity(all.len());
     for r in all {
         let c = catalogue_drill(&text_of(&r, "item"), &text_of(&r, "designation"))?;

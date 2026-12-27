@@ -16,6 +16,7 @@
 //!
 //! Ops sequences the kernel's calls and puts the record together; it computes nothing.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::BTreeMap;
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
@@ -1873,7 +1874,7 @@ fn assemble(
             }
         }
     }
-    bare.sort_unstable();
+    bare.sort_erased();
     // A screw's prism (never the envelope: `envelope_embeds` takes no screw) of a planar face
     // bounded by one loop of straight edges is a body the kernel's rules already hold: its walls
     // carry their exact rectangular pcurves, its caps the face's own trims, so it is not healed

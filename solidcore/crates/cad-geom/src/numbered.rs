@@ -7,7 +7,7 @@
 //! kernel's builders and the features that build faces themselves.
 
 use crate::prelude::*;
-use std::collections::BTreeSet;
+use crate::sort::CollectBTree as _;
 
 use cad_values::{Loop2, Region2, Seg2};
 
@@ -398,7 +398,7 @@ fn union<'a>(sets: impl IntoIterator<Item = &'a [usize]>) -> Vec<usize> {
     sets.into_iter()
         .flatten()
         .copied()
-        .collect::<BTreeSet<usize>>()
+        .collect_btree_set()
         .into_iter()
         .collect()
 }

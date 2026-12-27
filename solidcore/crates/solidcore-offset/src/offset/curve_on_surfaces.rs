@@ -102,6 +102,7 @@ use crate::query::api_queries::surface_closest_point;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
+use solidcore_kernel::sort::SliceSort as _;
 
 mod analytic;
 mod hull;
@@ -520,7 +521,7 @@ fn cut_at_creases(
             cuts.push((lam, w));
         }
     }
-    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut nodes = vec![(a, sa)];
     for (lam, w) in cuts {
         nodes.push((a + lam * (b - a), w));

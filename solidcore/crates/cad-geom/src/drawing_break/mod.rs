@@ -15,6 +15,7 @@
 //! near the geometry: the input caps are not a numerical-accuracy certificate.
 
 use crate::prelude::*;
+use crate::sort::SliceSort as _;
 use crate::vec_geom::EPS;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
@@ -147,7 +148,7 @@ impl BreakMap {
                 gap_mm: band.gap_mm,
             });
         }
-        checked.sort_by(|a, b| a.start.total_cmp(&b.start));
+        checked.sort_by_erased(|a, b| a.start.total_cmp(&b.start));
         let shortening = checked.iter().fold(0.0, |sum, b| {
             sum + ((b.end - b.start) * factor - b.gap_mm * projection.abs())
         }) / projection.abs();
@@ -332,7 +333,7 @@ impl BreakMap {
                 }
             }
         }
-        cuts.sort_by(f64::total_cmp);
+        crate::sort::f64_total(&mut cuts);
         cuts.dedup();
         let mut pieces = Vec::new();
         for pair in cuts.windows(2) {

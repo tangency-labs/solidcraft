@@ -579,16 +579,17 @@ type AreaValues = (
 impl AreaMemo {
     /// The enclosures worked out so far.
     fn values(&self) -> AreaValues {
+        use cad_geom::sort::CollectBTree as _;
         (
             self.series.iter().map(|s| s.get().copied()).collect(),
             self.off
                 .iter()
                 .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
-                .collect(),
+                .collect_btree_map(),
             self.at
                 .iter()
                 .filter_map(|(key, s)| s.get().map(|v| (*key, *v)))
-                .collect(),
+                .collect_btree_map(),
         )
     }
 }

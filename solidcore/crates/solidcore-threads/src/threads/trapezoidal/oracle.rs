@@ -10,6 +10,7 @@ use crate::threads::oracle::{fill_catalogue_row, Cell, Row};
 use crate::threads::types::Side;
 use crate::threads::ThreadFailure;
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation the failures of this module name.
 const OP: &str = "threads::trapezoidal::oracle";
@@ -57,7 +58,7 @@ pub fn limits_file_threads() -> crate::Result<Vec<Thread>> {
         .into_iter()
         .filter(|t| !added.contains(t))
         .collect();
-    threads.sort();
+    threads.sort_erased();
     threads.extend(added);
     Ok(threads)
 }

@@ -69,6 +69,7 @@ use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{
     apply, fractions, stations, transpose_rotation, Laws, Path, Station, Stop,
 };
+use solidcore_kernel::sort::SliceSort as _;
 
 /// A loft along a centerline: its skin, the wires it was skinned through, and the fraction of
 /// the centerline's arc length at which each section's plane meets it.
@@ -134,7 +135,7 @@ pub fn centerline_crossings(
             .zip(&met)
             .map(|(frame, u)| (frame.at.distance(*middle), *u))
             .collect();
-        by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
+        by_distance.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let (Some(&(nearest, u)), Some(&(next, _))) = (by_distance.first(), by_distance.get(1))
         else {
             return Err(invalid("a section's crossings"));

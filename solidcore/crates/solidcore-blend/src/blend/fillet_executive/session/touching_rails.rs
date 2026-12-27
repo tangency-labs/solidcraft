@@ -242,7 +242,7 @@ impl SessionObjects<'_> {
             let Some(r) = rails.get(i) else {
                 continue;
             };
-            at.sort_by(f64::total_cmp);
+            solidcore_kernel::sort::f64_total(&mut at);
             // the rail's whole curve, as `split_rail_along` reads its pieces
             let ivl = r.curve.natural_interval();
             let ends = [

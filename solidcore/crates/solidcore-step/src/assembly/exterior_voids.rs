@@ -1,6 +1,7 @@
 //! Misdeclared faceted STEP shells. A doubled triangle has no enclosed volume. When these
 //! shells extend beyond the alleged outer shell, keep the distinct faces as open surfaces.
 
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Assembly, BCurve, Bound, Kind, P3, R, Solid, brep, index, plane_frame};
@@ -164,6 +165,6 @@ fn connected_exterior_shells(shells: &[Vec<KeyedFacet>], mut pending: Vec<usize>
 /// Triangle keys ignore winding and normalize the two IEEE encodings of zero.
 fn triangle_key(points: Triangle) -> TriangleKey {
     let mut key = points.map(|p| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
-    key.sort_unstable();
+    key.sort_erased();
     key
 }

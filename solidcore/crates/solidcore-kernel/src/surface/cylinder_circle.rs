@@ -122,7 +122,7 @@ impl Cylinder {
         let mut ts =
             line_coplanar_circle_intersect(p0, u, self.origin, self.axis, self.radius, tol)
                 .unwrap_or_default();
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut ts);
         ts.into_iter().map(|t| p0 + u * t).collect()
     }
 

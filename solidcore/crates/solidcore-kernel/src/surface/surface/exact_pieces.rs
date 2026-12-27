@@ -55,6 +55,7 @@ use crate::surface::implicit::{curve_lies_on, AnalyticSupport, Implicit};
 use crate::surface::surface::p1::SurfaceIntersectContext;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind};
+use cad_geom::sort::SliceSort as _;
 use std::borrow::Cow;
 
 /// The operation [`SurfaceIntersection::clip_exact_curves`] names in its errors.
@@ -423,7 +424,7 @@ impl Pair<'_> {
             context,
         )?;
         let mut pieces = on.uv_curves;
-        pieces.sort_by(|a, b| {
+        pieces.sort_by_erased(|a, b| {
             a.natural_interval()
                 .min()
                 .total_cmp(&b.natural_interval().min())
@@ -2233,7 +2234,7 @@ pub fn certified_lift(
     let mut cuts = vec![lo, hi];
     uv_c.push_cuts(lo, hi, &mut cuts);
     c3_c.push_cuts(lo, hi, &mut cuts);
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     let mut todo: Vec<(f64, f64, usize)> = cuts
         .windows(2)

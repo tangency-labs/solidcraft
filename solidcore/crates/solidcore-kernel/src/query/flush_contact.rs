@@ -237,7 +237,7 @@ fn edges_enter_face(
                 }
             }
         }
-        params.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut params);
         let span = (t_max - t_min).abs();
         let eps = 1e-9 * span;
         for (&a, &b) in params.iter().zip(params.iter().skip(1)) {

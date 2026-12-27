@@ -39,6 +39,7 @@
 //! [`write_with_metadata`] (or [`write_faceted_with_metadata`]), which emits those
 //! entities directly; no post-write text rewriting is required.
 
+use solidcore::sort::CollectBTree as _;
 /// A kernel body as the neutral model this writer writes (moved from step-brep).
 pub mod brep_to_model;
 pub mod geom;
@@ -731,8 +732,10 @@ fn write_pcurve_edge(
         .map(|id| format!("#{id}"))
         .collect::<Vec<_>>()
         .join(",");
-    let surfaces: std::collections::BTreeSet<u64> =
-        pcurves.iter().map(|(surface, _)| *surface).collect();
+    let surfaces: std::collections::BTreeSet<u64> = pcurves
+        .iter()
+        .map(|(surface, _)| *surface)
+        .collect_btree_set();
     let kind = if pcurve_ids.len() > 1 && surfaces.len() == 1 {
         "SEAM_CURVE"
     } else {
@@ -804,7 +807,7 @@ fn solid_shells(
         .iter()
         .zip(&face_surfaces)
         .map(|(face, surface)| (face.step_id, *surface))
-        .collect::<BTreeMap<_, _>>();
+        .collect_btree_map();
     // Group pcurves by BRep edge, not by edge use.
     let mut edge_pcurves: EdgePcurves = BTreeMap::new();
     for face in &body.faces {

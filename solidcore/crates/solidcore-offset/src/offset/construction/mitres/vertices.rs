@@ -24,6 +24,7 @@
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
 //!   in refinement and arrangement loops.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_kernel::curve::curve::{Curve, CurveKind};
@@ -383,7 +384,7 @@ fn refine_corner_on_sheets(
     guess: Point3,
     tol: f64,
 ) -> Result<Option<(Point3, f64)>> {
-    let sheet_ids: BTreeSet<SheetId> = corner_sheets.iter().map(|s| s.id).collect();
+    let sheet_ids: BTreeSet<SheetId> = corner_sheets.iter().map(|s| s.id).collect_btree_set();
     let mut best: Option<(f64, Point3)> = None;
 
     for &(sa, sb, curve, ivl) in incident_curves {

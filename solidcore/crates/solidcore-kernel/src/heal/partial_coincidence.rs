@@ -7,6 +7,7 @@
 //! grows, or a planar loop crossing or missing-seam regression is introduced, the candidate edit
 //! is rolled back cleanly.
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::curve::curve::{Curve, CurveKind};
@@ -141,7 +142,7 @@ impl TolSnapshot {
     }
 
     fn verify_no_growth(&self, b: &Brep) -> Result<bool> {
-        let seen_edges: BTreeSet<EdgeId> = self.edges.iter().map(|&(e, _)| e).collect();
+        let seen_edges: BTreeSet<EdgeId> = self.edges.iter().map(|&(e, _)| e).collect_btree_set();
         for &(e, before) in &self.edges {
             if let Ok(rec) = b.edge(e) {
                 if rec.tolerance > before || rec.tolerance.is_nan() {
@@ -157,7 +158,8 @@ impl TolSnapshot {
                 }
             }
         }
-        let seen_verts: BTreeSet<VertexId> = self.vertices.iter().map(|&(v, _)| v).collect();
+        let seen_verts: BTreeSet<VertexId> =
+            self.vertices.iter().map(|&(v, _)| v).collect_btree_set();
         for &(v, before) in &self.vertices {
             if let Ok(rec) = b.vertex(v) {
                 if rec.tolerance > before || rec.tolerance.is_nan() {
@@ -2783,7 +2785,7 @@ fn fold_hairpins_round(
 /// Computes `(multiplicity, last_index)` for each knot in `u`.
 fn knot_multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
     let mut sorted: Vec<(f64, usize)> = u.iter().copied().zip(0..).collect();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    cad_geom::sort::f64_usize_total(&mut sorted);
     let mut out: Vec<(usize, usize)> = (0..u.len()).map(|i| (0, i)).collect();
     let mut start = 0;
     while let Some(&(v, _)) = sorted.get(start) {

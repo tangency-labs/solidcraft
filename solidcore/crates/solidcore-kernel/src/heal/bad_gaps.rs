@@ -9,6 +9,7 @@
 //!   any tolerance growth.
 //! - Recorded moves, grown entities, old/new tolerances, and refusal reasons.
 
+use cad_geom::sort::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -986,7 +987,7 @@ pub(crate) fn tighten_copied_edge_tolerances(
 
 /// Give the edge and its ends the trims the tolerance proof will check.
 fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Result<bool> {
-    let mut edges = BTreeSet::from([candidate]);
+    let mut edges = cad_geom::sort::btree_set_from([candidate]);
     for v in edge::vertices(b, candidate, None)?.into_iter().flatten() {
         edges.extend(vertex::edges(b, v, None)?);
     }
@@ -2341,7 +2342,7 @@ pub fn heal_bad_gaps(
         )?;
     }
 
-    let pass2_refused: BTreeSet<EdgeId> = refused_edges.iter().map(|&(e, _)| e).collect();
+    let pass2_refused: BTreeSet<EdgeId> = refused_edges.iter().map(|&(e, _)| e).collect_btree_set();
 
     let mut refused_vertices = Vec::new();
     for &v in &vertices {
@@ -2441,7 +2442,7 @@ pub fn heal_bad_gaps(
     // Pass 4c: check and repair SmTrimmingTools::Test #0-#2 on loops.
     let mut rebuilt_trims = 0usize;
     let mut refused_loops = Vec::new();
-    let snapped_set: BTreeSet<EdgeId> = snapped_edges.iter().map(|s| s.edge).collect();
+    let snapped_set: BTreeSet<EdgeId> = snapped_edges.iter().map(|s| s.edge).collect_btree_set();
     let faces = b.face_list().to_vec();
     for f in faces {
         k.check_cancelled(OP)?;

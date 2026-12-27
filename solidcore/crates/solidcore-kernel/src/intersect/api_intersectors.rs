@@ -90,6 +90,7 @@ use crate::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOp
 use crate::topology::Brep;
 use crate::topology::FaceId;
 use crate::EntityRef;
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "intersect::api_intersectors::intersect_brep_with_plane";
 const OP_CURVES: &str = "intersect::api_intersectors::intersect_curves";
@@ -328,7 +329,7 @@ fn crossings_with_kind(
         };
         found.push((sol.start.param(0)?, sol.start.param(1)?, end));
     }
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     // a closed curve's seam is met at both its ends: one crossing, at the first. A place met
     // as a point and as a range's start (within the tolerance on both curves) is the range's,
     // whichever sorted first: an overlap's end is not a touch
@@ -841,7 +842,7 @@ pub fn curve_plane_parameters(
             _ => {}
         }
     }
-    parameters.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut parameters);
     parameters.dedup_by(|a, b| (*a - *b).abs() <= EFF_ZERO);
     Ok(parameters)
 }
@@ -916,11 +917,11 @@ pub fn curve_plane_section(
             _ => {}
         }
     }
-    in_plane.sort_by(|a, b| a.min().total_cmp(&b.min()));
+    in_plane.sort_by_erased(|a, b| a.min().total_cmp(&b.min()));
     if covers(&in_plane, interval) {
         return Ok(PlaneSection::InPlane);
     }
-    parameters.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut parameters);
     let mut kept: Vec<Point3> = Vec::new();
     let mut points = Vec::new();
     for parameter in parameters {
@@ -1306,7 +1307,7 @@ pub fn curve_face_contacts(
     for range in ranges {
         range_contacts(k, curve, b, f, range, tolerance, &mut out)?;
     }
-    out.sort_by(|x, y| x.t[0].total_cmp(&y.t[0]));
+    out.sort_by_erased(|x, y| x.t[0].total_cmp(&y.t[0]));
     Ok(out)
 }
 
@@ -1346,7 +1347,7 @@ fn range_contacts(
             }
         }
         cuts.retain(|t| (t0..=t1).contains(t));
-        cuts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cuts);
         cuts.dedup();
     }
     // a range of no length is one point, asked as itself

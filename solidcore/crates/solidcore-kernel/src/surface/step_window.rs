@@ -831,7 +831,7 @@ impl<'a> EdgeCurve<'a> {
         if lo < hi {
             ts.push(0.5 * (lo + hi));
         }
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut ts);
         ts.dedup();
         if self.to < self.from {
             ts.reverse();
@@ -1266,7 +1266,7 @@ fn roots(c: &[f64]) -> Result<Vec<f64>> {
         stack.push((right, mid, s1, depth + 1));
         stack.push((left, s0, mid, depth + 1));
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     Ok(out)
 }
 

@@ -17,6 +17,7 @@
 //!   cause, typed, never a bare status), or the new round is refused (the blend's own refusal,
 //!   with the radius that fits where the kernel finds one).
 
+use solidcore::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::blend::fillet_removal::delete_fillet_faces;
@@ -189,7 +190,7 @@ fn edge_faces(b: &Brep) -> solidcore::Result<BTreeMap<EdgeId, Vec<FaceId>>> {
     let mut out = BTreeMap::new();
     for &e in b.edge_list() {
         let mut fs = edge::faces(b, e, None)?;
-        fs.sort();
+        fs.sort_erased();
         out.insert(e, fs);
     }
     Ok(out)

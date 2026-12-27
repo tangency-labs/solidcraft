@@ -268,7 +268,7 @@ fn check_feet_models_on_a_definition() {
         .map(|i| l0 + (l1 - l0) * f64::from(i) / 8.0)
         .chain(lk.iter().copied().filter(|&x| x > l0 && x < l1))
         .collect();
-    sigma.sort_by(f64::total_cmp);
+    solidcore_kernel::sort::f64_total(&mut sigma);
     sigma.dedup();
     let point = Trunc::new(0, 0).unwrap();
     // both sides +1, the foot on the round started a tenth of the way across its section

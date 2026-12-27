@@ -157,6 +157,7 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::trimming_tools::{check_face, iso_curve_seam};
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
@@ -1284,7 +1285,7 @@ fn touching_holes(
     seam_ends: &[VertexId],
 ) -> Result<std::result::Result<Vec<(f64, f64)>, Leave>> {
     let mut ends: Vec<VertexId> = edges.iter().flat_map(|&(_, s, z)| [s, z]).collect();
-    ends.sort_unstable();
+    ends.sort_erased();
     if ends.chunk_by(|a, z| a == z).any(|run| run.len() % 2 != 0) {
         return Ok(Err(Leave::NotABand));
     }

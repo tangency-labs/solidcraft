@@ -157,6 +157,7 @@ pub(super) fn checked_points_reference(
 mod parity {
     use super::*;
     use crate::math::Vec2;
+    use std::collections::BTreeSet;
 
     /// A small generator with a fixed seed.
     struct Rng(u64);

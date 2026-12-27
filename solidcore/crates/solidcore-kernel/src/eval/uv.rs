@@ -16,6 +16,7 @@ use super::spline::{EvalCurve, EvalSurface};
 use super::vec::VecExt;
 use super::EvalError;
 use crate::math::Vec3;
+use cad_geom::sort::SliceSort as _;
 
 /// The parameter box of a surface and its periods.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -372,7 +373,7 @@ pub fn project_with(
         near.select_nth_unstable_by(NEWTON_STARTS, by_distance);
         near.truncate(NEWTON_STARTS);
     }
-    near.sort_by(by_distance);
+    near.sort_by_erased(by_distance);
     for (_, i) in &near {
         if tried_first == Some(*i) {
             continue;
@@ -436,7 +437,7 @@ fn starts_along(s: &EvalSurface, d: usize, (a, b): (f64, f64)) -> Vec<f64> {
         }
     }
     out.retain(|x| x.is_finite());
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup();
     out
 }

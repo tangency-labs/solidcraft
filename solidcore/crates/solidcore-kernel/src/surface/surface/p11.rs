@@ -1886,7 +1886,7 @@ impl Surface {
 
             // Classify each segment as in or out of the this surface.
             // (ShellSort with smgu_DoubleLessThan: ascending)
-            params.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut params);
 
             for pair in params.windows(2) {
                 let [p0, p1] = pair else {
@@ -2258,7 +2258,7 @@ impl Surface {
                     break_params.push(b);
                 }
             }
-            break_params.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut break_params);
         }
 
         let surface = self.clone_for_evaluation()?;

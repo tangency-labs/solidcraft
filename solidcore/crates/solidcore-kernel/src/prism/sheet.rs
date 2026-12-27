@@ -7,6 +7,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::HashMap;
 
 use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
@@ -141,7 +142,7 @@ fn boxes_apart(a: &[f64; 4], b: &[f64; 4], by: f64) -> bool {
 fn apart_from_rest(boxes: &[[f64; 4]], by: f64) -> Vec<bool> {
     let mut apart = vec![true; boxes.len()];
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_by_erased(|&a, &b| {
         let x = |i: usize| boxes.get(i).map_or(f64::NAN, |b| b[0]);
         x(a).total_cmp(&x(b))
     });
@@ -884,13 +885,13 @@ fn canonical_with_data<T>(regions: &mut Vec<RegionWithData<T>>, tol: f64) -> Res
             let k = start_at_smallest_with_data(&mut h, &mut data, tol)?;
             holes.push((k, h, data));
         }
-        holes.sort_by(|a, b| by_key(&a.0, &b.0));
+        holes.sort_by_erased(|a, b| by_key(&a.0, &b.0));
         let (loops, data) = holes.into_iter().map(|(_, h, data)| (h, data)).unzip();
         r.region.holes = loops;
         r.holes = data;
         keyed.push((key, r));
     }
-    keyed.sort_by(|a, b| by_key(&a.0, &b.0));
+    keyed.sort_by_erased(|a, b| by_key(&a.0, &b.0));
     regions.extend(keyed.into_iter().map(|(_, r)| r));
     Ok(())
 }

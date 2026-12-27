@@ -22,6 +22,7 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::nonminimal_bool)]
 
+use solidcore::sort::CollectBTree as _;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
@@ -3299,7 +3300,7 @@ fn skinned_sheet(
         return Ok((body, None));
     };
     let (_, order) = body.to_record()?;
-    let mut sources: BTreeMap<FaceId, Vec<usize>> = traced.into_iter().collect();
+    let mut sources: BTreeMap<FaceId, Vec<usize>> = traced.into_iter().collect_btree_map();
     // every face of an uncapped skin is a side face, traced
     let faces = order
         .faces
@@ -3503,7 +3504,7 @@ pub fn loft_sheet_planar_g1(
         return Err(Error::Internal(format!("loft_sheet_planar_g1: {report}")));
     }
     let (record, order) = body.to_record()?;
-    let mut sources: BTreeMap<FaceId, Vec<usize>> = sources.into_iter().collect();
+    let mut sources: BTreeMap<FaceId, Vec<usize>> = sources.into_iter().collect_btree_map();
     let faces = order
         .faces
         .iter()

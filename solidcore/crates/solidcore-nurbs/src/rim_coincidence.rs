@@ -2,6 +2,7 @@
 //!
 //! Recursion in de Casteljau qualification is bounded by `MAX_DEPTH` = 12.
 use crate::{next_down, next_up, MAX_SPLINE_DEGREE};
+use cad_geom::sort::SliceSort as _;
 
 /// Why a rim proof is refused. In the kernel these were `NurbsFailure::Input` and
 /// `NurbsFailure::Storage` of a `SolidError` for `geom::rim_coincidence`; this crate has no
@@ -165,7 +166,7 @@ fn spans<'a>(
     }
     charge(work, pieces.len() * (1 + pieces.len().ilog2() as usize))?;
     let mut pieces: Vec<_> = pieces.iter().collect();
-    pieces.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
+    pieces.sort_by_erased(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
     let mut result = Vec::new();
     let mut previous = 0.0;
     for ([a, b], curve) in pieces {

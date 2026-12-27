@@ -20,6 +20,7 @@
 //! result identities, under which the callers go on (the temporary's are cleared). No
 //! recursion.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::boolean::merge::p4::KernelManifoldIntersector;
@@ -294,13 +295,13 @@ fn rename_merged_attributes(
     let renamed: BTreeMap<ObjectKey, ObjectKey> = super::attributes::live_entities(merged)
         .into_iter()
         .map(|e| (merged_key_of(e).key, result_key_of(e).key))
-        .collect();
+        .collect_btree_map();
     let gone: BTreeSet<ObjectKey> = offset
         .map(super::attributes::live_entities)
         .unwrap_or_default()
         .into_iter()
         .map(|e| result_key_of(e).key)
-        .collect();
+        .collect_btree_set();
     attributes.retain_rekeyed(&|key| match renamed.get(&key) {
         Some(&new) => Some(new),
         None if gone.contains(&key) => None,

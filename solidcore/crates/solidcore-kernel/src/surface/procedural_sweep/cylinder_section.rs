@@ -49,6 +49,7 @@ use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::trim_row_gap::affine_row_trim_gap_bound;
 use crate::surface::surface::{Surface, SurfaceKind};
+use cad_geom::sort::SliceSort as _;
 
 /// Samples along a helix to check that its height runs one way.
 const SAMPLES: usize = 256;
@@ -462,7 +463,7 @@ pub(crate) fn intersect(
                 return Ok(None);
             };
             cuts.extend(end_cuts);
-            cuts.sort_by(f64::total_cmp);
+            cad_geom::sort::f64_total(&mut cuts);
         }
         // A cut at an end, or within rounding of one, is the end itself (a helix that starts or
         // stops on the seam).
@@ -982,7 +983,7 @@ fn line_crossings(
     if roots.len() > MAX_ROOTS {
         return Ok(None);
     }
-    roots.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut roots);
     roots.dedup();
     Ok(Some(roots))
 }
@@ -1396,7 +1397,7 @@ fn curve_crossings(
         // profile's end is the crossing (its iso curve, the wall's own edge, lies within the
         // tolerance of the cylinder); a band inside the profile is a touch, and the whole goes
         // the general way
-        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        bands.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let mut joined: Vec<(f64, f64)> = Vec::new();
         for (s0, s1) in bands {
             match joined.last_mut() {
@@ -1462,7 +1463,7 @@ fn curve_crossings(
     if roots.len() > MAX_ROOTS {
         return Ok(None);
     }
-    roots.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut roots);
     roots.dedup();
     Ok(Some(roots))
 }

@@ -221,7 +221,7 @@ fn hermite_pieces(label: &BSurface, curve: &BCurve, [a, b]: [f64; 2], tol: f64) 
     let mut stops: Vec<f64> = (1..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
     if a < b {
         stops.extend(knots_within(curve, a, b));
-        stops.sort_by(f64::total_cmp);
+        solidcore::sort::f64_total(&mut stops);
         stops.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (b - a));
         if let Some(last) = stops.last_mut() {
             *last = b;

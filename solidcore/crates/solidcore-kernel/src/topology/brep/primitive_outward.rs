@@ -57,6 +57,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{Brep, EdgeId, FaceId};
 use crate::Result;
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "topology::brep::primitive_outward";
 
@@ -150,7 +151,7 @@ pub fn certify(k: &Kernel, b: &mut Brep, t: &Template) -> Result<bool> {
     // the strips: two sides of every edge, in opposite senses
     let mut strips = Ivl::from(0.0);
     let mut edges: Vec<EdgeId> = sides.iter().map(|s| s.0).collect();
-    edges.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(edges.as_mut_slice());
     edges.dedup();
     for e in edges {
         let mine: Vec<&Side> = sides.iter().filter(|s| s.0 == e).map(|s| &s.1).collect();
@@ -786,7 +787,7 @@ fn face_check(
         };
         order.push((score, i));
     }
-    order.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
+    order.sort_by_erased(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
     for (_, i) in order {
         let Some(mf) = model.faces.get(i) else {
             continue;

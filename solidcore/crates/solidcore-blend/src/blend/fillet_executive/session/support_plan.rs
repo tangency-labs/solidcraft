@@ -38,6 +38,7 @@ use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::topology::face::p2 as face2;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The tolerance within which an edge's curve is proved to lie on a line.
 const CURVE_TOL: f64 = 1.0e-8;
@@ -787,7 +788,7 @@ fn seam_cut(
                 crossings.push((angle, section.centre + (u * cos + w * sin) * radius));
             }
         }
-        crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
+        crossings.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     }
     let (side_foot, fixed_foot) = (
         normal.dot(side_foot - point),
@@ -1186,7 +1187,7 @@ fn walk_from(
             let same = entry_edge == Some(c.edge) && near;
             c.advance > 0.0 && !same && !(at_far_start && near)
         });
-        list.sort_by(|x, y| x.advance.total_cmp(&y.advance));
+        list.sort_by_erased(|x, y| x.advance.total_cmp(&y.advance));
         let Some(next) = list.first().copied() else {
             return Ok(Err(NoPlan::Uncertified("u4@1050")));
         };

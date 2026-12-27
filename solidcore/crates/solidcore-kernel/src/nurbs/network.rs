@@ -245,6 +245,7 @@ use crate::offset::construction::bernstein::{
     Bounded3,
 };
 use crate::query::api_queries::point_distance;
+use cad_geom::sort::SliceSort as _;
 
 pub mod sources;
 mod turns;
@@ -1046,7 +1047,7 @@ impl<'a> Track<'a> {
             return refuse(NetworkSurfaceRefusal::TooManyPieces { curve: id });
         }
         joints.retain(|j| j.is_finite() && *j > 0.0 && *j < 1.0);
-        joints.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut joints);
         joints.dedup();
         // The evenly spaced samples and the joints. An inner sample within half a cell of a joint
         // is left out, so no cell between a joint and an even sample is shorter than half an even
@@ -1062,7 +1063,7 @@ impl<'a> Track<'a> {
             .map(|k| (k as f64 / TABLE as f64, false))
             .chain(joints.iter().map(|j| (*j, true)))
             .collect();
-        t.sort_by(|a, b| a.0.total_cmp(&b.0));
+        t.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let (t, is_joint): (Vec<f64>, Vec<bool>) = t.into_iter().unzip();
         let point = curve.is_point();
         let mut at = |tk: f64| -> Step<Vec3> {
@@ -2240,7 +2241,7 @@ fn fit_direction(
             .filter(|m| mesh.spans.get(m.span).is_some_and(|sp| sp.level >= last))
             .copied()
             .collect();
-        late.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
+        late.sort_by_erased(|a, b| b.ratio.total_cmp(&a.ratio));
         // An end where some target gives two derivatives: its end span has a floor.
         let g2 = [0, 1].map(|e| givens.iter().any(|g| g.get(e).is_some_and(|n| *n >= 2)));
         let mut cut = vec![false; mesh.spans.len()];
@@ -2808,7 +2809,7 @@ fn build(
         let mut order: Vec<usize> = (0..nu).collect();
         let j0 = first_curve(&vs);
         let r_at = |i: usize| cross_at(&x, i, j0).map_or(0.0, |c| c.r);
-        order.sort_by(|a, b| r_at(*a).total_cmp(&r_at(*b)));
+        order.sort_by_erased(|a, b| r_at(*a).total_cmp(&r_at(*b)));
         us = reorder(us, &order);
         x = reorder(x, &order);
         for (j, vj) in vs.iter_mut().enumerate() {
@@ -2847,7 +2848,7 @@ fn build(
         let mut order: Vec<usize> = (0..nv).collect();
         let i0 = first_curve(&us);
         let s_at = |j: usize| cross_at(&x, i0, j).map_or(0.0, |c| c.s);
-        order.sort_by(|a, b| s_at(*a).total_cmp(&s_at(*b)));
+        order.sort_by_erased(|a, b| s_at(*a).total_cmp(&s_at(*b)));
         vs = reorder(vs, &order);
         for row in &mut x {
             *row = reorder(std::mem::take(row), &order);
@@ -4215,7 +4216,7 @@ fn add_breaks(breaks: &mut Vec<f64>, new: impl IntoIterator<Item = f64>) -> usiz
             added += 1;
         }
     }
-    breaks.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(breaks);
     added
 }
 
@@ -5469,7 +5470,7 @@ fn joint_breaks(tracks: &[Track], places: &[Placement], cross: f64) -> Vec<Vec<f
 
 fn sorted_breaks(mut b: Vec<f64>) -> Vec<f64> {
     b.retain(|x| x.is_finite() && (0.0..=1.0).contains(x));
-    b.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut b);
     b.dedup_by(|a, b| (*a - *b).abs() < BREAK_GAP);
     b
 }

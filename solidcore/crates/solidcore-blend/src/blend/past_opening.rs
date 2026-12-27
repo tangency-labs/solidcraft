@@ -53,6 +53,7 @@ use crate::topology::brep::seam_turn::join_split_ends;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "blend::past_opening::plan";
 
@@ -895,7 +896,7 @@ pub fn runs_on_through(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> 
     };
     let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
         let mut f = edge::faces(b, e, None)?;
-        f.sort_unstable();
+        f.sort_erased();
         f.dedup();
         Ok(f)
     };

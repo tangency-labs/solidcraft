@@ -536,7 +536,7 @@ fn edge_piece_points<O: SolutionObject>(
             params.extend(crossings);
         }
         params.push(interval.max());
-        params.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut params);
         for pair in params.windows(2) {
             let &[a, b] = pair else {
                 continue;

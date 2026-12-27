@@ -96,6 +96,7 @@
 //! [`meridian_collapse`]'s, at most [`MAX_COLLAPSE_HALVINGS`] deep and
 //! [`MAX_COLLAPSE_PIECES`] in all).
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
@@ -275,7 +276,7 @@ impl RailSpans {
 
     fn knots(&self) -> Vec<f64> {
         let mut out: Vec<f64> = self.spans.iter().flat_map(|(ab, _)| *ab).collect();
-        out.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut out);
         out.dedup();
         out
     }
@@ -555,7 +556,7 @@ fn knot_lines(rects: &[[f64; 4]]) -> [Vec<f64>; 2] {
         vs.extend([v0, v1]);
     }
     for line in &mut lines {
-        line.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut *line);
         line.dedup();
     }
     lines
@@ -598,7 +599,7 @@ fn cut(
     if cuts.is_empty() {
         return None;
     }
-    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    cuts.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     // With `merge_close`, crossings within rounding of each other (a rail knot where the
     // surface's knot line built from the same arc lies) are one cut, its point on every knot
     // they cross: a piece between them would be of no length but rounding, and a pcurve's knots
@@ -991,7 +992,7 @@ pub fn proved_polyline(
         .flat_map(|&ua| b_sides.iter().map(move |&ub| (ua, ub)))
         .collect();
     // stable: the found ends first where they differ
-    pairs.sort_by_key(|(ua, ub)| ua == ub);
+    pairs.sort_by_key_erased(|(ua, ub)| ua == ub);
     for (ua, ub) in pairs {
         let (a, b) = (Node { t: a.t, uv: ua }, Node { t: b.t, uv: ub });
         if let Some(nodes) = polyline_between(k, surf, patches, rail_at, rail, p, a, b, tol)? {
@@ -1068,7 +1069,7 @@ fn polyline_between(
     // a cut where two knot lines cross at one point leaves a piece of no length: it covers no
     // parameter, and is dropped
     pieces.retain(|(seg, _)| !(seg.t0 == seg.t1 && seg.uv0 == seg.uv1));
-    pieces.sort_by(|x, y| x.0.t0.total_cmp(&y.0.t0));
+    pieces.sort_by_erased(|x, y| x.0.t0.total_cmp(&y.0.t0));
     let shortest = CLOSE_CUTS * (b.t - a.t);
     let mut nodes = vec![a];
     for (seg, _) in &pieces {

@@ -60,6 +60,7 @@
 //! budget, which bounds a record parsed from outside before anything walks it: a caller holding a
 //! record it has not checked (pasted data, a file's) runs [`Brep::validate`] on it first.
 use solidcore::math::det;
+use solidcore::sort::SliceSort as _;
 
 mod geometry;
 
@@ -809,7 +810,7 @@ impl Writer<'_> {
         }
         // A use the edge does not list (which a valid record has none of) joins its ring last.
         let mut keys: Vec<_> = self.coedges.keys().copied().collect();
-        keys.sort_unstable();
+        keys.sort_erased();
         for key in keys {
             if let Some((c, e)) = self.coedges.get(&key)
                 && placed.insert((*e, c.clone()))
@@ -1003,7 +1004,7 @@ fn sweep_along(
     if cuts.len() > BUDGET {
         return None;
     }
-    cuts.sort_by(f64::total_cmp);
+    solidcore::sort::f64_total(&mut cuts);
     cuts.dedup();
     let last = cuts.len().checked_sub(1)?;
     let at = |t: f64| {

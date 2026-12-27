@@ -1,5 +1,6 @@
 //! Geometry queries for picking a Form in a projected viewport.
 
+use cad_geom::sort::SliceSort as _;
 /// Exact trimmed native-face region queries.
 pub mod native_face;
 
@@ -170,7 +171,7 @@ impl Node {
             .rev()
             .max_by(|(_, a), (_, b)| a.total_cmp(b))?
             .0;
-        entries.sort_unstable_by(|(a, a_box), (b, b_box)| {
+        entries.sort_by_erased(|(a, a_box), (b, b_box)| {
             a_box
                 .center(axis)
                 .total_cmp(&b_box.center(axis))
@@ -345,7 +346,7 @@ pub fn curve_hits(
         hits.extend(evaluate((low + high) * 0.5));
     }
     hits.retain(|value| value.distance2 <= radius * radius);
-    hits.sort_by(|a, b| {
+    hits.sort_by_erased(|a, b| {
         a.distance2
             .total_cmp(&b.distance2)
             .then(a.fraction.total_cmp(&b.fraction))

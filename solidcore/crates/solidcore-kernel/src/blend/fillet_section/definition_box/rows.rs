@@ -547,7 +547,7 @@ pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
             cuts.push(hi);
         }
     }
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     (d.swapped, cuts)
 }

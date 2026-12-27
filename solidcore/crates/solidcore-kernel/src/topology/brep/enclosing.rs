@@ -20,6 +20,7 @@ use crate::query::face::p1::calculate_shell_bounding_box;
 use crate::topology::brep::p1::regions;
 use crate::topology::shell::{is_inner_shell_of, SM_TRUE};
 use crate::topology::{Brep, ShellId};
+use cad_geom::sort::SliceSort as _;
 
 const OP: &str = "topology::brep::enclosing::put_enclosing_shells_first";
 
@@ -82,7 +83,7 @@ fn put_enclosing_shells_first_with_bbox(
             }
         }
         // stable: equal boxes keep the data's order; NaN volumes sort last
-        candidates.sort_by(|a, c| match (a.0.is_nan(), c.0.is_nan()) {
+        candidates.sort_by_erased(|a, c| match (a.0.is_nan(), c.0.is_nan()) {
             (true, false) => core::cmp::Ordering::Greater,
             (false, true) => core::cmp::Ordering::Less,
             (true, true) => core::cmp::Ordering::Equal,

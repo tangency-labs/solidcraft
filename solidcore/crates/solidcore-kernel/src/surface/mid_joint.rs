@@ -1421,7 +1421,7 @@ fn read_sheet(
             reason: "a sheet's outline crosses the line an odd number of times",
         });
     }
-    crossings.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut crossings);
     let inside = crossings
         .chunks_exact(2)
         .filter_map(|c| match c {
@@ -1743,7 +1743,7 @@ pub fn joint_lines(
     let mut out = Vec::new();
     for (point, along, mut candidates) in lines {
         kernel.check_cancelled(LINES)?;
-        candidates.sort_unstable();
+        cad_geom::sort::usize_ord(&mut candidates);
         candidates.dedup();
         let mut read: Vec<(usize, Reading)> = Vec::new();
         for i in candidates {
@@ -1764,7 +1764,7 @@ pub fn joint_lines(
                     .chain(r.inside.iter().flat_map(|(a, b)| [*a, *b]))
             })
             .collect();
-        cuts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cuts);
         cuts.dedup_by(|later, kept| *later - *kept <= zone);
         // Every edge and stretch inside a sheet then starts and ends at the place it was merged
         // into: the last cut kept at or before it, no more than the zone tolerance back. Read
@@ -1811,7 +1811,7 @@ pub fn joint_lines(
             }
         }
         for mut p in pieces {
-            p.sheets.sort_unstable();
+            cad_geom::sort::usize_ord(&mut p.sheets);
             p.sheets.dedup();
             out.push(JointLine {
                 sheets: p.sheets,

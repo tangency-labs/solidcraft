@@ -2,6 +2,7 @@
 //! parameters, that cross another chord of the face although the curves they stand for do not
 //! (two curves running closer together than their chords sag).
 
+use cad_geom::sort::SliceSort as _;
 use solidcore::Vec3;
 use super::comp;
 use super::seam;
@@ -62,7 +63,7 @@ pub(crate) fn splits(
         .into_iter()
         .map(|e| (e.at.0, e.at.1, e.fraction))
         .collect();
-    out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+    out.sort_by_erased(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
     out.dedup();
     out
 }
@@ -168,7 +169,7 @@ pub(crate) fn events(s: &super::poles::Face, reach: f64, loops: &[seam::Loop]) -
         p == q || (p.0 == q.0 && ((p.1 + 1) % n == q.1 || (q.1 + 1) % n == p.1))
     };
     // Sweep along u: only chords whose u ranges overlap can cross.
-    chords.sort_by(|x, y| x.lo(0).total_cmp(&y.lo(0)));
+    chords.sort_by_erased(|x, y| x.lo(0).total_cmp(&y.lo(0)));
     let mut out: Vec<Event> = Vec::new();
     for (i, x) in chords.iter().enumerate() {
         for y in chords.iter().skip(i + 1) {
@@ -236,7 +237,7 @@ pub(crate) fn events(s: &super::poles::Face, reach: f64, loops: &[seam::Loop]) -
             }
         }
     }
-    out.sort_by(|a, b| {
+    out.sort_by_erased(|a, b| {
         (a.at, a.other, a.end)
             .cmp(&(b.at, b.other, b.end))
             .then(a.fraction.total_cmp(&b.fraction))

@@ -897,7 +897,7 @@ impl BSplineCurve {
                 .filter(|&t| t > interval.min() && t < interval.max()),
         );
         breaks.push(interval.max());
-        breaks.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut breaks);
         breaks.dedup();
 
         let z = frame.z_axis();

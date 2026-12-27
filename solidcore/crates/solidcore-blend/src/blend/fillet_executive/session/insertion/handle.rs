@@ -152,16 +152,16 @@ pub(crate) const fn pack_face_surface(role: InsertionBody, face: FaceId) -> Oper
 /// Pack an operation-owned insertion curve copy `(store_id, slot)`.
 #[must_use]
 pub(crate) fn pack_insertion_curve(store_id: u32, slot: usize) -> OperandObject {
-    let key = ((TAG_INSERTION_CURVE as u64) << 56)
-        | (((store_id & 0x00FF_FFFF) as u64) << 32)
-        | (slot as u32 as u64);
+    let key = (u64::from(TAG_INSERTION_CURVE) << 56)
+        | (u64::from(store_id & 0x00FF_FFFF) << 32)
+        | u64::from(slot as u32);
     keyed(key, ClassObjectKind::Curve)
 }
 
 /// Pack a bound original surface slot on [`super::geometry::InsertionGeometry`].
 #[must_use]
 pub(crate) fn pack_bound_surface(slot: usize) -> OperandObject {
-    let key = ((TAG_BOUND_SURFACE as u64) << 56) | (slot as u32 as u64);
+    let key = (u64::from(TAG_BOUND_SURFACE) << 56) | u64::from(slot as u32);
     keyed(key, ClassObjectKind::Surface)
 }
 

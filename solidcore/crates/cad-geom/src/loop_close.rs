@@ -18,6 +18,7 @@
 //! is the hole's, anticlockwise. A chain closed the other way would be closed round the material,
 //! and holds none of its probe points ([`OpenChain::probe`]): that is how it is caught.
 
+use crate::sort::SliceSort as _;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::profile::{Loop2Geom as _, Seg2Geom as _};
@@ -267,7 +268,7 @@ pub fn close_chains(
         if !hits.len().is_multiple_of(2) {
             return Err(ChainsRefused::EndsUnpaired);
         }
-        hits.sort_by(|a, b| {
+        hits.sort_by_erased(|a, b| {
             a.pos
                 .0
                 .cmp(&b.pos.0)

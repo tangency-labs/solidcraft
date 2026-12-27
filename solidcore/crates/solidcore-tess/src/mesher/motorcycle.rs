@@ -11,6 +11,7 @@
 //! motorcycle laid earlier, or another motorcycle head-on (both stop where they meet). The
 //! traces cut the face into patches that are rectangles with corners cut by free boundary.
 
+use cad_geom::sort::SliceSort as _;
 use super::comp;
 
 /// A trace: the iso-line `axis` = `at` (0: u = at, running along v; 1: v = at, running along u)
@@ -204,7 +205,7 @@ pub(crate) fn traces(boundary: &[[f64; 2]], loops: &[std::ops::Range<usize>], sc
             }
         }
     }
-    events.sort_by(|a, b| a.t.total_cmp(&b.t));
+    events.sort_by_erased(|a, b| a.t.total_cmp(&b.t));
     let mut stop: Vec<Option<(f64, Stop)>> = vec![None; motos.len()];
     for ev in &events {
         if stop.get(ev.who).is_none_or(|s| s.is_some()) {

@@ -21,6 +21,7 @@
 //!
 //! Upstream: none. No recursion: the caller splits cells one at a time.
 
+use solidcore_kernel::sort::{btree_map_from, CollectBTree as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::form_subdivision::{
@@ -73,7 +74,7 @@ impl Links {
     /// The faces that have any of `points` as a corner.
     fn touching<'a>(&self, points: impl IntoIterator<Item = &'a usize>) -> BTreeSet<usize> {
         let around = points.into_iter().filter_map(|&v| self.around.get(v));
-        around.flatten().copied().collect()
+        around.flatten().copied().collect_btree_set()
     }
 
     /// The points of every ring of `faces`: those the surface over them is made of.
@@ -92,7 +93,7 @@ impl Links {
     /// The first face of each connected part of `faces`, joined by edges.
     #[must_use]
     pub fn parts(&self, faces: &[usize]) -> Vec<usize> {
-        let mut left: BTreeSet<usize> = faces.iter().copied().collect();
+        let mut left: BTreeSet<usize> = faces.iter().copied().collect_btree_set();
         let mut beside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for edge in &self.edges {
             if let [Some(a), Some(b)] = edge.faces {
@@ -159,7 +160,7 @@ impl ControlCage {
     /// The corners of `faces`.
     fn corners<'a>(&self, faces: impl IntoIterator<Item = &'a usize>) -> BTreeSet<usize> {
         let faces = faces.into_iter().filter_map(|&f| self.faces.get(f));
-        faces.flatten().copied().collect()
+        faces.flatten().copied().collect_btree_set()
     }
 
     /// The first face of the refined cage that came from `face`; the others follow it, one a
@@ -865,7 +866,7 @@ impl<'a> Weights<'a> {
                     face: ring.face,
                     rows: ids
                         .into_iter()
-                        .map(|id| BTreeMap::from([(id, 1.0)]))
+                        .map(|id| btree_map_from([(id, 1.0)]))
                         .collect(),
                 }
             } else {

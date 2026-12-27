@@ -46,6 +46,7 @@
 //!
 //! Deviations: not upstream.
 
+use solidcore_kernel::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_kernel::error::offset::OffsetFailure;
@@ -131,7 +132,11 @@ fn closed_beside_open(k: &Kernel, brep: &Brep) -> Result<Option<FaceId>> {
         i
     }
     let faces = bp1::faces(brep, None)?;
-    let index: BTreeMap<FaceId, usize> = faces.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let index: BTreeMap<FaceId, usize> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (*f, i))
+        .collect_btree_map();
     let mut parent: Vec<usize> = (0..faces.len()).collect();
     let mut open = BTreeSet::new();
     for e in bp1::edges(brep, None)? {
@@ -835,7 +840,7 @@ pub fn extract_sheet(
     if kept.is_empty() {
         return Err(failed(OffsetFailure::SheetOffsetEmpty { distance }));
     }
-    let with_piece: BTreeSet<FaceId> = kept.values().map(|p| p.source).collect();
+    let with_piece: BTreeSet<FaceId> = kept.values().map(|p| p.source).collect_btree_set();
     for f in bp1::faces(source, None)? {
         if inverted.contains(&f) || !with_piece.contains(&f) {
             return Err(failed(OffsetFailure::SheetFaceVanishes {
@@ -891,13 +896,14 @@ pub fn extract_sheet(
 
     // Pieces of two faces stay apart where they meet on one surface (two coplanar faces), so
     // each keeps its own source's attributes.
-    let source_of: BTreeMap<FaceId, FaceId> = keep.iter().map(|&(f, p)| (f, p.source)).collect();
+    let source_of: BTreeMap<FaceId, FaceId> =
+        keep.iter().map(|&(f, p)| (f, p.source)).collect_btree_map();
     let mut keep_edges = Vec::new();
     for e in bp1::edges(&brep, None)? {
         let sources: BTreeSet<FaceId> = edge::faces(&brep, e, None)?
             .iter()
             .filter_map(|f| source_of.get(f).copied())
-            .collect();
+            .collect_btree_set();
         if sources.len() > 1 {
             keep_edges.push(e);
         }

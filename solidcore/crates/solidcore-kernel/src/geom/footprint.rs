@@ -59,7 +59,7 @@ pub fn path_runs_inside(path: &[[f64; 2]], regions: &[Vec<Vec<[f64; 2]>>], margi
             }
         }
         ts.retain(|t| (0.0..=1.0).contains(t));
-        ts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut ts);
         for t in ts.windows(2) {
             let &[t0, t1] = t else { continue };
             let (a, b) = (p + r * t0, p + r * t1);

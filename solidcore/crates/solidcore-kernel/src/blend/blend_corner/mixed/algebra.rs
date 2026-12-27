@@ -354,7 +354,7 @@ pub fn breaks_coincide(x: f64, y: f64) -> bool {
 fn union(a: &[f64], b: &[f64]) -> Vec<f64> {
     let mut u = a.to_vec();
     u.extend_from_slice(b);
-    u.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut u);
     let mut r: Vec<f64> = Vec::new();
     for t in u {
         match r.last() {
@@ -841,7 +841,7 @@ pub fn compose(srf: &Srf, pc: &Crv) -> Result<Crv> {
     // [`refine`] walks the breaks in order, but the crossings come in one break line at a
     // time: sort them first, or a crossing before a later-found one is skipped and its piece
     // is expanded in one patch past that patch's edge.
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     let pc = refine(pc, &cuts)?;
     let mut out = Crv {

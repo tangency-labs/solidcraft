@@ -822,7 +822,7 @@ impl PathMotion {
         cuts.retain(|&v| v >= v0 && v <= v1);
         cuts.push(v0);
         cuts.push(v1);
-        cuts.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cuts);
         cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-14 * (1.0 + b.abs()));
         // the sizes the floor and the goal are relative to
         let reach = cols.profile.iter().fold(0.0_f64, |m, c| m.max(c.length()));

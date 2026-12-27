@@ -34,6 +34,7 @@ use crate::eval::{Curve, Frame, Surface};
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::math::gamma;
+use solidcore_kernel::sort::SliceSort as _;
 use std::sync::OnceLock;
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -798,7 +799,7 @@ pub(crate) fn torus_roots(
             stack.push((lo0, m, ga, gm));
         }
     }
-    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     out.dedup_by(|x, y| (x.0 - y.0).abs() <= fine && x.1 == y.1);
     out
 }
@@ -1322,7 +1323,7 @@ impl Rev {
             }
             out.push(wrap(0.5 * (lo + hi)));
         }
-        out.sort_by(f64::total_cmp);
+        solidcore_kernel::sort::f64_total(&mut out);
         let span = self.dom[1] - self.dom[0];
         out.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * span);
         // A closed profile's start and end are one point: one root there, not two.
@@ -1351,7 +1352,7 @@ impl Rev {
             // intervals shrink around the zeros of dr, which are sampled so none is stepped over.
             let extra = self.roots(&ss, 0);
             ss.extend(extra);
-            ss.sort_by(f64::total_cmp);
+            solidcore_kernel::sort::f64_total(&mut ss);
             ss.dedup_by(|x, y| (*x - *y).abs() <= 1e-15 * (self.dom[1] - self.dom[0]));
         }
         if rho <= 1e-12 {
@@ -2248,7 +2249,7 @@ impl Nurbs {
                 .collect();
             cuts.push(dom[0]);
             cuts.push(dom[1]);
-            cuts.sort_by(f64::total_cmp);
+            solidcore_kernel::sort::f64_total(&mut cuts);
             cuts.dedup();
             cuts.windows(2)
                 .filter_map(|w| Some([*w.first()?, *w.get(1)?]))

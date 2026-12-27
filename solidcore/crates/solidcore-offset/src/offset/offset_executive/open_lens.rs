@@ -43,6 +43,7 @@
 //! Deviations: none (no upstream counterpart). No recursion; every loop is bounded by its
 //! face's edge uses.
 
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::OffsetExecutive;
@@ -248,7 +249,7 @@ impl OpenLens {
 /// The faces of `original` at vertex `v`, sorted, each once.
 fn faces_at(original: &Brep, v: VertexId) -> Result<Vec<FaceId>> {
     let mut faces = vertex::faces(original, v)?;
-    faces.sort_unstable();
+    faces.sort_erased();
     faces.dedup();
     Ok(faces)
 }
@@ -576,7 +577,7 @@ impl OffsetExecutive {
         // the column neighbour's offset: without E, the open face's edges with it whole, and
         // its edges that ended at a vertex of E's own (none where E runs from A to B alone)
         // carried on to the open face's plane
-        let lens_column: BTreeSet<EdgeId> = [lens].into_iter().collect();
+        let lens_column: BTreeSet<EdgeId> = [lens].into_iter().collect_btree_set();
         let cut_on_lens: BTreeSet<VertexId> = BTreeSet::new();
         let c_face = self.offset_face_of(original, column)?;
         let mut c_loops = Vec::new();

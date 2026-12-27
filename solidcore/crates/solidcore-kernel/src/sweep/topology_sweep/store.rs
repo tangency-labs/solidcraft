@@ -23,6 +23,7 @@
 //! when it is inserted or adopted, and a taken body gets a copy of its live objects'
 //! lists back.
 
+use cad_geom::sort::CollectBTree as _;
 pub(crate) mod classification;
 mod merge;
 
@@ -605,7 +606,7 @@ impl<'a> SweepStore<'a> {
                     crate::topology::loopuse::notify_ref(x).key,
                 )
             })
-            .collect();
+            .collect_btree_map();
         let mut own = (*self.attributes).clone();
         own.retain_rekeyed(&|key| names.get(&key).copied())?;
         Ok(own)
@@ -898,7 +899,7 @@ fn body_keys(
             .iter()
             .filter_map(|(_, e)| e.curve.as_ref().and_then(Curve::notify_key)),
     );
-    keys.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(keys.as_mut_slice());
     keys.dedup();
     keys
 }

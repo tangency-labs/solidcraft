@@ -5,6 +5,7 @@
 //! added. The boundary stays exactly the shared edge nodes, so the face meets its neighbours
 //! exactly, and only the band next to the boundary is irregular (cut-cell meshing).
 
+use cad_geom::sort::SliceSort as _;
 use crate::ring::Ring;
 use cad_geom::label_place::segment_meets_box_xy as segment_meets_box;
 
@@ -56,7 +57,7 @@ fn lines(grid: &[f64], traces: &[f64]) -> Option<(Lines, Vec<usize>)> {
     }
     // Sort, carrying the trace indices along.
     let mut order: Vec<usize> = (0..at.len()).collect();
-    order.sort_by(|a, b| at.get(*a).copied().unwrap_or(0.0).total_cmp(&at.get(*b).copied().unwrap_or(0.0)));
+    order.sort_by_erased(|a, b| at.get(*a).copied().unwrap_or(0.0).total_cmp(&at.get(*b).copied().unwrap_or(0.0)));
     let mut rank = vec![0; at.len()];
     for (r, &i) in order.iter().enumerate() {
         *rank.get_mut(i)? = r;
@@ -362,7 +363,7 @@ fn clear_cells(gx: &[f64], gy: &[f64], segs: &[([f64; 2], [f64; 2])], rects: &Re
         let ym = 0.5 * (y0 + y1);
         let mut cross: Vec<f64> =
             segs.iter().filter(|(a, b)| (a[1] > ym) != (b[1] > ym)).map(|(a, b)| a[0] + (ym - a[1]) / (b[1] - a[1]) * (b[0] - a[0])).collect();
-        cross.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut cross);
         for i in 0..cu {
             let k = j * cu + i;
             let (Some(x0), Some(x1)) = (gx.get(i), gx.get(i + 1)) else { return None };

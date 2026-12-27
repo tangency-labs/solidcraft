@@ -7,6 +7,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
 use crate::kernel::Kernel;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
+use solidcore_kernel::sort::SliceSort as _;
 
 const OP: &str = "blend::blend_corner::separate_ends::plan";
 
@@ -67,7 +68,7 @@ pub fn plan(
                 .map(|v| (v, i)),
         );
     }
-    endpoints.sort_unstable_by_key(|&(v, _)| v);
+    endpoints.sort_by_key_erased(|&(v, _)| v);
 
     let mut paired = Vec::new();
     reserve(&mut paired, count)?;

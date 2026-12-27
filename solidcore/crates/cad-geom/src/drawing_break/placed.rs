@@ -139,7 +139,7 @@ fn straight_step(
             }
         }
     }
-    at.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut at);
     at.dedup();
     for pair in at.windows(2) {
         if let (Some(&t0), Some(&t1)) = (pair.first(), pair.get(1))
@@ -215,7 +215,7 @@ fn arc_pieces(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<(Vec<ArcP
             }
         }
     }
-    inner.sort_by(f64::total_cmp);
+    crate::sort::f64_total(&mut inner);
     inner.dedup_by(|later, earlier| *later - *earlier <= angle_tolerance);
     let cuts: Vec<f64> = std::iter::once(0.0)
         .chain(inner)
@@ -551,7 +551,7 @@ fn markers_where(
                     .filter(|local| (local.dot(normal) - coordinate).abs() <= ON_LINE_MM)
                     .map(|local| local.dot(tangent))
                     .collect();
-                along.sort_by(f64::total_cmp);
+                crate::sort::f64_total(&mut along);
                 along
             });
             // Where an end at `along` crosses: the cut point it is at, so that other ends near

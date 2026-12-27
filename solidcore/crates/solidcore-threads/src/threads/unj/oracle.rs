@@ -15,6 +15,7 @@ use crate::threads::oracle::{fill_catalogue_row, Cell, Row, CATALOGUE_TAP_DRILL_
 use crate::threads::types::{Limits, Provenance};
 use crate::threads::unified::{self, Spelling};
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation a failure of this module names.
 const OP: &str = "threads::unj::oracle";
@@ -74,7 +75,7 @@ pub fn limits_file_threads() -> Vec<Thread> {
     let mut out = Vec::new();
     for series in Series::ALL {
         let mut threads: Vec<Thread> = series.threads();
-        threads.sort_by_key(|t| (!collected(*t), t.size, t.tpi));
+        threads.sort_by_key_erased(|t| (!collected(*t), t.size, t.tpi));
         out.extend(threads);
     }
     out
@@ -256,7 +257,7 @@ pub fn catalogue_rows() -> crate::Result<Vec<Row>> {
     for t in limits_file_threads() {
         threads.push((t, catalogue_dimensions(t)?));
     }
-    threads.sort_by(|a, b| {
+    threads.sort_by_erased(|a, b| {
         a.1.major_diameter_mm
             .total_cmp(&b.1.major_diameter_mm)
             .then(b.1.pitch_mm.total_cmp(&a.1.pitch_mm))

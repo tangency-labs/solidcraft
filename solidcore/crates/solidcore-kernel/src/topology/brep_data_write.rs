@@ -84,6 +84,7 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::geometry_write::{write_curve, write_surface};
 use crate::topology::topology::Topology;
 use crate::topology::{edge, face, loopuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use cad_geom::sort::CollectBTree as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1320,7 +1321,7 @@ fn written_tolerances(
             .iter()
             .filter(|(v, &t)| floor.get(v).is_none_or(|&f| t >= f))
             .map(|(&v, &t)| (v, t))
-            .collect();
+            .collect_btree_map();
         let vertex_tolerance = |v: VertexId| -> Result<f64> {
             Ok(match unraised.get(&v) {
                 Some(&t) => t,

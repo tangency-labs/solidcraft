@@ -10,6 +10,7 @@
 //! off the coefficients, a proof up to rounding, and neither looks at a sampled
 //! point's distance.
 
+use solidcore::sort::SliceSort as _;
 use std::cell::Cell;
 
 use crate::patches::geom3::{Frame, V3};
@@ -530,7 +531,7 @@ pub fn roots(c: &[f64], clear: f64) -> Option<Vec<f64>> {
         stack.push((r, mid, hi, depth + 1));
         stack.push((l, lo, mid, depth + 1));
     }
-    flat.sort_by(|x, y| x.0.total_cmp(&y.0));
+    flat.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     let mut run: Option<(f64, f64)> = None;
     for (lo, hi) in flat {
         run = match run {
@@ -545,7 +546,7 @@ pub fn roots(c: &[f64], clear: f64) -> Option<Vec<f64>> {
     if let Some((a, z)) = run {
         out.push(0.5 * (a + z));
     }
-    out.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut out);
     out.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
     Some(out)
 }

@@ -95,6 +95,7 @@
 //!   helpers, `UnMark`, `IsUnMarked`, `IsMarkLocked`, the flag bit helpers and the
 //!   placement `operator new` / `delete` are not part of this unit.
 
+use cad_geom::sort::CollectBTree as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -495,7 +496,7 @@ impl From<BTreeMap<ObjectKey, Topology>> for NotifyRecords {
 
 impl FromIterator<(ObjectKey, Topology)> for NotifyRecords {
     fn from_iter<I: IntoIterator<Item = (ObjectKey, Topology)>>(iter: I) -> Self {
-        Self::from(iter.into_iter().collect::<BTreeMap<_, _>>())
+        Self::from(iter.into_iter().collect_btree_map())
     }
 }
 

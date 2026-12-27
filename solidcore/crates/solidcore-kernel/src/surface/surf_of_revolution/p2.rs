@@ -174,7 +174,7 @@ fn generatrix_side_between_crossings<O>(
     if cuts.is_empty() {
         return Ok(None);
     }
-    cuts.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut cuts);
     cuts.dedup();
     let mut bounds = vec![domain.min()];
     bounds.extend(cuts);

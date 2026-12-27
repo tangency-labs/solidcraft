@@ -745,7 +745,7 @@ fn seam_pcurve(
                 }
             }
         }
-        roots.sort_by(f64::total_cmp);
+        cad_geom::sort::f64_total(&mut roots);
         cuts.extend(roots);
     }
     cuts.push(1.0);

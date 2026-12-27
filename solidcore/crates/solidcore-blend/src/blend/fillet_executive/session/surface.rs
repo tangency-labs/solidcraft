@@ -173,7 +173,14 @@ impl SurfaceSurfaceContext for SurfaceSurfaceSession<'_> {
         // directly on `second`, naming that body's topology as the second base's.
         let mut objects = classification::ObjectsMut::for_second_base(second, target, pseudo);
         crate::query::face::p2::curve_on_classify_mut(
-            k, face, &mut objects, true, cc, true, false, true,
+            k,
+            face,
+            &mut objects,
+            true,
+            cc,
+            true,
+            false,
+            true,
         )
         .map(|_| ())
     }

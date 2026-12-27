@@ -30,6 +30,7 @@
 //! the angle, [`solidcore::query::tangent_edge::Tangency::Undecided`]) joins nothing and is
 //! named in the answer.
 
+use solidcore::sort::{CollectBTree as _, SliceSort as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::query::edge_turn::{convex_at, crease_closings, turn_at};
@@ -129,9 +130,9 @@ fn give_trims(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<()> {
 /// Whether edges `e` and `f` lie between the same two faces.
 fn same_faces(b: &Brep, e: EdgeId, f: EdgeId) -> solidcore::Result<bool> {
     let (mut fe, mut ff) = (edge::faces(b, e, None)?, edge::faces(b, f, None)?);
-    fe.sort_unstable();
+    fe.sort_erased();
     fe.dedup();
-    ff.sort_unstable();
+    ff.sort_erased();
     ff.dedup();
     Ok(fe.len() == 2 && fe == ff)
 }
@@ -141,7 +142,7 @@ fn same_faces(b: &Brep, e: EdgeId, f: EdgeId) -> solidcore::Result<bool> {
 /// come to touch it at a point of their edge).
 fn between_curved(b: &Brep, e: EdgeId) -> solidcore::Result<bool> {
     let mut faces = edge::faces(b, e, None)?;
-    faces.sort_unstable();
+    faces.sort_erased();
     faces.dedup();
     let [a, c] = *faces.as_slice() else {
         return Ok(false);
@@ -196,7 +197,11 @@ pub(crate) fn edge_walk(
         }
     }
     // each edge's record index, for the candidates' order
-    let index: BTreeMap<EdgeId, usize> = list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+    let index: BTreeMap<EdgeId, usize> = list
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| (e, i))
+        .collect_btree_map();
     let mut smooth = Smooth {
         known: BTreeMap::new(),
     };
@@ -210,7 +215,7 @@ pub(crate) fn edge_walk(
         for v in ends.into_iter().flatten() {
             // the edges at the vertex, in record order
             let mut at: Vec<EdgeId> = vertex::edges(b, v, None)?;
-            at.sort_by_key(|f| index.get(f).copied().unwrap_or(usize::MAX));
+            at.sort_by_key_erased(|f| index.get(f).copied().unwrap_or(usize::MAX));
             at.dedup();
             for f in at {
                 if chain.contains(&f) || skip.contains(&f) {
@@ -387,8 +392,11 @@ pub fn curve_chain_ordered(
                 _ => return Ok(Err(Error::Argument)),
             }
         }
-        let index: BTreeMap<EdgeId, usize> =
-            list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+        let index: BTreeMap<EdgeId, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| (e, i))
+            .collect_btree_map();
         let mut next = 0;
         while let Some(&e) = chain.get(next) {
             next += 1;
@@ -399,7 +407,7 @@ pub fn curve_chain_ordered(
             for v in ends.into_iter().flatten() {
                 // the edges at the vertex, in record order
                 let mut at: Vec<EdgeId> = vertex::edges(b, v, None)?;
-                at.sort_by_key(|f| index.get(f).copied().unwrap_or(usize::MAX));
+                at.sort_by_key_erased(|f| index.get(f).copied().unwrap_or(usize::MAX));
                 at.dedup();
                 let mut onward: Vec<EdgeId> = Vec::new();
                 for f in at {
@@ -529,8 +537,11 @@ pub fn tangent_face_chain_ordered(
                 _ => return Ok(Err(Error::Argument)),
             }
         }
-        let index: BTreeMap<EdgeId, usize> =
-            edge_list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+        let index: BTreeMap<EdgeId, usize> = edge_list
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| (e, i))
+            .collect_btree_map();
         let mut smooth = Smooth {
             known: BTreeMap::new(),
         };
@@ -540,7 +551,7 @@ pub fn tangent_face_chain_ordered(
             next += 1;
             // the face's edges, in record order
             let mut around = face::p4::edges(b, f, None, false, None)?;
-            around.sort_by_key(|e| index.get(e).copied().unwrap_or(usize::MAX));
+            around.sort_by_key_erased(|e| index.get(e).copied().unwrap_or(usize::MAX));
             around.dedup();
             for e in around {
                 let across = solidcore::query::edge::edge_faces(b, e)?;

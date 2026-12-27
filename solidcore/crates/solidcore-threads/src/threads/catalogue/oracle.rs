@@ -12,6 +12,7 @@ use crate::threads::{
     unj, whitworth,
 };
 use crate::SolidError;
+use solidcore_kernel::sort::SliceSort as _;
 
 /// The operation a failure of this module names.
 const OP: &str = "threads::catalogue::oracle";
@@ -58,7 +59,7 @@ pub fn family_rows() -> crate::Result<Vec<Row>> {
         all.extend(rows);
     }
     // A row whose item is unknown sorts last and then fails the comparison by its key.
-    all.sort_by_key(|r| {
+    all.sort_by_key_erased(|r| {
         item_of(r)
             .and_then(|i| Item::ALL.iter().position(|x| *x == i))
             .unwrap_or(Item::ALL.len())

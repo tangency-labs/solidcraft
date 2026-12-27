@@ -9,6 +9,7 @@
 //! are here too: they hold records.
 
 use solidcore::eval::pcurve as k;
+use solidcore::sort::CollectBTree as _;
 use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
@@ -129,7 +130,7 @@ pub fn complete_periodic_seams_noted(
         .iter()
         .enumerate()
         .map(|(i, &f)| (f, i))
-        .collect();
+        .collect_btree_map();
     let mut changed = false;
     for i in targets {
         let f = *order

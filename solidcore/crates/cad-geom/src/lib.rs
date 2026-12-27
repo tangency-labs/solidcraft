@@ -118,6 +118,7 @@ pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
 pub mod sketch;
+pub mod sort;
 pub mod space_section;
 pub mod split_curve;
 pub mod stepped_lines;

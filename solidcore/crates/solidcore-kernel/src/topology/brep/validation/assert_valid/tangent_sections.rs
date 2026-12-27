@@ -393,7 +393,7 @@ fn choose_step(
             candidates.extend(roots(x, y, v).into_iter().filter(|&s| s > s0 && s <= s_max));
         }
     }
-    candidates.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut candidates);
     candidates.dedup();
     let mut chosen = None;
     for &sigma in &candidates {

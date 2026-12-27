@@ -6,6 +6,7 @@
 //! boundary node, at a point inside the face (a square's corner, or where two traces met
 //! head-on), or on another cut (a T-node, which that cut then passes through).
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::HashMap;
 
 use crate::ring::Ring;
@@ -127,7 +128,7 @@ pub(crate) fn cut(
         }
         let total = dist(p0, at_in(&cut_uv, s1)?);
         nodes.push((total, s1));
-        nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        nodes.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         nodes.dedup_by_key(|x| x.1);
         let count = segments.get(i).and_then(|s| s.count);
         for w in nodes.windows(2) {
@@ -220,7 +221,7 @@ pub(crate) fn cut(
         out.entry(a).or_default().push((angle(a, b)?, h));
     }
     for v in out.values_mut() {
-        v.sort_by(|x, y| x.0.total_cmp(&y.0));
+        v.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
     }
     // The face on the left of u→v continues at v with the first outgoing side clockwise from
     // v→u.

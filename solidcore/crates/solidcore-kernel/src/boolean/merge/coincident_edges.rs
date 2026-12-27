@@ -227,10 +227,10 @@ pub(crate) fn relate_coincident_edges_with_kernel(
     // (each edge once, in id order: a loop walk lists an edge twice when both its uses
     // bound the face, not always next to each other)
     let mut edges = face_edges(primary, face)?;
-    edges.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(edges.as_mut_slice());
     edges.dedup();
     let mut other_edges = face_edges(other, other_face)?;
-    other_edges.sort_unstable();
+    cad_geom::sort::SliceSort::sort_erased(other_edges.as_mut_slice());
     other_edges.dedup();
     // An other edge related here is skipped by every later primary edge, so of two primary
     // edges with the same unique partner, the first in this order is related.

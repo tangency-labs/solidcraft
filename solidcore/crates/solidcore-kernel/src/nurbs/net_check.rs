@@ -28,6 +28,7 @@
 //! no mesh. Deterministic: results are sorted by index. Deviations: none (no upstream
 //! counterpart). No recursion.
 
+use cad_geom::sort::SliceSort as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
@@ -233,7 +234,7 @@ fn index(d: Direction, line: usize, k: usize) -> Index {
 
 /// The median of `v` (0 for none).
 fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
+    cad_geom::sort::f64_total(&mut v);
     let n = v.len();
     if n == 0 {
         return 0.0;
@@ -763,7 +764,7 @@ pub fn check_net(s: &Surface, ties: &[Vec<Index>], coincident: f64) -> Result<Ne
             }
         }
     }
-    findings.near.sort_by_key(|x| (x.a, x.b));
+    findings.near.sort_by_key_erased(|x| (x.a, x.b));
     Ok(findings)
 }
 

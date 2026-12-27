@@ -7,6 +7,7 @@
 //! Ill-conditioned candidates are rejected. The result may exceed the target.
 //! No sampled or certified geometric error bound is claimed.
 
+use solidcore_kernel::sort::SliceSort as _;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 use crate::{Result, SolidError};
@@ -243,7 +244,7 @@ fn star(
             *face.vertices.get((i + 2) % 3)?,
         );
     }
-    links.sort_unstable_by_key(|&(from, _)| from);
+    links.sort_by_key_erased(|&(from, _)| from);
     if links
         .iter()
         .zip(links.iter().skip(1))
@@ -865,7 +866,7 @@ pub fn reduce_mesh_with_cancel(
                 .filter(|&&(to, _)| along.is_none_or(|ends| ends.contains(&to)))
                 .filter_map(|&(to, _)| score(from, to, positions, &quadrics, origin)),
         );
-        neighbours.sort_unstable();
+        neighbours.sort_erased();
         for &(cost, _, to) in &neighbours {
             let next = band(cost);
             if next > priority {

@@ -4,6 +4,7 @@
 //! Deviations: no upstream counterpart. Shoulder decomposition descends at most eight levels.
 
 use solidcore_kernel::math::det;
+use solidcore_kernel::sort::SliceSort as _;
 use std::collections::{BTreeMap, VecDeque};
 
 use solidcore_kernel::kernel::Kernel;
@@ -59,7 +60,7 @@ pub(super) fn axes(mesh: &TriMesh) -> Vec<(Vec3, f64)> {
         e.1 += cross.length();
     }
     let mut out: Vec<_> = out.into_values().collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.sort_by_erased(|a, b| b.1.total_cmp(&a.1));
     out.truncate(16);
     out
 }
@@ -195,7 +196,7 @@ fn recover(
                 }
             }
         }
-        planes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        planes.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (h, a) in planes {
             if let Some(last) = merged.last_mut().filter(|p| (p.0 - h).abs() <= epsilon) {
@@ -210,7 +211,7 @@ fn recover(
             }
         }
     }
-    cuts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    cuts.sort_by_erased(|a, b| b.0.total_cmp(&a.0));
     cuts.truncate(8);
     for (_, axis, height) in cuts {
         if *attempts >= MAX_ATTEMPTS {

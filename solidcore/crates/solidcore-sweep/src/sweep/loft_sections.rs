@@ -79,7 +79,8 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::nonminimal_bool)]
 
 use crate::math::det;
-use std::collections::{BTreeMap, BTreeSet};
+use solidcore_kernel::sort::{CollectBTree as _, SliceSort as _};
+use std::collections::BTreeMap;
 
 use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
@@ -975,7 +976,7 @@ impl Traced {
                 pending_mark = Some(pending_mark.map_or(own, |m| m.merged(own)));
                 if let Some(last) = out.from.last_mut() {
                     last.extend(from.iter().copied());
-                    last.sort_unstable();
+                    last.sort_erased();
                     last.dedup();
                 }
             }
@@ -2542,7 +2543,7 @@ fn pair_loops(
         let mut cuts = Vec::new();
         let mut hard = Vec::new();
         for mut c in marked {
-            c.sort_by(|x, y| x.0.total_cmp(&y.0));
+            c.sort_by_erased(|x, y| x.0.total_cmp(&y.0));
             spread_soft(&mut c);
             let ts: Vec<f64> = c.iter().map(|x| x.0).collect();
             if !valid_cuts(&ts) {
@@ -3047,7 +3048,7 @@ fn circle_resampled(
                 .filter_map(|j| l.from.get(*j))
                 .flatten()
                 .copied()
-                .collect::<BTreeSet<usize>>()
+                .collect_btree_set()
                 .into_iter()
                 .collect()
         })
@@ -3429,7 +3430,7 @@ fn meeting_candidates(
             total = l;
             ranked.push((p, c));
         }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         // Wider than the tolerance, for what the rounding of the distances may move.
         let reach = 2.0 * MIN_EDGE + total * 1e-9;
         for (i, &(pi, ci)) in ranked.iter().enumerate() {
@@ -3454,7 +3455,7 @@ fn meeting_candidates(
         }
     }
     for row in &mut out {
-        row.sort_unstable();
+        row.sort_erased();
         row.dedup();
     }
     out
@@ -3484,7 +3485,7 @@ fn same_cyclic_order(places: &[Vec<(f64, f64)>], live: &[usize], count: usize) -
             total = l;
             ranked.push((p, k));
         }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
         let gap = 2.0 * MIN_EDGE + total * 1e-9;
         // From the last point round to the first. The span is taken off the length, rather than
         // the first point added to it, so that a length near the largest float cannot overflow.
@@ -3606,7 +3607,7 @@ fn pinned_loop(
         }
     }
     for c in &mut cuts {
-        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+        c.sort_by_erased(|a, b| a.0.total_cmp(&b.0));
     }
     let ts: Vec<Vec<f64>> = cuts
         .iter()
@@ -3731,7 +3732,7 @@ fn circle_pinned(
         lengths.iter().take(e).sum::<f64>() + followed.segs.get(e).map_or(0.0, |s| length_to(s, t))
     };
     let mut order: Vec<Pin> = pins.to_vec();
-    order.sort_by(|a, b| a.x.total_cmp(&b.x));
+    order.sort_by_erased(|a, b| a.x.total_cmp(&b.x));
     let mut kept: Vec<Pin> = Vec::new();
     for p in order {
         let mut q = p;
@@ -3814,7 +3815,7 @@ fn circle_pinned(
                 .filter_map(|j| circle.from.get(*j))
                 .flatten()
                 .copied()
-                .collect::<BTreeSet<usize>>()
+                .collect_btree_set()
                 .into_iter()
                 .collect()
         })
@@ -3981,7 +3982,7 @@ fn named(mut m: LoftMatch, connectors: &[Vec<SectionPoint>], columns: &[usize]) 
             }),
         }
     }
-    m.shown.sort_by_key(|s| s.vertex);
+    m.shown.sort_by_key_erased(|s| s.vertex);
     m
 }
 

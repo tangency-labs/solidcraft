@@ -97,6 +97,7 @@ use crate::nurbs::math::CPoint;
 use crate::surface::surface::p2::SurfaceEval;
 use crate::surface::surface::p7::chained;
 use crate::surface::surface::{Surface, SurfaceKind};
+use cad_geom::sort::SliceSort as _;
 
 const OP_CPTS: &str = "surface::surface_point_solve::p1::control_point";
 const OP_TRI: &str =
@@ -942,7 +943,7 @@ impl<'s> SurfPtGlobalSolver<'s> {
         };
         let alive = cells_within(bspl, net, b.test_pt, within)?;
         let mut hits = local_minimum_cells(net, b.test_pt, alive.as_deref())?;
-        hits.sort_by(|x, y| x.distance.total_cmp(&y.distance));
+        hits.sort_by_erased(|x, y| x.distance.total_cmp(&y.distance));
         hits.into_iter()
             .map(|hit| {
                 Ok(b.domain
