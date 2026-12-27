@@ -479,6 +479,8 @@ pub struct TreeState {
     /// The section whose Analysis row was clicked last, in the session of that uid
     /// (`section_look_at`).
     pub(crate) picked_section: Option<(u64, crate::section_look_at::Section)>,
+    /// Session and saved id shared with the Kept list. Its references are only highlighted.
+    pub(crate) picked_measurement: Option<(u64, ObjectId)>,
     /// Folders picked in the feature history (features use the engine selection).
     pub picked_timeline_groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
     /// Last feature-history item clicked, for Shift ranges (`f:<id>` or `g:<id>`).
@@ -556,6 +558,7 @@ pub(crate) struct BrowserPicks {
     joints: Vec<u64>,
     links: Vec<usize>,
     section: Option<(u64, crate::section_look_at::Section)>,
+    measurement: Option<(u64, ObjectId)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
 }
@@ -570,6 +573,7 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         joints: std::mem::take(&mut t.picked_joints),
         links: std::mem::take(&mut t.picked_links),
         section: t.picked_section.take(),
+        measurement: t.picked_measurement.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
     }
@@ -584,6 +588,34 @@ pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     t.picked_joints.clear();
     t.picked_links.clear();
     t.picked_section = None;
+    t.picked_measurement = None;
+}
+
+/// Sections and measurements are picked alone. Delete must never reach their geometry.
+pub(crate) fn clear_for_row_pick(app: &mut SolveApp) {
+    let_go_of_picks(app);
+    let_go_of_welds(app);
+    crate::model_notes::select(app, None);
+    crate::sketch3d::pick(app, None);
+    app.tree.clear_folder_pick();
+    app.tree.picked_components.clear();
+    app.tree.picked_timeline_groups.clear();
+    app.tree.timeline_anchor = None;
+    let _ = app.run("select.clear", json!({}));
+}
+
+pub(crate) fn no_other_selection(app: &SolveApp) -> bool {
+    let t = &app.tree;
+    !app.session.has_selection()
+        && app.viewport.notes.selected.is_none()
+        && selected_weld(app).is_none()
+        && !matches!(picked_named(app), Some(crate::context_menu::RenameWhat::View(_) | crate::context_menu::RenameWhat::Selection(_)))
+        && t.picked_components.is_empty()
+        && t.picked_canvases.is_empty()
+        && t.picked_joints.is_empty()
+        && t.picked_links.is_empty()
+        && t.picked_timeline_groups.is_empty()
+        && crate::sketch3d::selected(app).is_none()
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -598,6 +630,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_joints = picks.joints;
     t.picked_links = picks.links;
     t.picked_section = picks.section;
+    t.picked_measurement = picks.measurement;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
 }
@@ -1473,6 +1506,7 @@ pub(crate) mod class {
     pub(crate) const RENDER: u32 = 11;
     pub(crate) const WELD: u32 = 12;
     pub(crate) const SECTION: u32 = 13;
+    pub(crate) const MEASUREMENT: u32 = 14;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -2914,6 +2948,9 @@ fn component_rows_inner(
         if !searching {
             point_clouds::rows(app, rows, d, acts);
             analysis_rows(app, rows, d, acts);
+            if let Some(menu) = crate::kept_measurements::browser_rows(app, rows, d) {
+                acts.menu = Some(menu);
+            }
             weld_rows(app, rows, d, acts);
             light_hovered_weld(app, acts);
         }

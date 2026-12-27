@@ -162,6 +162,9 @@ pub enum Target {
     NamedSelection {
         name: String,
     },
+    Measurement {
+        id: solidcraft_engine::doc::ids::ObjectId,
+    },
     /// The browser's Exploded Views folder, and one exploded view in it, by id (#26898).
     ExplodedViews,
     ExplodedView {
@@ -969,6 +972,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .collect(),
         Target::NamedView { name } => crate::browser::view_items(app, name),
         Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
+        Target::Measurement { id } => vec![
+            Item::action("ui.editMeasurement", tr!("cmd.measurement_edit"), "measure").with(json!({"measurement": id})),
+            Item::action("measurement.delete", tr!("ui.delete"), "delete").with(json!({"measurement": id})),
+        ],
         Target::ExplodedViews => crate::browser::exploded_views_items(app),
         Target::ExplodedView { id } => crate::browser::exploded_view_items(app, *id),
         Target::InsertDesign => insert_design_items(app),
@@ -3801,6 +3808,10 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         start_rename(app, what, at);
         return true;
     }
+    if let Some(id) = crate::kept_measurements::editable(app) {
+        crate::kept_measurements::edit(app, id);
+        return true;
+    }
     // A clicked History folder too, as a double-click on it does: folders are not in the
     // selection either (#16213).
     if let ([], [g]) = (app.session.selection.as_slice(), app.tree.picked_timeline_groups.as_slice()) {
@@ -4361,6 +4372,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
+        Target::Measurement { id } => crate::kept_measurements::unique(app, *id),
         Target::ExplodedViews => crate::browser::has_exploded_views_folder(app),
         Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),

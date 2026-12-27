@@ -1065,6 +1065,8 @@ pub struct Dialog {
     revolve_second_angle: Option<String>,
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
+    /// The list of kept measurements in the Measure window.
+    pub(crate) kept_measurements: crate::kept_measurements::Draft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
     pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
@@ -1618,6 +1620,7 @@ impl Dialog {
             revolve_second_angle: None,
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
+            kept_measurements: Default::default(),
             boundary_groups: Default::default(),
             personal_presets: None,
             standard_sheet_rules: None,
@@ -7482,11 +7485,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
             let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
             let mut chosen: Vec<Option<usize>> = hovered.clone();
+            let mut acted: Vec<Option<usize>> = hovered.clone();
             let mut fields = Vec::new();
             if let Some(list) = &listed {
                 fields.push(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
                 let mut rows = Vec::new();
-                for (((group, readout), hover), choice) in list.groups.iter().zip(readouts).zip(hovered.iter_mut()).zip(chosen.iter_mut()) {
+                let events = hovered.iter_mut().zip(chosen.iter_mut()).zip(acted.iter_mut());
+                for ((group, readout), ((hover, choice), act)) in list.groups.iter().zip(readouts).zip(events) {
                     rows.push(Field::content(&group.heading_id, Content::Heading(&group.reason)));
                     rows.push(Field::content(&group.advice_id, Content::Note(&group.advice)));
                     rows.push(Field::accessory(
@@ -7498,6 +7503,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                             rows: readout,
                             chosen: choice,
                             hovered: hover,
+                            acted: act,
                         },
                     ));
                 }
@@ -7787,12 +7793,8 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
                         key: format!("{g}:{i}"),
                         // one label, "HoleA · hole wall": the feature that made it and its kind
                         name,
-                        value: String::new(),
-                        secondary: None,
-                        copy_text: String::new(),
-                        selected: None,
-                        copy: false,
                         flagged: true,
+                        ..Default::default()
                     }
                 })
                 .collect();
