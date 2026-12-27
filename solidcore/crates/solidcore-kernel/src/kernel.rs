@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 23`: a new note takes `1 << 24` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -270,11 +270,13 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// An edge was left whole at a vertex beside its end (#41625).
+    LeftWhole = 1 << 23,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +298,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::LeftWhole,
     ];
 }
 
@@ -386,8 +389,59 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    grazes: Grazes,
     /// Whether an edge is split beside its end ([`Self::splitting_beside_ends`]).
-    beside_ends: BesideEnds,
+    split_beside_ends: bool,
+}
+
+/// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
+/// both, by how far apart the edge's angles to the face show them to be, or only where the points
+/// are within half of that (not upstream, tangency-labs/solidcraft#37299 and #39190). Either can be
+/// the way that builds: kept apart they can leave an edge shorter than its tolerance, and one
+/// vertex for both can swallow the piece of the edge between them. So an operation that is refused
+/// with them apart, and kept some apart, is done again with them shared. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct Grazes {
+    shared: bool,
+    kept_apart: Arc<AtomicBool>,
+}
+
+impl Grazes {
+    /// The two crossings share a vertex wherever one can hold both.
+    #[must_use]
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::shared`].
+    #[must_use]
+    pub const fn are_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether two crossings that one vertex can hold are to share it; notes that they were kept
+    /// apart where they are not.
+    pub(crate) fn share_a_vertex(&self) -> bool {
+        if !self.shared {
+            self.note_kept_apart();
+        }
+        self.shared
+    }
+
+    /// Notes that two crossings one vertex could hold were kept apart.
+    pub fn note_kept_apart(&self) {
+        self.kept_apart.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether two crossings one vertex could hold were kept apart.
+    #[must_use]
+    pub fn kept_apart(&self) -> bool {
+        self.kept_apart.load(Ordering::Relaxed)
+    }
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -421,19 +475,6 @@ struct LooseEdges {
     /// The vertex is merged as without the seam ([`ContactReadings::on_loose_edges`]).
     kept: bool,
     /// Whether some vertex was put on the seam that would have been merged otherwise.
-    left: Arc<AtomicBool>,
-}
-
-/// Whether a boolean splits an edge where another edge crosses it at a vertex that stands beside its
-/// end, more than the tolerance and less than ten times the tolerance away (not upstream,
-/// tangency-labs/solidcraft#41625). Left whole, the edge runs on past a vertex other edges end at,
-/// and a boolean may be refused for it; another may build only so. A clone notes into the same
-/// record.
-#[derive(Clone, Debug, Default)]
-struct BesideEnds {
-    /// Such an edge is split ([`ContactReadings::splitting_beside_ends`]).
-    split: bool,
-    /// Whether some edge was left whole there.
     left: Arc<AtomicBool>,
 }
 
@@ -565,6 +606,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_grazes(self, grazes: &Grazes) -> Self {
+        Self {
+            grazes: grazes.clone(),
+            ..self
+        }
+    }
+
+    /// How an edge's two crossings of a face it grazes are held.
+    pub(crate) const fn grazes(&self) -> &Grazes {
+        &self.grazes
     }
 
     /// What these do with the crossings a curve's solve left out.
@@ -814,31 +870,36 @@ impl ContactReadings {
     }
 }
 
+/// Whether a boolean splits an edge where another edge crosses it at a vertex that stands beside its
+/// end, more than the tolerance and less than ten times the tolerance away (not upstream,
+/// tangency-labs/solidcraft#41625). Left whole, the edge runs on past a vertex other edges end at,
+/// and a boolean may be refused for it; another may build only so.
 impl ContactReadings {
     /// These readings with an edge split also where another edge crosses it at a vertex that stands
     /// beside its end, within ten times the tolerance of it. They note into the same record.
     #[must_use]
     pub fn splitting_beside_ends(&self) -> Self {
-        let mut readings = self.clone();
-        readings.beside_ends.split = true;
-        readings
+        Self {
+            split_beside_ends: true,
+            ..self.clone()
+        }
     }
 
     /// Whether an edge that such a vertex stands on is split there
     /// ([`Self::splitting_beside_ends`]); where it is not, that is noted
     /// ([`Self::left_whole_beside_end`]).
     pub(crate) fn splits_beside_end(&self) -> bool {
-        if !self.beside_ends.split {
-            self.beside_ends.left.store(true, Ordering::Relaxed);
+        if !self.split_beside_ends {
+            self.keep(Note::LeftWhole);
         }
-        self.beside_ends.split
+        self.split_beside_ends
     }
 
     /// Whether an edge was left whole that [`Self::splitting_beside_ends`] splits, so an operation
     /// that failed with these may succeed with those.
     #[must_use]
     pub fn left_whole_beside_end(&self) -> bool {
-        self.beside_ends.left.load(Ordering::Relaxed)
+        self.has(Note::LeftWhole)
     }
 }
 
@@ -919,6 +980,12 @@ pub struct Caches {
     /// every release up to 0.70.0 did, and not at the end of one of them where that raises
     /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
     pub(crate) trims_meet_at_vertex: bool,
+    /// Not upstream (#34865): whether a UV curve lifted onto a plane is mapped there exactly,
+    /// control point by control point, and an offset face's trim may pass its extended surface
+    /// by the rounding of a domain of that size. Set only while
+    /// [`Kernel::with_exact_plane_lift`] runs an operation again that was refused; elsewhere
+    /// the lift is fitted, as before. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) exact_plane_lift: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -993,6 +1060,7 @@ impl Default for Caches {
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
+            exact_plane_lift: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -1018,6 +1086,7 @@ impl Caches {
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
+            exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -1165,6 +1234,7 @@ pub struct WorkCounters {
     mass_closure_evaluations: Cell<u64>,
     mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
+    coincidence_direction_tests: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
@@ -1423,6 +1493,14 @@ impl WorkCounters {
     #[must_use]
     pub fn coincident_curves_classified(&self) -> u64 {
         self.coincident_curves_classified.get()
+    }
+
+    /// Directions the exact B-spline coincidence proof tested against others to show that two
+    /// surfaces fold over nowhere (`surface::bspline_coincide`), for the coincidence checks.
+    /// Not upstream.
+    #[must_use]
+    pub fn coincidence_direction_tests(&self) -> u64 {
+        self.coincidence_direction_tests.get()
     }
 
     /// Edge curves the loop containment test (`query::loop::contains_uv_point`) drops the
@@ -2126,6 +2204,7 @@ impl WorkCounters {
         self.mass_closure_evaluations.set(0);
         self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
+        self.coincidence_direction_tests.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
@@ -2690,6 +2769,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2796,6 +2876,7 @@ impl WorkCounters {
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
+            coincidence_direction_tests,
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
@@ -2917,6 +2998,12 @@ impl WorkCounters {
     pub(crate) fn add_coincident_curve_classified(&self) {
         self.coincident_curves_classified
             .set(self.coincident_curves_classified.get().saturating_add(1));
+    }
+
+    /// Counts `n` directions the exact coincidence proof tested against others.
+    pub(crate) fn add_coincidence_direction_tests(&self, n: u64) {
+        self.coincidence_direction_tests
+            .set(self.coincidence_direction_tests.get().saturating_add(n));
     }
 
     /// Counts one drop of a containment test's point onto an edge curve.
@@ -3826,6 +3913,7 @@ impl Kernel {
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
+                exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -4087,6 +4175,25 @@ impl Kernel {
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
         out
+    }
+
+    /// Runs `f` with UV curves lifted onto planes exactly, then restores the previous mode,
+    /// whether `f` returns a value or an error (tangency-labs/solidcraft#34865). A fitted lift is
+    /// off by up to its tolerance, which on a sheet tens of metres wide can leave a gap the
+    /// checks refuse. An exact one gives other faces (a round wall in one piece, not two), so a
+    /// caller asks for it only where the operation was refused without it: what builds with the
+    /// fitted lift keeps its faces, and the designs that refer to them.
+    pub fn with_exact_plane_lift<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.exact_plane_lift.replace(true);
+        let out = f(self);
+        self.caches.exact_plane_lift.set(held);
+        out
+    }
+
+    /// Whether [`Self::with_exact_plane_lift`] is running.
+    #[must_use]
+    pub fn lifts_exactly_onto_planes(&self) -> bool {
+        self.caches.exact_plane_lift.get()
     }
 
     /// Runs `f` with a curve meeting a loose vertex only within half its tolerance of its
@@ -4354,10 +4461,11 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.left_whole_beside_end(),
                 ],
             )
         };
-        let none = [false; 4];
+        let none = [false; 5];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4367,11 +4475,12 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 4] = [
+        let taken: [Take; 5] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| assert!(!r.splits_beside_end()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
