@@ -485,13 +485,26 @@ mod tests {
 
     /// solidcraft#41488: an equal chamfer that ends past the middle of the flat (3 of its 3.906) is
     /// built, and its face reported as made: the one the chamfer's middle lies on.
+    ///
+    /// The shaft's side is two faces, split by the cylinder's seam at +x: 26.48 degrees of it from the
+    /// edge to the seam, and the rest. The chamfer reaches the side 86.86 degrees on from the edge, so
+    /// the first of the two goes whole and the chamfer's face comes instead: as many faces as before.
+    /// Of the section, 11.579678 (the disc less its part past the flat), it takes the triangle between
+    /// its two ends and the edge, 4.304616, and the sliver between that and the circle, 1.231772.
     #[test]
     fn an_equal_chamfer_past_the_middle_of_the_flat_names_the_face_it_made() {
         let (part, edge) = shaft();
         let count = || read_body("faces", &part, |_, b| Ok(b.face_list().len())).unwrap();
+        let volume = || part.volume(1e-9).unwrap();
+        // 13 degrees from the seam, between it and the edge
+        let short = || crate::pick::faces(&part, &[[2.126_075_481_4, -0.482_156_799_4, 2.5]], 1e-6);
         let faces = count();
+        assert!(short().unwrap().is_ok());
+        assert!((volume() - 57.898_389_861).abs() < 1e-6, "{}", volume());
         let made = blend(&part, Blend::Chamfer, &[edge], &[3.0], &[], Corners::Filled).unwrap();
-        assert_eq!(count(), faces + 1);
+        assert!((volume() - 30.216_453_466).abs() < 1e-6, "{}", volume());
+        assert!(short().unwrap().is_err(), "the side's short face is gone");
+        assert_eq!(count(), faces);
         assert_eq!((made.dropped, made.holes.len()), (vec![false], 0));
         // halfway from (1.953048 - 3, 0) on the flat to the point of the shaft 3 from the edge
         let to = crate::pick::faces(&part, &[[0.015_849_047_6, -1.434_871_914_0, 2.5]], 1e-6);
