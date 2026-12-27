@@ -551,54 +551,64 @@ enum Run {
     Unclear,
 }
 
-/// How the distance from the origin goes along the Bézier curve `c`, whose coordinates are off by
-/// `rounding` at most, times their weights.
+/// How the distance from the origin goes along the Bézier curve `c`, whose points, without their
+/// weights, are off by `rounding` at most.
 ///
 /// With `B` the weighted coordinates and `w` the weight, the distance's square is `B·B / w²`, and its
 /// derivative has the sign of `w B·B' − w' B·B`. A polynomial has no more roots between 0 and 1 than
 /// its Bernstein coefficients have changes of sign, and as many less an even number: none tells that
 /// the distance runs one way, and one that it turns once.
+///
+/// A coefficient counts as zero where `rounding` could give it either sign. Each point is off by its
+/// own weight's worth, so what that makes of a coefficient is bounded with the weights in it, and
+/// where they all count as zero the distance changes by a few times `rounding` only.
 fn run_of(c: &[HPoint], rounding: f64) -> Run {
+    fn pairs<T: Copy>(v: &[T], of: impl Fn(T, T) -> T) -> Vec<T> {
+        v.iter()
+            .zip(v.iter().skip(1))
+            .map(|(a, b)| of(*a, *b))
+            .collect()
+    }
+    let scalars = |a: &[f64], b: &[f64]| product(a, b, |x, y| x * y);
+    let sums = |a: &[f64], b: &[f64], times: f64| -> Vec<f64> {
+        a.iter().zip(b).map(|(x, y)| x + times * y).collect()
+    };
     let way: Vec<Vec3> = c.iter().map(|h| h.xyz()).collect();
     let weight: Vec<f64> = c.iter().map(|h| h.w).collect();
-    let steps = |w: &[HPoint]| {
-        if let [a, b] = w {
-            *b - *a
-        } else {
-            HPoint::ZERO
-        }
-    };
-    let on: Vec<HPoint> = c.windows(2).map(steps).collect();
-    let way_on: Vec<Vec3> = on.iter().map(|h| h.xyz()).collect();
-    let weight_on: Vec<f64> = on.iter().map(|h| h.w).collect();
-    let along = product(&way, &way_on, |a, b| a.dot(b));
-    let slope = if weight_on.iter().all(|w| *w == 0.0) {
-        along
+    let weight_on = pairs(&weight, |a, b| b - a);
+    let along = product(&way, &pairs(&way, |a, b| b - a), |a, b| a.dot(b));
+    // The same sums of sizes, one factor of each product an error.
+    let size: Vec<f64> = way.iter().map(|v| v.len()).collect();
+    let (size_both, weight_both) = (pairs(&size, |a, b| a + b), pairs(&weight, |a, b| a + b));
+    let along_off = sums(
+        &scalars(&weight, &size_both),
+        &scalars(&size, &weight_both),
+        1.0,
+    );
+    let (slope, off) = if weight_on.iter().all(|w| *w == 0.0) {
+        (along, along_off)
     } else {
-        let one = product(&weight, &along, |a, b| a * b);
         let square = product(&way, &way, |a, b| a.dot(b));
-        let other = product(&weight_on, &square, |a, b| a * b);
-        one.iter().zip(&other).map(|(a, b)| a - b).collect()
+        let square_off = scalars(&weight, &size);
+        (
+            sums(
+                &scalars(&weight, &along),
+                &scalars(&weight_on, &square),
+                -1.0,
+            ),
+            sums(
+                &scalars(&weight, &along_off),
+                &scalars(&weight_both, &square_off),
+                2.0,
+            ),
+        )
     };
-    let most = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let longest = |v: &[Vec3]| v.iter().fold(0.0_f64, |m, x| m.max(x.len()));
-    // What `rounding` in the coordinates, and as much in the weights, makes of the coefficients.
-    let (far, step) = (longest(&way), longest(&way_on));
-    let weighted = if weight_on.iter().all(|w| *w == 0.0) {
-        1.0
-    } else {
-        most(&weight)
-    };
-    let off = rounding * (weighted * (12.0 * far + step) + 2.0 * most(&weight_on) * far);
     let (mut first, mut last, mut turns) = (None::<bool>, None::<bool>, 0_usize);
-    for x in &slope {
-        let rises = if *x > off {
-            true
-        } else if *x < -off {
-            false
-        } else {
+    for (x, off) in slope.iter().zip(&off) {
+        if x.abs() <= 3.0 * rounding * off {
             continue;
-        };
+        }
+        let rises = *x > 0.0;
         if last.is_some_and(|l| l != rises) {
             turns += 1;
         }
@@ -872,11 +882,12 @@ impl CurveSpans {
         let Some(boxes) = boxes else {
             return invalid("a control point has no positive weight");
         };
-        let (mut best, mut reach) = (f64::INFINITY, q.len());
+        let (mut best, mut reach, mut heaviest) = (f64::INFINITY, q.len(), 0.0_f64);
         for (_, c) in spans {
             best = best.min(off(c.first())).min(off(c.last()));
             let far = |h: &HPoint| h.project().map_or(0.0, |p| p.len());
             reach = c.iter().map(far).fold(reach, f64::max);
+            heaviest = c.iter().map(|h| h.w).fold(heaviest, f64::max);
         }
         let mut dips = Dips::default();
         let mut left = MOST_PARTS.saturating_mul(spans.len());
@@ -884,10 +895,13 @@ impl CurveSpans {
             if *box_off > best + within {
                 continue;
             }
-            let heaviest = c.iter().map(|h| h.w).fold(0.0, f64::max);
             // A few roundings for each blend that made a coordinate, and the way from `q`.
-            let rounding = 16.0 * c.len() as f64 * f64::EPSILON * reach * heaviest;
-            let seen: Vec<HPoint> = c.iter().map(|h| seen_from(*h, q)).collect();
+            let rounding = 16.0 * c.len() as f64 * f64::EPSILON * reach;
+            // With weights as shares of the greatest, whatever the curve's are.
+            let seen: Vec<HPoint> = c
+                .iter()
+                .map(|h| seen_from(*h, q) * (1.0 / heaviest))
+                .collect();
             // The next part is the last of these.
             let mut parts = vec![([0.0, 1.0], seen)];
             while let Some(([a, b], c)) = parts.pop() {
@@ -1496,6 +1510,42 @@ mod tests {
             ),
             "{beside:?}"
         );
+    }
+
+    /// A parabola from (−10, 0) to (10, 0) whose ends weigh next to nothing. By symmetry its middle is
+    /// at t = 1/2, where the weights are `w/4`, `1/2` and `w/4`: at (0, 10 / (1 + w)). It is the place
+    /// nearest to itself, though the coefficients that tell so are smaller than what a rounding of the
+    /// greatest weight makes. An arc about the point with weights as uneven is still one place.
+    #[test]
+    fn next_to_no_weight_is_not_taken_for_a_level_distance() {
+        for w in [1.0, 1e-6, 1e-13, 1e-30] {
+            let (k, c) = in_a_row(
+                2,
+                &[vec![h(-10.0, 0.0, w), h(0.0, 10.0, 1.0), h(10.0, 0.0, w)]],
+            );
+            let q = Vec3::new(0.0, 10.0 / (1.0 + w), 0.0);
+            let places = nearest_places(2, &k, &c, q, 0.0);
+            assert!(
+                places
+                    .as_ref()
+                    .is_ok_and(|p| p.len() == 1 && (p[0] - 0.5).abs() < 1e-6),
+                "{w}: {places:?}"
+            );
+        }
+        // A quarter of a circle with the weights 1, s / √2 and s², which only change its speed.
+        for s in [1e-3, 1e-6] {
+            let quarter = vec![
+                h(10.0, 0.0, 1.0),
+                h(10.0, 10.0, s * 0.5_f64.sqrt()),
+                h(0.0, 10.0, s * s),
+            ];
+            let (k, c) = in_a_row(2, &[quarter]);
+            let places = nearest_places(2, &k, &c, Vec3::ZERO, 1e-6);
+            assert!(
+                places.as_ref().is_ok_and(|p| p.len() == 1),
+                "{s}: {places:?}"
+            );
+        }
     }
 
     /// No sample of a weighted cubic is nearer to a point than the place found, and one of them is

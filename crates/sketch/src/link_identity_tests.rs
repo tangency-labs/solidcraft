@@ -4139,6 +4139,32 @@ fn a_piece_keeps_its_end_of_a_source_whose_other_end_moves_past_it() {
     }
 }
 
+/// Three pieces of a closed spline that is opened at its start: one over the start, which the open one
+/// has no stretch for, one that shares the end (0, 10) with it, and one apart from both. The first is
+/// released, and with it the second, which would take the shared end along and leave the first with
+/// the inside of its old shape: both are as they were. The third follows.
+#[test]
+fn a_piece_that_shares_an_end_with_one_that_has_no_place_is_released_with_it() {
+    let ring = [[20.0, 0.0], [0.0, 10.0], [-20.0, 0.0], [0.0, -10.0], [20.0, 0.0]];
+    let (mut sk, link, source) = projected(fit(&ring));
+    let ends = [[0.0, -10.0], [0.0, 10.0], [-20.0, 0.0]].map(|[x, y]| sk.add_point(Vec2::new(x, y), None).unwrap());
+    let [over, beside] = [([ends[0], ends[1]], [0.75, 1.25]), ([ends[1], ends[2]], [0.25, 0.5])].map(|(ends, span)| {
+        let ci = sk.add_cut_piece(source, ends, span).unwrap();
+        sk.curves[ci].id.clone()
+    });
+    let [from, to] = [0.6, 0.7].map(|share| (crate::solver::point_along(&sk, source, share).unwrap(), share));
+    let apart = cut(&mut sk, source, from, to);
+    let was = sk.clone();
+    let update = sk.update_link_detail(&link, &[fit(&ring[..4])]).unwrap();
+    assert_eq!(update.released, [over.clone(), beside.clone()]);
+    for id in [&over, &beside] {
+        assert_eq!((along(&sk, id), ends_of(&sk, id)), (along(&was, id), ends_of(&was, id)), "{id} is as it was");
+    }
+    assert!(ends_of(&sk, &apart)[0].dist(from.0) > 0.1, "the last one follows");
+    assert!(sk.curves[sk.curve_index(&apart).unwrap()].cut_from.is_some());
+    assert_refreshed(&sk, "opened");
+}
+
 /// A piece of a figure eight with equal loops stays on its loop when the source is moved, reversed, or
 /// both: the eight goes round neither way, and one drawn from its crossing is its own reversal after
 /// half a turn. So does a piece of an open source that is reversed and moved by its own length, which

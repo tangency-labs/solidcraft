@@ -807,7 +807,6 @@ impl EditSteps {
             }
         };
         if let Some(r) = rep.as_mut() {
-            doc.discount_traces(id, sk, r);
             r.released = released;
         }
         // The other pieces, where the solve left their ends. One whose ends had met before keeps the
@@ -820,6 +819,10 @@ impl EditSteps {
             {
                 *wires = sk.solve_wires_with(None, analysis != Analysis::StatusOnly);
             }
+        }
+        // From the last count of the freedoms.
+        if let Some(r) = rep.as_mut() {
+            doc.discount_traces(id, sk, r);
         }
         // What `sketch_store::write` checks too.
         sketch_store::checked(sk)?;

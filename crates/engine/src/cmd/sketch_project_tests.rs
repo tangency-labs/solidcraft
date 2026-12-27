@@ -10304,6 +10304,47 @@ fn a_driven_dimension_measures_a_piece_that_was_put_back() {
     }
 }
 
+/// A sketch with a piece whose ends met, so that every edit puts it back and solves the 3D curves again,
+/// and with the 3D curve of a motion trace. Its fit points are no freedoms: a 3D line drawn beside
+/// it adds its own 6 only, as it does without the piece.
+#[test]
+fn a_motion_trace_counts_no_freedoms_beside_a_piece_that_is_put_back() {
+    let mut s = Session::default();
+    let rails = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, -60], [-10, 60]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (_, target) = s_station_projected(&mut s);
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Rails", "curve": "l1"}]}));
+    rail(&mut s, "right", 12.0);
+    run(&mut s, "sketch.trim", json!({"curve": "s1", "at": at_s(-20.0)}));
+    let piece = pieces_of(s.doc.sketch(target).unwrap(), "s1")[0].clone();
+    run(&mut s, "sketch.trim", json!({"curve": piece, "at": at_s(20.0)}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 50], [5, 2, 51], [10, 0, 53]]}));
+    let trace = ids(&r["curves"])[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut doc = (*s.doc).clone();
+    let frame = solidcraft_doc::joints::Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::new(0.0, 0.0, 1.0), x: None };
+    doc.assembly.traces.push(solidcraft_doc::motion::MotionTrace {
+        sketch: target,
+        wire: trace,
+        occurrence: Vec::new(),
+        point: solidcraft_doc::joints::JointOrigin::new(0, frame),
+        motion: solidcraft_doc::motion::TraceMotion::Study { study: 0 },
+        samples: None,
+        seeds: Vec::new(),
+    });
+    s.set_doc(doc);
+    run(&mut s, "sketch.edit", json!({"sketch": rails}));
+    run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [22, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(said(&s).iter().any(|w| w.contains("met on the projected curve")), "{:?}", said(&s));
+    run(&mut s, "sketch.edit", json!({"sketch": target}));
+    let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 50], [10, 20, 55]]}));
+    let free = r["sketch"]["dof"].as_u64().unwrap() - r["sketch"]["planar_dof"].as_u64().unwrap();
+    assert_eq!(free, 6, "{r}");
+}
+
 /// A projected spline broken at its top, (0, 10), with the right piece trimmed at a projected line at
 /// x = 20. The line moves to x = 100, where nothing holds the piece's end, so the sketch doesn't
 /// solve and both pieces are as last solved. Then the spline changes on its left half, between

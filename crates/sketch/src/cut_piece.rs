@@ -389,6 +389,16 @@ impl Source {
     }
 }
 
+/// What an update of its link does to a piece.
+enum Goes {
+    /// There is no place for it: it is released.
+    Nowhere,
+    /// Its source didn't change.
+    AsItWas,
+    /// It becomes this one, with its ends here.
+    To(Box<Piece>, [Vec2; 2]),
+}
+
 /// A curve that pieces are cut from, before an update of its link and after it.
 struct Updated {
     old: Source,
@@ -984,8 +994,8 @@ impl Sketch {
         let one_curve = self.link_curves(id).len() == 1;
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
-        // The pieces of a source share ends, so where the sketch can't take the points that all of them
-        // get, none is changed: one alone would be left with an end that went along with another.
+        // Pieces share ends, so where the sketch can't take the points that all of a source's get, none
+        // is changed.
         let mut room = crate::limits::max_points().saturating_sub(self.points.len());
         let mut fits = |source: usize, new: &Source| {
             let want = new.count().saturating_sub(2);
@@ -995,6 +1005,8 @@ impl Sketch {
             room = left.unwrap_or(room);
             left.is_some()
         };
+        // Where each piece goes, before anything is moved.
+        let mut going: Vec<(usize, usize, Goes)> = Vec::new();
         for (was, source) in before.cut_splines() {
             let (Some(piece), Some(from)) = (before.curves.get(was), before.curves.get(source)) else { continue };
             if from.link.as_deref() != Some(id) {
@@ -1018,20 +1030,48 @@ impl Sketch {
                 .filter(|_| fits(source, &new))?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
-            let placed = match updated {
-                None => false,
-                Some(Updated { new: None, .. }) => true,
+            let goes = match updated {
+                None => Goes::Nowhere,
+                Some(Updated { new: None, .. }) => Goes::AsItWas,
                 Some(Updated { old, new: Some((new, reading)) }) => {
                     let span = before.piece_now(was, old).ok().and_then(|piece| old.span(&piece)).or(piece.cut_span);
-                    span.is_some_and(|span| self.place_cut_piece(ci, new, *reading, span))
+                    let to = span.and_then(|span| self.cut_piece_on(ci, new, *reading, span));
+                    to.map_or(Goes::Nowhere, |(piece, ends)| Goes::To(Box::new(piece), ends))
                 }
+            };
+            going.push((ci, source, goes));
+        }
+        // One that goes nowhere keeps its ends, so a piece that shares one, and would move it, goes
+        // nowhere either.
+        let ends = |ci: usize| -> Vec<usize> {
+            let both = self.curves.get(ci).and_then(|c| c.kind.ends()).map_or(Vec::new(), |(a, b)| vec![a, b]);
+            both.into_iter().filter(|p| !self.point_locked(*p)).collect()
+        };
+        let mut stay: BTreeSet<usize> = going.iter().filter(|(.., goes)| matches!(goes, Goes::Nowhere)).flat_map(|(ci, ..)| ends(*ci)).collect();
+        loop {
+            let had = stay.len();
+            for (ci, _, goes) in &mut going {
+                if matches!(goes, Goes::To(..)) && ends(*ci).iter().any(|p| stay.contains(p)) {
+                    *goes = Goes::Nowhere;
+                    stay.extend(ends(*ci));
+                }
+            }
+            if stay.len() == had {
+                break;
+            }
+        }
+        for (ci, source, goes) in going {
+            let as_it_was = matches!(goes, Goes::AsItWas);
+            let placed = match (goes, read.get(&source)) {
+                (Goes::AsItWas, _) => true,
+                (Goes::To(piece, ends), Some(Some(Updated { new: Some((new, _)), .. }))) => self.place_cut_piece(ci, new, *piece, ends),
+                _ => false,
             };
             if !placed {
                 self.release_cut_piece(ci);
                 continue;
             }
             // A curve that is as it was still runs the way that was known, whoever read it.
-            let as_it_was = matches!(updated, Some(Updated { new: None, .. }));
             if order.is_some() || !as_it_was {
                 self.set_cut_order(ci, order.clone());
             }
@@ -1072,12 +1112,14 @@ impl Sketch {
         (drawn && matches!(curve.kind, CurveKind::Spline { .. } | CurveKind::Conic { .. })).then_some(0.0)
     }
 
-    fn place_cut_piece(&mut self, ci: usize, new: &Source, reading: bspline::Carried, span: [f64; 2]) -> bool {
+    /// Piece `ci` on `new`, at the shares that `reading` gives for `span`, and where its ends are then.
+    /// `None` where `new` has no such piece. Nothing is changed.
+    fn cut_piece_on(&self, ci: usize, new: &Source, reading: bspline::Carried, span: [f64; 2]) -> Option<(Piece, [Vec2; 2])> {
         let on = |s: f64| if reading.reversed { reading.shift - s } else { reading.shift + s };
         let mut span = span.map(on);
         if !new.closed {
             if span.iter().any(|s| !(*s >= -SAME_SHARE && *s <= 1.0 + SAME_SHARE)) {
-                return false;
+                return None;
             }
             span = span.map(|s| s.clamp(0.0, 1.0));
         }
@@ -1085,17 +1127,24 @@ impl Sketch {
             let turn = if new.closed { s.floor() } else { 0.0 };
             Some(Place { u: new.at_share(s - turn)?, turn, share: Some(s - turn) })
         };
-        let Some((a, b)) = place(span[0]).zip(place(span[1])) else { return false };
-        let Ok(piece) = new.between(a, b) else { return false };
-        let Some((p, q)) = self.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
+        let (a, b) = (place(span[0])?, place(span[1])?);
+        let piece = new.between(a, b).ok()?;
+        let (p, q) = self.curves.get(ci).and_then(|c| c.kind.ends())?;
         // From the source itself, so that two pieces that share an end put it at one place.
         let at = |i: usize, place: Place| if self.point_locked(i) { self.point(i) } else { new.point(place.u).or_else(|| self.point(i)) };
-        let Some((p, q)) = at(p, a).zip(at(q, b)) else { return false };
+        let (p, q) = (at(p, a)?, at(q, b)?);
         // As the next refresh computes it, from where the ends are: the place found again for a point
         // differs from the one it was put at in the last bit. An end that stays elsewhere has none.
-        let placed = new.piece(p, q, span).ok();
-        // The ends last: a piece that can't be stored is as it was.
-        if !self.put_piece(ci, new, placed.unwrap_or(piece), true) {
+        let piece = new.piece(p, q, span).unwrap_or(piece);
+        // All that storing it asks for but room, which was counted: it can't fail once others have moved.
+        new.span(&piece)?;
+        piece.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some((piece, [p, q]))
+    }
+
+    /// Store `piece` of `new` as piece `ci`, with its ends at `[p, q]`: these last, so that one that can't
+    /// be stored is as it was.
+    fn place_cut_piece(&mut self, ci: usize, new: &Source, piece: Piece, [p, q]: [Vec2; 2]) -> bool {
+        if !self.put_piece(ci, new, piece, true) {
             return false;
         }
         if let Some((a, b)) = self.curves.get(ci).and_then(|c| c.kind.ends()) {
