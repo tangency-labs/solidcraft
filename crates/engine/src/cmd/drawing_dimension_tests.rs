@@ -275,6 +275,36 @@ fn a_reviewed_width_reports_each_limit_separately_before_rounding() {
 }
 
 #[test]
+fn a_reviewed_placement_is_required_even_for_identical_copies() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "front"}}))["plane"].clone();
+    let edge = json!([{"edge": [0, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "type": "vertical", "entities": edge, "text_at": [-20, 15]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [100, 0, 0]}))["occurrence"].clone();
+    let (mut s, view) = drawn_from_the_front(s);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let length = |at: [i32; 3]| json!({"length": {"edge": {"point": at, "path": [part["occurrence"]]}}});
+    let height = add(&mut s, view, length([0, 0, 15]));
+    let mut pair =
+        json!({"plane": plane, "constraint": "k1", "sheet": sheet, "view": ids::encode(view), "dimension": height["dimension"], "path": [copy]});
+    let wrong = comparison(&mut s, &pair);
+    assert_eq!(wrong["status"], "unresolved", "{wrong}");
+    assert_eq!(wrong["differences"], json!([]));
+    pair["path"] = json!([part["occurrence"]]);
+    let right = comparison(&mut s, &pair);
+    assert_eq!(right["status"], "equivalent", "{right}");
+    assert_eq!(right["model"]["nominal"], 30.0);
+    // The supplied pair wins even though the view still holds a dimension of exactly 30.
+    pair["dimension"] = add(&mut s, view, length([40, 0, 30]))["dimension"].clone();
+    let other = comparison(&mut s, &pair);
+    assert_eq!(other["status"], "changed", "{other}");
+    assert_eq!(other["differences"], json!(["nominal"]));
+}
+
+#[test]
 fn a_reviewed_pair_never_falls_back_to_matching_by_value() {
     let (mut s, pair) = reviewed_width();
     for key in ["path", "plane", "constraint", "sheet", "view", "dimension"] {
