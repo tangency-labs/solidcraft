@@ -217,6 +217,8 @@ fn a_reviewed_width_uses_the_current_model_and_keeps_absolute_sheet_limits() {
     let drawing = ids::encode(s.drawing("test").unwrap().id);
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "parameters.change", json!({"name": "L", "expression": "80.05 mm"}));
+    // A view must keep at least one visible body when the measured one is hidden.
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [88, 0, 0], "body_name": "Other"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let live = comparison(&mut s, &pair);
     assert_eq!(live["status"], "changed", "{live}");
