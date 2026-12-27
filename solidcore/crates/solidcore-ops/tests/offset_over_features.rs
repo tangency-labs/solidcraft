@@ -338,6 +338,20 @@ fn an_inside_corner_round_that_a_hole_opens_follows_its_side() {
     }
 }
 
+/// A side moved out until the hole at its end of the round is closed: the round goes with it, also
+/// where a second hole has cut the round off its other side.
+#[test]
+fn a_round_that_two_holes_open_follows_its_side_past_the_hole_there() {
+    let d = 2.0;
+    let holes = [[40.0, 10.0, 1.5], [30.0, 0.0, 1.5]];
+    let b = moved(drilled(plate(0.0), &holes), [40.0, 34.0, 5.0], d).unwrap();
+    same_volume("an outside corner", &b, &drilled(plate(d), &holes));
+
+    let holes = [[26.0, 20.0, 1.5], [20.0, 26.0, 1.5]];
+    let b = moved(drilled(angle_plate(0.0), &holes), [36.0, 20.0, 5.0], d).unwrap();
+    same_volume("an inside corner", &b, &drilled(angle_plate(d), &holes));
+}
+
 /// Where such a hole cannot be filled and drilled again, the move is refused and the part stays as
 /// it was: the round is never left behind.
 #[test]

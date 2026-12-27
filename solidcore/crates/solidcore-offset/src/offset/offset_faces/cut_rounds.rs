@@ -294,21 +294,37 @@ fn larger_end(
     Ok(false)
 }
 
-/// Whether a hole parts a round beside one of the plane `faces` from the faces it rolls on
-/// ([`cut_round_beside`]).
+/// Whether a hole parts a round from one of the plane `faces` that the round touches, or several
+/// holes that run into each other do ([`cut_round_beside`] asks for one hole, and for the other
+/// plane beside it too).
 ///
 /// # Errors
 ///
 /// Those of the topology queries.
-pub(crate) fn hole_cuts_a_round_beside(
+pub(crate) fn holes_cut_a_round_beside(
     k: &Kernel,
     b: &mut Brep,
     faces: &[FaceId],
     tol: f64,
 ) -> Result<bool> {
     for &moved in faces {
-        if cut_round_beside(k, b, moved, faces, &[], tol)?.is_some() {
-            return Ok(true);
+        let Some(plane) = consumed::plane(b, moved)? else {
+            continue;
+        };
+        let mut seen = vec![moved];
+        let mut walls = neighbours(b, moved)?;
+        let mut i = 0;
+        while let Some(&wall) = walls.get(i) {
+            i += 1;
+            if seen.contains(&wall) || !facing(k, b, wall, tol)?.is_some_and(|(_, way)| way < 0.0) {
+                continue;
+            }
+            let (rounds, _) = rounds_around_hole(k, b, wall, &plane, &mut Vec::new(), tol)?;
+            if rounds.iter().any(|round| !faces.contains(&round.face)) {
+                return Ok(true);
+            }
+            seen.push(wall);
+            walls.extend(neighbours(b, wall)?);
         }
     }
     Ok(false)
