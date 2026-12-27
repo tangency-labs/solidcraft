@@ -143,16 +143,8 @@ fn a_hollow_wall_round_recipe_saves_and_rebuilds_with_its_smooth_bridge() {
                 "sketch": "Hollow", "distance": 10, "operation": "cut", "targets": ["Block"]
             }),
         );
-        run(
-            &mut s,
-            "solid.fillet",
-            json!({"name": "Tip", "edges": [[0, 40, 5]], "radius": tip_radius}),
-        );
-        run(
-            &mut s,
-            "solid.fillet",
-            json!({"name": "Bottom", "edges": [[0, 20, 0]], "radius": radius}),
-        );
+        run(&mut s, "solid.fillet", json!({"name": "Tip", "edges": [[0, 40, 5]], "radius": tip_radius}));
+        run(&mut s, "solid.fillet", json!({"name": "Bottom", "edges": [[0, 20, 0]], "radius": radius}));
         let measure = |s: &mut Session, when: &str| {
             let measured = run(s, "inspect.measure", json!({"bodies": ["Block"]}));
             let body = &measured["bodies"][0];
@@ -171,23 +163,10 @@ fn a_hollow_wall_round_recipe_saves_and_rebuilds_with_its_smooth_bridge() {
         let before = measure(&mut s, "before saving");
         let saved = s.doc.to_json();
         let mut back = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
-        assert!(
-            back.model.results.iter().all(|r| r.error.is_none()),
-            "{:?}",
-            back.model.results
-        );
-        let kinds = |s: &Session| {
-            s.doc
-                .features
-                .iter()
-                .map(|f| f.kind.clone())
-                .collect::<Vec<_>>()
-        };
+        assert!(back.model.results.iter().all(|r| r.error.is_none()), "{:?}", back.model.results);
+        let kinds = |s: &Session| s.doc.features.iter().map(|f| f.kind.clone()).collect::<Vec<_>>();
         assert_eq!(kinds(&back), kinds(&s));
         let rebuilt = measure(&mut back, "rebuilt");
-        assert!(
-            (rebuilt - before).abs() < 1e-3,
-            "r={tip_radius}, R={radius}: {before} -> {rebuilt}"
-        );
+        assert!((rebuilt - before).abs() < 1e-3, "r={tip_radius}, R={radius}: {before} -> {rebuilt}");
     }
 }
