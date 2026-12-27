@@ -664,8 +664,9 @@ fn a_named_placement_keeps_its_pick_where_another_one_meets_it() {
 }
 
 /// T15f: where the placement named has no face at a pick, another placement of the part that has
-/// one there takes it, as before. The second bar stands 100 along Y: its `s2` at (20, 110, 5) is
-/// (20, 10, 5) in the bar's own frame. A point on neither is refused by the bar's name.
+/// one there takes it, as before; a hidden one only where the part's own name, `Bar`, is given
+/// (T15g). The second bar stands 100 along Y: its `s2` at (20, 110, 5) is (20, 10, 5) in the bar's own
+/// frame. A point on neither is refused by the bar's name.
 #[test]
 fn a_pick_off_the_named_placement_is_another_placement_s() {
     let cases: [&[&str]; 3] = [&[], &["Bar"], &["Bar", "Bar (Part:2)"]];
@@ -681,9 +682,46 @@ fn a_pick_off_the_named_placement_is_another_placement_s() {
         let picks = kept_picks(&s, r["feature"].as_u64().unwrap());
         assert!(same_points(&picks, &[[20.0, 0.0, 5.0], [20.0, 10.0, 5.0]]), "{hidden:?} hidden: {picks:?}");
         run(&mut s, "edit.undo", json!({}));
-        let r = run(&mut s, "surface.rebuild", bar_walls(&[[20.0, 10.0, 5.0]], "Bar (Part:2)"));
-        let picks = kept_picks(&s, r["feature"].as_u64().unwrap());
-        assert!(same_points(&picks, &[[20.0, 10.0, 5.0]]), "{hidden:?} hidden: {picks:?}");
+        if hidden.is_empty() {
+            let r = run(&mut s, "surface.rebuild", bar_walls(&[[20.0, 10.0, 5.0]], "Bar (Part:2)"));
+            let picks = kept_picks(&s, r["feature"].as_u64().unwrap());
+            assert!(same_points(&picks, &[[20.0, 10.0, 5.0]]), "{picks:?}");
+        }
+    }
+}
+
+/// T15g: a further placement given by its name is the only hidden one that takes a pick. The bars
+/// stand as in T15f. At (20, 10, 5) only the first has a wall: with `Bar (Part:2)` named it takes the
+/// pick while it is shown and is refused by the name given once it is hidden, for Rebuild and Convert to
+/// NURBS, and nothing is added. The second one's own wall, at (20, 110, 5), is found, hidden or not.
+#[test]
+fn a_hidden_placement_does_not_take_the_pick_of_another_one_named() {
+    let (first, second) = ("Bar", "Bar (Part:2)");
+    let cases: [(&[&str], bool); 4] = [(&[], true), (&[second], true), (&[first], false), (&[first, second], false)];
+    for command in ["surface.rebuild", "surface.convert_to_nurbs"] {
+        for (hidden, found) in cases {
+            let why = format!("{command}, {hidden:?} hidden");
+            let mut s = Session::default();
+            two_bars(&mut s, 100.0);
+            if !hidden.is_empty() {
+                run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+            }
+            let asked = |at: [f64; 3]| match command {
+                "surface.rebuild" => bar_walls(&[at], second),
+                _ => json!({"faces": [at], "body": second}),
+            };
+            let features = s.doc.features.len();
+            let off = s.execute(command, &asked([20.0, 10.0, 5.0]));
+            if found {
+                off.unwrap_or_else(|e| panic!("{why}: {e}"));
+                run(&mut s, "edit.undo", json!({}));
+            } else {
+                let e = off.expect_err(&why).to_string();
+                assert!(e.contains("no face of `Bar (Part:2)` at [20, 10, 5]"), "{why}: {e}");
+            }
+            assert_eq!(s.doc.features.len(), features, "{why}");
+            run(&mut s, command, asked([20.0, 110.0, 5.0]));
+        }
     }
 }
 

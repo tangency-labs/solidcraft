@@ -474,7 +474,7 @@ pub(super) fn picked_face(
                 let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
                 let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
                 let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
-                let frame = s.body_frames().iter().find(|(w, _, _)| *w == b.name).map(|(_, _, m)| *m);
+                let frame = named_face_frame(s, body, b);
                 PickedBody { shown: b.name.clone(), model_name: b.name.clone(), at, frame }
             }
         }
@@ -486,6 +486,21 @@ pub(super) fn picked_face(
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok(((model_name, at, mb, fi), frame))
+}
+
+/// Where a face of the model body `b` given by its name is shown: a face's name says nothing of the
+/// placement. It is the placement `body` names, hidden or not; else a shown one before a hidden one,
+/// the part's first before the others. One that is mirrored or scaled, which has no cage, is taken
+/// only where it is named or there is no other. `None` for a body that isn't placed.
+fn named_face_frame(s: &Session, body: Option<&str>, b: &solidcraft_doc::ModelBody) -> Option<solidcraft_doc::Mat> {
+    let named = body.map(|n| crate::frames::named_placement(n).unwrap_or_else(|| n.to_owned()));
+    let frames = s.body_frames();
+    let placements = frames.iter().filter(|(_, own, _)| own == b.definition_name());
+    let on = placements.min_by_key(|(placement, _, m)| {
+        let no_cage = crate::doc::forms::Placement::from_matrix(m).is_err();
+        (named.as_ref() != Some(placement), no_cage, !s.body_visible(placement), *placement != b.name)
+    });
+    on.map(|(_, _, m)| *m)
 }
 
 /// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to

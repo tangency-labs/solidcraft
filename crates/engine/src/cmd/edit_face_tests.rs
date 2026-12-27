@@ -354,13 +354,32 @@ fn form_mode_refuses_a_pick_off_the_placement_named() {
     }
 }
 
-/// The panel's part placed three times, the first placement left out by the active configuration, so
-/// that no body has the panel's own name: the second is turned 90 degrees about Z and stands at
-/// x = 100, the third 40 along -Y. The panel's end (30, 0, 5) is at (100, 30, 5) and at (30, -40, 5).
+/// The panel's part placed three times: as made, turned 90 degrees about Z and standing at x = 100,
+/// and 40 along -Y. With `without_first` the active configuration leaves the first placement out, so
+/// that no body shown has the panel's own name.
+fn three_panels(s: &mut Session, without_first: bool) {
+    let first = run(s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    panel(s);
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+    run(s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "translate": [100, 0, 0]}));
+    run(s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, -40, 0]}));
+    if without_first {
+        run(s, "config.configure", json!({"occurrences": [first]}));
+        run(s, "config.row", json!({"name": "Without first", "values": {format!("suppress_occurrence:{first}"): true}}));
+        run(s, "config.activate", json!({"row": "Without first"}));
+    }
+}
+
+/// The three placements of [`three_panels`] without the first. The panel's end (30, 0, 5) is at
+/// (100, 30, 5) on the second and at (30, -40, 5) on the third.
+///
 /// Form mode named one placement and picked on the other finds the other's face, and its cage is
 /// drawn there: over y 0 to 30 on the second, over x 0 to 30 on the third. Every point dragged 3 along
 /// the world's Y and finished is (3, 0, 0) in the frame of the second, (0, 3, 0) in the third's, so
-/// the sheet picked on is moved 3 along Y as drawn. Also where both are hidden.
+/// the sheet picked on is moved 3 along Y as drawn. Where both are hidden the one named is the only
+/// one it is found on: a pick on the other is refused and opens nothing.
 #[test]
 fn form_mode_draws_the_cage_on_the_placement_the_face_was_found_on() {
     let (second, third) = ("Panel (Part:2)", "Panel (Part:3)");
@@ -372,20 +391,17 @@ fn form_mode_draws_the_cage_on_the_placement_the_face_was_found_on() {
         for (stands, at, along, kept) in [on_second, on_third] {
             for named in [second, third] {
                 let mut s = Session::default();
-                let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
-                panel(&mut s);
-                run(&mut s, "component.activate", json!({"component": "root"}));
-                run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
-                run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
-                run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "translate": [100, 0, 0]}));
-                run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, -40, 0]}));
-                run(&mut s, "config.configure", json!({"occurrences": [first]}));
-                run(&mut s, "config.row", json!({"name": "Without first", "values": {format!("suppress_occurrence:{first}"): true}}));
-                run(&mut s, "config.activate", json!({"row": "Without first"}));
+                three_panels(&mut s, true);
                 if !hidden.is_empty() {
                     run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
                 }
                 let why = format!("{named} named, picked on {stands}, {hidden:?} hidden");
+                if named != stands && !hidden.is_empty() {
+                    let e = s.execute("form.edit_face", &json!({"face": at, "body": named})).expect_err(&why).to_string();
+                    assert!(e.contains(&format!("no face of `{named}`")), "{why}: {e}");
+                    assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+                    continue;
+                }
                 let opened = run(&mut s, "form.edit_face", json!({"face": at, "body": named}));
                 let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
                 let low = points.iter().map(|p| p[along]).fold(f64::INFINITY, f64::min);
@@ -407,6 +423,69 @@ fn form_mode_draws_the_cage_on_the_placement_the_face_was_found_on() {
                 assert!(low.abs() < 1e-6 && (high - 30.0).abs() < 1e-6, "{why}: the sheet runs from {low} to {high}");
             }
         }
+    }
+}
+
+/// The panel's face given by its name, which says nothing of the placement. The net spans x 0 to 30
+/// and y -10 to 10 in the panel's frame, so the cage's lowest x and y are (0, -10) on the first
+/// placement of [`three_panels`], (90, 0) on the second and (0, -50) on the third. It lies on the
+/// placement named, hidden or not; else on the first of the shown ones, or the first of all where
+/// none is shown. Every point dragged 3 along the world's Y is saved as (3, 0, 0) from the second,
+/// turned one, and as (0, 3, 0) from the others.
+#[test]
+fn form_mode_given_a_face_by_name_draws_the_cage_on_a_shown_placement() {
+    let (first, second, third) = ("Panel", "Panel (Part:2)", "Panel (Part:3)");
+    let on_first = ([0.0, -10.0], [0.0, 3.0, 0.0]);
+    let on_second = ([90.0, 0.0], [3.0, 0.0, 0.0]);
+    let on_third = ([0.0, -50.0], [0.0, 3.0, 0.0]);
+    type Case<'a> = (bool, &'a [&'a str], Option<&'a str>, ([f64; 2], [f64; 3]));
+    let cases: [Case; 15] = [
+        // the first placement left out: the panel's own name is no placement's
+        (true, &[], None, on_second),
+        (true, &[], Some(first), on_second),
+        (true, &[], Some(second), on_second),
+        (true, &[], Some(third), on_third),
+        (true, &[second], None, on_third),
+        (true, &[second], Some(first), on_third),
+        (true, &[second], Some(second), on_second),
+        (true, &[second, third], None, on_second),
+        (true, &[second, third], Some(third), on_third),
+        // all three there
+        (false, &[], None, on_first),
+        (false, &[], Some(first), on_first),
+        (false, &[], Some(second), on_second),
+        (false, &[first], None, on_second),
+        (false, &[first], Some(first), on_first),
+        (false, &[first, second, third], None, on_first),
+    ];
+    for (without_first, hidden, named, (corner, kept)) in cases {
+        let why = format!("first left out {without_first}, {hidden:?} hidden, {named:?} named");
+        let mut s = Session::default();
+        three_panels(&mut s, without_first);
+        if !hidden.is_empty() {
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        }
+        let name = solidcraft_doc::naming::face_names(s.model.state().body(first).unwrap())[0].clone();
+        let mut asked = json!({"face": {"name": name}});
+        if let Some(named) = named {
+            asked["body"] = json!(named);
+        }
+        let opened = run(&mut s, "form.edit_face", asked);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        for (axis, low) in corner.into_iter().enumerate() {
+            let lowest = points.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+            assert!((lowest - low).abs() < 1e-9, "{why}: the cage starts at {lowest} along axis {axis}, not {low}");
+        }
+        let ids: Vec<usize> = (0..points.len()).collect();
+        let dragged: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 3.0, 0.0], p)).collect();
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": dragged}));
+        run(&mut s, "form.prototype.commit", json!({}));
+        let vectors = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { field, .. } => Some(field.vectors.clone()),
+            _ => None,
+        });
+        let vectors = vectors.expect("the Edit Face");
+        assert!(!vectors.is_empty() && vectors.iter().all(|&v| near(v, kept)), "{why}: {vectors:?}");
     }
 }
 

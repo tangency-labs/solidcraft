@@ -175,10 +175,12 @@ pub(super) struct PickedBody {
 }
 
 /// The body the command's `nth` pick seen at `at` is on, as shown in `world`. With `body` named it
-/// is the placement of that name, hidden or not, where that one has a face there ([`taken_to`]): another placement can have a face at the
-/// same point. Else it is the shown body with a face there ([`face_near`]), so a hidden body never
-/// takes a pick meant for what is on screen; with `body` named only the bodies of that name count,
-/// and the hidden ones too where no shown one is there.
+/// is the placement of that name, hidden or not, where that one has a face there ([`taken_to`]):
+/// another placement can have a face at the same point. Else it is the shown body with a face there
+/// ([`face_near`]), so a hidden body never takes a pick meant for what is on screen; with `body`
+/// named only the placements of that part count. Where no shown one is there either, a hidden one is
+/// taken only by its name: the part's own name (`Bar`) is every placement's, that of a further
+/// placement (`Bar (Part:2)`) only its own.
 pub(super) fn picked_body(
     s: &Session,
     cmd: &str,
@@ -198,7 +200,11 @@ pub(super) fn picked_body(
     let shown = || scoped().filter(|b| s.body_visible(&b.name));
     let b = match (face_near(shown(), seen), body) {
         (Some(b), _) => b,
-        (None, Some(name)) => face_near(scoped(), seen).ok_or_else(|| no_face_near(cmd, scoped(), Some(name), seen))?,
+        (None, Some(name)) => {
+            let placement = crate::frames::named_placement(name);
+            let named = scoped().filter(|b| placement.as_ref().is_none_or(|n| b.name == *n));
+            face_near(named, seen).ok_or_else(|| no_face_near(cmd, scoped(), Some(placement.as_deref().unwrap_or(name)), seen))?
+        }
         (None, None) => return Err(no_face_near(cmd, shown(), None, seen)),
     };
     let own = picked.and_then(|seen| crate::frames::in_body_frame(s, &b.name, seen)).unwrap_or(at);
