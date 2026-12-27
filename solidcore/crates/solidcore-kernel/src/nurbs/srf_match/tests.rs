@@ -453,7 +453,7 @@ fn a_side_off_its_curve_by_a_fit_s_error_is_put_on_it() {
         assert!(off < 1e-9, "{off:e} off the arc at {v}");
         for u in [0.0, 0.3, 0.7, 1.0] {
             let moved = (point(&made, u, v).unwrap() - point(&s, u, v).unwrap()).length();
-            let most = 5e-3 * (1.0 - u).powi(3) + 1e-12;
+            let most = 5e-3 * crate::math::det::powi(1.0 - u, 3) + 1e-12;
             assert!(moved <= most, "{moved:e} at ({u}, {v})");
         }
     }
@@ -493,7 +493,7 @@ fn a_sheet_that_passes_a_plane_by_a_hair_is_kept_behind_it() {
         let (mut before, mut after, mut moved) = (0.0_f64, 0.0_f64, 0.0_f64);
         for i in 0..=2000 {
             // the hair is beside the side: within 1e-3 of it
-            let u = (f64::from(i) / 2000.0).powi(3);
+            let u = crate::math::det::powi(f64::from(i) / 2000.0, 3);
             let (a, b) = (point(&s, u, 0.4).unwrap(), point(&made, u, 0.4).unwrap());
             before = before.max(a.z);
             after = after.max(b.z);

@@ -11,8 +11,9 @@
 //!
 //! **A side** ([`side_onto`]). Only its row of control points is set, to the curve through the
 //! nearest points of the target at the row's Greville abscissae ([`interp`]). The surface's knots
-//! along the side are halved until the side lies on the target between the stations too: it is
-//! measured there, never assumed.
+//! along the side are halved until the side lies on the target at points between the stations too.
+//! Those are samples: a caller that needs the whole side on the target proves it
+//! ([`crate::query::tool_fit`]).
 //!
 //! **A plane** ([`kept_behind`]). A control point past the plane is put on it. A net lies farther
 //! from its surface than the surface passes the plane, so the spans of the control points that
@@ -42,7 +43,7 @@ const BETWEEN: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
 
 /// `srf` with its side `side` on the target `nearest` gives the nearest point of (`None`: the
 /// target is not there), refined along the side as that needs: the side within `on` of the
-/// target, no control point moved farther than `within`. `None` where the side lies within `on` of
+/// target at the points asked, no control point moved farther than `within`. `None` where the side lies within `on` of
 /// the target already, is farther than `within` from it somewhere, or cannot be put on it.
 ///
 /// # Errors

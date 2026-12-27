@@ -1536,19 +1536,33 @@ fn split_fitted(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Bod
     let parts = fitted_parts(body, sheet, face);
     match parts {
         // a part turned inside out has no volume, or one below 0
-        Ok(Some(parts)) if closed_solids(&parts)? && parts.iter().all(|p| p.volume_at(1e-6).is_some_and(|v| v > 0.0)) => Ok(Some(parts)),
+        Ok(Some(parts)) if closed_solids(&parts)? && have_volume(&parts)? => Ok(Some(parts)),
         Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
         _ => Ok(None),
     }
 }
 
-/// The parts [`split_fitted`] asks for, closed or not; `None` where nothing of the tool moves.
+/// Whether every one of `parts` has a volume above 0; one that can't be measured has none. Stopped
+/// work is passed on as stopped.
+fn have_volume(parts: &[Body]) -> Result<bool> {
+    for p in parts {
+        match p.measured_volume() {
+            Ok(v) if v > 0.0 => {}
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The parts [`split_fitted`] asks for, closed or not; `None` where nothing of the tool moves, and
+/// for a face held by its definition ([`held_by_definition`]), whose net is not its own to move.
 fn fitted_parts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let r = sheet.record();
     let own = face_patch(sheet, face)?;
-    if held_by_definition(&own.surface) || own.domain.iter().flatten().any(|x| !x.is_finite()) {
+    if r.faces.get(face).is_none_or(|f| held_by_definition(&f.surface)) || own.domain.iter().flatten().any(|x| !x.is_finite()) {
         return Ok(None);
     }
-    let r = sheet.record();
     let stated = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
     let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
     let tool = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
@@ -1625,9 +1639,7 @@ fn split_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<
 /// Split a body with faces of another body exactly as they are, bounded where they end and never
 /// extended (#9305): `faces` (in `sheet`'s face order) and `face` are the tool, and `face` gives
 /// the sides (parts on its back first, as [`split_body`]). The faces must join into one sheet:
-/// picks in separate pieces are refused. A sheet of one untrimmed face that lies a hair off the
-/// body's own edges, by its fit's error, is put onto them where it does not cut the body through
-/// as it is ([`split_fitted`], #41734). Faces that do not cut the body into closed solids (they
+/// picks in separate pieces are refused. Faces that do not cut the body into closed solids (they
 /// end inside it, or miss it) are refused, so the body never comes back with a slit. Each part's history is over `[body]`.
 pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "split_body_by_faces");
@@ -1640,14 +1652,10 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
         return Err(invalid(format!("the tool body has no face {missing}")));
     }
     let parts = split_by_sheet(body, sheet, face, &picked)?;
-    if closed_solids(&parts)? {
-        return Ok(parts);
+    if !closed_solids(&parts)? {
+        return Err(invalid("the tool faces do not cut the body through"));
     }
-    // a sheet of one face that fills its surface's box is that surface, so it can be put onto the
-    // body as Split Body's extended tool is
-    let fills_its_box = sheet.face_count() == 1 && solidcore_ops::surface_cvs::control_net(sheet.record()).is_ok();
-    let fitted = if fills_its_box { split_fitted(body, sheet, face)? } else { None };
-    fitted.ok_or_else(|| invalid("the tool faces do not cut the body through"))
+    Ok(parts)
 }
 
 /// Split a body with every face of the surface body `sheet` exactly as it is, never extended,
@@ -2559,6 +2567,8 @@ mod tests {
         if let Ok(parts) = split_body(&block, &SplitTool::Face { body: &round, face: 0 }) {
             assert_eq!(parts.len(), 1, "{:?}", volumes(&parts));
         }
+        // nor is its net put onto a body in the round's place
+        assert!(fitted_parts(&rounded, &round, 0).unwrap().is_none());
         let why = split_body_not_continued(&block, &round, 0).unwrap().unwrap_or_default();
         assert!(why.contains("a round, a sweep or a ball patch"), "{why}");
     }
@@ -2921,12 +2931,22 @@ mod tests {
             assert!((v[0] - wedge).abs() < within, "{case}: a wedge of {}, not {wedge}", v[0]);
             let whole = plate.volume_at(1e-8).unwrap();
             assert!((v[0] + v[1] - whole).abs() < 0.01, "{case}: {v:?} of {whole}");
-            // the skin as it is, not extended, ends on the plate's own edges and cuts it the same
-            let as_it_is = split_body_by_faces(&plate, &skin, 0, &[0]).unwrap();
-            let mut w: Vec<f64> = as_it_is.iter().map(|p| p.volume_at(1e-8).unwrap()).collect();
-            w.sort_by(f64::total_cmp);
-            assert!(w.len() == 2 && (w[0] - v[0]).abs() < 1e-3, "{case}: {w:?} as it is, {v:?} extended");
         }
+        // faces asked to cut exactly as they are never move: this one is refused, a hair off
+        let (plate, skin) = skin_over_a_pocket(POCKETS[0], false, false, 0.0);
+        assert!(split_body_by_faces(&plate, &skin, 0, &[0]).is_err());
+    }
+
+    /// A fitted cut whose volume check is cancelled is passed on as stopped, not taken
+    /// for a cut without a volume.
+    #[test]
+    fn a_stopped_volume_check_is_passed_on() {
+        let [part, other] = [5.0, 6.0].map(|r| [cylinder(Vec3::ZERO, Vec3::Z, r, 10.0).unwrap()]);
+        assert!(have_volume(&part).unwrap());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let stopped = stop.within(|| have_volume(&other));
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
     }
 
     /// The skin of #41734 moved off the plate cuts nothing and leaves it whole.

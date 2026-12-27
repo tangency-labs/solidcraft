@@ -979,7 +979,7 @@ fn tool_on(k: &Kernel, surface: &Surface) -> solidcore::Result<Result<Tool>> {
 /// moves farther than `within` at each step. For a tool that was fitted to the solid's own edges,
 /// so it is off them by its fit's error, more than a cut takes for touching. `None` where nothing
 /// of the tool moves, and for a tool the kernel does not hold as a polynomial spline over its
-/// whole box. `target` is unchanged.
+/// whole box, or that covers only a part of that box. `target` is unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `within` that is negative or not finite; the kernel's errors.
@@ -993,7 +993,7 @@ pub fn fitted_tool(tool: &Tool, target: &Body, within: f64) -> Result<Option<Too
     }
     run_on("fitted_tool", &[("brep", target)], |k| {
         let m = made(k, tool)?;
-        match onto_solid(k, &m.surface, &target.lock(), within)? {
+        match onto_solid(k, &m.surface, &m.domain, &target.lock(), within)? {
             Some(surface) => Ok(tool_on(k, &surface)?.map(Some)),
             None => Ok(Ok(None)),
         }
