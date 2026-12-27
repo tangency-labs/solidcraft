@@ -129,6 +129,9 @@ mod inset_tests;
 mod intersection;
 #[cfg(test)]
 mod intersection_curve_tests;
+mod intersection_past;
+#[cfg(test)]
+mod intersection_past_tests;
 mod iso;
 #[cfg(test)]
 mod issue_1038_tests;
@@ -534,6 +537,7 @@ pub use iges_out::iges_export_bodies;
 pub use inset::inset_face;
 pub use intersection::MeetingEdge;
 pub use intersection::meeting_edges;
+pub use intersection_past::{MeetingPast, meeting_edges_past};
 pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
@@ -718,6 +722,7 @@ pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]

@@ -224,6 +224,51 @@ fn pasted_sketch_reference_uses_a_sources_pending_placement() {
     assert!(point.dist(cad_values::Vec3::new(9., 3., 0.)) < 1e-6, "{point:?}");
 }
 
+/// An Intersection Curve past the edges follows a sheet whose part is moved again after it was made: a
+/// level sheet of the part, at z = 3 over x = -30…-5 and y = -15…25 when the curve is made, and an upright
+/// one of the root on x = 0 over y = -20…20 from z = 5 up. Moved by (0, -3, -2) the level one is at z = 1
+/// over y = -18…22, so the line x = 0, z = 1 runs over y = -18…20. The same with the sheet given by a
+/// point on its one face, and in the file opened again.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_intersection_curve_past_the_edges_follows_a_part_moved_again() {
+    for floor in [json!({"body": "Floor"}), json!({"body": "Floor", "face": [-10, 5, 3]})] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "F"}));
+        run(&mut s, "sketch.line", json!({"points": [[-30, 0], [-5, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let extruded = json!({"sketch": "F", "curves": ["l1"], "distance": 40, "body_name": "Floor", "direction": "symmetric"});
+        run(&mut s, "surface.extrude", extruded);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 5, 3]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["l1"], "distance": 20, "start_offset": 5, "body_name": "Wall"}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.intersection_curve", json!({"a": floor, "b": {"body": "Wall"}, "past_edge": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let check = |s: &Session, z: f64, ends: [f64; 2], what: &str| {
+            let mut current = s.doc.sketch(sketch).unwrap().clone();
+            let warnings = super::refresh(s, &s.doc, sketch, &mut current);
+            assert!(warnings.is_empty() && current.links.iter().all(|l| !l.lost), "{floor}, {what}: {warnings:?}");
+            let [wire] = current.wires.as_slice() else { panic!("{floor}, {what}: {} curves", current.wires.len()) };
+            assert!(wire.pts.iter().all(|p| p.x.abs().max((p.z - z).abs()) < 1e-5), "{floor}, {what}: {:?}", wire.pts);
+            let (p, q) = (wire.pts.first().unwrap().y, wire.pts.last().unwrap().y);
+            let off = (p.min(q) - ends[0]).abs().max((p.max(q) - ends[1]).abs());
+            assert!(off < 1e-5, "{floor}, {what}: y from {p} to {q}");
+        };
+        check(&s, 3.0, [-15.0, 20.0], "made");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, -3, -2], "capture": false}));
+        check(&s, 1.0, [-18.0, 20.0], "moved again");
+        run(&mut s, "component.capture_position", json!({}));
+        check(&s, 1.0, [-18.0, 20.0], "captured");
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&opened, 1.0, [-18.0, 20.0], "opened again");
+    }
+}
+
 #[test]
 fn a_singly_placed_bodys_projections_keep_following_pending_moves() {
     for reference in [json!({"edge":[25,0,10]}), json!({"face":[25,5,10]}), json!({"vertex":[20,0,10]}), json!({})] {
@@ -3008,8 +3053,15 @@ fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     // The same as giving the two bodies.
     let st = s.model.state();
     let body = |n: &str| Box::new(LinkSource::Body { body: n.to_string() });
-    let whole = resolve(&s.doc, &BTreeMap::new(), &st, &Plane::XY, LinkKind::Include, &LinkSource::Intersection { a: body("Wall"), b: body("Roof") })
-        .unwrap();
+    let whole = resolve(
+        &s.doc,
+        &BTreeMap::new(),
+        &st,
+        &Plane::XY,
+        LinkKind::Include,
+        &LinkSource::Intersection { a: body("Wall"), b: body("Roof"), past_edge: false },
+    )
+    .unwrap();
     let sk = &st.sketch(id).unwrap().sketch;
     assert_eq!(sk.wires.len(), whole.wires.len());
 

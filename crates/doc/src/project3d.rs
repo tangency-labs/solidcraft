@@ -174,9 +174,19 @@ fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
 /// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
 /// ways and as far as the other side reaches: a sheet made here for this alone and never added to
 /// the model (#11048).
-pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
+///
+/// With `past_edge`, where the two would meet if each ran on past its edges, and whether some of
+/// that may be missing, as an edge couldn't be continued far enough. A sketch curve is refused then:
+/// its extrusion is made as long as the other side reaches, so it has no edge of its own there to run
+/// on past.
+pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource, past_edge: bool) -> crate::Result<(Vec<Joined>, bool)> {
     let lost = |s: &LinkSource| crate::DocError::Unknown(format!("{} no longer exists", s.describe()));
     let (sa, sb) = (side_of(st, a)?.ok_or_else(|| lost(a))?, side_of(st, b)?.ok_or_else(|| lost(b))?);
+    if past_edge && [&sa, &sb].iter().any(|side| matches!(side, Side::Curve { .. })) {
+        return Err(crate::DocError::Invalid(
+            "`past_edge` continues bodies and faces, not a sketch curve: pick a body or a face instead, or leave `past_edge` out".into(),
+        ));
+    }
     let unit = |p: &Plane, s: &LinkSource| p.normal().normalized().ok_or_else(|| lost(s));
     // How far each curve is swept: across the other side's bounds, or for two curves as far as a
     // crossing can lie (a + s·na = b + t·nb with a, b within the curves' bounds, so |s|·sin ≤ |a − b|).
@@ -213,7 +223,13 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     // intersection tolerance; ten times that, as when it sews sheets, joins them and nothing else.
     let tol = 10.0 * ba.tolerance().max(bb.tolerance()).max(1e-9);
     let size = ba.size().max(bb.size()).max(1.0);
-    let mut wires = join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol);
+    let (edges, cut_short) = if past_edge {
+        let past = crate::kernel::meeting_edges_past(ba, fa, bb, fb, chord)?;
+        (past.edges, past.cut_short)
+    } else {
+        (crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, false)
+    };
+    let mut wires = join_meeting(edges, tol);
     // Each piece without the joints it runs through smoothly: the same curve on fewer control
     // points, the moves within rounding of the bodies' size.
     for (_, curves) in &mut wires {
@@ -221,7 +237,7 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
             piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
         }
     }
-    Ok(wires)
+    Ok((wires, cut_short))
 }
 
 /// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself

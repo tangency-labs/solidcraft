@@ -252,7 +252,8 @@ pub fn with_fallback<R>(fallback: Fallback, f: impl FnOnce() -> R) -> R {
 pub enum Outcome {
     /// It made the result.
     Made,
-    /// It does not take the operation (or these operands): solidcore ran it.
+    /// It does not take the operation (or these operands), or the router kept from it one its
+    /// interface can't carry: solidcore ran it.
     Declined,
     /// It failed or panicked: solidcore ran it.
     Failed,
@@ -289,7 +290,7 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
 }
 
 /// [`counted`], with the router's words for why solidcore ran it (`does not take it`,
-/// `failed (<error>)`, `does not hold its operand (<why>)`), for the op sink ([`OpEvent::reason`]).
+/// `isn't asked …`, `failed (<error>)`, `does not hold its operand (<why>)`), for the op sink ([`OpEvent::reason`]).
 pub fn counted_with(op: &str, kernel: &str, outcome: Outcome, reason: Option<&str>) {
     {
         let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);

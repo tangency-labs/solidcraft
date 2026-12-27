@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
         .enabled(in_sketch)
-        .contract(&INTERSECTION_CURVE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("a, b: {body} | {face: [x,y,z], body?} | {sketch, curve} (a curve of another sketch, standing in for its extrusion along that sketch's normal): where they meet, as linked 3D curves", created_doc!())),
+        .contract(&INTERSECTION_CURVE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("a, b: {body} | {face: [x,y,z], body?} | {sketch, curve} (a curve of another sketch, standing in for its extrusion along that sketch's normal): where they meet, as linked 3D curves; past_edge?: bool (default false; true, bodies and faces only: where they stop short of each other, each continued past the edges facing the other, on its own surface, until they meet; the bodies are not changed)", created_doc!())),
     CommandSpec::new("sketch.spun_profile", "Spun Profile", crate::checked!("sketch.spun_profile", spun_profile))
         .at("SKETCH", "REFERENCE")
         .icon("spun")
@@ -571,7 +571,7 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
 
 /// Reference tools and named point snaps can construct links without going through `pick`.
 fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Result<()> {
-    if let LinkSource::Intersection { a, b } = src {
+    if let LinkSource::Intersection { a, b, .. } = src {
         check_link_source(s, id, a, cmd)?;
         return check_link_source(s, id, b, cmd);
     }
@@ -976,7 +976,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
                 false
             }
         }
-        LinkSource::Intersection { a, b } => rename_link_body(a, renames) | rename_link_body(b, renames),
+        LinkSource::Intersection { a, b, .. } => rename_link_body(a, renames) | rename_link_body(b, renames),
         LinkSource::FaceOffset { body, from, .. } => {
             let mut changed = false;
             if let Some(new) = renames.get(body.as_str()) {
@@ -1899,6 +1899,15 @@ fn misses_the_face(e: &EngineError) -> bool {
     MISSES.iter().any(|m| said.contains(m))
 }
 
+/// The `past_edge` of a call: whether faces are continued past their edges (not, when left out).
+fn past_edge(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("past_edge") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, "`past_edge` must be true or false")),
+    }
+}
+
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
@@ -1909,11 +1918,7 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
         Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
     };
-    let past_edge = match p.get("past_edge") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad(cmd, "`past_edge` must be true or false")),
-    };
+    let past_edge = past_edge(p, cmd)?;
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
@@ -1979,8 +1984,10 @@ fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let (a, b) = (side("a")?, side("b")?);
-    let made = one_link(s, cmd, LinkKind::Include, LinkSource::Intersection { a: Box::new(a), b: Box::new(b) })?;
-    reply(cmd, SketchLinkResult { made, created: None, param_warnings: Vec::new() })
+    let source = LinkSource::Intersection { a: Box::new(a), b: Box::new(b), past_edge: past_edge(p, cmd)? };
+    let (made, cut) = one_link_noting_cut(s, cmd, LinkKind::Include, source)?;
+    let cut_at_edge = if cut { vec![made.link.clone()] } else { Vec::new() };
+    reply(cmd, SketchLinkResult { made, cut_at_edge, created: None, param_warnings: Vec::new() })
 }
 
 fn spun_profile(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2002,7 +2009,7 @@ fn spun_profile(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let made = one_link(s, cmd, LinkKind::Project, LinkSource::Spun { body, origin, dir })?;
-    reply(cmd, SketchLinkResult { made, created: None, param_warnings: Vec::new() })
+    reply(cmd, SketchLinkResult { made, cut_at_edge: Vec::new(), created: None, param_warnings: Vec::new() })
 }
 
 fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2018,7 +2025,7 @@ fn iso_curve(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let made = one_link(s, cmd, LinkKind::Include, LinkSource::Iso { body, at, dir })?;
-    reply(cmd, SketchLinkResult { made, created: None, param_warnings: Vec::new() })
+    reply(cmd, SketchLinkResult { made, cut_at_edge: Vec::new(), created: None, param_warnings: Vec::new() })
 }
 
 fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {

@@ -158,7 +158,7 @@ fn a_link_reads_the_bodies_of_its_sources() {
     let edge = LinkSource::Edge { body: "A".into(), at };
     let face = LinkSource::Face { body: "B".into(), at };
     assert_eq!(edge.bodies(), ["A"]);
-    assert_eq!(LinkSource::Intersection { a: Box::new(edge), b: Box::new(face) }.bodies(), ["A", "B"]);
+    assert_eq!(LinkSource::Intersection { a: Box::new(edge), b: Box::new(face), past_edge: false }.bodies(), ["A", "B"]);
     assert!(LinkSource::Origin.bodies().is_empty());
 }
 

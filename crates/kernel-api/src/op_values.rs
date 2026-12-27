@@ -56,6 +56,18 @@ pub struct MeetingEdge {
     pub on_own_edge: bool,
 }
 
+/// Where two bodies would meet if each ran on past its edges (`meeting_edges_past`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetingPast {
+    /// The edges they then meet along; none [`MeetingEdge::on_own_edge`], as they are one curve
+    /// whichever body shows a part of it.
+    pub edges: Vec<MeetingEdge>,
+    /// Whether some of the curve may be missing: a side of one that faces the other couldn't be
+    /// continued, or not as far as the curve goes; or, where the two already meet, it would meet the
+    /// other farther off than the smaller of the two is large, and is left as it is.
+    pub cut_short: bool,
+}
+
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {

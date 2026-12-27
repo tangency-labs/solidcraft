@@ -674,6 +674,14 @@ fn held_by_definition(surface: &Surface) -> bool {
     matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. })
 }
 
+/// Whether the surface of face `face` of `sheet`, as a tool cuts by it ([`face_patch`]), is all of
+/// it, however little of it the face covers: a plane, a cylinder, a cone, a sphere or a torus. Any
+/// other ends where its net does.
+pub(crate) fn tool_runs_on(sheet: &Body, face: usize) -> bool {
+    let surface = sheet.record().faces.get(face).map(|f| &f.surface);
+    matches!(surface, Some(Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }))
+}
+
 /// [`solidcore_ops::split::face_tool`], `None` where the question itself fails: the tool is then
 /// taken as it reaches, as before continuing was asked, so a tool that cut needs no answer to
 /// cut still (a cut that stops short is refused as stopping short). Cancelling is passed on.
@@ -933,6 +941,7 @@ fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], v_knots: Vec<f64>, sweep: Ve
 
 /// One patch ready to measure points against: its surface prepared once.
 struct Measured {
+    surface: Surface,
     eval: ExactSurface,
     starts: Starts,
     domain: [[f64; 2]; 2],
@@ -942,7 +951,7 @@ struct Measured {
 impl Measured {
     fn new(p: &Patch) -> Result<Measured> {
         let eval = ExactSurface::new(&p.surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?;
-        Ok(Measured { eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
+        Ok(Measured { surface: p.surface.clone(), eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
     }
 
     /// The nearest point of the patch to `p` (its parameters kept in the patch's box, a
@@ -996,7 +1005,29 @@ impl ToolSide {
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
     /// offset from the nearest patch along its side.
     pub(crate) fn at(&self, p: Vec3) -> f64 {
-        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+        self.near(p).map_or(f64::NAN, |(_, side)| side)
+    }
+
+    /// How far `p` is from the tool, and its side ([`ToolSide::at`]); `None` where it can't be told.
+    pub(crate) fn near(&self, p: Vec3) -> Option<(f64, f64)> {
+        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Whether every point of `curves` (each over its interval) inside `bounds` is proved to be farther than
+    /// `gap` from the tool ([`solidcore_ops::curve_clear::curves_clear_of_surface`]): `Some(false)` where one
+    /// comes that near or isn't proved not to; `None` where the kernel has no bound for a curve or a patch.
+    pub(crate) fn clear_of(&self, curves: &[(brep::Curve, [f64; 2])], bounds: &Aabb3, gap: f64) -> Result<Option<bool>> {
+        let within = [a3(bounds.min), a3(bounds.max)];
+        let mut bounded = true;
+        for m in &self.0 {
+            match solidcore_ops::curve_clear::curves_clear_of_surface(curves, &m.surface, m.domain, within, gap) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => return Ok(Some(false)),
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("how near a curve comes to a surface", e)),
+                Ok(None) | Err(_) => bounded = false,
+            }
+        }
+        Ok(bounded.then_some(true))
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).

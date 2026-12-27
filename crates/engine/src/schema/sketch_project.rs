@@ -540,8 +540,8 @@ intersection_side!(
     "b"
 );
 
-/// Add where two pieces of model geometry meet to the active sketch, as a linked 3D curve. One
-/// undo step.
+/// Add where two pieces of model geometry meet to the active sketch, as a linked 3D curve. With
+/// `past_edge`, where they would meet if each ran on past its edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = sides_required)]
 pub struct IntersectionCurveParams {
@@ -554,6 +554,18 @@ pub struct IntersectionCurveParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IntersectionSideB")]
     pub b: Option<IntersectionSideB>,
+    /// `true`: where the two stop short of each other, each is continued past the edges facing the other,
+    /// on its own surface, until they meet, and the curve is the line they then meet along (on the line
+    /// `surface.trim` with `extend` joins them at). The bodies are not changed. Where they already meet,
+    /// the curve is the one without the option, run on where an edge facing the other cut it short; an edge
+    /// elsewhere that stops short is continued no farther than the smaller of the two is large.
+    /// An edge faces the other when it heads toward it, within half a right angle of the line (or leans
+    /// least, where all lean more and the two don't meet at all). The curve still ends at the sides of the
+    /// narrower one, and at holes.
+    /// Bodies and faces only, not sketch curves.
+    /// Default `false`: as they are, and refused where they don't meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_edge: Option<bool>,
 }
 
 fn sides_required(schema: &mut Schema) {
@@ -810,6 +822,12 @@ pub struct LinkMade {
 pub struct SketchLinkResult {
     #[serde(flatten)]
     pub made: LinkMade,
+    /// `sketch.intersection_curve` with `past_edge`: the link, where some of its curve may be missing: an
+    /// edge facing the other couldn't be continued, or not far enough, or the two already meet and would
+    /// meet once more only farther off than the smaller of them is large (extend that edge first). Told
+    /// when the curve is made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_at_edge: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
