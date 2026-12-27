@@ -5418,7 +5418,7 @@ impl Session {
     /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, once their names are
     /// pinned. Part of a command that can be undone, never of opening a design. One with a body
     /// already missing, or picks that merged, is left as it is: its later features go by the names it
-    /// has. So is one that was in the design `previous` with configurations
+    /// has. So is one that was in the design `previous` with configurations and without a mark
     /// ([`Session::to_name_by_pick`]).
     fn name_bodies_by_pick(&mut self, previous: &Document) {
         if self.model.is_stale() {
@@ -5426,7 +5426,7 @@ impl Session {
         }
         let mut marked = self.counted_with_a_body_per_pick();
         if !self.doc.configs.rows.is_empty() {
-            marked.retain(|id| previous.feature(*id).is_none());
+            marked.retain(|id| previous.feature(*id).is_none_or(|f| f.names_by_pick));
         }
         if marked.is_empty() {
             return;
@@ -7213,7 +7213,12 @@ impl Session {
                         }
                         self.pin_body_names();
                         // Undo takes the mark back with the command that set it, and so does Cancel Sketch.
-                        if saves && !drawing_step && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "sketch.cancel") {
+                        // Hiding a body leaves the design alone.
+                        if saves
+                            && !drawing_step
+                            && !display_only
+                            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "sketch.cancel")
+                        {
                             self.name_bodies_by_pick(&previous_doc);
                         }
                         self.pin_dropped_link_names();

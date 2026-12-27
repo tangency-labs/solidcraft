@@ -125,12 +125,6 @@ fn a_circle_deleted_in_the_open_sketch_of_a_design_of_0_74_0_leaves_the_names() 
     run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!((s.doc.features.clone(), s.undo.len()), (file.clone(), 0));
-    // Cancelled after a change.
-    run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
-    run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
-    run(&mut s, "sketch.cancel", json!({}));
-    assert_eq!(s.doc.features, file);
-    assert_eq!(at(&mut s), saved);
 
     run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
     run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
@@ -141,6 +135,23 @@ fn a_circle_deleted_in_the_open_sketch_of_a_design_of_0_74_0_leaves_the_names() 
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.features, file);
     assert_eq!(at(&mut s), saved);
+}
+
+/// Cancel puts the design back without the mark, and the next edit sets it.
+#[test]
+fn a_cancelled_sketch_leaves_a_design_of_0_74_0_unmarked() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (file, saved) = (s.doc.features.clone(), at(&mut s));
+    run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
+    run(&mut s, "sketch.cancel", json!({}));
+    assert_eq!(s.doc.features, file);
+    assert_eq!(at(&mut s), saved);
+    run(&mut s, "sketch.delete", json!({"sketch": "Posts", "entities": ["b"]}));
+    let left: Vec<(String, f64)> = saved.iter().filter(|(name, _)| name != "Post (2)").cloned().collect();
+    assert_eq!(at(&mut s), left);
 }
 
 /// A new sketch in such a design can be cancelled, and an edit that sets a value to what it is leaves
@@ -336,6 +347,27 @@ fn a_design_with_configurations_marks_only_what_is_made_in_it() {
         json!({"sketch": "Layout", "profiles": profiles, "distance": -5, "operation": "new", "body_name": "Foot", "name": "Feet"}),
     );
     assert_eq!(marked(&s), ["Feet"]);
+}
+
+/// A feature marked in a design with configurations keeps its mark when a lost pick is taken off the list.
+#[test]
+fn a_marked_feature_keeps_its_mark_in_a_design_with_configurations() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "5 mm"}));
+    let profiles = three_circles(&mut s);
+    run(&mut s, "config.configure", json!({"params": ["wide"]}));
+    run(&mut s, "config.row", json!({"name": "Other", "values": {"param:wide": "7 mm"}}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    assert_eq!(marked(&s), ["Pins"]);
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": {"profiles": [{"point": [0, 0]}, {"point": [40, 0]}]}}));
+    assert_eq!(marked(&s), ["Pins"]);
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["a"]}));
+    assert_eq!(at(&mut s), are(&[("Pin (3)", 35.0)]));
 }
 
 /// Picks that touch from the start are one body, and the bodies are counted as before.
