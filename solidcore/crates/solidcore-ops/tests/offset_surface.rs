@@ -2781,3 +2781,65 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }
+
+/// A 40 x 40 sheet with a round hole of radius 5, thickened 2 to either side: the hole's wall is a
+/// cylinder of radius 5 between two circles, whether its rim is one edge or two, and the solid's
+/// volume is (1600 - 25 pi) 2. The wall was written as a cone of half angle 0.
+#[test]
+fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{planar_faces, Curve};
+    use solidcore_ops::CheckLevel;
+    use solidcore_record::brep::Surface;
+    let p = [
+        [-20.0, -20.0, 0.0],
+        [20.0, -20.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [-20.0, 20.0, 0.0],
+    ];
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [3.0, 2.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start,
+        end,
+    };
+    for rim in [
+        vec![arc(0.0, 2.0 * PI)],
+        vec![arc(0.0, PI), arc(PI, 2.0 * PI)],
+    ] {
+        for t in [2.0, -2.0] {
+            let mut curves: Vec<_> = (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect();
+            curves.extend(rim.iter().cloned());
+            let what = format!("a rim of {}, thickened {t}", rim.len());
+            let sheet = planar_faces(&curves).unwrap();
+            thicken(&sheet, t, false).unwrap();
+            assert!(sheet.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let volume = sheet.volume(1e-9).unwrap();
+            assert!(
+                rel(volume, 2.0 * (1600.0 - 25.0 * PI)) < 1e-9,
+                "{what}: {volume}"
+            );
+            let (record, _) = sheet.to_record().unwrap();
+            let round: Vec<_> = record
+                .faces
+                .iter()
+                .map(|f| &f.surface)
+                .filter(|s| !matches!(s, Surface::Plane { .. }))
+                .collect();
+            assert_eq!(round.len(), rim.len(), "{what}: {round:?}");
+            for wall in round {
+                assert!(
+                    matches!(wall, Surface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-12),
+                    "{what}: {wall:?}"
+                );
+            }
+        }
+    }
+}
