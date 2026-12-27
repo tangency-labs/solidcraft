@@ -1307,7 +1307,7 @@ struct Opening {
     /// when it could not be told from what else is filled over there (a rib's foot against a pad
     /// with leaning sides).
     cut: Option<Region2>,
-    /// Whether the step is square and runs all the way round it.
+    /// Whether the step is square and runs all the way round it, with no other thickness in it.
     whole: bool,
 }
 
@@ -1329,18 +1329,41 @@ fn opening_round(q: &Query, pairs: &[Pair], s: &Step, matching: f64) -> Result<O
             let cut = if runs_along(q, under, &opening.outer, foot, level_slack(matching))? {
                 Some(opening.clone())
             } else if s.square && covered.len() == 1 && only_touch(&boolean(&covered, one, BoolOp::Cut, under.faces)?, matching) {
-                covered.into_iter().next()
+                covered.first().cloned()
             } else {
                 None
             };
             let whole = match &cut {
-                Some(c) => s.square && runs_along(q, under, &c.outer, top, level_slack(matching))?,
+                Some(c) => {
+                    s.square
+                        && runs_along(q, under, &c.outer, top, level_slack(matching))?
+                        && !another_beside(pairs, s, (under, c), &covered, matching)?
+                }
                 None => false,
             };
             return Ok(Some(Opening { wall, pad, cut, whole }));
         }
     }
     Ok(None)
+}
+
+/// Whether a third thickness of the wall stands in the opening `cut` of pair `under`'s sheet beside
+/// what the pad's sheet has `covered` of it: a block flush with the side of a pad that goes round
+/// it. The pad's edges either side of it are on one line, and [`runs_along`] doesn't look between
+/// them, as a rib may stand there; but the step from the wall to the pad stops at the block.
+fn another_beside(pairs: &[Pair], s: &Step, (under, cut): (&Pair, &Region2), covered: &[Region2], matching: f64) -> Result<bool> {
+    let solid = |r: &Region2| Region2 { outer: r.outer.ccw(), holes: Vec::new() };
+    let pad: Vec<Region2> = covered.iter().map(solid).collect();
+    let rest = boolean(&[solid(cut)], &pad, BoolOp::Cut, under.faces)?;
+    if only_touch(&rest, matching) {
+        return Ok(false);
+    }
+    for (_, other) in pairs.iter().enumerate().filter(|(n, p)| !s.pairs.contains(n) && can_step(p) && p.faces.contains(&s.flat)) {
+        if !only_touch(&boolean(&rest, &regions_in(other, &under.frame)?, BoolOp::Intersect, under.faces)?, matching) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every side of `outline`, in pair `p`'s frame, lies along the body's `edges`, seen on the
