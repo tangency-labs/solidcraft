@@ -727,20 +727,23 @@ mod tests {
         }
     }
 
-    /// Straight edges exactly along the direction, 10⁵ to 10⁶ out and up to 0.03 long:
-    /// cubics on unclamped knots, so each is cut at both ends. Their stored points are exact, but
-    /// the points cut from them are an ulp of their place off the line, 10⁻⁸ of their tangents and
-    /// more: enough to look clear of the direction all along, if that rounding is left out.
+    /// Straight edges along the direction, 10⁵ to 10⁶ out and up to 0.03 long: cubics on
+    /// unclamped knots, so each is cut at both ends. In steps of 1/1024 the stored points are exact;
+    /// in steps of 1/1000 each is stored to an ulp of its place, 10⁻⁸ of the tangents and more off
+    /// the line: enough to look clear of the direction all along, if that rounding is left out.
     #[test]
     fn an_edge_along_the_direction_turns_back_however_far_out() {
         let knots = [0.0, 3.0, 5.0, 11.0, 13.0, 18.0, 25.0, 26.0];
-        for place in [131_072.0, 1_048_576.0] {
+        for (place, steps) in [131_072.0, 1_048_576.0]
+            .into_iter()
+            .flat_map(|place| [(place, 1024.0), (place, 1000.0)])
+        {
             for k in 1..=8 {
                 let k = f64::from(k);
                 let along = Vec3::new(1.0, 1.0 + k % 5.0, 3.0 + k % 7.0);
                 let ctrl: Vec<[f64; 4]> = (0..4)
                     .map(|i| {
-                        let s = f64::from(i) / 1024.0;
+                        let s = f64::from(i) / steps;
                         [
                             place + k + along.x * s,
                             2.0 * place + k + along.y * s,
@@ -750,7 +753,7 @@ mod tests {
                     })
                     .collect();
                 let turns = turns_back(&knots, &ctrl, along);
-                assert_eq!(turns, Some(true), "{along:?} at {place}");
+                assert_eq!(turns, Some(true), "{along:?} at {place}, steps {steps}");
             }
         }
     }

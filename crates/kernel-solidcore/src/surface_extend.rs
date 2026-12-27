@@ -3133,7 +3133,7 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
     if !p.is_finite() {
         return Err(KernelError::Invalid("the reference face's point is not finite".into()));
     }
-    let f = crate::surfaces::picked_face(body, p)?;
+    let f = crate::surfaces::nearest_face(body, p)?;
     let mut beside = false;
     for &e in edges {
         beside |= record_edge(record, e)?.uses.iter().any(|u| u.face as usize == f);
@@ -6625,7 +6625,7 @@ mod tests {
         let at = [Vec3::new(10.0, 20.0, 0.0)];
         // Which way is up from the floor depends on its normal.
         let up = |b: &Body, limit: ExtendLimit| {
-            let f = crate::surfaces::picked_face(b, Vec3::new(10.0, 10.0, 0.0)).unwrap();
+            let f = crate::surfaces::nearest_face(b, Vec3::new(10.0, 10.0, 0.0)).unwrap();
             let n = b.face_normal_at(f, Vec3::new(10.0, 10.0, 0.0)).unwrap().unwrap();
             extend_surface_noted(b, &at, &law_from(90.0 * n.z.signum(), limit, Some(Vec3::new(10.0, 10.0, 0.0))))
         };
@@ -6657,7 +6657,7 @@ mod tests {
         let s = NurbsSurface::new([1, 3], [vec![0.0, 0.0, 1.0, 1.0], knots], &points, &vec![1.0; points.len()]).unwrap();
         let b = sewn_up(&floor(&FLOOR), &crate::surfaces::tensor_sheet(&s).unwrap());
         let on_floor = Vec3::new(10.0, 10.0, 0.0);
-        let f = crate::surfaces::picked_face(&b, on_floor).unwrap();
+        let f = crate::surfaces::nearest_face(&b, on_floor).unwrap();
         let deg = 90.0 * b.face_normal_at(f, on_floor).unwrap().unwrap().z.signum();
         let up = |d: f64| extend_surface_noted(&b, &[Vec3::new(10.0, 20.0, 0.0)], &law_from(deg, ExtendLimit::Distance(d), Some(on_floor)));
         let (out, _) = up(16.0).unwrap();
@@ -6950,7 +6950,7 @@ mod tests {
         let down = has_vertex(&out, Vec3::new(0.0, 20.0 + c, -5.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 20.0 + c, -5.0), 1e-6);
         assert!(up != down, "up {up}, down {down}");
         // The side the floor's normal points to, as the sheet keeps it.
-        let f = crate::surfaces::picked_face(&sheet, Vec3::new(10.0, 10.0, 0.0)).unwrap();
+        let f = crate::surfaces::nearest_face(&sheet, Vec3::new(10.0, 10.0, 0.0)).unwrap();
         let n = sheet.face_normal_at(f, Vec3::new(10.0, 10.0, 0.0)).unwrap().unwrap();
         assert!((n.z.abs() - 1.0).abs() < 1e-12, "{n:?}");
         assert_eq!(up, n.z > 0.0);
@@ -6992,7 +6992,7 @@ mod tests {
     fn a_law_strip_off_a_sheets_seam_goes_up_to_a_face() {
         let sheet = sewn_up(&floor(&FLOOR), &wall(0.0, 20.0));
         let below = crate::box_solid(Vec3::new(-5.0, 10.0, -20.0), Vec3::new(25.0, 30.0, -6.0)).unwrap();
-        let face = crate::surfaces::picked_face(&below, Vec3::new(10.0, 20.0, -6.0)).unwrap();
+        let face = crate::surfaces::nearest_face(&below, Vec3::new(10.0, 20.0, -6.0)).unwrap();
         let to = SplitTool::Face { body: &below, face };
         let wall_face = Some(Vec3::new(10.0, 20.0, 5.0));
         let (out, notes) = extend_surface_noted(&sheet, &[Vec3::new(10.0, 20.0, 0.0)], &law_from(0.0, ExtendLimit::UpTo(&to), wall_face)).unwrap();

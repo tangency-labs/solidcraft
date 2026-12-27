@@ -33,7 +33,7 @@ use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
-use crate::surfaces::{Parts, picked_face, picked_rim_chain, sheet_of, spline_curve, spline_surface, uv_line};
+use crate::surfaces::{Parts, nearest_face, picked_rim_chain, sheet_of, spline_curve, spline_surface, uv_line};
 use crate::{KernelError, Result, record};
 
 /// Samples along an edge when classifying its strip.
@@ -247,7 +247,7 @@ fn beside(body: &Body, at: &[Vec3], r: &Ruled, counted: Option<&HashMap<usize, u
         RuledMode::Direction(v) => RuledMode::Direction(unit(v, "direction")?),
         m => m,
     };
-    let picked_face = r.face.map(|p| picked_face(body, p)).transpose()?;
+    let picked_face = r.face.map(|p| nearest_face(body, p)).transpose()?;
     let eps = 1e-9 * (1.0 + body.size() + d);
     let rec = body.record();
     let (chain, closed) = picked_rim_chain(body, at)?;
