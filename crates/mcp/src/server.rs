@@ -20,10 +20,10 @@ use solidcraft_mcp_server::{Incoming, Work, cancelled_notification, read_message
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
-use crate::options::Options;
-use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
+use crate::options::{Options, Refused};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::tools::{call_tool_with, text_result};
+use crate::tools::text_result;
+use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 
 /// Maximum number of resource URIs a single MCP session may subscribe to simultaneously.
 pub const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
@@ -444,18 +444,19 @@ pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     allow.then(|| (id, tool.to_string(), args))
 }
 
-/// How a side call reaches the app: a bridge, the options and folder scope tools run with now, and
-/// this client's own tab, which a call that names no `document` acts on (#27584).
+/// How a side call reaches the app: a bridge, the options and folder scope tools run with now,
+/// this client's own tab, which a call that names no `document` acts on (#27584), and the commands
+/// the app never runs for this client's agent.
 #[cfg(not(target_arch = "wasm32"))]
-type Side = (Remote, Options, Option<PathScope>, Option<String>);
+type Side = (Remote, Options, Option<PathScope>, Option<String>, Refused);
 
 /// A fresh bridge to the app for answering a side call while another call is in progress, with the
 /// options, folder scope and own tab tools run with now; `None` when the backend is not bridged.
 #[cfg(not(target_arch = "wasm32"))]
 fn side_probe(side: &Mutex<Option<Side>>) -> Option<Side> {
     let side = side.lock().ok()?;
-    let (template, options, scope, own) = side.as_ref()?;
-    Some((template.side_channel()?, *options, scope.clone(), own.clone()))
+    let (template, options, scope, own, refused) = side.as_ref()?;
+    Some((template.side_channel()?, *options, scope.clone(), own.clone(), refused.clone()))
 }
 
 /// Cap queued cancellations tracked ahead of execution so hostile input cannot grow memory.
@@ -637,6 +638,9 @@ struct Agent {
     options: Options,
     /// The options the app's Preferences ask for, once it has answered (`None`: not yet).
     app_options: Option<Options>,
+    /// The commands the app never runs for this session's agent (the in-app Assistant's), as it
+    /// told with its options; none for any other client.
+    refused: Refused,
     /// The options of the last listing: a call runs with the tools as the listing it was checked
     /// against defined them.
     listed: Options,
@@ -694,7 +698,7 @@ impl Agent {
         if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
             return Ok(());
         }
-        match crate::resources::read_template(self.backend.as_mut(), uri) {
+        match self.read_resource(uri) {
             Some(Ok(_)) => Ok(()),
             Some(Err(e)) => Err(ResourceError::Internal(e)),
             None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
@@ -786,6 +790,7 @@ impl Agent {
             && let Ok(reply) = self.backend.app_options()
         {
             self.app_options = Some(reply.as_ref().map(Options::from_app).unwrap_or_default());
+            self.refused = reply.as_ref().map(Refused::from_app).unwrap_or_default();
         }
         self.options.or(self.app_options.unwrap_or_default())
     }
@@ -941,6 +946,7 @@ impl Tools for Agent {
             cancel: self.cancel.clone(),
             step_log: self.step_log.clone(),
             checkpoints: self.checkpoints.clone(),
+            refused: self.refused.clone(),
         };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
@@ -1041,8 +1047,20 @@ impl Tools for Agent {
         match uri {
             "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
             "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
-            "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
-            _ => crate::resources::read_template(self.backend.as_mut(), uri),
+            "solidcraft://commands" => {
+                // Asked first: a resource may be read before any tool is listed.
+                self.options();
+                Some(self.backend.call("engine.commands", json!({})).map(|mut v| {
+                    self.refused.shape("engine.commands", &mut v);
+                    Contents::json(&v)
+                }))
+            }
+            _ => {
+                if uri.starts_with("solidcraft://command/") {
+                    self.options();
+                }
+                crate::resources::read_template(self.backend.as_mut(), uri, &self.refused)
+            }
         }
     }
 
@@ -1056,7 +1074,10 @@ impl Tools for Agent {
     }
 
     fn complete(&mut self, reference: Reference<'_>, argument: &str, value: &str) -> Vec<String> {
-        crate::resources::complete(self.backend.as_mut(), reference, argument, value)
+        if reference == Reference::Resource(crate::resources::COMMAND_TEMPLATE) {
+            self.options();
+        }
+        crate::resources::complete(self.backend.as_mut(), reference, argument, value, &self.refused)
     }
 
     fn resource_subscribe(&self) -> bool {
@@ -1170,7 +1191,7 @@ fn run_stdin_reader(
                     let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
                     if cancel_remote
                         && !shutdown.load(Ordering::SeqCst)
-                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                        && let Some((mut remote, _, _, _, _)) = side_probe(side)
                     {
                         let sent = start_thread(refuse, "mcp cancel", scope, move || {
                             if !shutdown.load(Ordering::SeqCst) {
@@ -1181,7 +1202,7 @@ fn run_stdin_reader(
                         // reach the app (#26214).
                         if sent.is_err()
                             && !shutdown.load(Ordering::SeqCst)
-                            && let Some((mut remote, _, _, _)) = side_probe(side)
+                            && let Some((mut remote, _, _, _, _)) = side_probe(side)
                         {
                             let _ = remote.cancel_side_channel();
                         }
@@ -1194,7 +1215,7 @@ fn run_stdin_reader(
                 if in_flight.load(Ordering::SeqCst) > 0
                     && !shutdown.load(Ordering::SeqCst)
                     && let Some((id, tool_name, args)) = side_call(line)
-                    && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
+                    && let Some((mut remote, options, scope_paths, own, refused)) = side_probe(side)
                     && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
                 {
                     let side_out = reader_out.clone();
@@ -1207,7 +1228,8 @@ fn run_stdin_reader(
                             return;
                         }
                         let args = own_args.as_ref().unwrap_or(&args);
-                        let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
+                        let ctx = CallContext { refused, ..CallContext::default() };
+                        let mut result = vfs::scoped(scope_paths, || call_tool_with_context(&mut remote, &tool_name, args, options, &ctx));
                         say_own_tab_gone(&mut result, own_args.as_ref());
                         if options.structured {
                             structure(&mut result);
@@ -1282,6 +1304,7 @@ impl Server {
             scope: None,
             options: Options::default(),
             app_options: None,
+            refused: Refused::default(),
             listed: Options::default(),
             cancel: None,
             initialized: false,
@@ -1764,7 +1787,8 @@ impl Server {
         let options = agent.listed;
         let scope = agent.scope.clone();
         let own = agent.own_document.clone();
-        agent.backend.side_channel().map(|r| (r, options, scope, own))
+        let refused = agent.refused.clone();
+        agent.backend.side_channel().map(|r| (r, options, scope, own, refused))
     }
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
