@@ -115,6 +115,91 @@ fn an_arc_on_the_sheet_halves_it() {
     assert!(rel(a[0], whole() / 2.0) < 1e-6 && rel(a[1], whole() / 2.0) < 1e-6, "{a:?}");
 }
 
+/// The sheet's cross-section at y = 15 as a 3D arc that stops 0.005 mm short of each straight
+/// edge (#37174): lengthened to the edges, the cut is one edge. The sheet's two straight edges are
+/// each cut in two, its two end arcs stay, and the cut is one: 7 edges. An arc stopping 1 mm short
+/// on purpose is carried on by a line as before, so its cut is three edges: 9. Both halve the sheet.
+#[test]
+fn an_arc_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let s = sheet();
+    for (short, edges) in [(0.005, 7), (1.0, 9)] {
+        let t = half() - short / R;
+        let a = Vec3::new(-R * t.det_sin(), 15.0, R * t.det_cos() - 21.0);
+        let arc = vec![PathSeg::Arc { a, center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: 2.0 * t }];
+        let split = split_by(&s, &[0], vec![arc], None).unwrap();
+        assert_eq!(split.face_count(), 2, "{short} mm short");
+        assert_eq!(split.edge_count(), edges, "{short} mm short");
+        let a = areas(&split);
+        assert!(rel(a[0], whole() / 2.0) < 1e-6 && rel(a[1], whole() / 2.0) < 1e-6, "{a:?}");
+    }
+}
+
+/// A 3D quadratic span on a box's 40 × 30 top from x = 0.005 to 39.995, short of both side edges
+/// (#37174). Its x runs evenly and y = 5 + 20 t (1 − t), so its own extension reaches the edges:
+/// the box's 12 edges, the two side edges each cut in two, and one cut make 15. Under it lie
+/// 39.99 · (5 + 20 / 6) = 333.25 mm² and 0.005 · 5 at each end: 333.30 mm².
+#[test]
+fn a_spline_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let ctrl = [
+        HPoint::weighted(Vec3::new(0.005, 5.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(20.0, 15.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(39.995, 5.0, 20.0), 1.0),
+    ];
+    let spline = vec![PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())];
+    let tool = curves3d_tool(&b, &[top], vec![spline], None).unwrap();
+    let (split, from) = split_faces_with_map(&b, &[top], &tool).unwrap();
+    assert_eq!(split.face_count(), 7);
+    assert_eq!(split.edge_count(), 15);
+    let form = split.ops_body().unwrap();
+    let mut a: Vec<f64> =
+        (0..split.face_count()).filter(|f| from.get(*f) == Some(&top)).map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap()).collect();
+    a.sort_by(f64::total_cmp);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(rel(a[0], 333.3) < 1e-5 && rel(a[1], 1200.0 - 333.3) < 1e-5, "{a:?}");
+}
+
+/// Ends of a spline on a box's 40 × 30 top that the full padding does not suit (#37174).
+///
+/// The first curve's end slows down: its last span runs x = 0, 39.945, 39.995 in control points,
+/// so carried on it turns back at x = 39.99506, before the edge. It is left as it is and continued
+/// by the line along its end, which makes one more edge: 12 + 2 + 2 = 16. With `u = 1 - t` it lies
+/// `0.1 · u²` below y = 15 and `dx = 2 (39.945 · u + 0.05 · t) du`, so the area under it is
+/// `15 · 39.995 - 0.1 · (39.945 / 2 + 0.05 / 6) = 597.92692`, and the line adds `0.005 · 15 =
+/// 0.075`. It bends to a radius of 0.05 at its end, where it is slowest; a radius near the
+/// tolerance the kernel's check takes for a kink.
+///
+/// The second ends in a span only 0.01 long, which can be carried on by its own length and no
+/// further: enough for the 0.005 to the edge. A line and that span cut: 12 + 2 + 2 = 16 again, with
+/// no third piece.
+#[test]
+fn a_short_end_is_lengthened_only_where_its_own_curve_reaches_the_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let span = |points: [[f64; 2]; 3]| {
+        let ctrl = points.map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 20.0), 1.0));
+        PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())
+    };
+    let cut = |wire: Vec<PathSeg>| {
+        let tool = curves3d_tool(&b, &[top], vec![wire], None).unwrap();
+        split_faces_with_map(&b, &[top], &tool).unwrap()
+    };
+    let (split, from) = cut(vec![span([[0.0, 14.9], [39.945, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+    let form = split.ops_body().unwrap();
+    let least = (0..split.face_count())
+        .filter(|f| from.get(*f) == Some(&top))
+        .map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap())
+        .fold(f64::INFINITY, f64::min);
+    assert!(rel(least, 598.001_917) < 1e-6, "{least}");
+
+    let to = Vec3::new(39.985, 14.999, 20.0);
+    let line = PathSeg::Line { a: Vec3::new(0.0, 14.0, 20.0), b: to };
+    let (split, _) = cut(vec![line, span([[39.985, 14.999], [39.99, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+}
+
 /// A closed 3D circle of radius 5 on a box's top, swept along the top's normal (the default):
 /// the disc and the rest, the disc named inside the loop.
 #[test]

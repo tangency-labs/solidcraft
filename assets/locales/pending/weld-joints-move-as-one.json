@@ -16,5 +16,8 @@
   },
   "zh": {
     "dialog.move_welded": "同时将焊接在其上的零件作为一个整体移动：{parts}。"
+  },
+  "de": {
+    "dialog.move_welded": "Verschiebt auch die mit ihnen verschweißten Bauteile als Einheit: {parts}."
   }
 }
