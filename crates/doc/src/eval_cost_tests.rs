@@ -14749,6 +14749,37 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
 }
 
+#[test]
+fn an_edge_flange_on_the_removed_side_of_a_cut_across_a_bend_is_allowed_in_either_direction() {
+    for flip in [false, true] {
+        let mut doc = Document::new("flange on a cut across a bend");
+        flat_sheet(&mut doc, Vec2::ZERO, 200.0, 100.0);
+        doc.add_feature(edge_flange(Vec3::new(100.0, 100.0, 2.5), "30 mm"), None).unwrap();
+        doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+        let cutter = FeatureKind::Box {
+            corner: point_expr(Vec3::new(150.0, 80.0, -1.0)),
+            length: "51".into(),
+            width: "80".into(),
+            height: "4".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(cutter, None).unwrap();
+        doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+        let mut flange = edge_flange(Vec3::new(150.0, 90.0, 2.5), "10 mm");
+        if let FeatureKind::SheetFlange { flip: value, .. } = &mut flange {
+            *value = flip;
+        }
+        let id = doc.add_feature(flange, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let error = model.result(id).unwrap().error.clone();
+        assert!(error.is_none(), "flip={flip}: {error:?}");
+        assert!(!model.state().surface_sheets[0].sheet.cuts.is_empty(), "the rest of the cut remains");
+    }
+}
+
 /// The rectangle removes a corner of the base and crosses its bend. Only its bottom
 /// and left sides (l1 and l4) meet sheet material; the other two lie beyond the sheet.
 fn refolded_notch_curve_names(zero_taper: bool, other_component: bool) {
