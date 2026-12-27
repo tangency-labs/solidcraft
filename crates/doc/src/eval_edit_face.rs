@@ -164,6 +164,15 @@ fn changed_face(why: &NetRefused, untrims_whole: bool) -> String {
     }
 }
 
+/// Whether a surface with the parameter box `now` is the one that had the box `then`, turned over:
+/// scx reverses a face by running its surface the other way along one direction, whose interval is
+/// then the old one negated, and the face's normal is its surface's own as before (`same_sense`
+/// doesn't change). A point's place in the net is another point's then, and the edit would move that
+/// one. An interval that is its own negative, `-1` to `1`, doesn't tell.
+fn turned_over(then: [[f64; 2]; 2], now: [[f64; 2]; 2]) -> bool {
+    then.into_iter().zip(now).any(|(then, now)| then != now && now == [-then[1], -then[0]])
+}
+
 /// The kernel's refusal of the field as the design's error: stopped work is the kernel's, a net
 /// changed under a moved side says what changed ([`net_change`]), any other refusal keeps its code.
 fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: &NetNow) -> DocError {
@@ -210,9 +219,9 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         rational: net.rational,
         untrims_whole: untrims_whole(&mb, &net),
     };
-    if let (Some(then), Some(sense)) = (made_on.same_sense, net.same_sense)
-        && then != sense
-    {
+    let turned = made_on.domain.is_some_and(|then| turned_over(then, net.domain))
+        || made_on.same_sense.zip(net.same_sense).is_some_and(|(then, now)| then != now);
+    if turned {
         // A face that is trimmed too is said to be that: edited again, as a reversed face can be,
         // it would be refused for its trims (#34302).
         if net.trimmed {
@@ -293,10 +302,21 @@ mod tests {
         assert!(field_problem(&f).is_some_and(|w| w.contains("finite")));
     }
 
+    /// scx turns a face over by negating the interval of one direction.
+    #[test]
+    fn a_surface_with_one_interval_negated_was_turned_over() {
+        let then = [[0.0, 1.0], [-1.0, 0.0]];
+        assert!(!turned_over(then, then));
+        assert!(turned_over(then, [[0.0, 1.0], [0.0, 1.0]]));
+        assert!(turned_over(then, [[-1.0, 0.0], [-1.0, 0.0]]));
+        assert!(!turned_over(then, [[0.0, 2.0], [-3.0, 0.0]]), "another size");
+        assert!(!turned_over([[-1.0, 1.0]; 2], [[-1.0, 1.0]; 2]));
+    }
+
     /// The ways an Edit Face can't follow its face each say what changed.
     #[test]
     fn can_t_follow_errors_say_what_changed() {
-        let base = EditFaceBase { degree: NetCounts { u: 3, v: 3 }, count: NetCounts { u: 7, v: 7 }, same_sense: Some(true) };
+        let base = EditFaceBase { degree: NetCounts { u: 3, v: 3 }, count: NetCounts { u: 7, v: 7 }, same_sense: Some(true), domain: None };
         let clamped = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
         let field =
             EditField { degree: base.degree, count: base.count, knots: crate::EditKnots { u: clamped.clone(), v: clamped.clone() }, vectors: vec![] };
@@ -372,7 +392,12 @@ mod tests {
                 knots: crate::EditKnots { u, v },
                 vectors: field.vectors,
             },
-            made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
+            made_on: EditFaceBase {
+                degree: as_counts(face.degree),
+                count: as_counts(face.count),
+                same_sense: face.same_sense,
+                domain: Some(face.domain),
+            },
             freeform: false,
             driven: Vec::new(),
         };

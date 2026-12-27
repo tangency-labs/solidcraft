@@ -5595,14 +5595,17 @@ fn is_whole_weight(weight: &f64) -> bool {
 /// held once, as an Import's STEP text is.
 pub type SharedNet = std::sync::Arc<NetData>;
 
-/// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
-/// whether the face ran with its surface's normal (`None` where it was not read).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The face an Edit Face was made on: its net's degrees and point counts along u and v,
+/// whether the face ran with its surface's normal (`None` where it was not read), and its
+/// surface's parameter box, `[[u0, u1], [v0, v1]]` (`None` in a design saved without it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EditFaceBase {
     pub degree: NetCounts,
     pub count: NetCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_sense: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<[[f64; 2]; 2]>,
 }
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.
