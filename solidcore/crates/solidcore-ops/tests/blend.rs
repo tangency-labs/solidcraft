@@ -33996,6 +33996,12 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
 /// triangles less that, integrated level by level: in the plane square to the foot at each place
 /// along it, the earlier chamfer is the line between the points 0.4 along the bottom and 0.4 up the
 /// wall. The first size, narrower than 0.4176, built before too.
+///
+/// The edge on the front is a hair less than d from the corner, as it is without the earlier chamfer:
+/// the size held at a height is that of the wedge between the walls' normals at the ball's two feet,
+/// and the wall twists, so its normal there leans out of the level plane by about 0.015 d. The ball's
+/// equations solved for apart from the kernel give `short` d^3 less: 1.6103e-4 at height 1, 1.4260e-4
+/// at 10 and 1.1578e-4 at 19, to 4e-9 for these sizes.
 #[test]
 fn a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width() {
     all_fixes();
@@ -34032,10 +34038,10 @@ fn a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width() {
             (removed - want).abs() < 1e-3,
             "{d}: {removed} against {want}"
         );
-        // an edge on the front is d from the corner at every height
+        // an edge on the front is d less that hair from the corner at every height
         let (k, brep) = kernel_copy(&made);
-        for z in [1.0, 10.0, 19.0] {
-            let at = Vec3::new(20.0 - d, 0.0, z);
+        for (z, short) in [(1.0, 1.6103e-4), (10.0, 1.4260e-4), (19.0, 1.1578e-4)] {
+            let at = Vec3::new(20.0 - d + short * d * d * d, 0.0, z);
             let off = brep
                 .edge_list()
                 .iter()
@@ -34046,7 +34052,7 @@ fn a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width() {
                         .distance
                 })
                 .fold(f64::INFINITY, f64::min);
-            assert!(off < 1e-4, "{d}: no edge within {off} at height {z}");
+            assert!(off < 1e-7, "{d}: no edge within {off} at height {z}");
         }
     }
 }
