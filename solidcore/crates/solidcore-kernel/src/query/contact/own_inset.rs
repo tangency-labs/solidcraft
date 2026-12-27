@@ -48,6 +48,13 @@ use std::rc::Rc;
 /// down or run on differs from itself by rounding alone.
 const SAME: f64 = 1e-6;
 
+/// The operation a cancellation names.
+const OP: &str = "query::contact::own_inset";
+
+/// How many parts of a base [`keeps_off`] looks at for one pair of pieces: past that nothing is
+/// told of the pair, and it is cut. Only those over the rectangle of the pair are opened.
+const MAX_PARTS: usize = 1 << 12;
+
 /// The least and the largest value of something.
 type Range = (f64, f64);
 
@@ -262,6 +269,7 @@ impl Lines {
 /// The condition of the module docs: whether no point the base `all` has over the parameters of `s` is
 /// nearer to the inset over `a`, `above` it on its `side`, than `above`.
 pub(super) fn keeps_off(
+    k: &Kernel,
     all: &Rc<Part>,
     lines: &Lines,
     (a, above, side): (&Part, f64, f64),
@@ -287,7 +295,11 @@ pub(super) fn keeps_off(
         above,
     };
     let mut work = vec![Rc::clone(all)];
-    while let Some(part) = work.pop() {
+    for _ in 0..MAX_PARTS {
+        let Some(part) = work.pop() else {
+            return Ok(true);
+        };
+        k.check_cancelled(OP)?;
         if !meets(part.uv, rect) {
             continue;
         }
@@ -311,7 +323,7 @@ pub(super) fn keeps_off(
         };
         work.extend(halves);
     }
-    Ok(true)
+    Ok(false)
 }
 
 /// Whether `base` is a plane, or a part of one: by its kind, or by a net all of whose points lie in one

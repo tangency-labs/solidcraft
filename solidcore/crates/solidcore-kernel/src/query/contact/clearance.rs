@@ -444,7 +444,7 @@ impl FaceClearance {
                 continue;
             }
             if let Some(lines) = own_base {
-                if keeps_off(from, lines, (&a, *above, *side), &s, binomials)? {
+                if keeps_off(k, from, lines, (&a, *above, *side), &s, binomials)? {
                     continue;
                 }
             }

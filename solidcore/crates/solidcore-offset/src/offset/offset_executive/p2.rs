@@ -2267,10 +2267,12 @@ impl OffsetExecutive {
                 && bp1::num_faces(&shell) > 0
                 && !brep_is_manifold_solid(&shell)?
             {
+                let mut cut = false;
                 if let Some(again) =
-                    shell_cutting_necks(kernel, source, options, faces, notifications, &mut mated)?
+                    shell_cutting_necks(kernel, source, options, faces, notifications, &mut cut)?
                 {
-                    shell = again;
+                    // (with it goes what the offset it replaces was mated of)
+                    (shell, mated) = (again, cut);
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -6789,6 +6791,8 @@ fn run_shell_offset(
     splits: OpenSplits,
     mated: &mut bool,
 ) -> Result<Brep> {
+    // Whether an attempt mated a parted edge is told of the one that is kept only (#40645 review).
+    let mut own = false;
     let refused = match run_shell_offset_closing(
         kernel,
         original,
@@ -6797,7 +6801,7 @@ fn run_shell_offset(
         notifications,
         splits,
         LoopGaps::default(),
-        mated,
+        &mut own,
     ) {
         Err(e)
             if options.offset.distance < 0.0
@@ -6810,8 +6814,12 @@ fn run_shell_offset(
         {
             e
         }
-        made => return made,
+        made => {
+            *mated = own;
+            return made;
+        }
     };
+    own = false;
     match run_shell_offset_closing(
         kernel,
         original,
@@ -6820,9 +6828,12 @@ fn run_shell_offset(
         notifications,
         splits,
         LoopGaps::PastTolerance,
-        mated,
+        &mut own,
     ) {
-        Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
+        Ok(made) if brep_is_manifold_solid(&made)? => {
+            *mated = own;
+            return Ok(made);
+        }
         Err(e) if e.is_cancelled() => return Err(e),
         _ => {}
     }
@@ -6856,9 +6867,16 @@ fn run_shell_offset_closing(
         )?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
-        if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, mated, notifications)?
-        {
+        let mut parts = false;
+        if let Some(cavity) = super::past_opening::cavity(
+            kernel,
+            &attributed,
+            faces,
+            options,
+            &mut parts,
+            notifications,
+        )? {
+            *mated |= parts;
             return Ok(cavity);
         }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
