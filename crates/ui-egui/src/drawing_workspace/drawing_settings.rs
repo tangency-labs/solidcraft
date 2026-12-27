@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::{cell::Projection, paper::line::LineGroup};
+use solidcraft_engine::geom::{cell::Projection, date::DateFormat, paper::line::LineGroup};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -177,6 +177,23 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
         change = Some(("language", json!(locale.id)));
     }
     help(ui, label, "ui.drawing_settings.language_help");
+
+    let label = tr!("ui.drawing_settings.dates");
+    // The computer's own order, as every drawing had before formats, comes last.
+    let older = drawing.dates == DateFormat::Computer;
+    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain([DateFormat::Computer]).collect();
+    let name = |format: DateFormat| format.pattern().unwrap_or(tr!("ui.drawing_settings.dates_computer"));
+    let selected = formats.iter().position(|format| *format == drawing.dates);
+    let options = || {
+        let key = |format: &DateFormat| serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        formats.iter().map(|format| (key(format), name(*format).to_string())).collect::<Vec<_>>()
+    };
+    if let Some(index) = pick(ui, label, "drawing_settings_dates", name(drawing.dates), options, selected)
+        && let Some(format) = formats.get(index)
+    {
+        change = Some(("dates", json!(format)));
+    }
+    help(ui, label, if older { "ui.drawing_settings.dates_computer_help" } else { "ui.drawing_settings.dates_help" });
 
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];
