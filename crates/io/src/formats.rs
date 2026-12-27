@@ -314,7 +314,19 @@ const URDF_OPTIONS: &[OptionSpec] = &[
 
 const SDF_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "static", label: "Static model", kind: OptionKind::Bool { default: true } },
-    OptionSpec { param: "model_uris", label: "Name files as model://", kind: OptionKind::Bool { default: false } },
+    OptionSpec {
+        param: "mesh_uris",
+        label: "Mesh paths",
+        kind: OptionKind::Choice {
+            choices: &[
+                ("relative", "Relative to model.sdf"),
+                ("model", "model:// (Gazebo)"),
+                ("file", "file:// (RViz)"),
+                ("both", "model:// and file://"),
+            ],
+            default: 0,
+        },
+    },
 ];
 
 const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
@@ -323,6 +335,7 @@ const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
         label: "Hidden edges",
         kind: OptionKind::Choice { choices: &[("omit", "Omitted"), ("dashed", "Dashed")], default: 0 },
     },
+    OptionSpec { param: "tangent_edges", label: "Tangent edges", kind: OptionKind::Bool { default: true } },
     OptionSpec {
         param: "tolerance",
         label: "Tolerance",
@@ -890,7 +903,7 @@ mod tests {
         let find = |label: &str| native.iter().find(|(l, _)| *l == label).map(|(_, e)| e.clone()).unwrap_or_default();
         assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "scprt", "scasm", "solidcraft", "json"]);
         assert_eq!(find("SolidCraft drawing"), vec!["scdwg"]);
-        assert_eq!(find("STEP"), vec!["step", "stp"]);
+        assert_eq!(find("STEP"), vec!["step", "stp", "stpz", "stepz", "step.gz", "stp.gz"]);
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
