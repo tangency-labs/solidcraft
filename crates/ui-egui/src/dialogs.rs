@@ -3448,8 +3448,9 @@ impl Dialog {
         if let Some(sel) = self.circle_centre_pick(s, inp, h, snap) {
             return Some(sel);
         }
-        // A mesh body has no vertices or edges to pick, and its own surface is its triangles: a
-        // point input of a construction or Align Scan takes the exact point the pointer's ray meets on one (#16400, #14353).
+        // A mesh body's own surface is its triangles: away from its corners, which the view offers as
+        // vertices, a point input of a construction or Align Scan takes the exact point the pointer's
+        // ray meets on one (#16400, #14353).
         if matches!(self.kind, Kind::Construct { .. } | Kind::ScanAlign(_))
             && inp.accept & selection::VERTICES != 0
             && let Hit::Face { body, point, .. } = h

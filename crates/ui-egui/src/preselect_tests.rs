@@ -10002,6 +10002,50 @@ fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
     assert_eq!(solidcraft_engine::view::construction_planes(&h.app.session).len(), 1);
 }
 
+/// The point inputs of Point At Vertex, Axis Through Two Points and Plane Through Three Points snap
+/// to a mesh body's corner within 7 pixels of the pointer: a corner of its outline, with the pointer
+/// on the mesh or beside it, and one inside a smooth surface, on no outline. Further away they take
+/// the point of the surface under the pointer (#16400).
+#[test]
+fn construction_point_inputs_snap_to_the_corners_of_a_mesh_body() {
+    let mut h = crate::scenario::Harness::new();
+    let path = h.dir.join("roof.stl");
+    // A 40 x 30 mm sheet of four triangles, its middle raised by 0.01 mm: too flat for an outline there.
+    let (rim, middle) = ([[0., 0., 0.], [40., 0., 0.], [40., 30., 0.], [0., 30., 0.]], [20., 15., 0.01]);
+    let mut stl = String::from("solid roof\n");
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        stl += "facet normal 0 0 1\nouter loop\n";
+        for [x, y, z] in [rim[a], rim[b], middle] {
+            stl += &format!("vertex {x} {y} {z}\n");
+        }
+        stl += "endloop\nendfacet\n";
+    }
+    std::fs::write(&path, stl + "endsolid roof\n").unwrap();
+    h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+    h.app.fit_view();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    let proj = crate::viewport::projection(&h.app, rect);
+    let screen = |p: [f64; 3]| proj.to_screen(Vec3::from(p)).unwrap();
+    let inward = (screen(middle) - screen(rim[1])).normalized();
+    for command in ["construct.point.vertex", "construct.axis.two_points", "construct.plane.three_points"] {
+        h.app.start(command);
+        let picked = |at: egui::Pos2| {
+            let d = h.app.dialog.as_ref().unwrap();
+            let sel = crate::viewport::pick(&h.app, &proj, at).iter().find_map(|hit| d.candidate(&h.app.session, hit));
+            sel.map(|sel| match sel {
+                Sel::Vertex { point, .. } => point,
+                other => panic!("{command}: {other:?}"),
+            })
+        };
+        let near = |p: [f64; 3], by: egui::Vec2| picked(screen(p) + by).unwrap_or_else(|| panic!("{command}: nothing at {p:?} + {by:?}"));
+        for (corner, by) in [(rim[1], inward * 4.), (rim[1], inward * -4.), (middle, egui::vec2(3., 2.))] {
+            assert!(near(corner, by).dist(Vec3::from(corner)) < 1e-9, "{command}: {corner:?} + {by:?}");
+        }
+        let beside = near(rim[1], inward * 20.);
+        assert!(beside.dist(Vec3::from(rim[1])) > 0.1, "{command}: 20 pixels off is a point of the surface: {beside}");
+    }
+}
+
 /// Move Features to Component started from the command search takes the features selected in
 /// the Browser or the History into the active component (#18702); with none selected it asks for
 /// them instead of failing with the command's "`features` must list 1...1000 features".
