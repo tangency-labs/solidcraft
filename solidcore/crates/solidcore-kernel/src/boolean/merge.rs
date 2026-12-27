@@ -16,5 +16,6 @@ pub mod p2;
 pub mod p3;
 pub mod p4;
 pub mod p5;
+pub(crate) mod sliver_tips;
 
 pub use p1::MergeOptions;

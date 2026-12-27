@@ -1,0 +1,1 @@
+split: a split across a ledge narrower than the tolerance keeps both sides whole (#39636)

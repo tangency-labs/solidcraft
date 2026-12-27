@@ -632,7 +632,11 @@ fn find_pinch(b: &Brep, fu: FaceuseId, kept: &[(LoopuseId, VertexId)]) -> Result
 /// The orientation of the closed UV loop of `edgeuses` on their face (the certified signed
 /// area of their UV trim curves, made where missing); `Unknown` where a curve cannot be had or
 /// the area does not decide.
-fn piece_orientation(k: &Kernel, b: &mut Brep, edgeuses: &[EdgeuseId]) -> Result<OrientType> {
+pub(super) fn piece_orientation(
+    k: &Kernel,
+    b: &mut Brep,
+    edgeuses: &[EdgeuseId],
+) -> Result<OrientType> {
     let mut curves = Vec::new();
     let mut senses = Vec::new();
     for &eu in edgeuses {
@@ -657,7 +661,7 @@ fn piece_orientation(k: &Kernel, b: &mut Brep, edgeuses: &[EdgeuseId]) -> Result
 
 /// Links `cycle`'s edge uses into one loop, in order: each with its counter-clockwise
 /// successor and clockwise predecessor.
-fn link_cycle(b: &mut Brep, cycle: &[EdgeuseId]) -> Result<()> {
+pub(super) fn link_cycle(b: &mut Brep, cycle: &[EdgeuseId]) -> Result<()> {
     for (i, &eu) in cycle.iter().enumerate() {
         let next = *cycle
             .get(i + 1)

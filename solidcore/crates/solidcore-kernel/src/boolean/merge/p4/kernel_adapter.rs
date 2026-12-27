@@ -1082,6 +1082,38 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn close_sliver_tips_at(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        in_other: bool,
+        vertex: VertexId,
+        common: &BTreeSet<EdgeId>,
+    ) -> Result<bool> {
+        use crate::boolean::merge::sliver_tips;
+        Context::with_notification_context(kernels.primary, |k, context| {
+            let mut pair = ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            );
+            pair.with_edit_env(arena_pair::brep_h(i8::from(in_other)), |b, env| {
+                let closed = sliver_tips::close_sliver_tips_at(k, b, env, vertex, common)?;
+                let split = sliver_tips::split_pinched_faces_at(k, b, env, vertex, common)?;
+                Ok(closed || split)
+            })
+        })?
+    }
+
     fn close_intersection_loop(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
