@@ -10805,7 +10805,7 @@ mod tests {
                 let st = s.world_state().unwrap();
                 let body = &st.body("A").unwrap().body;
                 assert_eq!((body.is_surface(), body.face_count()), (true, 8));
-                assert_eq!(body.record().material_regions().len(), 1, "the box in it is a solid");
+                assert_eq!(body.material_region_count(), 1, "the box in it is a solid");
             }
             let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 30]}, "in_place": true, "outer": outer}));
             assert!(reply["warning"].is_null(), "{outer}: {reply}");
