@@ -42,6 +42,60 @@ use solidcore_record::brep::{Brep as Record, Surface};
 
 const TOL: f64 = 1e-12;
 
+/// A first-leg side of the reported sweep is 8 by 30 mm on y = -2.5.
+/// Rational weights change its parameters, but not that supporting plane.
+/// A warped corner, even 0.001 mm away, must keep its spline classification.
+#[test]
+fn a_spline_plane_is_proved_from_its_whole_hull_with_its_shell_sense() {
+    use solidcore_ops::face_surface::spline_plane;
+    let (mut record, _) = make_box([0.0; 3], [1.0; 3]).unwrap().to_record().unwrap();
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    for rational in [false, true] {
+        for warp in [0.0, 0.001] {
+            let points = vec![
+                vec![[-4.0, -2.5, 0.0], [-4.0, -2.5, -30.0]],
+                vec![[4.0, -2.5, 0.0], [4.0, -2.5 + warp, -30.0]],
+            ];
+            record.faces[0].surface = if rational {
+                Surface::RationalSpline {
+                    u_knots: knots.clone(),
+                    v_knots: knots.clone(),
+                    homogeneous: points
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .zip([1.0, 2.0])
+                                .map(|(&[x, y, z], w)| [x * w, y * w, z * w, w])
+                                .collect()
+                        })
+                        .collect(),
+                }
+            } else {
+                Surface::Spline {
+                    u_knots: knots.clone(),
+                    v_knots: knots.clone(),
+                    points,
+                }
+            };
+            record.faces[0].nurbs = None;
+            record.faces[0].domain = [[0.0, 1.0]; 2];
+            let before = record.clone();
+            for forward in [false, true] {
+                let plane = spline_plane(&record, 0, forward).unwrap();
+                if warp > 0.0 {
+                    assert!(plane.is_none());
+                } else {
+                    let plane = plane.unwrap();
+                    assert!((plane.origin[1] + 2.5).abs() < TOL);
+                    let normal = [0.0, if forward { 1.0 } else { -1.0 }, 0.0];
+                    assert!(length(sub(plane.normal, normal)) < TOL);
+                }
+            }
+            assert_eq!(record, before, "a plane query must not rewrite the body");
+        }
+    }
+}
+
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }

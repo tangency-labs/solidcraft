@@ -16,6 +16,17 @@ pub struct PlanarTensor {
 }
 
 impl PlanarTensor {
+    /// The plane's unit normal, with the tensor's orientation when `forward`.
+    #[must_use]
+    pub fn oriented_normal(self, forward: bool) -> Vec3 {
+        let normal = self.u.cross(self.v);
+        if forward {
+            normal
+        } else {
+            -normal
+        }
+    }
+
     /// Accept a plane only when its complete control hull lies within roundoff.
     pub fn of(surface: &SurfaceEval, domain: [[f64; 2]; 2]) -> Option<Self> {
         let SurfaceEval::Eval(super::EvalSurface::Nurbs(nurbs), _) = surface else {
@@ -215,6 +226,22 @@ mod tests {
         assert!(
             PlanarTensor::of(&SurfaceEval::new(&tensor(4.001)).unwrap(), [[0.0, 1.0]; 2]).is_none()
         );
+    }
+
+    #[test]
+    fn planar_tensor_normal_obeys_shell_orientation() {
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let tensor = Surface::Spline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            points: vec![
+                vec![[0.0, -2.5, 0.0], [0.0, -2.5, -30.0]],
+                vec![[8.0, -2.5, 0.0], [8.0, -2.5, -30.0]],
+            ],
+        };
+        let plane = PlanarTensor::of(&SurfaceEval::new(&tensor).unwrap(), [[0.0, 1.0]; 2]).unwrap();
+        assert!((plane.oriented_normal(true) - Vec3::Y).len() < 1e-14);
+        assert!((plane.oriented_normal(false) + Vec3::Y).len() < 1e-14);
     }
 
     #[test]

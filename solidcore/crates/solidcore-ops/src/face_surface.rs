@@ -340,6 +340,37 @@ impl FaceSurface {
     }
 }
 
+/// The plane of a spline face whose complete positive-weight control hull is planar
+/// to roundoff. The record and its parameter curves are unchanged. `forward` is the
+/// face's orientation in its shell, relative to the spline's natural normal.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a missing face or a surface the conversion refuses.
+pub fn spline_plane(
+    record: &Brep,
+    face: usize,
+    forward: bool,
+) -> Result<Option<crate::datum::Plane>> {
+    use solidcore::eval::planar_tensor::PlanarTensor;
+    let face = record.faces.get(face).ok_or(Error::Argument)?;
+    if !matches!(
+        face.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) {
+        return Ok(None);
+    }
+    let surface = solidcore_convert::surface(&face.surface).map_err(|_| Error::Argument)?;
+    let evaluator = solidcore::eval::SurfaceEval::new(&surface).map_err(|_| Error::Argument)?;
+    Ok(
+        PlanarTensor::of(&evaluator, face.domain).map(|plane| crate::datum::Plane {
+            origin: triple(plane.origin),
+            normal: triple(plane.oriented_normal(forward)),
+            x: triple(plane.u),
+        }),
+    )
+}
+
 /// The torus a face's B-spline or NURBS surface is ([`spline_torus`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplineTorus {

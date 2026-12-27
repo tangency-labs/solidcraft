@@ -26,7 +26,14 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
     if let Some(held) = b.held_face_surface(face) {
         return FaceSurface::from_held(held);
     }
-    surface_of(b.record(), face).or_else(|| torus_of_face(b, face))
+    surface_of(b.record(), face).or_else(|| plane_of_spline_face(b, face)).or_else(|| torus_of_face(b, face))
+}
+
+/// A spline's plane only when the kernel proves its complete control hull planar.
+fn plane_of_spline_face(b: &Body, face: usize) -> Option<FaceSurface> {
+    let forward = solidcraft_kernel_api::brep_values::natural_out(b.record(), face)?;
+    let plane = solidcore_ops::face_surface::spline_plane(b.record(), face, forward).ok()??;
+    Some(FaceSurface::Plane { normal: Vec3::from(plane.normal).unit()?, point: Vec3::from(plane.origin) })
 }
 
 /// `s` as a held body's kernel gives it ([`HeldSurface`]), for the loopback kernel.

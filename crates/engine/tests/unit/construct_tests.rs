@@ -1147,6 +1147,40 @@ fn midplane_between_parallel_and_meeting_faces() {
     assert!(on_plane(&q, Vec3::new(40.0, 30.0, 0.0)) && on_plane(&q, Vec3::new(41.0, 31.0, 5.0)), "{q:?}");
 }
 
+/// A sweep's flat spline sides at y = -2.5 and +2.5 are 5 mm apart, so their
+/// midplane is y = 0, independently of the arc's small tangent error. The section
+/// is 8 by 5 mm. With an exactly tangent R30 bend its volume is
+/// 40 * (60 + 15*pi); rounding the through point changes the arc, not these planes.
+#[test]
+fn midplane_between_flat_sweep_sides_survives_a_rounded_arc() {
+    for (sign, [x, y]) in [(1.0, [8.787, 51.213]), (-1.0, [8.787, 51.213]), (1.0, [8.786796564, 51.213203436])] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 30]], "ids": ["l1"]}));
+        run(
+            &mut s,
+            "sketch.arc.three_point",
+            json!({"start": "l1.end", "through": [sign * x, y], "end": [sign * 30.0, 60], "id": "a1"}),
+        );
+        run(&mut s, "sketch.line", json!({"points": ["a1.end", [sign * 60.0, 60]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [4, 2.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.sweep", json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1", "a1", "l2"]}));
+        run(
+            &mut s,
+            "construct.plane.midplane",
+            json!({"a": {"face": [sign, -2.5, -15]}, "b": {"face": [sign, 2.5, -15]}, "name": "Middle"}),
+        );
+        let middle = plane(&s, "Middle");
+        assert!(middle.normal().cross(Vec3::Y).len() < 1e-10, "{middle:?}");
+        for point in [Vec3::ZERO, Vec3::new(sign * 60.0, 0.0, -60.0)] {
+            assert!((point - middle.origin).dot(middle.normal()).abs() < 1e-10, "{middle:?}, {point:?}");
+        }
+    }
+}
+
 /// #36621: planes that meet have two bisectors. XY and a plane 60° to it: the usual midplane halves
 /// the 60°, the other one the 120°. Both hold the line the planes meet along, and the choice
 /// follows the angle, survives saving, and is refused where the planes are parallel.
