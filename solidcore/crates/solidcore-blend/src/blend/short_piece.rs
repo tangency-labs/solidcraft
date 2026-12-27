@@ -26,7 +26,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::knots::Side;
 use crate::prism::measure::outward_is_natural;
 use crate::query::edge::{calculate_tight_bounding_box, closest_point};
@@ -334,6 +334,42 @@ pub fn told_apart(
     Ok((finest.tol < own).then_some(finest))
 }
 
+/// How far edge `e` of `b` lies from the image of `trim` on its face `f` at most, where `f` is flat and
+/// both run straight between two points at an even pace: the way from one to the other changes
+/// evenly too, so it is longest at an end. `None` for every other.
+fn straight_off_plane(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    f: FaceId,
+    trim: &Curve,
+) -> Result<Option<f64>> {
+    let two_points = |c: &Curve| -> Result<bool> {
+        Ok(match c.kind() {
+            CurveKind::Line(_) => true,
+            CurveKind::BSpline(s) if s.degree()? == 1 => {
+                matches!(s.control_points()?, [p, q] if p.w == q.w)
+            }
+            _ => false,
+        })
+    };
+    let (Some(surface), Some(curve)) = (face2::surface(b, f)?, edge::curve(b, e)?) else {
+        return Ok(None);
+    };
+    if !(matches!(surface.kind(), SurfaceKind::Plane(_)) && two_points(curve)? && two_points(trim)?)
+    {
+        return Ok(None);
+    }
+    let ivl = edge::interval(b, e)?;
+    let mut most: f64 = 0.0;
+    for t in [ivl.min(), ivl.max()] {
+        let uv = trim.evaluate_point(k, t)?;
+        let on_face = surface.evaluate_point(k, Point2::new(uv.x, uv.y))?;
+        most = most.max(on_face.distance(curve.evaluate_point(k, t)?));
+    }
+    Ok(Some(most))
+}
+
 /// The tolerance edge `e` of `b` needs at least, but no less than `finer`: a proved bound over the
 /// whole edge on how far it lies from each of its faces and from its trims on them. Its own where
 /// that is no more than `finer` already, or where a bound is not found or passes it.
@@ -358,8 +394,11 @@ fn off_faces(k: &Kernel, b: &Brep, e: EdgeId, finer: f64) -> Result<f64> {
             _ => None,
         };
         let trim = spline.as_ref().unwrap_or(trim);
-        // the trim's points lie on the face, so this bounds the way to the face too
-        let bound = trim_deviation_bound(k, b, eu, trim, finer, [finer, own], None)?;
+        let bound = match straight_off_plane(k, b, e, f, trim)? {
+            Some(gap) => Some(gap),
+            // the trim's points lie on the face, so this bounds the way to the face too
+            None => trim_deviation_bound(k, b, eu, trim, finer, [finer, own], None)?,
+        };
         most = most.max(bound.unwrap_or(own));
     }
     Ok(most.min(own))
