@@ -11,6 +11,8 @@
 //! - How many there are depends only on the source, so an end that crosses one of its knots changes
 //!   no point's index or id. Only an update of the link changes the count.
 //! - [`Curve::cut_span`] tells which pass, turn or side of the source is meant. The end points win.
+//! - [`Curve::cut_order`] tells whether the source was reversed since, for a curve of another sketch.
+//!   Only where it can't is that guessed from the shapes, and a piece they don't tell of is released.
 //! - A piece whose end has lost its tie is no longer on its source by anything: it is released
 //!   ([`Sketch::settle_cut_pieces`]) and stays as an ordinary spline where it is.
 
@@ -27,6 +29,7 @@ use crate::link::LinkSource;
 use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
 use crate::nurbs::Nurbs;
 use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, solve_after_edit_with_analysis, solve_with};
+use crate::source_order::SourceOrder;
 
 /// How far from the source an end the solver holds on it may lie (it takes places about 1e-6 apart
 /// as one). An end farther off is not solved yet, and its piece is left as it is.
@@ -331,17 +334,85 @@ impl Source {
         Some([share(a)?, share(b)?])
     }
 
-    /// Which way `new` reads this curve. `start`: where it has the start it had if it was reversed,
-    /// for a curve with a start of its own ([`Sketch::own_start`]). A model edge and an ellipse
-    /// (measured from its major axis, which can change ends when it is tilted) have none, and
-    /// nothing but the shapes tells. Nothing is told of a closed curve that was opened or an open one
+    /// The place of point `at` of the `points` it is drawn through or by, as a share of its length: a
+    /// closed curve has a span from each to the next. `None` where it has another number of spans.
+    fn share_of_point(&self, at: f64, points: usize) -> Option<f64> {
+        let mut breaks = self.knots.clone();
+        breaks.dedup();
+        if breaks.len() != points + 1 {
+            return None;
+        }
+        let at = at.rem_euclid(points as f64);
+        let k = (at.floor() as usize).min(points - 1);
+        let (a, b) = (*breaks.get(k)?, *breaks.get(k + 1)?);
+        self.share_at(a + (b - a) * (at - k as f64))
+    }
+
+    /// Where the start of this closed curve is on `new`, as a share of its length, by the points both
+    /// run through. A spline by control points starts between two of them, or at one's middle knot.
+    fn start_on(&self, new: &Source, was: &SourceOrder, now: &SourceOrder, reversed: bool) -> Option<f64> {
+        let (old, fresh) = (was.once(), now.once());
+        let at_a_point = was.starts_at_a_point() && now.starts_at_a_point();
+        if old.first() == fresh.first() && (at_a_point || !reversed) {
+            return Some(0.0);
+        }
+        // How many points after its first a spline by control points of this degree starts.
+        let first = |degree: usize| if at_a_point { 0.0 } else { (degree as f64 - 1.0) * 0.5 };
+        let (from, to) = (first(self.degree), first(new.degree));
+        let place = |id: &String| fresh.iter().position(|q| q == id).map(|i| i as f64);
+        let around = |i: f64| old.get(i as usize % old.len().max(1)).and_then(place);
+        if let (Some(a), Some(b)) = (around(from.floor()), around(from.ceil())) {
+            let (apart, round) = ((a - b).abs(), fresh.len() as f64);
+            if apart < 1.5 {
+                return new.share_of_point((a + b) * 0.5 - to, fresh.len());
+            }
+            if apart > round - 1.5 {
+                return new.share_of_point(round - 0.5 - to, fresh.len());
+            }
+        }
+        // Its start is gone: by the first point that is still there.
+        let (i, j) = old.iter().enumerate().find_map(|(i, id)| Some((i as f64, place(id)?)))?;
+        let (was, is) = (self.share_of_point(i - from, old.len())?, new.share_of_point(j - to, fresh.len())?);
+        Some(if reversed { is + was } else { is - was })
+    }
+
+    /// Which way `new` reads this curve, by the ids of the points it ran through when it was read,
+    /// `was`, and those it runs through now. `reversed`: what they say of that
+    /// ([`SourceOrder::turned_to`]). `None` where they don't tell where the start is now.
+    fn read_by_points(&self, new: &Source, was: &SourceOrder, now: &SourceOrder, reversed: bool) -> Option<bspline::Carried> {
+        if was.closed && now.closed {
+            return Some(bspline::Carried { reversed, shift: self.start_on(new, was, now, reversed)? });
+        }
+        if was.closed != now.closed {
+            // Opened or closed at its start, and not at another point.
+            let start = was.points.first();
+            let there = now.points.first() == start || (reversed && now.once().last() == start);
+            if !there {
+                return None;
+            }
+        }
+        Some(bspline::Carried { reversed, shift: if reversed { 1.0 } else { 0.0 } })
+    }
+
+    /// Which way `new` reads this curve, by the shapes, for one that no ids tell of. `start`: where it
+    /// has the start it had if it was reversed, for a curve with a start of its own
+    /// ([`Sketch::own_start`]). A model edge and an ellipse (measured from its major axis, which can
+    /// change ends when it is tilted) have none. An open edge that seems reversed has to be so as
+    /// clearly as any other curve. Nothing is told of a closed curve that was opened or an open one
     /// closed. `None` where the shapes don't tell.
     fn read_as(&self, new: &Source, start: Option<OwnStart>) -> Option<bspline::Carried> {
         let (was, now) = (|s: f64| self.point_at_share(s).map(lifted), |s: f64| new.point_at_share(s).map(lifted));
         match start {
             _ if self.closed != new.closed => Some(bspline::Carried::default()),
             Some(OwnStart(start)) => bspline::carried_from_start(was, now, self.closed, start),
-            None => bspline::carried(was, now, self.closed, None),
+            None => {
+                let read = bspline::carried(was, now, self.closed, None)?;
+                let ends_turned = || Some((was(1.0)? - was(0.0)?).dot(now(1.0)? - now(0.0)?) < 0.0);
+                if read.reversed && !self.closed && ends_turned()? {
+                    return bspline::carried_from_start(was, now, false, None);
+                }
+                Some(read)
+            }
         }
     }
 }
@@ -610,6 +681,8 @@ impl Sketch {
             c.cut_from = Some(from.id);
             c.cut_span = Some(span);
         }
+        let order = from.link.as_deref().and_then(|link| self.source_orders.0.get(link)).or_else(|| self.order_of_pieces(source)).cloned();
+        self.set_cut_order(ci, order);
         self.tie_cut_ends(ci)?;
         Ok(ci)
     }
@@ -805,6 +878,7 @@ impl Sketch {
         if let Some(c) = self.curves.get_mut(ci) {
             c.cut_from = None;
             c.cut_span = None;
+            c.cut_order = None;
         }
         let (Some(source), Some((a, b))) = (source, ends) else { return };
         let shared: BTreeSet<usize> = self
@@ -928,10 +1002,14 @@ impl Sketch {
     /// id. Where the update changed nothing, nothing is measured.
     ///
     /// All else on the source goes by its start and its end, and changes ends with it when it is
-    /// reversed with as many points. A piece is a stretch of it, so it stays where it is then, told
-    /// by the shapes ([`Source::read_as`]). Where they don't tell, it is released too.
+    /// reversed with as many points. A piece is a stretch of it, so it stays where it is then: the ids
+    /// of the points of a source that another sketch has tell ([`Curve::cut_order`]), and the shapes
+    /// where they don't ([`Source::read_as`]). Where those don't tell either, it is released too. So it
+    /// is where a source of several curves, one to a span, was reversed: each is another span then.
     pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>) -> Vec<String> {
         let Some(before) = before else { return self.settle_cut_pieces() };
+        let order = self.source_orders.0.get(id).cloned();
+        let one_curve = self.link_curves(id).len() == 1;
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
         for (was, source) in before.cut_splines() {
@@ -948,7 +1026,12 @@ impl Sketch {
                 if old.same(&new) {
                     return Some(Updated { old, new: None });
                 }
-                let reading = old.read_as(&new, before.own_start(from))?;
+                let told = before.order_of_pieces(source).zip(order.as_ref());
+                let reading = match told.and_then(|(was, now)| Some((was, now, was.turned_to(now)?))) {
+                    Some((.., true)) if !one_curve => None,
+                    Some((was, now, reversed)) => old.read_by_points(&new, was, now, reversed),
+                    None => old.read_as(&new, before.own_start(from)),
+                }?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
             let placed = match updated {
@@ -961,11 +1044,40 @@ impl Sketch {
             };
             if !placed {
                 self.release_cut_piece(ci);
+                continue;
+            }
+            // A curve that is as it was still runs the way that was known, whoever read it.
+            let as_it_was = matches!(updated, Some(Updated { new: None, .. }));
+            if order.is_some() || !as_it_was {
+                self.set_cut_order(ci, order.clone());
             }
         }
         self.settle_cut_pieces();
         pieces.retain(|id| self.curve_index(id).and_then(|c| self.curves.get(c)).is_some_and(|c| c.cut_from.is_none()));
         pieces
+    }
+
+    /// Move the points of link `id`, each to `to` of where it is, and with them the pieces cut from its
+    /// curves. A piece's end that something else holds stays, for the solve.
+    pub fn move_link_points(&mut self, id: &str, to: impl Fn(Vec2) -> Vec2) {
+        let mut moved: BTreeSet<usize> = self.link_points(id).into_iter().collect();
+        let mut orders = Vec::new();
+        for (ci, source) in self.cut_splines() {
+            if self.curves.get(source).is_some_and(|c| c.link.as_deref() == Some(id)) {
+                let ends = self.curves.get(ci).and_then(|c| c.kind.ends()).map_or(Vec::new(), |(a, b)| vec![a, b]);
+                moved.extend(ends.into_iter().filter(|p| !self.point_locked(*p)));
+                moved.extend(self.inner_points(ci));
+                orders.push((ci, self.order_of_pieces(source).cloned()));
+            }
+        }
+        for i in moved {
+            if let Some(p) = self.points.get_mut(i) {
+                p.pos = to(p.pos);
+            }
+        }
+        for (ci, order) in orders {
+            self.set_cut_order(ci, order);
+        }
     }
 
     /// `None` for a curve without a start of its own: a model edge, or an ellipse. A curve of another
@@ -1093,13 +1205,14 @@ impl Sketch {
                 *pts = std::iter::once(a).chain(kept).chain(std::iter::once(b)).collect();
             }
             c.cut_span = was.cut_span;
+            c.cut_order.clone_from(&was.cut_order);
         }
         let surplus: Vec<usize> = have.into_iter().skip(inner.len()).collect();
         self.remove_points(&surplus);
         Some(())
     }
 
-    /// Give piece `ci` the knots, weights and span of `from`, the same piece of a solved copy of
+    /// Give piece `ci` the knots, weights, span and order of `from`, the same piece of a solved copy of
     /// this sketch whose positions it has been given: they are one value with them.
     pub fn adopt_cut_piece(&mut self, ci: usize, from: &Curve) {
         let Some(c) = self.curves.get_mut(ci).filter(|c| c.cut_from.is_some() && c.cut_from == from.cut_from) else { return };
@@ -1107,6 +1220,7 @@ impl Sketch {
             nurbs.clone_from(n);
             *degree = *d;
             c.cut_span = from.cut_span;
+            c.cut_order.clone_from(&from.cut_order);
         }
     }
 

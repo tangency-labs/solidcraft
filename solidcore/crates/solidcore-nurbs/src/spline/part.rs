@@ -207,12 +207,12 @@ const ONE_PLACE: f64 = 1e-6;
 /// they were than reversed, with only the centres put together. Else a reading is told by its shape:
 /// `new` must be nearer to it than half way to the other reading of `old`.
 ///
-/// Where the reversed reading of `old` is the same shape as the other (an S, or an arch and its
-/// mirror image) or nearly, the shape can't set them apart, and it counts as reversed, so what is on
-/// it stays in place. An open curve whose two ends are each where the other was is reversed also
-/// where it was reshaped. But neither counts as reversed where `new` is far nearer to the turned or
-/// the mirrored curve than to the reversed one. An open curve with an end where that end was is
-/// reversed only where the shape sets the reversed reading apart from both others.
+/// It counts as reversed only where `new` is nearer to the reversed curve than half way to the turned
+/// one and to the mirrored one. Where the reversed curve is one of those itself (an S, or an arch and
+/// its mirror image) the shape can't set the two apart: it counts as reversed, so what is on it stays
+/// in place. An open curve with an end where that end was reads as before unless the shape sets the
+/// reversed reading apart from both others. That the two ends are each where the other was says
+/// nothing alone: a curve turned half round and then reshaped has them there too.
 /// `start`: where a reversed closed curve has the start it had, if that is known.
 pub fn carried_from_start(
     old: impl Fn(f64) -> Option<Vec3>,
@@ -283,24 +283,16 @@ pub fn carried_from_start(
         return Some(if clearly { back } else { onward });
     }
     let [turned, mirrored] = apart;
-    let farther = turned.min(mirrored);
     // The shape would fit both: a figure eight whose larger loop became the smaller one.
     let [as_drawn, _] = now;
-    if nearer_as_before && told(as_drawn, farther) {
+    if nearer_as_before && told(as_drawn, turned.min(mirrored)) {
         return Some(onward);
     }
-    let exchanged = !closed && is(a, d) && is(b, c);
-    let fits = !differ(reversed) || told(reversed, farther);
-    if !(exchanged || fits) {
-        return None;
-    }
-    // Reshaped past half way, and still nearer to a reading as before than to the reversed one, by
-    // more than half of what the two are apart.
-    let angle = |by: f64| by.det_acos();
-    let nearer =
-        |(by, other): (f64, f64)| differ(other) && angle(reversed) - angle(by) > 0.5 * angle(other);
-    let not_reversed = now.into_iter().zip(apart).any(nearer);
-    Some(if not_reversed { onward } else { back })
+    let clearly = apart
+        .into_iter()
+        .all(|other| !differ(other) || told(reversed, other));
+    let alike = !differ(turned) && !differ(mirrored);
+    (clearly && !(alike && differ(reversed))).then_some(back)
 }
 
 /// Which way the planar curve `old` was read again as `new`, both given by the point at a share of
@@ -1031,9 +1023,9 @@ mod tests {
             assert!(read.is_none(), "{name}: {read:?}");
         }
         // Both sides of half way to the other reading, which is 0.21 rad for the bow: reversed,
-        // moved and twice as high it is 0.19 from its reversed reading, and higher still 0.24. With
-        // each end where the other was it was reversed all the same.
-        for (height, by, told) in [(16.0, 3.0, true), (18.0, 3.0, false), (18.0, 0.0, true)] {
+        // moved and twice as high it is 0.19 from its reversed reading, and higher still 0.24. That
+        // each end is where the other was changes nothing.
+        for (height, by, told) in [(16.0, 3.0, true), (18.0, 3.0, false), (18.0, 0.0, false)] {
             let high = |s: f64| {
                 Some(Vec3::new(
                     10.0 * (1.0 - s) + by,

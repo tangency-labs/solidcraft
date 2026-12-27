@@ -1004,7 +1004,7 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
 }
 
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
-fn near_point(p: Vec2, q: Vec2) -> bool {
+pub(crate) fn near_point(p: Vec2, q: Vec2) -> bool {
     same_place(p, q, SAME_TOL)
 }
 
@@ -1943,6 +1943,7 @@ impl Sketch {
                 spline_control_polygon_of: None,
                 cut_from: None,
                 cut_span: None,
+                cut_order: None,
             });
         }
         for li in &lay.lone {
@@ -2240,6 +2241,12 @@ impl Sketch {
     /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
     /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
     pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        // The new source's points are others, whatever their ids.
+        for (ci, source) in self.cut_splines() {
+            if self.curves.get(source).is_some_and(|c| c.link.as_deref() == Some(id)) {
+                self.set_cut_order(ci, None);
+            }
+        }
         self.update_link_from(id, geom, names, &[], true)
     }
 
@@ -2645,6 +2652,10 @@ impl Sketch {
         let before_cut = self.before_cut_update(id);
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
         self.named_outside.0.clear();
+        if result.is_err() {
+            // The projection stays as it was read before.
+            self.note_source_order(id, None);
+        }
         let result = result.and_then(|mut updated| {
             updated.0.released = self.place_cut_pieces(id, before_cut);
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {

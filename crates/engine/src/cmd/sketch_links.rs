@@ -902,7 +902,11 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.curve_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
+    let order = sk.link(&link).and_then(|l| solidcraft_doc::project::source_order(&s.model.state_before(id), &l.source));
+    sk.note_source_order(&link, order);
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    // The points of the new source go under the ids of the link's, for what is projected from those.
+    sk.replaced = sk.replaced.wrapping_add(1);
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;

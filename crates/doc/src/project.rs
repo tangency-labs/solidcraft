@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SourceOrder, SurfaceDirection,
+    WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -2141,6 +2142,27 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     }
 }
 
+/// The order in which the curve of another sketch that `source` is runs through its points in `st`
+/// ([`SourceOrder`]). Where that is a projection itself, the order of the curve at the end of the chain:
+/// a projection keeps the ids of its own points whichever way it is read. `None` for any other
+/// source, and where a projection on the way is frozen or lost, which is as its source was before.
+pub fn source_order(st: &ModelState, source: &LinkSource) -> Option<SourceOrder> {
+    let LinkSource::SketchCurve { sketch, curve } = source else { return None };
+    let (mut from, mut curve, mut replaced) = (*sketch, curve.as_str(), Vec::new());
+    // No longer than there are sketches: each is before the one that projects it.
+    for _ in 0..=st.sketches.len() {
+        let sketch = &st.sketch(from)?.sketch;
+        replaced.push(sketch.replaced);
+        let Some(link) = sketch.curve_index(curve).and_then(|c| sketch.curves.get(c)?.link.as_deref()) else {
+            return Some(SourceOrder { replaced, ..sketch.point_order(curve)? });
+        };
+        let link = sketch.link(link).filter(|l| !l.frozen && !l.lost)?;
+        let LinkSource::SketchCurve { sketch: next, curve: of } = &link.source else { return None };
+        (from, curve) = (*next, of.as_str());
+    }
+    None
+}
+
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
 /// moved onto it, the body named), the size of the face's body, the placement solved for the
 /// helix ([`cad_geom::helix::place_helix`]) and its exact curve on its interval. The face is
@@ -4166,6 +4188,7 @@ pub(crate) fn refresh_sketch_links_with(
     let sketch_plane = plane;
     // What the rest of the design names of this sketch: the same for every link of it.
     let named_outside = std::cell::OnceCell::new();
+    sk.forget_source_orders();
     for l in &links {
         if l.frozen {
             continue;
@@ -4437,6 +4460,7 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
                     }
+                    sk.note_source_order(&l.id, source_order(st, &l.source));
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
@@ -4494,11 +4518,7 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
-                            for i in sk.link_points(&l.id) {
-                                if let Some(p) = sk.points.get_mut(i) {
-                                    p.pos = m.point(p.pos);
-                                }
-                            }
+                            sk.move_link_points(&l.id, |p| m.point(p));
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()

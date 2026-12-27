@@ -2010,6 +2010,7 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
             spline_control_polygon_of: None,
             cut_from: None,
             cut_span: None,
+            cut_order: None,
         });
     }
     for li in &lay.lone {
@@ -3952,6 +3953,23 @@ fn control_spline(points: &[[f64; 2]], periodic: bool) -> LinkGeom {
     LinkGeom::Spline { pts: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(), control: true, degree: 3, periodic, nurbs: None }
 }
 
+/// Ids for the points of the spline `geom`: `p1`, `p2` and so on, a closed one by fit points with its
+/// first again at the end.
+fn point_ids(geom: &LinkGeom) -> Vec<String> {
+    let LinkGeom::Spline { pts, .. } = geom else { panic!("{geom:?}") };
+    let mut ids: Vec<String> = (1..=pts.len()).map(|i| format!("p{i}")).collect();
+    if pts.first() == pts.last() {
+        *ids.last_mut().unwrap() = "p1".into();
+    }
+    ids
+}
+
+/// Says that the source of the only link runs through the points `ids` in the next reading.
+fn note(sk: &mut Sketch, ids: &[String], closed: bool) {
+    let link = sk.links[0].id.clone();
+    sk.note_source_order(&link, Some(crate::SourceOrder { points: ids.to_vec(), closed, replaced: vec![0] }));
+}
+
 /// `geom` as it reads once its source is reversed: the curves in the other order, each from its other
 /// end.
 fn read_reversed(geom: &[LinkGeom]) -> Vec<LinkGeom> {
@@ -3978,8 +3996,9 @@ fn shifted(geom: &[LinkGeom], by: Vec2) -> Vec<LinkGeom> {
 /// A piece is the same stretch of a source that is reversed, and goes along when that is moved by
 /// (1, 2) too, in one update or in the next. All else goes by the start of the source, which is its
 /// other end then. Of splines by fit points and by control points, open and closed, with a piece that
-/// runs backwards and, on a closed one, one that runs over its start. The shares are measured to about
-/// 1e-8 of a length of 60 to 100 mm for each of a few spans, so within 1e-5.
+/// runs backwards and, on a closed one, one that runs over its start. Told by the ids of the points of
+/// the source, and by the shapes where those are not known. The shares are measured to about 1e-8 of a
+/// length of 60 to 100 mm for each of a few spans, so within 1e-5.
 #[test]
 fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
     let kinds = [
@@ -3988,11 +4007,20 @@ fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
         ("open, control points", control_spline(&[[-30.0, 0.0], [-25.0, 20.0], [0.0, 12.0], [10.0, 20.0], [30.0, 0.0]], false)),
         ("closed, control points", control_spline(&[[20.0, 0.0], [12.0, 18.0], [-10.0, 9.0], [-20.0, -4.0], [3.0, -12.0]], true)),
     ];
-    for (what, geom) in kinds {
+    for ((kind, geom), by_ids) in kinds.into_iter().flat_map(|kind| [(kind.clone(), true), (kind, false)]) {
+        let what = format!("{kind}, by {}", if by_ids { "ids" } else { "shape" });
+        let (closed, ids) = (kind.starts_with("closed"), point_ids(&geom));
+        let back: Vec<String> = ids.iter().rev().cloned().collect();
+        let say = |sk: &mut Sketch, ids: &[String]| {
+            if by_ids {
+                note(sk, ids, closed);
+            }
+        };
         let (mut sk, link, source) = projected(geom.clone());
+        say(&mut sk, &ids);
         let place = |sk: &Sketch, share: f64| (crate::solver::point_along(sk, source, share.rem_euclid(1.0)).unwrap(), share);
         let mut spans = vec![[0.2, 0.6], [0.9, 0.5]];
-        if what.starts_with("closed") {
+        if closed {
             spans.push([0.8, 1.3]);
         }
         let pieces: Vec<String> = spans
@@ -4002,7 +4030,7 @@ fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
                 cut(&mut sk, source, from, to)
             })
             .collect();
-        assert_refreshed(&sk, what);
+        assert_refreshed(&sk, &what);
         let before: Vec<Vec<Vec2>> = pieces.iter().map(|id| along(&sk, id)).collect();
         let is_at = |sk: &Sketch, by: Vec2, step: &str| {
             for (id, before) in pieces.iter().zip(&before) {
@@ -4010,17 +4038,20 @@ fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
                 let miss = along(sk, id).iter().zip(before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
                 assert!(miss < 1e-5, "{what}, {step}: {id} is {miss} off");
             }
-            assert_refreshed(sk, what);
+            assert_refreshed(sk, &what);
         };
         let (drawn, by) = ([geom], Vec2::new(1.0, 2.0));
         let reversed = read_reversed(&drawn);
         let mut both = sk.clone();
+        say(&mut both, &back);
         both.update_link_detail(&link, &shifted(&reversed, by)).unwrap();
         is_at(&both, by, "reversed and moved");
+        say(&mut sk, &back);
         sk.update_link_detail(&link, &reversed).unwrap();
         is_at(&sk, Vec2::ZERO, "reversed");
         sk.update_link_detail(&link, &shifted(&reversed, by)).unwrap();
         is_at(&sk, by, "reversed, then moved");
+        say(&mut sk, &ids);
         sk.update_link_detail(&link, &drawn).unwrap();
         is_at(&sk, Vec2::ZERO, "back");
     }
@@ -4100,33 +4131,42 @@ fn a_piece_stays_on_its_loop_of_a_figure_eight_and_on_a_source_moved_by_its_leng
 }
 
 /// A spline with tangent handles reads as one curve per span, in the order it runs. Reversed, each
-/// curve of the projection is the span from the other end, as in 0.74.0, and a piece goes with the
-/// curve it is cut from: it stays linked, and is a stretch of that curve.
+/// curve of the projection is the span from the other end, as in 0.74.0. A piece can't go with a curve
+/// that is another part of the source now: it is released where it was, and named. Moved, it goes along.
 #[test]
-fn a_piece_of_a_spline_with_handles_goes_with_its_curve_when_that_is_reversed() {
+fn a_piece_of_a_spline_with_handles_is_released_in_place_when_that_is_reversed() {
     let chain = [
         control_spline(&[[-30.0, 0.0], [-28.0, 8.0], [-25.0, 14.0], [-20.0, 16.0]], false),
         control_spline(&[[-20.0, 16.0], [-10.0, 20.0], [20.0, 9.0], [30.0, 0.0]], false),
     ];
+    let ids = ["p1", "p2", "p3"].map(String::from);
     let mut sk = Sketch::new();
     let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &chain).unwrap();
+    note(&mut sk, &ids, false);
     let first = sk.link_curves(&link)[0];
     let source = sk.curves[first].id.clone();
     let place = |share: f64| (crate::solver::point_along(&sk, first, share).unwrap(), share);
     let (from, to) = (place(0.2), place(0.6));
     let piece = cut(&mut sk, first, from, to);
+    let before = along(&sk, &piece);
+    let miss = |sk: &Sketch, by: Vec2| along(sk, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
+    let up = Vec2::new(0.0, 5.0);
+    let mut moved = sk.clone();
+    let update = moved.update_link_detail(&link, &shifted(&chain, up)).unwrap();
+    assert!(update.released.is_empty() && miss(&moved, up) < 1e-5, "{update:?}");
+    note(&mut sk, &ids.iter().rev().cloned().collect::<Vec<_>>(), false);
     let update = sk.update_link_detail(&link, &read_reversed(&chain)).unwrap();
-    assert!(update.dropped.is_empty() && update.released.is_empty(), "{update:?}");
+    assert_eq!(update.released, [piece.clone()]);
     assert_eq!(ends_of(&sk, &source), [Vec2::new(30.0, 0.0), Vec2::new(-20.0, 16.0)]);
-    assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].cut_from.as_deref(), Some(source.as_str()));
+    assert!(miss(&sk, Vec2::ZERO) < 1e-9);
     assert_refreshed(&sk, "reversed");
 }
 
 /// A source that is mirrored (the plane of a sketch flipped) or turned half round runs as it did, so
 /// a piece goes to the image of the stretch it was, and so does a line on the start of the curve:
 /// both are the images of those of the source left where it was, with as many points or one more. An
-/// arch that is mirrored and an S that is turned are the reversed curve, point for point. The piece
-/// stays in place on those, but for what the point more does to the shape.
+/// arch that is mirrored and an S that is turned are the reversed curve, point for point, but the ids
+/// of the points say that they weren't reversed.
 #[test]
 fn a_piece_goes_with_a_source_that_is_mirrored_or_turned() {
     let more = |points: &[[f64; 2]], at: usize, p: [f64; 2]| {
@@ -4145,6 +4185,11 @@ fn a_piece_goes_with_a_source_that_is_mirrored_or_turned() {
     ];
     for (what, drawn, refined) in cases {
         let (mut sk, link, curve) = projected(fit(&drawn));
+        let closed = drawn.first() == drawn.last();
+        let ids = point_ids(&fit(&drawn));
+        let mut one_more = ids.clone();
+        one_more.insert(refined.iter().position(|p| !drawn.contains(p)).unwrap(), "p9".into());
+        note(&mut sk, &ids, closed);
         let source = sk.curves[curve].id.clone();
         let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
         let (from, to) = (place(0.1), place(0.4));
@@ -4153,33 +4198,213 @@ fn a_piece_goes_with_a_source_that_is_mirrored_or_turned() {
         let far = sk.add_point(Vec2::new(0.0, -50.0), None).unwrap();
         let line = sk.add_line_pts(start, far, None).unwrap();
         let line = sk.curves[line].id.clone();
-        for (points, fresh) in [("as many points", &drawn), ("a point more", &refined)] {
+        for (points, fresh, ids) in [("as many points", &drawn, &ids), ("a point more", &refined, &one_more)] {
             let mut stays = sk.clone();
+            note(&mut stays, ids, closed);
             stays.update_link_detail(&link, &[fit(fresh)]).unwrap();
             for (way, image) in [("mirrored", [-1.0, 1.0]), ("turned", [-1.0, -1.0])] {
                 let of = |p: Vec2| Vec2::new(p.x * image[0], p.y * image[1]);
-                let as_reversed = matches!((what, way), ("arch", "mirrored") | ("S", "turned"));
                 let what = format!("{what}, {way}, {points}");
                 let fresh: Vec<[f64; 2]> = fresh.iter().map(|p| [p[0] * image[0], p[1] * image[1]]).collect();
                 let mut goes = sk.clone();
+                note(&mut goes, ids, closed);
                 let update = goes.update_link_detail(&link, &[fit(&fresh)]).unwrap();
                 assert!(update.dropped.is_empty() && update.released.is_empty(), "{what}: {update:?}");
-                let (want, within) = match (as_reversed, points) {
-                    (false, _) => (along(&stays, &piece).into_iter().map(of).collect(), 1e-5),
-                    (true, "a point more") => (along(&sk, &piece), 2.0),
-                    (true, _) => (along(&sk, &piece), 1e-5),
-                };
+                let want: Vec<Vec2> = along(&stays, &piece).into_iter().map(of).collect();
                 let miss = along(&goes, &piece).iter().zip(&want).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
-                assert!(miss < within, "{what}: {miss} off");
+                assert!(miss < 1e-5, "{what}: {miss} off");
                 // With another number of points a line on an end goes by place, but for a closed
                 // spline, which has the one end.
-                let by_place = points == "a point more" && drawn.first() != drawn.last();
+                let by_place = points == "a point more" && !closed;
                 let want = if by_place { ends_of(&stays, &line)[0] } else { of(ends_of(&stays, &line)[0]) };
                 assert!(ends_of(&goes, &line)[0].dist(want) < 1e-9, "{what}");
                 assert_refreshed(&goes, &what);
             }
         }
     }
+}
+
+/// The hill over (-20, 16) with a piece from its start to x = 5, its plane flipped and then its inner
+/// point moved: each reading is compared with the sketch as it was first, as an edit of the source
+/// doesn't store this one. The curve starts at (30, 0) then, and so does the piece, wherever the point
+/// is and in whichever order the spline was drawn. The shapes alone don't tell with the point from
+/// y = 9.5 to -0.4: without the ids, or with ids that stand for other points now, the piece is released
+/// where it was, and named, and it is never put on another part.
+#[test]
+fn a_piece_goes_with_a_flipped_source_that_is_reshaped_or_is_released_in_place() {
+    let hill = [[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]];
+    let ids = ["p1", "p2", "p3"].map(String::from);
+    let other = crate::SourceOrder { points: ids.to_vec(), closed: false, replaced: vec![1] };
+    for drawn_back in [false, true] {
+        let (points, start) = if drawn_back { (hill.iter().rev().copied().collect(), 1.0) } else { (hill.to_vec(), -1.0) };
+        let (mut sk, link, curve) = projected(fit(&points));
+        note(&mut sk, &ids, false);
+        let share = if drawn_back { 1.0 - 0.609309 } else { 0.609309 };
+        let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+        let (from, to) = (place(if drawn_back { 1.0 } else { 0.0 }), place(share));
+        assert!(to.0.dist(Vec2::new(5.0, 14.988)) < 0.01, "{to:?}");
+        let piece = cut(&mut sk, curve, from, to);
+        let before = along(&sk, &piece);
+        let saved: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+        assert_eq!(saved, sk);
+        for (y, cut_at) in [
+            (16.0, Some([-5.0, 14.988])),
+            (10.0, None),
+            (9.5, None),
+            (8.0, Some([-6.221, 9.215])),
+            (0.0, Some([-6.559, 0.0])),
+            (-0.4, None),
+            (-8.0, Some([-6.221, -9.215])),
+            (-16.0, Some([-5.0, -14.988])),
+        ] {
+            let fresh: Vec<[f64; 2]> = points.iter().map(|p| [-p[0], if p[1] == 0.0 { 0.0 } else { y }]).collect();
+            let what = format!("starts at x = {}, point at {y}", 30.0 * start);
+            for from_file in [false, true] {
+                let mut now = if from_file { saved.clone() } else { sk.clone() };
+                note(&mut now, &ids, false);
+                let update = now.update_link_detail(&link, &[fit(&fresh)]).unwrap();
+                assert!(update.released.is_empty(), "{what}: {update:?}");
+                let at = along(&now, &piece);
+                assert!(at[0].dist(Vec2::new(30.0, 0.0)) < 1e-9, "{what}: {at:?}");
+                if let Some([x, y]) = cut_at {
+                    assert!(at[16].dist(Vec2::new(x, y)) < 0.01, "{what}: {at:?}");
+                }
+                assert_refreshed(&now, &what);
+            }
+            for order in [None, Some(other.clone())] {
+                let mut now = sk.clone();
+                now.note_source_order(&link, order);
+                let update = now.update_link_detail(&link, &[fit(&fresh)]).unwrap();
+                let told = !(-0.5..=9.75).contains(&y);
+                assert_eq!(update.released, if told { Vec::new() } else { vec![piece.clone()] }, "{what}");
+                let at = along(&now, &piece);
+                let want = if told { Vec2::new(30.0, 0.0) } else { before[0] };
+                assert!(at[0].dist(want) < 1e-9, "{what}: {at:?}");
+            }
+        }
+    }
+}
+
+/// Which way the points of a spline say it runs: from its ends, or from the points still there where
+/// one has gone, and for a closed one from any of them round. A projection of a projection, or a
+/// sketch whose contents were replaced, has other numbers with it, and the same ids say nothing.
+#[test]
+fn the_points_of_a_source_say_whether_it_was_reversed() {
+    let order = |points: &str, closed: bool, replaced: &[u32]| crate::SourceOrder {
+        points: points.split_whitespace().map(String::from).collect(),
+        closed,
+        replaced: replaced.to_vec(),
+    };
+    for (was, now, closed, want) in [
+        ("p1 p2 p3", "p1 p2 p3", false, Some(false)),
+        ("p1 p2 p3", "p3 p2 p1", false, Some(true)),
+        ("p1 p2 p3", "p1 p4 p2 p5 p3", false, Some(false)),
+        ("p1 p2 p3", "p3 p1", false, Some(true)),
+        ("p1 p2 p3 p4", "p4 p3 p2", false, Some(true)),
+        ("p1 p2 p3 p4", "p2 p3", false, Some(false)),
+        ("p1 p2 p3", "p2 p7", false, None),
+        ("p1 p2 p3", "p7 p8 p9", false, None),
+        ("p1 p2 p3 p4 p1", "p1 p4 p3 p2 p1", true, Some(true)),
+        ("p1 p2 p3 p4 p1", "p2 p3 p4 p2", true, Some(false)),
+        ("p1 p2 p3 p4", "p4 p3 p2 p1", true, Some(true)),
+        ("p1 p2 p3 p4", "p3 p4 p1 p2", true, Some(false)),
+    ] {
+        let (was, now) = (order(was, closed, &[0]), order(now, closed, &[0]));
+        assert_eq!(was.turned_to(&now), want, "{was:?} {now:?}");
+        for other in [&[1][..], &[0, 0]] {
+            let other = crate::SourceOrder { replaced: other.to_vec(), ..now.clone() };
+            assert_eq!(was.turned_to(&other), None, "{was:?} {other:?}");
+        }
+    }
+}
+
+/// Twelve points round a circle of radius 20, by fit points and by control points, with a piece over
+/// the quarter from the fourth to the seventh. Without the first point the spline starts at another
+/// place, a twelfth of the way on, and reversed as well it runs from there the other way. The piece
+/// stays on its quarter, but for what the point less does to the shape.
+#[test]
+fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
+    let at = |i: usize| (std::f64::consts::TAU * i as f64 / 12.0).sin_cos();
+    let points: Vec<[f64; 2]> = (0..12).map(|i| at(i)).map(|(y, x)| [20.0 * x, 20.0 * y]).collect();
+    let ring = |points: &[[f64; 2]], control: bool| {
+        let mut points = points.to_vec();
+        if control {
+            return control_spline(&points, true);
+        }
+        points.push(points[0]);
+        fit(&points)
+    };
+    for control in [false, true] {
+        let geom = ring(&points, control);
+        let ids = point_ids(&geom);
+        let (mut sk, link, curve) = projected(geom);
+        note(&mut sk, &ids, true);
+        // The fourth point is a quarter of the way round. By control points the curve starts at the second.
+        let first = if control { 2.0 / 12.0 } else { 3.0 / 12.0 };
+        let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+        let (from, to) = (place(first), place(first + 0.25));
+        let piece = cut(&mut sk, curve, from, to);
+        let before = along(&sk, &piece);
+        for reversed in [false, true] {
+            let (mut fewer, mut left) = (points[1..].to_vec(), ids[1..12].to_vec());
+            if reversed {
+                fewer.reverse();
+                left.reverse();
+            }
+            if !control {
+                left.push(left[0].clone());
+            }
+            let mut now = sk.clone();
+            note(&mut now, &left, true);
+            let update = now.update_link_detail(&link, &[ring(&fewer, control)]).unwrap();
+            assert!(update.released.is_empty(), "{update:?}");
+            let miss = along(&now, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+            assert!(miss < 2.0, "control {control}, reversed {reversed}: {miss} off");
+            assert_refreshed(&now, "a point less");
+        }
+    }
+}
+
+/// A release that keeps `cut_order` without knowing it can store the projection again from a source
+/// that was reversed: the record is of the curve as it was, so it says nothing, and the shapes tell. The
+/// piece stays on its part when the source is then moved. Moved with its link, the piece is a stretch
+/// of the moved curve, and the record is of that.
+#[test]
+fn what_a_piece_keeps_of_its_source_holds_for_the_curve_it_was_taken_from() {
+    let hill = [fit(&[[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]])];
+    let ids = ["p1", "p2", "p3"].map(String::from);
+    let back: Vec<String> = ids.iter().rev().cloned().collect();
+    let (mut sk, link, curve) = projected(hill[0].clone());
+    note(&mut sk, &ids, false);
+    let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+    let (from, to) = (place(0.1), place(0.4));
+    let piece = cut(&mut sk, curve, from, to);
+    let before = along(&sk, &piece);
+    let near = |sk: &Sketch, to: &dyn Fn(Vec2) -> Vec2| {
+        let miss = along(sk, &piece).iter().zip(&before).map(|(p, q)| p.dist(to(*q))).fold(0.0, f64::max);
+        assert!(miss < 1e-5, "{miss} off");
+        assert_refreshed(sk, "moved");
+    };
+    let by = Vec2::new(1.0, 2.0);
+    let mut stored = sk.clone();
+    note(&mut stored, &back, false);
+    stored.update_link_detail(&link, &read_reversed(&hill)).unwrap();
+    let ci = stored.curve_index(&piece).unwrap();
+    stored.curves[ci].cut_order.clone_from(&sk.curves[ci].cut_order);
+    note(&mut stored, &back, false);
+    stored.update_link_detail(&link, &shifted(&read_reversed(&hill), by)).unwrap();
+    near(&stored, &|p| p + by);
+    // A quarter turn about the origin, and then the source reversed.
+    let turn = |p: Vec2| Vec2::new(-p.y, p.x);
+    sk.move_link_points(&link, turn);
+    sk.refresh_cut_pieces();
+    near(&sk, &turn);
+    assert!(sk.order_of_pieces(curve).is_some());
+    let turned = [fit(&[[0.0, 30.0], [-16.0, -20.0], [0.0, -30.0]])];
+    note(&mut sk, &back, false);
+    let update = sk.update_link_detail(&link, &turned).unwrap();
+    assert!(update.released.is_empty(), "{update:?}");
+    near(&sk, &turn);
 }
 
 /// Repair Link to the same spline 40 higher, drawn the same way or the other way: the piece is the
