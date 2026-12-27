@@ -2,9 +2,9 @@
 //!
 //! Main keeps this in `cad_geom::path`; it moved here unchanged.
 
-use solidcraft_values::{Vec2, Vec3};
+use solidcraft_values::Vec2;
 
-use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
+use crate::vec_geom::Vec2Geom as _;
 
 /// Dash phase carried along consecutive pieces of one path. The caller decides when a source
 /// or visibility change starts a new run, and whether two endpoints share its canonical grid cell.
