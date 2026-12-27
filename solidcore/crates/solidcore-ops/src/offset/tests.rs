@@ -27641,3 +27641,52 @@ fn two_equal_pipes_crossing_at_a_shallow_angle_shell_to_their_closed_form() {
     let want = crossed(r, long) - crossed(r - t, long - 2.0 * t);
     shells_to(&both, &open, t, want, "crossing pipes");
 }
+
+/// solidcraft#40910, from its second review: a 40 mm bar with an equal branch standing on it at 25
+/// degrees, all three ends open, a 12 mm wall. Of the cavity's edges between the two bars, one runs
+/// from a point where the bars touch to a seam and the next from that seam to the other such
+/// point. With the halves of an ellipse made one arc at the point its own edge does not reach, the
+/// shell was refused.
+///
+/// The branch starts on the bar's axis, so the two cylinders of radius r share half of what two
+/// crossing ones do, 8 r^3 / (3 sin a).
+#[test]
+fn a_tee_of_two_equal_bars_at_a_shallow_angle_shells_to_its_closed_form() {
+    crate::test_corpus::rig_fixes();
+    let (r, t, bar, branch) = (20.0, 12.0, 240.0, 192.516);
+    // the sine and cosine of 25 degrees
+    let (s, c) = (0.422_618_261_740_699_44, 0.906_307_787_036_649_9);
+    let read_back = |b: Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    // a bar along (x, y) from `from`, its seam 0.6131 rad round from the horizontal
+    let along = |from: [f64; 3], x: f64, y: f64, long: f64| {
+        let circle = crate::sweep::Curve::Arc {
+            center: from,
+            axis: [x, y, 0.0],
+            reference: [-y, x, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        let corner = crate::sweep::DraftCorner::Curvature;
+        read_back(crate::sweep::extrude(&[circle], [x, y, 0.0], long, 0.0, corner, true).unwrap())
+    };
+    let first = along([-0.5 * bar, 0.0, 0.0], 1.0, 0.0, bar);
+    let second = along([0.0; 3], c, s, branch);
+    let tee = crate::boolean::boolean(first, second, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let tee = read_back(tee);
+    let o = order(&tee);
+    let ends = [
+        [0.5 * bar, 0.0, 0.0],
+        [-0.5 * bar, 0.0, 0.0],
+        [branch * c, branch * s, 0.0],
+    ];
+    let open = ends.map(|at| through(&tee, &o, at));
+    let solid = |r: f64| PI * r * r * (bar + branch) - 8.0 * r * r * r / (3.0 * s);
+    shells_to(&tee, &open, t, solid(r) - solid(r - t), "a tee");
+}

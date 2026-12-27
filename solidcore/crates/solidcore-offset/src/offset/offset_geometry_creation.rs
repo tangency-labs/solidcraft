@@ -11253,18 +11253,17 @@ impl OffsetGeometryCreation {
         }
 
         // (not upstream, #40910) the exact arcs of one conic through a point where the offsets
-        // touch are one arc, but where the edge itself ends at that point: its offset ends there
-        // too, on a half, and another edge's goes on.
-        if whole_conics::has_arcs_to_join(&ssi) {
-            let ends = [edgeuse, other_edgeuse];
-            let found = self.contacts_at_ends(k, brep, &*executive, ends, tol);
+        // touch are one arc where the edge itself runs on through its faces' touching point.
+        let shared = whole_conics::shared_ends(k, &ssi, tol)?;
+        let through = self.contacts_along(k, brep, &*executive, edge, &shared, tol)?;
+        if !through.is_empty() {
             let mate = whole_conics::Mate {
                 surfaces: [&s1, other],
                 domains: [&domain1, &domain2],
                 drop_tol: ssi_tol,
                 tol,
                 sine: det::sin(tangency.abs().min(PI / 2.0)),
-                ends_at: contact_branches::as_found_unless_defect(found)?.unwrap_or_default(),
+                through,
             };
             whole_conics::join_conic_arcs(k, &mut ssi, &mate)?;
         }
@@ -15109,7 +15108,7 @@ mod tests {
                 drop_tol: 0.25 * tol,
                 tol,
                 sine: det::sin(0.5_f64.to_radians()),
-                ends_at: Vec::new(),
+                through: vec![5.0 * Vec3::Y, -5.0 * Vec3::Y],
             };
             whole_conics::join_conic_arcs(&k, &mut ssi, &mate).unwrap();
             assert_eq!(ssi.curves_3d.len(), joined, "{turn1} {turn2}");

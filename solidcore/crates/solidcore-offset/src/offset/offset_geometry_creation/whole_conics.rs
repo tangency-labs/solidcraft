@@ -16,10 +16,12 @@
 //! the angles they were cut at. Its UV curves are dropped from it anew, and it is taken only with
 //! their lifts proved within the edge's tolerance on both surfaces ([`certified_lift`]).
 //!
-//! No arcs are joined where the edge itself ends at the tangent point ([`Mate::ends_at`]). Where
-//! two equal pipes cross, not at a corner of one, four edges meet at each point where they touch,
-//! and each edge's offset is one half. Joined, the ellipse ran on past the end of its edge along
-//! another's, and some of these shells were refused.
+//! Arcs are joined only where the edge itself runs on through the point its faces touch at
+//! ([`Mate::through`]). Where two equal pipes cross, or one stands on the other, not at a corner
+//! of one, edges end at each point where they touch, and an edge's offset is on one half. An edge
+//! cut at a seam as well has only one of its ends at such a point, and its half runs on to the
+//! other, where the edge beyond the seam ends. Joined at either, the ellipse ran on along another
+//! edge's, and some of these shells were refused.
 
 use super::contact_branches::as_found_unless_defect;
 use super::{
@@ -40,18 +42,37 @@ pub(super) struct Mate<'a> {
     pub(super) drop_tol: f64,
     pub(super) tol: f64,
     pub(super) sine: f64,
-    /// The points where the surfaces touch and the edge ends: no arcs are joined there.
-    pub(super) ends_at: Vec<Point3>,
+    /// The points where the surfaces touch and the edge runs on: arcs are joined at these only.
+    pub(super) through: Vec<Point3>,
 }
 
 /// An arc made of two: the ellipse, its UV curves and the proved bound on their lifts.
 type Whole = (Curve, [Curve; 2], f64);
 
-/// Whether `ssi` holds two arcs of ellipses, so that [`join_conic_arcs`] can join any.
-pub(super) fn has_arcs_to_join(ssi: &SurfaceIntersection) -> bool {
-    let arcs = ssi.curves_3d.iter();
-    let ellipse = |c: &&Curve| matches!(c.kind(), CurveKind::Ellipse(_));
-    arcs.filter(ellipse).nth(1).is_some()
+/// The points where two arcs of ellipses of `ssi` end, within `tol`: where [`join_conic_arcs`]
+/// can join any.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+pub(super) fn shared_ends(k: &Kernel, ssi: &SurfaceIntersection, tol: f64) -> Result<Vec<Point3>> {
+    let (mut ends, mut shared): (Vec<Point3>, Vec<Point3>) = (Vec::new(), Vec::new());
+    let known = |points: &[Point3], at: Point3| points.iter().any(|p| p.distance(at) <= tol);
+    for c in &ssi.curves_3d {
+        if !matches!(c.kind(), CurveKind::Ellipse(_)) {
+            continue;
+        }
+        let ivl = c.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let at = c.evaluate_point(k, t)?;
+            if !known(&ends, at) {
+                ends.push(at);
+            } else if !known(&shared, at) {
+                shared.push(at);
+            }
+        }
+    }
+    Ok(shared)
 }
 
 /// The arcs of `ssi` that are of one ellipse and continue each other at a point where the
@@ -115,8 +136,8 @@ fn next_join(
     }
     for (i, (a, end_a)) in ends.iter().enumerate() {
         for (b, end_b) in ends.iter().skip(i + 1) {
-            let edge_ends = |q: &Point3| q.distance(end_a.point) <= mate.tol;
-            if end_a.piece == end_b.piece || mate.ends_at.iter().any(edge_ends) {
+            let runs_on = |q: &Point3| q.distance(end_a.point) <= mate.tol;
+            if end_a.piece == end_b.piece || !mate.through.iter().any(runs_on) {
                 continue;
             }
             let Some(span) = joined_span(a, end_a.last, b, mate.tol) else {

@@ -568,8 +568,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   by that curve. The exact arcs of one conic that end where the two surfaces are tangent (two
   equal cylinders cross in two ellipses, which cross there) are then one arc
   (`offset_geometry_creation/whole_conics.rs`), its UV curves dropped anew and their lifts proved
-  within the edge's tolerance; an edge that runs past the tangent point lies on it whole. Where
-  the edge ends at the tangent point (two equal pipes that cross), the arcs stay apart there.
+  within the edge's tolerance; an edge that runs past the tangent point lies on it whole. They
+  are joined only at a tangent point the edge itself runs through: where it ends there, or
+  another edge does (two equal pipes that cross, a tee of two equal bars), the arcs stay apart.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent

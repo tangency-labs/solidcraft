@@ -28,10 +28,11 @@
 //! its span's is given the span, and the pieces are joined again by these tangents.
 
 use super::{
-    b_spline_part, contains, det, distance, join_through_tangent_points, max2, BSplineCurve,
-    ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
-    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
-    Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
+    b_spline_part, contains, curve_of, dangling, det, distance, join_through_tangent_points, max2,
+    BSplineCurve, ClassObject, Curve, CurveKind, Extent1d, Extent2d, GlobalPointSolveOptions,
+    Kernel, NoObject, OffsetBrep, OffsetExecutive, OffsetGeometryCreation, Point3, Result,
+    SolutionArray, SolutionObject, SolutionRequested, SolverOperation, Surface,
+    SurfaceIntersection, Vec3, OP_MATE, PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
@@ -107,6 +108,63 @@ impl OffsetGeometryCreation {
             contacts.clear();
         }
         Ok(contacts)
+    }
+
+    /// Those of `contacts`, points where the offsets of `edge`'s two faces touch, whose point on
+    /// the faces themselves the edge runs through: a point of the edge away from both its ends,
+    /// the nearest to the contact and the offset's distance from it. A contact beyond an end of
+    /// the edge is another edge's: its nearest point of this one is that end, or farther off. In
+    /// a local operation, whose faces move by their own distances, the distance is not compared.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and of the point solves; [`SolidError::InvalidInput`] for an
+    /// edge without a curve.
+    pub(super) fn contacts_along<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edge: O,
+        contacts: &[Point3],
+        tol: f64,
+    ) -> Result<Vec<Point3>> {
+        let mut through = Vec::new();
+        if contacts.is_empty() {
+            return Ok(through);
+        }
+        let handle = brep
+            .edge_curve(edge)?
+            .ok_or(dangling("edge without curve"))?;
+        let curve = curve_of(brep, handle)?;
+        let interval = brep.edge_interval(edge)?;
+        let ends = [
+            curve.evaluate_point(k, interval.min())?,
+            curve.evaluate_point(k, interval.max())?,
+        ];
+        let moved = (!executive.is_local_operation()).then(|| self.offset_distance().abs());
+        for &contact in contacts {
+            let feet: SolutionArray<O> = curve.global_point_solve(
+                k,
+                &interval,
+                SolverOperation::Minimize,
+                contact,
+                tol,
+                SolutionRequested::Single,
+                &GlobalPointSolveOptions::default(),
+            )?;
+            let Some(foot) = feet.get(0) else {
+                continue;
+            };
+            let foot = curve.evaluate_point(k, foot.start.param(0)?)?;
+            let apart = distance(foot, contact);
+            if ends.iter().all(|&end| distance(foot, end) > tol)
+                && moved.is_none_or(|moved| (apart - moved).abs() <= tol)
+            {
+                through.push(contact);
+            }
+        }
+        Ok(through)
     }
 }
 
