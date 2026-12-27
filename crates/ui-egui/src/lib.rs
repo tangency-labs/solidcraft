@@ -1499,6 +1499,9 @@ pub struct SolveApp {
     /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// The last press was a pen's or a finger's, not a mouse's: the view then offers Done for the
+    /// sketch tool that runs (`view_confirm`).
+    pub(crate) pressed_by_hand: bool,
     /// The desktop app reads a pen as a pen here (the X11 reader runs); the web app always does.
     pub desktop_pen_reader: bool,
     held_pen_release: Option<egui::Pos2>,
@@ -1928,6 +1931,7 @@ impl SolveApp {
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
+            pressed_by_hand: false,
             desktop_pen_reader: false,
             held_pen_release: None,
             held_pen_line_press: None,
@@ -6885,6 +6889,9 @@ impl SolveApp {
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
+        if let Some(press) = input.events.iter().rev().find(|e| e.phase == input_sources::Phase::Down) {
+            self.pressed_by_hand = press.is_pen() || press.source == input_sources::Source::Touch;
+        }
         let taps = self.pointers.begin_frame(input, &raw.events);
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
@@ -7385,6 +7392,7 @@ impl SolveApp {
             view_confirm::show(self, ui.ctx());
         } else {
             self.viewport.host_confirm = None;
+            self.viewport.done = None;
         }
         // After the confirm, whose footprint the buttons keep clear of; before the dialog.
         small_window::show_buttons(self, ui.ctx());

@@ -450,6 +450,20 @@ pub fn accept_outside_click(app: &mut SolveApp, viewport: egui::ViewportId) -> b
     true
 }
 
+/// The view's Done accepts the open value before it ends the tool. A type-first value nobody typed
+/// into is left for the tool's end to drop, so Done never adds a dimension that wasn't asked for.
+/// Returns false while a value or name still waits for an answer (a refused value stays open).
+pub(crate) fn accept_for_done(app: &mut SolveApp) -> bool {
+    if naming() {
+        return false;
+    }
+    let accepted = EDIT.with(|edit| edit.borrow_mut().take_if(|e| e.live.is_none_or(|live| live.typed)));
+    let Some(mut edit) = accepted else { return true };
+    edit.pending = None;
+    settle(app, edit, Some(true), false);
+    !editing()
+}
+
 /// With Draw ellipses with their axes off, D on an ellipse gives its minor radius wherever
 /// the text is, as before half-axes (`sketch.dimension`'s `half_axes`).
 pub(crate) fn ellipse_as_before(half_axes: bool, params: &mut serde_json::Value) {
@@ -1158,6 +1172,12 @@ fn over_orientation_row(pos: Pos2) -> bool {
 /// or on its Automatic placement row (#29994): a click there leaves a value being typed open.
 pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
     PALETTE_ORIENTATION_RECTS.with(|r| r.borrow().iter().any(|rect| rect.expand(2.0).contains(pos)))
+}
+
+/// Whether `pos` is on a control that answers for the open value itself: the orientation controls,
+/// or the view's Done, which accepts the value once the press is lifted.
+fn keeps_value_open(app: &SolveApp, pos: Pos2) -> bool {
+    over_orientation_control(pos) || crate::view_confirm::done_rect(app).is_some_and(|done| done.contains(pos))
 }
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
@@ -3536,7 +3556,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // pointer resting there while Tab takes the focus hands the value back to
                         // placing (#29997 review).
                         || (r.lost_focus()
-                            && pointer_pos.is_some_and(over_orientation_control)
+                            && pointer_pos.is_some_and(|p| keeps_value_open(app, p))
                             && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()))
                     {
                         if !r.has_focus() {

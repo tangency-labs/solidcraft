@@ -378,6 +378,8 @@ pub struct ViewportState {
     /// None before the host's early confirmation paint; Some(NOTHING) means
     /// no visible pair this pass. Late controls retain the already drawn rect.
     pub(crate) host_confirm: Option<Rect>,
+    /// Where Done for the running sketch tool was last painted (`view_confirm`), while it shows.
+    pub(crate) done: Option<Rect>,
     /// Where the axis navigator is drawn while it glides to `layout.axis_view`.
     /// What lays out around it keeps using the settled place.
     pub(crate) axis_glide: Option<Rect>,

@@ -425,6 +425,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("icon_label_action", |ui, _| {
         icon_label_action(ui, "Render Image", Some("play"), true, true);
     }),
+    element!("tall_icon_label_action", |ui, _| {
+        tall_icon_label_action(ui, "Done", "line", 40.0);
+    }),
     element!("completion_text", |ui, _| {
         completion_text(ui, "Render 1 · 1920 × 1080", true);
         completion_text(ui, "No completed image", false);
@@ -2716,6 +2719,7 @@ fn gallery_covers_every_inline_element() {
                         | "eye_drag_id"
                         | "expressions"
                         | "icon_label_width"
+                        | "icon_label_width_in"
                         | "label"
                         | "literal"
                         | "parse_number"

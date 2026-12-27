@@ -5,6 +5,10 @@
 //! is out the cross first cancels it, as one Esc does. The axis view moves down
 //! below the pair while it is shown (`viewport_layout::Layout::with_content`), and the pair is
 //! one of the shell's covered rects, so a click on it never picks or navigates.
+//!
+//! Done, beside the axis view, is for a pen or a finger, which have no Esc: it shows
+//! while a sketch tool runs and the last press wasn't a mouse's. It leaves the tool and stays in
+//! the sketch.
 
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Rect, Sense, vec2};
@@ -65,10 +69,82 @@ struct Choice {
     enabled: bool,
 }
 
+/// Draws the pair and Done, and answers a click on them.
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_pair(app, ctx);
+    show_done(app, ctx);
+}
+
+/// Where Done was painted, while there is a sketch tool for it to leave.
+pub(crate) fn done_rect(app: &SolveApp) -> Option<Rect> {
+    app.viewport.done.filter(|_| leavable(app))
+}
+
+/// A sketch tool runs, with no dialog or page over it that has its own way out.
+fn leavable(app: &SolveApp) -> bool {
+    app.tool.is_some() && app.session.active_sketch.is_some() && app.dialog.is_none() && !app.home.open && !crate::render_workspace::active(app)
+}
+
+/// Beside the axis view, else beside the pair, else in the corner they would have: the nearest
+/// free place to it, or none where the view has no room (the Sketch Palette still has its Done).
+fn done_place(app: &SolveApp, size: egui::Vec2) -> Option<Rect> {
+    use crate::panel_runtime::{egui_rect, logical_rect};
+    let t = Tokens::get();
+    let layout = app.viewport.layout.as_ref()?;
+    let view = layout.viewport;
+    let beside = [layout.axis_view, layout.confirm].into_iter().find(|r| r.is_finite() && r.is_positive());
+    let min = match beside {
+        Some(r) if r.center().x < view.center().x => r.right_top() + vec2(t.space_8, t.space_4),
+        Some(r) => r.left_top() + vec2(-t.space_8 - size.x, t.space_4),
+        None => view.right_top() + vec2(-t.space_8 - size.x, t.space_8),
+    };
+    let wanted = Rect::from_min_size(min, size);
+    let center = solidcraft_engine::panels::Point { x: wanted.center().x, y: wanted.center().y };
+    layout.usable.as_ref()?.place_footprint(logical_rect(wanted).size, center, t.space_4).map(egui_rect)
+}
+
+/// Draws Done and, on a tap, accepts an open dimension value and puts the tool down as the Sketch
+/// Palette's Done does.
+fn show_done(app: &mut SolveApp, ctx: &egui::Context) {
+    // It comes and goes between presses, never under one: the tap that brings it out stays the
+    // tool's, and a mouse click on a Done still showing counts.
+    let pressing = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let shown = if pressing { app.viewport.done.is_some() } else { app.pressed_by_hand };
+    if pressing {
+        ctx.request_repaint();
+    }
+    app.viewport.done = None;
+    if !shown || !leavable(app) {
+        return;
+    }
+    let icon = app.tool.as_ref().and_then(|tool| solidcraft_engine::find_command(tool.cmd)).map_or("finish", |spec| spec.icon);
+    let label = tr!("ui.dialog_done");
+    let width = crate::ui_kit::icon_label_width_in(&ctx.layer_painter(egui::LayerId::background()), label, Some(icon), true);
+    let Some(rect) = done_place(app, vec2(width, TARGET)) else { return };
+    let mut clicked = false;
+    let area = Container::new(ctx, Surface::Navigation).area(egui::Id::unique("sc_view_done"));
+    area.order(egui::Order::Middle).fixed_pos(rect.min).fade_in(false).show(ctx, |ui| {
+        let button = crate::ui_kit::tall_icon_label_action(ui, label, icon, TARGET);
+        clicked = button.clicked();
+        if ui.is_visible() && !ui.is_sizing_pass() {
+            app.viewport.done = Some(button.rect);
+            crate::scenario::publish_target("view:done", button.rect);
+            crate::scenario::publish_rect("view:done", button.rect);
+        }
+    });
+    if clicked && crate::dim_view::accept_for_done(app) {
+        crate::toolbar::finish_tool(app);
+        // What the tool asked for next ("Dimension is still on…") is over with it.
+        if app.tool.is_none() && app.status_is_tool_hint {
+            app.status = None;
+        }
+    }
+}
+
 /// Draws the pair and answers a click. A dialog's answer waits for `dialogs::show` in this frame
 /// (`ViewportState::corner`), which acts on it as on its own OK and Cancel; a sketch's runs at
 /// once, the way the ribbon's Finish Sketch and Cancel do (a refusal shows as their errors do).
-pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+fn show_pair(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport.host_confirm = Some(Rect::NOTHING);
     let (Some(answers), Some(rect)) = (answers(app), rect(app)) else { return };
     let choices = match answers {

@@ -576,6 +576,276 @@ mod view_corner {
     }
 }
 
+/// Done in the view while a sketch tool runs and the last press was a pen's or a finger's: one tap
+/// leaves the tool as the Sketch Palette's Done does, and stays in the sketch.
+mod view_done {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use crate::prefs::DimensionInput;
+    use crate::scenario::{self, Harness};
+    use egui::{Event, PointerButton, Pos2, pos2};
+    use serde_json::json;
+
+    fn sketching(tool: &str) -> Harness {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.start(tool);
+        h.settle();
+        h
+    }
+
+    /// One frame of `source` at `at`, with the pointer events the platform sends egui for it.
+    fn contact(h: &mut Harness, source: Source, phase: Phase, at: Pos2) {
+        let mut event = PointerEvent::new(source, 3, phase, at, 0.0);
+        event.buttons = u16::from(phase == Phase::Down);
+        event.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = event.button.map(|_| phase == Phase::Down) {
+            events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+        if source == Source::Touch {
+            let phase = match phase {
+                Phase::Down => egui::TouchPhase::Start,
+                Phase::Up => egui::TouchPhase::End,
+                _ => egui::TouchPhase::Move,
+            };
+            events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(3), phase, pos: at, force: None });
+        }
+        h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+    }
+
+    fn tap(h: &mut Harness, source: Source, at: Pos2) {
+        contact(h, source, Phase::Down, at);
+        contact(h, source, Phase::Up, at);
+        h.frames(3);
+    }
+
+    /// Where a point of the sketch is on screen.
+    fn on_sketch(h: &mut Harness, at: [f64; 2]) -> Pos2 {
+        let [x, y] = h.at(&json!({"sketch": at})).unwrap();
+        pos2(x as f32, y as f32)
+    }
+
+    fn tap_sketch(h: &mut Harness, source: Source, at: [f64; 2]) {
+        let at = on_sketch(h, at);
+        tap(h, source, at);
+        // Well apart, so two taps are never a double tap.
+        h.frames(60);
+    }
+
+    fn done() -> Option<Pos2> {
+        scenario::handle_at("view:done")
+    }
+
+    fn curves(h: &Harness) -> usize {
+        h.app.session.model.state().sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.len()
+    }
+
+    /// The expressions of the sketch's dimensions.
+    fn dimensions(h: &Harness) -> Vec<String> {
+        let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        sketch.constraints.iter().filter_map(|c| c.param.as_deref()).filter_map(|p| Some(h.app.session.doc.param(p)?.expr.clone())).collect()
+    }
+
+    #[test]
+    fn a_pen_or_a_finger_brings_it_out_and_a_mouse_click_puts_it_away() {
+        for source in [Source::Pen, Source::Touch] {
+            let mut h = sketching("sketch.line");
+            assert!(done().is_none(), "nothing pressed yet");
+            tap_sketch(&mut h, Source::Mouse, [-20.0, -10.0]);
+            assert!(done().is_none(), "a mouse doesn't bring it out");
+            let at = on_sketch(&mut h, [0.0, 5.0]);
+            contact(&mut h, source, Phase::Move, at);
+            h.frames(3);
+            assert!(done().is_none(), "nor does {source:?} without a press");
+            tap(&mut h, source, at);
+            assert!(done().is_some(), "{source:?}");
+            let over = on_sketch(&mut h, [5.0, 5.0]);
+            contact(&mut h, Source::Mouse, Phase::Move, over);
+            h.frames(3);
+            assert!(done().is_some(), "a mouse passing over leaves it");
+            tap(&mut h, Source::Mouse, over);
+            assert!(done().is_none(), "a mouse click puts it away");
+        }
+    }
+
+    #[test]
+    fn it_shows_only_while_a_tool_runs() {
+        let mut h = sketching("sketch.line");
+        tap_sketch(&mut h, Source::Pen, [-20.0, -10.0]);
+        h.app.tool = None;
+        h.settle();
+        assert!(done().is_none() && h.app.session.active_sketch.is_some(), "Select has nothing to leave");
+        h.app.start("sketch.circle.center");
+        h.settle();
+        assert!(done().is_some(), "the next tool has it at once");
+        h.app.finish_sketch();
+        h.settle();
+        assert!(done().is_none());
+    }
+
+    /// Clean view doesn't draw Done, so the tool can draw where it was.
+    #[test]
+    fn clean_view_leaves_no_covered_spot_where_it_was() {
+        let mut h = sketching("sketch.line");
+        tap_sketch(&mut h, Source::Pen, [-20.0, -10.0]);
+        let at = done().unwrap();
+        assert!(crate::shell::covered(&h.app, at));
+        h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+        h.settle();
+        assert!(done().is_none() && h.app.tool.is_some(), "the tool still runs");
+        assert!(!crate::shell::covered(&h.app, at));
+    }
+
+    /// A double tap is one tap on Done and one on the view it uncovers.
+    #[test]
+    fn one_tap_or_two_keep_the_drawn_lines_and_the_sketch() {
+        for source in [Source::Pen, Source::Touch] {
+            for taps in [1, 2] {
+                let mut h = sketching("sketch.line");
+                h.app.preferences.touchscreen_navigation = false;
+                for at in [[-20.0, -10.0], [0.0, -10.0], [0.0, 10.0], [-15.0, 10.0]] {
+                    tap_sketch(&mut h, source, at);
+                }
+                // The pen's third tap ends its chain (`pencil::tap_ends_chain`), where a finger goes on with it.
+                let (sketch, drawn) = (h.app.session.active_sketch, curves(&h));
+                assert_eq!(drawn, if source == Source::Pen { 1 } else { 3 }, "{source:?}: {:?}", h.app.status);
+                assert!(!h.app.tool.as_ref().unwrap().pts.is_empty(), "{source:?}: the next line is under way");
+                let at = done().unwrap();
+                for _ in 0..taps {
+                    contact(&mut h, source, Phase::Down, at);
+                    contact(&mut h, source, Phase::Up, at);
+                }
+                h.settle();
+                assert!(h.app.tool.is_none(), "{source:?}: one tap leaves the tool");
+                assert_eq!((h.app.session.active_sketch, curves(&h)), (sketch, drawn), "{source:?}, {taps} taps");
+                assert!(done().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_is_placed_and_a_lone_rectangle_corner_is_dropped() {
+        for (tool, points, expected) in [
+            ("sketch.spline.fit_point", vec![[-20.0, -10.0], [0.0, 10.0], [20.0, -10.0]], 1),
+            ("sketch.rectangle.two_point", vec![[-20.0, -10.0]], 0),
+        ] {
+            let mut h = sketching(tool);
+            for at in points {
+                tap_sketch(&mut h, Source::Pen, at);
+            }
+            assert!(!h.app.tool.as_ref().unwrap().pts.is_empty(), "{tool} is under way");
+            let at = done().unwrap();
+            tap(&mut h, Source::Pen, at);
+            h.settle();
+            assert!(h.app.tool.is_none() && h.app.session.active_sketch.is_some(), "{tool}");
+            assert_eq!(curves(&h), expected, "{tool}");
+        }
+    }
+
+    /// The Dimension tool with the value box of a 30 mm line open, `placed` or still following the pointer.
+    fn dimensioning(placed: bool, window: bool) -> Harness {
+        let mut h = sketching("sketch.line");
+        h.app.tool = None;
+        h.app.preferences.dimension_input = if window { DimensionInput::Window } else { DimensionInput::View };
+        h.app.run("sketch.line", json!({"points": [[-15, 0], [15, 0]], "infer": false})).unwrap();
+        h.app.start("sketch.dimension");
+        h.settle();
+        tap_sketch(&mut h, Source::Pen, [5.0, 0.0]);
+        // The window opens on placed text only; the box opens at the pick.
+        assert_eq!(crate::dim_view::live(), (!window).then_some(false), "{:?}", h.app.status);
+        if placed {
+            tap_sketch(&mut h, Source::Pen, [5.0, 12.0]);
+            assert!(crate::dim_view::editing() && crate::dim_view::live().is_none());
+        }
+        h
+    }
+
+    #[test]
+    fn a_typed_dimension_is_kept() {
+        for (placed, window) in [(false, false), (true, false), (true, true)] {
+            let mut h = dimensioning(placed, window);
+            h.step(&json!({"text": "42"})).unwrap();
+            h.frames(2);
+            let at = done().unwrap();
+            // Held a while, as a finger does: the box keeps its value until the lift.
+            contact(&mut h, Source::Pen, Phase::Down, at);
+            h.frames(10);
+            assert!(crate::dim_view::editing(), "placed {placed}, window {window}");
+            contact(&mut h, Source::Pen, Phase::Up, at);
+            h.settle();
+            assert_eq!(dimensions(&h), ["42"], "placed {placed}, window {window}: {:?}", h.app.status);
+            assert!(h.app.tool.is_none() && !crate::dim_view::editing());
+            assert!(h.app.session.active_sketch.is_some());
+            assert!(h.app.status.is_none(), "no hint for a tool that is gone: {:?}", h.app.status);
+        }
+    }
+
+    #[test]
+    fn an_untouched_value_is_not_placed_and_a_refused_one_stays_open() {
+        let mut h = dimensioning(false, false);
+        let at = done().unwrap();
+        tap(&mut h, Source::Pen, at);
+        h.settle();
+        assert!(dimensions(&h).is_empty() && h.app.tool.is_none() && !crate::dim_view::editing());
+
+        let mut h = dimensioning(true, false);
+        h.step(&json!({"text": "4 +"})).unwrap();
+        h.frames(2);
+        let at = done().unwrap();
+        tap(&mut h, Source::Pen, at);
+        h.settle();
+        assert!(dimensions(&h).is_empty());
+        assert!(crate::dim_view::editing() && h.app.tool.is_some(), "what was typed waits to be corrected");
+        crate::dim_view::cancel();
+    }
+
+    #[test]
+    fn a_stroke_that_ends_on_it_places_nothing() {
+        for source in [Source::Pen, Source::Touch] {
+            let mut h = sketching("sketch.line");
+            h.app.preferences.touchscreen_navigation = false;
+            tap_sketch(&mut h, source, [-20.0, -10.0]);
+            let at = done().unwrap();
+            let from = on_sketch(&mut h, [10.0, 10.0]);
+            contact(&mut h, source, Phase::Down, from);
+            let before = curves(&h);
+            contact(&mut h, source, Phase::Move, at);
+            contact(&mut h, source, Phase::Up, at);
+            h.settle();
+            assert_eq!(curves(&h), before, "{source:?}: the end on Done draws nothing");
+            assert!(h.app.tool.is_some(), "and a stroke isn't a tap on it");
+        }
+    }
+
+    #[test]
+    fn it_fits_beside_the_axis_view_with_and_without_the_corner_pair() {
+        for (width, height) in [(1280, 720), (800, 600)] {
+            for pair in [false, true] {
+                let mut h = sketching("sketch.line");
+                h.call("ui.resize", json!({"width": width, "height": height}));
+                h.call("ui.prefs", json!({"view_confirm_corner": pair}));
+                h.settle();
+                let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+                tap_sketch(&mut h, Source::Pen, [0.0, 0.0]);
+                let done = scenario::rect_of("view:done").unwrap_or_else(|| panic!("{width}x{height}, pair {pair}"));
+                assert!(done.height() >= 40.0, "{done:?}");
+                let layout = h.app.viewport.layout.as_ref().unwrap();
+                assert_eq!(layout.axis_view, axis, "Done moves nothing");
+                assert_eq!(layout.confirm.is_positive(), pair);
+                assert!(layout.viewport.contains_rect(done), "{done:?} in {:?}", layout.viewport);
+                for other in [layout.axis_view, layout.confirm, layout.navigation] {
+                    assert!(!done.intersects(other), "{done:?} on {other:?}");
+                }
+                let beside = layout.axis_view;
+                assert!(done.right() <= beside.left() && beside.left() - done.right() < 20.0, "{done:?} left of {beside:?}");
+                assert!((done.top() - beside.top()).abs() < 20.0, "{done:?} level with {beside:?}");
+            }
+        }
+    }
+}
+
 /// The "When a sketch ends" preference (#7038): back to the view from before the sketch, or back
 /// only when the sketch view was panned or zoomed and not turned. Keep, the default, is above.
 mod exit_view_preference {

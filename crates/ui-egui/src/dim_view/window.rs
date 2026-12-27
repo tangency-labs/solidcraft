@@ -483,7 +483,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     || grabbed
                     || by != 0.0
                     || (lost_or_outside_press && press_on_reference)
-                    || (left && pointer_pos.is_some_and(super::over_orientation_control))
+                    || (left && pointer_pos.is_some_and(|p| super::keeps_value_open(app, p)))
                 {
                     if !r.has_focus() {
                         r.request_focus();

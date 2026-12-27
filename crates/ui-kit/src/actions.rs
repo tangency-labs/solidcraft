@@ -1090,7 +1090,7 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
 /// Secondary action with an existing icon, optionally using the danger ink. Keeps button handles.
 /// In a truncating layout (such as a footer's left slot), fits the available width.
 pub fn icon_label_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool, danger: bool) -> Response {
-    icon_label_presentation(ui, solidcraft_ui_text::tr_label(label), Some(icon), enabled, false, danger, false)
+    icon_label_presentation(ui, solidcraft_ui_text::tr_label(label), Some(icon), enabled, false, danger, Tokens::get().control_height)
 }
 
 /// Icon-only action with an accessible name and tooltip, using the shared action
@@ -1103,9 +1103,14 @@ pub fn icon_action(ui: &mut Ui, label: &str, icon: &str, enabled: bool, danger: 
 
 /// Compact stage actions share the icon-label button's frame, typography and hit target.
 pub fn icon_label_width(ui: &Ui, label: &str, icon: Option<&str>, primary: bool) -> f32 {
+    icon_label_width_in(ui.painter(), label, icon, primary)
+}
+
+/// [`icon_label_width`] before there is a `Ui`, to place an action's own area by its size.
+pub fn icon_label_width_in(painter: &egui::Painter, label: &str, icon: Option<&str>, primary: bool) -> f32 {
     let t = Tokens::get();
     let font = if primary { crate::type_face::semibold(t.font_button) } else { egui::FontId::proportional(t.font_label) };
-    ui.painter().layout_no_wrap(label.into(), font, t.form_ink).size().x.ceil()
+    painter.layout_no_wrap(label.into(), font, t.form_ink).size().x.ceil()
         + 2.0
             * if primary {
                 t.space_16
@@ -1118,11 +1123,17 @@ pub fn icon_label_width(ui: &Ui, label: &str, icon: Option<&str>, primary: bool)
 }
 
 pub fn icon_label_action(ui: &mut Ui, label: &str, icon: Option<&str>, enabled: bool, primary: bool) -> Response {
-    icon_label_presentation(ui, label, icon, enabled, primary, false, false)
+    icon_label_presentation(ui, label, icon, enabled, primary, false, Tokens::get().control_height)
+}
+
+/// The primary icon-and-label action at `height`, for a pen or a finger over the view.
+pub fn tall_icon_label_action(ui: &mut Ui, label: &str, icon: &str, height: f32) -> Response {
+    icon_label_presentation(ui, label, Some(icon), true, true, false, height)
 }
 
 pub fn compact_icon_label_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool) -> Response {
-    icon_label_presentation(ui, label, Some(icon), enabled, false, false, true)
+    let t = Tokens::get();
+    icon_label_presentation(ui, label, Some(icon), enabled, false, false, t.control_height - t.space_2)
 }
 
 /// A name chip and quiet actions in a selection card. Feature code supplies command data only.
@@ -1159,13 +1170,12 @@ pub fn selection_actions(ui: &mut Ui, name: &str, actions: &[super::StageAction<
     .inner
 }
 
-fn icon_label_presentation(ui: &mut Ui, label: &str, icon: Option<&str>, enabled: bool, primary: bool, danger: bool, dense: bool) -> Response {
+fn icon_label_presentation(ui: &mut Ui, label: &str, icon: Option<&str>, enabled: bool, primary: bool, danger: bool, height: f32) -> Response {
     let t = Tokens::get();
     let width = icon_label_width(ui, label, icon, primary);
     let width = if ui.style().wrap_mode == Some(egui::TextWrapMode::Truncate) { width.min(dimension(ui.available_width())) } else { width };
     let paint = |ui: &mut Ui| {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(width, if dense { t.control_height - t.space_2 } else { t.control_height }), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
         let ink = if danger {
             t.form_error
         } else if primary {

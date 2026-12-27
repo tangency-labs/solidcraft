@@ -871,6 +871,7 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     app.shell.content = Some(rect);
     app.viewport.host_windows = Some(Vec::new());
     app.viewport.host_confirm = None;
+    app.viewport.done = None;
     let mut scene = ui.new_child(egui::UiBuilder::new().id_salt("clean_workspace").max_rect(rect));
     app.show_workspace(&mut scene);
     crate::view_tiles::focus_pressed(app);
@@ -1653,6 +1654,8 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
         if app.dialog.is_none() {
             app.view_windows.tool_owner.remove(&tab);
         }
+    } else {
+        app.viewport.done = None;
     }
     show_window_rename(app, ui.ctx(), id);
     crate::context_menu::show(app, ui.ctx());

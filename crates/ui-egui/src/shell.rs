@@ -163,6 +163,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
+        rects.extend(crate::view_confirm::done_rect(app));
     }
     rects.extend(app.shell.status_bar.filter(|_| crate::status_bar::shown(app)));
     rects.extend(app.shell.small_window.buttons);
