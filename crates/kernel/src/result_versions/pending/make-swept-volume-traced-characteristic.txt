@@ -1,0 +1,1 @@
+make: a solid sweep cuts a face whose characteristic has no closed form along its traced one (a torus or cylinder screwed off its axis, a spline face), so a screw cut by such a tool builds where it was refused

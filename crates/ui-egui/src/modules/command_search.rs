@@ -62,6 +62,7 @@ fn keywords(id: &str) -> &'static str {
         "sketch.constraint.curvature" => "g2 curvature continuity smooth",
         "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
         "solid.fillet" => "g1 g2 continuity curvature blend round",
+        "view.quick_measure" => "quickmeasure measure on selection edge length automatic measurements",
         _ => "",
     }
 }

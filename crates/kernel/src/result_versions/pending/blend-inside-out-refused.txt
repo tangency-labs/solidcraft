@@ -1,0 +1,1 @@
+blend: a fillet whose result has no positive enclosed volume (turned inside out) is refused as too large, and a fillet of several edges then rounds them one at a time (#33882)

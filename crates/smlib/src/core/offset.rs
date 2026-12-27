@@ -232,6 +232,31 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     Ok(w)
 }
 
+/// The faces of a sheet moved by `distance` along their normals as one sheet
+/// (tangency-labs/solidcraft#32027): across a sharp edge the faces are extended until their
+/// offsets meet, or trimmed where they cross ([`solidcore_ops::offset::offset_sheet_joined`]).
+/// Faces that close (a block's six) give the offset solid. Each face carries its source face's
+/// attributes, so a tagged input's history names each face's source.
+pub(crate) fn offset_sheet_joined(body: &Body, distance: f64) -> Result<Body> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_offset_sheet_joined";
+    let w = working_copy(CALL, body)?;
+    // Closed, as offset_sheet: the feature's body is checked by SolidCraft, not proved here too
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_joined(&w, distance, solidcore_ops::Contract::Closed))?;
+    Ok(w)
+}
+
+/// Whether two faces of `body` turn sharply across an edge they share, for an offset by
+/// `distance` ([`solidcore_ops::offset::sheet_turns_sharply`]): a sheet [`offset_sheet_joined`]
+/// joins.
+pub(crate) fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
+    const CALL: &str = "smlib_sheet_turns_sharply";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::sheet_turns_sharply(body, distance))
+}
+
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative: shrunk):
 /// the convex edges extended until the moved faces meet, or (`round`) rounded with `distance` as
 /// the radius (then every point of the result's surface is `distance` from the body's). A body that is

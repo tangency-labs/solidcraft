@@ -1,0 +1,1 @@
+sketch: a coincidence at the second curve's end trimmed the first curve's interval in curve/curve intersection, so meetings past it could be missed (#33642)

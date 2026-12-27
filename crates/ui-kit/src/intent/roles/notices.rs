@@ -61,9 +61,36 @@ pub struct Painted<'a> {
     pub toast: toast::Shown,
 }
 
+/// One notice of the stack, ready to lay out and draw.
+struct Card<'a> {
+    node: &'a Node,
+    name: &'static str,
+    text: String,
+    lead: toast::Lead,
+    close: Option<&'a Node>,
+    close_handle: Option<String>,
+    card: Option<&'a Node>,
+    card_hint: Option<String>,
+    buttons: Vec<&'a Node>,
+    labels: Vec<(String, toast::Action)>,
+    tips: Vec<String>,
+    countdown: Option<(f32, f64)>,
+}
+
+impl Card<'_> {
+    fn extras(&self) -> (Vec<(&str, toast::Action)>, Vec<&str>) {
+        (self.labels.iter().map(|(s, k)| (s.as_str(), *k)).collect(), self.tips.iter().map(String::as_str).collect())
+    }
+}
+
+/// The notices of `module` (only `only`, where given), each a toast, stacked up from the bottom of
+/// `free`. Where `fallback` is given, the whole stack goes there instead unless every toast fits
+/// in `free` (a corner below a tool's window can be too short for all of them, #27918).
+#[allow(clippy::too_many_arguments)]
 pub fn stack<'a>(
     ui: &Ui,
-    mut free: Rect,
+    free: Rect,
+    fallback: Option<Rect>,
     place: toast::Place,
     module: &'a Described,
     sink: &IntentSink,
@@ -71,8 +98,7 @@ pub fn stack<'a>(
     remaining: impl Fn(&str) -> Option<f32>,
 ) -> (Vec<Painted<'a>>, bool) {
     let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
-    let mut shown = Vec::new();
-    let mut activated = false;
+    let mut cards = Vec::new();
     for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
         if only.is_some_and(|one| one != name) {
             continue;
@@ -85,7 +111,7 @@ pub fn stack<'a>(
         let close_handle = close.map(|_| format!("toast:{name}:close"));
         let buttons: Vec<_> =
             actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
-        let labels: Vec<_> = buttons
+        let labels = buttons
             .iter()
             .map(|(n, a)| {
                 let kind = if n.hints.emphasis == Some(Emphasis::Accent) {
@@ -98,17 +124,52 @@ pub fn stack<'a>(
                 (resolve(&a.label), kind)
             })
             .collect();
-        let labels: Vec<_> = labels.iter().map(|(s, k)| (s.as_str(), *k)).collect();
-        let tips: Vec<_> = buttons.iter().map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default()).collect();
-        let tips: Vec<_> = tips.iter().map(String::as_str).collect();
+        let tips = buttons.iter().map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default()).collect();
         let countdown = match lifetime {
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
             Lifetime::Persistent => None,
         };
         let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
-        let extras = toast::Extras { close: close_handle.as_deref(), card_hint: card_hint.as_deref(), countdown, tips: &tips };
-        let painted = toast::show(ui, free, place, resolve(text), lead, &labels, extras);
-        match name {
+        cards.push(Card {
+            node,
+            name,
+            text: resolve(text),
+            lead,
+            close,
+            close_handle,
+            card,
+            card_hint,
+            buttons: buttons.into_iter().map(|(n, _)| n).collect(),
+            labels,
+            tips,
+            countdown,
+        });
+    }
+    let gap = Tokens::get().space_8;
+    // Whether every card fits in `free`, laid out as it would be drawn there, one above the other.
+    let fits = |mut room: Rect| {
+        cards.iter().all(|card| {
+            let (labels, tips) = card.extras();
+            let extras =
+                toast::Extras { close: card.close_handle.as_deref(), card_hint: card.card_hint.as_deref(), countdown: card.countdown, tips: &tips };
+            toast::height(ui, room, place, card.text.clone(), &labels, extras).is_some_and(|height| {
+                room.max.y -= height + gap;
+                true
+            })
+        })
+    };
+    let mut free = match fallback {
+        Some(other) if !fits(free) => other,
+        _ => free,
+    };
+    let mut shown = Vec::new();
+    let mut activated = false;
+    for card in &cards {
+        let (labels, tips) = card.extras();
+        let extras =
+            toast::Extras { close: card.close_handle.as_deref(), card_hint: card.card_hint.as_deref(), countdown: card.countdown, tips: &tips };
+        let painted = toast::show(ui, free, place, card.text.clone(), card.lead, &labels, extras);
+        match card.name {
             "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             "stand_up" => ui.ctx().request_repaint_after(Duration::from_millis(500)),
             "space_mouse_offer" | "pen_offer" | "wheel_hint" if painted.is_some() => ui.ctx().request_repaint_after(Duration::from_millis(500)),
@@ -116,18 +177,18 @@ pub fn stack<'a>(
         }
         let Some(toast) = painted else { continue };
         let clicked = if toast.closed {
-            close
+            card.close
         } else if toast.card_clicked {
-            card
+            card.card
         } else {
-            toast.clicked.and_then(|i| buttons.get(i).map(|b| b.0))
+            toast.clicked.and_then(|i| card.buttons.get(i).copied())
         };
         if let Some(target) = clicked {
             post(sink, module, &target.id);
             activated = true;
         }
-        free.max.y = toast.rect.top() - Tokens::get().space_8;
-        shown.push(Painted { id: &node.id, toast });
+        free.max.y = toast.rect.top() - gap;
+        shown.push(Painted { id: &card.node.id, toast });
     }
     (shown, activated)
 }

@@ -8,6 +8,8 @@
 //! |---------------------------|--------------------------------------------------------|
 //! | [`normal_angle_interval`] | plane, cylinder, cone, sphere, ring torus, ball patch  |
 //! |                           | B-spline net, extrusion of a B-spline generator        |
+//! | [`normal_angle_past`]     | B-spline net, extrusion of a B-spline generator; any   |
+//! |                           | other surface by its interval                          |
 //!
 //! **Closed forms** (plane, cylinder, cone, sphere, ring torus; a ball patch by its sphere,
 //! where its net is certified on it). The ball that holds the face's proved box (for a ball
@@ -69,18 +71,32 @@
 //! against a pull direction, a notice naming how far a face tilts; thresholds and words are
 //! the caller's.
 //!
+//! **Past an angle** ([`normal_angle_past`]): whether the outward normal turns more than an
+//! angle from the direction anywhere on the face, with a point of it where it does, from the
+//! same nets. Each piece compares `N . d` with `cos(angle) |N|` rather than bounding `N` in a
+//! cone, so a face that runs along the direction somewhere (a wall along a pull, its normals
+//! square to it) is proved within a quarter turn, which the interval's cones can't prove
+//! (they reach past it by up to their half angle). Another surface is read from its interval,
+//! whose closed forms are tight. For a caller that must tell a face that leans back past a
+//! threshold from one the interval merely can't clear.
+//!
 //! Deviations: not a port.
 
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
 use crate::geom::certified::{above, cross_length, dot, next_down, next_up};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::intersect::point_class::PointClassType;
 use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::{gamma, NOW};
+use crate::nurbs::bezier;
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
-use crate::query::api_queries::face_normal_at_uv;
+use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::query::api_queries::{face_classify_uv, face_normal_at_uv};
 use crate::query::brep as qbrep;
 use crate::query::face::p1::proved_uv_box;
 use crate::query::normal::UnitVector;
@@ -88,14 +104,16 @@ use crate::surface::cone::Cone;
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::{analytic_of, Recognised};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
-use crate::surface::surface::fold_certificate::NetNormals;
+use crate::surface::surface::fold_certificate::{
+    scaled_direction, witness_in_box, NetNormals, NetPast, PAST_TRIES,
+};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4 as fp4;
 use crate::topology::FaceuseId;
-use crate::{Brep, FaceId, Kernel, Point2, Result, SolidError, Vec3};
+use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
 use core::f64::consts::{FRAC_PI_2, PI};
 
 /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
@@ -158,6 +176,64 @@ pub fn normal_angle_interval_on_rounds(
     let base = normal_angle_interval(k, b, f, fu, direction)?;
     let round = native_failure(round_interval(k, b, f, fu, direction))?.flatten();
     Ok(intersect_intervals(base, round))
+}
+
+/// [`normal_angle_interval`] narrowed by exact arc bounds on cylinders
+/// ([`cylinder_arc_interval`]) and ring tori ([`torus_arc_interval`] and
+/// [`torus_axial_interval`]): a partial ring torus whose bounding ball reaches its minor
+/// circle's spine, or a partial cylinder whose net bound reaches past a right angle, is
+/// bounded to rounding over the face's proved UV box. For callers such as extrude To Next;
+/// [`normal_angle_interval`] itself is left as it was so other callers (weld footprints,
+/// overhang reports) do not change.
+///
+/// # Errors
+///
+/// Those of [`normal_angle_interval`].
+pub fn normal_angle_interval_on_arcs(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let base = normal_angle_interval(k, b, f, fu, direction)?;
+    let arc = native_failure(arc_interval(k, b, f, fu, direction))?.flatten();
+    let round = native_failure(round_interval(k, b, f, fu, direction))?.flatten();
+    let torus = native_failure(torus_uv_interval(k, b, f, fu, direction))?.flatten();
+    Ok(intersect_intervals(
+        intersect_intervals(base, arc),
+        intersect_intervals(round, torus),
+    ))
+}
+
+/// [`torus_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on an
+/// exact ring torus or exact torus-of-revolution whose net isn't fitted; `None` for any other
+/// face, a direction with no length or a use that isn't the face's.
+fn torus_uv_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    match surface.kind() {
+        SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) if !surface.net_is_fitted() => {
+            torus_arc_interval(k, b, f, fu, surface, d)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// [`torus_axial_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
@@ -669,6 +745,655 @@ fn cylinder_arc_interval(
     Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
 }
 
+/// The range `[least, most]` of `cos(angle - target)` over the circular arc starting at `lo`
+/// of non-negative width `width` (radians), widened by the angular margin `margin`. A full
+/// turn (`width + 2 * margin >= 2 * pi`) returns `[-1.0, 1.0]`.
+fn cos_range_on_arc(lo: f64, width: f64, margin: f64, target: f64) -> [f64; 2] {
+    let turn = 2.0 * PI;
+    if !(width.is_finite() && margin.is_finite() && width + 2.0 * margin < turn) {
+        return [-1.0, 1.0];
+    }
+    let holds = |a: f64| {
+        let t = (a - lo).rem_euclid(turn);
+        t <= width + margin || t >= turn - margin
+    };
+    let e0 = det::cos(lo - target);
+    let e1 = det::cos(lo + width - target);
+    let most = if holds(target) {
+        1.0
+    } else {
+        (e0.max(e1) + margin).min(1.0)
+    };
+    let least = if holds(target + PI) {
+        -1.0
+    } else {
+        (e0.min(e1) - margin).max(-1.0)
+    };
+    [least, most]
+}
+
+/// Minimal counter-clockwise circular arc `(lo, width)` enclosing every finite angle in
+/// `angles` (radians). `None` if empty or any angle is non-finite.
+fn minimal_arc_of_angles(angles: &[f64]) -> Option<(f64, f64)> {
+    let turn = 2.0 * PI;
+    if angles.is_empty() || angles.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let mut norm: Vec<f64> = angles.iter().map(|&a| a.rem_euclid(turn)).collect();
+    norm.sort_by(f64::total_cmp);
+    let first = *norm.first()?;
+    let last = *norm.last()?;
+    let mut best_gap = (first + turn) - last;
+    let mut best_start = first;
+    for (&a, &b) in norm.iter().zip(norm.iter().skip(1)) {
+        let gap = b - a;
+        if gap > best_gap {
+            best_gap = gap;
+            best_start = b;
+        }
+    }
+    let width = (turn - best_gap).max(0.0);
+    (best_start.is_finite() && width.is_finite()).then_some((best_start, width))
+}
+
+/// Minimal counter-clockwise circular arc `(lo, width)` enclosing the union of the circular
+/// arcs `(a_lo, a_width)` on `S^1`, returning `(0.0, 2 * pi)` when the union covers the whole
+/// circle. `None` if empty or any arc is non-finite or has negative width.
+fn union_arcs_on_circle(arcs: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let turn = 2.0 * PI;
+    if arcs.is_empty() {
+        return None;
+    }
+    let mut pieces: Vec<[f64; 2]> = Vec::new();
+    for &(lo, width) in arcs {
+        if !(lo.is_finite() && width.is_finite() && width >= 0.0) {
+            return None;
+        }
+        if width >= turn {
+            return Some((0.0, turn));
+        }
+        let a = lo.rem_euclid(turn);
+        let b = a + width;
+        if b <= turn {
+            pieces.push([a, b]);
+        } else {
+            pieces.push([a, turn]);
+            pieces.push([0.0, (b - turn).min(turn)]);
+        }
+    }
+    pieces.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut merged: Vec<[f64; 2]> = Vec::new();
+    for piece in pieces {
+        if let Some(last) = merged.last_mut() {
+            if piece[0] <= last[1] {
+                last[1] = last[1].max(piece[1]);
+                continue;
+            }
+        }
+        merged.push(piece);
+    }
+    let first = *merged.first()?;
+    let last = *merged.last()?;
+    let mut best_gap = (first[0] + turn) - last[1];
+    let mut best_start = first[0];
+    for (prev, next) in merged.iter().zip(merged.iter().skip(1)) {
+        let gap = next[0] - prev[1];
+        if gap > best_gap {
+            best_gap = gap;
+            best_start = next[0];
+        }
+    }
+    if best_gap <= 0.0 {
+        return Some((0.0, turn));
+    }
+    let width = (turn - best_gap).max(0.0);
+    (best_start.is_finite() && width.is_finite()).then_some((best_start, width))
+}
+
+/// Clips the degree-`deg` Bezier control polygon `pts` over `[a, b]` to a sub-polygon
+/// enclosing `[lo, hi]` (`a <= lo <= hi <= b`), nudging the split fractions outward by one
+/// ULP so rounding never shrinks the domain.
+fn clip_bezier_1d(
+    pts: &[CPoint],
+    deg: usize,
+    a: f64,
+    b: f64,
+    lo: f64,
+    hi: f64,
+) -> Result<Option<Vec<CPoint>>> {
+    let span = b - a;
+    if !(span.is_finite() && above(span, 0.0) && lo >= a && hi <= b && hi >= lo) {
+        return Ok(None);
+    }
+    let mut seg = pts.to_vec();
+    let mut cur_a = a;
+    if lo > a {
+        let t_lo = next_down((lo - a) / span).max(0.0);
+        if !(t_lo.is_finite() && t_lo <= 1.0) {
+            return Ok(None);
+        }
+        if t_lo > 0.0 {
+            seg = bezier::split(&seg, deg, t_lo)?.1;
+            cur_a = next_down(a + t_lo * span).min(lo);
+        }
+    }
+    if hi < b {
+        let rem = b - cur_a;
+        let t_hi = if above(rem, 0.0) && hi > cur_a {
+            next_up((hi - cur_a) / rem).min(1.0)
+        } else {
+            0.0
+        };
+        if !(t_hi.is_finite() && t_hi >= 0.0) {
+            return Ok(None);
+        }
+        if t_hi < 1.0 {
+            seg = bezier::split(&seg, deg, t_hi)?.0;
+        }
+    }
+    Ok(Some(seg))
+}
+
+/// Clips a single Bezier surface patch over `[u0, u1] x [v0, v1]` to a control net enclosing
+/// `[u_lo, u_hi] x [v_lo, v_hi]` by exact de Casteljau subdivision.
+fn clip_bezier_patch(
+    patch: &NlSurface,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+) -> Result<Option<Vec<Vec<CPoint>>>> {
+    let rect = patch.parameter_bounds();
+    let (p, q) = patch.degrees();
+    let rows = patch.cpts();
+    let n_u = p.saturating_add(1);
+    let n_v = q.saturating_add(1);
+    if rows.len() != n_u || rows.iter().any(|r| r.len() != n_v) {
+        return Ok(None);
+    }
+    // Clip along u (each column j = 0..n_v).
+    let mut u_clipped = vec![vec![CPoint::ZERO; n_v]; n_u];
+    for j in 0..n_v {
+        let mut col = Vec::new();
+        for row in &rows {
+            let Some(&cp) = row.get(j) else {
+                return Ok(None);
+            };
+            col.push(cp);
+        }
+        let Some(clipped_col) = clip_bezier_1d(&col, p, rect.ul, rect.ur, u_lo, u_hi)? else {
+            return Ok(None);
+        };
+        for (dst_row, &cp) in u_clipped.iter_mut().zip(clipped_col.iter()) {
+            let Some(slot) = dst_row.get_mut(j) else {
+                return Ok(None);
+            };
+            *slot = cp;
+        }
+    }
+    // Clip along v (each row i = 0..n_u).
+    let mut out = Vec::new();
+    for row in &u_clipped {
+        let Some(clipped_row) = clip_bezier_1d(row, q, rect.vb, rect.vt, v_lo, v_hi)? else {
+            return Ok(None);
+        };
+        out.push(clipped_row);
+    }
+    Ok(Some(out))
+}
+
+/// Decodes a rational or non-rational `CPoint` into its Euclidean 3D position and strictly
+/// positive weight; `None` for a 2D point (`NOZ`), non-positive weight, or non-finite values.
+fn decode_positive_cpoint(cp: CPoint) -> Option<(Vec3, f64)> {
+    if cp.z == NOZ {
+        return None;
+    }
+    let (p, w) = if cp.w == NOW {
+        (Vec3::new(cp.x, cp.y, cp.z), 1.0)
+    } else {
+        if !(cp.w.is_finite() && above(cp.w, 0.0)) {
+            return None;
+        }
+        (Vec3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w), cp.w)
+    };
+    (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some((p, w))
+}
+
+/// [`interval`] of a face on an exact ring torus over its proved UV box: its outward normals
+/// are `sigma (cos(psi) (cos(phi) X + sin(phi) Y) + sin(psi) Z)` (`(X, Y, Z)` a right-handed
+/// orthonormal frame on the torus axis `Z`, `phi` the major azimuth, `psi` the minor elevation
+/// from the major circle, `sigma` the face's sense). Against `d = dx X + dy Y + dz Z` with
+/// `s = sqrt(dx^2 + dy^2)` and `phi_d = atan2(dy, dx)`, the cosine is
+/// `sigma (s cos(phi - phi_d) cos(psi) + dz sin(psi))`.
+///
+/// For any fixed `psi`, the expression is linear in `c = cos(phi - phi_d)`, so its extremes
+/// over the major arc `[phi_lo, phi_lo + phi_w]` occur at the extremes `[c_min, c_max]` of
+/// `c`. For each `A in {s c_min, s c_max}`, `A cos(psi) + dz sin(psi) = M cos(psi - psi*)`
+/// attains exact closed-form extremes over the minor arc `[psi_lo, psi_lo + psi_w]`.
+///
+/// Both angular enclosures are certified directly from the surface's exact rational Bezier
+/// patches over the proved UV box (never sampled): every overlapping Bezier patch is clipped
+/// by exact de Casteljau subdivision, verified to have strictly positive weights and separable
+/// tensor-product revolution structure, and bounded by the convex cones of its control points
+/// (each strictly below a half-turn), then united on `S^1`. This handles arbitrary non-uniform
+/// knot vectors, swapped UV parameters, and partial or full sweeps in either direction.
+///
+/// `None` where the surface is no exact ring torus, its net is fitted or absent, the UV box is
+/// not proved or leaves the natural domain, any Bezier patch fails positivity, separability or
+/// strict-cone certification, no point gives the sense, or the bound is the whole `0..=pi`.
+fn torus_arc_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    if surface.net_is_fitted() {
+        return Ok(None);
+    }
+    let (rev, o, a, major, minor) = match surface.kind() {
+        SurfaceKind::Torus(torus) => {
+            let rev = torus.base();
+            let (o, x, y) = rev.position().canonical();
+            if !rev.planar_generator() {
+                return Ok(None);
+            }
+            (
+                rev,
+                o,
+                x.cross(y),
+                torus.major_radius(),
+                torus.minor_radius(),
+            )
+        }
+        SurfaceKind::SurfOfRevolution(rev) => {
+            // Exact round blends (e.g. cylinder-plane fillets) are held as surfaces of
+            // revolution whose NURBS net is proved to be an exact ring torus by `analytic_of`.
+            let recognised = match analytic_of(k, surface, 0.0) {
+                Ok(found) => found,
+                Err(SolidError::InvalidInput { .. }) => None,
+                Err(e) => return Err(e),
+            };
+            let Some(Recognised {
+                implicit:
+                    Implicit::Torus {
+                        centre: o,
+                        axis: a,
+                        major,
+                        minor,
+                    },
+                exact: true,
+                ..
+            }) = recognised
+            else {
+                return Ok(None);
+            };
+            (rev.as_ref(), o, a, major.abs(), minor.abs())
+        }
+        _ => return Ok(None),
+    };
+    let a_len = a.length();
+    if !(a_len.is_finite()
+        && above(a_len, 0.0)
+        && major.is_finite()
+        && minor.is_finite()
+        && above(minor, 0.0)
+        && above(major, minor))
+    {
+        return Ok(None);
+    }
+    let z = a / a_len;
+    let ref_axis = if z.x.abs() <= z.y.abs() && z.x.abs() <= z.z.abs() {
+        Vec3::X
+    } else if z.y.abs() <= z.z.abs() {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let x_raw = z.cross(ref_axis);
+    let x_len = x_raw.length();
+    if !(x_len.is_finite() && above(x_len, 0.0)) {
+        return Ok(None);
+    }
+    let x = x_raw / x_len;
+    let y = z.cross(x);
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let Some(form) = as_b_spline(k, surface)? else {
+        return Ok(None);
+    };
+    let Some(gw_srf) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    let bounds = gw_srf.parameter_bounds();
+    let (uv_u0, uv_u1, uv_v0, uv_v1) = (uv.min().x, uv.max().x, uv.min().y, uv.max().y);
+    if !(bounds.ul.is_finite()
+        && bounds.ur.is_finite()
+        && bounds.vb.is_finite()
+        && bounds.vt.is_finite()
+        && uv_u0.is_finite()
+        && uv_u1.is_finite()
+        && uv_v0.is_finite()
+        && uv_v1.is_finite()
+        && uv_u1 >= uv_u0
+        && uv_v1 >= uv_v0)
+    {
+        return Ok(None);
+    }
+    let dom_tol = gamma(64)
+        * (bounds
+            .ul
+            .abs()
+            .max(bounds.ur.abs())
+            .max(bounds.vb.abs())
+            .max(bounds.vt.abs())
+            + 1.0);
+    if uv_u0 < bounds.ul - dom_tol
+        || uv_u1 > bounds.ur + dom_tol
+        || uv_v0 < bounds.vb - dom_tol
+        || uv_v1 > bounds.vt + dom_tol
+    {
+        return Ok(None);
+    }
+    let (box_u0, box_u1) = (uv_u0.max(bounds.ul), uv_u1.min(bounds.ur));
+    let (box_v0, box_v1) = (uv_v0.max(bounds.vb), uv_v1.min(bounds.vt));
+    let raw_patches = match decompose_to_bez(gw_srf) {
+        Ok(p) => p,
+        Err(SolidError::InvalidInput { .. } | SolidError::Failed { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Collect every Bezier patch overlapping `uv`, clipped to `uv` by exact de Casteljau.
+    let mut clipped_nets: Vec<Vec<Vec<CPoint>>> = Vec::new();
+    for strip in &raw_patches {
+        for patch in strip {
+            let r = patch.parameter_bounds();
+            if r.ur < box_u0 || r.ul > box_u1 || r.vt < box_v0 || r.vb > box_v1 {
+                continue;
+            }
+            let (pu0, pu1) = (box_u0.max(r.ul), box_u1.min(r.ur));
+            let (pv0, pv1) = (box_v0.max(r.vb), box_v1.min(r.vt));
+            let Some(net) = clip_bezier_patch(patch, pu0, pu1, pv0, pv1)? else {
+                return Ok(None);
+            };
+            clipped_nets.push(net);
+        }
+    }
+    if clipped_nets.is_empty() {
+        return Ok(None);
+    }
+    let turn = 2.0 * PI;
+    let ang_diff = |a: f64, b: f64| ((a - b + PI).rem_euclid(turn) - PI).abs();
+    // Try the revolution's declared UV orientation first, then the swapped one.
+    let mut arcs = None;
+    for major_along_v in [rev.swap_uv(), !rev.swap_uv()] {
+        let mut phi_arcs: Vec<(f64, f64)> = Vec::new();
+        let mut psi_arcs: Vec<(f64, f64)> = Vec::new();
+        let mut ok = true;
+        for net in &clipped_nets {
+            let n_u = net.len();
+            let n_v = net.first().map_or(0, Vec::len);
+            if n_u == 0 || n_v == 0 || net.iter().any(|r| r.len() != n_v) {
+                ok = false;
+                break;
+            }
+            let (n_maj, n_min) = if major_along_v {
+                (n_v, n_u)
+            } else {
+                (n_u, n_v)
+            };
+            // Decode control net in `(major, minor)` indexing.
+            let mut grid: Vec<Vec<(f64, f64, f64, f64)>> = Vec::new(); // (phi, rho, h, w)
+            let mut max_p_len = 0.0_f64;
+            let mut least_rho = f64::INFINITY;
+            for i in 0..n_maj {
+                let mut row_vals: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for j in 0..n_min {
+                    let cp = if major_along_v {
+                        net.get(j).and_then(|r| r.get(i)).copied()
+                    } else {
+                        net.get(i).and_then(|r| r.get(j)).copied()
+                    };
+                    let Some((p, w)) = cp.and_then(decode_positive_cpoint) else {
+                        ok = false;
+                        break;
+                    };
+                    let v = p - o;
+                    let (px, py, h) = (v.dot(x), v.dot(y), v.dot(z));
+                    let rho = Vec3::new(px, py, 0.0).length();
+                    let p_len = p.length();
+                    if !(rho.is_finite() && h.is_finite() && p_len.is_finite() && above(rho, 0.0)) {
+                        ok = false;
+                        break;
+                    }
+                    let phi = det::atan2(py, px);
+                    if !phi.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    max_p_len = max_p_len.max(p_len);
+                    least_rho = least_rho.min(rho);
+                    row_vals.push((phi, rho, h, w));
+                }
+                if !ok {
+                    break;
+                }
+                grid.push(row_vals);
+            }
+            if !ok {
+                break;
+            }
+            let scale = max_p_len + o.length() + major + minor;
+            let e_pos = gamma(512) * scale;
+            let e_w = gamma(512);
+            if !(scale.is_finite() && e_pos.is_finite() && above(least_rho, e_pos)) {
+                ok = false;
+                break;
+            }
+            let Some(&(_, rho00, _, w00)) = grid.first().and_then(|r| r.first()) else {
+                ok = false;
+                break;
+            };
+            // Verify all four corners of this Bezier patch lie on the exact ring torus
+            // `(major, minor)` (so the boundary iso-curves at `i = 0` and `i = n_maj - 1` have
+            // unit major-circle scale `|Q| = 1`).
+            for i_c in [0, n_maj.saturating_sub(1)] {
+                for j_c in [0, n_min.saturating_sub(1)] {
+                    let Some(&(_, rho, h, _)) = grid.get(i_c).and_then(|r| r.get(j_c)) else {
+                        ok = false;
+                        break;
+                    };
+                    let r_min = Vec3::new(rho - major, h, 0.0).length();
+                    if !(r_min.is_finite() && (r_min - minor).abs() <= e_pos) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            // Verify exact tensor-product revolution separability across the whole Bezier net:
+            //   h_{i,j} = h_{0,j},  phi_{i,j} = phi_{i,0},
+            //   rho_{i,j} = c_i * rho_{0,j},  w_{i,j} = w^U_i * w^V_j.
+            let Some(row0) = grid.first() else {
+                ok = false;
+                break;
+            };
+            for row in &grid {
+                let Some(&(phi_i0, rho_i0, _, w_i0)) = row.first() else {
+                    ok = false;
+                    break;
+                };
+                for (&(phi, rho, h, w), &(_, rho_0j, h_0j, w_0j)) in row.iter().zip(row0.iter()) {
+                    let phi_lim = e_pos / rho;
+                    let rho_err = (rho * rho00 - rho_i0 * rho_0j).abs();
+                    let rho_lim = e_pos * (rho + rho00 + rho_i0 + rho_0j);
+                    let w_err = (w * w00 - w_i0 * w_0j).abs();
+                    let w_lim = e_w * (w * w00 + w_i0 * w_0j);
+                    if !((h - h_0j).abs() <= e_pos
+                        && ang_diff(phi, phi_i0) <= phi_lim
+                        && rho_err <= rho_lim
+                        && w_err <= w_lim)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            // Certified major cone from every `phi_{i, j}` in the patch: all control points lie
+            // in a strict `< pi` sector, so every positive convex combination stays inside it.
+            let mut phis: Vec<f64> = Vec::new();
+            for row in &grid {
+                for &(phi, _, _, _) in row {
+                    phis.push(phi);
+                }
+            }
+            let Some((phi_p_lo, phi_p_w)) = minimal_arc_of_angles(&phis) else {
+                ok = false;
+                break;
+            };
+            let m_phi_p = e_pos / least_rho + gamma(8);
+            if !(m_phi_p.is_finite() && phi_p_w + 2.0 * m_phi_p < PI) {
+                ok = false;
+                break;
+            }
+            phi_arcs.push((phi_p_lo - m_phi_p, phi_p_w + 2.0 * m_phi_p));
+            // Certified minor cone from boundary column `i = 0` `(rho_{0,j} - major, h_{0,j})`.
+            let mut psis: Vec<f64> = Vec::new();
+            let mut least_r_min = f64::INFINITY;
+            for &(_, rho_0j, h_0j, _) in row0 {
+                let dr = rho_0j - major;
+                let r_min = Vec3::new(dr, h_0j, 0.0).length();
+                if !(r_min.is_finite() && above(r_min, e_pos)) {
+                    ok = false;
+                    break;
+                }
+                let psi = det::atan2(h_0j, dr);
+                if !psi.is_finite() {
+                    ok = false;
+                    break;
+                }
+                least_r_min = least_r_min.min(r_min);
+                psis.push(psi);
+            }
+            if !ok {
+                break;
+            }
+            let Some((psi_p_lo, psi_p_w)) = minimal_arc_of_angles(&psis) else {
+                ok = false;
+                break;
+            };
+            let m_psi_p = 2.0 * e_pos / least_r_min + gamma(8);
+            if !(m_psi_p.is_finite() && psi_p_w + 2.0 * m_psi_p < PI) {
+                ok = false;
+                break;
+            }
+            psi_arcs.push((psi_p_lo - m_psi_p, psi_p_w + 2.0 * m_psi_p));
+        }
+        if !ok {
+            continue;
+        }
+        if let (Some((phi_lo, phi_width)), Some((psi_lo, psi_width))) = (
+            union_arcs_on_circle(&phi_arcs),
+            union_arcs_on_circle(&psi_arcs),
+        ) {
+            arcs = Some((phi_lo, phi_width, psi_lo, psi_width));
+            break;
+        }
+    }
+    let Some((phi_lo, phi_width, psi_lo, psi_width)) = arcs else {
+        return Ok(None);
+    };
+    let (m_phi, m_psi) = (gamma(64), gamma(64));
+    // The sense: the outward normal against the vector from the minor circle's centre.
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    let mut sigma = None;
+    for q in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), q) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let radial = x * v.dot(x) + y * v.dot(y);
+        let q_len = radial.length();
+        if !(q_len.is_finite() && above(q_len, 0.0)) {
+            continue;
+        }
+        let from_circle = v - radial * (major / q_len);
+        let len = from_circle.length();
+        if !(len.is_finite() && above(len, 0.0)) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, q, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot(from_circle / len);
+        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) {
+            sigma = Some(sense.signum());
+            break;
+        }
+    }
+    let Some(sigma) = sigma else {
+        return Ok(None);
+    };
+    let (dx, dy, dz) = (d.dot(x), d.dot(y), d.dot(z));
+    let s = Vec3::new(dx, dy, 0.0).length();
+    let phi_d = det::atan2(dy, dx);
+    if !(s.is_finite() && dz.is_finite() && phi_d.is_finite()) {
+        return Ok(None);
+    }
+    let [c_min, c_max] = if above(s, 0.0) {
+        cos_range_on_arc(phi_lo, phi_width, m_phi, phi_d)
+    } else {
+        [0.0, 0.0]
+    };
+    let (mut g_lo, mut g_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for a_val in [s * c_min, s * c_max] {
+        let amp = Vec3::new(a_val, dz, 0.0).length();
+        if !amp.is_finite() {
+            return Ok(None);
+        }
+        if above(amp, 0.0) {
+            let psi_star = det::atan2(dz, a_val);
+            if !psi_star.is_finite() {
+                return Ok(None);
+            }
+            let [r_lo, r_hi] = cos_range_on_arc(psi_lo, psi_width, m_psi, psi_star);
+            g_lo = g_lo.min(amp * r_lo);
+            g_hi = g_hi.max(amp * r_hi);
+        } else {
+            g_lo = g_lo.min(0.0);
+            g_hi = g_hi.max(0.0);
+        }
+    }
+    if !(g_lo.is_finite() && g_hi.is_finite()) {
+        return Ok(None);
+    }
+    let g = gamma(64);
+    let (cos_lo, cos_hi) = if sigma > 0.0 {
+        (g_lo, g_hi)
+    } else {
+        (-g_hi, -g_lo)
+    };
+    let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
+    let g = gamma(8);
+    let lo = (det::acos(cos_hi) * (1.0 - g) - g).max(0.0);
+    let hi = (det::acos(cos_lo) * (1.0 + g) + g).min(PI);
+    Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
+}
+
 /// A bound whose orientation is proved from a point in the ball or the one-nappe box.
 fn closed_form_interval(
     k: &Kernel,
@@ -845,6 +1570,23 @@ fn net_interval(
     surface: &Surface,
     d: Vec3,
 ) -> Result<Option<[f64; 2]>> {
+    let Some((normals, domain, reversed)) = net_sense(k, b, f, fu, surface)? else {
+        return Ok(None);
+    };
+    normals.interval(k, &domain, reversed, d)
+}
+
+/// The normals of face `f`'s exact control net (module docs), the face's proved UV box, and
+/// whether its use `fu` turns them against the net's `Du x Dv`; `None` where the net is not
+/// read so (a fitted net, a kept sweep, no proved box, no form, no point that decides the
+/// sense).
+fn net_sense(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+) -> Result<Option<(NetNormals, Extent2d, bool)>> {
     if surface.net_is_fitted() || surface.kept_sweep().is_some() {
         return Ok(None);
     }
@@ -892,10 +1634,168 @@ fn net_interval(
             continue;
         };
         if let Some(reversed) = normals.reversed_at(k, &domain, uv, n.value)? {
-            return normals.interval(k, &domain, reversed, d);
+            return Ok(Some((normals, domain, reversed)));
         }
     }
     Ok(None)
+}
+
+/// What [`normal_angle_past`] finds about a face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalPast {
+    /// The outward normal turns more than the angle from the direction at `point`, a point
+    /// of the face (its surface at `uv`), and everywhere on a piece of the face's surface
+    /// about it.
+    Somewhere {
+        /// The point's surface parameters.
+        uv: Point2,
+        /// The point.
+        point: Point3,
+    },
+    /// Nowhere on the face does it.
+    Nowhere,
+}
+
+/// Whether the outward normal of face `f` (the sense of its use `fu`) turns more than `angle`
+/// (radians, within `0..=pi`) from `direction` anywhere on the face, with a point of the face
+/// where it does; `None` where neither is proved.
+///
+/// Read from the face's exact control net, for a B-spline face or an extrusion of a B-spline
+/// generator, the nets [`normal_angle_interval`] reads (module docs). The net's normal `N` is
+/// compared piece by piece with `cos(angle) |N|`, through `N . direction` itself rather than
+/// a cone about each piece's normal (`NetNormals::past`), so a face that runs exactly along a
+/// direction somewhere (a wall along a pull) is proved within a quarter turn of it, where
+/// the interval's cones reach past it by up to their half angle. `Nowhere` holds over the
+/// face's whole proved UV box, which holds the face. `Somewhere`'s point is the centre of a
+/// piece whose every normal turns past the angle, classified inside the face against its
+/// trim by the face's own UV classification (`face_classify_uv`, decisively inside, not on
+/// an edge); the classification is the kernel's, within its tolerances.
+///
+/// Any other surface (an analytic one, a ball patch) is read from its proved interval
+/// ([`normal_angle_interval_on_arc`]), whose closed forms are tight: `Nowhere` where it ends
+/// within the angle, `Somewhere` (a point of the face) where it starts past it. `None` where that
+/// interval straddles the angle or there is none, any net [`normal_angle_interval`] proves
+/// nothing for, a direction with a component not finite or of no length (it may be of any
+/// length: it is scaled exactly), an angle outside `0..=pi`, a piece left undecided at the last
+/// split (the face's normals reaching the angle exactly, or a pole), normals past the angle where
+/// no point offered classified inside the face, past the work bound, or a construction the
+/// kernel refuses on the way. Thresholds and words are the caller's.
+///
+/// # Errors
+///
+/// Cancellation and the errors [`native_failure`] passes on (a spent budget, a call not ported or
+/// not prepared, the port's invariants, trims not available, a dangling id, a result not
+/// certified); a refused construction is `None`.
+pub fn normal_angle_past(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    Ok(native_failure(past(k, b, f, fu, direction, angle))?.flatten())
+}
+
+/// [`normal_angle_past`], a construction's refusal as an error.
+fn past(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    // scaled exactly, so its length rounds as a unit vector's whatever it is stored as
+    let Some(direction) = scaled_direction(direction) else {
+        return Ok(None);
+    };
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let sense = {
+        let Some(surface) = fp2::surface(b, f)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            surface.kind(),
+            SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+        ) {
+            return past_by_interval(k, b, f, fu, direction, angle);
+        }
+        net_sense(k, b, f, fu, surface)?
+    };
+    let Some((normals, domain, reversed)) = sense else {
+        return Ok(None);
+    };
+    let found = normals.past(k, &domain, reversed, direction, angle, &mut |uv| {
+        inside_face(k, b, f, uv)
+    })?;
+    Ok(match found {
+        NetPast::Nowhere => Some(NormalPast::Nowhere),
+        NetPast::Unknown => None,
+        NetPast::Somewhere(uv) => {
+            let Some(surface) = fp2::surface(b, f)? else {
+                return Ok(None);
+            };
+            Some(NormalPast::Somewhere {
+                uv,
+                point: surface.evaluate_point(k, uv)?,
+            })
+        }
+    })
+}
+
+/// Whether `uv` classifies decisively inside face `f` ([`face_classify_uv`]): not on an edge,
+/// outside or undecided. A classification the kernel can't make (a refused construction) is
+/// not taken; the errors [`native_failure`] passes on (a cancel or a spent budget, a call not
+/// ported or not prepared, the port's invariants, trims not available, a dangling id, a result
+/// not certified) stop the caller.
+fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, uv: Point2) -> Result<bool> {
+    Ok(native_failure(face_classify_uv(k, b, f, uv))? == Some(PointClassType::Face))
+}
+
+/// [`normal_angle_past`] of a face on a surface other than a net, read from its proved interval
+/// ([`normal_angle_interval_on_arc`], the narrowed range the pull-side facts read: closed forms,
+/// tight but for rounding): `Nowhere` where its upper end is within `angle`; `Somewhere` where its
+/// lower end is past `angle`, at a point of the face's proved UV box that classifies inside it
+/// (every point of the face is one; the box's centre, then its quarters', breadth first, at most
+/// [`PAST_TRIES`]: the centre of a washer's face is in its hole); else `None`.
+fn past_by_interval(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    if !(angle.is_finite() && (0.0..=PI).contains(&angle)) {
+        return Ok(None);
+    }
+    let Some([lo, hi]) = normal_angle_interval_on_arc(k, b, f, fu, direction)? else {
+        return Ok(None);
+    };
+    if hi <= angle {
+        return Ok(Some(NormalPast::Nowhere));
+    }
+    if lo <= angle {
+        return Ok(None);
+    }
+    let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let (found, _) = witness_in_box(k, &domain, PAST_TRIES, &mut |uv| inside_face(k, b, f, uv))?;
+    let Some(uv) = found else {
+        return Ok(None);
+    };
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    Ok(Some(NormalPast::Somewhere {
+        uv,
+        point: surface.evaluate_point(k, uv)?,
+    }))
 }
 
 /// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
@@ -1346,6 +2246,209 @@ mod tests {
         }
     }
 
+    /// A partial ring torus whose bounding ball exceeds its minor radius (for example a fillet
+    /// blend on a wide curved wall, major 46, minor 6, major arc 32 deg, minor arc 90..180 deg)
+    /// proves nothing under the ball bound (`normal_angle_interval`), yet its exact UV arcs
+    /// bound its normals to rounding (`normal_angle_interval_on_arcs`), including at exact
+    /// 90-degree tangency, for any `swap_uv` and `inside_out`. A full torus (360 x 360 deg)
+    /// still proves nothing.
+    #[test]
+    fn a_partial_ring_torus_bounds_its_normals_by_its_uv_arcs() {
+        let mut k = Kernel::default();
+        let origin = Vec3::new(0.0, 51.96152422706632, 24.0);
+        let d = Vec3::new(0.0, -1.0, 0.0);
+        for swap_uv in [false, true] {
+            for inside_out in [false, true] {
+                let opts = TorusOptions {
+                    swap_uv,
+                    inside_out,
+                    ..TorusOptions::default()
+                };
+                let make = |k: &Kernel| {
+                    let mut t = Torus::new(
+                        k,
+                        origin,
+                        Vec3::X,
+                        Vec3::Y,
+                        Extent2d::from_bounds(-106.0, 90.0, -74.0, 180.0),
+                        46.0,
+                        6.0,
+                        opts.clone(),
+                    )
+                    .unwrap();
+                    t.make_nurb(k).unwrap();
+                    Surface::from(t)
+                };
+                // The shared ball bound returns None because the 25 mm box's ball swallows the
+                // minor-circle spine (radius 6).
+                let s = make(&k);
+                let (b, f) = sheet_on(&mut k, s, 1e-6).unwrap();
+                let (one, other) = fp2::faceuses(&b, f).unwrap();
+                for fu in [one.unwrap(), other.unwrap()] {
+                    assert_eq!(normal_angle_interval(&k, &b, f, fu, d).unwrap(), None);
+                }
+                // Exact UV-arc bound: one use faces into -Y (0..pi/2, tangent at psi = 90 deg),
+                // the other away (pi/2..pi).
+                let s = make(&k);
+                let [toward, away] =
+                    sheet_intervals_of(&mut k, s, d, 1e-2, normal_angle_interval_on_arcs);
+                assert!(
+                    toward[0].abs() < 1e-9 && (toward[1] - 0.5 * PI).abs() < 1e-9,
+                    "{swap_uv} {inside_out}: toward={toward:?}"
+                );
+                assert!(
+                    (away[0] - 0.5 * PI).abs() < 1e-9 && (away[1] - PI).abs() < 1e-9,
+                    "{swap_uv} {inside_out}: away={away:?}"
+                );
+            }
+        }
+        // An interior patch [15, 75] x [20, 70] against a tilted direction d = (0.6, 0, 0.8):
+        // cos(phi) in [cos(75 deg), cos(15 deg)], A = 0.6 * cos(phi), dz = 0.8.
+        let deg = PI / 180.0;
+        let mut t = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(15.0, 20.0, 75.0, 70.0),
+            20.0,
+            4.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        t.make_nurb(&k).unwrap();
+        let tilted = Vec3::new(0.6, 0.0, 0.8);
+        let [near, far] = sheet_intervals_of(
+            &mut k,
+            Surface::from(t),
+            tilted,
+            0.02,
+            normal_angle_interval_on_arcs,
+        );
+        // Max dot on [15, 75] x [20, 70]: phi = 15 deg (A = 0.6 cos 15), psi* = atan2(0.8, A)
+        // = 54.09 deg in [20, 70], so max = hypot(A, 0.8).
+        // Min dot: phi = 75 deg (A = 0.6 cos 75), psi = 20 deg -> A cos 20 + 0.8 sin 20.
+        let a_hi = 0.6 * det::cos(15.0 * deg);
+        let a_lo = 0.6 * det::cos(75.0 * deg);
+        let want_lo = det::acos(Vec3::new(a_hi, 0.8, 0.0).length());
+        let want_hi = det::acos(a_lo * det::cos(20.0 * deg) + 0.8 * det::sin(20.0 * deg));
+        assert!(
+            (near[0] - want_lo).abs() < 1e-9 && (near[1] - want_hi).abs() < 1e-9,
+            "near={near:?}, want=[{want_lo}, {want_hi}]"
+        );
+        assert!(
+            (far[0] - (PI - want_hi)).abs() < 1e-9 && (far[1] - (PI - want_lo)).abs() < 1e-9,
+            "far={far:?}"
+        );
+        // Full 360 x 360 torus: normals span all directions, so no narrowed interval is claimed.
+        let mut full = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            20.0,
+            4.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        full.make_nurb(&k).unwrap();
+        let (b, f) = sheet_on(&mut k, Surface::from(full), 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            if let Some([lo, hi]) = normal_angle_interval_on_arcs(&k, &b, f, fu, d).unwrap() {
+                assert!(lo <= 1e-9 && hi >= PI - 1e-9, "[{lo}, {hi}]");
+            }
+        }
+    }
+
+    /// A non-uniformly parameterised rational circle generator covering 330 degrees
+    /// (`0 -> 90 -> 180 -> 270 -> 330` degrees with knot breaks at `0, 0.01, 0.02, 0.03, 1`):
+    /// uniform sampling at 8 steps would jump 275 degrees in the first step and wrap onto the
+    /// complementary 30-degree wedge, missing `psi = 180` degrees. Exact Bezier-patch
+    /// decomposition certifies the true 330-degree arc and exact normal-angle bounds.
+    #[test]
+    fn a_non_uniformly_parameterised_torus_is_certified_without_sampling() {
+        let mut k = Kernel::default();
+        let major = 20.0;
+        let minor = 4.0;
+        let w45 = 0.5_f64.sqrt();
+        let w30 = 0.75_f64.sqrt();
+        let rpt = |x: f64, z: f64, w: f64| CPoint::new(x * w, 0.0, z * w, w);
+        let pw = vec![
+            rpt(major + minor, 0.0, 1.0),
+            rpt(major + minor, minor, w45),
+            rpt(major, minor, 1.0),
+            rpt(major - minor, minor, w45),
+            rpt(major - minor, 0.0, 1.0),
+            rpt(major - minor, -minor, w45),
+            rpt(major, -minor, 1.0),
+            rpt(major + minor / 3.0_f64.sqrt(), -minor, w30),
+            rpt(major + minor * w30, -0.5 * minor, 1.0),
+        ];
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 0.03, 0.03, 1.0, 1.0, 1.0,
+        ];
+        let cur = NurbCurve::new(pw, 2, knots).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let make = |k: &Kernel, swap_uv: bool| {
+            let mut t = Torus::new(
+                k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(-15.0, 0.0, 15.0, 330.0),
+                major,
+                minor,
+                TorusOptions {
+                    swap_uv,
+                    inside_out: false,
+                    circle_nurb: Some(gen.clone()),
+                },
+            )
+            .unwrap();
+            t.make_nurb(k).unwrap();
+            Surface::from(t)
+        };
+        let deg = PI / 180.0;
+        // Direction pointing into the centre of the missing 30-degree minor wedge (-15 deg):
+        // outward normals span [15 deg, 180 deg] from `d_gap`, inward [0 deg, 165 deg].
+        let d_gap = Vec3::new(det::cos(15.0 * deg), 0.0, -det::sin(15.0 * deg));
+        for swap_uv in [false, true] {
+            let s = make(&k, swap_uv);
+            let (b, f) = sheet_on(&mut k, s, 1e-6).unwrap();
+            let (one, other) = fp2::faceuses(&b, f).unwrap();
+            // Against +X, psi = 0 gives angle 0 and psi = 180 gives angle pi: no narrower bound
+            // may be claimed.
+            for fu in [one.unwrap(), other.unwrap()] {
+                if let Some([lo, hi]) =
+                    normal_angle_interval_on_arcs(&k, &b, f, fu, Vec3::X).unwrap()
+                {
+                    assert!(lo <= 1e-9 && hi >= PI - 1e-9, "{swap_uv}: [{lo}, {hi}]");
+                }
+            }
+            // Against `d_gap`, the exact certified intervals are [0, 165 deg] and [15 deg, 180 deg].
+            let mut got = Vec::new();
+            for fu in [one.unwrap(), other.unwrap()] {
+                got.push(
+                    normal_angle_interval_on_arcs(&k, &b, f, fu, d_gap)
+                        .unwrap()
+                        .expect("missing 30-degree wedge yields a nontrivial certified interval"),
+                );
+            }
+            got.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let (inward, outward) = (got[0], got[1]);
+            assert!(
+                inward[0].abs() < 1e-9 && (inward[1] - 165.0 * deg).abs() < 1e-9,
+                "{swap_uv}: inward={inward:?}"
+            );
+            assert!(
+                (outward[0] - 15.0 * deg).abs() < 1e-9 && (outward[1] - PI).abs() < 1e-9,
+                "{swap_uv}: outward={outward:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_full_frustum_bounds_its_normal_angles_in_both_senses() {
         let mut k = Kernel::default();
@@ -1483,5 +2586,359 @@ mod tests {
         for fu in [one.unwrap(), other.unwrap()] {
             assert_eq!(normal_angle_interval(&k, &b, f, fu, up).unwrap(), None);
         }
+    }
+
+    /// A B-spline sheet on `surface` over the parameter box `bx` (a face on part of the
+    /// surface), and that face.
+    fn sheet_over(k: &mut Kernel, surface: Surface, bx: &Extent2d) -> (Brep, FaceId) {
+        let mut b = crate::topology::brep::p3::new_brep(
+            k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap();
+        b.set_tolerance(1e-6);
+        let f = crate::topology::brep::sheet::face_on(k, &mut b, surface, bx).unwrap();
+        b.refresh_cached_topology();
+        (b, f)
+    }
+
+    /// `0.01°`, the threshold the tests below ask about, in radians.
+    const HUNDREDTH: f64 = 0.01 * PI / 180.0;
+
+    /// [`normal_angle_past`] of face `f`'s use `fu` from `d` past `angle`; a point it gives is
+    /// checked: on the face's surface at its `uv`, and its outward normal there turns past
+    /// `angle` from `d`.
+    fn past_checked(
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        fu: FaceuseId,
+        d: Vec3,
+        angle: f64,
+    ) -> Option<NormalPast> {
+        let found = normal_angle_past(k, b, f, fu, d, angle).unwrap();
+        if let Some(NormalPast::Somewhere { uv, point }) = found {
+            let surface = fp2::surface(b, f).unwrap().unwrap();
+            let at = surface.evaluate_point(k, uv).unwrap();
+            assert!(
+                point.distance(at) < 1e-12,
+                "{point:?} is not the surface at {uv:?}"
+            );
+            let n = outward_at(k, b, f, uv, fu).unwrap().unwrap();
+            let a = angle_between(n.value, d);
+            assert!(
+                a > angle,
+                "the witness at {uv:?} turns {a}, not past {angle}"
+            );
+        }
+        found
+    }
+
+    /// The angle between `n` and `d`, of any lengths.
+    fn angle_between(n: Vec3, d: Vec3) -> f64 {
+        det::atan2(n.cross(d).length(), n.dot(d))
+    }
+
+    /// A wall along `+x` swept along a cubic in the `yz` plane (the line from `x = 0` to
+    /// `x = 10` moved along the curve: Model C's line faces, #35612): every normal is square to
+    /// `x`, exactly. The cubic's normals turn, so the interval's cones reach past a quarter
+    /// turn by their half angle (up to 1.15°), past `0.01°`; `normal_angle_past` proves no
+    /// normal past `90.01°`, in both senses, and finds one past `89°` (all are).
+    fn swept_wall() -> Surface {
+        let curve = [[0.0, 0.0], [0.0, 20.0], [10.0, 35.0], [10.0, 60.0]];
+        let rows = [0.0, 10.0]
+            .iter()
+            .map(|&x| {
+                curve
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    #[test]
+    fn a_wall_along_a_direction_is_proved_within_a_quarter_turn_where_its_interval_reaches_past() {
+        let mut k = Kernel::default();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let (mut b, f) = sheet_on(&mut k, swept_wall(), 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let [_, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+            assert!(hi > FRAC_PI_2 + HUNDREDTH, "the interval reaches only {hi}");
+            assert_eq!(
+                past_checked(&k, &mut b, f, fu, x, FRAC_PI_2 + HUNDREDTH),
+                Some(NormalPast::Nowhere)
+            );
+            assert!(matches!(
+                past_checked(&k, &mut b, f, fu, x, 89.0_f64.to_radians()),
+                Some(NormalPast::Somewhere { .. })
+            ));
+        }
+    }
+
+    /// The paraboloid's half `x <= 0` (a face on part of its net, #35612's loft at its parting
+    /// line): from `+x` its normals `(-2 x, -2 y, 1)` turn up to a quarter turn exactly, on the
+    /// edge `x = 0`, and lean away elsewhere. In the sense whose normals rise along `+z`, nothing
+    /// is past `90.01°` (the interval reaches past it), and something is past `88°`, beside the
+    /// edge; in the other sense the normals lean back, so a point is past `90.01°`. The rest of
+    /// the surface, `x > 0`, which leans back in the first sense, is not the face's.
+    #[test]
+    fn a_face_square_to_a_direction_only_along_its_edge_leans_back_nowhere() {
+        let mut k = Kernel::default();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let half = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0);
+        let (mut b, f) = sheet_over(&mut k, paraboloid(0.25), &half);
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let rising = outward_at(&k, &b, f, Point2::new(0.25, 0.5), fu)
+                .unwrap()
+                .unwrap()
+                .value
+                .z
+                > 0.0;
+            let past = past_checked(&k, &mut b, f, fu, x, FRAC_PI_2 + HUNDREDTH);
+            if rising {
+                let [_, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+                assert!(hi > FRAC_PI_2 + HUNDREDTH, "the interval reaches only {hi}");
+                assert_eq!(past, Some(NormalPast::Nowhere));
+                assert!(matches!(
+                    past_checked(&k, &mut b, f, fu, x, 88.0_f64.to_radians()),
+                    Some(NormalPast::Somewhere { .. })
+                ));
+            } else {
+                assert!(
+                    matches!(past, Some(NormalPast::Somewhere { .. })),
+                    "{past:?}"
+                );
+            }
+        }
+    }
+
+    /// A flat net (the square `[0, 10]^2` of `z = 0`, normal `+z` in the sense the net's `Du x
+    /// Dv` gives) and a direction turned `lean` past a quarter turn from `+z`.
+    fn flat_and_leaning(lean: f64) -> (Surface, Vec3) {
+        let rows = [0.0, 10.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 10.0]
+                    .iter()
+                    .map(|&y| CPoint::new(x, y, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let net = NlSurface::new(rows, 1, 1, knots.clone(), knots).unwrap();
+        let d = Vec3::new(det::cos(lean), 0.0, -det::sin(lean));
+        (Surface::from(BSplineSurface::from_nurb(net, false)), d)
+    }
+
+    /// The sense of face `f` whose outward normal is `+z` at the middle of its box.
+    fn up_use(k: &Kernel, b: &Brep, f: FaceId) -> FaceuseId {
+        let (one, other) = fp2::faceuses(b, f).unwrap();
+        [one.unwrap(), other.unwrap()]
+            .into_iter()
+            .find(|&fu| {
+                outward_at(k, b, f, Point2::new(0.5, 0.5), fu)
+                    .unwrap()
+                    .is_some_and(|n| n.value.z > 0.5)
+            })
+            .unwrap()
+    }
+
+    /// A face leaning back `0.02°` and `0.011°` past square to a direction is past `0.01°`
+    /// (with a point), and nowhere past `0.03°` or `0.012°`; one at exactly `0.01°` is never
+    /// proved past it (the tie can't be proved either way: a caller reads it as not past).
+    #[test]
+    fn a_face_leaning_back_past_a_hundredth_of_a_degree_has_a_point_that_does_and_a_tie_has_none() {
+        let mut k = Kernel::default();
+        for (lean, beyond) in [(0.02, 0.03), (0.011, 0.012)] {
+            let (surface, d) = flat_and_leaning(lean * PI / 180.0);
+            let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+            let fu = up_use(&k, &b, f);
+            assert!(
+                matches!(
+                    past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + HUNDREDTH),
+                    Some(NormalPast::Somewhere { .. })
+                ),
+                "{lean}° isn't past 0.01°"
+            );
+            assert_eq!(
+                past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + beyond * PI / 180.0),
+                Some(NormalPast::Nowhere),
+                "{lean}° is past {beyond}°"
+            );
+        }
+        let (surface, d) = flat_and_leaning(HUNDREDTH);
+        let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+        let fu = up_use(&k, &b, f);
+        let tie = past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + HUNDREDTH);
+        assert!(
+            !matches!(tie, Some(NormalPast::Somewhere { .. })),
+            "{tie:?}"
+        );
+    }
+
+    /// A direction stored in the top binade (`1e308`, up to `f64::MAX`) is scaled to the same
+    /// direction as a unit one and answers as it does (a review of #36095: its `2^-1023` has
+    /// no normal form, so it was turned away and answered nothing).
+    #[test]
+    fn a_direction_as_long_as_a_float_can_be_answers_as_its_unit_direction_does() {
+        let top = f64::from_bits(2046 << 52);
+        for d in [
+            Vec3::new(0.0, 0.0, f64::MAX),
+            Vec3::new(top, -top, 3.0),
+            Vec3::new(1e308, 0.0, -1e-300),
+        ] {
+            let s = scaled_direction(d).unwrap();
+            let m = s.x.abs().max(s.y.abs()).max(s.z.abs());
+            assert!((1.0..2.0).contains(&m), "{d:?} scaled to {s:?}");
+            assert!(
+                s.x * d.x >= 0.0 && s.y * d.y >= 0.0 && s.z * d.z >= 0.0,
+                "{d:?} to {s:?}"
+            );
+        }
+        let mut k = Kernel::default();
+        for (lean, angle) in [
+            (0.02, FRAC_PI_2 + HUNDREDTH),
+            (0.02, FRAC_PI_2 + 0.03 * PI / 180.0),
+        ] {
+            let (surface, d) = flat_and_leaning(lean * PI / 180.0);
+            let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+            let fu = up_use(&k, &b, f);
+            let unit = normal_angle_past(&k, &mut b, f, fu, d, angle).unwrap();
+            let long = normal_angle_past(&k, &mut b, f, fu, d * 1e308, angle).unwrap();
+            assert!(unit.is_some(), "{lean}° at {angle}: {unit:?}");
+            assert_eq!(
+                std::mem::discriminant(&unit.unwrap()),
+                std::mem::discriminant(&long.unwrap()),
+                "{lean}° at {angle}"
+            );
+        }
+    }
+
+    /// A surface other than a net is read from its proved interval: a whole sphere's normals
+    /// straddle any angle (nothing proved), and a ball patch's (a cap about the pole, its
+    /// interval from `+x` tight) are nowhere past its upper end and somewhere past less than its
+    /// lower end, at a point of it. A direction of no length or an angle past a half turn
+    /// proves nothing, and a cancel stops the search.
+    #[test]
+    fn past_an_angle_reads_other_surfaces_by_their_interval_and_stops_on_a_cancel() {
+        let mut k = Kernel::default();
+        let c = Point3::new(1.0, -2.0, 0.5);
+        let cap = sphere_piece(&k, c, 3.0, [0.25, 0.5], [0.8, 1.0]);
+        let patch = Surface::from(BallPatch::create(&cap, c, 3.0).unwrap());
+        let (mut b, f) = sheet_on(&mut k, patch, 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let fu = one.unwrap();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let [lo, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+        assert!(lo > 0.1, "[{lo}, {hi}]");
+        assert_eq!(
+            past_checked(&k, &mut b, f, fu, x, hi + 0.01),
+            Some(NormalPast::Nowhere)
+        );
+        assert!(matches!(
+            past_checked(&k, &mut b, f, fu, x, lo - 0.05),
+            Some(NormalPast::Somewhere { .. })
+        ));
+        let sphere = Sphere::create_canonical(
+            &k,
+            &Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y),
+            5.0,
+        )
+        .unwrap();
+        let (mut b, f) = sheet_on(&mut k, Surface::from(sphere), 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(
+            normal_angle_past(&k, &mut b, f, one.unwrap(), x, 1.0).unwrap(),
+            None
+        );
+        let (mut b, f) = sheet_on(&mut k, swept_wall(), 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let fu = one.unwrap();
+        assert_eq!(
+            normal_angle_past(&k, &mut b, f, fu, Vec3::ZERO, 1.0).unwrap(),
+            None
+        );
+        assert_eq!(normal_angle_past(&k, &mut b, f, fu, x, 4.0).unwrap(), None);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let e = normal_angle_past(&k, &mut b, f, fu, x, FRAC_PI_2).unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+    }
+
+    /// A piece of the net past the angle everywhere is a witness only where the face takes its
+    /// centre (a face's box can hold more of the surface than the face): on the flat net leaning
+    /// back 0.02°, offered only the corner `u, v < 0.2`, the search finds a point there within a
+    /// few tries, the pieces' quarters tried breadth first; offered nothing, it proves nothing
+    /// after the piece's share of the tries; a classification's error stops it.
+    #[test]
+    fn a_piece_past_the_angle_is_a_witness_only_where_the_face_takes_its_centre() {
+        use crate::surface::surface::fold_certificate::PIECE_TRIES;
+        let mut k = Kernel::default();
+        let (surface, d) = flat_and_leaning(0.02 * PI / 180.0);
+        let (b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+        let fu = up_use(&k, &b, f);
+        let s = fp2::surface(&b, f).unwrap().unwrap();
+        let (normals, domain, reversed) = net_sense(&k, &b, f, fu, s).unwrap().unwrap();
+        let angle = FRAC_PI_2 + HUNDREDTH;
+        let mut offered = 0;
+        let found = normals
+            .past(&k, &domain, reversed, d, angle, &mut |uv| {
+                offered += 1;
+                Ok(uv.x < 0.2 && uv.y < 0.2)
+            })
+            .unwrap();
+        let NetPast::Somewhere(uv) = found else {
+            panic!("{found:?}")
+        };
+        assert!(uv.x < 0.2 && uv.y < 0.2, "{uv:?}");
+        assert!(offered <= 1 + 4 + 16, "{offered} tries");
+        let mut offered = 0;
+        let none = normals
+            .past(&k, &domain, reversed, d, angle, &mut |_| {
+                offered += 1;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!((none, offered), (NetPast::Unknown, PIECE_TRIES));
+        let e = normals
+            .past(&k, &domain, reversed, d, angle, &mut |_| {
+                Err(SolidError::invalid_input(
+                    "test",
+                    "a classification that fails",
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e:?}");
+    }
+
+    /// The witness's trim check (`inside_face`) takes a point decisively inside the face; a point
+    /// outside it is not taken (the classification's answer, not an error); and an error that
+    /// [`native_failure`] passes on, here a face the body doesn't have, stops it rather than
+    /// reading as "not the face's".
+    #[test]
+    fn the_trim_check_takes_points_inside_the_face_and_passes_the_kernel_s_errors_on() {
+        let mut k = Kernel::default();
+        let half = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0);
+        let (mut b, f) = sheet_over(&mut k, paraboloid(0.25), &half);
+        assert!(inside_face(&k, &mut b, f, Point2::new(0.25, 0.5)).unwrap());
+        assert!(!inside_face(&k, &mut b, f, Point2::new(0.75, 0.5)).unwrap());
+        let e =
+            inside_face(&k, &mut b, FaceId::from_index(999), Point2::new(0.25, 0.5)).unwrap_err();
+        assert!(native_failure::<()>(Err(e.clone())).is_err(), "{e:?}");
     }
 }

@@ -89,6 +89,31 @@ fn ok_computes_off_the_window_thread_saying_so_then_applies() {
 }
 
 #[test]
+fn pipe_keeps_its_path_while_ok_computes() {
+    let mut h = Harness::new();
+    let mut sketch = || {
+        let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,40]],"ids":["path"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let (first, second) = (sketch(), sketch());
+    h.app.start("solid.pipe");
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, first));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.viewport.hover =
+        Some(crate::viewport::Hit::SketchCurve { sketch: first, id: "path".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None });
+    assert!(!crate::sketch_modify_ui::double_click_entities(&mut h.app));
+    assert!(!crate::browser::pick_sketch_into_dialog(&mut h.app, second));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [crate::selection::curve_pick("path", first, None)]);
+    finish.send(prepared).ok().unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn cancel_while_computing_applies_nothing() {
     let mut h = square_on_a_block();
     let prepared = result(&h);
@@ -1401,14 +1426,15 @@ fn a_timed_batch_of_readings_is_answered_beside_the_window() {
 /// window too, as there.
 #[test]
 fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let arm = base.assembly.joints[0].id;
     let request = |document: &str| {
-        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
-        let mut request = timed_readings(slide, "timings");
+        let sweep = json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30});
+        let mut request = timed_readings(sweep, "timings");
         request["document"] = json!(document);
         request
     };
-    let (mut h, tx, document) = mechanism_behind(true);
-    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
     let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
     tx.send(req).unwrap();
     h.app.drain_control(&h.ctx);
@@ -1492,10 +1518,10 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
 }
 
-/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
-/// design in a background tab: the desktop app draws it beside the window. The frames that take
-/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
-/// window gave drawing it itself, and so is its picture.
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not or hidden
+/// for that picture only, and of a design in a background tab: the desktop app draws it beside
+/// the window. The frames that take it answer nothing, the render waiting beside the window; its
+/// answer, once in, is the one the window gave drawing it itself, and so is its picture.
 #[test]
 fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     use std::sync::{Arc, Mutex};
@@ -1511,6 +1537,7 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     h.app.session.settle_feature_checks(true);
     h.frames(1);
     let design = h.app.session.document_id.clone();
+    let undo = h.app.session.undo.len();
     let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1527,7 +1554,13 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     };
     // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
     let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
-    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+    let cases = [
+        ("active", json!({})),
+        ("labelled", json!({"labels": "bodies"})),
+        ("hidden", json!({"hide": ["Body1"]})),
+        ("background", json!({"document": design})),
+    ];
+    for (case, extra) in cases {
         if case == "background" {
             crate::documents::new_tab(&mut h.app);
             h.frames(1);
@@ -1579,6 +1612,12 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
             let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
             assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
             break;
+        }
+        if case == "hidden" {
+            // Left out of that picture only: the design still shows it, with no undo step.
+            let picture = |case: &str| std::fs::read(dir.join(format!("{case}-here.png"))).unwrap();
+            assert!(picture("hidden") != picture("active"), "the hidden body is drawn");
+            assert!(h.app.session.body_visible("Body1") && h.app.session.undo.len() == undo, "{:?}", h.app.session.visibility.hidden_bodies);
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1691,4 +1730,25 @@ fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
     until_computed(&mut h);
     assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
     h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
+}
+
+/// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
+/// button would undo what the dialog just made.
+#[test]
+fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
+    for wait in [None, Some(Duration::ZERO)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = wait;
+        h.app.start("gear.insert");
+        h.frames(2);
+        h.app.set_status("an earlier move", false);
+        h.app.status_undo = true;
+        h.step(&json!({"key": "Enter"})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{wait:?}: OK did not apply: {:?}", h.app.dialog);
+        h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+        assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
+        assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
+    }
 }

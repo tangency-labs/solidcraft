@@ -36,6 +36,10 @@ pub struct ExportBody<'a, B> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a, B> {
+    /// `PRODUCT.id`; empty means no part number.
+    pub part_number: String,
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
+    pub revision: String,
     /// The product's name.
     pub name: String,
     /// Its own bodies.
@@ -47,6 +51,10 @@ pub struct ExportProduct<'a, B> {
 /// Header fields.
 #[derive(Clone, Debug, Default)]
 pub struct StepHeader {
+    /// Part number for a single-part export; empty means unspecified.
+    pub part_number: String,
+    /// Revision for a single-part export; empty means unspecified.
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -68,7 +76,7 @@ pub struct StepExport {
     /// A face used by no shell has id 0.
     pub face_ids: Vec<Vec<u64>>,
     /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
-    /// face uses.
+    /// face uses and for a whole sphere's seam no PMI is on (its face is bounded by a pole instead).
     pub edge_ids: Vec<Vec<u64>>,
     /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
     /// written edge ends at.

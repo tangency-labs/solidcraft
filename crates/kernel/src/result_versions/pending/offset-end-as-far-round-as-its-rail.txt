@@ -1,0 +1,1 @@
+offset: a face move or offset that makes its rounds again ends them as far round a cylinder, cone, sphere or torus face as their contact lines do, as the blend family does (#33590)

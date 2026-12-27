@@ -149,9 +149,29 @@ fn coarse_near(body: &Body, edge: usize, at: Vec3) -> Option<(crate::EdgeCurve, 
     Some((curve, d, k))
 }
 
-/// The distance from `at` to `curve` over its interval, by golden-section search on the sample steps
-/// either side of sample `k` (the nearest of [`PICK_SAMPLES`] + 1), ends included.
+/// The distance from `at` to `curve` over its interval: beside sample `k` (the nearest of
+/// [`PICK_SAMPLES`] + 1, [`nearest_beside`]). The two ends of a closed curve are one point, so where
+/// the nearest sample is an end, `at` may lie by the curve's first step or by its last, and both are
+/// searched.
 fn nearest_on(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
+    let near = nearest_beside(curve, k, at)?;
+    let other = match k {
+        0 => PICK_SAMPLES,
+        PICK_SAMPLES => 0,
+        _ => return Some(near),
+    };
+    let [t0, t1] = curve.interval();
+    let (start, end, next) = (curve.point(t0)?, curve.point(t1)?, curve.point(t0 + (t1 - t0) / PICK_SAMPLES as f64)?);
+    // ends nearer each other than the first step is long: closed, or as good as
+    if start.dist(end) < start.dist(next) {
+        return Some(nearest_beside(curve, other, at).map_or(near, |d| near.min(d)));
+    }
+    Some(near)
+}
+
+/// The distance from `at` to `curve`, by golden-section search on the sample steps either side of
+/// sample `k`, ends included.
+fn nearest_beside(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
     let [t0, t1] = curve.interval();
     let step = (t1 - t0) / PICK_SAMPLES as f64;
     let mid = t0 + step * k as f64;

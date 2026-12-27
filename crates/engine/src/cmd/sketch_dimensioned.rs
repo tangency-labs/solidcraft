@@ -12,7 +12,7 @@
 //! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcraft_doc::expr::{Kind, definition};
+use solidcraft_doc::expr::{Kind, definition, without_formula_marker};
 
 use crate::{
     Result, Session,
@@ -213,7 +213,36 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(sketch) = params.get("sketch") {
             dimension["sketch"] = sketch.clone();
         }
-        match value {
+        // A 3-Point Arc drawn clockwise is stored reversed, and a sweep dimension's sign is the
+        // way the arc runs: the typed sweep, always positive, goes on it negated, or the solve
+        // turns the arc over onto the other side of its chord (#33770). A typed `name =
+        // expression` still defines `name` as typed, and the dimension is `-name`.
+        let reversed_sweep = role == "sweep" && create == "sketch.arc.three_point" && drawn_reversed(&scratch, &params, &entities);
+        let value = match value {
+            Some(value) if reversed_sweep => {
+                let e = expr(&json!({"value": value}), "value").unwrap_or_default();
+                match definition(&e) {
+                    Some((name, rhs)) => {
+                        let added = scratch.execute("parameters.add", &json!({"name": name, "expression": rhs, "unit": "deg"}))?;
+                        defined.push(added.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+                        Some(json!(format!("-({name})")))
+                    }
+                    // A typed `=90 deg` marks a formula only at the start: the marker comes off
+                    // before the sign goes on, and a text the sign would take past what an
+                    // expression may be is refused, not dropped for the drawn sweep.
+                    None => {
+                        let text = e.to_string();
+                        let negated = format!("-({})", without_formula_marker(&text));
+                        if negated.len() > 4096 {
+                            return Err(bad(cmd, format!("{role}: the expression is too long")));
+                        }
+                        Some(json!(negated))
+                    }
+                }
+            }
+            value => value.cloned(),
+        };
+        match value.as_ref() {
             // A typed size the sketch already has (a rectangle drawn onto another's side, the
             // same height) is placed as a driven (reference) dimension rather than refused. A
             // typed `name = expression` defines the parameter `name` (the reply's `defined`).
@@ -258,6 +287,14 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     s.accept_computed(scratch)?;
     let reply = DrawDimensionedResult::new(out, added, defined, locate.then_some(located));
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.
+fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool {
+    let Ok(id) = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned") else { return false };
+    let Ok(sketch) = super::sketch_store::read(&scratch.doc, id) else { return false };
+    let [curve] = entities else { return false };
+    curve.as_str().and_then(|c| sketch.curve_index(c)).and_then(|c| sketch.curves.get(c)).is_some_and(|c| c.reversed)
 }
 
 /// The solve of the target sketch as it is now (what `sketch.dimension` reports after an edit), or

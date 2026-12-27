@@ -203,6 +203,18 @@ pub(super) fn sketch_of<'a>(
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
 }
 
+/// Why a point named in a given sketch (`<sketch id>:<point id>`) isn't there: that sketch is
+/// missing or has no point of that id. A point of the same id in another sketch never stands in.
+fn missing_point(st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<String> {
+    let Sel::SketchPoint { id } = sel else { return None };
+    let (sketch, point) = Sel::point_sketch(id)?;
+    match st.sketch(sketch) {
+        None => Some(format!("no sketch {sketch}")),
+        Some(ss) if ss.sketch.point_index(point).is_none() => Some(format!("sketch {sketch} has no point `{point}`")),
+        Some(_) => None,
+    }
+}
+
 /// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
 /// circle and arc), so the refusal can name it.
 fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
@@ -281,6 +293,26 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
     Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact })
 }
 
+/// The length of 3D curve `w` along the curve itself, as its exact spans where it has them: a
+/// control point spline's B-spline, a fit point spline's spans, a linked curve held exactly.
+/// `None` for a curve known only as points (its polyline is then the curve).
+fn wire_curve_len(w: &solidcraft_sketch::Wire) -> Option<f64> {
+    let spans = if let Some(c) = w.control_curve() {
+        solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?
+    } else if w.fit.len() >= 3 {
+        solidcraft_kernel::piece_spans(&solidcraft_kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false }).ok()??
+    } else if !w.exact.is_empty() {
+        let mut all = Vec::new();
+        for c in &w.exact {
+            all.extend(solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?);
+        }
+        all
+    } else {
+        return None;
+    };
+    spans.iter().map(|s| s.length()).sum::<Option<f64>>().filter(|l| *l > 0.0)
+}
+
 /// A curve drawn in a 3D sketch, or a linked 3D curve (a wire, #14051), whose points are in world
 /// coordinates: a line measures as a line, an exact arc as its circle, and any other curve along
 /// its points. A single point is not a curve.
@@ -321,7 +353,9 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
             })
         }
         pts => {
-            json["length_mm"] = json!(polyline_len(pts));
+            // A spline measures along its own curve, not along the polyline drawn for it, which
+            // runs inside it.
+            json["length_mm"] = json!(wire_curve_len(w).unwrap_or_else(|| polyline_len(pts)));
             Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact: None })
         }
     }
@@ -1093,9 +1127,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
-            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
-            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), unmeasured_curve(s, &world, x)) {
+            (Some(why), _) => bad(cmd, why),
+            (None, Some(kind)) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
         })?);
     }
     let mut out =

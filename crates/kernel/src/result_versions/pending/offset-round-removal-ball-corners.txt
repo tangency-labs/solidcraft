@@ -1,0 +1,1 @@
+offset: Delete Face of rounds that meet three at a ball corner removes the chain and its corner patch to the sharp corner, where it used to refuse the chain and heal by extending the curved neighbours (https://github.com/tangency-labs/solidcraft/pull/33449)

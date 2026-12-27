@@ -323,7 +323,11 @@ fn face_candidates(
         let ghosted = crate::viewport::body_out_of_scope(app, b, active_bodies);
         // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does, and so
         // does an Isolate's wireframe: only its edges are drawn.
-        if (ghosted && !include_ghosted) || crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if (ghosted && !include_ghosted)
+            || crate::viewport::frame_ghosted(app, b)
+            || crate::viewport::wire_ghost(app, b)
+            || crate::viewport::bead_passes_click(app, b)
+        {
             continue;
         }
         if let Some((_, bb)) = bounds.get(i) {
@@ -510,7 +514,7 @@ pub(crate) fn body_cut_at(
         }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within
@@ -581,7 +585,7 @@ fn near_edges(
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
-        if !include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies) {
+        if (!include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies)) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A frame member Ghost Frame Members draws see-through: its vertices, not its edges.

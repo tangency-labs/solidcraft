@@ -1,0 +1,1 @@
+blend: a round on an edge whose face pinches out at its ends (a chamfer's rail where two pipes meet tangentially) builds, fading out at both ends, where it was refused as limited to 0 mm (T-7758)

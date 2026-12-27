@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use super::interval::Ivl;
 use super::series::{inv_sqrt_scalar, GnScalar, InvSqrtSeries, Ser, Trunc, VSer, MAX_K, MAX_S, V3};
+use super::shared_profile::StationRule;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -31,6 +32,7 @@ use crate::nurbs::b_spline_surface::p1::{NurbCell, SurfParamType};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 pub use crate::nurbs::curve_enclosure::{ders_basis_flat, knot, span, Mat};
+pub(crate) use crate::nurbs::curve_enclosure::{ders_basis_into, MAX_STACK_DEG};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::MAX_DERIV;
@@ -369,153 +371,6 @@ pub fn sided_span(u: &[f64], p: usize, n: usize, x: f64, side: i32) -> usize {
     k
 }
 
-/// Maximum B-spline degree handled with stack buffers in [`ders_basis_into`].
-pub(crate) const MAX_STACK_DEG: usize = 8;
-const MAX_STACK_DIM: usize = MAX_STACK_DEG + 1;
-
-/// Small-degree (`p <= 3`) stack specialization of [`ders_basis_into`]: avoids zeroing
-/// 81-element stack arrays on cubic and lower-degree NURBS curves and surfaces.
-/// Shared B-spline basis-derivative recurrence operating on caller-provided scratch slices
-/// (`ndu` of length `(p + 1)^2`, `left`/`right` of length `p + 1`, `a` of length `2 * (p + 1)`).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn ders_basis_with_scratch<T: GnScalar>(
-    u: &[f64],
-    k: usize,
-    p: usize,
-    x: T,
-    d: usize,
-    ndu: &mut [T],
-    left: &mut [T],
-    right: &mut [T],
-    a: &mut [T],
-    out: &mut [T],
-) {
-    let stride = p + 1;
-    let zero = T::of(0.0);
-    let ki = k as isize;
-    let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
-    let set = |s: &mut [T], idx: usize, v: T| {
-        if let Some(slot) = s.get_mut(idx) {
-            *slot = v;
-        }
-    };
-    set(ndu, 0, T::of(1.0));
-    for j in 1..=p {
-        let ji = j as isize;
-        set(left, j, x - T::of(knot(u, ki + 1 - ji)));
-        set(right, j, T::of(knot(u, ki + ji)) - x);
-        let mut saved = zero;
-        for r in 0..j {
-            let ri = r as isize;
-            // the knots are exact: their difference is rounded in T (outward for an
-            // interval), never as a double first (#2559)
-            let denom = T::of(knot(u, ki + ri + 1)) - T::of(knot(u, ki + 1 - ji + ri));
-            set(ndu, j * stride + r, denom);
-            let temp = at(ndu, r * stride + (j - 1)) / denom;
-            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
-            saved = at(left, j - r) * temp;
-        }
-        set(ndu, j * stride + j, saved);
-    }
-    for j in 0..=p {
-        set(out, j, at(ndu, j * stride + p));
-    }
-    let du = d.min(p);
-    for r in 0..=p {
-        let (mut s1, mut s2) = (0usize, 1usize);
-        set(a, 0, T::of(1.0));
-        for kk in 1..=du {
-            let mut dd = zero;
-            let rk = r as isize - kk as isize;
-            let pk = p - kk;
-            if r >= kk {
-                let rku = rk as usize;
-                let v = at(a, s1 * stride) / at(ndu, (pk + 1) * stride + rku);
-                set(a, s2 * stride, v);
-                dd = v * at(ndu, rku * stride + pk);
-            }
-            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
-            let j2 = if (r as isize) - 1 <= pk as isize {
-                kk - 1
-            } else {
-                p - r
-            };
-            for j in j1..=j2 {
-                let rkj = (rk + j as isize) as usize;
-                let v = (at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)))
-                    / at(ndu, (pk + 1) * stride + rkj);
-                set(a, s2 * stride + j, v);
-                dd = dd + v * at(ndu, rkj * stride + pk);
-            }
-            if r <= pk {
-                let v = (zero - at(a, s1 * stride + (kk - 1))) / at(ndu, (pk + 1) * stride + r);
-                set(a, s2 * stride + kk, v);
-                dd = dd + v * at(ndu, r * stride + pk);
-            }
-            set(out, kk * stride + r, dd);
-            core::mem::swap(&mut s1, &mut s2);
-        }
-    }
-    let mut f = p as f64;
-    for kk in 1..=du {
-        let tf = T::of(f);
-        let row = kk * stride;
-        for j in 0..=p {
-            let v = at(out, row + j) * tf;
-            set(out, row + j, v);
-        }
-        f *= (p - kk) as f64;
-    }
-}
-
-/// Fast path of [`ders_basis_into`] for `p <= 3` (compact 4-element scratch buffers).
-fn ders_basis_into_deg3<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize, out: &mut [T]) {
-    const DIM: usize = 4;
-    let zero = T::of(0.0);
-    let mut ndu = [zero; DIM * DIM];
-    let mut left = [zero; DIM];
-    let mut right = [zero; DIM];
-    let mut a = [zero; 2 * DIM];
-    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
-}
-
-/// Computes `ders[r * (p + 1) + j]` for `0 <= r <= d`, `0 <= j <= p` into `out` (which must
-/// have length at least `(d + 1) * (p + 1)`), using stack buffers for `p <= MAX_STACK_DEG`.
-pub(crate) fn ders_basis_into<T: GnScalar>(
-    u: &[f64],
-    k: usize,
-    p: usize,
-    x: T,
-    d: usize,
-    out: &mut [T],
-) {
-    let stride = p + 1;
-    let total = (d + 1) * stride;
-    let zero = T::of(0.0);
-    if let Some(slice) = out.get_mut(..total) {
-        slice.fill(zero);
-    } else {
-        out.fill(zero);
-    }
-    if p <= 3 {
-        ders_basis_into_deg3(u, k, p, x, d, out);
-        return;
-    }
-    if p > MAX_STACK_DEG {
-        let m = ders_basis_flat(u, k, p, x, d);
-        for (dst, &src) in out.iter_mut().zip(&m.data) {
-            *dst = src;
-        }
-        return;
-    }
-    let mut ndu = [zero; MAX_STACK_DIM * MAX_STACK_DIM];
-    let mut left = [zero; MAX_STACK_DIM];
-    let mut right = [zero; MAX_STACK_DIM];
-    let mut a = [zero; 2 * MAX_STACK_DIM];
-    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
-}
-
 /// `sm_DersBasis`: the non-zero basis functions `N_{k-p..k}` and their derivatives up to
 /// `d` at `x` in span `k`, `ders[d][j]` (the NURBS book's A2.3, its knot differences taken
 /// from the knots directly, in `T`: for an interval `T` every result holds the exact one).
@@ -527,53 +382,72 @@ pub fn ders_basis<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize) ->
         .collect()
 }
 
-/// `sm_NurbsPartials`: the partials `P[a][b]`, `a + b <= lk`, of the NURBS at `(u, v)` in
-/// the spans `(ku, kv)` (the NURBS book's A4.4).
-#[must_use]
-pub fn nurbs_partials<T: GnScalar>(
+/// Shared body of [`nurbs_partials`] operating on caller-supplied scratch slices (`nu` of
+/// length `>= (lk + 1) * (p + 1)`, `nv` `>= (lk + 1) * (q + 1)`, and `ax`/`ay`/`az`/`w`
+/// `>= (lk + 1)^2`).
+#[allow(clippy::too_many_arguments)]
+fn nurbs_partials_with_scratch<T: GnScalar>(
     n: &Nurbs,
     ku: usize,
     kv: usize,
     u: T,
     v: T,
     lk: usize,
+    nu: &mut [T],
+    nv: &mut [T],
+    ax: &mut [T],
+    ay: &mut [T],
+    az: &mut [T],
+    w: &mut [T],
 ) -> Partials<T> {
+    let zero = T::of(0.0);
     let mut out = Partials::with_order(lk);
-    let nu = ders_basis_flat(&n.u, ku, n.p, u, lk);
-    let nv = ders_basis_flat(&n.v, kv, n.q, v, lk);
-    // the homogeneous partials A (x, y, z) and w
-    let mut ax = Mat::zeros(lk + 1, lk + 1);
-    let mut ay = Mat::zeros(lk + 1, lk + 1);
-    let mut az = Mat::zeros(lk + 1, lk + 1);
-    let mut w = Mat::zeros(lk + 1, lk + 1);
+    ders_basis_into(&n.u, ku, n.p, u, lk, nu);
+    ders_basis_into(&n.v, kv, n.q, v, lk, nv);
+    let u_stride = n.p + 1;
+    let v_stride = n.q + 1;
+    let m_stride = lk + 1;
+    let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
+    let set = |s: &mut [T], idx: usize, val: T| {
+        if let Some(slot) = s.get_mut(idx) {
+            *slot = val;
+        }
+    };
     for a in 0..=lk {
+        let nu_row = a * u_stride;
+        let m_row = a * m_stride;
         for b in 0..=(lk - a) {
-            let (mut sx, mut sy, mut sz, mut sw) = (T::of(0.0), T::of(0.0), T::of(0.0), T::of(0.0));
+            let nv_row = b * v_stride;
+            let (mut sx, mut sy, mut sz, mut sw) = (zero, zero, zero, zero);
             for i in 0..=n.p {
+                let nui = at(nu, nu_row + i);
+                let u_base = (ku + i - n.p) * n.nv;
                 for j in 0..=n.q {
                     // ku >= p and kv >= q (sm_Span)
-                    let li = 4 * ((ku + i - n.p) * n.nv + (kv + j - n.q));
-                    let c = nu.at(a as isize, i as isize) * nv.at(b as isize, j as isize);
+                    let li = 4 * (u_base + (kv + j - n.q));
+                    let c = nui * at(nv, nv_row + j);
                     sx = sx + c * T::of(n.pw_at(li));
                     sy = sy + c * T::of(n.pw_at(li + 1));
                     sz = sz + c * T::of(n.pw_at(li + 2));
                     sw = sw + c * T::of(n.pw_at(li + 3));
                 }
             }
-            let (ia, ib) = (a as isize, b as isize);
-            ax.set(ia, ib, sx);
-            ay.set(ia, ib, sy);
-            az.set(ia, ib, sz);
-            w.set(ia, ib, sw);
+            let idx = m_row + b;
+            set(ax, idx, sx);
+            set(ay, idx, sy);
+            set(az, idx, sz);
+            set(w, idx, sw);
         }
     }
+    let w00 = at(w, 0);
     for a in 0..=lk {
+        let m_row = a * m_stride;
         for b in 0..=(lk - a) {
-            let (ia, ib) = (a as isize, b as isize);
+            let idx = m_row + b;
             let mut v3 = V3 {
-                x: ax.at(ia, ib),
-                y: ay.at(ia, ib),
-                z: az.at(ia, ib),
+                x: at(ax, idx),
+                y: at(ay, idx),
+                z: at(az, idx),
             };
             let mut cka = 1.0_f64;
             for i in 0..=a {
@@ -588,14 +462,13 @@ pub fn nurbs_partials<T: GnScalar>(
                     if i == 0 && j == 0 {
                         continue;
                     }
-                    let c = T::of(cka * cbj) * w.at(i as isize, j as isize);
+                    let c = T::of(cka * cbj) * at(w, i * m_stride + j);
                     let pij = out.at(a - i, b - j);
                     v3.x = v3.x - c * pij.x;
                     v3.y = v3.y - c * pij.y;
                     v3.z = v3.z - c * pij.z;
                 }
             }
-            let w00 = w.at(0, 0);
             out.set(
                 a,
                 b,
@@ -608,6 +481,65 @@ pub fn nurbs_partials<T: GnScalar>(
         }
     }
     out
+}
+
+/// `sm_NurbsPartials`: the partials `P[a][b]`, `a + b <= lk`, of the NURBS at `(u, v)` in
+/// the spans `(ku, kv)` (the NURBS book's A4.4).
+#[must_use]
+pub fn nurbs_partials<T: GnScalar>(
+    n: &Nurbs,
+    ku: usize,
+    kv: usize,
+    u: T,
+    v: T,
+    lk: usize,
+) -> Partials<T> {
+    let zero = T::of(0.0);
+    if lk == 0 && n.p <= 3 && n.q <= 3 {
+        let mut nu = [zero; 4];
+        let mut nv = [zero; 4];
+        let mut ax = [zero; 1];
+        let mut ay = [zero; 1];
+        let mut az = [zero; 1];
+        let mut w = [zero; 1];
+        return nurbs_partials_with_scratch(
+            n, ku, kv, u, v, lk, &mut nu, &mut nv, &mut ax, &mut ay, &mut az, &mut w,
+        );
+    }
+    if lk <= 3 && n.p <= 3 && n.q <= 3 {
+        const DIM: usize = 4;
+        let mut nu = [zero; DIM * DIM];
+        let mut nv = [zero; DIM * DIM];
+        let mut ax = [zero; DIM * DIM];
+        let mut ay = [zero; DIM * DIM];
+        let mut az = [zero; DIM * DIM];
+        let mut w = [zero; DIM * DIM];
+        return nurbs_partials_with_scratch(
+            n, ku, kv, u, v, lk, &mut nu, &mut nv, &mut ax, &mut ay, &mut az, &mut w,
+        );
+    }
+    if lk <= MAX_STACK_DEG && n.p <= MAX_STACK_DEG && n.q <= MAX_STACK_DEG {
+        const DIM: usize = MAX_STACK_DEG + 1;
+        let mut nu = [zero; DIM * DIM];
+        let mut nv = [zero; DIM * DIM];
+        let mut ax = [zero; DIM * DIM];
+        let mut ay = [zero; DIM * DIM];
+        let mut az = [zero; DIM * DIM];
+        let mut w = [zero; DIM * DIM];
+        return nurbs_partials_with_scratch(
+            n, ku, kv, u, v, lk, &mut nu, &mut nv, &mut ax, &mut ay, &mut az, &mut w,
+        );
+    }
+    let m_len = (lk + 1) * (lk + 1);
+    let mut nu = vec![zero; (lk + 1) * (n.p + 1)];
+    let mut nv = vec![zero; (lk + 1) * (n.q + 1)];
+    let mut ax = vec![zero; m_len];
+    let mut ay = vec![zero; m_len];
+    let mut az = vec![zero; m_len];
+    let mut w = vec![zero; m_len];
+    nurbs_partials_with_scratch(
+        n, ku, kv, u, v, lk, &mut nu, &mut nv, &mut ax, &mut ay, &mut az, &mut w,
+    )
 }
 
 /// The `SmBSplineSurface` a surface is (an analytic surface is one: a plane, a cone or
@@ -793,9 +725,8 @@ pub struct GnSystem<'a, T: GnScalar> {
     /// `pR`: a ball whose radius varies, `r(s)` as a series in sigma (`r` unused), or
     /// none (014f66f).
     pub law: Option<&'a Ser<T>>,
-    /// Equal setbacks measured at the current oriented normals, instead of fixed offsets
-    /// or a radius prescribed along the leader.
-    pub equal_setback: Option<[f64; 2]>,
+    /// How the ball closes on the two faces, where not by offsets of fixed lengths.
+    pub rule: Option<StationRule>,
 }
 
 /// The Taylor coefficients `W[a][b]` (`a + b <= deg`) of a face's offset point
@@ -1151,6 +1082,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         y: zero_s,
         z: zero_s,
     };
+    let equal_setback = sys.rule.and_then(StationRule::equal_setback);
     let lm = tr.s() + tr.e();
     let top = lm.min(tr.degree());
     let mut v_out = [VSer::constant(zero), VSer::constant(zero)];
@@ -1192,7 +1124,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         // the offset point's own expansion (enclosures near a focal distance, #16652,
         // #19306): its constant offset d0
         let d0 = offset_d0(sys, rf, sidef);
-        let wt = if sys.equal_setback.is_none() && offset_near_focal(pf, d0) {
+        let wt = if equal_setback.is_none() && offset_near_focal(pf, d0) {
             Some(offset_taylor(pf, d0, top)?)
         } else {
             None
@@ -1282,7 +1214,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             ));
         };
         nrm.times_into(&inv_len, tr, no);
-        if sys.equal_setback.is_some() {
+        if equal_setback.is_some() {
             continue;
         }
         // the offset towards the ball: tau r_i s_i, tau = 1 + eps (r_i a series in sigma
@@ -1325,7 +1257,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             s.add_times_into(&nrm, &w, tr, vo);
         }
     }
-    if let Some(setbacks) = sys.equal_setback {
+    if let Some(setbacks) = equal_setback {
         let radii = equal_setback_radius(&n_out, sys.side, setbacks, tr)?;
         let mut tau = Ser::constant(T::of(1.0));
         if !sys.hold && tr.e() >= 1 {
@@ -1345,7 +1277,10 @@ pub fn gn_evaluate_vn<T: GnScalar>(
     }
     let [v0, v1] = v_out;
     let diff = v0.sub(&v1, tr);
-    let [g0, g1, g2] = diff.a;
+    let [g0, g1, g2] = match sys.rule.and_then(StationRule::shared_profile) {
+        Some(p) => p.close_series(&diff.a, x, tr),
+        None => diff.a,
+    };
     v0.sub_into(&sys.leader, tr, &mut su);
     let g3 = su.dot(&sys.tangent, tr);
     Ok(([g0, g1, g2, g3], f_out, v0, n_out))
@@ -1485,9 +1420,10 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
     ///
     /// As [`gn_evaluate_vn`].
     pub fn evaluate(&mut self, x: &[Ser<T>; 4], tr: Trunc) -> Result<GnValuesVN<T>> {
-        // With equal setbacks the two faces' offsets depend on both normals. The
-        // per-face cache below assumes each offset is independent of the other foot.
-        if self.sys.equal_setback.is_some() {
+        // With equal setbacks the two faces' offsets depend on both normals, and on a shared
+        // profile G takes the feet's parameters. The per-face cache below assumes each offset
+        // is independent of the other foot and G their difference.
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1519,7 +1455,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
     ///
     /// As [`gn_evaluate_vn`].
     pub fn evaluate_g(&mut self, x: &[Ser<T>; 4], tr: Trunc) -> Result<&[Ser<T>; 4]> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1550,7 +1486,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
         tr: Trunc,
         need_normal_sigma: bool,
     ) -> Result<()> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1610,7 +1546,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
         x: &[Ser<T>; 4],
         tr: Trunc,
     ) -> Result<([VSer<T>; 2], VSer<T>, [VSer<T>; 2])> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -2037,13 +1973,15 @@ fn offset_taylor_deg0<T: GnScalar>(pf: &Partials<T>, d0: T) -> Result<V3<T>> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<[f64; 2]>,
+    rule: Option<StationRule>,
 ) -> Result<[T; 4]> {
+    let equal_setback = rule.and_then(StationRule::equal_setback);
     let zero = T::of(0.0);
     let one = T::of(1.0);
     let vz = V3 {
@@ -2182,7 +2120,12 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     };
     let g3 =
         ((zero + tl.x * t0.at(0, 0)) + (zero + tl.y * t1.at(0, 0))) + (zero + tl.z * t2.at(0, 0));
-    Ok([v0.x - v1.x, v0.y - v1.y, v0.z - v1.z, g3])
+    let diff = [v0.x - v1.x, v0.y - v1.y, v0.z - v1.z];
+    let [g0, g1, g2] = match rule.and_then(StationRule::shared_profile) {
+        Some(p) => p.close(diff, x),
+        None => diff,
+    };
+    Ok([g0, g1, g2, g3])
 }
 
 /// Evaluates one face's foot, unit normal, and (when `equal_setback` is false) offset point
@@ -2301,13 +2244,16 @@ fn equal_setback_radius_dual<T: GnScalar>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_linearize_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<[f64; 2]>,
+    rule: Option<StationRule>,
 ) -> Result<([T; 4], [[T; 4]; 4])> {
+    let equal_setback = rule.and_then(StationRule::equal_setback);
+    let shared = rule.and_then(StationRule::shared_profile);
     let zero = T::of(0.0);
     let one = T::of(1.0);
     let [p0, p1] = p;
@@ -2364,7 +2310,14 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
         }
         let diff = v0.sub(v1);
         let g3 = v0.sub(leader_d).dot(tangent_d);
-        let [d0, d1, d2] = diff.0;
+        let [d0, d1, d2] = match &shared {
+            Some(p) => {
+                let [a, b, c] = p.close(diff.0.map(|d| d.c0), x);
+                let [a1, b1, c1] = p.close_along(diff.0.map(|d| d.c1), j);
+                [Dual::new(a, a1), Dual::new(b, b1), Dual::new(c, c1)]
+            }
+            None => diff.0,
+        };
         let g = [d0, d1, d2, g3];
         if j == 0 {
             residual = g.map(|gi| gi.c0);
@@ -2382,14 +2335,15 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_jacobian_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<[f64; 2]>,
+    rule: Option<StationRule>,
 ) -> Result<[[T; 4]; 4]> {
-    Ok(gn_linearize_ref(p, leader, tangent, r, side, law, equal_setback)?.1)
+    Ok(gn_linearize_ref(p, x, leader, tangent, r, side, law, rule)?.1)
 }
 
 /// `sm_GnJacobian`: the Jacobian `dG/dx` at x's constant terms and tau = 1: G along
@@ -2405,16 +2359,17 @@ pub fn gn_jacobian<T: GnScalar>(sys: &GnSystem<'_, T>, x: &[Ser<T>; 4]) -> Resul
 /// Each seeded column has the same constant term, G(x) at tau = 1.
 fn gn_linearize<T: GnScalar>(
     sys: &GnSystem<'_, T>,
-    _x: &[Ser<T>; 4],
+    x: &[Ser<T>; 4],
 ) -> Result<([T; 4], [[T; 4]; 4])> {
     gn_linearize_ref(
         sys.p,
+        &x.each_ref().map(|c| c.at(0, 0)),
         &sys.leader,
         &sys.tangent,
         sys.r,
         sys.side,
         sys.law,
-        sys.equal_setback,
+        sys.rule,
     )
 }
 
@@ -2554,8 +2509,8 @@ impl GnStation {
 pub struct StationOptions<'a> {
     /// `pR`.
     pub law: Option<&'a Ser<f64>>,
-    /// Equal setbacks measured at the current station, instead of a leader law.
-    pub equal_setback: Option<[f64; 2]>,
+    /// How the ball closes on the two faces, where not by offsets of fixed lengths.
+    pub rule: Option<StationRule>,
     /// `lTop`.
     pub top: usize,
     /// `pSides`.
@@ -2738,7 +2693,15 @@ fn solve_station_body(
     steps: &mut u32,
 ) -> Result<(GnStation, StationCurves)> {
     let law = opts.law;
-    let equal_setback = opts.equal_setback;
+    let rule = opts.rule;
+    // (the shared profile's equation stands for the heights only where one ball of one
+    // radius closes on both tubes)
+    if rule.and_then(StationRule::shared_profile).is_some() && (r[0] != r[1] || law.is_some()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a station on a shared profile has a ball of one radius",
+        ));
+    }
     let sides = opts.sides.unwrap_or([0, 0, 0, 0]);
     let pin = opts.pin.unwrap_or(seed);
     if tr.s() > MAX_S {
@@ -2785,7 +2748,7 @@ fn solve_station_body(
         *steps += 1;
         let pp = partials_at(&x, 2)?;
         let [p0, p1] = &pp;
-        let (g, jac) = gn_linearize_ref([p0, p1], &l, &t, r, side, law, equal_setback)?;
+        let (g, jac) = gn_linearize_ref([p0, p1], &x, &l, &t, r, side, law, rule)?;
         let mut b = [0.0_f64; 4];
         let mut res = 0.0_f64;
         for (bi, gi) in b.iter_mut().zip(&g) {
@@ -2835,18 +2798,10 @@ fn solve_station_body(
         side,
         hold: false,
         law,
-        equal_setback,
+        rule,
     };
     let mut sx = x.map(Ser::constant);
-    let jac = gn_jacobian_ref(
-        [p0, p1],
-        &sys.leader,
-        &sys.tangent,
-        r,
-        side,
-        law,
-        equal_setback,
-    )?;
+    let jac = gn_jacobian_ref([p0, p1], &x, &sys.leader, &sys.tangent, r, side, law, rule)?;
     // (the coefficients of one total degree do not enter each other's: one evaluation
     // solves them all; G is computed only at that degree and below, and at the powers of
     // eps solved for, bit for bit the whole truncation's there (`Trunc::computing`), and
@@ -3205,6 +3160,7 @@ mod tests {
     use super::super::series::{MAX_E, STORE_E};
     use super::*;
     use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::shared_profile::SharedProfile;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;
     use crate::math::Vec2;
@@ -3820,7 +3776,7 @@ mod tests {
             side: [1.0, -1.0],
             hold,
             law: law.then_some(&law_ser),
-            equal_setback: None,
+            rule: None,
         };
         let near = [
             offset_near_focal(p0, offset_d0(&sys, r[0], 1.0)),
@@ -3879,7 +3835,11 @@ mod tests {
         .unwrap();
         let sx = [u, v, 0.4, 0.7].map(Ser::constant);
         let law = Ser::constant(0.85);
-        for (law, equal_setback) in [(None, None), (Some(&law), None), (None, Some([0.75; 2]))] {
+        for (law, rule) in [
+            (None, None),
+            (Some(&law), None),
+            (None, Some(StationRule::EqualSetback([0.75; 2]))),
+        ] {
             let sys = GnSystem {
                 p: [&curved, &flat],
                 leader: VSer::constant(V3 {
@@ -3896,7 +3856,7 @@ mod tests {
                 side: [-1.0, 1.0],
                 hold: false,
                 law,
-                equal_setback,
+                rule,
             };
             let (point, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let (residual, _) = gn_linearize(&sys, &sx).unwrap();
@@ -4220,7 +4180,7 @@ mod tests {
             side: [side, 1.0],
             hold: true,
             law: None,
-            equal_setback: None,
+            rule: None,
         };
         let half = 1e-6;
         let mut xu = Ser::constant(Ivl::from(u));
@@ -4269,7 +4229,7 @@ mod tests {
             mk: impl Fn(f64) -> T,
             r: [f64; 2],
             law: bool,
-            equal_setback: Option<[f64; 2]>,
+            rule: Option<StationRule>,
         ) {
             let mut seed = 0x517c_c1b7_2722_0a95_u64;
             let mut next = move || {
@@ -4309,19 +4269,20 @@ mod tests {
                 side: [1.0, -1.0],
                 hold: false,
                 law: law.then_some(&law_ser),
-                equal_setback,
+                rule,
             };
             let sx = [0.1, 0.2, 0.3, 0.4].map(|c| Ser::constant(mk(c)));
             // Point evaluation (Trunc(0, 0)): exact match with gn_evaluate.
             let (g_ref, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let g_pt = gn_evaluate_point_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(g_pt, g_ref.each_ref().map(|gi| gi.at(0, 0)));
@@ -4345,12 +4306,13 @@ mod tests {
             }
             let (got_res, got_jac) = gn_linearize_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(got_res, want_res);
@@ -4360,17 +4322,22 @@ mod tests {
             crate::blend::fillet_section::feet_tm::Ft::from_points(&[v, 0.01 * v, -0.004 * v])
         };
         let iv = |v: f64| Ivl::new(v - 1e-4, v + 1e-4);
-        for (r, law, eq) in [
+        let setback = Some(StationRule::EqualSetback([0.4; 2]));
+        let two = Some(StationRule::EqualSetback([0.4, 0.25]));
+        let shared = Some(StationRule::SharedProfile(SharedProfile::sample()));
+        for (r, law, rule) in [
             ([0.5, 0.75], false, None),
             ([8.0, 12.0], false, None),
             ([0.5, 0.75], true, None),
             ([8.0, 12.0], true, None),
-            ([0.5, 0.75], false, Some([0.4; 2])),
-            ([0.5, 0.75], false, Some([0.4, 0.25])),
+            ([0.5, 0.75], false, setback),
+            ([0.5, 0.75], false, two),
+            ([0.5, 0.75], false, shared),
+            ([8.0, 12.0], false, shared),
         ] {
-            check_scalar(|v| v, r, law, eq);
-            check_scalar(iv, r, law, eq);
-            check_scalar(tm, r, law, eq);
+            check_scalar(|v| v, r, law, rule);
+            check_scalar(iv, r, law, rule);
+            check_scalar(tm, r, law, rule);
         }
     }
 
@@ -4429,7 +4396,7 @@ mod tests {
                 side: [1.0, -1.0],
                 hold: false,
                 law: None,
-                equal_setback: None,
+                rule: None,
             };
             let tr = Trunc::new(s, e).unwrap();
             let mut sx = [0.3, -0.2, 0.1, 0.4].map(|c| Ser::constant(mk(c)));

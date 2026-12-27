@@ -451,6 +451,10 @@ impl Modelling for Occt {
         unsupported("a swept volume")
     }
 
+    fn swept_volume_along(&self, _body: &Shape, _path: &[PathSpan]) -> Result<Shape, BackendError> {
+        unsupported("a swept volume along a path")
+    }
+
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Shape, BackendError> {
         // Two sections are a ruled skin on solidcore too (degree 1 across them); through more,
         // its skin's interpolation is its own.

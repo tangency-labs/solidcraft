@@ -6,6 +6,7 @@ use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::MeshGeom;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String], at: Pos2) -> bool {
@@ -17,17 +18,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             }
         }
         "ui.editNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::edit(app, note);
             }
         }
         "ui.hideNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::hide(app, note);
             }
         }
         "ui.deleteNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::delete(app, note);
             }
         }
@@ -71,6 +72,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             crate::dialogs_frame::remove_picked(app);
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
+        "ui.tsplineSplit" => crate::tspline_edit::split(app),
+        "ui.tsplineMerge" => crate::tspline_edit::merge(app),
+        "ui.tsplineFinish" => crate::tspline_edit::finish(app),
+        "ui.tsplineCancel" => crate::tspline_edit::cancel(app),
         "ui.togglePlacementDiameter" => {
             if !crate::dim_view::toggle_radial_placement(app)
                 && let Some(t) = app.tool.as_mut()
@@ -122,6 +127,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
         "ui.editOffsetCurve" => {
             if let Some(link) = p.get("link").and_then(Value::as_str) {
                 crate::dialogs_offset_curve::edit(app, link);
+            }
+        }
+        "ui.editHelix" => {
+            if let Some(link) = p.get("link").and_then(Value::as_str) {
+                crate::dialogs_helix::edit(app, link);
             }
         }
         "ui.editEquationCurve" => {

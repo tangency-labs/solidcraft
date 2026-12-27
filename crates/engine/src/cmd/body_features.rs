@@ -24,7 +24,11 @@ impl Session {
     pub fn body_features(&self) -> BTreeMap<String, Vec<u64>> {
         let order: HashMap<u64, usize> = self.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         // Each body before the feature being looked at: its geometry, its creator and its features.
+        // Kept from one feature to the next and changed only where a body changed: most features
+        // change one body, and copying every body's entry at every feature cost features × bodies
+        // (a quarter of a second at 1,500 features and 743 bodies, #33250).
         let mut before: HashMap<String, (solidcraft_doc::kernel::Body, u64, Vec<u64>)> = HashMap::new();
+        let mut changed: Vec<(String, (solidcraft_doc::kernel::Body, u64, Vec<u64>))> = Vec::new();
         for r in &self.model.results {
             let id = r.id;
             let after = &r.state.bodies;
@@ -32,11 +36,12 @@ impl Session {
             // What the feature consumed: bodies there before and gone after.
             let consumed: Vec<u64> =
                 before.iter().filter(|(name, _)| !names.contains(name.as_str())).flat_map(|(_, (_, _, list))| list.iter().copied()).collect();
-            let mut next: HashMap<String, (solidcraft_doc::kernel::Body, u64, Vec<u64>)> = HashMap::with_capacity(after.len());
+            // Every entry is worked out from the bodies before this feature, then applied.
+            changed.clear();
             for b in after {
                 let list = match before.get(&b.name) {
-                    // Passed through unchanged.
-                    Some((old, creator, list)) if old.same(&b.body) && *creator == b.feature => list.clone(),
+                    // Passed through unchanged: its entry stays as it is.
+                    Some((old, creator, _)) if old.same(&b.body) && *creator == b.feature => continue,
                     // Changed: it keeps what built it so far.
                     Some((_, creator, list)) if *creator == b.feature => touched(list.clone(), &consumed, id, &order),
                     // Made by this feature.
@@ -48,9 +53,12 @@ impl Session {
                         touched(inherited, &consumed, id, &order)
                     }
                 };
-                next.insert(b.name.clone(), (b.body.clone(), b.feature, list));
+                changed.push((b.name.clone(), (b.body.clone(), b.feature, list)));
             }
-            before = next;
+            if before.len() != names.len() || before.keys().any(|n| !names.contains(n.as_str())) {
+                before.retain(|n, _| names.contains(n.as_str()));
+            }
+            before.extend(changed.drain(..));
         }
         // The model as it stands (a sketch shown live keeps its last results).
         self.model
@@ -69,9 +77,22 @@ impl Session {
     /// the feature's own bodies count as created only when new, and a B-rep built again equal to
     /// the one before is unchanged.
     pub(crate) fn body_changes(id: u64, before: &ModelState, after: &ModelState, existing: bool) -> BodyChanges {
+        Self::body_changes_by(id, before, after, existing, existing)
+    }
+
+    /// [`Session::body_changes`] of states that may come from different builds: a B-rep equal to
+    /// the one before is unchanged even when it is another record. `timeline.inspect` reads this,
+    /// since on a reopened design a feature's saved state can hold its own copy of a body an
+    /// earlier feature built again, which is no change of that feature's (#33876).
+    pub(crate) fn body_changes_read(id: u64, before: &ModelState, after: &ModelState) -> BodyChanges {
+        Self::body_changes_by(id, before, after, false, true)
+    }
+
+    /// With `by_content`, a B-rep equal to the one before is unchanged though it is another record.
+    fn body_changes_by(id: u64, before: &ModelState, after: &ModelState, existing: bool, by_content: bool) -> BodyChanges {
         let old: HashMap<&str, &Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let now: HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
-        let differs = |o: &Body, b: &Body| !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b));
+        let differs = |o: &Body, b: &Body| !o.same(b) && !(by_content && !o.is_mesh() && !b.is_mesh() && o.same_content(b));
         BodyChanges {
             created: after
                 .bodies

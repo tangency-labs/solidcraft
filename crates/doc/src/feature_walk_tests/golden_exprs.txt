@@ -74,6 +74,7 @@ form
   inputs:
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
+surface_tspline
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -365,6 +366,12 @@ draft
     Angle = draft_neutral.angle (Angle)
     Offset = draft_neutral.offset (Length)
   expressions: draft.angle, draft_neutral.angle, draft_neutral.offset, 0, 0, 0
+parting_draft
+  inputs:
+    Angle = parting_plane.angle (Angle)
+    Offset = parting_plane.offset (Length)
+    Angle = parting_draft.angle (Angle)
+  expressions: parting_plane.angle, parting_plane.offset, parting_draft.angle, 0, 0, 0
 construction_plane
   inputs:
     Angle = cplane.angle (Angle)
@@ -435,6 +442,12 @@ pipe
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
 cable_body
+solid_sweep
+  inputs:
+    Distance = solid_sweep.distance (Length)
+    Angle = solid_sweep.angle (Angle)
+    Pitch = solid_sweep.pitch (Length)
+  expressions: solid_sweep.distance, solid_sweep.angle, solid_sweep.pitch, solid_sweep.ax, 0, 1, solid_sweep.x, solid_sweep.y, solid_sweep.z
 frame_member
   inputs:
     Height = 40 (Length)
@@ -701,6 +714,8 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+surface_from_net
+edit_face
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)

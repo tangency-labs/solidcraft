@@ -180,6 +180,15 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
             "prefs.origin_axes_across_view_help",
         ),
         ("scale_bar", "view.scale_bar", "measure", "view.scale_bar", json!({"enabled":!state.scale_bar}), state.scale_bar, "view.scale_bar_help"),
+        (
+            "quick_measure",
+            "prefs.graphics_page.quick_measure",
+            "measure",
+            "view.quick_measure",
+            json!({"on":!state.quick_measure}),
+            state.quick_measure,
+            "help.view.quick_measure",
+        ),
         ("browser_tree", "cmd.view_browser", "list", "view.browser", json!({}), state.browser, "help.view.browser"),
         ("timeline", "cmd.view_timeline", "list", "view.timeline", json!({}), state.timeline, "help.view.timeline"),
     ] {

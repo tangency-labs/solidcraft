@@ -1519,13 +1519,15 @@ struct IOut {
 @group(1) @binding(1) var img_s: sampler;
 
 @vertex
-fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
+fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
+    // placed like its scene, as the face is (`placed_by`).
+    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 

@@ -216,7 +216,10 @@ fn spatial_move_axis_arrows_lock_the_other_coordinates_and_obey_snap() {
             h.frames(4);
             let name = ["x", "y", "z"][axis];
             let from = crate::gizmo::handle_point(name, Vec3::ZERO, 0.0).unwrap();
-            let step = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0 / 10.0;
+            let rect_h = h.app.viewport.rect.map(|r| r.height()).unwrap_or(600.0);
+            let viewport_px = f64::from(rect_h.max(1.0)) * f64::from(h.app.viewport.pixels_per_point());
+            let ctx = crate::prefs::grid_draw_context(&h.app.preferences, &h.app.session.doc.units, viewport_px);
+            let step = crate::canvas::snap_step(h.app.cam.half_height(), ctx);
             let end = from + direction * (step * 12.4);
             // Project the known displacement in the orthographic sketch view, then apply
             // it at the published arrow grip. The visible shaft starts away from the pivot.
@@ -1259,6 +1262,32 @@ fn rect(h: &mut crate::scenario::Harness, count: &str, spacing: &str, count2: &s
         *s2 = spacing2.into();
     } else {
         panic!("not the rectangular pattern window: {:?}", d.kind);
+    }
+}
+
+#[test]
+fn offset_free_ends_is_opt_in_for_each_use() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["source"]})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let params = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    for cancel in [true, false] {
+        h.step(&json!({"start": "sketch.offset"})).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: "source".into(), sketch: None }];
+        h.settle();
+        assert!(params(&h).get("free_ends").is_none());
+        h.step(&json!({"click": {"handle": "dialog:ui.offset_free_ends"}})).unwrap();
+        assert_eq!(params(&h)["free_ends"], true);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.offsets.is_empty());
+        } else {
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.offsets[0].free_ends);
+        }
     }
 }
 

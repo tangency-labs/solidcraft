@@ -3733,7 +3733,7 @@
   "settings.msaa_reset": "{setting}: {requested}× nu este acceptat de acest dispozitiv grafic; acum este {reset}× (acceptat: {supported}).",
   "settings.msaa_unsupported": "Neacceptat de acest dispozitiv grafic",
   "settings.reference_geometry_through_bodies": "Afișează geometria de referință prin corpuri",
-  "settings.reference_geometry_through_bodies_help": "Desenează contururile schițelor inactive și planele de referință peste corpurile umbrite",
+  "settings.reference_geometry_through_bodies_help": "Desenează planele, axele și punctele de referință peste corpurile umbrite (schițele afișate sunt desenate mereu deasupra)",
   "settings.reset_intro": "Aceste setări nu funcționează pe acest calculator și ar împiedica pornirea SolidCraft, deci au fost modificate:",
   "settings.reset_title": "Setările au fost modificate",
   "settings.supersampling_note": "Desenează vizualizarea la o rezoluție mai mare și o filtrează în jos: muchii, linii și grilă mai netede pe ecrane sub 4K. Costă timp GPU: aproximativ 2,25× pixeli la 1,5× și 4× la 2×.",

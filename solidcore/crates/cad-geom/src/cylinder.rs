@@ -1,7 +1,7 @@
-//! Points on a cylinder's wall, on `[x, y, z]` points.
+//! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, scaled, sub};
+use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +42,78 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
+/// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
+/// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
+/// when `along` runs along the axis, so every point of the circle is as far along it, or when a
+/// direction has no length, the radius isn't over 0 or a number isn't finite.
+#[must_use]
+pub fn circle_extreme(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    along: [f64; 3],
+) -> Option<[f64; 3]> {
+    let finite = centre.iter().all(|c| c.is_finite()) && radius.is_finite();
+    let (_, axis) = length_and_unit(axis)?;
+    let (_, along) = length_and_unit(along)?;
+    if !(finite && radius > 0.0) {
+        return None;
+    }
+    let square = sub(along, scaled(axis, dot(along, axis)));
+    let way = unit(square)?;
+    Some(add(centre, scaled(way, radius)))
+}
+
+/// The vector from `point` square towards the line through `origin` along unit `axis`.
+#[must_use]
+pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    let v = sub(origin, point);
+    sub(v, scaled(axis, dot(v, axis)))
+}
+
+/// Whether an outward normal at a cylinder wall point faces into its unit axis.
+#[must_use]
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
+    let v = sub(point, origin);
+    let radial = sub(v, scaled(axis, dot(v, axis)));
+    dot(radial, normal) < 0.0
+}
+
+/// The y axis of the frame that, turned by the angle `u` about its normal, gives the unit frame
+/// `x`, `y`: `sin u x + cos u y`. A frame turned from the axes `a`, `b` is
+/// `x = cos u a + sin u b`, `y = -sin u a + cos u b`; turned back with the same `sin u` and
+/// `cos u`, the terms that cancel are the same floating-point products, so a frame turned from
+/// world axes comes back to them exactly across them (`sin u cos u - cos u sin u` is 0), and
+/// within a rounding of unit length along them. A record cylinder built on a plane is framed so
+/// (`solidcore_record::brep::Surface::Cylinder`), turned by the angle its seam starts at.
+#[must_use]
+pub fn y_turned_back(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
+    let (s, c) = crate::det::sin_cos(u);
+    add(scaled(x, s), scaled(y, c))
+}
+
+/// Whether the cylinder built on the unit frame `origin`, `x`, `y` (its axis `x × y`) lies on the
+/// line through `point` along the unit `axis`, and which way its own axis points along that line:
+/// `Some(false)` along `axis`, `Some(true)` against it. `None` when its axis is turned off the
+/// line's (by more than about 4.5e-5 rad), or its origin lies further than `off` from the line.
+#[must_use]
+pub fn frame_on_axis(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    point: [f64; 3],
+    axis: [f64; 3],
+    off: f64,
+) -> Option<bool> {
+    let along = dot(cross(x, y), axis);
+    let o = sub(origin, point);
+    let across = sub(o, scaled(axis, dot(o, axis)));
+    // Not finite: not on it.
+    let on = along.abs() >= 1.0 - 1e-9 && length_squared(across) <= off * off;
+    on.then_some(along < 0.0)
 }
 
 /// How far `p` lies along the unit `axis` from `axis_point`.
@@ -140,8 +212,43 @@ pub fn hull_round_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn a_circles_extreme_is_its_radius_out_along_the_direction_square_to_its_axis() {
+        // A circle of radius 50 round z about (10, 0, 5) reaches x = 60 and x = -40.
+        let centre = [10.0, 0.0, 5.0];
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [1.0, 0.0, 0.0]),
+            Some([60.0, 0.0, 5.0])
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [-3.0, 0.0, 0.0]),
+            Some([-40.0, 0.0, 5.0])
+        );
+        // A direction tilted out of the circle's plane keeps only its part in that plane.
+        let tilted = circle_extreme(centre, [0.0, 0.0, 2.0], 50.0, [0.0, 1.0, 1.0]);
+        let off = tilted.map(|p| length(sub(p, [10.0, 50.0, 5.0])));
+        assert!(off.is_some_and(|d| d < 1e-12), "{tilted:?}");
+        // Along the axis every point is as far; no length, no radius or not finite: none.
+        assert_eq!(circle_extreme(centre, Z, 50.0, Z), None);
+        assert_eq!(circle_extreme(centre, Z, 50.0, [0.0; 3]), None);
+        assert_eq!(
+            circle_extreme(centre, [0.0; 3], 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(circle_extreme(centre, Z, 0.0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            circle_extreme([f64::NAN, 0.0, 0.0], Z, 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
+            None
+        );
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
@@ -163,6 +270,65 @@ mod tests {
         assert_eq!(
             wall_point([1.0, 0.0, 0.0], [0.0; 3], Z, 1.0, 0.0, 0.5),
             Some([1.0, 0.0, 0.05])
+        );
+    }
+
+    #[test]
+    fn a_frame_turned_from_world_axes_turns_back_onto_them_exactly() {
+        let u = 0.6131;
+        let (s, c) = crate::det::sin_cos(u);
+        // the plane's axes `a`, `b`, and the frame turned by `u` from them, as a cylinder's record
+        // frame is built: y comes back with no rounding across it
+        for (a, b) in [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+        ] {
+            let x = add(scaled(a, c), scaled(b, s));
+            let y = add(scaled(a, -s), scaled(b, c));
+            let back = y_turned_back(x, y, u);
+            for (got, want) in back.into_iter().zip(b) {
+                if want == 0.0 {
+                    assert_eq!(got, 0.0, "{a:?} {b:?}: {back:?}");
+                } else {
+                    assert!((got - want).abs() <= f64::EPSILON, "{a:?} {b:?}: {back:?}");
+                }
+            }
+        }
+        // a frame off the world axes turns back within a rounding of its plane's y
+        let (a, b) = ([0.6, 0.8, 0.0], [0.0, 0.0, 1.0]);
+        let back = y_turned_back(
+            add(scaled(a, c), scaled(b, s)),
+            add(scaled(a, -s), scaled(b, c)),
+            u,
+        );
+        assert!(
+            back.into_iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15),
+            "{back:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_on_the_axis_says_which_way_its_own_axis_points() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let point = [2.0, 3.0, -7.0];
+        // on the line through `point` along z: its axis x × y along z, y × x against it
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], x, y, point, Z, 1e-9),
+            Some(false)
+        );
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], y, x, point, Z, 1e-9),
+            Some(true)
+        );
+        // beside the line, or its axis (z × y = -x) square to it
+        assert_eq!(frame_on_axis([2.0, 3.1, 5.0], x, y, point, Z, 1e-9), None);
+        assert_eq!(frame_on_axis([2.0, 3.0, 5.0], Z, y, point, Z, 1e-9), None);
+        // within `off` of the line
+        assert_eq!(
+            frame_on_axis([2.0, 3.0 + 1e-7, 5.0], x, y, point, Z, 1e-6),
+            Some(false)
         );
     }
 

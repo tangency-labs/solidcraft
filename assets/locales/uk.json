@@ -5441,7 +5441,7 @@
   "settings.msaa_unsupported": "Не підтримується цим графічним пристроєм",
   "settings.names_from_file": "Називати вкладки й верхній рядок браузера за файлом проєкту",
   "settings.reference_geometry_through_bodies": "Показувати опорну геометрію крізь тіла",
-  "settings.reference_geometry_through_bodies_help": "Малювати неактивні контури ескізів і базові площини поверх затінених тіл",
+  "settings.reference_geometry_through_bodies_help": "Малювати базові площини, осі й точки поверх затінених тіл (показані ескізи завжди малюються поверх)",
   "settings.reset_intro": "Ці налаштування не працюють на цьому комп'ютері й не давали б SolidCraft запуститися, тому їх змінено:",
   "settings.reset_title": "Налаштування було змінено",
   "settings.snap_points": "Прив'язувати до центрів, середин і кінців під час вибору точки",

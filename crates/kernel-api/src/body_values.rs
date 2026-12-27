@@ -41,6 +41,18 @@ pub struct BodyDistance {
     pub exact: bool,
 }
 
+/// What a search for the deepest penetration of two bodies found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Penetration {
+    /// The witnessed lower bound and the certified upper bound, in millimetres.
+    Bracket([f64; 2]),
+    /// An exact surface definition has no depth enclosure.
+    Undecided,
+    /// The search spent its work allowance before it reached an answer.
+    WorkLimit,
+}
+
 /// Faces or edges of a body, by their index in the body's face or edge order: what one item of a
 /// measurement is on the body's exact B-rep (the kernel's `edges_closest`, `point_closest`).
 #[derive(Clone, Copy, Debug, PartialEq)]

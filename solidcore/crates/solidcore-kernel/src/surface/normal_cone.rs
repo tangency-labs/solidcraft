@@ -106,6 +106,15 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
+//! **A plane across a cylinder.** Every normal of a cylinder about the axis `a` is square
+//! to `a`, so a plane of normal `n` crosses it everywhere at no less than a quarter turn
+//! less the angle between `n` and `a` as lines: one bound for the whole of both surfaces,
+//! with no pieces. Where that bound is within [`FINE`] of a quarter turn (a hole drilled
+//! square to a face, the common case) it is taken as the least angle: the pieces could
+//! prove no more than a quarter turn, nor less than the exact least angle less their own
+//! cones' [`FINE`] (along a curve all round the cylinder, as a drilled hole's, that least
+//! angle is this bound).
+//!
 //! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, offset, blend,
 //! a torus without a hole, a ball patch whose net is not certified on its sphere) have no
 //! cone here, and nothing is proved for their curves, except a linear
@@ -603,6 +612,7 @@ impl Surface {
 /// sweeps (the seam-strip proof only, module docs), any other kind is read in closed form
 /// at each ball.
 enum ConeSource<'s> {
+    Constant(NormalCone),
     Closed(&'s Surface),
     Sweep(Box<Sweep>),
     Nothing,
@@ -623,6 +633,9 @@ impl<'s> ConeSource<'s> {
             }
         }
         match s.kind() {
+            SurfaceKind::Plane(p) => {
+                cone_about(p.position().z_axis(), gamma(8)).map_or(Self::Nothing, Self::Constant)
+            }
             SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) if !sweeps => Self::Nothing,
             SurfaceKind::SurfOfExtrusion(x) => {
                 Sweep::of_extrusion(x).map_or(Self::Nothing, |s| Self::Sweep(Box::new(s)))
@@ -638,6 +651,10 @@ impl<'s> ConeSource<'s> {
     /// [`Surface::normal_cone_in_ball`] of the source.
     fn cone(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
         match self {
+            Self::Constant(cone) => {
+                (radius.is_finite() && radius >= 0.0 && centre.length().is_finite())
+                    .then_some(*cone)
+            }
             Self::Closed(s) => s.normal_cone_in_ball(centre, radius),
             Self::Sweep(sweep) => {
                 if !(radius.is_finite() && radius >= 0.0 && centre.length().is_finite()) {
@@ -751,39 +768,91 @@ pub fn crossing_line_in_ball(
     })
 }
 
+/// Not upstream: a lower bound (radians, rounding included) of the angle between a plane
+/// and a cylinder at every point of both (module docs, "A plane across a cylinder"), where
+/// it is within [`FINE`] of a quarter turn; `None` for any other pair of surfaces, or a
+/// plane leaning further from square to the cylinder's axis.
+fn square_plane_and_cylinder([s1, s2]: [&ConeSource<'_>; 2]) -> Option<f64> {
+    let (n, a) = match (s1, s2) {
+        (ConeSource::Constant(cone), ConeSource::Closed(s))
+        | (ConeSource::Closed(s), ConeSource::Constant(cone)) => match s.kind() {
+            SurfaceKind::Cone(c) if c.tan_semi_angle() == 0.0 => {
+                (cone.axis, c.rev.position.z_axis())
+            }
+            _ => return None,
+        },
+        (ConeSource::Closed(s1), ConeSource::Closed(s2)) => match (s1.kind(), s2.kind()) {
+            (SurfaceKind::Plane(p), SurfaceKind::Cone(c))
+            | (SurfaceKind::Cone(c), SurfaceKind::Plane(p))
+                if c.tan_semi_angle() == 0.0 =>
+            {
+                (p.position().z_axis(), c.rev.position.z_axis())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let lean = line_angle(n, a);
+    if !lean.is_finite() {
+        return None;
+    }
+    let theta = 0.5 * std::f64::consts::PI - (lean * (1.0 + gamma(8)) + gamma(8));
+    (theta >= 0.5 * std::f64::consts::PI - FINE).then_some(theta)
+}
+
 /// A lower bound of the sine of the angle between `s1` and `s2` wherever both have a
 /// point within `rho` of `curve` over `interval` (module docs); `None` where a piece no
 /// larger than `rho` proves no angle, or the pieces run out.
 fn least_crossing_sine(
+    k: &Kernel,
+    prep: &mut crate::curve::proximity::PieceBallPrep<'_>,
+    surfaces: [&ConeSource<'_>; 2],
+    rho: f64,
+) -> Result<Option<f64>> {
+    if let Some(theta) = square_plane_and_cylinder(surfaces) {
+        return Ok(Some(det::sin(theta) * (1.0 - gamma(4))));
+    }
+    pieces_least_crossing_sine_prep(k, prep, surfaces, rho)
+}
+
+/// [`least_crossing_sine`] read from the curve's pieces alone.
+#[cfg(test)]
+fn pieces_least_crossing_sine(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     surfaces: [&ConeSource<'_>; 2],
     rho: f64,
 ) -> Result<Option<f64>> {
-    let Some(cuts) = curve.hull_breaks(interval.min(), interval.max())? else {
+    let Some(mut prep) =
+        crate::curve::proximity::PieceBallPrep::of(curve, interval.min(), interval.max())?
+    else {
         return Ok(None);
     };
-    let mut stack: Vec<(f64, f64)> = cuts
-        .windows(2)
-        .filter_map(|w| match *w {
-            [x, y] if x < y => Some((x, y)),
-            _ => None,
-        })
-        .collect();
+    pieces_least_crossing_sine_prep(k, &mut prep, surfaces, rho)
+}
+
+/// [`least_crossing_sine`] read from precomputed [`crate::curve::proximity::PieceBallPrep`].
+fn pieces_least_crossing_sine_prep(
+    k: &Kernel,
+    prep: &mut crate::curve::proximity::PieceBallPrep<'_>,
+    surfaces: [&ConeSource<'_>; 2],
+    rho: f64,
+) -> Result<Option<f64>> {
+    let mut stack = prep.initial_pieces();
     if stack.is_empty() {
         return Ok(None);
     }
     let [s1, s2] = surfaces;
     let mut least = f64::INFINITY;
     let mut tried = 0_usize;
-    while let Some((x, y)) = stack.pop() {
+    while let Some((x, y, span_idx)) = stack.pop() {
         k.check_cancelled(OP)?;
         tried += 1;
         if tried > MAX_PIECES {
             return Ok(None);
         }
-        let Some((centre, piece)) = curve.piece_ball(x, y)? else {
+        let Some((centre, piece)) = prep.piece_ball(span_idx, x, y)? else {
             return Ok(None);
         };
         let ball = (piece + rho) * (1.0 + gamma(2));
@@ -795,8 +864,8 @@ fn least_crossing_sine(
                 least = least.min(det::sin(theta) * (1.0 - gamma(4)));
             }
             _ if halves => {
-                stack.push((mid, y));
-                stack.push((x, mid));
+                stack.push((mid, y, span_idx));
+                stack.push((x, mid, span_idx));
             }
             _ => return Ok(None),
         }
@@ -901,9 +970,11 @@ fn reach_of(
     if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
         return Ok(None);
     }
+    let Some(mut prep) = crate::curve::proximity::PieceBallPrep::of(curve, a, b)? else {
+        return Ok(None);
+    };
     for _ in 0..REACH_WINDOWS {
-        let Some(sine) = least_crossing_sine(k, curve, interval, [&sources[0], &sources[1]], rho)?
-        else {
+        let Some(sine) = least_crossing_sine(k, &mut prep, [&sources[0], &sources[1]], rho)? else {
             return Ok(None);
         };
         let reach = tolerance / sine * (1.0 + gamma(4));
@@ -1415,6 +1486,86 @@ mod tests {
         assert!(intersection_reach(&k, &c, &ivl, &plane, &sphere, 0.0)
             .unwrap()
             .is_none());
+    }
+
+    /// A plane square to a cylinder's axis (a drilled hole's floor or rim) crosses it at a
+    /// quarter turn everywhere: the hole's circle has the tolerance itself as its reach,
+    /// within rounding, read with no pieces, and no wider than the pieces prove it. A plane
+    /// leaning 30 degrees from square is read from the pieces as before: its ellipse round
+    /// the cylinder meets it at 60 degrees at the least, so the reach is the tolerance over
+    /// sin 60, enclosed from above.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the closed form's angle
+    fn a_plane_square_to_a_cylinder_has_the_tolerance_as_its_reach_with_no_pieces() {
+        let mut k = Kernel::default();
+        let r = 2.0;
+        let cylinder = of_kind(
+            &api::create_cylinder(&mut k, Point3::ZERO, r, 5.0).unwrap(),
+            |s| matches!(s, SurfaceKind::Cone(_)),
+        );
+        let block = api::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let plane = surfaces(&block)
+            .into_iter()
+            .find(|s| match s.kind() {
+                SurfaceKind::Plane(p) => p.position().z_axis().z.abs() > 0.5,
+                _ => false,
+            })
+            .expect("the block has a face across z");
+        let tol = 1e-5;
+        let c = circle(&k, Point3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y, r);
+        let ivl = c.natural_interval();
+        let sources = [
+            ConeSource::of(&plane, false),
+            ConeSource::of(&cylinder, false),
+        ];
+        let theta = square_plane_and_cylinder([&sources[0], &sources[1]]).expect("square");
+        assert!(theta <= 0.5 * std::f64::consts::PI && theta > 0.5 * std::f64::consts::PI - 1e-12);
+        let reach = intersection_reach(&k, &c, &ivl, &plane, &cylinder, tol)
+            .unwrap()
+            .expect("a square crossing has a reach");
+        assert!(reach >= tol && reach <= tol * (1.0 + 1e-12), "{reach}");
+        let pieces =
+            pieces_least_crossing_sine(&k, &c, &ivl, [&sources[0], &sources[1]], 4.0 * tol)
+                .unwrap()
+                .expect("the pieces prove a crossing");
+        assert!(
+            pieces <= det::sin(theta),
+            "{pieces} against {}",
+            det::sin(theta)
+        );
+        // a plane leaning 30 degrees about x: its normal (0, -sin 30, cos 30)
+        let lean = 30.0_f64.to_radians();
+        let leaning = Surface::from(crate::surface::plane::Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, lean.cos(), lean.sin()),
+            crate::math::Vec2::new(1.0, 1.0),
+            &crate::geom::extent2d::Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let ls = ConeSource::of(&leaning, false);
+        assert!(square_plane_and_cylinder([&ls, &sources[1]]).is_none());
+        let ellipse = Curve::from(
+            Ellipse::new(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, lean.cos(), lean.sin()),
+                Extent1d::from_min_max(0.0, 360.0),
+                r,
+                r / lean.cos(),
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let ivl = ellipse.natural_interval();
+        let reach = intersection_reach(&k, &ellipse, &ivl, &leaning, &cylinder, tol)
+            .unwrap()
+            .expect("a leaning crossing has a reach");
+        let exact = tol / (0.5 * std::f64::consts::PI - lean).sin();
+        assert!(
+            reach >= exact && reach <= 1.05 * exact,
+            "{reach} against {exact}"
+        );
     }
 
     /// #19680: the parabola `y = x^2`, `x` in `[-1, 1]` (a quadratic Bezier), extruded

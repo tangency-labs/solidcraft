@@ -1,0 +1,1 @@
+split: an intersection trace that crosses a C0 knot line runs on past it, also where a curve found before covers the next step (#36578)

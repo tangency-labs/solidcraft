@@ -316,7 +316,7 @@ fn leave_unread(value: &mut Value) {
     }
 }
 
-/// Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new
+/// Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new
 /// component named after the file and placed in the active component. An assembly's products
 /// become nested components held as one rigid group until `component.unlock`, and a part the file
 /// places more than once becomes one component with an occurrence per placement; with `flatten` every
@@ -350,7 +350,7 @@ impl JsonSchema for InsertStepParams {
     }
 }
 
-const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
+const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
 
 /// `path` is required, as the handler has it (not blank, fewer than 4096 bytes; `maxLength`
 /// counts characters, so 4095 is as close as the schema gets). `tolerance` has its shape only

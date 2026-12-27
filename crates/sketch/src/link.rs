@@ -45,6 +45,66 @@ impl SurfaceDirection {
     }
 }
 
+/// What a [`LinkSource::Helix`] is given besides where it starts and ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixInput {
+    /// The turns: the helix runs the face's height (or to its end point), the pitch follows.
+    #[default]
+    Turns,
+    /// The pitch: the helix runs the face's height (or to its end point), the turns follow.
+    Pitch,
+    /// Both: the height is the turns times the pitch; the helix ends at an angle.
+    TurnsAndPitch,
+}
+
+/// Where a [`LinkSource::Helix`] starts or ends: at an angle about the face's axis (degrees), or
+/// at a point (in the frame of the link's `at`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixEnd {
+    Angle(f64),
+    Point(Vec3),
+}
+
+impl Default for HelixEnd {
+    fn default() -> Self {
+        HelixEnd::Angle(0.0)
+    }
+}
+
+/// Which way a [`LinkSource::Helix`] winds, seen from its start looking along the face's axis
+/// toward its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixDirection {
+    /// Clockwise: a right-hand helix.
+    #[default]
+    Clockwise,
+    /// Counter-clockwise: a left-hand helix.
+    Counterclockwise,
+}
+
+/// What a [`LinkSource::Helix`] asks of its helix. `turns` is read with [`HelixInput::Turns`]
+/// and [`HelixInput::TurnsAndPitch`], `pitch` (mm per turn) with [`HelixInput::Pitch`] and
+/// [`HelixInput::TurnsAndPitch`]. The turns are a target: the helix makes the nearest number of
+/// turns that ends at its end angle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HelixSpec {
+    #[serde(default)]
+    pub input: HelixInput,
+    #[serde(default)]
+    pub turns: f64,
+    #[serde(default)]
+    pub pitch: f64,
+    #[serde(default)]
+    pub start: HelixEnd,
+    #[serde(default)]
+    pub end: HelixEnd,
+    #[serde(default)]
+    pub direction: HelixDirection,
+}
+
 /// How the geometry was brought in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +164,9 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994).
+    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
+    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
+    /// or before, whose line across a whole cylinder is a closed ring and stays one).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -112,12 +174,17 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
+    /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
+    /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
+    Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
     /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
     /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
@@ -145,6 +212,9 @@ pub enum LinkSource {
         angle: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font: Option<String>,
+        /// Custom text colour in RGB (none: use the current theme colour).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
@@ -237,6 +307,7 @@ impl LinkSource {
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
+            LinkSource::Helix { body, .. } => of_body("helix", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
@@ -251,6 +322,7 @@ impl LinkSource {
             | LinkSource::Vertex { body, .. }
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
+            | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
             LinkSource::Intersection { a, b } => {
@@ -1667,6 +1739,41 @@ impl Sketch {
         self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
 
+    /// The links whose curves already show the curves of `geom`, laid out as a new link of `kind`
+    /// would be, each once in the order first met: the references a Project or Intersect refused
+    /// as already in the sketch names, so the user finds the outline there (#34593). Curves match
+    /// as in [`Sketch::link_geometry_present`]; points on their own name no link.
+    pub fn links_showing(&self, geom: &[LinkGeom], kind: LinkKind) -> Vec<String> {
+        let Ok(lay) = layout(geom, kind) else { return Vec::new() };
+        let mut out: Vec<String> = Vec::new();
+        for c in &lay.curves {
+            if let Some(link) = self.linked_curve_on(&lay, c).and_then(|i| self.curves.get(i)).and_then(|k| k.link.clone())
+                && !out.contains(&link)
+            {
+                out.push(link);
+            }
+        }
+        out
+    }
+
+    /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
+    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
+        let at = |i: usize| self.points.get(i).map(|p| p.pos);
+        let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        self.curves.iter().position(|k| {
+            k.link.is_some()
+                && match (c, &k.kind) {
+                    (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
+                        (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))
+                    }
+                    (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
+                    (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
+                    _ => false,
+                }
+        })
+    }
+
     /// `kind` lays `geom` out as a new link of that kind would be (see [`layout`]). With
     /// `source` (Intersect), points on their own count, and only those of links that read the
     /// same reference as `source` (see [`same_reference`]).
@@ -1680,17 +1787,8 @@ impl Sketch {
         if !points && (lay.curves.is_empty() || !lay.lone.is_empty()) {
             return false;
         }
-        let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
-        let curve_present = |c: &LCurve| {
-            self.curves.iter().filter(|k| k.link.is_some()).any(|k| match (c, &k.kind) {
-                (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p))),
-                (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
-                (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
-                _ => false,
-            })
-        };
-        if !lay.curves.iter().all(curve_present) {
+        if !lay.curves.iter().all(|c| self.linked_curve_on(&lay, c).is_some()) {
             return false;
         }
         // Only a linked point on its own counts: the end or centre of a linked curve (the border

@@ -363,11 +363,11 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 .values()
                 .flatten()
                 .find_map(|delta| match &delta.image {
-                    egui::ImageData::Color(image) if image.size == [side, side] => Some(image),
+                    egui::ImageData::Color(image) if image.resolution() == [side, side] => Some(image),
                     _ => None,
                 })
                 .expect("the surface must upload its icon texture");
-            let colours: std::collections::HashSet<_> = image.pixels.iter().filter(|pixel| pixel.a() == 255).copied().collect();
+            let colours: std::collections::HashSet<_> = image.pixels().iter().filter(|pixel| pixel.a() == 255).copied().collect();
             assert!(colours.len() >= 2, "{surface}/{icon}/{kind}/{tab}, dark={dark}: opaque artwork is a silhouette");
             let resolved = crate::icon_svg::resolve(icon);
             assert!(!resolved.placeholder, "{icon} needs a master");
@@ -381,7 +381,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             .unwrap();
             if icon == "delete" {
                 assert!(colours.len() >= 3, "{surface}, dark={dark}: preserve the lid, faces and outline colours");
-                let dominant = colours.iter().max_by_key(|colour| image.pixels.iter().filter(|pixel| *pixel == *colour).count()).unwrap();
+                let dominant = colours.iter().max_by_key(|colour| image.pixels().iter().filter(|pixel| *pixel == *colour).count()).unwrap();
                 assert!(
                     dominant.r() > dominant.g() && dominant.r() > dominant.b(),
                     "{surface}, dark={dark}: dominant bin colour must be red, got {dominant:?}"
@@ -396,7 +396,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 let dominant = ["active-1", "active-2", "active-3"]
                     .map(|role| {
                         let colour = crate::icon_svg::role_colour(role, look);
-                        (image.pixels.iter().filter(|pixel| **pixel == colour).count(), colour)
+                        (image.pixels().iter().filter(|pixel| **pixel == colour).count(), colour)
                     })
                     .into_iter()
                     .max_by_key(|(count, _)| *count)

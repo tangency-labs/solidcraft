@@ -2143,7 +2143,7 @@ fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
 
 #[test]
 fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
-    for hook in 0..3 {
+    for hook in 0..2 {
         for end in [false, true] {
             let (mut h, _) = two_lines();
             let at = egui::pos2(100.0, 100.0);
@@ -2159,7 +2159,6 @@ fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
             }
             match hook {
                 0 => h.app.raw_input_hook_with_input(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
-                1 => h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
                 _ => h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, crate::pencil::PlatformTaps { lost: true, ..Default::default() }),
             }
             assert!(h.app.viewport.select_other.chip_touch.is_none(), "lost-frame Start must not keep the chip reserved");
@@ -2174,4 +2173,108 @@ fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
             assert!(crate::selection_mode::picks(&h.app).whole(), "the next contact can choose a filter");
         }
     }
+}
+
+/// A pen hold driven through the platform's pen events, as the web app sends them: pressed at
+/// `from`, held still past the hold, moved to `to` and lifted there. Returns whether a selection
+/// box showed and whether the pen wheel was open before the lift.
+fn pen_hold_then_move(h: &mut Harness, from: egui::Pos2, to: egui::Pos2) -> (bool, bool) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let pen = |phase, pos, buttons| {
+        let mut frame = PointerFrame::default();
+        frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0) });
+        frame
+    };
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(from), button(from, true)], pen(Phase::Down, from, 1));
+    for _ in 0..45 {
+        h.frame_with_input(vec![], PointerFrame::default());
+    }
+    let (mut boxed, mut wheel) = (false, false);
+    for k in 1..=8 {
+        let at = from + (to - from) * (k as f32 / 8.0);
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], pen(Phase::Move, at, 1));
+        boxed |= h.app.viewport.boxsel.is_some();
+        wheel |= crate::pen_wheel::is_open(&h.app);
+    }
+    h.frame_with_input(vec![button(to, false), egui::Event::PointerGone], pen(Phase::Up, to, 0));
+    h.frames(2);
+    (boxed, wheel)
+}
+
+/// With a job for the pen's Hold, a tip held still and moved on does the job (here Right-click,
+/// which opens the pen wheel where the tip was held) instead of drawing a selection box.
+#[test]
+fn a_pen_hold_job_takes_a_held_then_moved_tip_instead_of_the_box() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, _) = around_both_lines(&mut h);
+    // Short of a wedge, so the wheel stays open for a tap after the lift.
+    let to = from + egui::vec2(20.0, 0.0);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, to);
+    assert!(!boxed, "no selection box");
+    assert!(wheel, "the pen wheel opened while the tip was down");
+    assert!(crate::pen_wheel::is_open(&h.app), "let go near the centre, the wheel waits for a tap");
+    assert_eq!(h.app.viewport.context_menu, Some(from), "it opened where the tip was held");
+    assert!(!crate::select_other::is_open(&h.app));
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// The Hold job leaves a tip held still and lifted still alone: that is Select Other's.
+#[test]
+fn a_pen_hold_job_keeps_hold_still_and_lift_as_select_other() {
+    let (mut h, at_a, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let at = pos(&at_a);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, at, at);
+    assert!(!boxed && !wheel);
+    assert!(crate::select_other::is_open(&h.app), "the still lift opened Select Other");
+}
+
+/// Without a Hold job the tip held still and moved on still draws its selection box.
+#[test]
+fn without_a_pen_hold_job_a_held_then_moved_tip_box_selects() {
+    let (mut h, _, _) = two_lines_apart();
+    let (from, to) = around_both_lines(&mut h);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, to);
+    assert!(boxed && !wheel);
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+}
+
+/// With the pen wheel off, the Hold's Right-click still opens the view's menu, though the tip has
+/// moved on since the press.
+#[test]
+fn a_pen_hold_right_click_opens_the_menu_with_the_pen_wheel_off() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_wheel = false;
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, _) = around_both_lines(&mut h);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, from + egui::vec2(60.0, 0.0));
+    assert!(!boxed && !wheel);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu opened under the tip");
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()));
+}
+
+/// A tip that moves on and lifts in the same frame never hands the hold over: the right button is
+/// not left down with no lift to come.
+#[test]
+fn a_pen_hold_that_moves_and_lifts_in_one_frame_leaves_no_button_down() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, to) = around_both_lines(&mut h);
+    let mut down = PointerFrame::default();
+    down.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Down, from, 0.0) });
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(from), button(from, true)], down);
+    for _ in 0..45 {
+        h.frame_with_input(vec![], PointerFrame::default());
+    }
+    let mut lift = PointerFrame::default();
+    lift.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Move, to, 0.0) });
+    lift.push(PointerEvent { buttons: 0, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Up, to, 0.0) });
+    h.frame_with_input(vec![egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone], lift);
+    h.frames(3);
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()), "no right button left down");
+    assert!(!crate::pen_wheel::is_open(&h.app));
 }

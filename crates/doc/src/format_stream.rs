@@ -20,7 +20,11 @@ use crate::format::MAX_REAL;
 use crate::json_budget::{
     BorrowedKey, MAX_SMALL_VALUE_BYTES, MAX_VALUE_MEMORY_BYTES, NumberDepthSeed, check_numbers_str, from_str_bounded, from_str_bounded_typed,
 };
+use crate::profile_refs::{MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
 use crate::{DocError, Result};
+
+/// Upper bound on arrays and objects visited looking for face anchors.
+const MAX_ANCHOR_VISITS: usize = 2_000_000;
 
 /// Keys the face-anchor walk does not enter (bulk geometry and payloads that hold no anchors).
 fn skips_anchors(key: &str) -> bool {
@@ -156,7 +160,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -174,7 +178,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -769,7 +773,7 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         while seq
@@ -782,6 +786,27 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
         {}
         Ok(())
     }
+}
+
+// An import's inline geometry must fit even when only the feature itself can still be
+// visited by the face anchor walk (#33022). Keep the fixture small by starting near the limit.
+#[test]
+fn import_records_do_not_spend_the_face_anchor_budget() {
+    let check = |feature: &str| {
+        let mut error = None;
+        let mut visited = MAX_ANCHOR_VISITS - 1;
+        let result = FeatureItemSeed { error: &mut error, total_offset_roles: &mut 0, anchor_visited: &mut visited }
+            .deserialize(&mut serde_json::Deserializer::from_str(feature));
+        result.map_err(|_| error.unwrap().to_string())
+    };
+    check(r#"{"type":"import","records":{"bodies":[{"name":"Part","mesh":{"positions":[[0,0,0]],"triangles":[]}}]}}"#).unwrap();
+    let extra = check(r#"{"type":"import","records":{},"plane":{"type":"face"}}"#).unwrap_err();
+    assert!(extra.contains("face anchor structure exceeds work limits"), "{extra}");
+    let large = check(r#"{"records":{"bodies":[{"placement":[[1e12]]}]},"type":"import"}"#).unwrap_err();
+    assert!(large.contains("out of range"), "{large}");
+    let deep = format!(r#"{{"type":"import","records":{}0{}}}"#, "[".repeat(65), "]".repeat(65));
+    let nested = check(&deep).unwrap_err();
+    assert!(nested.contains("nested too deeply"), "{nested}");
 }
 
 struct FeatureItemSeed<'a> {
@@ -831,7 +856,7 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         let mut feature_type: Option<String> = None;
@@ -887,7 +912,9 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
                 "sketch" => {
                     sketch = Some(map.next_value_seed(SketchSeed { error: self.error })?);
                 }
-                "step" | "meshes" => {
+                // JSON embeds the import records that a native design keeps in a blob.
+                // They hold geometry, never design face anchors (#33022).
+                "step" | "meshes" | "records" => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 3, error: self.error })?;
                 }
                 _ => {
@@ -2998,7 +3025,7 @@ fn validate_link_ids_str(s: &str) -> Result<()> {
     validate_offset_associations_str(s)
 }
 
-fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
+fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<String>> {
     struct EntrySeed;
     impl<'de> DeserializeSeed<'de> for EntrySeed {
         type Value = String;
@@ -3043,7 +3070,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
             let mut seen = BTreeSet::new();
             while let Some(curve) = seq.next_element_seed(EntrySeed)? {
-                if seen.len() >= 512 || !seen.insert(curve) {
+                if seen.len() >= MAX_SIDED_LOOP_CURVES || !seen.insert(curve) {
                     return Err(de::Error::custom("too many or duplicate sided curves"));
                 }
             }
@@ -3054,7 +3081,9 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         }
     }
     let mut de = serde_json::Deserializer::from_str(s);
-    de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())
+    let seen = de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
+    *remaining = remaining.checked_sub(seen.len()).ok_or_else(invalid_offset_ref)?;
+    Ok(seen)
 }
 
 fn validate_sided_loops_str(s: &str) -> Result<()> {
@@ -3066,12 +3095,13 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             let mut count = 0usize;
+            let mut remaining = MAX_SIDED_CURVES;
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 count = count.saturating_add(1);
-                if count > 128 {
+                if count > MAX_SIDED_PROFILES {
                     return Err(de::Error::custom("too many sided loops"));
                 }
-                parse_sided_loop_curves(raw.get()).map_err(|_| de::Error::custom("invalid sided loop"))?;
+                parse_sided_loop_curves(raw.get(), &mut remaining).map_err(|_| de::Error::custom("invalid sided loop"))?;
             }
             if count == 0 {
                 return Err(de::Error::custom("empty sided loops"));
@@ -3143,16 +3173,17 @@ fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
         let mut de = serde_json::Deserializer::from_str(s);
         de.deserialize_seq(NamesVisitor(named)).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
     }
-    let loops = parse_raw_list(loops_s, 128)?;
-    let sides = parse_raw_list(sides_s, 128)?;
+    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+    let sides = parse_raw_list(sides_s, MAX_SIDED_PROFILES)?;
     if sides.len() != loops.len() {
         return Err(invalid_offset_ref());
     }
+    let mut remaining = MAX_SIDED_CURVES;
     for (curves_raw, loop_sides_raw) in loops.iter().zip(&sides) {
         if is_empty_array(loop_sides_raw.get()) {
             continue;
         }
-        let named = parse_sided_loop_curves(loop_sides_raw.get())?;
+        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining)?;
         check_curve_names_match(curves_raw.get(), &named)?;
     }
     Ok(())
@@ -3890,6 +3921,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -3929,6 +3962,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -3936,6 +3970,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
@@ -3976,6 +4011,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -3985,6 +4022,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         least_face_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
+        #[serde(default)]
+        closed_surface_models: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4023,6 +4062,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4030,6 +4070,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
@@ -4077,6 +4118,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         shell_piece_order: bool,
@@ -4116,6 +4159,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -4123,6 +4167,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 made_component: w.made_component,
                 link_faces: w.link_faces,

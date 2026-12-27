@@ -1,0 +1,1 @@
+offset: a Delete Face heal that rounds the edges again refuses a round turned inside out, as a fillet does (#33882)

@@ -117,6 +117,62 @@ pub fn sphere_span_image(surface: &Surface, uv: [Vec3; 4], xyz: [Vec3; 4], tol: 
     certify(surface, bezier(uv), bezier(xyz), tol)
 }
 
+/// Not upstream: [`sphere_span_image`] kept in the surface's sphere span memo
+/// (`SphereSpanMemo`) by its inputs' bits, where the kernel memoises
+/// ([`Kernel::memoize_curve_caches`]): the same span asked again is answered from the memo,
+/// with what certifying it again gives. A surface other than a sphere is not kept.
+#[must_use]
+pub fn sphere_span_image_kept(
+    k: &Kernel,
+    surface: &Surface,
+    uv: [Vec3; 4],
+    xyz: [Vec3; 4],
+    tol: f64,
+) -> SpanImage {
+    if !k.memoize_curve_caches || !matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+        return sphere_span_image(surface, uv, xyz, tol);
+    }
+    let mut key = [0_u64; 25];
+    for (slot, x) in key.iter_mut().zip(
+        uv.iter()
+            .chain(xyz.iter())
+            .flat_map(|v| [v.x, v.y, v.z])
+            .chain([tol]),
+    ) {
+        *slot = x.to_bits();
+    }
+    let memo = surface.continuity_memo().sphere_spans();
+    if let Some(image) = memo.get(&key).and_then(decode) {
+        return image;
+    }
+    let image = sphere_span_image(surface, uv, xyz, tol);
+    memo.put(key, encode(image));
+    image
+}
+
+/// `image` as the surface's memo keeps it: a tag and the bound's bits.
+fn encode(image: SpanImage) -> [u64; 2] {
+    match image {
+        SpanImage::NotASphere => [0, 0],
+        SpanImage::Certified(bound) => [1, bound.to_bits()],
+        SpanImage::NotCertified(Refusal::Off) => [2, 0],
+        SpanImage::NotCertified(Refusal::Depth) => [3, 0],
+        SpanImage::NotCertified(Refusal::Enclosure) => [4, 0],
+    }
+}
+
+/// The image [`encode`] gave `value`; `None` for a value it never gives.
+fn decode(value: [u64; 2]) -> Option<SpanImage> {
+    match value {
+        [0, _] => Some(SpanImage::NotASphere),
+        [1, bits] => Some(SpanImage::Certified(f64::from_bits(bits))),
+        [2, _] => Some(SpanImage::NotCertified(Refusal::Off)),
+        [3, _] => Some(SpanImage::NotCertified(Refusal::Depth)),
+        [4, _] => Some(SpanImage::NotCertified(Refusal::Enclosure)),
+        _ => None,
+    }
+}
+
 /// Not upstream (#16669): [`sphere_span_image`] for spans given as cubic Bezier control
 /// points (`uv` and `xyz`, the parameter in `[0, 1]`), as a curve's control polygon holds
 /// them after knot insertion.
@@ -1249,6 +1305,43 @@ mod tests {
             let seen = sound(k, &s, uv, xyz, 1e-2);
             assert!(seen < 1e-2 / 4.0, "{a:?} {b:?}: sampled {seen}");
         }
+    }
+
+    /// A span asked again is answered from the surface's memo with what certifying it again
+    /// gives, certified or not; an exact copy shares the memo, a clone starts empty; a kernel
+    /// that does not memoise keeps nothing; a plane is not kept.
+    #[test]
+    fn a_kept_span_certificate_is_the_fresh_one() {
+        let on = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let s = ball(&on);
+        let (uv, xyz) = spans(&on, &s, Point2::new(0.05, 0.3), Point2::new(0.1, 0.4));
+        for tol in [1e-2, 1e-9] {
+            let fresh = sphere_span_image(&s, uv, xyz, tol);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+            assert_eq!(sphere_span_image_kept(&on, &s, uv, xyz, tol), fresh);
+        }
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-2),
+            SpanImage::Certified(_)
+        ));
+        assert!(matches!(
+            sphere_span_image(&s, uv, xyz, 1e-9),
+            SpanImage::NotCertified(_)
+        ));
+        assert_eq!(s.continuity_memo().sphere_spans().len(), 2);
+        let copy = s.clone_for_evaluation().unwrap();
+        assert_eq!(copy.continuity_memo().sphere_spans().len(), 2);
+        assert_eq!(s.clone().continuity_memo().sphere_spans().len(), 0);
+        let t = ball(&off);
+        let _ = sphere_span_image_kept(&off, &t, uv, xyz, 1e-2);
+        assert_eq!(t.continuity_memo().sphere_spans().len(), 0);
     }
 
     /// A span whose UV Hermite crosses the seam u = 0, so the evaluator clamps part of it to

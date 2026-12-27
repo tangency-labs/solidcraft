@@ -97,6 +97,30 @@ pub fn across_to(from: &Plane, to: &Plane) -> Option<[f64; 3]> {
     (l > ALONG && l.is_finite()).then(|| d.map(|v| v / l))
 }
 
+/// Whether `p` lies on `plane` within `tol` and, with `along`, the line through it running that way
+/// stays in the plane (within [`ALONG`]): a pick on any part where one of the joint's faces lies.
+pub fn on_plane(plane: &Plane, p: [f64; 3], along: Option<[f64; 3]>, tol: f64) -> bool {
+    let Some(n) = normal(plane) else { return false };
+    let d = dot(sub(p, plane[0]), n);
+    let flat = along.is_none_or(|a| {
+        let l = length(a);
+        l > 0.0 && l.is_finite() && (dot(n, a) / l).abs() <= ALONG
+    });
+    d.is_finite() && d.abs() <= tol && flat
+}
+
+/// Where the line through `from` running `along` meets `plane`; `None` for a line along it.
+pub fn line_meets_plane(from: [f64; 3], along: [f64; 3], plane: &Plane) -> Option<[f64; 3]> {
+    let n = normal(plane)?;
+    let k = dot(n, along);
+    if !k.is_finite() || k.abs() <= ALONG * length(along) {
+        return None;
+    }
+    let t = dot(sub(plane[0], from), n) / k;
+    let q = [from[0] + along[0] * t, from[1] + along[1] * t, from[2] + along[2] * t];
+    q.iter().all(|v| v.is_finite()).then_some(q)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +176,16 @@ mod tests {
         assert_eq!(across_to(&WEB, &TOP), Some([0.0, 0.0, -1.0]));
         assert_eq!(across_to(&TOP, &WEB), Some([-1.0, 0.0, 0.0]));
         assert_eq!(across_to(&TOP, &TOP), None);
+    }
+
+    #[test]
+    fn a_pick_on_a_joint_face_s_plane_counts_wherever_it_lies() {
+        // a step's foot edge on the plate's top, far past the web's own faces; a point above it
+        assert!(on_plane(&TOP, [300.0, -50.0, 8.0], Some([1.0, 0.0, 0.0]), 1e-9));
+        assert!(!on_plane(&TOP, [300.0, -50.0, 8.0], Some([0.0, 0.1, 1.0]), 1e-9));
+        assert!(!on_plane(&TOP, [300.0, -50.0, 9.0], None, 1e-9));
+        // straight down the step's face onto the plate
+        assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [0.0, 0.0, -1.0], &TOP), Some([10.0, 3.0, 8.0]));
+        assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [1.0, 0.0, 0.0], &TOP), None);
     }
 }

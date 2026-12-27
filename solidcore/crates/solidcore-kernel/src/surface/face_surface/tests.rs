@@ -291,6 +291,75 @@ fn a_small_cylinder_far_from_the_origin_is_proved_on_its_form() {
     ));
 }
 
+/// A cylinder of radius 0.1 about 1e4 from the origin, the label a STEP file gives a small
+/// cylinder primitive, passes the kernel's check on its form (#35560). The cylinder the kernel
+/// recognises in the form has its polar circle's knots made from arc lengths of points 1e4 out,
+/// 7e-12 off the form's quarters at most here, and the converter measures each quarter's span
+/// from two such points, 90 +- 1.2e-9 degrees under a weight of exactly cos 45 degrees: a span
+/// it then does not flag exact, which kept the drifted knots, past `SmSurfOfRevolution` Test #7's
+/// tolerance (2e-12 at a knot of 1). The origins and axes are those the four placements' files gave.
+#[test]
+fn a_small_cylinder_label_far_from_the_origin_passes_the_kernels_check_on_its_form() {
+    let k = k();
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let frames = [
+        (
+            [-4686.863164378033, 1666.009372950469, 507.6676547087869],
+            [-0.0771645245737157, -0.3974334878020786, 0.9143808062950509],
+            [0.8154296152903993, 0.5025560920082913, 0.28724887622531314],
+        ),
+        (
+            [3066.009363562935, -4778.341083578629, 8232.074044341985],
+            [0.6999229043626178, -0.6530875250239533, 0.2891100354651933],
+            [0.43633684788492466, 0.7114722069322582, 0.5508334175962731],
+        ),
+        (
+            [-3591.3055101880072, -4291.355056999462, 8287.749785512253],
+            [
+                -0.28314210665079137,
+                -0.6069848394501925,
+                -0.7425630963891057,
+            ],
+            [0.5605665056852842, -0.7329648536851039, 0.385392937099481],
+        ),
+        (
+            [-868.246375256829, 5162.938822529878, 8519.98890531362],
+            [0.971689272482102, -0.1297864028852752, -0.19742200325522075],
+            [0.220877034963458, 0.7956294116994465, 0.5640808228122492],
+        ),
+    ];
+    for (origin, z, file_x) in frames {
+        // the file's x, then others across the axis: the verdict must not hang on the seam
+        for x0 in [file_x, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let x = cross(cross(z, x0), z);
+            let n = det::hypot(det::hypot(x[0], x[1]), x[2]);
+            let x = [x[0] / n, x[1] / n, x[2] / n];
+            let label = Record::Cylinder {
+                frame: Frame {
+                    origin,
+                    x_axis: x,
+                    y_axis: cross(z, x),
+                },
+                radius: 0.1,
+            };
+            let (net, d) = form::surface(&label, [[0.0, 2.0 * PI], [0.0, 0.1]]).unwrap();
+            let f = face_surface(&k, &label, Some(&net), d, &[]).unwrap();
+            assert!(
+                matches!(f.surface.kind(), SurfaceKind::Cone(c) if c.cylinder),
+                "{origin:?} {x:?}: {:?}",
+                f.surface.kind()
+            );
+            assert_eq!(check_failures(&k, &f.surface), vec![], "{origin:?} {x:?}");
+        }
+    }
+}
+
 /// A rational spline that is an extruded circle is its cylinder.
 #[test]
 fn an_extruded_circle_is_its_cylinder() {

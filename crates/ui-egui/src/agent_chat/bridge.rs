@@ -31,7 +31,7 @@ use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
-    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, configured_allow_paths, decline_all, decline_all_on, end_turn,
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_on, decline_all, decline_all_on, end_turn,
     end_turn_on, shown, start_turn_with_on,
 };
 use crate::SolveApp;
@@ -776,7 +776,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
         None => None,
     };
-    let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
     let instructions = app.preferences.agent_instructions.clone();
     let default_agent = app.preferences.agent_default.clone();
     if tab.active || shared {

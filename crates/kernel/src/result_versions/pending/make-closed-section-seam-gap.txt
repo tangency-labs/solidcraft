@@ -1,0 +1,1 @@
+make: a loft whose closed sections end a rounding error from where they start builds, instead of being refused as a net that doubles back

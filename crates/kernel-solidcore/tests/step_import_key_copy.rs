@@ -19,6 +19,8 @@ fn step_text(time_stamp: &str, pad: usize) -> String {
     let bx = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
     let header = StepHeader {
         file_name: "padded.step".into(),
+        part_number: String::new(),
+        revision: String::new(),
         time_stamp: time_stamp.into(),
         author: "a".into(),
         organization: "o".into(),

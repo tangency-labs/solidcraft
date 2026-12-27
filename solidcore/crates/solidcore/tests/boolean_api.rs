@@ -3584,3 +3584,101 @@ fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
         "volume {got} vs {want}"
     );
 }
+
+// ---- two parallel cylinders overlapping by 2e-5 across scales (#35263) ----------------
+
+/// tangency-labs/solidcraft#35263: two equal parallel cylinders along Z whose axes are
+/// `2*r - 2e-5` apart overlap in a lens `2e-5` thick. Both union and intersection (when
+/// the seam is clear of the lens, as in SolidCraft's cylinder placement) and union with
+/// the seam in the lens must build cleanly as valid closed solids across scales
+/// (`r = 5, 50, 500, 5000`) both at the origin and 100 km away, in either operand order,
+/// instead of failing in `topology_intersector::p1::relate` with "another entity is
+/// already related to the other one".
+#[test]
+fn two_parallel_cylinders_overlapping_by_2e_5_join_and_intersect_across_scales() {
+    const OVERLAP: f64 = 2.0e-5;
+    let lens_area = |r: f64, delta: f64| -> f64 {
+        let phi = 4.0 * det::asin((delta / (4.0 * r)).sqrt());
+        let diff = if phi < 1.0e-3 {
+            let p2 = phi * phi;
+            phi * p2 * (1.0 / 6.0 - p2 * (1.0 / 120.0 - p2 / 5040.0))
+        } else {
+            phi - det::sin(phi)
+        };
+        r * r * diff
+    };
+
+    let mut failed = Vec::new();
+    for (r, h) in [
+        (5.0, 20.0),
+        (50.0, 200.0),
+        (500.0, 2000.0),
+        (5000.0, 20000.0),
+    ] {
+        let d = 2.0 * r - OVERLAP;
+        let lens = lens_area(r, OVERLAP) * h;
+        let cyl = PI * r * r * h;
+        for (place, base) in [
+            ("origin", Point3::new(0.0, 0.0, 0.0)),
+            ("far", Point3::new(100_000.0, -200_000.0, 50_000.0)),
+        ] {
+            let cases: &[(&str, Vec3, &str, bool, f64)] = &[
+                (
+                    "y_clear",
+                    Vec3::new(0.0, d, 0.0),
+                    "union",
+                    true,
+                    2.0 * cyl - lens,
+                ),
+                ("y_clear", Vec3::new(0.0, d, 0.0), "intersect", false, lens),
+                (
+                    "x_seam",
+                    Vec3::new(d, 0.0, 0.0),
+                    "union",
+                    true,
+                    2.0 * cyl - lens,
+                ),
+            ];
+            for &(dir_name, shift, op_name, is_union, want) in cases {
+                for swapped in [false, true] {
+                    let mut k = rig_kernel();
+                    let a = api::create_cylinder(&mut k, base, r, h).unwrap();
+                    let b = api::create_cylinder(&mut k, base + shift, r, h).unwrap();
+                    let (lhs, rhs) = if swapped { (b, a) } else { (a, b) };
+                    let tag = if swapped { "b,a" } else { "a,b" };
+                    let res = if is_union {
+                        boolean_union(&mut k, lhs, rhs)
+                    } else {
+                        boolean_intersection(&mut k, lhs, rhs)
+                    };
+                    match res {
+                        Err(e) => {
+                            failed.push(format!("r={r} {place} {dir_name} {op_name} ({tag}): {e}"));
+                        }
+                        Ok(mut out) => {
+                            let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+                            let got = volume_of(&k, &mut out);
+                            let rel = (got - want).abs() / want;
+                            if !check.is_valid() {
+                                failed.push(format!(
+                                    "r={r} {place} {dir_name} {op_name} ({tag}): Level2 invalid: {:?}",
+                                    check.lines()
+                                ));
+                            } else if rel.is_nan() || rel > 1.0e-5 {
+                                failed.push(format!(
+                                    "r={r} {place} {dir_name} {op_name} ({tag}): vol={got} vs want={want} (rel={rel:.3e})"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "#35263 failures ({}):\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}

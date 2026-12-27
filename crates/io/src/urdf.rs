@@ -564,7 +564,11 @@ pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
 /// Use the same mass properties as the assembly report. Export tessellation only affects
 /// visual and collision geometry.
+/// `None` for a body that is not a closed solid, or one left out of the mass (`body.mass`).
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
+    if !doc.adds_mass(&b.name) {
+        return Ok(None);
+    }
     let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
     weigh_body(state, b, at, doc.density(&b.name))
 }

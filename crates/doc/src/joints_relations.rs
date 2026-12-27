@@ -7,7 +7,7 @@
 //! A relation is made where the parts are: its values start as the nearest that meet it, so B
 //! moves no further than the relation needs.
 
-use super::{Joint, component_bodies, component_of, least_squares, link_of, occurrence_world, resolve_origin};
+use super::{Constraint, Joint, Snap, component_bodies, component_of, least_squares, link_of, occurrence_world, resolve_origin};
 use crate::{Document, IDENTITY, Mat, ModelState, mat_inverse, mat_mul};
 
 /// Starting turns tried for each angle value: the nearest values may lie a half turn away.
@@ -68,14 +68,38 @@ pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option
         }
     }
     // Angles within a half turn of 0.
-    best.map(|(_, mut q)| {
+    let mut q = best.map(|(_, mut q)| {
         for i in &angles {
             if let Some(v) = q.get_mut(*i) {
                 *v = (*v + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
             }
         }
         q
-    })
+    })?;
+    // A mate asked to centre its faces makes them coincident: the two faces meet, so the lateral
+    // offsets start at zero and the faces' centres come together, as the Planar joint puts them.
+    // Every other rule, and a mate without the option, keeps the part where it is in the plane
+    // (#14939).
+    if centers_its_faces(j) {
+        for (i, name) in j.kind.dofs().iter().enumerate() {
+            if matches!(*name, "x" | "y")
+                && let Some(v) = q.get_mut(i)
+            {
+                *v = 0.0;
+            }
+        }
+    }
+    Some(q)
+}
+
+/// A mate between two planar faces whose centre-to-centre option is on: the rule then makes the
+/// faces coincident, so the faces' centres meet. A datum side has no face centre to meet, so the
+/// part keeps its place on the datum.
+fn centers_its_faces(j: &Joint) -> bool {
+    j.constraint == Some(Constraint::Mate)
+        && j.center_faces
+        && matches!(j.a.snap, Snap::FaceCenter { .. })
+        && matches!(j.b.snap, Snap::FaceCenter { .. })
 }
 
 #[cfg(test)]
@@ -107,6 +131,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         }
     }

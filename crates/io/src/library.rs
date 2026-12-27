@@ -12,7 +12,7 @@
 //! stays in its library's list as refused with its reason.
 use crate::catalog::{Definition, Entry, LibraryLook, LibraryMaterial, Provenance, identifier, text};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ pub const FORMAT: &str = "solidcraft-library-folder/1";
 const FORMAT_FAMILY: &str = "solidcraft-library-folder/";
 /// The id of the built-in library.
 pub const BUILT_IN_ID: &str = "solidcraft.builtin";
+/// Where the built-in library's 14 old materials come from: doc's `MATERIALS` table.
+const OLD_MATERIALS: &str = "crates/doc/embedded/assets/materials/library.rs";
 
 /// How much one scan reads, at most. A limit reached is a [`Reason::OverLimit`], never a
 /// shorter list.
@@ -63,6 +65,38 @@ pub enum Place {
 
 /// The most places a user's list holds, My Library apart.
 pub const MAX_PLACES: usize = 64;
+
+/// The most material entries a user stars, and the most copies kept as recent: the Render
+/// library's own caps for its favourites and recents.
+pub const MAX_FAVORITES: usize = 256;
+pub const MAX_RECENT: usize = 32;
+
+/// The user's library picks (#12982), by qualified entry id, across every library: the material
+/// entries starred, and the entries copied into a design (either kind), newest first. The app
+/// keeps them in its preferences and gives every session this value; without the app there are
+/// none. A starred appearance entry is one of the Render library's favourites instead, by its look,
+/// so the Appearance panel and the Render library show one list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub favorites: BTreeSet<String>,
+    pub recent: VecDeque<String>,
+}
+
+impl Picks {
+    /// Whether `id` can be kept as a pick: a qualified entry id, `<library id>/<entry id>`. An entry
+    /// that can't be read today stays kept: its place may only be offline.
+    pub fn keeps(id: &str) -> bool {
+        solidcraft_doc::library_origin::entry_parts(id).is_some()
+    }
+    /// `id` was copied into a design just now: it goes first, once, and the oldest past the cap go.
+    pub fn copied(recent: &mut VecDeque<String>, id: &str) {
+        if Self::keeps(id) {
+            recent.retain(|old| old != id);
+            recent.push_front(id.to_string());
+            recent.truncate(MAX_RECENT);
+        }
+    }
+}
 
 /// Why `path` can't be a place's folder, from its text alone: a place is a whole folder path, on
 /// this computer or a network share, never empty, relative (read from wherever SolidCraft started)
@@ -243,7 +277,8 @@ impl Kind {
             Self::Appearance => "appearances",
         }
     }
-    fn of(definition: &Definition) -> Self {
+    /// The kind of an entry with `definition`.
+    pub fn of(definition: &Definition) -> Self {
         match definition {
             Definition::Material(_) => Self::Material,
             Definition::Appearance(_) => Self::Appearance,
@@ -729,6 +764,30 @@ impl Set {
     }
 }
 
+/// The name of one of the 14 materials SolidCraft has always had (doc's `MATERIALS`, Steel, ABS
+/// Plastic, ...), when `entry` is its built-in library entry. A design names those materials and
+/// never copies them, so they keep their meaning in every design.
+pub fn built_in_material(entry: &Entry) -> Option<&str> {
+    let built_in = entry.id.split_once('/').is_some_and(|(library, _)| library == BUILT_IN_ID);
+    match &entry.definition {
+        Definition::Material(material) if built_in && entry.provenance.source_url.as_deref() == Some(OLD_MATERIALS) => Some(&material.name),
+        _ => None,
+    }
+}
+
+/// Where an entry id stands in a session's libraries: what `library.entry.status` and
+/// `library.entry.picks` report. Nothing is guessed: while a place that might hold the library
+/// can't be read, the library is unavailable, not missing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Located<'a> {
+    Usable(&'a Entry),
+    /// Its library is used but has no usable entry of that id, and why, when the library has
+    /// entries that can't be read (one of them may be it).
+    EntryMissing(Option<String>),
+    LibraryUnavailable(String),
+    LibraryNotListed,
+}
+
 /// What the libraries of a session come from: the built-in library, My Library and the user's
 /// places in their order, how far each place's scan has got, and the set merged from the scans.
 /// Only real scans enter the set: a place still scanning is listed, not made up.
@@ -790,6 +849,52 @@ impl Libraries {
     pub fn set(&self) -> &Set {
         &self.set
     }
+    /// Where the entry `id` (`<library id>/<entry id>`) stands ([`Located`]).
+    pub fn locate(&self, id: &str) -> Located<'_> {
+        let Some((library_id, _)) = id.split_once('/') else { return Located::LibraryNotListed };
+        let mut unavailable = None;
+        for (library, status) in self.set.libraries().filter(|(l, _)| l.id() == Some(library_id)) {
+            match status {
+                Status::Available => {
+                    let usable = library.entries.iter().find_map(|l| l.state.as_ref().ok().filter(|e| e.id == id));
+                    let refused = library.entries.iter().filter(|l| l.state.is_err()).count();
+                    return match usable {
+                        Some(entry) => Located::Usable(entry),
+                        None => Located::EntryMissing(
+                            (refused > 0).then(|| format!("{refused} entries of {} can't be read; it may be one of them", library.shown_at())),
+                        ),
+                    };
+                }
+                Status::Unavailable(why) => {
+                    unavailable.get_or_insert_with(|| format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        if let Some(why) = unavailable {
+            return Located::LibraryUnavailable(why);
+        }
+        // Not found: a place or a library that couldn't be read may still hold it.
+        let mut statuses = self.set.libraries().map(|(_, status)| status);
+        for scan in self.set.places() {
+            if let Status::Unavailable(why) = scan.status() {
+                return Located::LibraryUnavailable(format!("{} {why}", scan.place().path().unwrap_or("the built-in library")));
+            }
+            for library in scan.libraries() {
+                if let (None, Some(Status::Unavailable(why))) = (library.id(), statuses.next()) {
+                    return Located::LibraryUnavailable(format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        for (row, state) in self.places() {
+            let path = row.place.path().unwrap_or_default();
+            match state {
+                RowState::Scanned => {}
+                RowState::Scanning => return Located::LibraryUnavailable(format!("{path} is still being read")),
+                RowState::NotScanned(why) => return Located::LibraryUnavailable(format!("{path} couldn't be read: {why}")),
+            }
+        }
+        Located::LibraryNotListed
+    }
     /// The place listed at `path`, My Library included, however the folder is spelled.
     pub fn listed(&self, path: &str) -> Option<&PlaceRow> {
         self.my_library.iter().chain(&self.rows).find(|r| r.place.path().is_some_and(|p| place_key(p) == place_key(path)))
@@ -847,7 +952,7 @@ fn built_in() -> Library {
             let definition = appearance::material_look(name).as_ref().map(LibraryLook::from_look).transpose().map(|appearance| {
                 Definition::Material(LibraryMaterial { name: name.to_string(), density_g_cm3: density, appearance, physical_card: None })
             });
-            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from("crates/doc/embedded/assets/materials/library.rs"))
+            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from(OLD_MATERIALS))
         })
         .collect();
     let looks = appearance::LIBRARY
@@ -869,6 +974,12 @@ fn built_in() -> Library {
         }
         Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())), named: None },
     }));
+    // After the tables, so every id above keeps its place.
+    let curated: Vec<Listed> = curated::CURATED
+        .iter()
+        .map(|(file, json)| curated_entry(file, json, &entries, from(&format!("crates/io/inputs/assets/materials/curated/{file}"))))
+        .collect();
+    entries.extend(curated);
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
     Library {
@@ -879,6 +990,52 @@ fn built_in() -> Library {
         entries,
         bytes: 0,
     }
+}
+
+#[path = "../inputs/assets/materials/curated.rs"]
+mod curated;
+
+/// A curated file: its entry id, the local id of the built-in appearance it looks like, and its card.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Curated {
+    id: String,
+    look: Option<String>,
+    card: solidcraft_doc::physical_material::ValidatedCard,
+}
+
+/// The entry a curated file makes. Each value is written once, in the card: the entry's name is the
+/// card's designation and its density the card's density. Its look is a built-in appearance's.
+fn curated_entry(file: &str, json: &str, built_in: &[Listed], provenance: Provenance) -> Listed {
+    use solidcraft_doc::physical_material::PropertyData;
+    let state = serde_json::from_str::<Curated>(json).map_err(|e| Reason::Invalid(e.to_string())).and_then(|curated| {
+        let card = curated.card.card();
+        let name = card.designation.clone();
+        let density = card
+            .properties
+            .iter()
+            .find_map(|p| match p.data {
+                PropertyData::Density { kg_m3 } => Some(kg_m3 / 1000.0),
+                _ => None,
+            })
+            .ok_or_else(|| Reason::Invalid("a curated card needs a density".into()))?;
+        let appearance = curated.look.as_deref().map(|look| built_in_look(built_in, look)).transpose()?;
+        let definition = Definition::Material(LibraryMaterial { name, density_g_cm3: density, appearance, physical_card: Some(curated.card) });
+        Entry::with_id(BUILT_IN_ID, &curated.id, definition, provenance).map_err(|e| Reason::Invalid(e.to_string()))
+    });
+    Listed { label: file.to_string(), kind: Kind::Material, named: state.as_ref().ok().map(|e| e.id.clone()), state }
+}
+
+/// The built-in appearance `local` (its id within the built-in library).
+fn built_in_look(built_in: &[Listed], local: &str) -> Result<LibraryLook, Reason> {
+    let id = format!("{BUILT_IN_ID}/{local}");
+    built_in
+        .iter()
+        .find_map(|listed| match listed.entry() {
+            Ok(Entry { id: found, definition: Definition::Appearance(look), .. }) if *found == id => Some(look.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| Reason::Invalid(format!("no built-in appearance {local}")))
 }
 
 /// An id part from a name: lowercase letters and digits, anything else one `-`.

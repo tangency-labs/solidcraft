@@ -5,6 +5,8 @@
 //! are never compared with each other. See tests/kernel-cases/README.md.
 
 use cad_geom::det::DetMath;
+use cad_geom::expected_measure::{ExpectedMeasure, MEASURE_ACCURACY};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 
@@ -1150,13 +1152,10 @@ fn check_case_in(
     count(&mut c, "edges", edges);
     count(&mut c, "vertices", vertices);
     // A measure is a value within `rel`, or an inclusive range `[min, max]` where analysis only
-    // bounds it (a cut removes at most its tool's volume).
+    // bounds it (a cut removes at most its tool's volume): solidcore's replay grades by the same rule.
     let measure = |c: &mut Checks, k: &str, g: f64| {
         if has(k) {
-            match want[k].as_array() {
-                Some(r) => c.push(k, json!(g), want[k].clone(), within(r, g)),
-                None => c.rel(k, g, want[k].as_f64(), rel),
-            }
+            c.push(k, json!(g), want[k].clone(), meets(&want[k], g, rel));
         }
     };
     measure(&mut c, "volume_mm3", got.volume);
@@ -1281,12 +1280,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     failures(&results).map_or(Ok(()), Err)
 }
 
-/// `g` lies in the inclusive range `[min, max]`; a range without both ends holds nothing.
-fn within(range: &[Value], g: f64) -> bool {
-    match (range.first().and_then(Value::as_f64), range.get(1).and_then(Value::as_f64), range.len()) {
-        (Some(lo), Some(hi), 2) => lo <= g && g <= hi,
-        _ => false,
-    }
+/// `g`, measured at SolidCraft's accuracy ([`MEASURE_ACCURACY`]), meets the case's expected
+/// measure `want` at the relative tolerance `rel`: a value within `rel`, or the inclusive range
+/// `[min, max]` ([`ExpectedMeasure::admits`], the rule solidcore's replay of the corpus grades
+/// by). A `want` that is neither, such as a list without both ends, holds nothing.
+fn meets(want: &Value, g: f64, rel: f64) -> bool {
+    ExpectedMeasure::deserialize(want).is_ok_and(|w| w.admits(g, rel, MEASURE_ACCURACY))
 }
 
 #[cfg(test)]
@@ -1451,11 +1450,14 @@ mod tests {
 
     #[test]
     fn a_measure_range_holds_its_ends_and_nothing_outside() {
-        let r = [json!(22500.0), json!(24000.0)];
-        assert!(within(&r, 22500.0) && within(&r, 24000.0) && within(&r, 23000.0));
-        assert!(!within(&r, 22499.9) && !within(&r, 24000.1));
-        assert!(!within(&[json!(1.0)], 1.0), "one end is no range");
-        assert!(!within(&[json!(1.0), json!(2.0), json!(3.0)], 1.5), "three ends are no range");
+        let r = json!([22500.0, 24000.0]);
+        assert!(meets(&r, 22500.0, 0.0) && meets(&r, 24000.0, 0.0) && meets(&r, 23000.0, 0.0));
+        assert!(!meets(&r, 22499.9, REL_TOL) && !meets(&r, 24000.1, REL_TOL), "a range is not widened");
+        assert!(!meets(&json!([1.0]), 1.0, REL_TOL), "one end is no range");
+        assert!(!meets(&json!([1.0, 2.0, 3.0]), 1.5, REL_TOL), "three ends are no range");
+        // a value is met within `rel` of its size: 5600 mm² takes 5594.4 to 5605.6, not 5520
+        assert!(meets(&json!(5600.0), 5605.6, REL_TOL) && !meets(&json!(5600.0), 5520.0, REL_TOL));
+        assert!(!meets(&json!("5600"), 5600.0, REL_TOL), "a string is no measure");
     }
 
     #[test]

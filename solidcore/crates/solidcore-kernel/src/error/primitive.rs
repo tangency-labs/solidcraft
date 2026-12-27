@@ -467,8 +467,9 @@ impl PrimitiveFailure {
             | Self::SectionNotFinite
             | Self::SweepAngleTooSmall { .. }
             | Self::TooFewProfiles { .. }
-            | Self::TreeLeavesMoreBreps { .. } => ErrorKind::InvalidInput,
-            Self::Defect { .. } => ErrorKind::StageFailed,
+            | Self::TreeLeavesMoreBreps { .. }
+            | Self::MergeOperandMissing { .. } => ErrorKind::InvalidInput,
+            Self::Defect { .. } | Self::MergeGaveNoBrep => ErrorKind::StageFailed,
             Self::AxisInsideFace
             | Self::CircleNotMade
             | Self::ClosestPointNotFound
@@ -476,8 +477,6 @@ impl PrimitiveFailure {
             | Self::CylinderDomainNotSet
             | Self::Failed(_)
             | Self::HelixNotEvaluated
-            | Self::MergeGaveNoBrep
-            | Self::MergeOperandMissing { .. }
             | Self::OffsetFacesMissing
             | Self::OffsetMakesNoCurves
             | Self::PolygonSideNotMade
@@ -1005,19 +1004,19 @@ mod tests {
             (
                 PrimitiveFailure::MergeOperandMissing { other: false },
                 SM_ERR_NULL_POINTER,
-                K::Failed,
+                K::InvalidInput,
                 "the merge stage has no primary operand",
             ),
             (
                 PrimitiveFailure::MergeOperandMissing { other: true },
                 SM_ERR_NULL_POINTER,
-                K::Failed,
+                K::InvalidInput,
                 "the merge stage has no other operand",
             ),
             (
                 PrimitiveFailure::MergeGaveNoBrep,
                 SM_ERR_NULL_POINTER,
-                K::Failed,
+                K::StageFailed,
                 "the merge gave no result B-rep",
             ),
             (
@@ -1231,7 +1230,12 @@ mod tests {
             assert_eq!(super::super::upstream_status(&e), Some(status));
             assert_eq!(e.kind(), kind, "{failure:?}");
             assert_eq!(e.primitive_failure(), Some(&failure));
-            assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
+            assert_eq!(
+                e.is_defect(),
+                matches!(failure, PrimitiveFailure::MergeGaveNoBrep),
+                "{failure:?}"
+            );
+            assert!(!e.is_refusal(), "{failure:?}");
             assert_eq!(e.to_string(), format!("{op}: {message}"));
         }
         // a caught error stays the cause: it decides defect, and the status stays the site's

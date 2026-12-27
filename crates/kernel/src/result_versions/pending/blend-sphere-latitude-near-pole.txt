@@ -1,0 +1,1 @@
+blend: a point on a sphere within sqrt(r ulp(r)) of a pole (1.35e-4 at radius 1e4) inverts to its own latitude instead of the pole, so faces cut a hair from a large sphere's poles keep their vertices apart (#32271)

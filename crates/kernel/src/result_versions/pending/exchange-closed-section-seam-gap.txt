@@ -1,0 +1,1 @@
+exchange: an imported face on a closed spline surface that ends a rounding error from where it starts no longer fails the check for that gap, so its seam repair can split it at the seam

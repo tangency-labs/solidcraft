@@ -69,6 +69,15 @@ fn outcome(r: Result<Value>) -> (Outcome, u64) {
             if let Some(o) = v.as_object_mut() {
                 o.remove("elapsed_ms");
                 o.remove("measurements");
+                // What the reference does not say: the nearest points and the note on sampling.
+                o.remove("sampling");
+                for pair in o.get_mut("pairs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pair) = pair.as_object_mut() {
+                        for k in ["from", "to"] {
+                            pair.remove(k);
+                        }
+                    }
+                }
             }
             (Ok(v), m)
         }
@@ -134,7 +143,7 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .iter()
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
-            Seen::Gap(d) => format!("{a} {b} gap {:x}", d.to_bits()),
+            Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })
         .collect();
@@ -264,6 +273,76 @@ fn a_slide_poses_as_before() {
     let (o, before, after) = parity(&mut s, &p, false);
     assert!(pairs_tested(&o) > 0, "{o:?}");
     assert_eq!(after, before, "{o:?}");
+}
+
+/// A `direction` sweep of an occurrence held by a joint is refused before boxes or position 0 are
+/// measured (#32749): 1 trial pose instead of posing and measuring position 0 first.
+#[test]
+fn a_slide_on_a_joint_held_occurrence_refuses_before_measuring_position_zero() {
+    let mut rigid = three_blocks();
+    let (a, b_rigid) = (occurrence(&rigid, "A"), occurrence(&rigid, "B"));
+    run(
+        &mut rigid,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": a, "point": [10, 5, 5]}, "b": {"occurrence": b_rigid, "point": [20, 5, 5]}, "name": "Bolt"}),
+    );
+    let mut slid = slider();
+    let b_slid = occurrence(&slid, "B");
+    let mut turned = hinge();
+    let b_turned = occurrence(&turned, "B");
+    for (label, s, b, dir) in [
+        ("rigid", &mut rigid, b_rigid, json!([-1, 0, 0])),
+        ("slider", &mut slid, b_slid, json!([-1, 0, 0])),
+        ("hinge", &mut turned, b_turned, json!([0, 0, 1])),
+    ] {
+        let p = json!({"occurrence": b, "direction": dir, "from": 0, "to": 50, "step": 10});
+        let (o, before, after) = parity(s, &p, false);
+        let err = o.as_ref().expect_err(label);
+        assert!(err.contains("joints hold the occurrence in place"), "{label}: {err}");
+        assert_eq!(after, 1, "{label}: refused on the single trial pose, before position 0");
+        assert_eq!(before, 2, "{label}: reference posed position 0 and measured it before failing at step 1");
+    }
+    // Even with `against: []` (0 pairs to measure), refusal happens before boxes/culling.
+    for from in [0, 10] {
+        let p = json!({"occurrence": b_slid, "direction": [-1, 0, 0], "from": from, "to": 30, "step": 10, "against": []});
+        let (o, count, _) = counted(&mut slid, &p, super::sweep_clearance);
+        let err = o.expect_err("held occurrence must be refused even with empty against");
+        assert!(err.contains("joints hold the occurrence in place"), "{err}");
+        assert_eq!(count, 1, "from={from}: one trial pose");
+    }
+    // A sweep whose only position is 0 moves nothing and still succeeds.
+    let p_zero = json!({"occurrence": b_slid, "direction": [-1, 0, 0], "from": 0, "to": 0, "step": 1});
+    let (o, before, after) = parity(&mut slid, &p_zero, false);
+    assert_eq!(steps(&o), 1, "{o:?}");
+    assert_eq!(after, before, "{o:?}");
+}
+
+/// On a free occurrence, the trial pose is kept and reused for its position: bit-identical output
+/// and no extra pose across different `from`/`to` ranges.
+#[test]
+fn a_free_slide_reuses_the_checked_pose_for_bit_identical_results() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    for (i, p) in [
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 5, "to": 30, "step": 5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": -10, "to": 20, "step": 10}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 0, "step": 1}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "contact_tolerance": 0.5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "ignore_after_contact": ["BA"]}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (o, before, after) = parity(&mut s, p, !i.is_multiple_of(2));
+        assert!(o.is_ok(), "{p}: {o:?}");
+        assert_eq!(after, before, "{p}: no extra pose");
+    }
+    // When `ignore_after_contact` freezes every pair at position 0, the kept trial copy is dropped
+    // cleanly and the reply still matches the reference to the bit.
+    let p_early = json!({"occurrence": b, "direction": [0, 1, 0], "from": 0, "to": 20, "step": 5, "clearance": 12, "ignore_after_contact": ["BA"]});
+    let (o, _before, _after) = parity(&mut s, &p_early, false);
+    assert!(o.is_ok(), "{o:?}");
 }
 
 /// A hinge turned through `BA` and back out.
@@ -489,12 +568,14 @@ fn a_held_occurrence_slide_is_still_refused_when_all_positions_are_pruned() {
     let b = occurrence(&s, "B");
     // At x = 0 (`pose` does not translate), BB is 10 mm from BA (within clearance 12, tested).
     // At x = 100, BB's shifted box is 110 mm away (> max(12, 10)), so every pair is pruned;
-    // the slide must still pose x = 100 and refuse because the revolute joint holds B.
+    // the slide must still pose x = 100 and refuse because the revolute joint holds B: on its
+    // single trial pose, before position 0 is measured (#32749).
     let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BA"]});
     let (o, before_poses, after_poses) = parity(&mut s, &p, false);
     let err = o.expect_err("held occurrence slide must be refused");
     assert!(err.contains("joints hold the occurrence"), "unexpected error: {err}");
-    assert_eq!(after_poses, before_poses);
+    assert_eq!(after_poses, 1, "refused on the single trial pose");
+    assert_eq!(before_poses, 2, "the reference posed position 0 before failing at x = 100");
 }
 
 /// Seeded random sweeps across both `Motion::Slide` and `Motion::Joint` (revolute) with multiple
@@ -648,6 +729,294 @@ fn bench_sweep_clearance_poses() {
     for (name, before, after) in rows {
         println!("| {name} | {before} poses | {after} poses | {:.2}x |", before as f64 / after.max(1) as f64);
     }
+}
+
+/// Restores profiler state when a profiling test finishes or unwinds.
+struct ProfileGuard;
+
+impl ProfileGuard {
+    fn start() -> Self {
+        solidcraft_profile::set_enabled(true);
+        Self
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        solidcraft_profile::set_enabled(false);
+    }
+}
+
+/// A grounded block `BA` (`x = 0..10, z = 0..10`), a moving component `B` holding `count` stacked
+/// 10 mm cubes `BB0..BB{count-1}` (`x = 20..30, z = 15*k..15*k+10`) on revolute joint `Hinge`
+/// about `[15, 5, 0]`, and a far block `BC` (`x = -80..-70`). The joint is flipped: its two origins
+/// have the same z, so unflipped it would turn `B` upside down, under `BA`, before any sweep.
+fn multi_body_hinge(count: usize, cylinders: bool) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "A", "BA", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    for k in 0..count {
+        let z = (k as f64) * 15.0;
+        let name = format!("BB{k}");
+        if cylinders {
+            run(&mut s, "solid.cylinder", json!({"base": [25.0, 5.0, z], "radius": 4.0, "height": 8.0, "body_name": name}));
+        } else {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0, 0.0, z], "body_name": name}));
+        }
+    }
+    block(&mut s, "C", "BC", -80.0);
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
+    s
+}
+
+fn release_all_forms(s: &Session) {
+    for body in &s.model.state().bodies {
+        body.body.release_kernel_form();
+    }
+    if let Ok(world) = s.world_state() {
+        for body in &world.bodies {
+            body.body.release_kernel_form();
+        }
+    }
+}
+
+fn span_count(report: &solidcraft_profile::Report, name: &str) -> u64 {
+    report.rows.iter().filter(|row| row.name == name).map(|row| row.count).sum()
+}
+
+/// #32748: a revolute sweep over non-axis-aligned positions must box moving bodies from their
+/// template's cached exact bounds rather than converting every body to an SMLib B-rep at every
+/// position. The profiler counts for the whole process, the other tests' conversions included, so
+/// the counts are read in a child process of its own.
+#[test]
+fn a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions() {
+    const TEST: &str = "cmd::sweep_clearance::pose_tests::a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions";
+    const CHILD: &str = "SOLIDCRAFT_SWEEP_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stdout}\n{stderr}", output.status);
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"), "the child must run the test: {stdout}");
+        return;
+    }
+    let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = multi_body_hinge(6, false);
+    let b = occurrence(&s, "B");
+    release_all_forms(&s);
+
+    let _guard = ProfileGuard::start();
+
+    // Cold sweep across 10 non-axis-aligned positions (5°..50°): at most 1 template conversion per
+    // body (never 6 * 10 = 60).
+    let mark1 = solidcraft_profile::mark();
+    let r1 = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 5, "to": 50, "step": 5, "against": ["BC"]}));
+    let rep1 = mark1.report();
+    assert_eq!((r1["steps"].as_u64(), r1["pairs_tested"].as_u64(), r1["pairs_culled"].as_u64()), (Some(10), Some(0), Some(6)), "{r1}");
+    let breps1 = span_count(&rep1, "BrepFromFlat");
+    let exacts1 = span_count(&rep1, "exact_bounds");
+    assert!(breps1 <= 7, "expected at most 7 template BrepFromFlat conversions across 6 bodies x 10 poses, got {breps1}");
+    assert!(exacts1 <= 1, "expected at most 1 exact_bounds call (non-lazy fixed body), got {exacts1}");
+
+    // Second sweep at 10 brand-new non-axis-aligned angles (7.5°..52.5°): template bounds are
+    // already cached, so zero additional exact conversions or exact_bounds calls occur.
+    let mark2 = solidcraft_profile::mark();
+    let r2 = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 7.5, "to": 52.5, "step": 5, "against": ["BC"]}));
+    let rep2 = mark2.report();
+    assert_eq!((r2["steps"].as_u64(), r2["pairs_tested"].as_u64(), r2["pairs_culled"].as_u64()), (Some(10), Some(0), Some(6)), "{r2}");
+    let breps2 = span_count(&rep2, "BrepFromFlat");
+    let exacts2 = span_count(&rep2, "exact_bounds");
+    assert_eq!(breps2, 0, "expected 0 BrepFromFlat conversions on warm templates across 10 new angles, got {breps2}");
+    assert_eq!(exacts2, 0, "expected 0 exact_bounds calls on warm templates across 10 new angles, got {exacts2}");
+}
+
+/// #32748: multi-body hinge sweeps with overlaps, near-clearance gaps, culled bodies and contact
+/// refinement produce the exact same numerical results as the reference implementation.
+#[test]
+fn multi_body_hinge_sweep_matches_reference_numerically() {
+    let mut s = multi_body_hinge(6, false);
+    let b = occurrence(&s, "B");
+    // `BB0` turns into `BA`; `BB1` passes 5 mm above it, tested only with the 6 mm clearance.
+    for (p, tested) in [
+        (json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "contact_tolerance": 0.5}), 1),
+        (json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 170, "step": 20, "clearance": 6.0}), 2),
+    ] {
+        let (o, _, _) = parity(&mut s, &p, true);
+        assert_eq!(pairs_tested(&o), tested, "{p}: {o:?}");
+        let reply = o.as_ref().expect("sweep succeeds");
+        assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
+    }
+}
+
+/// #32748: an elongated bar that only touches a fixed obstacle at non-axis-aligned angles is never
+/// falsely culled by conservative bounds and matches the reference contact to the bit.
+#[test]
+fn rotated_bar_grazing_obstacle_is_never_falsely_culled() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 10, "corner": [12, 22, 0], "body_name": "BA"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 4, "height": 10, "corner": [20, 3, 0], "body_name": "Bar"}));
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
+
+    // Worked out by hand: the bar, 2 mm to each side of its axis, is clear of `BA` at 60 and 70
+    // degrees and in it at 75, 85, 90 and 105.
+    for (p, overlaps) in [
+        (json!({"occurrence": b, "joint": "Hinge", "from": 15, "to": 165, "step": 15, "contact_tolerance": 0.5}), json!([[75.0, 105.0]])),
+        (json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 85, "step": 15}), json!([[85.0, 85.0]])),
+    ] {
+        let (o, _, _) = parity(&mut s, &p, true);
+        let reply = o.as_ref().expect("sweep succeeds");
+        assert_eq!(reply["pairs_tested"], 1, "{reply}");
+        assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
+        assert_eq!(reply["pairs"][0]["overlap_intervals"], overlaps, "{reply}");
+        assert!(reply["pairs"][0]["first_contact"].as_f64().is_some(), "{reply}");
+    }
+}
+
+/// #32748: a 45°-tilted bar driven around `-45°` (so its exact box sits horizontally along X
+/// while its rotated conservative template box expands into `BA` at `y = 5..11`) must cull
+/// `(Bar, BA)` in the second exact pass and match `old_sweep_clearance` on `pairs`,
+/// `pairs_tested`, and `pairs_culled` — both when all pairs cull and when another body `BH` hits.
+fn tilted_bar_session(placed_horizontal: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 10, "corner": [8, 5, 0], "body_name": "BA"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [12, -2, 0], "body_name": "BH"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[1, -1], [21, 19], [19, 21], [-1, 1]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Bar"}));
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    if placed_horizontal {
+        run(&mut s, "occurrence.move", json!({"occurrence": b, "axis": [0, 0, 1], "angle": "-45 deg", "capture": true}));
+    } else {
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": "Hinge"}));
+    }
+    s
+}
+
+#[test]
+fn rotated_bar_broad_overlap_exact_cull_matches_reference() {
+    let mut s = tilted_bar_session(false);
+    let b = occurrence(&s, "B");
+    let p_cull = json!({"occurrence": b, "joint": "Hinge", "from": -47, "to": -43, "step": 2, "against": ["BA"]});
+    let (o_cull, _, _) = parity(&mut s, &p_cull, true);
+    let r_cull = o_cull.as_ref().expect("joint sweep succeeds");
+    assert_eq!(r_cull["pairs"], json!([]), "{r_cull}");
+    assert_eq!(r_cull["pairs_tested"], 0, "{r_cull}");
+    assert_eq!(r_cull["pairs_culled"], 1, "{r_cull}");
+
+    let p_mix = json!({"occurrence": b, "joint": "Hinge", "from": -47, "to": -43, "step": 2, "against": ["BA", "BH"]});
+    let (o_mix, _, _) = parity(&mut s, &p_mix, false);
+    let r_mix = o_mix.as_ref().expect("joint sweep succeeds");
+    assert_eq!(r_mix["pairs_tested"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs_culled"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["b"], "BH", "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["overlap_intervals"], json!([[-47.0, -43.0]]), "{r_mix}");
+}
+
+/// #32748: the same rotated-template broad overlap / exact cull under `Motion::Slide` on an
+/// occurrence placed rotated by `-45°`.
+#[test]
+fn slide_rotated_body_broad_overlap_exact_cull_matches_reference() {
+    let mut s = tilted_bar_session(true);
+    let b = occurrence(&s, "B");
+    let p_cull = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA"]});
+    let (o_cull, _, _) = parity(&mut s, &p_cull, true);
+    let r_cull = o_cull.as_ref().expect("slide sweep succeeds");
+    assert_eq!(r_cull["pairs"], json!([]), "{r_cull}");
+    assert_eq!(r_cull["pairs_tested"], 0, "{r_cull}");
+    assert_eq!(r_cull["pairs_culled"], 1, "{r_cull}");
+
+    let p_mix = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA", "BH"]});
+    let (o_mix, _, _) = parity(&mut s, &p_mix, false);
+    let r_mix = o_mix.as_ref().expect("slide sweep succeeds");
+    assert_eq!(r_mix["pairs_tested"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs_culled"], 1, "{r_mix}");
+    assert_eq!(r_mix["pairs"][0]["b"], "BH", "{r_mix}");
+}
+
+/// #32748 A/B benchmark: 60 moving cylinders across 13 positions, both all-culled and partial-survival.
+/// Compare `main` production files vs branch production files in alternating passes with
+/// `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "bench: timing and BrepFromFlat counts for #32748"]
+fn hinge_sweep_exact_bounds_bench() {
+    let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = ProfileGuard::start();
+
+    let run_case = |label: &str, s: &mut Session, p_cold: &Value, p_warm: &Value| {
+        release_all_forms(s);
+        let mark_cold = solidcraft_profile::mark();
+        let t0 = std::time::Instant::now();
+        let (out_cold, _) = outcome(super::sweep_clearance(s, p_cold));
+        let ms_cold = t0.elapsed().as_secs_f64() * 1000.0;
+        let rep_cold = mark_cold.report();
+
+        let mark_warm = solidcraft_profile::mark();
+        let t1 = std::time::Instant::now();
+        let (out_warm, _) = outcome(super::sweep_clearance(s, p_warm));
+        let ms_warm = t1.elapsed().as_secs_f64() * 1000.0;
+        let rep_warm = mark_warm.report();
+
+        let r_cold = out_cold.expect("cold sweep succeeds");
+        let r_warm = out_warm.expect("warm sweep succeeds");
+        let (bc, ec) = (span_count(&rep_cold, "BrepFromFlat"), span_count(&rep_cold, "exact_bounds"));
+        let (bw, ew) = (span_count(&rep_warm, "BrepFromFlat"), span_count(&rep_warm, "exact_bounds"));
+        println!(
+            "SWEEP_BENCH case={label}_cold bodies=60 steps={} pairs_tested={} pairs_culled={} brep_from_flat={bc} exact_bounds={ec} ms={ms_cold:.1}",
+            r_cold["steps"], r_cold["pairs_tested"], r_cold["pairs_culled"]
+        );
+        println!(
+            "SWEEP_BENCH case={label}_warm bodies=60 steps={} pairs_tested={} pairs_culled={} brep_from_flat={bw} exact_bounds={ew} ms={ms_warm:.1}",
+            r_warm["steps"], r_warm["pairs_tested"], r_warm["pairs_culled"]
+        );
+    };
+
+    let mut s_all = multi_body_hinge(60, true);
+    let b_all = occurrence(&s_all, "B");
+    run_case(
+        "all_culled",
+        &mut s_all,
+        &json!({"occurrence": b_all, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]}),
+        &json!({"occurrence": b_all, "joint": "Hinge", "from": 0.125, "to": 3.125, "step": 0.25, "against": ["BC"]}),
+    );
+
+    let mut s_part = multi_body_hinge(60, true);
+    run(&mut s_part, "component.activate", json!({"component": 0}));
+    run(&mut s_part, "component.create", json!({"name": "Tall"}));
+    run(&mut s_part, "solid.box", json!({"length": 10, "width": 10, "height": 150, "corner": [0, 0, 0], "body_name": "BA_tall"}));
+    let tall = occurrence(&s_part, "Tall");
+    run(&mut s_part, "occurrence.ground", json!({"occurrence": tall, "grounded": true}));
+    let b_part = occurrence(&s_part, "B");
+    run_case(
+        "partial_survive",
+        &mut s_part,
+        &json!({"occurrence": b_part, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "against": ["BA_tall"]}),
+        &json!({"occurrence": b_part, "joint": "Hinge", "from": 7.5, "to": 187.5, "step": 15, "against": ["BA_tall"]}),
+    );
 }
 
 /// `inspect.sweep_clearance` as it was before #28216, unchanged but for the paths of its
@@ -930,6 +1299,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             b: st.b,
             min_clearance: st.min.map(|(least, _)| least),
             at: st.min.map(|(_, at)| at),
+            from: None,
+            to: None,
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
@@ -950,6 +1321,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        sampling: String::new(),
+        not_checked: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))

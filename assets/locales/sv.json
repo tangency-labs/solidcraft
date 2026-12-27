@@ -3734,7 +3734,7 @@
   "settings.msaa_reset": "{setting}: {requested}× stöds inte av den här grafikenheten; det är nu {reset}× (stöds: {supported}).",
   "settings.msaa_unsupported": "Stöds inte av den här grafikenheten",
   "settings.reference_geometry_through_bodies": "Visa referensgeometri genom kroppar",
-  "settings.reference_geometry_through_bodies_help": "Rita inaktiva skisskonturer och referensplan över skuggade kroppar",
+  "settings.reference_geometry_through_bodies_help": "Rita referensplan, -axlar och -punkter över skuggade kroppar (visade skisser ritas alltid ovanpå)",
   "settings.reset_intro": "Dessa inställningar fungerar inte på den här datorn och skulle hindra SolidCraft från att starta, så de ändrades:",
   "settings.reset_title": "Inställningar ändrades",
   "settings.supersampling_note": "Ritar vyn med högre upplösning och filtrerar ner den: jämnare kanter, linjer och rutnät på skärmar under 4K. Det kostar GPU-tid: ungefär 2,25× pixlarna vid 1,5× och 4× vid 2×.",

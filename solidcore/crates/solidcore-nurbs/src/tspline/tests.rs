@@ -756,3 +756,166 @@ fn hostile_tspline_input_is_refused() {
         .unwrap();
     assert_eq!(a, b);
 }
+
+/// A cubic cage over 100 × 60, its corner at the origin.
+fn cage(spans: [usize; 2]) -> TSpline {
+    TSpline::flat_cage([100.0, 60.0], spans, 3).unwrap()
+}
+
+/// `ts` with vertex `k` moved by `by`, its frame points taking their share.
+fn lifted(ts: &TSpline, k: usize, by: Vec3) -> TSpline {
+    let mut delta = vec![Vec3::ZERO; ts.points().len()];
+    delta[k] = by;
+    ts.edge_shares(&mut delta);
+    let points: Vec<Vec3> = ts
+        .points()
+        .iter()
+        .zip(&delta)
+        .map(|(p, d)| *p + *d)
+        .collect();
+    TSpline::new(ts.mesh().clone(), ts.degree(), &points, &ts.weights()).unwrap()
+}
+
+/// A cubic cage of 4 × 3 squares shows 5 × 4 points, joined by 4 · 4 lines along s and 5 · 3
+/// along t; the frame line at each side, hidden, makes 7 × 6 points in all. Its 12 squares are the
+/// spans, each named by its middle; the surface is the rectangle, evenly parametrised.
+#[test]
+fn a_flat_cage_is_its_rectangle_with_a_hidden_frame() {
+    let ts = cage([4, 3]);
+    assert_eq!(ts.points().len(), 7 * 6);
+    assert_eq!(ts.frame_vertices().iter().filter(|h| !**h).count(), 5 * 4);
+    assert_eq!(ts.cage_lines().len(), 4 * 4 + 5 * 3);
+    let squares = ts.cage_squares().unwrap();
+    assert_eq!(squares.len(), 12);
+    assert!(squares
+        .iter()
+        .any(|q| q.at == [1.5, 2.5] && q.outline.len() == 4));
+    for (s, t) in grid_params(ts.domain(), 12) {
+        let p = ts.eval(s, t).unwrap();
+        let want = Vec3::new(25.0 * s, 20.0 * t, 0.0);
+        assert!(p.dist(want) < 1e-12, "({s}, {t}) → {p:?}");
+    }
+}
+
+/// The edge of the surface is the curve of the cage's edge points alone, through its corners.
+/// Lifting a corner by 10 lifts the surface's corner by 10; lifting the middle edge point lifts
+/// the edge there by 10 · 2/3 (a uniform cubic's weight at its knot); lifting the point inside it
+/// leaves the edge where it was. Grid lines −1…5 each way, vertex (i, j) number 7j + i: the corner
+/// is vertex (1, 1), number 8; the edge point (2, 0) is (3, 1), number 10; the point inside it is
+/// (3, 2), number 17.
+#[test]
+fn the_edge_is_the_curve_of_the_cage_edge_points() {
+    let ts = cage([4, 4]);
+    let up = Vec3::new(0.0, 0.0, 10.0);
+    for (k, s, z) in [(8, 0.0, 10.0), (10, 2.0, 20.0 / 3.0), (17, 2.0, 0.0)] {
+        let p = lifted(&ts, k, up).eval(s, 0.0).unwrap();
+        assert!(
+            (p.z - z).abs() < 1e-12,
+            "vertex {k}: the edge at ({s}, 0) is at {p:?}, not z = {z}"
+        );
+    }
+}
+
+/// Splitting a square puts a cross in it and nowhere else: its middle and a point on each side, 5
+/// points, and its 4 quarters in place of it, 19 squares. The other points stay; the new ones are
+/// on the cage, halfway along the sides and in the middle. The flat surface stays flat. Merging the
+/// quarters gives back the cage before the split.
+#[test]
+fn a_split_stays_in_its_square_and_merging_its_quarters_undoes_it() {
+    let ts = cage([4, 4]);
+    let r = ts.split_squares(&[[1.5, 1.5]]).unwrap();
+    assert_eq!(r.points().len(), ts.points().len() + 5);
+    assert_eq!(r.cage_squares().unwrap().len(), 19);
+    let after = r.points();
+    assert!(
+        ts.points().iter().all(|p| after.contains(p)),
+        "every point stays where it was"
+    );
+    // Square [1, 2] × [1, 2] of a 100 × 60 cage of 4 × 4: x = 25·s, y = 15·t.
+    for at in [
+        Vec3::new(37.5, 15.0, 0.0),
+        Vec3::new(37.5, 22.5, 0.0),
+        Vec3::new(25.0, 22.5, 0.0),
+    ] {
+        assert!(after.contains(&at), "a new point at {at:?}");
+    }
+    for (s, t) in grid_params(r.domain(), 16) {
+        assert!(r.eval(s, t).unwrap().z.abs() < 1e-12);
+    }
+    let quarters = [[1.25, 1.25], [1.75, 1.25], [1.25, 1.75], [1.75, 1.75]];
+    assert_eq!(r.merge_squares(&quarters).unwrap(), ts);
+    assert!(
+        ts.split_squares(&[[1.0, 1.5]]).is_err(),
+        "a point on a grid line is in no square"
+    );
+    assert!(ts.split_squares(&[[9.0, 1.5]]).is_err());
+}
+
+/// A square on the cage's edge has its new lines carried across the hidden frame band: one hidden
+/// point more for each edge it is on, beside the 5 the user sees. Its new middle point then moves
+/// like any point inside the cage: lifted by 10, the surface rises there and its edge, all four
+/// sides, stays at z = 0. Merging the quarters gives back the cage. The corner square [0, 1]²
+/// (two edges), [1, 2] × [0, 1] (the bottom) and [3, 4] × [2, 3] (the right side) of a 4 × 4 grid
+/// over 100 × 60: the middle of the square holding (s, t) is at (25·s, 15·t).
+#[test]
+fn a_split_on_the_edge_keeps_the_edge_when_its_middle_moves() {
+    let ts = cage([4, 4]);
+    for (at, hidden) in [([0.5, 0.5], 2), ([1.5, 0.5], 1), ([3.5, 2.5], 1)] {
+        let r = ts.split_squares(&[at]).unwrap();
+        assert_eq!(r.points().len(), ts.points().len() + 5 + hidden, "{at:?}");
+        let here = Vec3::new(25.0 * at[0], 15.0 * at[1], 0.0);
+        let middle = r.points().iter().position(|p| *p == here).unwrap();
+        let up = lifted(&r, middle, Vec3::new(0.0, 0.0, 10.0));
+        assert!(
+            up.eval(at[0], at[1]).unwrap().z > 1.0,
+            "{at:?}: the middle rises"
+        );
+        for k in 0..=40 {
+            let u = f64::from(k) / 10.0;
+            for (s, t) in [(u, 0.0), (u, 4.0), (0.0, u), (4.0, u)] {
+                let z = up.eval(s, t).unwrap().z;
+                assert!(
+                    z.abs() < 1e-12,
+                    "{at:?}: the edge at ({s}, {t}) moved to z = {z}"
+                );
+            }
+        }
+        let quarters = [[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]]
+            .map(|[ds, dt]| [at[0] + ds, at[1] + dt]);
+        assert_eq!(r.merge_squares(&quarters).unwrap(), ts, "{at:?}");
+    }
+}
+
+/// Merging a 2 × 2 block takes out the one point inside it: 16 squares become 13. Squares that make
+/// no rectangle, or one square alone, are refused.
+#[test]
+fn a_merge_takes_two_or_more_squares_that_make_a_rectangle() {
+    let ts = cage([4, 4]);
+    let m = ts
+        .merge_squares(&[[0.5, 0.5], [1.5, 0.5], [0.5, 1.5], [1.5, 1.5]])
+        .unwrap();
+    assert_eq!(m.points().len(), ts.points().len() - 1);
+    assert_eq!(m.cage_squares().unwrap().len(), 13);
+    assert!(
+        ts.merge_squares(&[[0.5, 0.5], [1.5, 1.5]]).is_err(),
+        "corner to corner"
+    );
+    assert!(
+        ts.merge_squares(&[[0.5, 0.5], [1.5, 0.5], [0.5, 1.5]])
+            .is_err(),
+        "an L of three"
+    );
+    assert!(ts.merge_squares(&[[0.5, 0.5]]).is_err());
+}
+
+/// The grid lines carried across give one tensor surface, the same as the T-spline with its
+/// T-junctions.
+#[test]
+fn as_one_tensor_is_regular_and_the_same_surface() {
+    let split = cage([4, 4]).split_squares(&[[1.5, 1.5]]).unwrap();
+    let ts = lifted(&split, 30, Vec3::new(0.0, 0.0, 7.0));
+    assert!(!ts.mesh().is_regular());
+    let one = ts.as_one_tensor();
+    assert!(one.mesh().is_regular());
+    assert!(max_deviation(&ts, &one) < 1e-10);
+}

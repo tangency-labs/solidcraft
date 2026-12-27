@@ -1,0 +1,1 @@
+exchange: a wall read from a file between two rims that wind the same way is the band between them on a cylinder, sphere, surface of revolution or closed spline, as it already was on a cone, instead of being left out (#36157)

@@ -259,3 +259,43 @@ fn a_contained_cube_reaches_four_mm_inside_the_outer_boundary() {
     assert!(lower <= 4.0 && 4.0 <= upper, "[{lower}, {upper}]");
     assert!(upper <= lower + 0.000125, "[{lower}, {upper}]");
 }
+
+#[test]
+fn spherical_contact_encloses_the_depth_at_the_threshold() {
+    let mut k = k();
+    let a = create_sphere(&mut k, Point3::ZERO, 1.0).unwrap();
+    let b = create_sphere(&mut k, Point3::new(1.875, 0.0, 0.0), 1.0).unwrap();
+    for body in [&a, &b] {
+        assert_eq!(body.face_list().len(), 1);
+        assert!(body.face_list().iter().all(|face| {
+            let face = body.face(*face).unwrap();
+            matches!(
+                face.surface.as_ref().unwrap().kind(),
+                solidcore::surface::surface::SurfaceKind::Sphere(_)
+            )
+        }));
+    }
+    // Along their line of centres the two unit balls overlap by exactly 1/8.
+    let exact = 0.125;
+    let (lower, upper) = penetration(&mut k, &a, &b, exact).unwrap();
+    assert!(lower <= exact && exact <= upper, "[{lower}, {upper}]");
+    assert!(upper - lower <= exact / 8.0, "[{lower}, {upper}]");
+}
+
+#[test]
+fn coaxial_contact_encloses_the_clearance_of_the_inner_wall() {
+    let mut k = k();
+    let inner = create_cylinder(&mut k, Point3::ZERO, 3.0, 20.0).unwrap();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0).unwrap();
+    for body in [&inner, &outer] {
+        assert_eq!(body.face_list().len(), 3);
+        assert_eq!(body.edge_list().len(), 3);
+        assert_eq!(body.vertex_list().len(), 2);
+        assert_eq!(body.shells().len(), 2);
+    }
+    // The inner wall is 2 mm inside the outer one in the middle of the cylinders,
+    // where neither cap is closer. No point of either boundary penetrates deeper.
+    let (lower, upper) = penetration(&mut k, &inner, &outer, 0.001).unwrap();
+    assert!(lower <= 2.0 && 2.0 <= upper, "[{lower}, {upper}]");
+    assert!(upper <= lower + 0.000125, "[{lower}, {upper}]");
+}

@@ -202,6 +202,9 @@ fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
 #[must_use]
 pub fn params([a0, a1]: [f64; 2], (q0, n): (f64, usize)) -> [f64; 2] {
     let end = q0 + n as f64;
+    if q0.is_nan() || end.is_nan() || q0 > end {
+        return [f64::NAN, f64::NAN];
+    }
     [param(a0).clamp(q0, end), param(a1).clamp(q0, end)]
 }
 
@@ -1028,5 +1031,12 @@ mod tests {
         ];
         let [fo, fx, _] = revolution_frame(&profile, arr(origin), arr(k), &identity).unwrap();
         assert!((v3(fo) - o).len() < 1e-9 && (v3(fx) - x).len() < 1e-9);
+    }
+
+    #[test]
+    fn params_returns_nan_without_panicking_on_nan_quarter() {
+        let bad = params([0.0, 1.0], (f64::NAN, 1));
+        assert!(bad.iter().all(|v| v.is_nan()));
+        assert_eq!(params([0.0, FRAC_PI_2], (0.0, 1)), [0.0, 1.0]);
     }
 }

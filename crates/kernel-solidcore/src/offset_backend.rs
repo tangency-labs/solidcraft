@@ -387,14 +387,14 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
         let w = crate::blend::trimmed_mm(w);
         let why = shell_refusal_cause(failure);
-        return KernelError::Invalid(format!("shell: a wall of {t} mm does not fit: {why}; a wall of {w} mm builds"));
+        return KernelError::Invalid(format!("shell: the kernel refused a wall of {t} mm: {why}; a wall of {w} mm builds"));
     }
     match first {
         KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::WallFolds { .. }
             if matches!(failure, SmError::WallFolds { .. }) =>
         {
             KernelError::Invalid(format!(
-                "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+                "shell: the kernel refused a wall of {t} mm, and no thinner wall builds either, so the wall is not the obstacle: \
              a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
             ))
@@ -426,13 +426,24 @@ fn shell_refusal_cause(failure: &SmError) -> String {
             Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
-            Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::LoopGapUncertified => {
+                "a bridge across a gap in the outline of a face's offset is not certified within tolerance; no largest wall is certified".into()
+            }
             Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
                                            (a hole or a boss that crosses the round's edge on the open face, for example)"
                 .into(),
             Why::Collapses { radius, .. } => {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
+            Why::NarrowerThanWall { .. } => "a flat face (a ledge or a strip between two walls) is narrower than the wall, so its \
+                                             offset closes up, and the walls beside it do not meet across it"
+                .into(),
+            // exactly half: the two insets meet on one plane, which only that wall does
+            Why::WallsMeetAcross { distance, largest } if (distance.abs() - largest).abs() <= 1e-3 => format!(
+                "the wall is exactly half the width between two opposite faces (of a boss, for example), so their insets meet there; use a \
+                 wall slightly thinner or slightly thicker than {} mm",
+                mm(*largest)
+            ),
             Why::WallsMeetAcross { largest, .. } => format!(
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
@@ -462,10 +473,15 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
-    Ok((moved_faces(r, h, b, &picked.input), picked.input))
+    let mut moved = moved_faces(r, h, b, &picked.input);
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+        moved = settled;
+    }
+    Ok((moved, picked.input))
 }
 
-fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
+/// `r` with `history`, the picked faces recorded as moved (Modified).
+pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
     let h = history.map(|mut h| {
         for f in &mut h.faces {
             if f.change == Change::Kept && f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { face, .. } if chosen.contains(face))) {
@@ -500,7 +516,13 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         return Ok(b.unchanged_step());
     }
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
-    Ok(moved_faces(r, h, b, &[chosen]).with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+    let mut moved = moved_faces(r, h, b, &[chosen]);
+    // Not turned, a flat face moves by the part of the motion along its normal.
+    let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+        moved = settled;
+    }
+    Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
 }
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
@@ -606,7 +628,7 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// around them extended or trimmed to meet them. A tilted face is the face itself (Modified).
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
-pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
@@ -616,17 +638,150 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     if normal.dot(pull).abs() < 1e-9 {
         return Err(KernelError::Failed("the neutral plane is parallel to the pull direction".into()));
     }
-    const NAME: &str = "draft";
-    b.require_brep(NAME)?;
+    b.require_brep(DRAFT)?;
     let (sb, order) = smlib_operand_ordered(b)?;
-    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
+    let picked = match faces.into() {
+        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
+    };
+    draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// Which faces [`draft`] tilts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Draft<'a> {
+    /// The faces at these points ([`picked_faces`]).
+    At(&'a [Vec3]),
+    /// The faces with these numbers in the body's face order, as a feature that sorts the faces
+    /// itself has them (Parting Draft): handed to SMLib by index, as the faces picked at points
+    /// are, so the faces drafted are exactly these.
+    Numbered(&'a [usize]),
+}
+
+/// Faces picked at points, as a slice.
+impl<'a> From<&'a [Vec3]> for Draft<'a> {
+    fn from(at: &'a [Vec3]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// Faces picked at points, as an array.
+impl<'a, const N: usize> From<&'a [Vec3; N]> for Draft<'a> {
+    fn from(at: &'a [Vec3; N]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// The operation name of [`draft`].
+const DRAFT: &str = "draft";
+
+/// The faces `faces` of `b` (by number) as [`draft`] hands them to SMLib: each once, in SMLib's
+/// numbering (`sb` the SMLib form `b` keeps, only read here, `order` the record's numbering:
+/// [`smlib_operand_ordered`]).
+fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Result<PickedFaces> {
+    if let Some(f) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{DRAFT}: the body has no face {f}")));
+    }
+    let mut input: Vec<usize> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if !input.contains(&f) {
+            input.push(f);
+        }
+    }
+    let smlib = match order {
+        Some(order) => in_smlib_order(DRAFT, &input, order)?,
+        None => numbered_apart(DRAFT, b, sb, &input)?,
+    };
+    Ok(PickedFaces { input, smlib })
+}
+
+/// The SMLib face of each face `faces` of `b`, where SMLib numbers its faces apart from `b`'s
+/// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
+/// ([`one_each`]).
+fn numbered_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    // on a copy: the kept form is shared, and reading its face points runs the kernel on it
+    let probe = sb.try_clone().map_err(|e| failed(op, "copy for face points", e))?;
+    let inside = probe.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
+    let reach = exact_pick_reach(b);
+    let mut on = Vec::new();
+    for p in &inside {
+        on.push(b.face_within(Vec3::new(p[0], p[1], p[2]), reach)?);
+    }
+    one_each(op, &on, faces)
+}
+
+/// The SMLib face of each face `faces`, from `on`, the face of `b` each SMLib face's inside point
+/// lies on (by SMLib's number). Each face must be met by exactly one SMLib face: none, or two (a
+/// point that fell on a neighbour, as one on a tip's edge can), is refused rather than guessed,
+/// so a draft never tilts a face it wasn't asked to.
+pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Result<Vec<usize>> {
+    faces
+        .iter()
+        .map(|&f| {
+            let mut meeting = on.iter().enumerate().filter(|(_, g)| **g == Some(f)).map(|(j, _)| j);
+            match (meeting.next(), meeting.next()) {
+                (Some(j), None) => Ok(j),
+                (None, _) => Err(KernelError::Failed(format!("{op}: face {f} has no face in SMLib's numbering"))),
+                (Some(_), Some(_)) => Err(KernelError::Failed(format!("{op}: face {f} matches more than one face in SMLib's numbering"))),
+            }
+        })
+        .collect()
+}
+
+/// The draft of the faces `picked` of `b` (`sb` the SMLib form `b` keeps, `order` its numbering) about
+/// `neutral` (its unit `normal`) along the unit `pull`.
+#[allow(clippy::too_many_arguments)]
+fn draft_picked(
+    b: &Body,
+    sb: &Brep,
+    order: Option<Order>,
+    picked: PickedFaces,
+    neutral: &solidcore_record::Plane,
+    pull: Vec3,
+    normal: Vec3,
+    angle: f64,
+) -> Result<Body> {
+    const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
-    let r = tagged
-        .draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
-        .map_err(|e| refused(NAME, None, e))?;
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let r = tagged.draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle).map_err(|e| {
+        let face = refused_face(&e).and_then(|f| record_face(order.as_ref(), f, b.face_count()));
+        on_face(refused(NAME, None, e), face)
+    })?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     Ok(moved_faces(r, h, b, &picked.input))
+}
+
+/// The face SMLib's refusal names, by its index among the faces of the copy it was given.
+pub(crate) fn refused_face(e: &SmError) -> Option<usize> {
+    match e {
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { face, .. })
+        | SmError::RefusedWithDiagnostic { refusal: solidcore_ops::Error::OffsetRefused { face, .. }, .. } => *face,
+        _ => None,
+    }
+}
+
+/// SMLib's face `face` of a copy numbered by `order` (`faces[i]` the record face of SMLib's face
+/// `i`, none for the record's own order) as a face of the body's record, which has `count`
+/// faces; `None` where the copy's numbering isn't known or the face isn't the record's.
+pub(crate) fn record_face(order: Option<&Order>, face: usize, count: usize) -> Option<usize> {
+    let order = order?;
+    let mapped = if order.faces.is_empty() { Some(face) } else { order.faces.get(face).copied() };
+    mapped.filter(|&f| f < count)
+}
+
+/// `error` naming record face `face` of the body, where it is the library's call refused
+/// ([`KernelError::Wrapper`]); its failure code kept ([`crate::failure::code_for`]).
+pub(crate) fn on_face(error: KernelError, face: Option<usize>) -> KernelError {
+    let code = crate::failure::code_for(&error);
+    match (error, face) {
+        (KernelError::Wrapper { call, mut error, note }, Some(face)) => {
+            // a face past `u32::MAX` isn't named: the refusal stands without it
+            error.face = u32::try_from(face).ok();
+            crate::failure::with_code(KernelError::Wrapper { call, error, note }, code)
+        }
+        (error, _) => error,
+    }
 }
 
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {

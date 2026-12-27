@@ -541,6 +541,30 @@ impl<O: std::fmt::Debug> std::fmt::Debug for GlobalSolver<'_, O> {
     }
 }
 
+/// The proof work [`subtree_height`] charges for a tree of `n` nodes: state n + canonical
+/// heights 8n + DFS slots 16(4n+4) + headers 72; at most 9n+1 initialization, pop and child
+/// visits, even with shared DAG children.
+fn height_walk_cost(n: usize) -> Option<u64> {
+    u64::try_from(n)
+        .ok()
+        .and_then(|n| n.checked_mul(82))
+        .and_then(|n| n.checked_add(137))
+}
+
+/// Charge `work` what [`subtree_height`] would for a tree of `n` nodes, for a height a tree
+/// kept ([`Tree::checked_height`]): a solve stops on the same budget either way.
+fn charge_height_walk(n: usize, operation: &'static str, work: Option<&ProofWork>) -> Result<()> {
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let capacity = n.checked_mul(4).and_then(|n| n.checked_add(4));
+    if work.charge(height_walk_cost(n).filter(|_| capacity.is_some())) {
+        Ok(())
+    } else {
+        Err(work.stopped(operation))
+    }
+}
+
 /// Height of the subtree of `tree` below `top` along the child links (a leaf
 /// is 0), with an explicit stack; `InvalidInput` when the links are cyclic.
 /// Each node is measured once, so shared children cost nothing extra.
@@ -555,14 +579,7 @@ fn subtree_height<O: Copy + PartialEq>(
     let n = tree.nodes().len();
     let stack_capacity = if let Some(work) = work {
         let capacity = n.checked_mul(4).and_then(|n| n.checked_add(4));
-        // State n + canonical heights8n + DFS slots16(4n+4) + headers72;
-        // <=9n+1 initialization/pop/child visits, even with shared DAG children.
-        let cost = u64::try_from(n)
-            .ok()
-            .and_then(|n| n.checked_mul(82))
-            .and_then(|n| n.checked_add(137))
-            .filter(|_| capacity.is_some());
-        if !work.charge(cost) {
+        if !work.charge(height_walk_cost(n).filter(|_| capacity.is_some())) {
             return Err(work.stopped(operation));
         }
         capacity.map(|capacity| (capacity, work))
@@ -901,12 +918,18 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         let mut total = 0usize;
         for (i, slot) in branch.iter().enumerate() {
             if let Some(top) = *slot {
-                total = total.saturating_add(subtree_height(
-                    self.tree(i)?,
-                    top,
-                    OP,
-                    self.proof_work.as_ref(),
-                )?);
+                let tree = self.tree(i)?;
+                let work = self.proof_work.as_ref();
+                // A tree checked before and unchanged since keeps its height (#32127): the
+                // same trees are solved over again and again (a blend's chain of edges), and
+                // walking every node each time was the most of a solve. The proof work is
+                // charged as for the walk, so a budget stops where it did.
+                let (height, kept) =
+                    tree.checked_height(top, || subtree_height(tree, top, OP, work))?;
+                if kept {
+                    charge_height_walk(tree.nodes().len(), OP, work)?;
+                }
+                total = total.saturating_add(height);
             }
         }
         if total > MAX_SOLVE_DEPTH {

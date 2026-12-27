@@ -1141,7 +1141,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     let prepared = [sheet.prepare().unwrap()];
     let provider = Provider::default();
     let pages: [&dyn Pictures; 1] = [&provider];
-    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
+    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[254.0] })).unwrap();
     let file = text(&bytes);
     let page = content(&bytes);
     assert_eq!(page.matches(" Do").count(), 2, "{page}");
@@ -1170,8 +1170,9 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     assert!(!text(&plain).contains("/Subtype /Image"));
     // A source for each page, at a resolution a picture may have.
     let none: [&dyn Pictures; 0] = [];
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: &[254.0] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[5000.0] })).is_err());
 }
 
 /// Asked to, a sheet PDF asks a viewer to print it at its true size: `/PrintScaling /None` in the

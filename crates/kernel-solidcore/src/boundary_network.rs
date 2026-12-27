@@ -269,6 +269,15 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+        // a failure of the kernel's fit, not of the input: still a failure, now with its reason
+        R::FitFailed { what, failure } => {
+            let fit = match what {
+                Some(Fitted::Curve(c)) => format!("the fit of {}", label(c)),
+                Some(Fitted::CrossTangent(c)) => format!("the fit of the cross-boundary tangent along {}", label(c)),
+                None => "the fit of the surface through the curves".to_owned(),
+            };
+            KernelError::Failed(format!("boundary surface: {fit} failed: {failure}"))
+        }
     }
 }
 

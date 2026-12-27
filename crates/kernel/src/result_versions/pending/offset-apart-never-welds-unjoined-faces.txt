@@ -1,0 +1,1 @@
+offset: Surface Offset sews two moved faces only where the faces they came from share an edge, so a face whose moved edge or corner lands on another face it shares no edge with stays apart from it instead of being welded to it; a Frame Trim coped with a gap to a surface body of such faces is coped to the sheet so made (#33587)

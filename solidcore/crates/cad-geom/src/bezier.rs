@@ -205,6 +205,34 @@ impl SpaceBezier {
             .unwrap_or_default()
     }
 
+    /// Its vector area ½∫ (r − `about`) × r′, by 8-point Gauss–Legendre on each of
+    /// [`LENGTH_PIECES`] pieces: exact to rounding for a polynomial span of degree up to 8 (the
+    /// integrand's degree is at most twice the span's less one), and for a span in a plane
+    /// square to that plane however it is weighted, since every sample is. The vector areas of a
+    /// closed chain of spans, about one point, add up to the area it encloses along its normal.
+    pub fn vector_area(&self, about: Vec3) -> Option<Vec3> {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for i in 0..LENGTH_PIECES {
+            let (a, b) = (
+                i as f64 / LENGTH_PIECES as f64,
+                (i + 1) as f64 / LENGTH_PIECES as f64,
+            );
+            let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+            for (x, w) in GAUSS_8 {
+                let t = mid + half * x;
+                let (p, d) = (self.point(t)?, self.derivative(t)?);
+                let r = Vec3::new(p.x - about.x, p.y - about.y, p.z - about.z);
+                let k = 0.5 * w * half;
+                sum = Vec3::new(
+                    sum.x + k * (r.y * d.z - r.z * d.y),
+                    sum.y + k * (r.z * d.x - r.x * d.z),
+                    sum.z + k * (r.x * d.y - r.y * d.x),
+                );
+            }
+        }
+        Some(sum)
+    }
+
     /// The derivative at `x`: the quotient rule on the homogeneous curve and its hodograph.
     pub fn derivative(&self, x: f64) -> Option<Vec3> {
         let c = self.ctrl();

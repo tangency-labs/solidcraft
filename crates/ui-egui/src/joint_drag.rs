@@ -11,7 +11,10 @@
 //! not captured (a free move, or an exploded view that leaves the grabbed part in place), whose
 //! shown frames would start from where the design has the parts, one in a design with more joints
 //! than the release's `from` takes, and one with the assembly's Move handles open or a component
-//! active in its place.
+//! active in its place. With contact sets on, a frame checks at most [`FRAME_CHECKS`] positions
+//! for contact: where the pointer is further ahead, the part goes part of the way and trails it, and
+//! the next frames, run at once with the pointer still, go on until it catches up. Letting go leaves
+//! it where the last frame put it.
 //! A part a shown exploded view moves apart still drags where it is drawn: the grabbed point is
 //! taken with the shown placement, and the reach asks for the pointer's point less the shift the
 //! view adds (#25873).
@@ -57,6 +60,10 @@ pub struct Drag {
     pivot: Option<Pivot>,
     /// Where the pointer was in the plane last frame.
     pointer: Vec3,
+    /// For a part turning about its pivot, the turn the last frame reached for and stopped short
+    /// of on its contact checks ([`FRAME_CHECKS`]): the next frames reach for it, and the pointer's
+    /// moves turn on from it.
+    ahead: Option<Aim>,
     /// How its frames reach the design.
     frames: Frames,
     /// Which joints of its chain move (the Navigation Bar's Drag, as the drag began).
@@ -75,7 +82,10 @@ enum Frames {
     /// the step off and puts it back, so while it is the drag's it stays on top: when it no longer
     /// is (an undo took it back), the drag ends. The length tells it from an earlier step that goes
     /// back to the same design: hiding or showing something leaves the design as it was.
-    Applied { step: Option<(usize, Arc<Document>)> },
+    /// `behind`: the last frame moved the part but ran out of its contact checks short of the
+    /// pointer ([`FRAME_CHECKS`]), or of the intersections or work its drive may make: the next frame
+    /// goes on without waiting for the pointer.
+    Applied { step: Option<(usize, Arc<Document>)>, behind: bool },
 }
 
 /// A drag whose frames are shown before the release applies the last.
@@ -210,7 +220,8 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             normal,
             pivot: None,
             pointer: at,
-            frames: Frames::Applied { step: None },
+            ahead: None,
+            frames: Frames::Applied { step: None, behind: false },
             scope: crate::drag_scope::reach_scope(app),
         });
         return true;
@@ -269,7 +280,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let revision = app.session.design_revision();
     let s = &app.session;
     let frames = if on_the_design(app) {
-        Frames::Applied { step: None }
+        Frames::Applied { step: None, behind: false }
     } else {
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),
@@ -289,7 +300,8 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // frame gets to it, so the drag's first frame is already drawn by moving the bodies.
     app.viewport.hover = None;
     let scope = crate::drag_scope::reach_scope(app);
-    app.viewport.joint_drag = Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, frames, scope });
+    app.viewport.joint_drag =
+        Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, ahead: None, frames, scope });
     true
 }
 
@@ -334,18 +346,47 @@ fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
 
 /// What a frame reaches for with the pointer at `target` in the drag's plane, the part placed by
 /// `world` now: the point under the pointer, or, for a part that only turns about a pivot, the
-/// pointer's move across the line from the pivot as a turn on a sphere about it. `None` when the
-/// pointer's move turns nothing.
+/// pointer's move across the line from the pivot as a turn on a sphere about it, on from the turn
+/// the last frame stopped short of ([`Drag::ahead`]) if it did. `None` when the pointer's move
+/// turns nothing and no turn is left to reach.
 fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
     let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None }) };
-    let arm = apply_point(world, d.local) - pv.at;
-    let out = arm.normalized()?;
-    let moved = target - d.pointer;
-    let across = moved - out * moved.dot(out);
-    let angle = across.len() / arm.len().max(pv.radius);
-    let k = out.cross(across).normalized().filter(|_| angle.is_finite() && angle > 0.0)?;
-    let z = turned(apply_vector(world, Vec3::Z), k, angle).normalized()?;
-    Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z) })
+    let (grabbed, axis) = match d.ahead {
+        Some(Aim { to, z: Some(z) }) => (to, z),
+        _ => (apply_point(world, d.local), apply_vector(world, Vec3::Z)),
+    };
+    let turn = || {
+        let arm = grabbed - pv.at;
+        let out = arm.normalized()?;
+        let moved = target - d.pointer;
+        let across = moved - out * moved.dot(out);
+        let angle = across.len() / arm.len().max(pv.radius);
+        let k = out.cross(across).normalized().filter(|_| angle.is_finite() && angle > 0.0)?;
+        let z = turned(axis, k, angle).normalized()?;
+        Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z) })
+    };
+    turn().or(d.ahead)
+}
+
+/// The most positions a frame of a drag with contact sets on checks for contact (`joint.reach`'s
+/// `frame_checks`): what keeps a frame short where the pointer is far ahead of the part. A reach
+/// seldom needs as many, so most frames end where they would without it; it bounds the frame of a
+/// move that needs hundreds.
+pub(crate) const FRAME_CHECKS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// [`FRAME_CHECKS`] for this test's thread, unless a test sets fewer.
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(FRAME_CHECKS) };
+}
+
+/// [`FRAME_CHECKS`], or what a test set.
+fn frame_checks() -> usize {
+    #[cfg(test)]
+    let checks = CHECKS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let checks = FRAME_CHECKS;
+    checks
 }
 
 /// `joint.reach`'s parameters for a frame of a drag: the occurrence's point now at `at` (world)
@@ -403,7 +444,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     // Frames run on the design keep the drag's one undo step on top of the history. Once it is no
     // longer on top (an undo took it back), the drag ends where the design is: its next frame
     // would take the step on top, an earlier edit's, for its own and fold the drag into it.
-    if let Frames::Applied { step: Some((len, doc)) } = &d.frames
+    if let Frames::Applied { step: Some((len, doc)), .. } = &d.frames
         && !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)))
     {
         return;
@@ -437,12 +478,23 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         if let Some(aimed) = aimed {
             if let Frames::Shown(sh) = &mut d.frames {
                 show(app, d.occurrence, &d.path, d.local, d.scope, sh, aimed);
-            } else if let Frames::Applied { step } = &mut d.frames {
-                let pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope), step.is_some());
+            } else if let Frames::Applied { step, behind } = &mut d.frames {
+                let mut params = reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope);
+                if app.session.doc.assembly.contact_enabled {
+                    params["frame_checks"] = json!(frame_checks());
+                }
+                let (pushed, short) = apply(app, params, step.is_some());
+                *behind = short;
                 // The step the first frame that moved put on top; later frames put that one back.
                 let undo = &app.session.undo;
                 *step = if pushed { step.take().or_else(|| undo.last().map(|s| (undo.len(), s.doc.clone()))) } else { None };
+                // A turn about the pivot stopped short on its checks: the next frames reach for the
+                // rest of it, with the pointer still too.
+                d.ahead = (*behind && d.pivot.is_some()).then_some(aimed);
             }
+        } else if let Frames::Applied { behind, .. } = &mut d.frames {
+            // No frame runs, so none is left to go on with.
+            *behind = false;
         }
     }
     app.viewport.joint_drag = Some(d);
@@ -478,14 +530,18 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
 /// Run one frame on the design: `joint.reach` with `params`. One undo step for the whole drag:
 /// the first frame's, kept on top while the others run (not truncated by depth, which a full
 /// history would make lose its oldest steps frame by frame). `pushed`: that step is on top
-/// already; returns whether it is now.
-fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> bool {
+/// already; returns whether it is now, and whether the frame moved the part and stopped short on
+/// its `frame_checks` or on the intersections or work one drive may make ([`stopped_short`]), so
+/// that the next goes on from there.
+fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let own = if pushed { app.session.undo.pop() } else { None };
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
     // so its length says nothing).
     let before = app.session.doc.clone();
-    let moved = app.run("joint.reach", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
-    match own {
+    let reply = app.run("joint.reach", params);
+    let moved = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+    let behind = moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && stopped_short(r));
+    let pushed = match own {
         Some(step) => {
             if moved {
                 app.session.undo.pop();
@@ -494,7 +550,26 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> bool {
             true
         }
         None => moved,
-    }
+    };
+    (pushed, behind)
+}
+
+/// Whether a frame's `joint.reach` reply stopped short on its contact checks, or on the
+/// intersections or work one drive may make. A frame that moved nothing would do the same again.
+/// One that ran out of intersections or work goes on only where its drive got past its start, at
+/// least one of the positions it spaces evenly: each such frame takes the part that much nearer
+/// where it is going.
+fn stopped_short(reply: &Value) -> bool {
+    let budget = &reply["stopped_by_budget"];
+    budget["budget"] == solidcraft_engine::cmd::FRAME_BUDGET
+        || ((budget["budget"] == "intersections" || budget["budget"] == "work") && budget["fraction"].as_f64().is_some_and(|f| f > 0.0))
+}
+
+/// Whether the drag's part trails the pointer: its last frame stopped short on its contact checks
+/// ([`FRAME_CHECKS`]), intersections or work. The view then draws again at once, and that frame goes
+/// on with the pointer where it is.
+pub fn behind(app: &SolveApp) -> bool {
+    app.viewport.joint_drag.as_ref().is_some_and(|d| matches!(d.frames, Frames::Applied { behind: true, .. }))
 }
 
 /// Let go: one `joint.reach` puts the design where the last frame showed it. It starts `from` the
@@ -520,7 +595,10 @@ pub fn end(app: &mut SolveApp) {
     if from.as_array().is_some_and(|f| !f.is_empty()) {
         params["from"] = from;
     }
-    let _ = app.run("joint.reach", params);
+    let result = app.run("joint.reach", params.clone());
+    // The reach is `continuous` like the frames, which the journal skips: the release is the
+    // drag's one command, so it is written down.
+    crate::issue_report::ticket::record_released(app, "joint.reach", &params, &result);
 }
 
 /// Whether Escape cancels the drag under way: one whose frames are shown. A drag whose frames run
@@ -692,6 +770,22 @@ mod tests {
         h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers });
         h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
         play(h);
+    }
+
+    /// A frame that ran out of its contact checks goes on with the pointer still, and so does one
+    /// that ran out of the intersections or the work one drive may make once it got past its start;
+    /// one that got nowhere, or stopped for anything else, waits for the pointer.
+    #[test]
+    fn a_frame_out_of_intersections_or_work_past_its_start_goes_on_with_the_pointer_still() {
+        let reply = |budget: &str, fraction: f64| json!({"moved": true, "stopped_by_budget": {"budget": budget, "fraction": fraction}});
+        for budget in [solidcraft_engine::cmd::FRAME_BUDGET, "intersections", "work"] {
+            assert!(super::stopped_short(&reply(budget, 0.4)), "{budget}");
+        }
+        for budget in ["intersections", "work"] {
+            assert!(!super::stopped_short(&reply(budget, 0.0)), "{budget}");
+        }
+        assert!(!super::stopped_short(&reply("samples", 0.4)));
+        assert!(!super::stopped_short(&json!({"moved": true})));
     }
 
     fn release(h: &mut Harness, b: egui::Pos2) {
@@ -1179,7 +1273,10 @@ mod tests {
         let shown_y = shown_arm_reach(&h);
         assert!((shown_y - 60.0).abs() < 0.5, "the view shows the arm turned a quarter round: {shown_y}");
         let target = shown(&h).and_then(|sh| sh.last.as_ref().map(|l| l.1.to)).expect("a frame");
+        let reaches = |h: &Harness| h.app.issue_report.steps.iter().filter(|s| s["command"] == "joint.reach").count();
+        assert_eq!(reaches(&h), 0, "the frames of a drag are not steps");
         release(&mut h, b);
+        assert_eq!(reaches(&h), 1, "the release is written down once, as the drag's one command");
         assert!(h.app.session.drag_preview.is_none());
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
         assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-6, "the design ends where the last frame showed it");
@@ -1337,6 +1434,58 @@ mod tests {
     /// The slot of body `name` in the motion table (0: none).
     fn slot_of(h: &Harness, name: &str) -> u32 {
         h.app.viewport.palette.lock().unwrap().slots(name).map_or(0, |s| s.motion)
+    }
+
+    /// W73: a weld bead on a dragged part keeps its texture. The frames of the drag move the arm's
+    /// bodies on the GPU without building the scene again, so each triangle of the bead's picture
+    /// names the bead's own slot in the motion table, which the drag moves.
+    #[test]
+    fn a_drag_moves_a_weld_bead_s_texture_with_its_part() {
+        let (mut h, _, a, b) = hinged_arm();
+        run(&mut h, "assemble.finish", json!({}));
+        let arm = h.app.session.doc.find_component("Arm").expect("the arm");
+        run(&mut h, "component.activate", json!({"component": arm}));
+        run(&mut h, "solid.box", json!({"length": 30, "width": 2, "height": 10, "corner": [10, -1, 10], "operation": "new", "body_name": "Rib"}));
+        let state = h.app.session.world_state().unwrap();
+        // The arm's top and the rib's side: the fillet weld lies between them.
+        let face = |n: [f64; 3], p: [f64; 3]| {
+            let mut faces = state.bodies.iter().flat_map(|b| (0..b.body.face_count()).map(move |f| (b, f)));
+            let (body, index) = faces
+                .find(|(b, f)| b.body.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .expect("the face");
+            json!({"face": p, "body": body.name, "index": index})
+        };
+        let line = [face([0.0, 0.0, 1.0], [25.0, -2.0, 10.0]), face([0.0, -1.0, 0.0], [25.0, -1.0, 15.0])];
+        run(&mut h, "weld.create", json!({"weld_type": "fillet", "process": "135", "size": {"a": 1}, "picks": {"line": line}}));
+        // As a body, the bead can be one of the arm's.
+        let made = run(&mut h, "weld.to_bodies", json!({}));
+        let bead = made["converted"][0]["body"].as_str().expect("the bead's body").to_string();
+        run(&mut h, "component.move_bodies", json!({"bodies": [bead], "component": arm}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(2);
+        let slots = |h: &Harness| -> Vec<u32> {
+            crate::viewport::build_scene(&h.app).images.iter().filter(|i| i.tiled).flat_map(|i| i.moved_by.clone()).collect()
+        };
+        let slot = slot_of(&h, &bead);
+        assert_ne!(slot, 0, "the bead has a slot in the motion table");
+        let named = slots(&h);
+        assert!(!named.is_empty() && named.iter().all(|s| *s == slot), "every triangle of its picture names it: {named:?}, not {slot}");
+        press_and_move(&mut h, a, b);
+        h.frames(1);
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert_eq!(motions.len(), 3, "the arm, the rib and the bead move on the GPU");
+        assert_ne!(motions.of(slot), solidcraft_viewport_gpu::view::UNMOVED, "the bead, and its picture with it");
+        release(&mut h, b);
     }
 
     /// #6325: on a GPU viewport the frames of a drag move the arm on the GPU. The world shown
@@ -1593,6 +1742,141 @@ mod tests {
         let next = first + solidcraft_engine::cmd::MAX_REACH_JOINTS as u64 + 1;
         h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Revolute, next));
         assert!(super::on_the_design(&h.app), "joints that can move past the limit run the frames on the design");
+    }
+
+    /// With contact sets on, a frame checks a few positions for contact at most ([`super::FRAME_CHECKS`],
+    /// one here): a pointer that jumps far ahead in one move takes the arm on over several frames
+    /// with the pointer still, each asking to be drawn at once, until it stops at the blocker where a
+    /// drag in small moves stops it, in one undo step that undo takes back.
+    #[test]
+    fn a_pointer_far_ahead_brings_the_arm_on_frame_by_frame_with_the_pointer_still() {
+        let (mut g, end, a, b) = blocked_arm();
+        let start = arm_at(&g, end);
+        run(&mut g, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+        run(&mut g, "contact.enable_sets", json!({"enabled": true}));
+        g.frames(2);
+        let stopped = drag_on_the_design(&mut g, end, a, b);
+        let (mut h, ..) = blocked_arm();
+        run(&mut h, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
+        h.frames(2);
+        let undo = h.app.session.undo.len();
+        super::CHECKS.with(|c| c.set(1));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.app.synthetic.push(egui::Event::PointerMoved(b));
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+        }
+        let first = arm_at(&h, end);
+        assert!(super::behind(&h.app), "one check does not take the arm all the way: {first:?}");
+        assert!(first.dist(start) > 1e-3 && first.dist(stopped) > 1.0, "the first frame goes part of the way: {first:?}");
+        let mut frames = 1;
+        while super::behind(&h.app) {
+            h.frame();
+            frames += 1;
+            assert!(frames < 200, "the arm still trails the pointer after {frames} frames: {:?}", arm_at(&h, end));
+        }
+        super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
+        let there = arm_at(&h, end);
+        assert!(frames >= 3 && there.dist(stopped) < 1e-3, "after {frames} frames at {there:?}, a drag in small moves at {stopped:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for its frames");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(there) < 1e-9, "the release leaves the arm where the last frame put it");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        run(&mut h, "edit.undo", json!({}));
+        assert!(arm_at(&h, end).dist(start) < 1e-9, "undo takes the whole drag back: {:?}", arm_at(&h, end));
+    }
+
+    /// The ball of [`ball_on_socket`] (turned about its pivot, no limits) in a contact set with a
+    /// grounded block beside it, seen from the top. Dragged by its top face along Y, it turns about
+    /// the world's X axis, which is its joint's pitch alone, and its top edge meets the block some
+    /// 15° round; the grab and the screen points of it and of 17 mm further along Y, some 40° round.
+    fn ball_beside_a_block() -> (Harness, Vec3, egui::Pos2, egui::Pos2) {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.joint_drag_trackball = true;
+        for (name, corner, size) in
+            [("Socket", [-5, -5, -10], [10, 10, 10]), ("Ball", [-10, -10, 0], [20, 20, 20]), ("Block", [-10, 15, 10], [10, 5, 10])]
+        {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        for name in ["Socket", "Block"] {
+            let o = h.app.session.doc.find_component(name).and_then(|c| h.app.session.doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+            run(&mut h, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        }
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut h, "joint.create", json!({"type": "ball", "a": at("Socket"), "b": at("Ball"), "flip": true, "name": "Ball joint"}));
+        run(&mut h, "contact.create", json!({"occurrences": ["Ball", "Block"]}));
+        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 150.0;
+        h.frames(3);
+        let grab = Vec3::new(0.0, 8.0, 20.0);
+        let (a, b) = (screen(&mut h, grab), screen(&mut h, grab + Vec3::new(0.0, 17.0, 0.0)));
+        (h, grab, a, b)
+    }
+
+    /// Where the ball's point `local` (its own coordinates) is in the design.
+    fn ball_at(h: &Harness, local: Vec3) -> Vec3 {
+        let doc = &h.app.session.doc;
+        let o = doc.find_component("Ball").and_then(|c| doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+        apply_point(&joints::occurrence_world(doc, o), local)
+    }
+
+    /// A part on a ball joint turns about its pivot by the pointer's move since the last frame.
+    /// With contact sets on and one check a frame, a pointer that jumps far ahead in one move and
+    /// is then held still turns the part on over several frames, each asking to be drawn at once,
+    /// until it stops at the block where a drag in small moves stops it: the turn the first frame
+    /// did not reach is not dropped, and the frames end.
+    #[test]
+    fn a_pointer_far_ahead_turns_a_part_on_a_ball_joint_on_frame_by_frame_with_the_pointer_still() {
+        let corner = Vec3::new(10.0, 10.0, 20.0);
+        let (mut g, grab, a, b) = ball_beside_a_block();
+        press_and_move(&mut g, a, b);
+        assert!(g.app.viewport.joint_drag.as_ref().is_some_and(|d| d.pivot.is_some()), "the ball turns about its pivot");
+        release(&mut g, b);
+        let stopped = (ball_at(&g, grab), ball_at(&g, corner));
+        assert!(stopped.1.y > 13.0 && stopped.1.y < 15.0 + 1e-6, "a drag in small moves turns the ball up to the block: {stopped:?}");
+        let (mut h, ..) = ball_beside_a_block();
+        super::CHECKS.with(|c| c.set(1));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.app.synthetic.push(egui::Event::PointerMoved(b));
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+        }
+        let first = ball_at(&h, corner);
+        assert!(super::behind(&h.app), "one check does not take the ball all the way: {first:?}");
+        assert!(first.dist(corner) > 1e-3 && first.dist(stopped.1) > 0.5, "the first frame goes part of the way: {first:?}");
+        let mut frames = 1;
+        while super::behind(&h.app) {
+            h.frame();
+            frames += 1;
+            assert!(frames < 200, "the ball still trails the pointer after {frames} frames: {:?}", ball_at(&h, corner));
+        }
+        super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
+        let there = (ball_at(&h, grab), ball_at(&h, corner));
+        assert!(
+            frames >= 3 && there.0.dist(stopped.0) < 1e-3 && there.1.dist(stopped.1) < 1e-3,
+            "after {frames} frames at {there:?}, a drag in small moves at {stopped:?}"
+        );
+        release(&mut h, b);
+        assert!(ball_at(&h, corner).dist(there.1) < 1e-9, "the release leaves the ball where the last frame put it");
     }
 
     /// While the view shows a move not captured yet (`occurrence.move` with `capture: false`, an

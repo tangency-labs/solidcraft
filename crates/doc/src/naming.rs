@@ -467,6 +467,20 @@ pub fn face_names(b: &ModelBody) -> Arc<Vec<String>> {
     names(b).faces.clone()
 }
 
+/// Names of a body's faces when they are already worked out, else `None`. It computes nothing, so
+/// the pointer passing over a face can ask without walking the history of a body nobody has
+/// named yet (that takes seconds on a large assembly opened just now). A moved copy has its
+/// source's names.
+pub fn face_names_ready(b: &ModelBody) -> Option<Arc<Vec<String>>> {
+    let mut at = b;
+    loop {
+        if let Some(known) = at.names.names.get() {
+            return Some(known.faces.clone());
+        }
+        at = at.names.copy_of.as_deref()?;
+    }
+}
+
 /// Whether face `index`'s name follows exact history (`false`: worked out from geometry, which an
 /// upstream edit can fool).
 pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
@@ -1081,7 +1095,10 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
         let bounds = b.body.exact_bounds().ok();
         for (fi, name) in names.iter_mut().enumerate() {
-            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            // A lemon (a turned barrel's side, #34092) keeps its name, as before it was read as a torus.
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())) else {
+                continue;
+            };
             let inherited = inputs.iter().any(|(input, _, source_names)| {
                 source_names.iter().enumerate().any(|(source, source_name)| {
                     source_name == proposed
@@ -1306,10 +1323,12 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     order.into_iter().map(|(j, _)| j).collect()
 }
 
-/// Each face's centre: the area-weighted centroid from the kernel.
+/// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
+/// designs hold the numbers these centres gave, and where two axes tie the last bits decide them, so
+/// they stay the mesh's: the exact centroids ([`solidcraft_kernel::Body::faces`]) would renumber the
+/// pieces and move a saved feature to another one (#34710).
 pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>> {
-    let fs = b.body.faces(0.01)?;
-    Ok(fs.into_iter().map(|f| f.centroid).collect())
+    b.body.mesh_face_centres(0.01)
 }
 
 /// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
@@ -1603,6 +1622,11 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
 pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+    vertex_near(b, at).map(|(i, _)| i)
+}
+
+/// [`vertex_index_at`] with how far that vertex is from `at`, for callers that rank bodies by it.
+pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1613,7 +1637,7 @@ pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
         .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, i)| i)
+        .map(|(d, i)| (i, d))
 }
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none

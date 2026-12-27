@@ -3,9 +3,9 @@
 
 use serde_json::{Value, json};
 
-/// Prompts advertised by `prompts/list`.
-pub(crate) fn definitions() -> Vec<Value> {
-    vec![
+/// Prompts advertised by `prompts/list`. Conjure mode adds `conjure-part` and `conjure-edit`.
+pub(crate) fn definitions(conjure: bool) -> Vec<Value> {
+    let mut out = vec![
         json!({
             "name": "model-part",
             "title": "Model a parametric part",
@@ -50,7 +50,29 @@ pub(crate) fn definitions() -> Vec<Value> {
                 {"name": "joint", "description": "Optional driving joint name to sweep through its range of motion", "required": false},
             ],
         }),
-    ]
+    ];
+    if conjure {
+        out.push(json!({
+            "name": "conjure-part",
+            "title": "Conjure a part from a drawing or spec",
+            "description": "Build a mechanical part step-by-step using Conjure's closed visual + numeric loop (auto screenshots, deltas, capture_views, cross_section, compare_picture, finalize_part)",
+            "arguments": [
+                {"name": "part", "description": "Short description or drawing specification of the part to build", "required": false},
+                {"name": "output_path", "description": "Optional STEP output path for finalize_part", "required": false},
+            ],
+        }));
+        out.push(json!({
+            "name": "conjure-edit",
+            "title": "Conjure-edit an existing STEP part",
+            "description": "Inspect, direct-edit or boolean-modify an existing STEP solid in its native coordinate frame with visual + section + numeric verification",
+            "arguments": [
+                {"name": "input_path", "description": "Optional STEP file path to open", "required": false},
+                {"name": "change", "description": "Requested geometric edit", "required": false},
+                {"name": "output_path", "description": "Optional STEP output path for finalize_part", "required": false},
+            ],
+        }));
+    }
+    out
 }
 
 /// Fill prompt `name` with validated string `args` (MCP `GetPromptResult`).
@@ -66,6 +88,13 @@ pub(crate) fn get(name: &str, args: &Value) -> Result<Value, String> {
         "assembly-clearance" => {
             ("Check assembly clearances, grounding, and motion interference", assembly_clearance_prompt(arg(args, "occurrences"), arg(args, "joint")))
         }
+        "conjure-part" => {
+            ("Build and verify a mechanical part with SolidCraft Conjure mode", conjure_part_prompt(arg(args, "part"), arg(args, "output_path")))
+        }
+        "conjure-edit" => (
+            "Edit and verify an existing STEP part with SolidCraft Conjure mode",
+            conjure_edit_prompt(arg(args, "input_path"), arg(args, "change"), arg(args, "output_path")),
+        ),
         _ => return Err(format!("unknown prompt `{name}`")),
     };
     Ok(json!({
@@ -183,6 +212,54 @@ fn assembly_clearance_prompt(occurrences: Option<&str>, joint: Option<&str>) -> 
          2. Verify grounding (`fixed` vs `floating`), unexpected `conflicts`, and per-occurrence `dof`. Inspect individual parts with `solidcraft://body/{name}` or `execute occurrence.properties` rather than dumping full `component.list`.\n\
          3. Check static overlaps and gaps (`execute contact.check`, `execute inspect.interference`, `execute inspect.clearance`).\n\
          4. For moving joints or motion studies, run `execute joint.sweep {\"report_gaps\":true, ...}`, `execute joint.find_limits`, or `execute motion.interference` without leaving the assembly out of its nominal pose. Report colliding pairs, minimum clearance in mm, stop angles/positions, and actionable clearance fixes.",
+    );
+    out
+}
+
+fn conjure_part_prompt(part: Option<&str>, output_path: Option<&str>) -> String {
+    let mut out = String::from("Build a mechanical part using SolidCraft Conjure mode (visual + numeric closed loop).\n\n");
+    if let Some(p) = part {
+        out.push_str(&format!("Part specification: {p}\n"));
+    }
+    if let Some(path) = output_path {
+        out.push_str(&format!("Target STEP path: {path}\n"));
+    }
+    if part.is_some() || output_path.is_some() {
+        out.push('\n');
+    }
+    out.push_str(
+        "Workflow:\n\
+         1. Call `skill_reference {\"skill\":\"solidcraft-conjure\"}` for command shapes and traps.\n\
+         2. Read every reference image/drawing first and write down the views, overall envelope (X/Y/Z mm), and every feature with dimensions and coordinates before touching CAD.\n\
+         3. Build one logical feature or cohesive sketch+extrude stage at a time (`call_command` or `batch`). Inspect the auto-returned isometric screenshot and `delta` after every step; verify the base solid's bounding box matches the drawing envelope immediately.\n\
+         4. Bookmark milestones with `checkpoint` before risky cuts, shells, or fillets (`restore_checkpoint` or `undo` if anything drifts).\n\
+         5. Call `capture_views {}` to compare Top/Front/Right/Iso against the drawing, `compare_picture` where clean orthographic outlines exist, `cross_section` for hidden bores/pockets/walls, and `body_topology {\"faces\":\"cylinders\"}` / `inspect.holes` to verify exact hole sizes and positions.\n\
+         6. Add fillets and chamfers last, then finish with `finalize_part` (confirming `ok: true` and passing round-trip STEP verification).",
+    );
+    out
+}
+
+fn conjure_edit_prompt(input_path: Option<&str>, change: Option<&str>, output_path: Option<&str>) -> String {
+    let mut out = String::from("Edit an existing STEP part using SolidCraft Conjure mode (visual + numeric closed loop).\n\n");
+    if let Some(p) = input_path {
+        out.push_str(&format!("Input STEP file: {p}\n"));
+    }
+    if let Some(c) = change {
+        out.push_str(&format!("Requested change: {c}\n"));
+    }
+    if let Some(o) = output_path {
+        out.push_str(&format!("Target STEP path: {o}\n"));
+    }
+    if input_path.is_some() || change.is_some() || output_path.is_some() {
+        out.push('\n');
+    }
+    out.push_str(
+        "Workflow:\n\
+         1. Call `open` on the input STEP file, then `capture_views {}` and `measure {}` to lock in the part's +X/+Y/+Z coordinate frame without moving or rescaling it.\n\
+         2. Locate every referenced face, bore, pocket, or edge with `body_topology`, `inspect.holes`, and `cross_section` before editing. Count every feature named in the request.\n\
+         3. Save `checkpoint {\"name\":\"input\"}`. Prefer direct B-rep edits (`solid.offset_face`, `solid.press_pull`, `face.delete`) for moving/removing existing faces, or clean primitives/sketches with `solid.combine` / `solid.extrude` (`operation: \"cut\"` or `\"join\"`) for new features.\n\
+         4. Verify with `capture_views {}`, `cross_section`, and `measure {}` that ONLY the requested change occurred in the expected direction and magnitude.\n\
+         5. Finish with `finalize_part` (`canonical_pose: false`) and confirm `ok: true`.",
     );
     out
 }

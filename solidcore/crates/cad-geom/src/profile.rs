@@ -373,7 +373,7 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
 }
 
 /// The distance between segments `ab` and `cd` (0 where they cross).
-fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
     let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
     if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
@@ -445,8 +445,13 @@ pub trait Seg2Geom {
     /// sweep reversed when mirrored, `angle + start` otherwise; the radius scaled). Points go
     /// through `f` itself, so a map exact on points stays exact.
     fn mapped(&self, f: impl Fn(Vec2) -> Vec2, arc: ArcMap) -> Seg2;
-    /// The smallest box round the piece: exact for a line and an arc, and for a curve within a
-    /// thousandth of a unit, read off its polyline.
+    /// The smallest box round the piece, from its own points, not a polyline's (which falls short
+    /// by up to its chord error, #34336): a line's ends; an arc's ends and the quarter points it
+    /// passes; a cubic's and a conic's ends and the points where x or y turns, the roots of their
+    /// derivatives (a quadratic in t for both, a conic's being the numerator of its quotient rule),
+    /// exact to round-off. A higher-degree Bézier's is never smaller than it and larger by at most
+    /// a billionth of its largest coordinate: the union of its parts' control boxes, halved until
+    /// each lies within the box of the points reached on the curve grown by that much.
     fn bounds(&self) -> Aabb2;
     /// Its length along the curve.
     fn length(&self) -> f64;
@@ -469,6 +474,41 @@ pub trait Seg2Geom {
     /// distance to its closest point ([`Seg2Geom::closest_param`]).
     fn distance_to(&self, p: Vec2) -> f64 {
         self.point_at(self.closest_param(p)).dist(p)
+    }
+    /// The pieces of the segment that none of `covers` runs along, in order along it, each longer
+    /// than `tol`. A cover runs along the segment when its start, middle and end are all within
+    /// `tol` of the segment as drawn ([`Seg2Geom::distance_to`]): one that only crosses it, or
+    /// touches it, covers nothing. It covers the span between the closest parameters of its two
+    /// ends. A segment nothing covers comes back whole, as the one piece. Each piece is a
+    /// [`Seg2Geom::part`], so its ends are where [`Seg2Geom::split_at`] puts them.
+    fn uncovered_by(&self, covers: &[Seg2], tol: f64) -> Vec<Seg2> {
+        let mut covered: Vec<(f64, f64)> = covers
+            .iter()
+            .filter(|c| {
+                [c.start(), c.mid(), c.end()]
+                    .iter()
+                    .all(|p| self.distance_to(*p) <= tol)
+            })
+            .map(|c| {
+                let (a, b) = (self.closest_param(c.start()), self.closest_param(c.end()));
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The end of the segment closes the last gap.
+        covered.push((1.0, 1.0));
+        let mut pieces = Vec::new();
+        let mut at = 0.0_f64;
+        for (from, to) in covered {
+            if from > at {
+                let piece = self.part(at, from);
+                if piece.length() > tol {
+                    pieces.push(piece);
+                }
+            }
+            at = at.max(to);
+        }
+        pieces
     }
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
@@ -730,7 +770,19 @@ impl Seg2Geom for Seg2 {
                 start,
                 sweep,
             } => crate::sketch::arc_bounds(center, radius, start, sweep),
-            _ => self.polyline(1e-3).into_iter().collect(),
+            Seg2::Cubic { p0, p1, p2, p3 } => {
+                // A third of the derivative: d0 (1 - t)² + 2 d1 (1 - t) t + d2 t².
+                let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
+                turning_box(self, d0 - d1 * 2.0 + d2, (d1 - d0) * 2.0, d0)
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                // The conic is N(t) / d(t) in the power basis ([`Seg2Geom::derivatives`]); the
+                // numerator of its derivative, N' d - N d', loses its cubic terms.
+                let (n0, n1, n2) = (a, apex * (2.0 * w) - a * 2.0, a - apex * (2.0 * w) + b);
+                let (e1, e2) = (2.0 * (w - 1.0), 2.0 * (1.0 - w));
+                turning_box(self, n2 * e1 - n1 * e2, (n2 - n0 * e2) * 2.0, n1 - n0 * e1)
+            }
+            Seg2::Bezier { n, ref p } => halved_box(bez(n, p)),
         }
     }
     fn length(&self) -> f64 {
@@ -1113,6 +1165,10 @@ pub trait Region2Geom {
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
     /// The region's centre of area.
     fn centroid(&self) -> Vec2;
+    /// The smallest box round the region: its pieces' boxes ([`Seg2Geom::bounds`]) together, so
+    /// it follows a curve, not its control points (holes included, though they lie inside). Empty
+    /// for a region with no pieces.
+    fn bounds(&self) -> Aabb2;
 }
 
 /// The chord error of the polylines a point is tested against.
@@ -1265,9 +1321,81 @@ impl Region2Geom for Region2 {
             o + c / a
         }
     }
+    fn bounds(&self) -> Aabb2 {
+        self.loops()
+            .flat_map(|l| &l.segs)
+            .fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds()))
+    }
 }
 
 // Helpers of Seg2Geom.
+/// The box round a curve's ends and the points where its x or its y turns: the roots inside
+/// (0, 1) of `a t² + b t + c`, taken per coordinate, which has the sign of the curve's derivative.
+fn turning_box(seg: &Seg2, a: Vec2, b: Vec2, c: Vec2) -> Aabb2 {
+    let mut bounds: Aabb2 = [seg.start(), seg.end()].into_iter().collect();
+    for t in roots_inside(a.x, b.x, c.x)
+        .into_iter()
+        .chain(roots_inside(a.y, b.y, c.y))
+        .flatten()
+    {
+        bounds.add(seg.point_at(t));
+    }
+    bounds
+}
+
+/// The roots of `a t² + b t + c` strictly inside (0, 1), by the form that loses no digits to
+/// cancellation (`q = -(b + sign(b) √disc) / 2`, roots `q / a` and `c / q`); a linear or a
+/// constant one has its root, or none, as `q / a` or `c / q` is not finite.
+fn roots_inside(a: f64, b: f64, c: f64) -> [Option<f64>; 2] {
+    let disc = b * b - 4.0 * a * c;
+    if disc.is_nan() || disc < 0.0 {
+        return [None, None];
+    }
+    let q = -0.5 * (b + det::sqrt(disc).copysign(b));
+    let inside = |t: f64| (t > 0.0 && t < 1.0).then_some(t);
+    [inside(q / a), inside(c / q)]
+}
+
+/// Most halvings [`halved_box`] makes: past them, the parts left keep their control boxes, which
+/// still hold them.
+const MAX_BOX_HALVINGS: usize = 1024;
+
+/// The box round a Bézier piece of controls `c`, never smaller than it: the piece is halved until
+/// each part's control box (which holds the part) lies within the box of the points reached on
+/// the curve, its ends and every halving point, grown by a billionth of its largest coordinate;
+/// the answer is the union of those parts' boxes, so it exceeds the curve's own by at most that.
+fn halved_box(c: &[Vec2]) -> Aabb2 {
+    let hull = |c: &[Vec2]| c.iter().copied().collect::<Aabb2>();
+    let eps = 1e-9
+        * c.iter()
+            .fold(1.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    let mut reached: Aabb2 = [c.first(), c.last()]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    let mut bounds = reached;
+    let mut parts = vec![c.to_vec()];
+    let mut halvings = 0;
+    while let Some(part) = parts.pop() {
+        let b = hull(&part);
+        let settled = b.min.x >= reached.min.x - eps
+            && b.min.y >= reached.min.y - eps
+            && b.max.x <= reached.max.x + eps
+            && b.max.y <= reached.max.y + eps;
+        if settled || halvings >= MAX_BOX_HALVINGS {
+            bounds = bounds.union(&b);
+            continue;
+        }
+        halvings += 1;
+        let (mid, left, right) = casteljau(&part, 0.5);
+        reached.add(mid);
+        parts.push(left);
+        parts.push(right);
+    }
+    bounds
+}
+
 /// Newton's method for the parameter of the point nearest `p`, from `t`, within `[lo, hi]`: the
 /// range closes in on the minimum, and a step that leaves it bisects.
 fn newton_closest(seg: &Seg2, p: Vec2, mut t: f64, mut lo: f64, mut hi: f64) -> f64 {
@@ -1557,6 +1685,109 @@ mod tests {
         );
     }
 
+    /// #34336: a curve's box is where it turns, to round-off, not its polyline's, which falls
+    /// short by up to the chord error. The cubic (2,5), (14,5), (14,15), (2,15) turns at x = 11
+    /// for t = 1/2; a polyline within a thousandth reads about 10.99924. The conic of weight 1/2
+    /// from (1/2, -√3/2) by (2, 0) to (1/2, √3/2) is the unit circle's third, its x turning at 1
+    /// when t = 1/2 (its derivative's numerator linear there). The quartic of x controls 0, 4, 8,
+    /// 4, 0 is x = 16 s (1 + s) for s = t (1 - t), 5 at t = 1/2; y = 4t. Its box is never
+    /// smaller and larger by at most a billionth of its largest coordinate (8), and round-off.
+    #[test]
+    fn a_curves_bounds_are_where_it_turns() {
+        let v = Vec2::new;
+        let boxed = |seg: Seg2| {
+            let b = seg.bounds();
+            [b.min.x, b.min.y, b.max.x, b.max.y]
+        };
+        let exact = |got: [f64; 4], want: [f64; 4]| {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{got:?} {want:?}"
+            );
+        };
+        exact(
+            boxed(Seg2::Cubic {
+                p0: v(2.0, 5.0),
+                p1: v(14.0, 5.0),
+                p2: v(14.0, 15.0),
+                p3: v(2.0, 15.0),
+            }),
+            [2.0, 5.0, 11.0, 15.0],
+        );
+        let h = det::sqrt(3.0) / 2.0;
+        exact(
+            boxed(Seg2::Conic {
+                a: v(0.5, -h),
+                apex: v(2.0, 0.0),
+                b: v(0.5, h),
+                w: 0.5,
+            }),
+            [0.5, -h, 1.0, h],
+        );
+        let quartic = bezier(&[
+            v(0.0, 0.0),
+            v(4.0, 1.0),
+            v(8.0, 2.0),
+            v(4.0, 3.0),
+            v(0.0, 4.0),
+        ])
+        .unwrap();
+        assert!(matches!(quartic, Seg2::Bezier { n: 4, .. }));
+        let got = boxed(quartic);
+        let want = [0.0, 0.0, 5.0, 4.0];
+        assert!(
+            got.iter()
+                .zip(want)
+                .enumerate()
+                .all(|(i, (a, b))| if i < 2 {
+                    *a <= b && b - a <= 1e-8
+                } else {
+                    *a >= b && a - b <= 1e-8
+                }),
+            "{got:?}"
+        );
+    }
+
+    /// #34336: a region's box is its pieces' boxes together, so it follows a curve, not its
+    /// controls. The cubic (2,5), (14,5), (14,15), (2,15) reaches x = 2/8 + 3·14/8 + 3·14/8 + 2/8
+    /// = 11 at t = 1/2, its farthest; its controls reach 14. Closed by a line, the region is 9
+    /// wide (2..11) and 10 high (5..15); with no pieces, the box is empty.
+    #[test]
+    fn a_regions_bounds_follow_its_curves() {
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Cubic {
+                        p0: v(2.0, 5.0),
+                        p1: v(14.0, 5.0),
+                        p2: v(14.0, 15.0),
+                        p3: v(2.0, 15.0),
+                    },
+                    Seg2::Line {
+                        a: v(2.0, 15.0),
+                        b: v(2.0, 5.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let b = region.bounds();
+        let got = [b.min.x, b.min.y, b.max.x, b.max.y];
+        assert!(
+            got.iter()
+                .zip([2.0, 5.0, 11.0, 15.0])
+                .all(|(a, w)| (a - w).abs() < 1e-3),
+            "{got:?}"
+        );
+        assert!((b.size().x - 9.0).abs() < 2e-3, "{:?}", b.size());
+        let empty = Region2 {
+            outer: Loop2 { segs: vec![] },
+            holes: vec![],
+        };
+        assert!(empty.bounds().is_empty());
+    }
+
     #[test]
     fn inradius_of_rectangles_circles_and_rings() {
         let close = |a: f64, b: f64| (a - b).abs() < 1e-3 * b.max(1.0);
@@ -1795,6 +2026,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The parts of a segment that no cover runs along: a line half covered leaves its other half,
+    /// an arc covered at both ends leaves the middle, covers that overlap count once, a cover that
+    /// only crosses or touches the segment covers nothing, and nothing covered leaves it whole.
+    #[test]
+    fn uncovered_by_leaves_the_parts_no_cover_runs_along() {
+        let v = Vec2::new;
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: v(a.0, a.1),
+            b: v(b.0, b.1),
+        };
+        let total = |pieces: &[Seg2]| pieces.iter().map(Seg2::length).sum::<f64>();
+        let base = line((0.0, 0.0), (10.0, 0.0));
+        let tol = 1e-3;
+        // Half covered: the other half is left, from 5 to 10.
+        let rest = base.uncovered_by(&[line((0.0, 0.0), (5.0, 0.0))], tol);
+        assert_eq!(rest.len(), 1);
+        assert!((total(&rest) - 5.0).abs() < 1e-9, "{rest:?}");
+        assert!((rest[0].start().x - 5.0).abs() < 1e-9 && (rest[0].end().x - 10.0).abs() < 1e-9);
+        // The ends covered, the middle left; overlapping covers and a cover given twice count once.
+        let middle = base.uncovered_by(
+            &[
+                line((0.0, 0.0), (3.0, 0.0)),
+                line((2.0, 0.0), (4.0, 0.0)),
+                line((8.0, 0.0), (10.0, 0.0)),
+                line((8.0, 0.0), (10.0, 0.0)),
+            ],
+            tol,
+        );
+        assert_eq!(middle.len(), 1);
+        assert!((total(&middle) - 4.0).abs() < 1e-9, "{middle:?}");
+        // Covered all along, however it is cut up: nothing is left.
+        assert!(
+            base.uncovered_by(
+                &[line((0.0, 0.0), (6.0, 0.0)), line((6.0, 0.0), (10.0, 0.0))],
+                tol
+            )
+            .is_empty()
+        );
+        // A cover that crosses it, or touches it with an end, covers nothing; no cover, nothing
+        // covered: the whole segment comes back.
+        for covers in [
+            vec![],
+            vec![line((5.0, -3.0), (5.0, 3.0))],
+            vec![line((5.0, 0.0), (5.0, 3.0))],
+        ] {
+            let whole = base.uncovered_by(&covers, tol);
+            assert_eq!(whole.len(), 1, "{covers:?}");
+            assert!((total(&whole) - 10.0).abs() < 1e-9);
+        }
+        // A part no longer than the tolerance is not a piece.
+        assert!(
+            base.uncovered_by(&[line((0.0, 0.0), (9.9995, 0.0))], tol)
+                .is_empty()
+        );
+        // An arc covered at both ends: a three-quarter circle, covered for its first and last
+        // quarter turns of 90 degrees, leaves the 90 degrees in the middle.
+        let arc = Seg2::Arc {
+            center: v(0.0, 0.0),
+            radius: 10.0,
+            start: 0.0,
+            sweep: 3.0 * FRAC_PI_2,
+        };
+        let covers = [arc.part(0.0, 1.0 / 3.0), arc.part(2.0 / 3.0, 1.0)];
+        let middle = arc.uncovered_by(&covers, tol);
+        assert_eq!(middle.len(), 1);
+        assert!(
+            (total(&middle) - 10.0 * FRAC_PI_2).abs() < 1e-6,
+            "{middle:?}"
+        );
+        assert!(
+            arc.uncovered_by(&[arc.part(0.0, 0.5), arc.part(0.5, 1.0)], tol)
+                .is_empty()
+        );
     }
 
     /// A point's distance from a segment is from the segment as drawn: past a line's end or an

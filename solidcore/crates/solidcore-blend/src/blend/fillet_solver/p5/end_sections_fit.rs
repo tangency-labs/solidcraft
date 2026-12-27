@@ -617,6 +617,55 @@ fn fold_factors_beyond(
     ]))
 }
 
+/// Whether a rail, classified against its face (`intervals`), runs past the far end of its side
+/// (each end along the side's `run`) and off the face there into the air: a run off the face
+/// that leaves it across the face's boundary at such an end (that vertex, or an edge from it)
+/// and whose middle lies outside the body's material. A run off the face elsewhere (the rail
+/// continued past the part's far side) is none of this end's.
+fn rail_leaves_face_into_air_past(
+    k: &Kernel,
+    target: &mut Brep,
+    curve: &Curve,
+    intervals: &[CurveInterval<FilletClassObject>],
+    run: &[(EdgeId, VertexId)],
+) -> Result<bool> {
+    for ivl in intervals {
+        if ivl.mid.point_class() != PointClassType::Unknown {
+            continue;
+        }
+        let mut at_far_end = false;
+        for pc in [&ivl.start, &ivl.end] {
+            let ends = match pc.object().map(FilletClassObject::target_entity) {
+                Some(Ok(EntityRef::Edge(e))) => {
+                    let (a, b) = edge::start_end_vertices(target, e)?;
+                    [a, b]
+                }
+                Some(Ok(EntityRef::Edgeuse(use_))) => match eu::edge(target, use_)? {
+                    Some(e) => {
+                        let (a, b) = edge::start_end_vertices(target, e)?;
+                        [a, b]
+                    }
+                    None => [None, None],
+                },
+                Some(Ok(EntityRef::Vertex(v))) => [Some(v), None],
+                _ => [None, None],
+            };
+            at_far_end |= ends
+                .into_iter()
+                .flatten()
+                .any(|v| run.iter().any(|&(_, far)| far == v));
+        }
+        if !at_far_end {
+            continue;
+        }
+        let at = curve.evaluate_point(k, 0.5 * (ivl.interval.min() + ivl.interval.max()))?;
+        if !crate::blend::fillet_overflow::in_material(k, target, at)?.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not the fork's (SolidCraft #27668): a rail of a convex blend that runs off its face past
 /// the far end of the face's side at an Nx1 end of mixed convexity
 /// ([`FilletSolver::mixed_end_runs_with_ops`]).
@@ -1064,6 +1113,21 @@ impl FilletSolver {
                                     rail_at_end_surface(k, target, g, &curve, v_point, approx_tol)?
                                 }
                             };
+                            // Not the fork's: a convex blend's rail that leaves its face into the
+                            // air before it meets the end face's surface at all (a chamfer
+                            // between two chamfered notches, its rail on the notch's wall
+                            // running out through the part's rim past the narrow tooth there)
+                            // has no end section for the End to cap: it overflows its face as a
+                            // run off it between the edge's ends does, and is built as a cliff
+                            // overflow, trimmed at its creases.
+                            if crossing.is_none()
+                                && !concave
+                                && rail_leaves_face_into_air_past(
+                                    k, target, &curve, &intervals, &run,
+                                )?
+                            {
+                                fit = false;
+                            }
                             // the ball over the rail's face: its surface and the solver's
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;

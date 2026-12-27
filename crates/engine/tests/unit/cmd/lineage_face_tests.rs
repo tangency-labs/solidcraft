@@ -1195,3 +1195,258 @@ fn split_low_cap_across_the_sketch_plane(taper: Option<&str>) {
     let t = reopened(&s);
     assert!((healthy(&t, "Under").0.origin.z + 2.).abs() < 1e-9, "{taper:?}");
 }
+
+/// A box with a joined cylinder, a suppressed hole far from it and a rib between the cylinder's
+/// side and top. The rib's end face is one of the faces its feature numbers.
+fn rib_on_a_cylinder() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 180, "width": 160, "height": 8, "corner": [-50, -80, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "solid.hole", json!({"position": [-45, -70, 8], "diameter": 6, "name": "Far"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Far", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 60], [80, 26]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 2, "curves": ["l1"], "name": "Rib1"}));
+    no_errors(&s);
+    s
+}
+
+/// The middle of the rib's end face, and of its copy turned 60 degrees about Z.
+const RIB_END: [f64; 3] = [72.35, 0.0, 17.0];
+const RIB_END_COPY: [f64; 3] = [36.175, 62.656937963804126, 17.0];
+
+fn v(p: [f64; 3]) -> solidcraft_kernel::api::record::Vec3 {
+    solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])
+}
+
+/// The name of the face a name and a point find, `None` when they find none.
+fn found_face(s: &Session, name: &str, at: [f64; 3]) -> Option<String> {
+    let state = s.model.state();
+    let hit = solidcraft_doc::naming::locate_face(&state, name, v(at))?;
+    Some(solidcraft_doc::naming::face_names(&state.bodies[hit.body])[hit.face].to_string())
+}
+
+/// The name of the face with its middle at `at`.
+fn face_at_middle(s: &mut Session, at: [f64; 3]) -> String {
+    let faces = run(s, "model.faces", json!({"body": "Body1"}));
+    let near = |f: &&Value| (0..3).all(|k| (f["centroid"][k].as_f64().unwrap() - at[k]).abs() < 1e-6);
+    let face = faces["faces"].as_array().unwrap().iter().find(near).unwrap_or_else(|| panic!("no face at {at:?}: {faces}"));
+    face["name"].as_str().unwrap().to_string()
+}
+
+/// The points of sketch `sketch` as the model has them, its links read again (the document keeps
+/// those of the sketch's last edit).
+fn linked_points(s: &Session, sketch: &str) -> Vec<[f64; 2]> {
+    let id = s.doc.find_feature(sketch).unwrap().id;
+    let state = s.model.state();
+    let solved = state.sketches.iter().find(|k| k.feature == id).unwrap_or_else(|| panic!("{sketch}"));
+    let saved = serde_json::to_value(&solved.sketch).unwrap();
+    saved["points"].as_array().unwrap().iter().map(|p| [p["pos"][0].as_f64().unwrap(), p["pos"][1].as_f64().unwrap()]).collect()
+}
+
+fn assert_same_points(a: &[[f64; 2]], b: &[[f64; 2]]) {
+    assert_eq!(a.len(), b.len(), "{a:?} {b:?}");
+    assert!(a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6), "{a:?} {b:?}");
+}
+
+/// #33935: the kernel's face order decides the number in a numbered face name (`F6:face:28`), so
+/// an edit that adds a face elsewhere, or a kernel update, renumbers the faces of a patterned
+/// rib. A sketch and Project links saved on a copy keep the face their saved point lies on.
+#[test]
+fn a_numbered_face_of_a_patterned_rib_is_found_at_its_saved_point_after_renumbering() {
+    let mut s = rib_on_a_cylinder();
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Rib1"], "axis": "Z", "count": 3, "angle": "60 deg", "name": "Pat"}));
+    let (end, copy) = (face_at_middle(&mut s, RIB_END), face_at_middle(&mut s, RIB_END_COPY));
+    assert!(end.contains(":face:") && copy.contains(":face:"), "{end} {copy}");
+    let frames = [
+        ("OnEnd", &end, RIB_END, [0.0, 1.0, 0.0], [0.647_648_420_095_540_5, 0.0, 0.761_939_317_759_459_3]),
+        (
+            "OnCopy",
+            &copy,
+            RIB_END_COPY,
+            [-0.866_025_403_784_438_6, 0.5, 0.0],
+            [0.323_824_210_047_770_3, 0.560_879_984_523_594_1, 0.761_939_317_759_459_3],
+        ),
+    ];
+    for (name, face, at, x_dir, y_dir) in frames {
+        let plane = json!({"type": "face", "at": at, "name": face, "plane": {"origin": at, "x_dir": x_dir, "y_dir": y_dir}});
+        let sketch =
+            json!({"constraints": [], "counters": {}, "curves": [], "links": [], "points": [{"fixed": true, "id": "origin", "pos": [0.0, 0.0]}]});
+        run(&mut s, "timeline.add", json!({"feature": {"type": "sketch", "name": name, "suppressed": false, "plane": plane, "sketch": sketch}}));
+    }
+    // The edge between the copy's end and its side: its name holds the end's number.
+    let corner = [RIB_END_COPY[0] - 0.866_025_403_784_438_6, RIB_END_COPY[1] + 0.5, RIB_END_COPY[2]];
+    for (name, pick) in [("FaceLink", json!({"face": RIB_END_COPY})), ("EdgeLink", json!({"edge": corner}))] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.project", json!({"refs": [pick]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    no_errors(&s);
+    let (face_link, edge_link) = (linked_points(&s, "FaceLink"), linked_points(&s, "EdgeLink"));
+
+    // The hole adds a face ahead of the rib's: every number after it moves.
+    run(&mut s, "timeline.suppress", json!({"feature": "Far", "suppressed": false}));
+    assert_ne!(face_at_middle(&mut s, RIB_END_COPY), copy, "the copy's end was renumbered");
+    for t in [&s, &reopened(&s)] {
+        no_errors(t);
+        assert_same_points(&linked_points(t, "FaceLink"), &face_link);
+        assert_same_points(&linked_points(t, "EdgeLink"), &edge_link);
+    }
+    let now = face_at_middle(&mut s, RIB_END_COPY);
+    assert_eq!(found_face(&s, &copy, RIB_END_COPY), Some(now.clone()));
+
+    // A number that a face of another kind holds now is not that face: the saved point decides.
+    let other = sliver(&mut s, copy.split_once(':').unwrap().0);
+    assert_eq!(found_face(&s, &other, RIB_END_COPY), Some(now.clone()));
+    // With no face at the point, the number is followed, as a face a dimension moved is.
+    assert_eq!(found_face(&s, &other, [100.0, 0.0, 8.0]), Some(other.clone()));
+    let gone = format!("{}:face:999", copy.split_once(':').unwrap().0);
+    assert_eq!(found_face(&s, &gone, corner), None, "two faces hold the point: pick it again");
+
+    // A Project link whose number a face of another kind holds now does not take that face.
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let link = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "FaceLink").unwrap();
+    assert!(link["sketch"]["links"][0]["face_name"].is_string(), "{link}");
+    link["sketch"]["links"][0]["face_name"] = json!(other);
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    assert_same_points(&linked_points(&t, "FaceLink"), &face_link);
+}
+
+/// The name of one of the narrow slivers feature `maker` numbers beside its end faces.
+fn sliver(s: &mut Session, maker: &str) -> String {
+    let faces = run(s, "model.faces", json!({"body": "Body1"}));
+    let narrow = |f: &&Value| f["area"].as_f64().unwrap() < 1.0 && f["name"].as_str().unwrap().starts_with(&format!("{maker}:face:"));
+    let face = faces["faces"].as_array().unwrap().iter().find(narrow).unwrap_or_else(|| panic!("{faces}"));
+    face["name"].as_str().unwrap().to_string()
+}
+
+/// A sketch saved on a face by its number, as earlier builds stored it.
+fn add_numbered_sketch(s: &mut Session, name: &str, face: &str, at: [f64; 3], x_dir: [f64; 3], y_dir: [f64; 3]) {
+    let plane = json!({"type": "face", "at": at, "name": face, "plane": {"origin": at, "x_dir": x_dir, "y_dir": y_dir}});
+    let sketch =
+        json!({"constraints": [], "counters": {}, "curves": [], "links": [], "points": [{"fixed": true, "id": "origin", "pos": [0.0, 0.0]}]});
+    run(s, "timeline.add", json!({"feature": {"type": "sketch", "name": name, "suppressed": false, "plane": plane, "sketch": sketch}}));
+}
+
+fn project(s: &mut Session, sketch: &str, pick: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+    run(s, "sketch.project", json!({"refs": [pick]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The end face's frame: along the rib's width, and up its slope.
+const END_X: [f64; 3] = [0.0, 1.0, 0.0];
+const END_Y: [f64; 3] = [0.647_648_420_095_540_5, 0.0, 0.761_939_317_759_459_3];
+
+/// #33935: a rib's line moved takes its end face along; a numbered sketch and Project link on it
+/// follow the face, though their saved point is on no face any more.
+#[test]
+fn a_numbered_rib_face_a_line_edit_moved_is_still_followed() {
+    let mut s = rib_on_a_cylinder();
+    let end = face_at_middle(&mut s, RIB_END);
+    assert!(end.contains(":face:"), "{end}");
+    add_numbered_sketch(&mut s, "OnEnd", &end, RIB_END, END_X, END_Y);
+    project(&mut s, "FaceLink", json!({"face": RIB_END}));
+    no_errors(&s);
+    let before = linked_points(&s, "FaceLink");
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sketch.move_point", json!({"point": "l1.end", "to": [85, 21.75]}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_errors(&s);
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    let moved = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == end.as_str()).unwrap_or_else(|| panic!("{faces}"));
+    let middle = [0, 1, 2].map(|k| moved["centroid"][k].as_f64().unwrap());
+    assert!((middle[0] - RIB_END[0]).abs() > 1.0, "the end face moved: {middle:?}");
+    project(&mut s, "Fresh", json!({"face": middle}));
+    let now = linked_points(&s, "FaceLink");
+    assert!((now[1][0] - before[1][0]).abs() > 1.0 || (now[0][0] - before[0][0]).abs() > 1.0, "{before:?} {now:?}");
+    assert_same_points(&now, &linked_points(&s, "Fresh"));
+    for t in [&s, &reopened(&s)] {
+        no_errors(t);
+        assert_eq!(found_face(t, &end, RIB_END), Some(end.clone()));
+    }
+}
+
+/// #33935: a pattern's angle edited moves another copy to where a copy was picked. A numbered
+/// reference keeps to its copy; it never takes the one now at its saved point.
+#[test]
+fn a_numbered_face_of_a_pattern_copy_keeps_to_its_copy_when_another_moves_there() {
+    let mut s = rib_on_a_cylinder();
+    run(&mut s, "parameters.add", json!({"name": "spread", "expression": "90 deg"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Rib1"], "axis": "Z", "count": 3, "angle": "spread", "name": "Pat"}));
+    let (sin, cos) = (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+    let at = [RIB_END[0] * cos, RIB_END[0] * sin, RIB_END[2]];
+    let copy = face_at_middle(&mut s, at);
+    assert!(copy.contains(":face:"), "{copy}");
+    add_numbered_sketch(&mut s, "OnCopy", &copy, at, [-sin, cos, 0.0], [END_Y[0] * cos, END_Y[0] * sin, END_Y[2]]);
+    project(&mut s, "FaceLink", json!({"face": at}));
+    no_errors(&s);
+    let before = linked_points(&s, "FaceLink");
+
+    run(&mut s, "parameters.change", json!({"name": "spread", "expression": "45 deg"}));
+    // The second copy now stands where the first was picked.
+    assert_ne!(face_at_middle(&mut s, at), copy);
+    assert_eq!(found_face(&s, &copy, at), Some(copy.clone()));
+    // The link reads the copy it was made from, at 22.5 degrees now. Its straight edges have no
+    // names to carry them through a turn, so it keeps its outline and asks to be picked again.
+    let id = s.doc.find_feature("FaceLink").map(|f| f.id).unwrap();
+    let state = s.model.state();
+    let link = serde_json::to_value(&state.sketches.iter().find(|k| k.feature == id).unwrap().sketch).unwrap();
+    let read = &link["links"][0]["source"]["at"];
+    let slope = read[1].as_f64().unwrap() / read[0].as_f64().unwrap();
+    assert!((slope - (std::f64::consts::SQRT_2 - 1.0)).abs() < 0.05, "{link}");
+    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
+    assert!(warning.as_deref().is_some_and(|w| w.contains("pick the face again")), "{warning:?}");
+    assert_same_points(&linked_points(&s, "FaceLink"), &before);
+    // The sketch's copy has turned from its saved plane: it asks to be picked again.
+    let sketch = s.doc.find_feature("OnCopy").map(|f| f.id).unwrap();
+    let error = s.model.results.iter().find(|r| r.id == sketch).and_then(|r| r.error.clone());
+    assert!(error.as_deref().is_some_and(|e| e.contains("reselect")), "{error:?}");
+}
+
+/// A plain rib's numbered names are read at the reach they always were: a saved point a little
+/// off the face or the edge still finds it.
+#[test]
+fn a_plain_ribs_numbered_names_allow_the_reach_they_always_did() {
+    let mut s = rib_on_a_cylinder();
+    let end = face_at_middle(&mut s, RIB_END);
+    // 0.01 mm off the end face, along its normal.
+    let off = [RIB_END[0] + 0.0076, RIB_END[1], RIB_END[2] - 0.0065];
+    let gone = format!("{}:face:999", end.split_once(':').unwrap().0);
+    assert_eq!(found_face(&s, &gone, off), Some(end.clone()));
+
+    // The edge between the end and a wall, saved the same 0.01 mm off it.
+    let corner = [RIB_END[0], RIB_END[1] + 1.0, RIB_END[2]];
+    project(&mut s, "EdgeLink", json!({"edge": corner}));
+    no_errors(&s);
+    let before = linked_points(&s, "EdgeLink");
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "EdgeLink").unwrap();
+    let link = &mut feature["sketch"]["links"][0];
+    let name = link["edge_name"].as_str().unwrap_or_else(|| panic!("{link}")).to_string();
+    assert!(name.contains(&end), "{name}");
+    link["edge_name"] = json!(name.replace(&end, &gone));
+    link["source"]["at"] = json!([corner[0] + 0.0076, corner[1], corner[2] - 0.0065]);
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    assert_same_points(&linked_points(&t, "EdgeLink"), &before);
+}
+
+/// #33935: a mirrored rib's numbered faces are found at the saved point, as a patterned one's are.
+#[test]
+fn a_numbered_face_of_a_mirrored_rib_is_found_at_its_saved_point() {
+    let mut s = rib_on_a_cylinder();
+    // The plane at 30 degrees about Z: the rib's copy stands at 60 degrees.
+    let plane = json!({"origin": [0, 0, 0], "normal": [-0.5, 0.866_025_403_784_438_6, 0]});
+    let mirror = run(&mut s, "solid.mirror", json!({"features": ["Rib1"], "plane": plane}));
+    no_errors(&s);
+    let at = RIB_END_COPY;
+    let now = face_at_middle(&mut s, at);
+    let gone = format!("F{}:face:999", mirror["feature"]);
+    assert_eq!(found_face(&s, &gone, at), Some(now));
+}

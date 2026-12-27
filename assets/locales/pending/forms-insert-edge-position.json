@@ -1,0 +1,90 @@
+{
+  "en": {
+    "forms.insert.cursor_help": "Click an edge to insert the loop across it at that point. Distance, such as 25% or 12 mm, fixes the position from the end nearest the cursor.",
+    "forms.insert.distance": "Distance",
+    "forms.insert.distance_invalid": "Enter a distance such as 25% or 12 mm.",
+    "forms.insert.distance_range": "Choose a distance between 1% and 99% of the edge.",
+    "forms.insert.lands_at": "{aim}, lands at {place}",
+    "forms.insert.position": "Position",
+    "forms.insert.position_cursor": "At cursor",
+    "forms.insert.position_middle": "Middle",
+    "forms.insert.unrefined_moves": "On an unrefined Form the new loop moves the surface, so it lands where the preview shows, not exactly at the distance. To place it exactly, first refine all faces along the loop equally. The surface then moves only slightly, but an edge across the mirror plane takes a loop only in its middle."
+  },
+  "de": {
+    "forms.insert.cursor_help": "Klicken Sie auf eine Kante, um dort eine Kantenschleife quer zur Kante einzufügen. Abstand, etwa 25% oder 12 mm, legt die Position ab dem Ende fest, das dem Mauszeiger am nächsten ist.",
+    "forms.insert.distance": "Abstand",
+    "forms.insert.distance_invalid": "Geben Sie einen Abstand wie 25% oder 12 mm ein.",
+    "forms.insert.distance_range": "Wählen Sie einen Abstand zwischen 1% und 99% der Kante.",
+    "forms.insert.lands_at": "{aim}, landet bei {place}",
+    "forms.insert.position": "Position",
+    "forms.insert.position_cursor": "Am Mauszeiger",
+    "forms.insert.position_middle": "Mitte",
+    "forms.insert.unrefined_moves": "Bei einer nicht verfeinerten Form verschiebt die neue Kantenschleife die Fläche. Sie liegt deshalb dort, wo die Vorschau sie zeigt, und nicht genau im eingegebenen Abstand. Soll der Abstand genau stimmen, verfeinern Sie zuerst alle Flächen entlang der Schleife gleich stark. Die Fläche verschiebt sich dann nur wenig, aber eine Kante über die Spiegelebene hinweg nimmt eine Schleife nur in ihrer Mitte auf."
+  },
+  "ar": {
+    "forms.insert.cursor_help": "انقر على حافة لإدراج حلقة حواف عبرها عند تلك النقطة. تحدد المسافة، مثل 25% أو 12 mm، الموضع من الطرف الأقرب إلى المؤشر.",
+    "forms.insert.distance": "المسافة",
+    "forms.insert.distance_invalid": "أدخل مسافة مثل 25% أو 12 mm.",
+    "forms.insert.distance_range": "اختر مسافة بين 1% و99% من الحافة.",
+    "forms.insert.lands_at": "{aim}، تقع عند {place}",
+    "forms.insert.position": "الموضع",
+    "forms.insert.position_cursor": "عند المؤشر",
+    "forms.insert.position_middle": "المنتصف",
+    "forms.insert.unrefined_moves": "في الشكل الحر غير المنقّح تحرّك حلقة الحواف الجديدة السطح، لذلك تقع حيث تعرضها المعاينة وليس عند المسافة تمامًا. لوضعها بدقة، نقّح أولًا جميع الأوجه على طول الحلقة بالتساوي. عندئذٍ لا يتحرك السطح إلا قليلًا، لكن الحافة التي تعبر مستوى التماثل لا تقبل الحلقة إلا في منتصفها."
+  },
+  "he": {
+    "forms.insert.cursor_help": "יש ללחוץ על קצה כדי להוסיף לולאת קצוות לרוחבו בנקודה זו. מרחק, כמו 25% או 12 mm, קובע את המיקום מהקצה הקרוב ביותר לסמן.",
+    "forms.insert.distance": "מרחק",
+    "forms.insert.distance_invalid": "יש להזין מרחק כמו 25% או 12 mm.",
+    "forms.insert.distance_range": "יש לבחור מרחק בין 1% ל-99% מהקצה.",
+    "forms.insert.lands_at": "{aim}, ממוקמת ב-{place}",
+    "forms.insert.position": "מיקום",
+    "forms.insert.position_cursor": "בסמן",
+    "forms.insert.position_middle": "אמצע",
+    "forms.insert.unrefined_moves": "בצורה שלא עודנה, לולאת הקצוות החדשה מזיזה את המשטח, ולכן היא ממוקמת היכן שהתצוגה המקדימה מראה ולא בדיוק במרחק שהוזן. כדי למקם אותה בדיוק, יש לעדן תחילה את כל הפאות לאורך הלולאה במידה שווה. המשטח יזוז אז רק מעט, אך קצה שחוצה את מישור השיקוף מקבל לולאה רק באמצעו."
+  },
+  "ja": {
+    "forms.insert.cursor_help": "エッジをクリックすると、その点を横切るエッジループを挿入します。距離（25% や 12 mm など）を入力すると、カーソルに近い端からの位置が固定されます。",
+    "forms.insert.distance": "距離",
+    "forms.insert.distance_invalid": "25% や 12 mm のような距離を入力してください。",
+    "forms.insert.distance_range": "エッジの 1% から 99% の距離を指定してください。",
+    "forms.insert.lands_at": "{aim}、実際の位置 {place}",
+    "forms.insert.position": "位置",
+    "forms.insert.position_cursor": "カーソル位置",
+    "forms.insert.position_middle": "中央",
+    "forms.insert.unrefined_moves": "細分化していないフォームでは、新しいエッジループによってサーフェスが動くため、ループは入力した距離ちょうどではなく、プレビューに表示された位置に入ります。正確な位置に入れるには、先にループに沿ったすべての面を均等に細分化してください。その場合、サーフェスの動きはわずかですが、対称面をまたぐエッジにはその中央にしかループを挿入できません。"
+  },
+  "ko": {
+    "forms.insert.cursor_help": "모서리를 클릭하면 그 지점을 가로지르는 모서리 루프가 삽입됩니다. 25%나 12 mm 같은 거리를 입력하면 커서에 가까운 끝에서부터의 위치가 고정됩니다.",
+    "forms.insert.distance": "거리",
+    "forms.insert.distance_invalid": "25%나 12 mm 같은 거리를 입력하세요.",
+    "forms.insert.distance_range": "모서리의 1%에서 99% 사이의 거리를 선택하세요.",
+    "forms.insert.lands_at": "{aim}, 실제 위치 {place}",
+    "forms.insert.position": "위치",
+    "forms.insert.position_cursor": "커서 위치",
+    "forms.insert.position_middle": "가운데",
+    "forms.insert.unrefined_moves": "세분화하지 않은 폼에서는 새 모서리 루프가 곡면을 움직이므로, 루프는 입력한 거리가 아니라 미리보기에 표시된 위치에 놓입니다. 정확한 위치에 놓으려면 먼저 루프를 따라 있는 모든 면을 똑같이 세분화하세요. 그러면 곡면은 조금만 움직이지만, 대칭 평면을 가로지르는 모서리에는 가운데에만 루프를 삽입할 수 있습니다."
+  },
+  "vi": {
+    "forms.insert.cursor_help": "Nhấp vào một cạnh để chèn vòng cạnh cắt ngang tại điểm đó. Khoảng cách, ví dụ 25% hoặc 12 mm, cố định vị trí tính từ đầu gần con trỏ nhất.",
+    "forms.insert.distance": "Khoảng cách",
+    "forms.insert.distance_invalid": "Nhập khoảng cách, ví dụ 25% hoặc 12 mm.",
+    "forms.insert.distance_range": "Chọn khoảng cách từ 1% đến 99% của cạnh.",
+    "forms.insert.lands_at": "{aim}, nằm tại {place}",
+    "forms.insert.position": "Vị trí",
+    "forms.insert.position_cursor": "Tại con trỏ",
+    "forms.insert.position_middle": "Giữa",
+    "forms.insert.unrefined_moves": "Trên hình chưa chia nhỏ, vòng cạnh mới làm bề mặt dịch chuyển, nên vòng nằm ở nơi bản xem trước hiển thị chứ không đúng khoảng cách đã nhập. Để đặt chính xác, trước tiên hãy chia nhỏ đều tất cả các mặt dọc theo vòng. Khi đó bề mặt chỉ dịch chuyển nhẹ, nhưng cạnh cắt qua mặt phẳng đối xứng chỉ nhận vòng ở chính giữa."
+  },
+  "zh": {
+    "forms.insert.cursor_help": "单击一条边，在该点插入横跨它的环边。距离（如 25% 或 12 mm）可固定从离光标最近的一端算起的位置。",
+    "forms.insert.distance": "距离",
+    "forms.insert.distance_invalid": "请输入距离，例如 25% 或 12 mm。",
+    "forms.insert.distance_range": "请选择边长 1% 到 99% 之间的距离。",
+    "forms.insert.lands_at": "{aim}，实际位于 {place}",
+    "forms.insert.position": "位置",
+    "forms.insert.position_cursor": "光标处",
+    "forms.insert.position_middle": "中间",
+    "forms.insert.unrefined_moves": "在未细分的造型上，新的边环会移动曲面，因此它会落在预览显示的位置，而不是恰好在输入的距离处。要准确定位，请先将边环沿线的所有面进行相同的细分。这样曲面只会略微移动，但跨越镜像平面的边只能在其中点插入边环。"
+  }
+}

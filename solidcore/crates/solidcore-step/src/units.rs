@@ -37,6 +37,31 @@ fn si_prefix(p: Option<&Param>) -> f64 {
     }
 }
 
+/// Whether `p` names an SI prefix STEP defines (the table [`si_prefix`] reads).
+fn is_si_prefix(p: &Param) -> bool {
+    matches!(
+        p.as_enum(),
+        Some(
+            "EXA"
+                | "PETA"
+                | "TERA"
+                | "GIGA"
+                | "MEGA"
+                | "KILO"
+                | "HECTO"
+                | "DECA"
+                | "DECI"
+                | "CENTI"
+                | "MILLI"
+                | "MICRO"
+                | "NANO"
+                | "PICO"
+                | "FEMTO"
+                | "ATTO"
+        )
+    )
+}
+
 /// What a unit measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {
@@ -166,6 +191,38 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
     c
 }
 
+/// What the file leaves unsaid or unreadable about the length unit of the representation context
+/// `id`, in words that say what geometry is read as: `None` when the context names a length unit
+/// whose size is stated (an `SI_UNIT` of the metre with a prefix STEP defines, or a conversion
+/// based unit of such a length). [`context`] reads every other case as it always has (a missing
+/// or unreadable unit as millimetres, an unknown prefix as none); this only says so.
+pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
+    let c = context(ex, id);
+    let Some(e) = ex.get(id) else { return Some(format!("it is missing, so lengths are read as {} mm per unit", c.units.len)) };
+    let units: Vec<u64> = e
+        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        .and_then(|r| r.first())
+        .and_then(Param::as_list)
+        .map(|l| l.iter().filter_map(Param::as_ref_id).collect())
+        .unwrap_or_default();
+    // The unit geometry takes: the last length unit the context lists.
+    let Some(unit) = units.iter().rev().copied().find(|u| ex.get(*u).is_some_and(|e| e.has("LENGTH_UNIT"))) else {
+        return Some(format!("it names no length unit, so lengths are read as {} mm per unit", c.units.len));
+    };
+    if let Some(prefix) = ex.get(unit).and_then(|e| e.record("SI_UNIT")).and_then(|si| si.first()).filter(|p| !matches!(p, Param::Null))
+        && !is_si_prefix(prefix)
+    {
+        let shown = prefix.as_enum().map_or_else(|| "that is not a name".to_string(), |n| format!(".{n}."));
+        return Some(format!(
+            "length unit #{unit} has the SI prefix {shown}, which STEP does not define, so it is read as no prefix ({} mm per unit)",
+            c.units.len
+        ));
+    }
+    length_mm(ex, unit)
+        .is_none()
+        .then(|| format!("length unit #{unit} has no size this reader can read, so lengths are read as {} mm per unit", c.units.len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +297,29 @@ mod tests {
         assert_eq!(read_context("#21,#22").uncertainty, None);
         assert_eq!(read_context("#21,#20").uncertainty, Some(1e-4));
         assert_eq!(read_context("#20,#23,#22").uncertainty, Some(2e-4));
+    }
+
+    /// A context whose length unit is missing or cannot be sized says what its lengths are read
+    /// as; one that names a readable unit says nothing.
+    #[test]
+    fn a_length_unit_the_file_leaves_unreadable_is_noted() {
+        let note = |unit: &str| {
+            let ex = crate::p21::parse(&format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+                 #1={unit};
+                 #9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
+                 ENDSEC;END-ISO-10303-21;"
+            ))
+            .unwrap();
+            length_unit_note(&ex, 9)
+        };
+        assert_eq!(note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"), None);
+        assert_eq!(note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))"), None);
+        let prefix = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.WIBBLE.,.METRE.))").unwrap();
+        assert!(prefix.contains(".WIBBLE.") && prefix.contains("1000 mm per unit"), "{prefix}");
+        let radian = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))").unwrap();
+        assert!(radian.contains("length unit #1") && radian.contains("1 mm per unit"), "{radian}");
+        let none = note("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))").unwrap();
+        assert!(none.contains("names no length unit") && none.contains("1 mm per unit"), "{none}");
     }
 }

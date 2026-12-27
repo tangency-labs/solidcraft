@@ -107,6 +107,63 @@ fn a_three_point_arc_takes_a_typed_radius_and_sweep() {
     assert!(sketch(&asked).constraints.is_empty());
 }
 
+/// #33770: a 3-Point Arc drawn clockwise with a typed Radius and Sweep stays where it was drawn, as
+/// one drawn counter-clockwise does: its ends on the clicked points and its centre at (50, 50),
+/// with the sweep it was typed with, not the arc on the other side of its chord.
+#[test]
+fn a_clockwise_three_point_arc_keeps_its_points_with_a_typed_sweep() {
+    // 50 - 50 / sqrt(2): the arc's midpoint, on the circle about (50, 50) through both ends.
+    let k = 14.644660940672622;
+    // `=90 deg` is the same sweep marked as a formula.
+    for ((start, end), sweep) in [([50.0, 0.0], [0.0, 50.0]), ([0.0, 50.0], [50.0, 0.0])].into_iter().flat_map(|e| [(e, "90 deg"), (e, "=90 deg")]) {
+        let params = json!({"start":start,"end":end,"through":[k,k]});
+        let mut s = session();
+        let out = draw(&mut s, "sketch.arc.three_point", params.clone(), json!({"radius":50,"sweep":sweep}));
+        let mut plain = session();
+        run(&mut plain, "sketch.arc.three_point", params);
+        let id = out["curves"][0].as_str().unwrap().to_string();
+        let at = |s: &Session, which: &str| {
+            let sk = sketch(s);
+            let p = sk.points[sk.resolve_point(&format!("{id}.{which}")).unwrap()].pos;
+            [p.x, p.y]
+        };
+        // the arc as drawn: its points where the plain 3-Point Arc puts them, centre (50, 50)
+        assert!((at(&s, "center")[0] - 50.0).abs() < 1e-6 && (at(&s, "center")[1] - 50.0).abs() < 1e-6, "{start:?}: centre {:?}", at(&s, "center"));
+        for which in ["start", "end", "center"] {
+            let (got, want) = (at(&s, which), at(&plain, which));
+            assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{start:?} -> {end:?}: {which} {got:?}, drawn at {want:?}");
+        }
+        close(measure(&s, |k| matches!(k, ConstraintKind::ArcSweep { .. })).abs(), std::f64::consts::FRAC_PI_2);
+        close(measure(&s, |k| matches!(k, ConstraintKind::Radius { .. })), 50.0);
+    }
+    // A sweep typed as `name = expression` on the clockwise arc defines `name` as typed, and the arc
+    // stays; changing `name` changes the sweep and keeps the arc on its side of the chord.
+    let mut s = session();
+    let out =
+        draw(&mut s, "sketch.arc.three_point", json!({"start":[50,0],"end":[0,50],"through":[k,k]}), json!({"radius":50,"sweep":"open = 90 deg"}));
+    assert_eq!(out["defined"], json!(["open"]), "{out}");
+    let id = out["curves"][0].as_str().unwrap().to_string();
+    let centre = |s: &Session| {
+        let sk = sketch(s);
+        let p = sk.points[sk.resolve_point(&format!("{id}.center")).unwrap()].pos;
+        [p.x, p.y]
+    };
+    assert!((centre(&s)[0] - 50.0).abs() < 1e-6 && (centre(&s)[1] - 50.0).abs() < 1e-6, "{:?}", centre(&s));
+    let listed = run(&mut s, "parameters.list", json!({}));
+    assert!(listed.to_string().contains("90 deg"), "{listed}");
+    run(&mut s, "parameters.change", json!({"name":"open","expression":"60 deg"}));
+    close(measure(&s, |k| matches!(k, ConstraintKind::ArcSweep { .. })).abs(), 60f64.to_radians());
+    // A sweep text the sign would take past the longest expression is refused, not replaced by
+    // the drawn sweep.
+    let long = format!("({}60 deg)", " ".repeat(4086));
+    let mut s = session();
+    let refused = s.execute(
+        "sketch.draw.dimensioned",
+        &json!({"command":"sketch.arc.three_point","params":{"start":[50,0],"end":[0,50],"through":[k,k]},"dimensions":{"radius":50,"sweep":long}}),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+}
+
 /// #20719: the quarter circle round the corner of an L, drawn through its outer point, is R 50 over
 /// 90 deg with its centre on the corner, and a Coincident constraint keeps the centre there.
 #[test]

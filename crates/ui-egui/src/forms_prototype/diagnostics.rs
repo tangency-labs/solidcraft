@@ -258,11 +258,11 @@ fn compute(input: Arc<Input>, params: &serde_json::Value, level: solidcraft_engi
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     let _ = start_with_gate(app, ctx, worker_gate(), || {});
 }
 #[cfg(target_arch = "wasm32")]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     use solidcraft_engine::forms_prototype::validation::BrowserCheck;
     let Some(key) = key(app) else { return };
     let Some(host) = &app.browser_form_check else { return };
@@ -459,11 +459,6 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
         let color = if complete { Tokens::get().accent } else { Tokens::get().warning };
         ui.add(egui::Label::new(egui::RichText::new(app.tr_by_id(summary(report))).color(color)).wrap());
     }
-}
-pub(super) fn show_legacy_details(app: &mut SolveApp, ui: &mut egui::Ui) {
-    show_check_button(app, ui);
-    let title = tr!(app, "forms.diagnostics.details").to_owned();
-    crate::ui_kit::editor_section(ui, "forms_cad_diagnostics", &title, false, |ui| show_details(app, ui));
 }
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);

@@ -58,6 +58,27 @@ const MAX_KNOTS: usize = 1 << 18;
 const MAX_COORDINATE: f64 = 1e12;
 /// Below this, in mm, an edge's ends share a place round a cylinder's axis (an axial side).
 const AXIAL_NEAR: f64 = 1e-6;
+/// Sample intervals along a curved edge when classifying its dihedral turn.
+const SHARP_EDGE_SAMPLES: usize = 16;
+
+/// Manifold setup for an edge whose two adjacent faces' dihedral turn is read.
+struct SharpEdgePair {
+    face0: (usize, bool, bool),
+    face1: (usize, bool, bool),
+    interval: [f64; 2],
+    both_planes: bool,
+}
+
+/// How two adjacent faces meet at one parameter along their shared edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeTurnAt {
+    /// Faces turn outward (material inside the corner).
+    Outward,
+    /// Faces turn inward (material outside the corner, a valley).
+    Inward,
+    /// Faces meet within `min_angle_rad` (tangent or smooth at this sample).
+    Smooth,
+}
 
 /// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
 /// origin ([`Query::cylinder_axial_extent`]).
@@ -116,6 +137,8 @@ pub enum Loop {
 /// A face of a [`Record`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
+    /// Certified distance from the parameter net to the definition; absent if unknown.
+    pub deviation: Option<f64>,
     /// The surface the face's parameters are on: its NURBS form where it has one (`None` where it
     /// could not be read).
     pub parameters: Option<Surface>,
@@ -497,6 +520,30 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |_| None)
+    }
+
+    /// Partial ray answer for a local wall segment. Unreadable definitions are
+    /// excluded only by their certified parameter-net enclosure.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |f| self.face_box(f))
+    }
+
+    fn ray_known_with_enclosure(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        enclosure: impl Fn(usize) -> Option<(Vec3, Vec3)>,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -508,7 +555,10 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                untested = untested.or(Some(f));
+                if enclosure(f).is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
+                {
+                    untested = untested.or(Some(f));
+                }
                 continue;
             };
             let Some(met) = ray_surface(surface, o, d) else {
@@ -754,6 +804,91 @@ impl Query {
         }
     }
 
+    /// Manifold setup for an edge whose two adjacent faces' dihedral turn is read: each face
+    /// `(face_index, face_forward, use_forward)`, the edge's finite increasing interval, and
+    /// whether both faces are planes.
+    fn sharp_edge_pair(&self, e: usize) -> Option<SharpEdgePair> {
+        let edge = self.record.edges.get(e)?;
+        // Collect up to two distinct adjacent faces.
+        let mut f0: Option<usize> = None;
+        let mut f1: Option<usize> = None;
+        for &f in &edge.faces {
+            if f0 == Some(f) || f1 == Some(f) {
+                continue;
+            }
+            if f0.is_none() {
+                f0 = Some(f);
+            } else if f1.is_none() {
+                f1 = Some(f);
+            } else {
+                return None;
+            }
+        }
+        let (f0, f1) = (f0?, f1?);
+        let u0_fwd = self.unique_edge_use_forward(f0, e)?;
+        let u1_fwd = self.unique_edge_use_forward(f1, e)?;
+        let f0_fwd = self.record.faces.get(f0)?.forward?;
+        let f1_fwd = self.record.faces.get(f1)?.forward?;
+        let [t0, t1] = edge.interval;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
+        let both_planes = matches!(
+            (
+                self.record.faces.get(f0).and_then(|f| f.surface.as_ref()),
+                self.record.faces.get(f1).and_then(|f| f.surface.as_ref()),
+            ),
+            (Some(Surface::Plane { .. }), Some(Surface::Plane { .. }))
+        );
+        Some(SharpEdgePair {
+            face0: (f0, f0_fwd, u0_fwd),
+            face1: (f1, f1_fwd, u1_fwd),
+            interval: [t0, t1],
+            both_planes,
+        })
+    }
+
+    /// How edge `e` at parameter `t` meets its two adjacent faces (`face0`, `face1`, each
+    /// `(face_index, face_forward, use_forward)`) relative to the angle whose cosine is `cos_max`.
+    /// `None` when evaluation fails or the two faces disagree on the sign (or yield zero/NaN).
+    fn edge_turn_at(
+        &self,
+        e: usize,
+        face0: (usize, bool, bool),
+        face1: (usize, bool, bool),
+        t: f64,
+        cos_max: f64,
+        accept: f64,
+    ) -> Option<EdgeTurnAt> {
+        let (f0, f0_fwd, u0_fwd) = face0;
+        let (f1, f1_fwd, u1_fwd) = face1;
+        let (pt, deriv) = self.edge_at(e, t)?;
+        let tang = deriv.normalized()?;
+        let n0 = self
+            .face_uv(f0, pt, accept)
+            .and_then(|uv| self.face_normal(f0, uv))?;
+        let n1 = self
+            .face_uv(f1, pt, accept)
+            .and_then(|uv| self.face_normal(f1, uv))?;
+        if n0.dot(n1) >= cos_max {
+            return Some(EdgeTurnAt::Smooth);
+        }
+        // In-face direction from edge `e` into each face: `natural_normal x loop_tangent`.
+        let nat0 = if f0_fwd { n0 } else { -n0 };
+        let nat1 = if f1_fwd { n1 } else { -n1 };
+        let u0 = if u0_fwd { tang } else { -tang };
+        let u1 = if u1_fwd { tang } else { -tang };
+        let d0 = nat0.cross(u0).dot(n1);
+        let d1 = nat1.cross(u1).dot(n0);
+        if d0 < 0.0 && d1 < 0.0 {
+            Some(EdgeTurnAt::Outward)
+        } else if d0 > 0.0 && d1 > 0.0 {
+            Some(EdgeTurnAt::Inward)
+        } else {
+            None
+        }
+    }
+
     /// Whether edge `e` at parameter `t` meets its two adjacent faces (`face0`, `face1`, each
     /// `(face_index, face_forward, use_forward)`) convexly by more than the angle whose cosine is
     /// `cos_max`.
@@ -766,27 +901,62 @@ impl Query {
         cos_max: f64,
         accept: f64,
     ) -> Option<bool> {
-        let (f0, f0_fwd, u0_fwd) = face0;
-        let (f1, f1_fwd, u1_fwd) = face1;
-        let (pt, deriv) = self.edge_at(e, t)?;
-        let tang = deriv.normalized()?;
-        let n0 = self
-            .face_uv(f0, pt, accept)
-            .and_then(|uv| self.face_normal(f0, uv))?;
-        let n1 = self
-            .face_uv(f1, pt, accept)
-            .and_then(|uv| self.face_normal(f1, uv))?;
-        if n0.dot(n1) >= cos_max {
-            return Some(false);
+        match self.edge_turn_at(e, face0, face1, t, cos_max, accept)? {
+            EdgeTurnAt::Outward => Some(true),
+            EdgeTurnAt::Inward | EdgeTurnAt::Smooth => Some(false),
         }
-        // In-face direction from edge `e` into each face: `natural_normal x loop_tangent`.
-        let nat0 = if f0_fwd { n0 } else { -n0 };
-        let nat1 = if f1_fwd { n1 } else { -n1 };
-        let u0 = if u0_fwd { tang } else { -tang };
-        let u1 = if u1_fwd { tang } else { -tang };
-        let in0 = nat0.cross(u0);
-        let in1 = nat1.cross(u1);
-        Some(in0.dot(n1) < 0.0 && in1.dot(n0) < 0.0)
+    }
+
+    /// Sample fraction along `[t0, t1]` for station `k` of `0..=SHARP_EDGE_SAMPLES`, inset from
+    /// both endpoints so endpoint projections stay away from vertices.
+    fn sharp_edge_sample_frac(k: usize) -> f64 {
+        match k {
+            0 => 1e-3,
+            SHARP_EDGE_SAMPLES => 1.0 - 1e-3,
+            _ => k as f64 / SHARP_EDGE_SAMPLES as f64,
+        }
+    }
+
+    /// Which side of manifold edge `e` turns outward (`Some(true)`, convex) or inward
+    /// (`Some(false)`, concave) where its two adjacent faces turn by more than `min_angle_rad`
+    /// radians. `None` when the edge cannot be classified: invalid angle, missing or non-manifold
+    /// face adjacency, missing or ambiguous face/use orientation, non-finite interval, evaluation
+    /// failure, disagreeing face signs, only smooth samples, or mixed outward and inward samples.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        if !(min_angle_rad.is_finite()
+            && min_angle_rad > 0.0
+            && min_angle_rad < std::f64::consts::PI)
+        {
+            return None;
+        }
+        let pair = self.sharp_edge_pair(e)?;
+        let cos_max = det::cos(min_angle_rad);
+        let [t0, t1] = pair.interval;
+        if pair.both_planes {
+            let mid = 0.5 * (t0 + t1);
+            return match self.edge_turn_at(e, pair.face0, pair.face1, mid, cos_max, accept)? {
+                EdgeTurnAt::Outward => Some(true),
+                EdgeTurnAt::Inward => Some(false),
+                EdgeTurnAt::Smooth => None,
+            };
+        }
+        let dt = t1 - t0;
+        let mut saw_outward = false;
+        let mut saw_inward = false;
+        for k in 0..=SHARP_EDGE_SAMPLES {
+            let t = t0 + dt * Self::sharp_edge_sample_frac(k);
+            match self.edge_turn_at(e, pair.face0, pair.face1, t, cos_max, accept) {
+                Some(EdgeTurnAt::Outward) => saw_outward = true,
+                Some(EdgeTurnAt::Inward) => saw_inward = true,
+                Some(EdgeTurnAt::Smooth) | None => {}
+            }
+        }
+        match (saw_outward, saw_inward) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
     }
 
     /// Parameter spans `[t_lo, t_hi]` along manifold edges of the body whose two adjacent faces
@@ -795,7 +965,6 @@ impl Query {
     /// full interval; varying curved edges return only their sharp convex parameter spans.
     #[must_use]
     pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
-        const SAMPLES: usize = 16;
         if !(min_angle_rad.is_finite()
             && min_angle_rad > 0.0
             && min_angle_rad < std::f64::consts::PI)
@@ -804,56 +973,12 @@ impl Query {
         }
         let cos_max = det::cos(min_angle_rad);
         let mut out = Vec::new();
-        for (e, edge) in self.record.edges.iter().enumerate() {
-            // Collect up to two distinct adjacent faces.
-            let mut f0: Option<usize> = None;
-            let mut f1: Option<usize> = None;
-            let mut more = false;
-            for &f in &edge.faces {
-                if f0 == Some(f) || f1 == Some(f) {
-                    continue;
-                }
-                if f0.is_none() {
-                    f0 = Some(f);
-                } else if f1.is_none() {
-                    f1 = Some(f);
-                } else {
-                    more = true;
-                    break;
-                }
-            }
-            let (Some(f0), Some(f1)) = (f0, f1) else {
+        for e in 0..self.record.edges.len() {
+            let Some(pair) = self.sharp_edge_pair(e) else {
                 continue;
             };
-            if more {
-                continue;
-            }
-            let Some(u0_fwd) = self.unique_edge_use_forward(f0, e) else {
-                continue;
-            };
-            let Some(u1_fwd) = self.unique_edge_use_forward(f1, e) else {
-                continue;
-            };
-            let Some(f0_fwd) = self.record.faces.get(f0).and_then(|f| f.forward) else {
-                continue;
-            };
-            let Some(f1_fwd) = self.record.faces.get(f1).and_then(|f| f.forward) else {
-                continue;
-            };
-            let [t0, t1] = edge.interval;
-            if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
-                continue;
-            }
-            let face0 = (f0, f0_fwd, u0_fwd);
-            let face1 = (f1, f1_fwd, u1_fwd);
-            let both_planes = matches!(
-                (
-                    self.record.faces.get(f0).and_then(|f| f.surface.as_ref()),
-                    self.record.faces.get(f1).and_then(|f| f.surface.as_ref()),
-                ),
-                (Some(Surface::Plane { .. }), Some(Surface::Plane { .. }))
-            );
-            if both_planes {
+            let (face0, face1, [t0, t1]) = (pair.face0, pair.face1, pair.interval);
+            if pair.both_planes {
                 let mid = 0.5 * (t0 + t1);
                 if self.edge_sharp_convex_at(e, face0, face1, mid, cos_max, accept) == Some(true) {
                     out.push((e, [t0, t1]));
@@ -863,15 +988,10 @@ impl Query {
             // Curved face pair: sample across `[t0, t1]` (including near both endpoints) so
             // varying-dihedral edges emit only their sharp convex spans rather than whole edges.
             let dt = t1 - t0;
-            let mut flags = [false; SAMPLES + 1];
+            let mut flags = [false; SHARP_EDGE_SAMPLES + 1];
             let mut evaluated = 0usize;
             for (k, slot) in flags.iter_mut().enumerate() {
-                let frac = match k {
-                    0 => 1e-3,
-                    SAMPLES => 1.0 - 1e-3,
-                    _ => k as f64 / SAMPLES as f64,
-                };
-                let t = t0 + dt * frac;
+                let t = t0 + dt * Self::sharp_edge_sample_frac(k);
                 if let Some(sharp) = self.edge_sharp_convex_at(e, face0, face1, t, cos_max, accept)
                 {
                     evaluated += 1;
@@ -886,25 +1006,25 @@ impl Query {
                 continue;
             }
             let mut k = 0usize;
-            while k <= SAMPLES {
+            while k <= SHARP_EDGE_SAMPLES {
                 if !flags.get(k).copied().unwrap_or(false) {
                     k += 1;
                     continue;
                 }
                 let start_k = k;
-                while k < SAMPLES && flags.get(k + 1).copied().unwrap_or(false) {
+                while k < SHARP_EDGE_SAMPLES && flags.get(k + 1).copied().unwrap_or(false) {
                     k += 1;
                 }
                 let end_k = k;
                 let lo = if start_k == 0 {
                     t0
                 } else {
-                    t0 + dt * ((start_k as f64 - 0.5) / SAMPLES as f64)
+                    t0 + dt * ((start_k as f64 - 0.5) / SHARP_EDGE_SAMPLES as f64)
                 };
-                let hi = if end_k == SAMPLES {
+                let hi = if end_k == SHARP_EDGE_SAMPLES {
                     t1
                 } else {
-                    t0 + dt * ((end_k as f64 + 0.5) / SAMPLES as f64)
+                    t0 + dt * ((end_k as f64 + 0.5) / SHARP_EDGE_SAMPLES as f64)
                 };
                 if hi > lo {
                     out.push((e, [lo, hi]));
@@ -1283,6 +1403,45 @@ impl Query {
         Some(within_tolerance)
     }
 
+    /// A parameter net's convex hull, widened by its certified deviation, encloses
+    /// the definition only when the face's domain
+    /// is contained in the net's domain. This remains useful when its exact surface
+    /// kind is unavailable: failure to intersect that kind is local to this box.
+    fn face_box(&self, f: usize) -> Option<(Vec3, Vec3)> {
+        let face = self.record.faces.get(f)?;
+        let deviation = face.deviation?;
+        if !(deviation.is_finite() && deviation >= 0.0) {
+            return None;
+        }
+        let net = self.surfaces.get(f)?.as_ref()?;
+        let within = net
+            .domain()
+            .range
+            .iter()
+            .zip(&face.domain)
+            .all(|(r, [lo, hi])| match r {
+                None => true,
+                Some((a, b)) => *lo >= *a && *hi <= *b,
+            });
+        if !within {
+            return None;
+        }
+        let (lo, hi) = enclosing_box(face.parameters.as_ref()?)?;
+        // Flat nets do not certify a spatial enclosure: retain uncertainty.
+        if lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z {
+            return None;
+        }
+        let padding = Vec3::new(deviation, deviation, deviation);
+        let (lo, hi) = (lo - padding, hi + padding);
+        (lo.x.is_finite()
+            && lo.y.is_finite()
+            && lo.z.is_finite()
+            && hi.x.is_finite()
+            && hi.y.is_finite()
+            && hi.z.is_finite())
+        .then_some((lo, hi))
+    }
+
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
     /// over all its edge loops. Each loop is the planar loop of its pcurves' Bézier pieces
     /// ([`planar`]), which the kernel says holds a point or not exactly, or refuses
@@ -1544,13 +1703,24 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
         .then_some(out)
 }
 
-/// A Bézier piece split at its middle (de Casteljau): its two halves.
-pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+/// A Bézier piece split at its middle (de Casteljau): its two halves. Each of the degree's levels
+/// halves two coordinates and adds them. The sum rounds once; a half is exact but where it
+/// underflows ([`HALVING_UNDERFLOW`]). Halving before adding keeps the mean of finite
+/// coordinates finite.
+pub fn halves<const N: usize>(c: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     split_at(c, 0.5)
 }
 
-/// Split homogeneous Bernstein controls at a parameter on the unit interval.
-pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
+/// What one level of [`halves`] can put a coordinate off by where halving underflows, beside
+/// its sum's rounding: each of the two halves loses at most half the smallest positive number,
+/// and a sum that small is exact. A bound on a halved piece adds this once a level.
+pub const HALVING_UNDERFLOW: f64 = f64::from_bits(1);
+
+/// Split Bernstein controls of `N` coordinates at a parameter on the unit interval.
+pub(crate) fn split_at<const N: usize>(
+    c: &[[f64; N]],
+    fraction: f64,
+) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -1560,12 +1730,11 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
             .iter()
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
-                [
-                    a[0] * (1.0 - fraction) + b[0] * fraction,
-                    a[1] * (1.0 - fraction) + b[1] * fraction,
-                    a[2] * (1.0 - fraction) + b[2] * fraction,
-                    a[3] * (1.0 - fraction) + b[3] * fraction,
-                ]
+                let mut between = *a;
+                for (m, b) in between.iter_mut().zip(b) {
+                    *m = *m * (1.0 - fraction) + b * fraction;
+                }
+                between
             })
             .collect();
     }
@@ -2478,6 +2647,118 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_face_only_affects_rays_that_reach_its_parameter_net() {
+        // The unknown patch is in [10,11] x [0,1] with z in [1,2]. It cannot block
+        // the wall segment at x=0, but must remain unknown at x=10.5.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 2.], [11., 1., 2.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        // An unreadable definition remains unknown to the general query, even
+        // when its net is distant. Only the segment query uses that certificate.
+        assert_eq!(
+            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.), Err(0));
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_faces_deviation_keeps_rays_outside_its_bare_net_untested() {
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 2.], [11., 1., 2.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        // x=9.5 misses [10,11], but lies inside its deviation-1 enclosure.
+        for (deviation, untested) in [
+            (Some(1.0), Some(0)),
+            (Some(0.0), None),
+            (None, Some(0)),
+            (Some(-1.0), Some(0)),
+            (Some(f64::NAN), Some(0)),
+            (Some(f64::INFINITY), Some(0)),
+        ] {
+            let mut record = q.record.clone();
+            record.faces[0].deviation = deviation;
+            let q = Query::new(record);
+            assert_eq!(
+                q.ray_known_in_segment(Vec3::new(9.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+                (Vec::new(), untested),
+                "{deviation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_parameter_net_does_not_prune_a_named_surface() {
+        // This plane's patch is [10,11] x [0,1] at z=1. Its zero z
+        // extent must not certify exclusion of the separately named support.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 1.], [11., 1., 1.]],
+                    ],
+                }),
+                surface: Some(Surface::Plane {
+                    origin: [0., 0., 1.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                }),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(q.face_box(0), None);
+    }
+
+    #[test]
     fn a_ray_meeting_a_faces_plane_off_its_net_misses_it() {
         // A face on the plane z = 1 whose parameter net covers only x = 2 to 3 (y = 0 to 1): the
         // ray up from x = 0 meets the plane, but off the net, so off the face: a definite miss,
@@ -2498,6 +2779,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(net),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2537,6 +2819,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(net),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2569,6 +2852,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(ball.clone()),
                 surface: Some(ball),
                 domain: [
@@ -2596,6 +2880,7 @@ mod tests {
         let open = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2627,6 +2912,7 @@ mod tests {
                 faces: vec![0],
             }],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2660,6 +2946,7 @@ mod tests {
         let q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: None,
                 surface: Some(plane),
                 domain: [[-1., 1.], [-1., 1.]],
@@ -2783,6 +3070,7 @@ mod tests {
         let standard = Query::new(Record {
             edges: vec![seam.clone()],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., std::f64::consts::TAU], [0., 4.]],
@@ -2808,6 +3096,7 @@ mod tests {
         let swapped = Query::new(Record {
             edges: vec![seam.clone()],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., 4.], [0., std::f64::consts::TAU]],
@@ -2840,6 +3129,7 @@ mod tests {
         let nurbs_q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(nurbs_height_in_u),
                 surface: Some(cyl.clone()),
                 domain: [[0., 1.], [0., 1.]],
@@ -2858,6 +3148,7 @@ mod tests {
         let plane_q = Query::new(Record {
             edges: Vec::new(),
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(plane.clone()),
                 surface: Some(plane),
                 domain: [[0., 1.], [0., 1.]],
@@ -2918,6 +3209,7 @@ mod tests {
             let q = Query::new(Record {
                 edges: vec![bottom.clone(), top],
                 faces: vec![Face {
+                    deviation: Some(0.0),
                     parameters: Some(cyl.clone()),
                     surface: Some(cyl.clone()),
                     domain: [[0., 220.], [0., std::f64::consts::TAU]],
@@ -2968,6 +3260,7 @@ mod tests {
         let q_nurbs = Query::new(Record {
             edges: vec![bottom, nurbs_top],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl),
                 domain: [[0., 220.], [0., std::f64::consts::TAU]],
@@ -3041,6 +3334,7 @@ mod tests {
         let q = Query::new(Record {
             edges: vec![bottom.clone(), capped_top],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl.clone()),
                 domain: [[0., 12.], [0., std::f64::consts::TAU]],
@@ -3076,6 +3370,7 @@ mod tests {
                 },
             ],
             faces: vec![Face {
+                deviation: Some(0.0),
                 parameters: Some(cyl.clone()),
                 surface: Some(cyl),
                 domain: [[0., 10.], [0., std::f64::consts::TAU]],

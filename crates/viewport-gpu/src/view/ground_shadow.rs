@@ -371,6 +371,7 @@ impl Resources {
             for value in projection.corners[i].iter().chain(&uv[i]).chain(std::iter::once(&projection.opacity)) {
                 quad.extend_from_slice(&value.to_le_bytes());
             }
+            quad.extend_from_slice(&super::UNMOVED_SLOT.to_le_bytes());
         }
         self.quad = self
             .kept

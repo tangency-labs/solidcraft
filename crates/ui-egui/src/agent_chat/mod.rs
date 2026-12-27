@@ -57,6 +57,8 @@ use serde_json::{Value, json};
 
 use context::Context;
 
+pub use crate::undo_merge::UndoMark;
+use crate::undo_merge::merge_undo;
 use crate::{ControlRequest, SolveApp};
 use backend::{ChatBackend, Event, PermissionOption, PromptPart, ToolStatus};
 use solidcraft_ui_text::tr_by_id;
@@ -365,38 +367,12 @@ pub enum Item {
     },
 }
 
-/// Which undo step is the last one done: the history's depth and its top step. The chat keeps it
-/// as a [`Revision`] ([`UndoMark::revision`]) and never reads it; the host compares it with the
-/// history, since a section step leaves the design as it was.
-#[derive(Clone, Debug)]
-pub struct UndoMark {
-    depth: usize,
-    top: Option<Box<solidcraft_engine::Snapshot>>,
-}
-
+/// The chat keeps an [`UndoMark`] as a [`Revision`] ([`UndoMark::revision`]) and never reads it;
+/// the host compares it with the history, since a section step leaves the design as it was.
 impl UndoMark {
-    pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        // Not the model the step goes back to: the history drops that with the step or past its
-        // memory budget, and the chat keeps a mark for every message that changed the design.
-        let top = undo.last().cloned().map(|mut step| {
-            step.evaluated = None;
-            Box::new(step)
-        });
-        UndoMark { depth: undo.len(), top }
-    }
-
     /// `undo` as it is now, as the chat keeps it.
     pub fn revision(undo: &[solidcraft_engine::Snapshot]) -> Revision {
         Revision::of(&Arc::new(Self::of(undo)))
-    }
-
-    /// Whether `undo` is still as it was when marked.
-    pub fn is_at(&self, undo: &[solidcraft_engine::Snapshot]) -> bool {
-        self.depth == undo.len()
-            && match (&self.top, undo.last()) {
-                (Some(a), Some(b)) => same_step(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            }
     }
 
     /// Whether `mark` ([`UndoMark::revision`]) is where `undo` is now.
@@ -411,15 +387,6 @@ impl UndoMark {
             _ => None,
         })
     }
-}
-
-fn same_step(a: &solidcraft_engine::Snapshot, b: &solidcraft_engine::Snapshot) -> bool {
-    Arc::ptr_eq(&a.doc, &b.doc)
-        && a.label == b.label
-        && a.section == b.section
-        && a.visibility == b.visibility
-        && a.active_sketch == b.active_sketch
-        && a.pending_moves == b.pending_moves
 }
 
 /// The message being answered: what undo and the limits need.
@@ -1210,6 +1177,12 @@ impl AgentChat {
         self.notice(shown, false);
     }
 
+    /// Whether a card in the conversation waits for the person's answer (an approval or a
+    /// permission not answered yet): the card the panel keeps in view above the message box.
+    pub fn awaits_answer(&self) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. }))
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
@@ -1836,7 +1809,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -3319,7 +3292,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
@@ -3329,6 +3302,41 @@ pub fn new_chat(app: &mut SolveApp) {
         }
     }
     chat.clear_config();
+}
+
+/// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
+/// folder `work`, where the agent works and saves (#34299), and the folders configured in
+/// Assistant preferences (`agent_allowed_paths`, #20326). A request without folders of its own
+/// gets just these; one from the bridged MCP server keeps its own (recovery and scratch folders)
+/// as well. Nothing else is added.
+fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[String]) {
+    let Some(o) = params.as_object_mut() else { return };
+    let mut add = vec![json!(work.to_string_lossy())];
+    add.extend(configured_allow_paths(allowed).iter().map(|p| json!(p.to_string_lossy())));
+    let has_allow_paths = o.contains_key("allow_paths");
+    match o.get_mut("allow_paths").and_then(Value::as_array_mut) {
+        Some(arr) => {
+            for path in add {
+                if !arr.contains(&path) {
+                    arr.push(path);
+                }
+            }
+        }
+        // Not a list (or missing): a malformed one is left for the scope check to refuse.
+        None if !has_allow_paths => {
+            o.insert("allow_paths".into(), Value::Array(add));
+        }
+        None => {}
+    }
+}
+
+/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
+/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
+/// folders configured in Assistant preferences (#20326).
+fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    let work = working_dir();
+    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
+    std::iter::once(work).chain(configured).collect()
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).
@@ -4062,47 +4070,6 @@ fn merge_turn(undo: &mut Vec<solidcraft_engine::Snapshot>, turn: &Turn) -> usize
     merge_undo(undo, &start_doc, &start, &tr!("ui.agent_chat_undo_label", message = &turn.label))
 }
 
-/// Merge the undo steps made since `start_doc` (with the history at `start`) into one, labelled
-/// `label`; how many steps it took in (0: none were made, the history no longer reaches that far, or
-/// they changed several parts of the design, whose steps are each undone in their own part).
-pub(crate) fn merge_undo(
-    undo: &mut Vec<solidcraft_engine::Snapshot>,
-    start_doc: &Arc<solidcraft_engine::doc::Document>,
-    start: &UndoMark,
-    label: &str,
-) -> usize {
-    if start.is_at(undo) {
-        return 0;
-    }
-    // The turn's first step follows the top step at its start; a full history drops its oldest
-    // steps, so look at or below where that was, and past it for the design the first step saved.
-    let below = 0..undo.len().min(start.depth);
-    let trimmed = undo.len() >= start.depth;
-    let first = match &start.top {
-        None => Some(0),
-        Some(top) => below.clone().rev().find(|&i| undo.get(i).is_some_and(|s| same_step(s, top))).map(|i| i + 1),
-    }
-    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
-    let Some(first) = first.filter(|&f| f < undo.len()) else {
-        return 0;
-    };
-    let part = undo.get(first).map(|s| s.part);
-    if undo.iter().skip(first).any(|s| Some(s.part) != part) {
-        return 0;
-    }
-    let steps = undo.len() - first;
-    let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
-    // The merged step brings back the section as it was before the first step that changed it.
-    let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
-    undo.truncate(first + 1);
-    if let Some(s) = undo.get_mut(first) {
-        s.label = label.to_string();
-        s.steps = grouped.max(1);
-        s.section = s.section.take().or(section);
-    }
-    steps
-}
-
 /// Undo a message's changes from the conversation (only while they are the last thing done).
 pub fn undo_changes(app: &mut SolveApp, index: usize) {
     let Some(Item::Changes { revision, history, undone, .. }) = app.agent_chat.items.get(index) else { return };
@@ -4333,22 +4300,7 @@ fn pump_tools_for(
         // reaches files only through the app (`ControlRequest::app_only`).
         req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
-        // Requests without folders of their own stay inside the chat's working folder; folders
-        // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
-        if let Some(o) = req.params.as_object_mut() {
-            let extra: Vec<Value> = preferences.agent_allowed_paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)).collect();
-            if !o.contains_key("allow_paths") {
-                let mut paths = vec![json!(working_dir().to_string_lossy())];
-                paths.extend(extra);
-                o.insert("allow_paths".into(), Value::Array(paths));
-            } else if let Some(arr) = o.get_mut("allow_paths").and_then(Value::as_array_mut) {
-                for path in extra {
-                    if !arr.contains(&path) {
-                        arr.push(path);
-                    }
-                }
-            }
-        }
+        add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {

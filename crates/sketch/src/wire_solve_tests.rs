@@ -1671,3 +1671,133 @@ fn fillet_allows_corner_when_line_has_unpinned_infinite_tangent() {
     sk.add_wire_constraint(k).unwrap();
     sk.fillet_drawn_lines(&a, &b, 1.0).unwrap();
 }
+
+#[test]
+fn midpoint_break_target_is_refused_without_changing_the_sketch() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&q).unwrap(), line: l.clone() }).unwrap();
+    let before = sk.clone();
+    let err = sk.break_drawn_wire(&l, &[v(8.0, 0.0, 0.0)]).unwrap_err();
+    assert!(err.to_string().contains("midpoint"));
+    assert_eq!(sk, before);
+}
+
+#[test]
+fn midpoint_trim_drops_the_relation_and_uses_its_point_as_a_boundary() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let held = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    // Ink is excluded from geometric intersections; the relation still supplies a boundary.
+    sk.wires.iter_mut().find(|w| w.id == held).unwrap().ink_diameter = Some(1.0);
+    let p = sk.point_operand(&held).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l.clone() }).unwrap();
+    let frame = crate::WireFrame::identity(cad_values::Plane::XY);
+    sk.trim_drawn_wire(&l, &frame, crate::WirePick::World(v(9.0, 0.0, 0.0))).unwrap();
+    // Removing the right half leaves [0,5], while the held point stays at the old midpoint 5.
+    assert!(close(at(&sk, &format!("{l}.start")), v(0.0, 0.0, 0.0)));
+    assert!(close(at(&sk, &format!("{l}.end")), v(5.0, 0.0, 0.0)));
+    assert!(sk.wire_constraints.is_empty());
+    assert!(close(at(&sk, &held), v(5.0, 0.0, 0.0)));
+}
+
+#[test]
+fn midpoint_extend_releases_the_moved_line_or_arc_end() {
+    for arc in [false, true] {
+        let mut sk = Sketch::new();
+        let w = if arc {
+            sk.add_drawn_arc_in(&[v(0.0, 0.0, 0.0), v(5.0, 5.0, 0.0), v(10.0, 0.0, 0.0)], WireSpace::Component).unwrap()
+        } else {
+            line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0))
+        };
+        let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
+        sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target }).unwrap();
+        if arc {
+            // The upper semicircle continues clockwise from (10,0) to (5,-5).
+            // Its midpoint target at x=10 only meets the circle at the current end.
+            line(&mut sk, v(4.0, -5.0, 0.0), v(6.0, -5.0, 0.0));
+        }
+        let frame = crate::WireFrame::identity(cad_values::Plane::XY);
+        sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
+        assert!(sk.wire_constraints.is_empty());
+        assert!(!close(at(&sk, &format!("{w}.end")), v(10.0, 0.0, 0.0)));
+        if arc {
+            assert!(close(at(&sk, &format!("{w}.end")), v(5.0, -5.0, 0.0)));
+        }
+    }
+}
+
+#[test]
+fn midpoint_planar_endpoint_alias_resolves_to_the_shared_point() {
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    sk.add_line(cad_values::Vec2::new(0.0, 0.0), cad_values::Vec2::new(5.0, 0.0), None, None, Some("l1")).unwrap();
+    let shared = sk.resolve_point("l1.end").unwrap();
+    sk.add_line(cad_values::Vec2::new(5.0, 0.0), cad_values::Vec2::new(5.0, 4.0), Some(shared), None, Some("l2")).unwrap();
+    let p = sk.point_operand("l2.start").unwrap();
+    assert_eq!(p, sk.point_operand("l1.end").unwrap());
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l }).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert_eq!(sk.point_by_ref("l2.start").unwrap().pos, cad_values::Vec2::new(5.0, 0.0));
+}
+
+#[test]
+fn move_towards_allows_an_unrelated_unresolved_face_constraint() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let b = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let plane = ModelPlane {
+        source: crate::LinkSource::Face { body: "Body1".into(), at: Vec3::ZERO },
+        face_name: Some("gone".into()),
+        resolved: None,
+        resolved_face: None,
+    };
+    let missing = sk
+        .add_wire_constraint(WireConstraintKind::OnPlane { p: sk.wire_point(&format!("{a}.start")).unwrap(), plane: PlaneOf::Model(Box::new(plane)) })
+        .unwrap();
+    let original_a = sk.wires[sk.wire_index(&a).unwrap()].clone();
+    // Translating B by (0, 2, 0) puts its ends at y = 7 and leaves A untouched.
+    sk.move_drawn_points_towards(&[(b.clone(), 0, v(0.0, 7.0, 0.0)), (b.clone(), 1, v(10.0, 7.0, 0.0))]).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), v(0.0, 7.0, 0.0));
+    assert_eq!(at(&sk, &format!("{b}.end")), v(10.0, 7.0, 0.0));
+    assert_eq!(sk.wires[sk.wire_index(&a).unwrap()], original_a);
+    assert!(!sk.wire_constraints_holding().contains(&missing));
+}
+
+#[test]
+fn move_towards_accepts_a_small_translation_and_rejects_fixed_motion() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let b = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    for (index, position) in [(0, v(0.0, 5.0, 0.0)), (1, v(10.0, 5.0, 0.0))] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index }, at: position, exprs: None }).unwrap();
+    }
+    // A translation by 1e-5 in X adds that amount to each endpoint's X coordinate. It is small,
+    // but ten times the 1e-6 mm a move must reach towards its target to count (below that is
+    // the solver's own rounding), so it is carried out.
+    let targets = [(b.clone(), 0, v(1e-5, 0.0, 0.0)), (b.clone(), 1, v(10.0 + 1e-5, 0.0, 0.0))];
+    sk.move_drawn_points_towards(&targets).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), targets[0].2);
+    assert_eq!(at(&sk, &format!("{b}.end")), targets[1].2);
+    assert!(sk.wire_constraints_hold());
+    let before = sk.clone();
+    // Both ends of A are fixed: neither can progress towards a unit Y translation.
+    assert!(sk.move_drawn_points_towards(&[(a.clone(), 0, v(0.0, 6.0, 0.0)), (a, 1, v(10.0, 6.0, 0.0))]).is_err());
+    assert_eq!(sk, before, "a rejected candidate must leave the whole sketch intact");
+}
+
+/// A line with a fixed start turns a quarter about it: the targets are the line turned 90 degrees
+/// about Z through the start, so the end goes from (10, 0, 0) to (0, 10, 0) and the 10 mm stays.
+#[test]
+fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index: 0 }, at: Vec3::ZERO, exprs: None }).unwrap();
+    sk.move_drawn_points_towards(&[(a.clone(), 0, Vec3::ZERO), (a.clone(), 1, v(0.0, 10.0, 0.0))]).unwrap();
+    let (start, end) = (at(&sk, &format!("{a}.start")), at(&sk, &format!("{a}.end")));
+    assert!(start.len() < 1e-6, "{start:?}");
+    assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
+    assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}

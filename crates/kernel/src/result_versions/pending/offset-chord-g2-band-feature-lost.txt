@@ -1,0 +1,1 @@
+offset: a round put back by a face move, as in the fillet: a chord-length or curvature-continuous (G2) round that would drop a boss or fill a hole inside its band keeps the hole where the constant round does, and is otherwise refused, naming it (#36692)

@@ -583,6 +583,25 @@ pub fn narrowest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) ->
     Ok(at)
 }
 
+/// The parameter of edge `e` at which its faces' wedge is widest: [`narrowest_wedge_station`]'s
+/// search for the largest cosine. A station, not [`widest_wedge_bound`]'s bound, so the wedge
+/// measured there is one the edge has.
+///
+/// # Errors
+/// As [`widest_wedge_bound`].
+pub fn widest_wedge_station(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Result<f64> {
+    let (sides, t0, t1, t_mid) = edge_sides(k, b, e)?;
+    let (_, at, _) = cosine_search(
+        &sides,
+        (t0, t1),
+        &[t_mid, t0, t1],
+        1.0,
+        gap,
+        NARROWEST_PIECES,
+    )?;
+    Ok(at)
+}
+
 /// The most pieces [`narrowest_wedge_station`] splits an edge into: fewer than a bound's, as
 /// a station only measures the wedge, which is flat in the parameter at its least, and a
 /// constant wedge on faces whose enclosures are loose (a rim on a tilted cylinder) would

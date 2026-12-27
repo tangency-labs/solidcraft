@@ -321,6 +321,27 @@ fn gltf_with_external_and_embedded_buffers() {
 }
 
 #[test]
+fn custom_vertex_attributes_leave_the_triangle_unchanged() {
+    let mut f = Fixture::default();
+    let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let m = f.mesh("Triangle", &[(&points, &[0, 1, 2], None)]);
+    f.roots = vec![f.node(json!({"mesh": m}))];
+    let plain = read(&f.glb()).unwrap();
+
+    let view = f.view(&[0; 12]);
+    let temperature = f.accessors.len();
+    f.accessors.push(json!({"bufferView": view, "componentType": 5126, "count": 3, "type": "SCALAR"}));
+    f.meshes[m]["primitives"][0]["attributes"]["_TEMPERATURE"] = json!(temperature);
+
+    let imported = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&imported), meshes(&plain));
+
+    // Only names starting with an underscore are available to applications.
+    f.meshes[m]["primitives"][0]["attributes"]["TEMPERATURE"] = json!(temperature);
+    assert!(read(&f.glb()).is_err());
+}
+
+#[test]
 fn strips_fans_and_unsupported_parts() {
     let mut f = Fixture::default();
     // A square as a strip and as a fan, and a line primitive that is skipped.

@@ -40,7 +40,7 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let values = joint_values(asm);
     let mut report = Solution::default();
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     let built = build(doc, asm, st, &held_contents, &values, &mut report, start);
     let tree = &built.tree;
     if tree.fixed.contains_key(&occurrence) || !tree.parent.contains_key(&occurrence) || !report.errors.is_empty() {

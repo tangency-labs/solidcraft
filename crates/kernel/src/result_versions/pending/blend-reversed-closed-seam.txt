@@ -1,0 +1,1 @@
+blend: preserve the intended coincident arc when reversed fillet edges end on a closed seam (#29970)

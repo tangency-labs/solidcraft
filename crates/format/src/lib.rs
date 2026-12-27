@@ -175,6 +175,12 @@ impl<E> Family<'_, E> {
         }
     }
 
+    /// Whether format `version` is made of changes, so a file's `format_pending` beside it says
+    /// which of them the file has. Beside any other format the list means nothing.
+    pub fn has_changes(&self, version: u32) -> bool {
+        self.formats.parts(version).is_some()
+    }
+
     /// What says a file of format `version` with the changes `applied` came from a newer build:
     /// a number past this build's, or a change this build doesn't have anywhere in its history
     /// (a branch's pending change may have landed at a later number). A list beside a format that
@@ -219,6 +225,25 @@ impl<E: From<FormatError>> Family<'_, E> {
             }
         }
         false
+    }
+
+    /// Whether bringing a file of format `version` with `applied` pending changes up to this
+    /// build's format runs the step of the change `name`, exactly as [`Family::upgrade`] would:
+    /// for a caller that does by hand what that step does to data the upgrade doesn't see, and
+    /// must not do it twice.
+    pub fn runs_change(&self, version: u32, applied: Option<&[String]>, name: &str) -> bool {
+        let formats = &self.formats;
+        if version == 0 || version > self.current() {
+            return false;
+        }
+        let applied = applied.filter(|_| formats.parts(version).is_some());
+        let already_applied =
+            |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|n| self.canonical_applied_name(version, n) == part.name));
+        let runs_in = |format: u32| {
+            formats.parts(format).unwrap_or_default().iter().any(|part| part.name == name && part.step.is_some() && !already_applied(part))
+        };
+        (applied.is_some() && runs_in(version))
+            || (version..self.current()).any(|from| formats.hand.get(from as usize - 1).is_none() && runs_in(from + 1))
     }
 
     /// Read a file's format and take its `format_pending` out of its JSON, before anything else

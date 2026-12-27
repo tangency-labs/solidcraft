@@ -165,7 +165,8 @@ use crate::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
     angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
-    sphere_seam_split, turn_seam, turned_by, wrapping_cone_seam_split, SeamSplit,
+    sphere_seam_split, swept_ruling_split, turn_seam, turned_by, wrapping_cone_seam_split,
+    SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -251,10 +252,8 @@ pub fn chain_off_short_seam_pieces(
         if b.edge(found.edge).is_err() {
             continue;
         }
-        let split = match split_of(k, b, found.edge) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, found.edge)? else {
+            continue;
         };
         let mut trial = b.clone_standing_for_self_keeping_definitions()?;
         let into = match join_across_seam(
@@ -1202,7 +1201,7 @@ fn seam_faces_at(
 /// surface's parameterisation: the chain is then blended across it as it is).
 ///
 /// # Errors
-/// A cancellation of reading the split; those of the topology walks and the tangent test.
+/// Those of reading the split ([`split_across`]), the topology walks and the tangent test.
 fn across_seam_split(
     k: &Kernel,
     b: &mut Brep,
@@ -1229,10 +1228,8 @@ fn across_seam_split(
         if !on_cones_or_spheres(b, x)? {
             continue;
         }
-        let split = match split_of(k, b, x) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, x)? else {
+            continue;
         };
         if edge::is_closed(b, n)? {
             continue;
@@ -1492,6 +1489,50 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
         spheres &= matches!(kind, Some(SurfaceKind::Sphere(_)));
     }
     Ok(cones || spheres)
+}
+
+std::thread_local! {
+    /// [`with_swept_walls`] is running on this thread.
+    static SWEPT_WALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_swept_walls`] is running on this thread.
+#[must_use]
+pub fn swept_walls() -> bool {
+    SWEPT_WALLS.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chains it blends on this thread taken across the split of a wall whose two faces
+/// each have their own part of the turn ([`swept_ruling_split`], #32012): for a blend that was
+/// refused with the wall left in two. A file's reader leaves such walls, and the quarter rounds
+/// of a tongue as thick as they are wide are the same to look at, and blend as they are.
+pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SWEPT_WALLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
+    f()
+}
+
+/// [`split_of`] an edge the chain runs on across, where the two faces may also each have their own
+/// part of the turn for a surface ([`swept_ruling_split`], #32012), under [`with_swept_walls`]. Beside the chain such a pair is
+/// left: the quarter rounds over and under a wall's middle are one, and a blend that ends on them
+/// is built on each.
+///
+/// # Errors
+/// A cancellation of [`split_of`]; those of [`swept_ruling_split`].
+fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
+    if let Some(split) = split_of(k, b, x)? {
+        return Ok(Some(split));
+    }
+    if !swept_walls() {
+        return Ok(None);
+    }
+    swept_ruling_split(k, b, x)
 }
 
 /// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for

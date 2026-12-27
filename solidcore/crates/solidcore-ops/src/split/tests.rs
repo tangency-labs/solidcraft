@@ -252,6 +252,53 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(rel(volume(&b), 1000.0) < 1e-12);
 }
 
+/// A closed B-spline tube, radius 3 about the vertical through (5, 5) (its circle nine
+/// rational points, weights 1 and √½), from z = −2 to 12, as a face tool against the cube: its
+/// ends are outside the cube, and the only sides of its box that meet the cube's inside are
+/// u = 0 and u = 1, its seam, the line through (8, 5), where the surface closes on itself.
+/// Nothing is there to continue, so the tool is as it is, not continued past no side (which
+/// the adapter would refuse for a round as not continued past its own edges).
+#[test]
+fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (3.0, 0.0, 1.0),
+        (3.0, 3.0, h),
+        (0.0, 3.0, 1.0),
+        (-3.0, 3.0, h),
+        (-3.0, 0.0, 1.0),
+        (-3.0, -3.0, h),
+        (0.0, -3.0, 1.0),
+        (3.0, -3.0, h),
+        (3.0, 0.0, 1.0),
+    ];
+    // column i of the net is the ring's point i, at z = -2 and 12, weighted
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| {
+            [-2.0, 12.0]
+                .iter()
+                .map(|&z| [(5.0 + x) * w, (5.0 + y) * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let tube = Tool {
+        surface: RecordSurface::RationalSpline {
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+    };
+    let (b, o) = cube();
+    assert_eq!(
+        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        Reached::AsItIs
+    );
+}
+
 /// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
 /// one edge in the cube's bottom, its top, its side y = 0 or its side y = 10 and reaching over
 /// the cube elsewhere, then with all four edges in those faces (the cube's own section). An
@@ -1161,4 +1208,84 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     // the cap's 6: 20 edges.
     assert_eq!(below.counts().unwrap(), [14, 27, 15]);
     assert_eq!(above.counts().unwrap(), [10, 20, 12]);
+}
+
+/// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
+/// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
+/// axis and turned, then written to the record and read back as the app hands a body over.
+/// Split at half height, both halves are valid and each holds half the block. The check held
+/// the stored point of each spline wall's plane to 1e-12 mm (`SmSurfOfExtrusion` test #9),
+/// less than coordinates of 10,000 can carry, so halves were invalid and Split Body refused.
+#[test]
+fn a_block_with_spline_corners_splits_far_from_the_origin() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let (w, h, high, rx, ry) = (40.0, 30.0, 20.0, 2.0, 1.2);
+    // each corner takes off 97/500 of its rx by ry box: the area between the cubic and the
+    // corner, the integral of x dy along the curve in closed form
+    let half = (w * h - 4.0 * 97.0 / 500.0 * rx * ry) * high / 2.0;
+    let o = [1e4, -1e4, 1e4];
+    let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    for turn in [0.3, 0.7, 1.1, 1.5, 1.9, 2.3, 2.7, 3.1] {
+        // the frame turned by `turn` about k (Rodrigues)
+        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let rot = |v: [f64; 3]| -> [f64; 3] {
+            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let kxv = [
+                k[1] * v[2] - k[2] * v[1],
+                k[2] * v[0] - k[0] * v[2],
+                k[0] * v[1] - k[1] * v[0],
+            ];
+            std::array::from_fn(|i| v[i] * c + kxv[i] * s + k[i] * kv * (1.0 - c))
+        };
+        let (x, y, z) = (rot(X), rot(Y), rot(Z));
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| o[i] + p[0] * x[i] + p[1] * y[i] + p[2] * z[i])
+        };
+        let p = |u: f64, v: f64| at([u, v, 0.0]);
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let toward = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.6)
+        };
+        let corner = |a: [f64; 3], tip: [f64; 3], b: [f64; 3]| Curve::Nurbs {
+            degree: 3,
+            points: [a, toward(a, tip), toward(b, tip), b]
+                .iter()
+                .map(|q| [q[0], q[1], q[2], 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            line(p(rx, 0.0), p(w - rx, 0.0)),
+            corner(p(w - rx, 0.0), p(w, 0.0), p(w, ry)),
+            line(p(w, ry), p(w, h - ry)),
+            corner(p(w, h - ry), p(w, h), p(w - rx, h)),
+            line(p(w - rx, h), p(rx, h)),
+            corner(p(rx, h), p(0.0, h), p(0.0, h - ry)),
+            line(p(0.0, h - ry), p(0.0, ry)),
+            corner(p(0.0, ry), p(0.0, 0.0), p(rx, 0.0)),
+        ];
+        let made = extrude(&profile, z, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let tool = plane(
+            at([0.0, 0.0, high / 2.0]),
+            x,
+            y,
+            [-100.0, 100.0],
+            [-100.0, 100.0],
+        );
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .expect("the plane cuts the block");
+        valid(&format!("back, turned {turn}"), &back);
+        valid(&format!("front, turned {turn}"), &front);
+        for part in [&back, &front] {
+            assert!(
+                rel(volume(part), half) < 1e-9,
+                "turned {turn}: {}",
+                volume(part)
+            );
+        }
+    }
 }

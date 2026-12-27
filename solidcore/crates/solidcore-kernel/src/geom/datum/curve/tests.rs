@@ -331,9 +331,11 @@ fn the_middle_of_a_symmetric_bezier() -> Result<()> {
     assert!((along.tangent - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6);
 
     // A tolerance finer than the certified length can be (its brackets are no narrower than
-    // their pieces' rounding, summed) is refused with the floor, not estimated.
+    // their pieces' rounding, summed) is refused with the floor, not estimated. Simpson's rule
+    // brackets this cubic to a half-width of 2.0e-10 (measured), so 1e-9 is reached; the
+    // floor, 1.9e-10, is still about twice 1e-10.
     let fine = Tolerances {
-        linear: 1e-9,
+        linear: 1e-10,
         reach: tol.reach,
     };
     let refused = point_at_fraction(&k, &edge, [0.0, 1.0], 0.5, &fine).err();
@@ -715,8 +717,10 @@ fn a_chain_too_short_or_too_fine_is_refused_by_variant() -> Result<()> {
         [30.0, 10.0, 0.0],
         [40.0, 0.0, 0.0],
     ]);
+    // (the cubic's half-width is 2.0e-10 under Simpson's rule, measured: 1.75 times it is
+    // 3.5e-10, past 1e-10 but inside 1e-9)
     let fine = Tolerances {
-        linear: 1e-9,
+        linear: 1e-10,
         reach: model.reach,
     };
     // the precondition, read off the brackets the chain asks for: the cubic's own half-width

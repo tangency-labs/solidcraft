@@ -385,7 +385,8 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             }
         }
         "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+            // Out of the middle of a folder, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last
@@ -1267,7 +1268,8 @@ fn feature_row_body(
     crate::ui_kit::Container::show_tooltip(response.id, tooltip, |ui| {
         // The tooltip the bottom History shows, so the two stay identical (#14027); written only
         // while it shows.
-        let transfer = app.session.doc.feature(id).and_then(|f| crate::timeline::transfer_tip(&app.session.doc, &f.kind));
+        let doc = &app.session.doc;
+        let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
         crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {

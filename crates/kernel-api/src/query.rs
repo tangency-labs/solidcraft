@@ -278,6 +278,17 @@ pub trait Queries: Backend {
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+    /// Partial wall-segment answer; backends without certified enclosures retain uncertainty.
+    fn query_ray_known_in_segment(
+        &self,
+        query: &Self::Query<'_>,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.query_ray_known(query, o, d, accept, reach)
+    }
     /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn query_closest_in_ball_known(
@@ -287,6 +298,10 @@ pub trait Queries: Backend {
         radius: f64,
         accept: f64,
     ) -> (Option<(f64, usize, Vec3)>, Vec<usize>);
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn query_sharp_edge_side(&self, query: &Self::Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool>;
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn query_sharp_convex_edges(&self, query: &Self::Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])>;

@@ -274,6 +274,9 @@ pub enum RemovalStop {
     /// The intersection of an end face and a tangent face from the old corner to the new
     /// one finds no curve ([`ErrorKind::NotFound`]).
     SideExtensionNotFound,
+    /// A ring's rail split in two where its tangent face's seam meets it is not joined back
+    /// into one closed edge once the ring has gone ([`ErrorKind::Failed`]).
+    SplitRailNotJoined,
     /// The intersection of the two tangent faces through the new corners finds no curve
     /// ([`ErrorKind::NotFound`]).
     TangentIntersectionNotFound,
@@ -325,8 +328,9 @@ impl RemovalStop {
             Self::SideEdgeDropFailed => ErrorKind::Failed,
             Self::SideEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideExtensionNotFound => ErrorKind::NotFound,
+            Self::SplitRailNotJoined => ErrorKind::Failed,
             Self::TangentIntersectionNotFound => ErrorKind::NotFound,
-            Self::UvTrimNotMade => ErrorKind::Missing,
+            Self::UvTrimNotMade => ErrorKind::InvalidInput,
             Self::VertexNotGiven => ErrorKind::InvalidInput,
             Self::VertexNotOnEdge => ErrorKind::InvalidInput,
         }
@@ -415,6 +419,9 @@ impl RemovalStop {
             Self::SideEdgeDropStopped => "the drop of the new corner onto a side edge stopped",
             Self::SideExtensionNotFound => {
                 "the end and tangent faces' intersection to the new corner finds no curve"
+            }
+            Self::SplitRailNotJoined => {
+                "a ring's rail split at its tangent face's seam is not joined back into one edge"
             }
             Self::TangentIntersectionNotFound => {
                 "the tangent faces' intersection through the new corners finds no curve"

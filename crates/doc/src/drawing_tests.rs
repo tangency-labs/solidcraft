@@ -50,6 +50,7 @@ pub(crate) fn plate() -> Drawing {
         excluded: Excluded { count: false, print: true },
         line_group: None,
         terminator: None,
+        saved_zones: false,
         scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
@@ -91,6 +92,8 @@ pub(crate) fn plate() -> Drawing {
             edges: edges.map(String::from).to_vec(),
             centre: false,
             end_of_first: None,
+            extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
@@ -103,7 +106,7 @@ pub(crate) fn plate() -> Drawing {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Along(Vec2::new(1.0, 1.0)), reading: Reading::Projected },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::True, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::True, other_side: true },
     ];
     let texts = [(TextPlace::Centred, None), (TextPlace::At([0.0, -20.0]), None), (TextPlace::At([12.5, 30.0]), Some("≈45°".to_string()))];
     for (kind, (text, override_text)) in measures.into_iter().zip(texts) {
@@ -117,12 +120,14 @@ pub(crate) fn plate() -> Drawing {
             decimals: 1,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -163,6 +168,45 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     refusal(&v)
+}
+
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
+#[test]
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
+    use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
@@ -1107,6 +1151,55 @@ fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
     built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
     assert!(!built_in.dimension_number_format("mm").trailing_zeros);
     assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::default_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
 }
 
 #[test]

@@ -1,0 +1,1 @@
+blend: a G2 setback corner fill takes its energy columns from the nets' linear map instead of differences of energies (moves at rounding, ~1e-12)

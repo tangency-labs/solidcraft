@@ -1,0 +1,1 @@
+blend: a round whose rail meets the axis of an equal round's cylinder within the rounding of the coordinates far from the origin closes it to a point instead of refusing, so equal rounds meeting at a corner far from the origin build (#35336)

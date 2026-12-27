@@ -1,0 +1,1 @@
+blend: a sphere patch a blend recognises in a NURBS form that starts near a pole takes its frame and its angles from its middle parallel where the first one's rounding would carry past the check's tolerance (#33478)

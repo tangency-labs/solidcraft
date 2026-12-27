@@ -520,7 +520,18 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
-    while let Some(&(_, c)) = cs.get(i) {
+    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
+    // the bytes from the name to its `=` are left out.
+    let named = halved_definition(s).and_then(|_| {
+        let open = s.len() - s.trim_start().len();
+        let eq = s.get(open + 1..)?.find('=')? + open + 1;
+        Some(open + 1..=eq)
+    });
+    while let Some(&(byte, c)) = cs.get(i) {
+        if named.as_ref().is_some_and(|r| r.contains(&byte)) {
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' || leading_decimal_comma(&cs, i, in_call(&parens), out.last()) {
@@ -841,7 +852,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1037,6 +1048,29 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
+/// the definition's name and expression, as [`definition`] gives them. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
+/// is then kept as `(name) / 2`. `None` for anything else.
+pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
+    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
+    // reads as ASCII ones (`ascii_form`), so they count here too.
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        match ascii_form(c) {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    definition(inner)
 }
 
 /// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
@@ -1378,6 +1412,14 @@ fn quarter_turns(a: f64) -> Option<i64> {
     (n != 0.0 && n.abs() < 1e12 && (q - n).abs() <= 4.0 * f64::EPSILON * n.abs()).then_some(n as i64)
 }
 
+/// `x`, or 1 or -1 when it is one of them up to rounding. A ratio of equal lengths written in two
+/// units (`76.2 mm / 3 in`) comes out an ulp or two off 1, and `asin` or `acos` of it was refused
+/// as outside -1 to 1, or gave an angle of 1e-6 degrees for 0. Within 4 ulps of 1, as the
+/// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
+fn snap_to_one(x: f64) -> f64 {
+    if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
+}
+
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
     let one = || match args {
         [a] => Ok(*a),
@@ -1424,7 +1466,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             })
         }
         "asin" | "acos" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
@@ -1483,7 +1525,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "tanh" => Value::num(num(one()?)?.det_tanh()),
         "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
@@ -2841,6 +2883,22 @@ mod tests {
         for bad in ["w = = 3", "2 = 3", "w == 3", "w = 3 = 4", "= 5 ="] {
             assert!(ev(bad).is_err(), "{bad}");
         }
+        // A diameter definition kept as a radius, `(D = 8) / 2`, is worth half its expression
+        // (#34233); only that whole shape, so other text with an `=` inside still fails.
+        assert_eq!(ev("(D = 8) / 2").ok(), Some(4.0));
+        assert_eq!(ev("(#D = (a + 4)) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = (a + 4)) / 2"), Some(("D", "(a + 4)")));
+        // Full-width parentheses inside count as the lexer reads them, and the slices stay in
+        // the text as typed.
+        assert_eq!(halved_definition("(D = (8\u{FF09}) / 2"), Some(("D", "(8\u{FF09}")));
+        assert_eq!(ev("(D = (8\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = \u{FF08}8\u{FF09}) / 2"), Some(("D", "\u{FF08}8\u{FF09}")));
+        assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(references("(D = a * 2) / 2"), ["a"]);
+        assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
+            assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
+        }
     }
 
     /// A micrometre typed with the Greek letter mu (U+03BC) is the same unit as with the micro sign
@@ -2937,6 +2995,26 @@ mod tests {
         assert_eq!(reported_value(Value::length(50.8)), 50.8);
         assert_eq!(round_reported(reported_value(Value::angle(30f64.to_radians()))), 30.0);
         assert_eq!(reported_value(Value::num(4.0)), 4.0);
+    }
+
+    #[test]
+    fn inverse_trig_of_a_ratio_that_is_one_up_to_rounding_is_the_edge() {
+        let look = |_: &str| Err(DocError::Expr("no parameters".into()));
+        let deg = |e: &str| eval_with(e, &look).unwrap().v.to_degrees();
+        let near = |e: &str, want: f64| assert!((deg(e) - want).abs() < 1e-9, "{e} gave {} degrees", deg(e));
+        // 3 in is 76.19999999999999 mm: each ratio is an ulp or two off 1.
+        near("asin(76.2 mm / 3 in)", 90.0);
+        near("asin(3 in / 76.2 mm)", 90.0);
+        near("asin(-76.2 mm / 3 in)", -90.0);
+        near("acos(76.2 mm / 3 in)", 0.0);
+        near("acos(3 in / 76.2 mm)", 0.0);
+        near("acos(-76.2 mm / 3 in)", 180.0);
+        assert_eq!(eval_with("acosh(3 in / 76.2 mm)", &look).unwrap().v, 0.0);
+        // A real step outside, or a small one inside, is still what it was.
+        for e in ["asin(1.000000001)", "acos(-1.000000001)", "acosh(0.999999999)"] {
+            assert!(eval_with(e, &look).is_err(), "{e}");
+        }
+        assert!(deg("acos(0.999999)") > 0.0);
     }
 
     /// `sin`, `cos` and `tan` at a whole number of quarter turns are exact: a quarter turn as radians

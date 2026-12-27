@@ -1,0 +1,1 @@
+offset: an extended edge whose trim passes its surface's corner a hair outside it keeps its whole length (#36577)

@@ -24,6 +24,9 @@
 //!   build for `wasm32-unknown-unknown`); the caller reads the file. The reader is
 //!   [`BrepData::read_from_file`] (unit `topology.brep_data`), which bounds every count it
 //!   reads and the nesting of its polymorphic readers (AGENTS.md section 1).
+//! - **Cavities (not upstream).** After its UV trim curves, a read turns round each inner
+//!   shell of a material region whose faces' volume is proved positive (a cavity the record
+//!   turns inside out, counted as material as read): [`cavity_shells::orient_cavity_shells`].
 //! - **Arena records.** `GlueEdgesGeneral` destroys the deleted edge's stable arena
 //!   record after its last edgeuse pair moves, and the shell it merges away
 //!   (`delete pDelShell`). Other plain `delete`s of edge uses, vertex uses and regions
@@ -155,6 +158,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
+use crate::topology::brep::cavity_shells;
 use crate::topology::brep::p1;
 use crate::topology::brep::p10::{self, MakeTopologyOptions, TopologyEnv};
 use crate::topology::brep::p2;
@@ -789,12 +793,15 @@ fn remove_emptied_region(b: &mut Brep, reg: RegionId) -> Result<()> {
 /// [`Brep::new_with_infinite_region`]), then checks and fixes its UV trim curves, or
 /// rebuilds them with `rebuild_uv_trim_curves`. `env` names the new topology objects and
 /// receives their records and the attributes of the geometry copies (its
-/// `all_attributes` is not used: upstream passes an empty array).
+/// `all_attributes` is not used: upstream passes an empty array). Not upstream: a cavity
+/// whose shell the file turns inside out is then turned round
+/// ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
-/// Those of [`BrepData::read_from_file`] and
-/// [`p10::make_topology_from_data`]; [`SolidError::Unported`]
+/// Those of [`BrepData::read_from_file`],
+/// [`p10::make_topology_from_data`] and [`cavity_shells::orient_cavity_shells`];
+/// [`SolidError::Unported`]
 /// (`sm_CheckAndFixUVTrimCurves`, `RebuildUVTrimCurves`, and the callees of
 /// `MakeTopologyFromData`).
 pub fn read_from_file(
@@ -810,7 +817,8 @@ pub fn read_from_file(
 }
 
 /// [`read_from_file`] after its file is read into `brep_data`: the topology made from it,
-/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`.
+/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`,
+/// then its inside-out cavities turned round ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
@@ -834,7 +842,8 @@ pub fn read_from_data(
     if rebuild_uv_trim_curves_flag {
         rebuild_uv_trim_curves(k, b)?;
     }
-    Ok(())
+    // not upstream: a cavity whose shell the record turns inside out is read as a cavity
+    cavity_shells::orient_cavity_shells(k, b)
 }
 
 // ---- MakeFace -------------------------------------------------------------------------------
@@ -994,7 +1003,8 @@ fn make_face_transfer_attempt_with_state(
     let attempt = if legacy {
         // The copy shares the original's caches: upstream builds the face on the one
         // surface `MakeFace` keeps, so a cache made while building it stays with it.
-        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache());
+        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache())
+            .with_outside(transfer.outside());
         p6::make_face_topology_transfer_attempt_with_state(
             k,
             b,
@@ -1210,7 +1220,44 @@ pub fn make_face_with_curves(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
+        uv_domain,
+        orientation,
+        crv_on_surf,
+        this_face,
+        &mut Vec::new(),
+        &mut ed::NotifyState::from_env(env),
+    )
+}
+
+/// [`make_face_with_curves`] of a face that closes a solid by itself, whose face use of
+/// orientation `outside` (relative to the surface) its maker knows to lie outside that
+/// solid: the split of the infinite region the face makes takes that face use's half as
+/// the infinite one, with no ray fired
+/// ([`p6::FaceSurfaceTransfer::with_outside`]). Not upstream.
+///
+/// # Errors
+/// As [`make_face_with_curves`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_face_with_curves_outside(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    input: FaceCurvesInput,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    orientation: OrientType,
+    crv_on_surf: Option<bool>,
+    outside: Option<OrientType>,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<NewFace> {
+    make_face_with_curves_impl(
+        k,
+        b,
+        region,
+        input,
+        p6::FaceSurfaceTransfer::new(surface).with_outside(outside),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1368,7 +1415,7 @@ pub fn make_face_with_curves_with_state(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1384,7 +1431,7 @@ fn make_face_with_curves_impl(
     b: &mut Brep,
     region: Option<RegionId>,
     input: FaceCurvesInput,
-    surface: Surface,
+    mut transfer: p6::FaceSurfaceTransfer,
     uv_domain: &Extent2d,
     orientation: OrientType,
     crv_on_surf: Option<bool>,
@@ -1392,7 +1439,6 @@ fn make_face_with_curves_impl(
     curve_owners: &mut Vec<Option<EdgeId>>,
     state: &mut ed::NotifyState<'_>,
 ) -> Result<NewFace> {
-    let mut transfer = p6::FaceSurfaceTransfer::new(surface);
     let mut out = NewFace::default();
     make_face_with_curves_transfer_impl(
         k,

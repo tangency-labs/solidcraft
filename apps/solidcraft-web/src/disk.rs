@@ -185,12 +185,14 @@ pub fn open_route(api: bool, extensions: &[&str]) -> OpenRoute {
 }
 
 /// The `accept` list of a file input for `extensions` (with or without their dot): ".dxf,.svg".
+/// It takes no wildcards, so a Creo file's versions are listed (`.prt.1`).
 pub fn accept_list(extensions: &[&str]) -> String {
     let list: Vec<String> = extensions
         .iter()
         .map(|e| e.trim().trim_start_matches('.'))
         .filter(|e| !e.is_empty())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .flat_map(|e| solidcraft_engine::io::dialog_extensions(&e.to_ascii_lowercase()))
+        .map(|e| format!(".{e}"))
         .collect();
     list.join(",")
 }
@@ -211,7 +213,12 @@ pub fn input_accept(extensions: &[&str], apple_touch: bool) -> String {
 pub fn picker_extensions() -> Vec<String> {
     let suffix_ok =
         |s: &str| s.starts_with('.') && !s.ends_with('.') && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.');
-    solidcraft_engine::io::formats::open_extensions(true).into_iter().map(|e| format!(".{e}")).filter(|e| suffix_ok(e)).collect()
+    solidcraft_engine::io::formats::open_extensions(true)
+        .into_iter()
+        .flat_map(solidcraft_engine::io::dialog_extensions)
+        .map(|e| format!(".{e}"))
+        .filter(|e| suffix_ok(e))
+        .collect()
 }
 
 /// The browser runs on an iPhone or iPad (every browser there is WebKit), from its
@@ -879,6 +886,8 @@ mod tests {
         assert_eq!(accept_list(&["dxf"]), ".dxf");
         assert_eq!(accept_list(&["png", ".JPG", "", "jpeg"]), ".png,.jpg,.jpeg");
         assert_eq!(accept_list(&[]), "");
+        let creo = accept_list(&["prt"]);
+        assert!(creo.starts_with(".prt,.prt.1,.prt.2,") && creo.ends_with(",.prt.99"), "{creo}");
         assert!(upload_limit(&["png", "jpg", "jpeg"]).is_some());
         assert_eq!(upload_limit(&["dxf"]), None);
     }
@@ -890,7 +899,7 @@ mod tests {
         let offered = picker_extensions();
         let designs: Vec<String> = solidcraft_engine::io::DESIGN_EXTS.iter().map(|e| format!(".{e}")).collect();
         assert_eq!(offered.get(..designs.len()), Some(designs.as_slice()), "designs first: {offered:?}");
-        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg"] {
+        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg", ".prt", ".prt.3", ".asm.12"] {
             assert!(offered.iter().any(|x| x == e), "{e} missing from {offered:?}");
         }
         assert!(!offered.iter().any(|x| x.starts_with(".kicad")), "the picker refuses `_`: {offered:?}");

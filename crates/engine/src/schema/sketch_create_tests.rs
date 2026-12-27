@@ -65,8 +65,8 @@ fn the_check_words_its_own_refusals() {
     for (p, message) in [
         (json!({"curve": 5, "at": [10, 6]}), "`curve` must be a spline id"),
         (json!({"curve": null, "at": [10, 6]}), "`curve` must be a spline id"),
-        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y]"),
-        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y]"),
+        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
+        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
         (json!({"curve": "s1", "at": [10, 6], "end": "middle"}), "`end` must be start or end"),
         (json!({"curve": "s1", "at": [10, 6], "end": 4}), "`end` must be start or end"),
     ] {
@@ -93,7 +93,7 @@ fn the_check_words_its_own_refusals() {
     assert_eq!(refusal(ParamCheck::Off, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` must be a spline id");
     assert_eq!(refusal(ParamCheck::Strict, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` is required");
     assert!(refusal(ParamCheck::Strict, json!([])).contains("parameters must be an object"));
-    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y]"));
+    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y] of numbers (each below 1e9 in size)"));
 }
 
 /// A real spline given a point between its neighbours, and a new end: the answer is the new point's
@@ -258,6 +258,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "angle",
             "at",
             "bold",
+            "color",
             "font",
             "height",
             "italic",
@@ -278,6 +279,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "angle",
             "at",
             "bold",
+            "color",
             "edits",
             "entity",
             "font",
@@ -615,7 +617,10 @@ fn keys_read_only_in_some_cases_are_checked_only_then() {
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": "nowhere"})));
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": null})));
     ok("sketch.slot.arc_center", slot(json!({"end": [0, 5]})));
-    assert_eq!(issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))), ["`end` must be a point [x, y]"]);
+    assert_eq!(
+        issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))),
+        ["`end` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(issues("sketch.slot.arc_center", slot(json!({"sweep": null, "end": [0, 5]}))), ["`sweep` must be finite degrees"]);
     // minor_radius wins over minor, an expression too, and a minor_radius that is neither a
     // number nor text is not read when there is a minor.
@@ -1092,4 +1097,19 @@ fn text_replies_with_or_without_warnings_match_their_output_schemas() {
     let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B", "live": true}));
     matches(output_schema_for::<EditTextResult>(), &live_missing);
     assert!(live_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{live_missing}");
+}
+
+/// A size too large for the handlers is called so in strict too, with the handlers' own words
+/// (it said "must be a number").
+#[test]
+fn strict_names_a_size_that_is_too_large_as_the_handlers_do() {
+    let at = json!([0, 0]);
+    assert_strict_keeps_todays_errors_in_a_sketch(&[
+        ("sketch.circle.center", json!({"center": at, "radius": 1e12})),
+        ("sketch.circle.center", json!({"center": at, "diameter": 1e12})),
+        ("sketch.polygon.inscribed", json!({"center": at, "radius": 1e12, "sides": 6})),
+        ("sketch.polygon.circumscribed", json!({"center": at, "diameter": 1e12, "sides": 6})),
+        ("sketch.slot.overall", json!({"p0": at, "p1": [20, 0], "width": 1e12})),
+        ("sketch.offset", json!({"curves": ["c1"], "distance": 1e12})),
+    ]);
 }

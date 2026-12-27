@@ -525,6 +525,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = if app.stand_up_assembly { "Stand this assembly up?" } else { "Stand this part up?" };
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_stand_up"), "move", solidcraft_ui_text::tr_label(title))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 140.0))
+        .leave_keys_to_view()
         .actions("Stand it up", "Leave it", Some("Don't ask again"))
         .show(ctx, true, |ui| {
             ui_kit::text(

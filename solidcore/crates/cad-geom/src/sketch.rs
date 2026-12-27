@@ -397,6 +397,20 @@ pub fn segs_reach(segs: &[Seg2], pad: f64) -> Option<(Vec2, Vec2)> {
         .then_some((low, high))
 }
 
+/// Whether a point [`seg_point_at`] computes on `s` can lie within `near` of a point on `other`:
+/// `false` only when the boxes round them ([`segs_reach`], the one of `other` grown by `near`)
+/// are apart, so no point of `s` comes that close to `other`. `true` when either has no box, as
+/// nothing can then be ruled out.
+pub fn segs_may_meet(s: &Seg2, other: &Seg2, near: f64) -> bool {
+    let (Some((low, high)), Some((other_low, other_high))) = (
+        segs_reach(std::slice::from_ref(s), 0.0),
+        segs_reach(std::slice::from_ref(other), near),
+    ) else {
+        return true;
+    };
+    low.x <= other_high.x && other_low.x <= high.x && low.y <= other_high.y && other_low.y <= high.y
+}
+
 /// The plane through `origin` with the given axes, re-orthonormalised; `None` if degenerate.
 pub fn plane_new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
     let x = unit3(x)?;
@@ -425,6 +439,39 @@ pub fn plane_dir_to_world(p: &Plane, d: Vec2) -> Vec3 {
 pub fn plane_to_world_weighted(p: &Plane, q: Vec2, w: f64) -> [f64; 4] {
     let r = plane_to_world(p, q);
     [r.x * w, r.y * w, r.z * w, w]
+}
+
+/// Which of plane `p`'s three frame planes faces the direction `toward` most squarely, as the
+/// plane through `through`: 0 is `p`'s own (its x and y), 1 the plane of its y and normal, 2 that
+/// of its normal and x, each kept right-handed (normal x, then y). `p`'s own wins unless another
+/// faces `toward` by more than `margin` in the size of the cosine, so a direction at the same
+/// angle to all three (an iso view's) keeps it. 3D sketching draws a click that snaps to nothing
+/// on this plane, `toward` being the view's direction back to the eye (#19426). `None` when
+/// `toward` is not finite or `through` is not.
+pub fn plane_frame_facing(
+    p: &Plane,
+    toward: Vec3,
+    through: Vec3,
+    margin: f64,
+) -> Option<(usize, Plane)> {
+    if !toward.is_finite() {
+        return None;
+    }
+    let n = plane_normal(p);
+    let square = |axis: Vec3| crate::vector::dot(axis.into(), toward.into()).abs();
+    let (own, side_x, side_y) = (square(n), square(p.x), square(p.y));
+    let (which, best) = if side_x >= side_y {
+        (1, side_x)
+    } else {
+        (2, side_y)
+    };
+    let which = if best > own + margin { which } else { 0 };
+    let (u, v) = match which {
+        1 => (p.y, n),
+        2 => (n, p.x),
+        _ => (p.x, p.y),
+    };
+    Some((which, plane_new(through, u, v)?))
 }
 
 /// The plane turned over: the same origin and x axis, y reversed, so a turn that is clockwise
@@ -960,6 +1007,63 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 mod tests {
     use super::*;
 
+    /// The XY plane's frame planes as seen from a direction: square on from +Z, +X or -Y gives
+    /// the plane that direction is normal to, each through the given point and right-handed. The
+    /// iso direction (1, 1, 1)/sqrt 3 is at cos 1/sqrt 3 to all three normals, so the plane's own
+    /// wins; 20 degrees above the horizon looking along +Y, ZX is at cos 20 = 0.940 and XY at
+    /// sin 20 = 0.342, so ZX wins, but not within a margin of 0.6.
+    #[test]
+    fn the_frame_plane_facing_a_direction() {
+        let xy = plane_new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let (w, top) = plane_frame_facing(&xy, Vec3::new(0.0, 0.0, 1.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, top.origin, plane_normal(&top)),
+            (0, at, Vec3::new(0.0, 0.0, 1.0))
+        );
+        let (w, right) = plane_frame_facing(&xy, Vec3::new(1.0, 0.0, 0.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, right.origin, plane_normal(&right)),
+            (1, at, Vec3::new(1.0, 0.0, 0.0))
+        );
+        let (w, front) = plane_frame_facing(&xy, Vec3::new(0.0, -1.0, 0.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, front.origin, plane_normal(&front)),
+            (2, at, Vec3::new(0.0, 1.0, 0.0))
+        );
+        let k = 1.0 / 3.0_f64.sqrt();
+        for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            assert_eq!(
+                plane_frame_facing(&xy, Vec3::new(sx * k, sy * k, k), at, 0.05)
+                    .unwrap()
+                    .0,
+                0
+            );
+        }
+        let (s, c) = (0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(0.0, -c, s), at, 0.05)
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(0.0, -c, s), at, 0.6)
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(f64::NAN, 0.0, 1.0), at, 0.05),
+            None
+        );
+    }
+
     /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
     /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
     /// 1e-5 survives the million (#3598). A centre on the line meets it a radius either side.
@@ -1340,6 +1444,62 @@ mod tests {
         assert_eq!(segs_reach(&[], 0.0), None);
         assert_eq!(segs_reach(&[huge], 0.0), None);
         assert_eq!(segs_reach(&segs[..1], f64::NAN), None);
+    }
+
+    /// A zigzag cubic span from (0, -10) to (10, 10) reaches only 0 <= x <= 10: a short line at
+    /// x = 1000 inside its height cannot meet it, nor one far above it; a line across it can, so
+    /// can one 0.5 past its hull's corner within 1, and a piece without a box rules nothing out.
+    #[test]
+    fn segs_may_meet_rules_out_only_pieces_whose_boxes_are_apart() {
+        let v = Vec2::new;
+        let span = Seg2::Cubic {
+            p0: v(0.0, -10.0),
+            p1: v(3.0, -10.0),
+            p2: v(7.0, 10.0),
+            p3: v(10.0, 10.0),
+        };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(1000.0, 3.0), v(1002.0, 3.0)),
+            1e-6
+        ));
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(5.0, 100.0), v(7.0, 100.0)),
+            1e-6
+        ));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(5.0, -30.0), v(5.0, 30.0)),
+            1e-6
+        ));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(10.5, 10.5), v(12.0, 12.0)),
+            1.0
+        ));
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(10.5, 10.5), v(12.0, 12.0)),
+            0.1
+        ));
+        let circle = Seg2::Arc {
+            center: v(20.0, 0.0),
+            radius: 9.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        assert!(segs_may_meet(&span, &circle, 1.5));
+        assert!(!segs_may_meet(&span, &circle, 0.5));
+        let nan = line(v(f64::NAN, 0.0), v(1.0, 0.0));
+        assert!(segs_may_meet(&span, &nan, 1e-6));
+        assert!(segs_may_meet(&nan, &span, 1e-6));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(1000.0, 3.0), v(1002.0, 3.0)),
+            f64::NAN
+        ));
     }
 
     /// A plane at (1, 2, 3) with x along world y and y along world z: sketch (2, 5) is

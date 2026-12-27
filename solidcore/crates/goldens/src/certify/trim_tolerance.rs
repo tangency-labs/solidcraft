@@ -105,11 +105,14 @@ const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 ///   bound of a trim at the raise, where that bound is loose (its reparametrisation off the
 ///   correspondence over a short stretch, #19784's trim 3), so this test's enclosure of the
 ///   trims as kept shows none past the old tolerance; every enclosed trim is within the new
-///   one, and a line trim on a B-spline surface stays open as in `line-trim` (left:
-///   `gen0014`'s edge 2). The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
+///   one, and a line trim on a B-spline surface stays open as in `line-trim`. No edge is in
+///   it now. The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
 ///   (`topology.brep_local_operation`'s four `fc` cases, edge 93; `topology.brep_mirror`'s
 ///   `mat0019`, `mat0049` and `mat0094`, edge 46), is lowered to about 1e-5 by the drop's
-///   curve-knot rule (tangency-labs/solidcraft#22201) and certified;
+///   curve-knot rule (tangency-labs/solidcraft#22201) and certified. The last one,
+///   `topology.brep_local_operation`'s `gen0014` edge 2, raised to 8.9e-5, is lowered to 1e-5
+///   with its vertices 2 and 3 and certified since the offset's trim extension changed
+///   (tangency-labs/solidcraft#32498);
 /// - `face-bound-loose`: an edge whose B-rep keeps no UV trim, whose face-gap enclosure
 ///   exceeds the new tolerance.
 /// - `blend-surface`: an edge with a trim on a procedural blend surface, which has no exact

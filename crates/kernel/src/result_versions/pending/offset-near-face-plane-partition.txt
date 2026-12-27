@@ -1,0 +1,1 @@
+offset: resolve distinct parallel plane supports before classification, so a plane just inside a face cuts instead of being read as touching it

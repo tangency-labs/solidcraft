@@ -156,6 +156,28 @@ fn remove_first<T: PartialEq>(v: &mut Vec<T>, x: &T) -> bool {
     }
 }
 
+/// The props of the `wanted` targets that are on `targets`, in `wanted` order: for each,
+/// the entry of `props` at the first place it is on `targets` (as `position` gave),
+/// skipped where `targets` does not hold it or `props` is shorter. `targets` is indexed
+/// once per call, not searched once for each wanted target (#35833).
+fn props_for_targets<T: Ord + Copy, P: Copy>(
+    targets: &[T],
+    props: &[P],
+    wanted: impl Iterator<Item = T>,
+) -> Vec<P> {
+    let mut wanted = wanted.peekable();
+    if wanted.peek().is_none() {
+        return Vec::new();
+    }
+    let mut first = std::collections::BTreeMap::new();
+    for (i, &t) in targets.iter().enumerate() {
+        first.entry(t).or_insert(i);
+    }
+    wanted
+        .filter_map(|t| first.get(&t).and_then(|&i| props.get(i)).copied())
+        .collect()
+}
+
 /// `SM_HISTOGRAM_EDGELEN_INDEX(a)`: `0` below `1e-5`, `10` above `1e4`, else
 /// `(ULONG)(floor(log10(a)) + 6)`.
 ///
@@ -1738,57 +1760,61 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
     /// member link or reads past the end of the list (a TRUE last member of an odd
     /// list); those of the store.
     pub fn remove<S: PropsStore<I, Props = L::Props>>(&mut self, store: &S, e: I) -> Result<bool> {
-        let flag = |store: &S, x: Option<I>| -> Result<u64> {
+        let link = self.base.obj_prob_flag;
+        let flag = |x: Option<I>| -> Result<u64> {
             let x = x.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "read past the end"))?;
-            let link = self
-                .base
-                .obj_prob_flag
-                .ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
+            let link = link.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
             Ok(link.get(store.props(x)?))
         };
-
-        // manage coin pairs
-        let mut curr_cnt: usize = 0;
-        let mut removed_pair = false;
+        // One pass over the list (#35833): `read` walks it and the members kept are
+        // copied to `kept`, which then replaces it, where upstream shifted the rest of the
+        // list down at each removal.
+        let list = &mut self.base.prob_array;
+        let mut kept = Vec::new();
         let mut rtn = false;
-        let mut ii: usize = 0;
-        while ii < self.base.prob_array.len() + if removed_pair { 2 } else { 0 } {
-            if removed_pair {
-                ii -= 2;
-                removed_pair = false;
-            }
-            // when past the list of current problems
-            let size = self.base.prob_array.len();
-            if ii + 1 > size
-                || flag(store, self.base.prob_array.get(ii).copied())? != 1
-                || flag(store, self.base.prob_array.get(ii + 1).copied())? != 1
-            {
-                break;
-            }
-            curr_cnt += 1;
+        let mut read = 0usize;
 
+        // manage coin pairs: the leading pairs whose two members are both flagged TRUE
+        loop {
+            let pair = (|| -> Result<bool> {
+                Ok(read < list.len()
+                    && flag(list.get(read).copied())? == 1
+                    && flag(list.get(read + 1).copied())? == 1)
+            })();
+            match pair {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    // as upstream leaves it: the pairs removed so far are gone
+                    kept.extend(list.iter().skip(read).copied());
+                    *list = kept;
+                    return Err(err);
+                }
+            }
             // when this coincident pair contains the TgtElement
-            if self.base.prob_array.get(ii) == Some(&e)
-                || self.base.prob_array.get(ii + 1) == Some(&e)
-            {
-                self.base.prob_array.drain(ii..ii + 2);
-                curr_cnt -= 1;
-                removed_pair = true;
+            let (first, second) = (list.get(read).copied(), list.get(read + 1).copied());
+            if first == Some(e) || second == Some(e) {
                 rtn = true;
+            } else {
+                kept.extend(first);
+                kept.extend(second);
             }
-            ii += 2;
+            read += 2;
         }
 
-        // manage fixed single entries
-        let mut ii = 2 * curr_cnt;
-        while ii < self.base.prob_array.len() {
-            // when this is the TgtElement
-            if self.base.prob_array.get(ii) == Some(&e) {
-                self.base.prob_array.remove(ii);
+        // manage fixed single entries; the member after each one removed is kept unread,
+        // as upstream's index stepped over it
+        let mut skip = false;
+        for &x in list.iter().skip(read) {
+            let keep = skip || x != e;
+            skip = !keep;
+            if keep {
+                kept.push(x);
+            } else {
                 rtn = true;
             }
-            ii += 1;
         }
+        *list = kept;
         Ok(rtn)
     }
 }
@@ -2697,34 +2723,28 @@ impl<O: LoopObject> HealData<O> {
     #[must_use]
     pub fn face_props_for_tgts(&self, tgts: &[EntityRef], stale_tgts: bool) -> Vec<FacePropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Face(f) = t {
-                if let Some(i) = self.tgt_faces.iter().position(|x| x == f) {
-                    if let Some(&p) = self.tgt_face_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_faces,
+            &self.tgt_face_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Face(f) => Some(*f),
+                _ => None,
+            }),
+        )
     }
 
     /// `GetEdgeProps_ForTgts`.
     #[must_use]
     pub fn edge_props_for_tgts(&self, tgts: &[EntityRef], stale_tgts: bool) -> Vec<EdgePropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Edge(e) = t {
-                if let Some(i) = self.tgt_edges.iter().position(|x| x == e) {
-                    if let Some(&p) = self.tgt_edge_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_edges,
+            &self.tgt_edge_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Edge(e) => Some(*e),
+                _ => None,
+            }),
+        )
     }
 
     /// `GetVertexProps_ForTgts`.
@@ -2735,17 +2755,14 @@ impl<O: LoopObject> HealData<O> {
         stale_tgts: bool,
     ) -> Vec<VertexPropsId> {
         let _ = stale_tgts;
-        let mut out = Vec::new();
-        for t in tgts {
-            if let EntityRef::Vertex(v) = t {
-                if let Some(i) = self.tgt_vertices.iter().position(|x| x == v) {
-                    if let Some(&p) = self.tgt_vertex_props.get(i) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        out
+        props_for_targets(
+            &self.tgt_vertices,
+            &self.tgt_vertex_props,
+            tgts.iter().filter_map(|t| match t {
+                EntityRef::Vertex(v) => Some(*v),
+                _ => None,
+            }),
+        )
     }
 
     /// `RemoveVertexProps_FromLists`: takes `props` (and its vertex) off every list
@@ -4386,6 +4403,140 @@ mod tests {
             .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
         b.base.add(&mut arena, ids[0], true).unwrap();
         assert!(b.remove(&arena, ids[1]).is_err());
+    }
+
+    /// `PairProbArray::remove` as it was before #35833, shifting the list at each removal.
+    fn pair_remove_by_shifting<S: PropsStore<VertexPropsId, Props = VertexProps>>(
+        me: &mut PairProbArray<VertexPropsId, VertexFlag>,
+        store: &S,
+        e: VertexPropsId,
+    ) -> Result<bool> {
+        let flag = |store: &S, x: Option<VertexPropsId>| -> Result<u64> {
+            let x = x.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "read past the end"))?;
+            let link = me
+                .base
+                .obj_prob_flag
+                .ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
+            Ok(link.get(store.props(x)?))
+        };
+
+        // manage coin pairs
+        let mut curr_cnt: usize = 0;
+        let mut removed_pair = false;
+        let mut rtn = false;
+        let mut ii: usize = 0;
+        while ii < me.base.prob_array.len() + if removed_pair { 2 } else { 0 } {
+            if removed_pair {
+                ii -= 2;
+                removed_pair = false;
+            }
+            // when past the list of current problems
+            let size = me.base.prob_array.len();
+            if ii + 1 > size
+                || flag(store, me.base.prob_array.get(ii).copied())? != 1
+                || flag(store, me.base.prob_array.get(ii + 1).copied())? != 1
+            {
+                break;
+            }
+            curr_cnt += 1;
+
+            // when this coincident pair contains the TgtElement
+            if me.base.prob_array.get(ii) == Some(&e) || me.base.prob_array.get(ii + 1) == Some(&e)
+            {
+                me.base.prob_array.drain(ii..ii + 2);
+                curr_cnt -= 1;
+                removed_pair = true;
+                rtn = true;
+            }
+            ii += 2;
+        }
+
+        // manage fixed single entries
+        let mut ii = 2 * curr_cnt;
+        while ii < me.base.prob_array.len() {
+            // when this is the TgtElement
+            if me.base.prob_array.get(ii) == Some(&e) {
+                me.base.prob_array.remove(ii);
+                rtn = true;
+            }
+            ii += 1;
+        }
+        Ok(rtn)
+    }
+
+    /// The one-pass `remove` leaves the same list and answer as the shifting one it
+    /// replaces (#35833), the skip after a removed single member, repeats and errors
+    /// included: every list of up to six members drawn from two flagged and two unflagged
+    /// ids, removing each id.
+    #[test]
+    fn pair_remove_matches_the_shifting_remove() {
+        let mut arena: PropsArena<VertexPropsId, VertexProps> = PropsArena::default();
+        let ids: Vec<_> = (0..4).map(|_| arena.alloc(VertexProps::new())).collect();
+        let mut seed: PairProbArray<VertexPropsId, VertexFlag> =
+            PairProbArray::new(HealerOpType::None);
+        seed.base
+            .setup(HealerOpType::None, Some(VertexFlag::BadCoincidentVertex));
+        for (n, &i) in ids.iter().enumerate() {
+            seed.base.add(&mut arena, i, n < 2).unwrap();
+        }
+        let mut checked = 0;
+        for len in 0..=6u32 {
+            for code in 0..4usize.pow(len) {
+                let list: Vec<_> = (0..len).map(|k| ids[(code / 4usize.pow(k)) % 4]).collect();
+                for &e in &ids {
+                    let mut new = seed.clone();
+                    new.base.prob_array = list.clone();
+                    let mut old = new.clone();
+                    let new_result = new.remove(&arena, e);
+                    let old_result = pair_remove_by_shifting(&mut old, &arena, e);
+                    assert_eq!(
+                        new_result.as_ref().ok(),
+                        old_result.as_ref().ok(),
+                        "{list:?} {e:?}"
+                    );
+                    assert_eq!(new.base.prob_array, old.base.prob_array, "{list:?} {e:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(
+            checked,
+            4 * (1..=6).map(|n| 4usize.pow(n)).sum::<usize>() + 4
+        );
+    }
+
+    /// Indexing the targets once gives what searching them for each wanted target gave
+    /// (#35833): the props at a target's first place, in wanted order, repeats kept,
+    /// and nothing for a target not on the list or past the end of the props.
+    #[test]
+    fn props_for_targets_matches_a_search_per_target() {
+        let by_search = |targets: &[u32], props: &[char], wanted: &[u32]| -> Vec<char> {
+            wanted
+                .iter()
+                .filter_map(|w| targets.iter().position(|t| t == w))
+                .filter_map(|i| props.get(i).copied())
+                .collect()
+        };
+        let targets = [4, 2, 7, 2, 9, 4, 1];
+        let props = ['a', 'b', 'c', 'd', 'e', 'f'];
+        for wanted in [
+            vec![],
+            vec![2],
+            vec![1],
+            vec![8],
+            vec![4, 2, 4, 9, 7, 2, 8, 1, 1],
+            vec![9, 9, 7, 3, 4],
+        ] {
+            assert_eq!(
+                props_for_targets(&targets, &props, wanted.iter().copied()),
+                by_search(&targets, &props, &wanted),
+                "{wanted:?}"
+            );
+        }
+        assert_eq!(
+            props_for_targets(&targets, &props, [4, 2, 1].into_iter()),
+            vec!['a', 'b']
+        );
     }
 
     #[test]

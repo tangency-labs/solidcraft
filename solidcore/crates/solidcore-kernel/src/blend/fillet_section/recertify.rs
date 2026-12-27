@@ -658,7 +658,7 @@ fn recertify_in_frame(
     let any_defs = defs.faces.iter().any(Option::is_some);
     let face_n = [&n0, &n1];
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
 
     // the stations: the seeds' knots
     let [seed0, seed1] = &d.seeds;
@@ -1173,7 +1173,7 @@ fn spans_of_definition(
     let ([n0, n1], mut defs) = certificate_faces(k, faces, n, d.law.is_some())?;
     let any_defs = defs.faces.iter().any(Option::is_some);
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
     let [seed0, seed1] = &d.seeds;
     let sigma = seed0.knots(None)?.0;
     if seed1.knots(None)?.0 != sigma || sigma.len() < 2 {

@@ -297,6 +297,151 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(k.work_counters.band_face_solves() > 0);
 }
 
+/// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
+/// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
+fn holed_plate_rim_tangency_tests(n: u32) -> u64 {
+    chamfered_holed_plate(n, 40.0)
+        .work_counters
+        .tangent_rollover_tests()
+}
+
+/// The kernel, with its work counts of the chamfer alone, after rims of a `side` x `side` x 10
+/// plate with `n` x `n` holes of radius 2 at pitch `side / n` are chamfered 0.5 in one call,
+/// the chamfered volume checked against Pappus's (as above).
+/// #6478: before each face it shrinks and each solver face it builds, a blend gives the objects
+/// of its fillet body their notification records, and visits only the objects added since the
+/// last time (`seed_records_since`), not every object of the body. The rims of plates of 4 x 4
+/// and 8 x 8 holes at an 8 mm pitch are chamfered (volume checked in `chamfered_holed_plate`),
+/// and the records visited grow with the holes: 5,995 and 23,947, under 400 per hole. With the
+/// full seed before each edit they were 16,916 and 201,308 (16,916 > 6,400 fails at the first
+/// plate), growing with the square of the holes.
+#[test]
+fn blend_edits_seed_the_records_of_new_objects_only() {
+    for n in [4, 8] {
+        let visits = chamfered_holed_plate(n, 8.0 * f64::from(n))
+            .work_counters
+            .fillet_record_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {visits} records visited");
+        assert!(visits > 0, "{n} x {n}: no record was seeded");
+        assert!(
+            visits <= 400 * holes,
+            "{n} x {n}: {visits} records visited, over 400 for each of the {holes} holes"
+        );
+    }
+}
+
+/// #6478: a blend's roll-over pass lists each face's edges once and keeps its smooth ones, so a
+/// round beside the plate's top face reads only those (none, for rims at right angles), not all
+/// the face's edges for every round. The rims of plates of 4 x 4 and 8 x 8 holes at an 8 mm
+/// pitch are chamfered (volume checked in `chamfered_holed_plate`): 68 and 260 edges listed,
+/// under 5 per hole, with the same tangency tests as before (52 and 196). Listing the face for
+/// each round, as before, lists 736 and 9,088 (736 > 80 fails at the first plate), growing with
+/// the square of the holes.
+#[test]
+fn rounds_beside_a_face_of_many_holes_list_its_edges_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let listed = k.work_counters.rollover_edge_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {listed} edges listed");
+        assert!(listed > 0, "{n} x {n}: no face was listed");
+        assert!(
+            listed <= 5 * holes,
+            "{n} x {n}: {listed} edges listed, over 5 for each of the {holes} holes"
+        );
+    }
+}
+
+fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
+    use std::f64::consts::PI;
+    let pitch = side / f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (pitch * (f64::from(i) + 0.5), pitch * (f64::from(j) + 0.5));
+            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+            b = boolean_difference(&mut k, b, hole).unwrap();
+            rims.push(Point3::new(x + 2.0, y, 10.0));
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, 0.5, 0, 2, 0.0)
+        .unwrap();
+    let done = session.do_fillet(&mut k);
+    assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+    drop(session);
+    let holes = f64::from(n * n);
+    let want =
+        side * side * 10.0 - holes * (PI * 4.0 * 10.0 + 0.125 * 2.0 * PI * (2.0 + 0.5 / 3.0));
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    k
+}
+
+/// #6478: each round's rollover check asks every edge of the faces beside its rails whether
+/// those faces meet tangentially there, and the plate's top lies beside every rim. Each edge
+/// is now asked once for all the rounds of a pass, so four times the rims make about four
+/// times the tests; asked again by each round, they made sixteen times (a 408-hole plate's
+/// chamfer asked the same 1632 rim edges for each of its 408 rounds).
+#[test]
+fn rims_on_one_face_ask_each_edge_its_tangency_once() {
+    let (four, sixteen) = (
+        holed_plate_rim_tangency_tests(2),
+        holed_plate_rim_tangency_tests(4),
+    );
+    eprintln!("tangency tests: 2 x 2 holes {four}, 4 x 4 holes {sixteen}");
+    assert!(four > 0);
+    assert!(sixteen <= 6 * four, "{four} -> {sixteen}");
+}
+
+/// #6478: after the chamfer deletes a face beside a hole, a walk over the shell answers
+/// whether the face's vertices are still joined. The hole's wall is joined to the plate's
+/// top only through the plate's bottom, so a walk from the top alone crossed most of the
+/// top face's hole loops first, on every delete: at a fixed pitch, 4 x 4 holes walked 608
+/// faces and 8 x 8 walked 8,576 (quadratic). Walked from both sides until they meet, each
+/// delete walks a few faces near it, 8 per hole on both plates (128 and 512).
+#[test]
+fn face_deletes_beside_many_holes_walk_a_few_faces_each() {
+    for n in [4, 8] {
+        let walked = chamfered_holed_plate(n, 8.0 * f64::from(n))
+            .work_counters
+            .shell_traversal_faces();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: shell walks visited {walked} faces");
+        assert!(walked > 0, "{n} x {n}: the deletes walked nothing");
+        assert!(
+            walked <= 8 * holes,
+            "{n} x {n}: {walked} faces walked, over 8 for each of the {holes} holes"
+        );
+    }
+}
+
+/// #6478 (a review finding on `0c3b21cbb6`): the meeting walk of each face delete reads each
+/// asked vertex once, to count it against its walk's set, and then reads one count per turn to
+/// know whether all are joined to its start: 64 and 256 reads on plates of 4 x 4 and 8 x 8
+/// holes, 4 per hole. Rescanning the asked vertices on every turn (until the first not yet
+/// joined) read 768 on the first plate, and fails here (768 > 64).
+#[test]
+fn face_deletes_read_their_asked_vertices_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let reads = k.work_counters.meeting_target_reads();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: meeting walks read {reads} asked vertices");
+        assert!(reads > 0, "{n} x {n}: no meeting walk ran");
+        assert!(
+            reads <= 4 * holes,
+            "{n} x {n}: {reads} asked-vertex reads, over 4 for each of the {holes} holes"
+        );
+    }
+}
+
 /// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
 /// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
 /// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).

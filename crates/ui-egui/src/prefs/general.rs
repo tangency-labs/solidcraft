@@ -77,6 +77,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     tr!(app, "Reopen the designs that were open when SolidCraft was last closed"),
                     &mut app.preferences.reopen_designs,
                 )
+                .backing_on_hover_text(tr!(app, "prefs.reopen_designs_tip"))
+                // Locked by a policy the checkbox is disabled: the help shows then too.
+                .backing_on_disabled_hover_text(tr!(app, "prefs.reopen_designs_tip"))
             });
             crate::scenario::publish_target("prefs:reopen_designs", reopen.rect);
             // Only the web app keeps designs in the browser (#10220).

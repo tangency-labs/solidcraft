@@ -620,6 +620,8 @@ pub(crate) struct Placed {
     pub name: String,
     /// Components made below it (an assembly's parts and sub-assemblies).
     pub components: usize,
+    /// Component ids in the source plan's slot order, for hybrid exact/mesh imports.
+    pub slot_components: Vec<u64>,
     /// The rigid group holding its contents together, with how many occurrences it holds.
     pub rigid_group: Option<(u64, usize)>,
 }
@@ -641,11 +643,12 @@ pub(crate) fn component_name(path: &str, name: Option<&str>) -> String {
 }
 
 /// The name a component made from the file at `path` takes: the file's name without its
-/// extension (`B.sc` → "B"), or `None` when that is empty. A component inserted from or
+/// extension (`B.sc` → "B", a Creo `plate.prt.3` → "plate"), or `None` when that is empty. A component inserted from or
 /// extracted to a design file is named after the file, not the name stored inside it: a copy
 /// of `A.sc` saved as `B.sc` comes in as "B".
 pub(crate) fn file_stem_name(path: &std::path::Path) -> Option<String> {
-    path.file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
+    let path = solidcraft_io::creo_unversioned(&path.to_string_lossy());
+    std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Add an import feature `kind` (named `feature_name`, with the file's `body_names`) inside a
@@ -824,7 +827,7 @@ pub(crate) fn add_into_component(
         built_names.iter().zip(materials).filter_map(|(name, m)| Some((name.as_deref()?, m.as_ref()?))).collect();
     assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), slot_components: comps, rigid_group }))
 }
 
 /// Give each of the feature's bodies named in `stated` the physical material its file states
@@ -895,7 +898,7 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     } else {
         (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
     };
-    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
+    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
 }
 
@@ -1045,7 +1048,7 @@ pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, 
     let (top, top_occ) = new_component(s, name)?;
     let made = add_design_in(s, design, top)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, rigid_group: None }))
+    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, slot_components: Vec::new(), rigid_group: None }))
 }
 
 /// Add a design rebuilt from a file (as [`add_design`] does) inside component `top`, which

@@ -1,0 +1,1 @@
+sketch: the offset of an open curve whose end folds back over a bend tighter than the distance (a spline whose last control points nearly meet) is cut back where it stops being the distance from the curve, where it was refused (#33927)

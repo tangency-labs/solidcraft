@@ -25,6 +25,34 @@ fn closed_registry_pipe_exits_without_panicking() {
     assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// The commands that print a result as JSON (`eval`, `run`, `script`) meet a reader that stopped
+/// early (`| head`) as `commands` does: no panic, no failure. The design takes longer to open than
+/// the test takes to close its end, so the write meets the closed pipe.
+#[test]
+fn closed_pipe_after_a_design_command_exits_without_panicking() {
+    let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
+    for args in [["eval", design], ["run", design], ["script", design]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}: status {}; stderr: {}", output.status, String::from_utf8_lossy(&output.stderr));
+        assert!(output.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// A result that cannot be written (a full disk) is an error with exit 1, not a panic (exit 101).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_on_stdout_is_an_error_not_a_panic() {
+    let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["script", design]).stdout(full).stderr(Stdio::piped()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("error: stdout: "), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
 fn cli_output(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).output().unwrap()
 }

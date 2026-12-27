@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends runs the same fillet session code as a fillet, which a round split where its ball crosses a tangent seam changes (coupled with blend-round-split-at-seam-crossings)

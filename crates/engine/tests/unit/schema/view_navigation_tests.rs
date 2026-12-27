@@ -736,14 +736,16 @@ fn call(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Object(p)
 }
 
-/// The four viewport display toggles read their one optional flag the same way
+/// The viewport display toggles read their one optional flag the same way
 /// (`cmd/view_navigation.rs`'s `view_toggle`), so one contract and one result type describe each
 /// of their calls: the flag is a boolean or absent, and the reply is the flag it was given. A
 /// `null` flag is not an omitted one, which is what these handlers have always refused.
 #[test]
 fn the_display_toggles_answer_with_their_own_schemas() {
     let mut s = Session::default();
-    for (id, key) in [("view.grid", "on"), ("view.ground_shadow", "on"), ("view.spin", "on"), ("view.navigation_bar", "visible")] {
+    for (id, key) in
+        [("view.grid", "on"), ("view.ground_shadow", "on"), ("view.quick_measure", "on"), ("view.spin", "on"), ("view.navigation_bar", "visible")]
+    {
         let spec = crate::find_command(id).unwrap();
         assert!(spec.contract.is_some() && spec.output.is_some() && !spec.undoable, "{id}");
         let described = s.execute("engine.describe", &json!({"command": id})).unwrap();
@@ -1041,4 +1043,13 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &hostile);
     let e = e.err().unwrap_or_else(|| panic!("{hostile} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: unknown key `off`", "{hostile}");
+}
+
+#[test]
+fn every_navigation_action_the_handler_takes_passes_the_strict_check() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    for action in ["left", "right", "up", "down", "clockwise", "counterclockwise", "turn_around", "level", "home", "fit"] {
+        let p = json!({"camera": camera(json!({"roll": 0.4})), "action": action});
+        s.execute("view.navigate", &p).unwrap_or_else(|e| panic!("{action}: {e}"));
+    }
 }

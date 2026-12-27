@@ -1,0 +1,1 @@
+boolean: a hole's stored edge reference is found on the exact edge, not the display mesh, so a saved pick near the pick reach of a curved edge is judged on or off the exact curve (#34998)

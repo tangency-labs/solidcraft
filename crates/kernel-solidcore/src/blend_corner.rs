@@ -983,6 +983,42 @@ mod tests {
         assert!((vol(&s4) - vol(&bx_oracle)).abs() < 1e-6, "{} vs {}", vol(&s4), vol(&bx_oracle));
     }
 
+    /// A later round at a corner where earlier rounds meet blends them again on the body they
+    /// were made on (`blend_smlib`'s `reblend`), which finds their edges and the middles to pick
+    /// them by on that body's B-rep, not on a mesh of it: `before` keeps the meshes made of it,
+    /// and none is. The corners come out as [`three_rounds_at_a_corner`] derives them: the cube
+    /// less three rounds of 2 mm and the sphere octant where they meet, and with a third round of
+    /// 3 mm the torus about its cylinder (Pappus). Both are one shell of 6 planes, 3 cylinders and
+    /// the corner patch; the 9 untouched cube edges, 2 lines along each round and an arc at its
+    /// far end, and the patch's edges: the octant's 3 arcs (21 edges, 13 vertices), the torus's 2
+    /// sections, its arc on the top and its arc on the third round (22 edges, 14 vertices).
+    #[test]
+    fn a_corner_blended_again_meshes_no_body() {
+        let (bx, a, b, c) = setup();
+        let ab = fillet(&bx, &[a, b], 2.0).unwrap();
+        let (_, edges, turn) = ab.rounds().unwrap();
+        let edges = edges.to_vec();
+        let before = bx.keeping_meshes();
+        let ab = ab.clone().with_rounds(&before, edges, turn);
+        let pi = std::f64::consts::PI;
+        let spandrel = 1.0 - 0.25 * pi;
+        let sphere = 8000.0 - 3.0 * spandrel * 4.0 * 18.0 - 8.0 * (1.0 - pi / 6.0);
+        let r = fillet(&ab, &crate::tangent_chain(&ab, &[c]).unwrap(), 2.0).unwrap();
+        assert_eq!((r.shell_count(), r.face_count(), r.edge_count(), r.vertex_count()), (1, 10, 21, 13));
+        assert!(r.validity().is_empty(), "{:?}", r.validity());
+        assert!((vol(&r) - sphere).abs() < 1e-11 * sphere, "{} vs {sphere}", vol(&r));
+        let (small_r, big_r) = (2.0_f64, 3.0_f64);
+        let torus = 8000.0
+            - 20.0 * big_r * big_r * spandrel
+            - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+            - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
+        let r = fillet(&ab, &[c], 3.0).unwrap();
+        assert_eq!((r.shell_count(), r.face_count(), r.edge_count(), r.vertex_count()), (1, 10, 22, 14));
+        assert!(r.validity().is_empty(), "{:?}", r.validity());
+        assert!((vol(&r) - torus).abs() < 1e-11 * torus, "{} vs {torus}", vol(&r));
+        assert_eq!(before.cached_mesh_count(), 0, "the corner's edges are found on the B-rep");
+    }
+
     /// [`round_levels`] composes once per round on record, where the old walk composed from the
     /// top at every depth ([`down`]), and gives the same levels.
     mod round_levels_walk {

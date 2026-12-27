@@ -9,6 +9,7 @@ frame_member_turn
   remap_refs: member.feature
 form
   remap_bodies: targets[0]
+surface_tspline
 dogbone
   remap_bodies: body
 frame_gusset
@@ -108,11 +109,13 @@ dome
 draft
   remap_refs: neutral.base.base.feature
   remap_bodies: body
+parting_draft
+  remap_refs: plane.base.base.feature
 construction_plane
   remap_refs: plane.base.base.feature
 construction_plane_square_to_line
 split
-  remap_refs: plane.base.base.feature
+  remap_refs: plane.base.base.feature, tool_body_features[0]
   remap_bodies: body, tool.body
 split_line
   sketches: [6]
@@ -144,6 +147,10 @@ pipe
   remap_refs: path_sketch, target_features[0]
   remap_bodies: targets[0]
 cable_body
+solid_sweep
+  sketches: [1]
+  remap_refs: path_sketch, target_features[0]
+  remap_bodies: targets[0], tool
 frame_member
   sketches: [1]
   remap_refs: pairs[0].a.feature, path_sketch
@@ -181,7 +188,7 @@ cell_grid
   remap_bodies: targets[0]
 living_hinge
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: targets[0]
 tab_slot
   remap_bodies: slot_plates[0].body, tab_plates[0].body
@@ -298,6 +305,9 @@ surface_match
 surface_fair
   remap_bodies: body
 surface_rebuild
+  remap_bodies: body
+surface_from_net
+edit_face
   remap_bodies: body
 surface_morph
   remap_bodies: base, body, control

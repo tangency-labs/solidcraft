@@ -118,6 +118,11 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // A file dropped on the window answers for the dialog (`drop_path`), which never shows.
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, Some(path));
+            return;
+        }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
         self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
@@ -132,6 +137,11 @@ impl SolveApp {
             return;
         }
         if self.file_picker_busy() {
+            return;
+        }
+        // A dropped file answers here too, as in [`Self::pick_open_filters`].
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, vec![path]);
             return;
         }
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));

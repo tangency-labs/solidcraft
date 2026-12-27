@@ -112,8 +112,8 @@ fn swatches_keep_pixels_and_cached_textures_until_the_package_is_reloaded() {
     save([137, 61, 23, 128]);
     let images = read_swatches(&dir, &entries);
     let swatch = &images.swatches["oak.png"];
-    assert_eq!(swatch.image.size, [128, 64]);
-    assert_eq!(swatch.image.pixels[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
+    assert_eq!(swatch.image.resolution(), [128, 64]);
+    assert_eq!(swatch.image.pixels()[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
     let ctx = crate::fonts::test_context();
     let texture = swatch.texture(&ctx);
     assert_eq!(swatch.texture(&ctx).id, texture.id);

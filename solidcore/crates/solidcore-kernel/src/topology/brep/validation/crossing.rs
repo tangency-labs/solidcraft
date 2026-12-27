@@ -1,0 +1,523 @@
+//! (not upstream, #33722) Faces of a solid that cross: an edge that runs through the inside of
+//! one of the body's faces.
+//!
+//! Upstream's `SmBrep::AssertValid` tests each face, loop, edge and vertex on its own and never
+//! one face against another (its `ContainsCoincidentTopology`, test 15, is commented out and finds
+//! only coincident topology, not crossings), so a body whose faces run through each other passes
+//! every level of [`super::check_brep`]. [`first_crossing`] is the test of that, asked for on its
+//! own: it is not part of the check, which runs after every feature, because it costs a
+//! curve/surface solve for every edge that lies against a face it does not bound (an edge of a
+//! joined segment, a loft or a thread lies along its neighbours), several times the check's own
+//! time on such bodies. The operations that join bodies without intersecting them prove the
+//! bodies apart first (`boolean::apart`), so the test is for a body asked about, not for each
+//! result.
+//!
+//! Where two faces of a closed body cross, the curve along which they cross either closes inside
+//! both faces or reaches the boundary of one of them; where it reaches a boundary, an edge of that
+//! face passes through the inside of the other. The test finds those edges: for each edge of a
+//! face bounding a solid region and each such face its box meets and that does not hold it, the
+//! edge's curve is intersected with the face, and a point inside the face (classified on the face,
+//! not on its edges or vertices), away from the edge's ends, where the curve crosses the surface
+//! at more than [`MIN_CROSSING_ANGLE_DEG`], is a crossing. A crossing curve that closes inside
+//! both faces without reaching an edge is not found.
+//!
+//! An edge never meets the faces that hold it, so faces that share an edge are not paired over
+//! it, and touching is never a crossing: an edge end on a face (a pinch or a T-junction), an edge
+//! tangent to a face or lying in it, a solve or classification that fails. Settled without a
+//! curve/surface solve where that is exact: a planar face and an edge whose box lies wholly on one
+//! side of its plane; a straight edge and a planar face (their one point in closed form); an edge
+//! whose box lies farther from a cone or cylinder face's surface than its own size (a closed-form
+//! distance bound); an edge whose box misses the face's box narrowed to what the face holds
+//! ([`crate::query::face::p1::proved_bounding_box`]: a curved face's loose box is its surface's
+//! whole control net).
+
+use std::cell::Cell;
+
+use crate::error::intersect::IntersectFailure;
+use crate::error::{EntityRef, Result};
+use crate::geom::extent3d::Extent3d;
+use crate::intersect::point_class::{PointClassType, PointClassification};
+use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3};
+use crate::nurbs::knots::Side;
+use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+use crate::surface::surface::p2::SurfaceKind;
+use crate::topology::brep::validation::spatial::SpatialIndex;
+use crate::topology::face::p2 as fp2;
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge as tedge, Brep, EdgeId, FaceId};
+
+const OP: &str = "topology::brep::validation::crossing";
+
+/// The angle between an edge's tangent and a face's tangent plane below which the edge is taken
+/// as touching the face, not crossing it.
+pub const MIN_CROSSING_ANGLE_DEG: f64 = 2.0;
+
+/// The sine of [`MIN_CROSSING_ANGLE_DEG`].
+fn min_crossing_sin() -> f64 {
+    crate::math::det::sin(MIN_CROSSING_ANGLE_DEG.to_radians())
+}
+
+/// A crossing found: an edge that runs through the inside of a face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crossing {
+    /// The edge.
+    pub edge: EdgeId,
+    /// The face it runs through.
+    pub face: FaceId,
+    /// A point where it does.
+    pub at: Point3,
+}
+
+/// What the test reads of one face: its box, its plane (a planar face), its edges (sorted) and
+/// its box narrowed to what it holds, made at its first need.
+struct FaceFacts {
+    face: FaceId,
+    bbox: Option<Extent3d>,
+    plane: Option<(Point3, Vec3)>,
+    edges: Vec<EdgeId>,
+    /// Whether `proved` has been made.
+    proved_made: Cell<bool>,
+    proved: Cell<Option<Extent3d>>,
+}
+
+/// What the test reads of one edge: its box, its ends and whether it is straight.
+struct EdgeFacts {
+    bbox: Option<Extent3d>,
+    ends: (Point3, Point3),
+    straight: bool,
+}
+
+/// The faces of `b` that bound a solid: a side's region is not the infinite region.
+fn solid_faces(b: &Brep) -> Result<Vec<FaceId>> {
+    let infinite = b.infinite_region();
+    let mut out = Vec::new();
+    for &f in b.face_list() {
+        let sides = fp2::face_side_regions(b, f)?;
+        if sides.iter().any(|r| r.is_some() && *r != infinite) {
+            out.push(f);
+        }
+    }
+    Ok(out)
+}
+
+/// The plane of face `f`'s surface when it is a plane: a point on it and its unit normal.
+pub(crate) fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(p) = surface.kind() else {
+        return Ok(None);
+    };
+    let (point, normal, _) = p.is_planar();
+    let len = normal.length();
+    Ok((len > 0.0 && len.is_finite()).then(|| (point, normal / len)))
+}
+
+/// Edge `e`'s box grown by its tolerance; `None` when it cannot be computed.
+fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Option<Extent3d> {
+    let request = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let mut x = crate::query::edge::calculate_bounding_box(k, b, e, request, false)
+        .ok()?
+        .normal
+        .filter(|x| !x.has_negative_volume())?;
+    x.expand_absolute(tedge::tolerance(b, e).ok()?);
+    Some(x)
+}
+
+/// The facts of edge `e`; `None` for an edge without curve.
+fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
+    let Some(curve) = tedge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let ivl = tedge::interval(b, e)?;
+    let start = curve.evaluate(k, ivl.min(), 0, false, false)?;
+    let end = curve.evaluate(k, ivl.max(), 0, false, false)?;
+    let (Some(&p), Some(&q)) = (start.first(), end.first()) else {
+        return Ok(None);
+    };
+    Ok(Some(EdgeFacts {
+        bbox: edge_box(k, b, e),
+        ends: (p, q),
+        straight: matches!(curve.kind(), crate::curve::curve::CurveKind::Line(_)),
+    }))
+}
+
+/// A box holding every point of face `f`, or `None` (no bound, every edge is near it) when none
+/// can be made. [`crate::query::face::p1::calculate_bounding_box`]'s loose box holds a face
+/// linear in one direction only by its edges and vertices, so where such a face bulges between
+/// interior knots it takes the surface's own box too
+/// ([`crate::query::face::p1::linear_face_surface_box`]): an edge through the bulge is near.
+///
+/// # Errors
+///
+/// A cancellation.
+pub(crate) fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let loose = match crate::query::face::p1::calculate_bounding_box(k, b, f, false) {
+        Ok(x) if !x.has_negative_volume() => x,
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
+    };
+    match crate::query::face::p1::linear_face_surface_box(k, b, f) {
+        Ok(None) => Ok(Some(loose)),
+        Ok(Some(surface)) => Ok(Some(loose.union(&surface))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The first edge of `b` that runs through the inside of one of its faces (module docs), or
+/// `None`. Nothing is written on `b`: the solves and classifications, which make faces' missing
+/// UV trims and caches, run on a copy of it.
+///
+/// # Errors
+///
+/// A cancellation; those of reading the topology and of copying the body. A curve/surface solve
+/// or a classification that fails is no crossing.
+pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
+    let faces = solid_faces(b)?;
+    if faces.len() < 2 {
+        return Ok(None);
+    }
+    let mut facts: Vec<FaceFacts> = Vec::new();
+    let mut edges: Vec<EdgeId> = Vec::new();
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        let bbox = face_box(k, b, f)?;
+        let mut own = face_edges(b, f)?;
+        own.sort_unstable();
+        own.dedup();
+        edges.extend(own.iter().copied());
+        facts.push(FaceFacts {
+            face: f,
+            bbox,
+            plane: face_plane(b, f)?,
+            edges: own,
+            proved_made: Cell::new(false),
+            proved: Cell::new(None),
+        });
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let index = SpatialIndex::new(facts.iter().map(|x| x.bbox));
+    let mut copy: Option<Brep> = None;
+    let mut scratch: Option<Brep> = None;
+    for e in edges {
+        k.check_cancelled(OP)?;
+        let Some(ef) = edge_facts(k, b, e)? else {
+            continue;
+        };
+        let near = match &ef.bbox {
+            Some(x) => index.boxes_in_box(x, 0.0),
+            None => (0..facts.len()).collect(),
+        };
+        for i in near {
+            let Some(ff) = facts.get(i) else { continue };
+            if ff.edges.binary_search(&e).is_ok() {
+                continue;
+            }
+            let reach = 4.0 * fp2::tolerance(b, ff.face)?.max(tedge::tolerance(b, e)?);
+            let candidates = match settle(&ef, ff, reach) {
+                Settled::Apart => continue,
+                Settled::At(p) => vec![p],
+                Settled::Solve => {
+                    if ef
+                        .bbox
+                        .as_ref()
+                        .is_some_and(|x| off_cone(b, ff.face, x, reach))
+                    {
+                        continue;
+                    }
+                    if let (Some(x), Some(proved)) = (&ef.bbox, proved_box(k, b, ff, &mut scratch)?)
+                    {
+                        if x.are_disjoint(&proved, 0.0) {
+                            continue;
+                        }
+                    }
+                    let copy = match &mut copy {
+                        Some(c) => c,
+                        None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+                    };
+                    match solve(k, copy, e, ff.face) {
+                        Ok(points) => points,
+                        Err(err) if err.is_cancelled() => return Err(err),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            for p in candidates {
+                if (p - ef.ends.0).length() <= reach || (p - ef.ends.1).length() <= reach {
+                    continue;
+                }
+                let copy = match &mut copy {
+                    Some(c) => c,
+                    None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+                };
+                match crosses_at(k, copy, e, ff.face, p) {
+                    Ok(true) => {
+                        return Ok(Some(Crossing {
+                            edge: e,
+                            face: ff.face,
+                            at: p,
+                        }))
+                    }
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Ok(false) | Err(_) => {}
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// What [`settle`] decides of an edge and a face without a curve/surface solve.
+enum Settled {
+    /// They do not meet.
+    Apart,
+    /// They can meet only at this point.
+    At(Point3),
+    /// A solve decides.
+    Solve,
+}
+
+/// An edge and a face settled without a solve where that is exact: a planar face and an edge
+/// whose box lies wholly on one side of its plane (apart); a straight edge and a planar face
+/// (parallel: apart or lying in it, which is no crossing; else their one point, apart when it
+/// is off the edge).
+fn settle(ef: &EdgeFacts, ff: &FaceFacts, reach: f64) -> Settled {
+    let Some((at, n)) = ff.plane else {
+        return Settled::Solve;
+    };
+    if let Some(x) = &ef.bbox {
+        let side: Vec<f64> = x.corners().iter().map(|&c| (c - at).dot(n)).collect();
+        if side.iter().all(|&d| d > reach) || side.iter().all(|&d| d < -reach) {
+            return Settled::Apart;
+        }
+    }
+    if !ef.straight {
+        return Settled::Solve;
+    }
+    let (p, q) = ef.ends;
+    let (dp, dq) = ((p - at).dot(n), (q - at).dot(n));
+    let len = (q - p).length();
+    if len <= 0.0 || (dq - dp).abs() <= len * min_crossing_sin() {
+        return Settled::Apart;
+    }
+    let s = dp / (dp - dq);
+    if !(0.0..=1.0).contains(&s) {
+        return Settled::Apart;
+    }
+    Settled::At(p + (q - p) * s)
+}
+
+/// Whether box `x` lies farther than `reach` from every point of face `f`'s surface when it is
+/// a cone or cylinder: the closed-form lower bound of the distance from the box's centre
+/// (`Cone::distance_lower_bound`) past half the box's diagonal.
+fn off_cone(b: &Brep, f: FaceId, x: &Extent3d, reach: f64) -> bool {
+    let Ok(Some(surface)) = fp2::surface(b, f) else {
+        return false;
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return false;
+    };
+    let corners = x.corners();
+    let (Some(&lo), Some(&hi)) = (corners.first(), corners.last()) else {
+        return false;
+    };
+    let (centre, half) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+    cone.distance_lower_bound(centre)
+        .is_some_and(|d| d > half + reach)
+}
+
+/// Face `ff`'s box narrowed to what it holds ([`crate::query::face::p1::proved_bounding_box`]),
+/// made once.
+fn proved_box(
+    k: &Kernel,
+    b: &Brep,
+    ff: &FaceFacts,
+    scratch: &mut Option<Brep>,
+) -> Result<Option<Extent3d>> {
+    if ff.proved_made.get() {
+        return Ok(ff.proved.get());
+    }
+    let proved = crate::query::face::p1::proved_bounding_box(k, b, ff.face, scratch)?;
+    ff.proved.set(proved);
+    ff.proved_made.set(true);
+    Ok(proved)
+}
+
+/// The points where edge `e`'s curve meets face `f`'s surface over the face's domain (the face's
+/// hits inside or on its boundary); overlaps (the curve lying in the surface) are touching, not
+/// crossing, and left out.
+fn solve(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<Vec<Point3>> {
+    let Some(curve) = tedge::curve(b, e)? else {
+        return Ok(Vec::new());
+    };
+    let mut curve = curve.clone();
+    let mut ivl = tedge::interval(b, e)?;
+    curve.trim(
+        k,
+        &mut ivl,
+        crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+    )?;
+    let tol = fp2::tolerance(b, f)?.max(tedge::tolerance(b, e)?);
+    match crate::intersect::api_intersectors::intersect_curve_face_within(k, &curve, b, f, tol) {
+        Ok(hits) => Ok(hits.points),
+        Err(err)
+            if matches!(
+                err.intersect_failure(),
+                Some(IntersectFailure::NoIntersection)
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether edge `e` crosses face `f` at `at`: the point classifies inside the face (not on its
+/// edges or vertices), and the edge's tangent there leaves the face's tangent plane at more than
+/// [`MIN_CROSSING_ANGLE_DEG`].
+fn crosses_at(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId, at: Point3) -> Result<bool> {
+    let tol = tedge::tolerance(b, e)?;
+    let mut pc = PointClassification::<EntityRef>::new(tol);
+    let uv = point_3d_classify_at(
+        k,
+        b,
+        f,
+        at,
+        tol,
+        true,
+        &mut pc,
+        Point3dClassifyOptions::default(),
+    )?;
+    let Some(uv) = uv else { return Ok(false) };
+    if pc.point_class() != PointClassType::Face {
+        return Ok(false);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(false);
+    };
+    let n = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let Some(t) = crate::query::edge::closest_point(k, b, e, at)? else {
+        return Ok(false);
+    };
+    let Some(curve) = tedge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let d = curve.evaluate(k, t.parameter, 1, false, false)?;
+    let Some(&tangent) = d.get(1) else {
+        return Ok(false);
+    };
+    let (nl, tl) = (n.length(), tangent.length());
+    if !(nl > 0.0 && tl > 0.0 && nl.is_finite() && tl.is_finite()) {
+        return Ok(false);
+    }
+    let sin = (n.dot(tangent) / (nl * tl)).abs();
+    Ok(sin > min_crossing_sin())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_crossing;
+    use crate::boolean::apart::finish_side_by_side_tail;
+    use crate::boolean::merge::p3::combine_brep;
+    use crate::kernel::Kernel;
+    use crate::math::Vec3;
+    use crate::primitive::api_primitives::create_box;
+
+    /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
+    /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
+    /// Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its four boundary curves
+    /// stay at z = 0. The loose box, of its edges and vertices, stops below z = 0.5, so an edge
+    /// crossing the bulge at z = 0.75..1 would be ruled out before any solve; the crossing
+    /// test's box holds the bulge.
+    #[test]
+    fn the_face_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::face::p1::calculate_bounding_box;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
+        assert!(
+            loose.max_at(2) < 0.5,
+            "the loose box stops at its edges: {loose:?}"
+        );
+        let held = super::face_box(&k, &b, face).unwrap().expect("a box");
+        for (i, c) in [0.5, 0.5, 1.0].into_iter().enumerate() {
+            assert!(held.min_at(i) <= c && c <= held.max_at(i), "{held:?}");
+        }
+    }
+
+    /// Two overlapping boxes put into one body side by side with no intersection step (#33722):
+    /// each box's edges run through the other's faces, and the test finds one, inside the
+    /// overlap; one box alone, and the two boxes apart in one body, have none. (The operations
+    /// that join bodies this way prove them apart first, `boolean::apart`; the body is made here
+    /// by hand.)
+    #[test]
+    fn overlapping_boxes_in_one_body_cross_and_apart_ones_do_not() {
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        assert_eq!(first_crossing(&k, &a).unwrap(), None);
+        let b = create_box(&mut k, Vec3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+        combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
+        finish_side_by_side_tail(&mut k, &mut a).unwrap();
+        assert_eq!(a.face_list().len(), 12);
+        let c = first_crossing(&k, &a)
+            .unwrap()
+            .expect("the boxes' faces cross");
+        // one box's edge passes through the other's face inside their common box [5, 10]^3
+        for x in [c.at.x, c.at.y, c.at.z] {
+            assert!((5.0 - 1e-9..=10.0 + 1e-9).contains(&x), "{c:?}");
+        }
+        let mut a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b = create_box(&mut k, Vec3::new(20.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
+        finish_side_by_side_tail(&mut k, &mut a).unwrap();
+        assert_eq!(first_crossing(&k, &a).unwrap(), None);
+    }
+}

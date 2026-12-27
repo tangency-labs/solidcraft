@@ -106,7 +106,7 @@
   "prefs.history_play_button_note": "Place Lire l'historique entre Reculer d’une étape et Avancer d’une étape dans les commandes de l'historique. Vous pouvez aussi faire un clic droit sur les commandes pour l'afficher ou le masquer.",
   "prefs.history_sketches": "Esquisses",
   "prefs.history_sketches_in_order": "Dans l'ordre",
-  "prefs.history_sketches_note": "Avec Esquisses réglé sur Sous leur fonction, l'historique de gauche liste chaque esquisse un niveau en retrait, sous la première fonction construite à partir d'elle, dès qu'il est assez large pour les noms. La chronologie en bas garde toujours l'ordre de création.",
+  "prefs.history_sketches_note": "Avec Esquisses réglé sur Sous leur fonction, l'historique de gauche ou dans le navigateur liste chaque esquisse un niveau en retrait, sous la première fonction construite à partir d'elle, dès qu'il est assez large pour les noms. La chronologie en bas garde toujours l'ordre de création : choisir Sous leur fonction alors que l'historique n'est qu'en bas active aussi Afficher l'historique dans le navigateur.",
   "prefs.history_sketches_under_feature": "Sous leur fonction",
   "prefs.history_steps_component": "Parcours de l'historique par composant",
   "prefs.history_steps_component_note": "Lorsqu'un composant est actif ou sélectionné, les commandes de l'historique parcourent les fonctions de ce composant, telles que l'historique en bas les affiche. Désactivé : elles parcourent toutes les fonctions de la conception. L'historique à gauche ou sous le navigateur parcourt toujours toutes les fonctions.",

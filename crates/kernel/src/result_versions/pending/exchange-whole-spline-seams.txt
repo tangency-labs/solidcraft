@@ -1,0 +1,1 @@
+exchange: STEP faces without edge loops recover spline seams in either parameter direction

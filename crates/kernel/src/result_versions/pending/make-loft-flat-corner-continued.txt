@@ -1,0 +1,1 @@
+make: a ruled loft whose ruling is tangent to its section at the section's end builds, its surface continued past that corner (#30146)

@@ -7,7 +7,7 @@
 //! path segment is it. The code moved here from the adapter unchanged, operation for operation,
 //! so its results are bit-identical (pinned in the tests below).
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::sketch::{
@@ -164,9 +164,11 @@ impl PathSpan {
             } => {
                 let k = unit3(axis)?;
                 let end = rotate_about(a, center, k, angle);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
                 Some((
-                    unit3(cross3(k, a - center))?,
-                    unit3(cross3(k, end - center))?,
+                    unit3(cross3(k, a - center) * s)?,
+                    unit3(cross3(k, end - center) * s)?,
                 ))
             }
             PathSpan::Curve { plane, seg } => Some((
@@ -210,6 +212,72 @@ impl PathSpan {
             } => SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
             Seg2::Line { .. } | Seg2::Arc { .. } => None,
         }
+    }
+
+    /// A Bézier span that lies in one plane as the sketch curve on that plane that is the same
+    /// curve, the other way from [`PathSpan::space_bezier`]: its controls within a picometre of the
+    /// plane, and its weights what a sketch segment holds (all alike, or a conic's three).
+    /// `None` for any other span (one that leaves every plane, or a straight one, which lies in
+    /// many) and any other segment.
+    #[must_use]
+    pub fn flat(&self) -> Option<PathSpan> {
+        let PathSpan::Bezier(b) = self else {
+            return None;
+        };
+        let points: Vec<Vec3> = b
+            .ctrl()
+            .iter()
+            .map(|q| q.project())
+            .collect::<Option<_>>()?;
+        let a = *points.first()?;
+        let wide = |n: &Vec3| crate::vector::dot((*n).into(), (*n).into());
+        // The widest triangle the controls make with the first, its normal the plane's.
+        let (along, normal) = points
+            .iter()
+            .flat_map(|p| points.iter().map(move |q| (*p - a, cross3(*p - a, *q - a))))
+            .max_by(|(_, m), (_, n)| wide(m).total_cmp(&wide(n)))?;
+        let size = points.iter().map(|p| len3(*p - a)).fold(0.0, f64::max);
+        if len3(normal) <= 1e-6 * size * size {
+            return None;
+        }
+        let plane = plane_new(a, along, cross3(normal, along))?;
+        let on = |d: Vec3, axis: Vec3| crate::vector::dot(d.into(), axis.into());
+        let up = plane_normal(&plane);
+        if points.iter().any(|p| on(*p - a, up).abs() > 1e-9) {
+            return None;
+        }
+        let flat: Vec<Vec2> = points
+            .iter()
+            .map(|p| Vec2::new(on(*p - a, plane.x), on(*p - a, plane.y)))
+            .collect();
+        let weights: Vec<f64> = b.ctrl().iter().map(|q| q.w).collect();
+        let first = weights.first()?;
+        let alike = weights.iter().all(|w| (w - first).abs() <= 1e-15 * first);
+        let seg = match (flat.as_slice(), weights.as_slice()) {
+            // (the weights of a conic's ends scaled to one, which only moves its parameter)
+            ([a, apex, b], [w0, w1, w2]) => Seg2::Conic {
+                a: *a,
+                apex: *apex,
+                b: *b,
+                w: w1 / (w0 * w2).sqrt(),
+            },
+            ([p0, p1, p2, p3], _) if alike => Seg2::Cubic {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+            },
+            (ctrl, _) if alike => {
+                let mut p = [Vec2::new(0.0, 0.0); MAX_BEZIER_CTRL];
+                p.get_mut(..ctrl.len())?.copy_from_slice(ctrl);
+                Seg2::Bezier {
+                    n: u8::try_from(b.degree()).ok()?,
+                    p,
+                }
+            }
+            _ => return None,
+        };
+        Some(PathSpan::Curve { plane, seg })
     }
 
     /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
@@ -449,6 +517,33 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// An arc of negative angle runs the other way round its axis, and its tangents say so:
+    /// a quarter turn clockwise from (0, 3.5) about Z starts along +x and ends along -y, as the
+    /// same arc reversed (axis flipped, angle kept) does backwards; so it meets a line on along
+    /// -y smoothly, not turning back.
+    #[test]
+    fn an_arc_of_negative_angle_has_its_tangents_the_way_it_runs() {
+        let arc = PathSpan::Arc {
+            a: Vec3::new(0.0, 3.5, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -std::f64::consts::FRAC_PI_2,
+        };
+        let near = |p: Vec3, q: [f64; 3]| {
+            (p.x - q[0]).abs() + (p.y - q[1]).abs() + (p.z - q[2]).abs() < 1e-12
+        };
+        let (t0, t1) = arc.tangents().unwrap();
+        assert!(
+            near(t0, [1.0, 0.0, 0.0]) && near(t1, [0.0, -1.0, 0.0]),
+            "{t0:?} {t1:?}"
+        );
+        let (r0, r1) = arc.reversed().tangents().unwrap();
+        assert!(
+            near(r0, [0.0, 1.0, 0.0]) && near(r1, [-1.0, 0.0, 0.0]),
+            "{r0:?} {r1:?}"
+        );
     }
 
     fn bits(v: Vec3) -> [u64; 3] {
@@ -798,6 +893,78 @@ mod tests {
                 1e-9,
                 false
             ),
+            None
+        );
+    }
+
+    /// A cubic, a conic (its weights scaled, which keeps the curve) and a quintic drawn on a tilted
+    /// plane and carried into space come back as a sketch curve that is the same curve there; a
+    /// cubic that leaves its plane by a thousandth, a straight one and a line do not.
+    #[test]
+    fn a_span_in_one_plane_is_its_sketch_curve() {
+        let tilted = plane_new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(-2.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let q = Vec2::new;
+        let mut p = [q(0.0, 0.0); MAX_BEZIER_CTRL];
+        for (slot, at) in p.iter_mut().zip([
+            q(0.0, 0.0),
+            q(5.0, 9.0),
+            q(14.0, -8.0),
+            q(20.0, 3.0),
+            q(33.0, 1.0),
+            q(40.0, 12.0),
+        ]) {
+            *slot = at;
+        }
+        let cubic = Seg2::Cubic {
+            p0: q(0.0, 0.0),
+            p1: q(10.0, 10.0),
+            p2: q(20.0, -10.0),
+            p3: q(30.0, 0.0),
+        };
+        let conic = Seg2::Conic {
+            a: q(50.0, 0.0),
+            apex: q(50.0, 50.0),
+            b: q(0.0, 50.0),
+            w: 0.6,
+        };
+        for seg in [cubic, conic, Seg2::Bezier { n: 5, p }] {
+            let span = PathSpan::Curve { plane: tilted, seg }
+                .space_bezier()
+                .unwrap();
+            let scaled: Vec<HPoint> = span.ctrl().iter().map(|h| *h * 3.0).collect();
+            let span = PathSpan::Bezier(SpaceBezier::new(&scaled).unwrap());
+            let flat = span.flat().unwrap();
+            assert!(matches!(flat, PathSpan::Curve { .. }), "{flat:?}");
+            for f in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                let ((a, _), (b, _)) = (span.along(f).unwrap(), flat.along(f).unwrap());
+                assert!(len3(a - b) < 1e-9, "{f}: {a:?} {b:?}");
+            }
+        }
+        let v = Vec3::new;
+        let lifted = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(20.0, -10.0, 1e-3),
+            v(30.0, 0.0, 0.0),
+        ];
+        let straight = [0.0, 4.0, 7.0, 9.0].map(|s| v(s, 2.0 * s, -s));
+        for ctrl in [lifted, straight] {
+            assert_eq!(
+                PathSpan::Bezier(SpaceBezier::cubic(ctrl).unwrap()).flat(),
+                None
+            );
+        }
+        assert_eq!(
+            PathSpan::Line {
+                a: v(0.0, 0.0, 0.0),
+                b: v(1.0, 0.0, 0.0)
+            }
+            .flat(),
             None
         );
     }

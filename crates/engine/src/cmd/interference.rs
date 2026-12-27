@@ -189,6 +189,14 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let budget = std::time::Duration::from_secs_f64(budget_s);
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad(cmd, "`limit` must be a whole number of 0 or more (0 lists no overlap, for the totals)"))?,
+        ),
+    };
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
     // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing. `"*"`: every
@@ -262,6 +270,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let matches = |side: &Side, name: &str| match side {
         Side::Body(n) => n == name || (use_envelopes && envelopes.standing_in(n) == name),
         Side::Occurrence(o) => path_of(name).contains(o),
+        Side::GoneBody(_) => false,
     };
     let left_out = |i: usize, j: usize| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
@@ -524,8 +533,30 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.declare_overlaps(declared);
+    // No pair at all must not read as "no interference": with fewer than two solid bodies, or
+    // nothing on one side of `against`, nothing was compared (as inspect.clearance says, #26389).
+    let subjects = roles.iter().filter(|r| r.0).count();
+    let others = if against.is_some() { roles.iter().filter(|r| r.1).count() } else { subjects };
+    let note = (bodies.len() < 2 || subjects == 0 || others == 0).then(|| {
+        "no pair of solid bodies was left to check, so nothing was checked for interference and `count: 0` does not mean the bodies are clear: name a second body in `bodies`, or give the others in `against` (\"*\": the rest of the design)"
+            .to_string()
+    });
+    // `limit` lists the largest overlaps only; the count and the volume they share together stay
+    // those of them all, with how many the list leaves out.
+    let count = hits.len();
+    let (total_volume_mm3, omitted) = match limit {
+        Some(n) => {
+            let total = hits.iter().map(|h| h.overlap.volume_mm3).sum::<f64>();
+            hits.sort_by(|x, y| y.overlap.volume_mm3.total_cmp(&x.overlap.volume_mm3));
+            hits.truncate(n);
+            (Some(total), Some(count - hits.len()))
+        }
+        None => (None, None),
+    };
     let reply = InterferenceResult {
-        count: hits.len(),
+        count,
+        total_volume_mm3,
+        omitted,
         thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
@@ -547,6 +578,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         tessellate_ms: round_ms(tessellate_ms),
         slowest,
         ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        note,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
@@ -1276,47 +1308,77 @@ struct Intents<'a> {
 /// The pairs declared intended: for this session (`exclude_pairs` with a reason), and saved in
 /// the design (`assembly.intended_contact.add`, #32248). A pair declared for the session counts
 /// over the same pair saved.
+///
+/// Both are indexed by their pair of sides, so a lookup costs a few hash probes (a body's own
+/// side and one per occurrence it is placed through) however many pairs are declared: a check
+/// can ask for a great many pairs (#32248 review).
 pub(super) struct Declared<'a> {
-    session: &'a [DeclaredOverlap],
-    saved: &'a [solidcraft_doc::motion::IntendedContact],
+    /// The session's pairs with a reason, by both orders of their sides: the reason and the
+    /// declaration's place in the list (a later one counts first).
+    session: HashMap<(Side, Side), (usize, &'a str)>,
+    /// The saved pairs, by both orders of their sides: the first saved counts.
+    saved: HashMap<(Side, Side), (usize, &'a solidcraft_doc::motion::IntendedContact)>,
     paths: HashMap<String, Vec<u64>>,
+}
+
+/// Why a pair of bodies is intended.
+pub(super) struct Declaration<'a> {
+    /// The reason that counts: the session's when the pair is declared for the session.
+    pub reason: &'a str,
+    /// The saved contact that covers the pair, whether or not the session declares it too.
+    pub saved: Option<&'a solidcraft_doc::motion::IntendedContact>,
+    /// Declared for this session (`exclude_pairs` with a reason), whose reason counts first.
+    pub session: bool,
 }
 
 impl<'a> Declared<'a> {
     pub(super) fn new(s: &'a Session) -> Self {
-        let (session, saved) = (s.declared_overlaps.as_slice(), s.doc.assembly.intended_contacts.as_slice());
+        let (declared, contacts) = (s.declared_overlaps.as_slice(), s.doc.assembly.intended_contacts.as_slice());
         let by_occurrence = |a: &Side, b: &Side| matches!((a, b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)));
         // Where each body sits, only for a pair declared by occurrence.
-        let paths = if session.iter().any(|d| by_occurrence(&d.a, &d.b)) || saved.iter().any(|c| by_occurrence(&c.a, &c.b)) {
+        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b)) || contacts.iter().any(|c| by_occurrence(&c.a, &c.b)) {
             s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
         } else {
             HashMap::new()
         };
+        let mut session = HashMap::new();
+        for (i, d) in declared.iter().enumerate() {
+            if let Some(reason) = d.reason.as_deref() {
+                session.insert((d.a.clone(), d.b.clone()), (i, reason));
+                session.insert((d.b.clone(), d.a.clone()), (i, reason));
+            }
+        }
+        let mut saved = HashMap::new();
+        for (i, c) in contacts.iter().enumerate() {
+            saved.entry((c.a.clone(), c.b.clone())).or_insert((i, c));
+            saved.entry((c.b.clone(), c.a.clone())).or_insert((i, c));
+        }
         Declared { session, saved, paths }
     }
 
-    /// Whether `side` means the body named `name`.
-    fn matches(&self, side: &Side, name: &str) -> bool {
-        match side {
-            Side::Body(n) => n == name,
-            Side::Occurrence(o) => self.paths.get(name).is_some_and(|p| p.contains(o)),
-        }
+    /// The sides that mean the body named `name`: the body itself and each occurrence it is
+    /// placed through.
+    fn sides_of(&self, name: &str) -> Vec<Side> {
+        std::iter::once(Side::Body(name.to_string())).chain(self.paths.get(name).into_iter().flatten().map(|o| Side::Occurrence(*o))).collect()
     }
 
     /// The reason the pair of bodies `a` and `b` was declared intended with; `None`: it was not.
     pub(super) fn reason(&self, a: &str, b: &str) -> Option<&'a str> {
-        self.declaration(a, b).map(|(reason, _)| reason)
+        self.declaration(a, b).map(|d| d.reason)
     }
 
-    /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that says
-    /// so (`None` beside the reason: declared for this session only, which counts first).
-    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<(&'a str, Option<&'a solidcraft_doc::motion::IntendedContact>)> {
-        let pair = |x: &Side, y: &Side| (self.matches(x, a) && self.matches(y, b)) || (self.matches(x, b) && self.matches(y, a));
-        let session = self.session.iter().rev().find(|d| d.reason.is_some() && pair(&d.a, &d.b)).and_then(|d| d.reason.as_deref());
-        match session {
-            Some(reason) => Some((reason, None)),
-            None => self.saved.iter().find(|c| pair(&c.a, &c.b)).map(|c| (c.reason.as_str(), Some(c))),
+    /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that
+    /// covers it; `None`: it was not declared.
+    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<Declaration<'a>> {
+        if self.session.is_empty() && self.saved.is_empty() {
+            return None;
         }
+        let (sa, sb) = (self.sides_of(a), self.sides_of(b));
+        let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
+        let session = pairs().filter_map(|k| self.session.get(&k)).max_by_key(|(i, _)| *i).map(|&(_, reason)| reason);
+        let saved = pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, c)| c);
+        let reason = session.or_else(|| saved.map(|c| c.reason.as_str()))?;
+        Some(Declaration { reason, saved, session: session.is_some() })
     }
 }
 

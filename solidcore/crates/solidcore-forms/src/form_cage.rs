@@ -9,6 +9,8 @@ use std::f64::consts::{PI, TAU};
 
 pub mod extrusion;
 pub mod projection;
+pub mod pull;
+pub mod smooth;
 
 /// Maximum number of authored path points accepted by a primitive cage.
 pub const MAX_PATH_POINTS: usize = 128;
@@ -464,13 +466,15 @@ fn pipe(
     Ok(cage)
 }
 
-/// Displace each control by a fixed distance along its area-weighted incident face normal.
-pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-    if points.len() > MAX_POINTS || faces.len() > MAX_FACES || !distance.is_finite() {
-        return Err(bad("control normal budget or distance exceeded"));
+/// The normal at each control, as long as twice the area of the faces around it: the sum of their
+/// vector areas, each taken about the face's first corner so that it keeps its digits far from the
+/// origin. Zero for a control no face uses.
+fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
+    if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
+        return Err(bad("control normal budget exceeded"));
     }
     let mut normals = vec![Vec3::ZERO; points.len()];
-    let point = |index| {
+    let point = |index: usize| {
         points
             .get(index)
             .copied()
@@ -478,25 +482,34 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
             .ok_or_else(|| bad("invalid normal control"))
     };
     for face in faces {
-        let &[a, b, c, d] = face.as_slice() else {
-            return Err(bad("control normals require quad faces"));
+        let &[first, second, _, ..] = face.as_slice() else {
+            return Err(bad("control normals need at least three corners"));
         };
-        let origin = point(a)?;
-        let b = point(b)? - origin;
-        let c = point(c)? - origin;
-        let d = point(d)? - origin;
+        let origin = point(first)?;
+        let mut last = point(second)? - origin;
         let mut normal = Vec3::ZERO;
-        normal += b.cross(c);
-        normal += c.cross(d);
+        for &index in face.iter().skip(2) {
+            let next = point(index)? - origin;
+            normal += last.cross(next);
+            last = next;
+        }
         for &index in face {
             *normals
                 .get_mut(index)
                 .ok_or_else(|| bad("invalid normal control"))? += normal;
         }
     }
+    Ok(normals)
+}
+
+/// Displace each control by a fixed distance along its area-weighted incident face normal.
+pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
+    if !distance.is_finite() || faces.iter().any(|face| face.len() != 4) {
+        return Err(bad("control offsets need quad faces and a finite distance"));
+    }
     points
         .iter()
-        .zip(normals)
+        .zip(control_normals(points, faces)?)
         .map(|(&p, normal)| {
             let n = unit(normal).ok_or_else(|| bad("undefined vertex normal"))?;
             let moved = p + n * distance;

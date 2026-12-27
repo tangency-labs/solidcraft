@@ -231,11 +231,31 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
     unread("STEP import")
 }
 
+/// [`step_import_selection_shared`] choosing whether closed-shell surface models stay surfaces:
+/// refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<Arc<StepImport>> {
+    let _ = (text, body_index, closed_surface_models);
+    unread("STEP import")
+}
+
 /// [`step_import_shared`] on `workers` threads: refused.
 ///
 /// # Errors
 /// Always: no kernel.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// [`step_import_shared_with_workers`] choosing whether closed-shell surface models stay
+/// surfaces: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<Arc<StepImport>> {
+    let _ = (text, workers, closed_surface_models);
     unread("STEP import")
 }
 

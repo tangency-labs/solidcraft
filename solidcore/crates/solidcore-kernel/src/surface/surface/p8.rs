@@ -21,7 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
-//! The partial coincidence check distinguishes cones and tori by their analytic
+//! The partial coincidence check excludes isolated tangent rulings of parallel
+//! extrusions (#32311) and distinguishes cones and tori by their analytic
 //! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
@@ -531,6 +532,22 @@ fn boundary_intersections(
 }
 
 // ---- SmSurface members ------------------------------------------------------------------------
+
+// A common ruling can pass both the curvature and binormal tests even
+// when the profiles separate across the overlap. Only use the generator
+// proof on the domain it covers.
+fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool {
+    let (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) = (a.kind(), b.kind())
+    else {
+        return false;
+    };
+    let ((Some(c), ea), (Some(d), eb)) = (a.canonical(), b.canonical()) else {
+        return false;
+    };
+    a.step_uv_domain().u_interval() == c.natural_interval()
+        && b.step_uv_domain().u_interval() == d.natural_interval()
+        && crate::surface::bspline_coincide::extrusion::tangent_end(c, ea, d, eb, tol).is_some()
+}
 
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers
 /// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
@@ -1127,7 +1144,9 @@ impl Surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
 
-        if cone_and_torus_are_distinct(self, other) {
+        if cone_and_torus_are_distinct(self, other)
+            || extrusions_touch_only_at_boundary(self, other, tol_3d)
+        {
             return Ok(res);
         }
 

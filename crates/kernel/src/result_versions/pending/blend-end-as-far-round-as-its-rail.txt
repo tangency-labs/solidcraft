@@ -1,0 +1,1 @@
+blend: a blend that ends on a cylinder, cone, sphere or torus face reaches as far round that face as its contact line does, not only a quarter of the turn the face leaves open (#33590)

@@ -1,0 +1,1 @@
+offset: where two kept faces meet within 30 degrees of tangent, the edges of a moved face end on their shared edge, so the end of a prism whose large rounds meet each other is no longer refused at some heights (#36673)

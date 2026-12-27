@@ -1,0 +1,1 @@
+offset: eliminate convex spherical strip faces eclipsed by planar neighbours on inward sharp offset

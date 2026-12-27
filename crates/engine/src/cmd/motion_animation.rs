@@ -181,7 +181,8 @@ pub(super) fn export_with_budget(
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
-    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)? };
+    let ladder = animation_ladder(p).map_err(|e| bad(cmd, e))?;
+    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, viewport_height_px: height, ladder };
     let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
     if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
@@ -489,6 +490,19 @@ fn model_state_key(t: &Session) -> ModelStateKey {
     (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
 }
 
+/// `grid_base_mm` and `grid_factor`, or the default millimetre ladder when they are left out.
+fn animation_ladder(p: &Value) -> std::result::Result<crate::view::GridLadder, String> {
+    let base = match p.get("grid_base_mm") {
+        None => 1.0,
+        Some(v) => v.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or("`grid_base_mm` must be a positive finite number")?,
+    };
+    let factor = match p.get("grid_factor") {
+        None => 10,
+        Some(v) => v.as_u64().filter(|n| (2..=10_000).contains(n)).map(|n| n as u32).ok_or("`grid_factor` must be 2…10000")?,
+    };
+    Ok(crate::view::GridLadder::sanitized(base, factor))
+}
+
 fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
     t.doc.configs.active == key.0
         && t.doc.params.len() == key.1.len()
@@ -644,6 +658,11 @@ fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop:
         Motion::Drive(given, plan) => {
             let want = plan(t, k, n)?;
             let (r, _) = drive_with_contact(t, &want, given)?;
+            // A Cable body is laid by where its anchors stand, which moving its mesh does not do
+            // (#35588): each frame builds the model again, as the motion checks do.
+            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }) && !f.suppressed) {
+                t.evaluate_in_place();
+            }
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
             }

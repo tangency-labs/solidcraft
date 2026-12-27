@@ -1,0 +1,1 @@
+make: retain a valid cone or cylinder generator when shrinking a thin trimmed face (#32125)

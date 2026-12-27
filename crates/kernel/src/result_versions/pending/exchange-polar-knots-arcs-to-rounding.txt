@@ -1,0 +1,1 @@
+exchange: a cylinder or cone read from a record keeps its written form's sweep knots on its polar circle where the circle's spans are arcs only to the rounding of its points (a small cylinder far from the origin), so it passes the kernel's check (#35560)

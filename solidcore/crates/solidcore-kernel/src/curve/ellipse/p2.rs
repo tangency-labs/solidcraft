@@ -1601,35 +1601,37 @@ impl Ellipse {
         let in_arc = c.contained;
         angular_param = c.periodic_value;
 
-        // Get 3d tolerance [B630] (no edge)
-        let mut z_tol = 0.0;
-        if zone_tol != 0.0 {
-            z_tol = zone_tol;
-        }
-        if z_tol == 0.0 {
-            // Because sometimes an edge has 0.0 tol
-            z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
-        }
-        let approx_tol = z_tol / 100.;
-
-        // Calculate end point on Ellipse
-        let angle_rad = self.anal_domain.max() * PI / 180.0;
-        let cos_u = det::cos(angle_rad);
-        let sin_u = det::sin(angle_rad);
-        let end = self.position.origin()
-            + self.radius_x * cos_u * self.position.x_axis()
-            + self.radius_y * sin_u * self.position.y_axis();
-
         // return min seam values for closed ellipses (only when min and max actually coincide
         // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
-        // wider than scaled zero, #30054)
-        let scale =
-            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
-        if is_zero_to_tol(end.distance(point), approx_tol)
-            && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
-        {
-            angular_param = self.anal_domain.min();
+        // wider than scaled zero, #30054). Test the cheap angle condition first so interior
+        // points skip the seam endpoint `cos`/`sin` and context tolerance lookup.
+        if are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG) {
+            // Get 3d tolerance [B630] (no edge)
+            let mut z_tol = 0.0;
+            if zone_tol != 0.0 {
+                z_tol = zone_tol;
+            }
+            if z_tol == 0.0 {
+                // Because sometimes an edge has 0.0 tol
+                z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
+            }
+            let approx_tol = z_tol / 100.;
+
+            // Calculate end point on Ellipse
+            let angle_rad = self.anal_domain.max() * PI / 180.0;
+            let cos_u = det::cos(angle_rad);
+            let sin_u = det::sin(angle_rad);
+            let end = self.position.origin()
+                + self.radius_x * cos_u * self.position.x_axis()
+                + self.radius_y * sin_u * self.position.y_axis();
+
+            let scale = self.position.origin().max_dimension()
+                + max2(self.radius_x.abs(), self.radius_y.abs());
+            if is_zero_to_tol(end.distance(point), approx_tol)
+                && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
+            {
+                angular_param = self.anal_domain.min();
+            }
         }
 
         // when asked - classify the point

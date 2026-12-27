@@ -68,12 +68,14 @@
 //! basis values, then one division).
 
 use super::polynomial_pieces::{
-    add_scaled, curve_taylor, inverse_factorial, magnitude, mul, range, stored_nurbs, zero, Poly,
+    add_scaled, curve_taylor_with_ders, inverse_factorial, magnitude, mul, range, square_poly,
+    stored_nurbs, with_ders_basis, zero, Poly,
 };
-use super::OP;
+use super::{AffineCurveEndpoints, OP};
 use crate::blend::fillet_section::certificate::NurbsCurve;
-use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
+use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
+use crate::blend::fillet_section::series::V3;
+use crate::blend::fillet_section::station::{knot, span, Nurbs};
 use crate::curve::ellipse::Ellipse;
 use crate::geom::certificates::{self, Proof, Rigor};
 use crate::geom::content::{Content, ContentId, Digest};
@@ -706,27 +708,44 @@ pub(super) fn cone_curve_gap_bound(
     Ok((covered && worst.is_finite()).then_some(worst))
 }
 
-/// The `j`-th basis of the span `k` (degree `p`) as a polynomial about `m`.
-fn basis_polys(knots: &[f64], k: usize, p: usize, m: f64) -> Vec<Poly> {
-    let ders = ders_basis(knots, k, p, Ivl::from(m), p);
-    (0..=p)
-        .map(|i| {
-            (0..=p)
-                .map(|d| {
-                    ders.get(d)
-                        .and_then(|r| r.get(i))
-                        .copied()
-                        .unwrap_or_else(zero)
-                        * inverse_factorial(d)
-                })
-                .collect()
-        })
-        .collect()
+/// Reusable scratch buffers carried across pieces of [`enclose`] / [`bisect`] so
+/// [`Setup::piece`], [`Setup::events`], and [`Setup::linear_span`] avoid per-piece heap
+/// allocations while keeping every floating-point operation bit-for-bit identical.
+#[derive(Default)]
+struct PieceScratch {
+    xs: Vec<[f64; 2]>,
+    vs: Vec<[f64; 2]>,
+    constants: Vec<f64>,
+    exact: Vec<f64>,
+    turned: Vec<[f64; 2]>,
+    shifted: Vec<f64>,
+    clamps: Vec<f64>,
+    rows: Vec<Row>,
+    basis: Vec<Poly>,
+    g: Vec<Poly>,
+}
+
+/// Writes the `j`-th basis of the span `k` (degree `p`) as a polynomial about `m` into `out`.
+fn basis_polys_into(knots: &[f64], k: usize, p: usize, m: f64, out: &mut Vec<Poly>) {
+    out.clear();
+    with_ders_basis(knots, k, p, Ivl::from(m), p, |ders, stride| {
+        for i in 0..=p {
+            let mut poly = Poly::zeros(p + 1);
+            for d in 0..=p {
+                let v =
+                    ders.get(d * stride + i).copied().unwrap_or_else(zero) * inverse_factorial(d);
+                if let Some(slot) = poly.get_mut(d) {
+                    *slot = v;
+                }
+            }
+            out.push(poly);
+        }
+    });
 }
 
 /// `Σ_k e_k c_k` of three polynomials.
 fn combine(c: &[Poly], e: &[Ivl; 3]) -> Poly {
-    let mut out = Vec::new();
+    let mut out = Poly::new();
     for (ck, &ek) in c.iter().zip(e) {
         add_scaled(&mut out, ck, ek);
     }
@@ -753,23 +772,31 @@ impl Setup<'_> {
 
     /// The angle hull, angle error and the circle's `|a|` at a piece: `None` where the piece
     /// must be cut (the hull or the evaluation's accuracy not proved), else `(θ hull in
-    /// degrees, |a|_lo, |a|_hi, a's polynomials, the inversion's error in degrees)`.
+    /// degrees, |a|_lo, |a|_hi, a's polynomials, |a|² polynomial, the inversion's error in
+    /// degrees)`.
     #[allow(clippy::type_complexity)]
-    fn angle(&self, kp: usize, m: f64, rho: f64) -> Option<([f64; 2], f64, f64, [Poly; 2], f64)> {
+    fn angle(
+        &self,
+        kp: usize,
+        ders: &[Ivl],
+        stride: usize,
+        rho: f64,
+    ) -> Option<([f64; 2], f64, f64, [Poly; 2], Poly, f64)> {
         let cp = &self.polar;
-        let tp = curve_taylor(cp, kp, m);
+        let tp = curve_taylor_with_ders(cp, kp, ders, stride);
         let [px, py, pz, wp] = &tp;
-        let rel: Vec<Poly> = [px, py, pz]
-            .iter()
-            .zip(&self.c)
-            .map(|(pk, &ck)| {
-                let mut d = (*pk).clone();
-                add_scaled(&mut d, wp, Ivl::from(0.0) - ck);
-                d
-            })
-            .collect();
+        let shift_coord = |pk: &Poly, ck: Ivl| {
+            let mut d = pk.clone();
+            add_scaled(&mut d, wp, Ivl::from(0.0) - ck);
+            d
+        };
+        let rel = [
+            shift_coord(px, self.c[0]),
+            shift_coord(py, self.c[1]),
+            shift_coord(pz, self.c[2]),
+        ];
         let ax = combine(&rel, &self.xc);
-        let mut ay = Vec::new();
+        let mut ay = Poly::new();
         add_scaled(&mut ay, &combine(&rel, &self.yc), Ivl::from(self.f));
         let w = range(wp, rho);
         if !(w.lo > 0.0 && w.is_finite()) {
@@ -781,10 +808,10 @@ impl Setup<'_> {
         if !(rx.is_finite() && ry.is_finite()) || (rx == 0.0 && ry == 0.0) {
             return None;
         }
-        let mut cr = Vec::new();
+        let mut cr = Poly::new();
         add_scaled(&mut cr, &ay, Ivl::from(rx));
         add_scaled(&mut cr, &ax, Ivl::from(-ry));
-        let mut dt = Vec::new();
+        let mut dt = Poly::new();
         add_scaled(&mut dt, &ax, Ivl::from(rx));
         add_scaled(&mut dt, &ay, Ivl::from(ry));
         let (cr, dt) = (range(&cr, rho), range(&dt, rho));
@@ -803,9 +830,10 @@ impl Setup<'_> {
         let theta = (Ivl::new(base - 9.0e-16, base + 9.0e-16) + phi_ivl) * Ivl::from(180.0) / pi();
         let norm_ref = (Ivl::from(rx) * Ivl::from(rx) + Ivl::from(ry) * Ivl::from(ry)).sqrt();
         let a_lo = (dt / norm_ref).lo;
-        let a_hi = (range(&mul(&ax, &ax), rho) + range(&mul(&ay, &ay), rho))
-            .sqrt()
-            .hi;
+        let mut aa = square_poly(&ax);
+        let ay2 = square_poly(&ay);
+        let a_hi = (range(&aa, rho) + range(&ay2, rho)).sqrt().hi;
+        add_scaled(&mut aa, &ay2, Ivl::from(1.0));
         if !(a_lo > 0.0 && theta.is_finite() && a_hi.is_finite()) {
             return None;
         }
@@ -849,7 +877,7 @@ impl Setup<'_> {
         // atan2, the turn and degrees
         let a2 = (Ivl::from(60.0) * delta / a_euclid * Ivl::from(1.03)).hi;
         let inversion = a2 + 3.0e-13;
-        Some(([theta.lo, theta.hi], a_lo, a_hi, [ax, ay], inversion))
+        Some(([theta.lo, theta.hi], a_lo, a_hi, [ax, ay], aa, inversion))
     }
 
     /// Whether `[s0, s1]` meets the window `|σ − c| ≤ w`.
@@ -888,7 +916,13 @@ impl Setup<'_> {
     /// The constants the conversion may output over the piece instead of the inverted angle,
     /// and the largest angle magnitude it may give: `(farthest constant from θ, angles' size,
     /// whether cutting the piece can narrow the farthest)`.
-    fn events(&self, piece: [f64; 2], theta: [f64; 2], inversion: f64) -> (f64, f64, bool) {
+    fn events(
+        &self,
+        piece: [f64; 2],
+        theta: [f64; 2],
+        inversion: f64,
+        scratch: &mut PieceScratch,
+    ) -> (f64, f64, bool) {
         let z = EFF_ZERO_DEG * (1.0 + 1.0e-9) + self.a4;
         let [a0, a1] = self.angular;
         let e = self.a4;
@@ -898,39 +932,39 @@ impl Setup<'_> {
         // modulo 360 (`atan2` made positive: `[0, 360]` up to its rounding; kept where
         // within `EFF_ZERO_DEG` of the domain, else wrapped into `[a0, a0 + 360]` or a turn
         // below)
-        let mut xs: Vec<[f64; 2]> = Vec::new();
+        scratch.xs.clear();
         // (`Extent1d::contains_periodic_value`: an angle within `EFF_ZERO_DEG` of the domain
         // is output as it is; any other is wrapped into `[a0, a0 + 360)`, then output there
         // when within `EFF_ZERO_DEG` of the domain, or a turn down from near `a0 + 360`, into
         // `[a0 − z, a1 + z]`, or else as wrapped, outside the domain)
-        let mut vs = Vec::new();
-        representatives(psi, [-e, 360.0 + e], &mut vs);
+        scratch.vs.clear();
+        representatives(psi, [-e, 360.0 + e], &mut scratch.vs);
         let outside = [
             a1 + EFF_ZERO_DEG - 2.0 * e,
             a0 + 360.0 - EFF_ZERO_DEG + 2.0 * e,
         ];
-        for [lo, hi] in vs {
+        for &[lo, hi] in &scratch.vs {
             let (ilo, ihi) = (lo.max(a0 - z), hi.min(a1 + z));
             if ilo <= ihi {
-                xs.push([ilo, ihi]);
+                scratch.xs.push([ilo, ihi]);
             }
             let below = [lo, hi.min(a0 - EFF_ZERO_DEG + e)];
             let above = [lo.max(a1 + EFF_ZERO_DEG - e), hi];
             for part in [below, above] {
                 if part[0] <= part[1] {
-                    representatives(part, [a0 - z, a1 + z], &mut xs);
-                    representatives(part, outside, &mut xs);
+                    representatives(part, [a0 - z, a1 + z], &mut scratch.xs);
+                    representatives(part, outside, &mut scratch.xs);
                 }
             }
         }
         // the constants the conversion outputs exactly: the end snaps
-        let mut constants: Vec<f64> = Vec::new();
+        scratch.constants.clear();
         let [start, end] = self.nat;
         if Self::meets(piece, start, Self::snap_window(start)) {
-            constants.push(self.snaps[0]);
+            scratch.constants.push(self.snaps[0]);
         }
         if Self::meets(piece, end, Self::snap_window(end)) {
-            constants.push(self.snaps[1]);
+            scratch.constants.push(self.snaps[1]);
         }
         // the seam: the snap needs the evaluated point within the approximation tolerance of
         // the domain end's, so its output `a0` is at most the turn's gap `a0 − a1` and the
@@ -950,31 +984,37 @@ impl Setup<'_> {
         }
         // the turns at the table's ends (the angle modulo 360 kept): an inverted angle within
         // `EFF_ZERO_DEG` of a table end moved a turn, an exact output moved likewise
-        let mut exact: Vec<f64> = constants.iter().copied().chain(seam_out).collect();
+        scratch.exact.clear();
+        scratch.exact.extend(scratch.constants.iter().copied());
+        if let Some(s) = seam_out {
+            scratch.exact.push(s);
+        }
         for (kt, a, shift) in self.turns {
             if !Self::meets(piece, kt, self.turn_window(kt)) {
                 continue;
             }
-            let mut turned = Vec::new();
-            for &[lo, hi] in &xs {
+            scratch.turned.clear();
+            for &[lo, hi] in &scratch.xs {
                 if lo <= a + z && hi >= a - z {
-                    turned.push([lo.max(a - z) + shift - e, hi.min(a + z) + shift + e]);
+                    scratch
+                        .turned
+                        .push([lo.max(a - z) + shift - e, hi.min(a + z) + shift + e]);
                 }
             }
-            let mut shifted = Vec::new();
-            for &c in &exact {
+            scratch.shifted.clear();
+            for &c in &scratch.exact {
                 if (c - a).abs() <= z {
-                    shifted.push(c + shift);
+                    scratch.shifted.push(c + shift);
                 }
             }
-            xs.extend(turned);
-            exact.extend(shifted);
+            scratch.xs.extend(scratch.turned.iter().copied());
+            scratch.exact.extend(scratch.shifted.iter().copied());
         }
         let mut big = 0.0_f64;
-        for &[lo, hi] in &xs {
+        for &[lo, hi] in &scratch.xs {
             big = big.max(lo.abs()).max(hi.abs());
         }
-        for &c in &exact {
+        for &c in &scratch.exact {
             big = big.max(c.abs());
         }
         if !big.is_finite() {
@@ -983,35 +1023,35 @@ impl Setup<'_> {
         // the clamp into the cone's domain: an inverted angle below `cmin` (above `cmax`)
         // output as `cmin` (`cmax`), at most its farthest from the angles it replaces plus
         // their error from `θ`; an exact output clamped, at most its farthest from `θ`
-        let mut clamps: Vec<f64> = Vec::new();
+        scratch.clamps.clear();
         if let Some(([cmin, cmax], _)) = self.clamp {
-            for &[lo, hi] in &xs {
+            for &[lo, hi] in &scratch.xs {
                 if lo < cmin {
-                    clamps.push(
+                    scratch.clamps.push(
                         farthest(cmin, theta).min(farthest(cmin, [lo, hi.min(cmin)]) + err + e),
                     );
                 }
                 if hi > cmax {
-                    clamps.push(
+                    scratch.clamps.push(
                         farthest(cmax, theta).min(farthest(cmax, [lo.max(cmax), hi]) + err + e),
                     );
                 }
             }
-            for &c in &exact {
+            for &c in &scratch.exact {
                 if c < cmin {
-                    constants.push(cmin);
+                    scratch.constants.push(cmin);
                 }
                 if c > cmax {
-                    constants.push(cmax);
+                    scratch.constants.push(cmax);
                 }
             }
             big = big.min(cmin.abs().max(cmax.abs()));
         }
         let (mut far, mut narrows) = seam;
-        for f in clamps {
+        for &f in &scratch.clamps {
             far = far.max(f);
         }
-        for &c in &constants {
+        for &c in &scratch.constants {
             let (f, n) = (farthest(c, theta), nearest(c, theta));
             far = far.max(f);
             // cutting the piece can bring this constant's farthest down to its nearest
@@ -1022,8 +1062,8 @@ impl Setup<'_> {
 
     /// The bound over the sweep piece `[s0, s1]` (inside one span of the net's rows and of
     /// the polar circle) and the whole linear direction.
-    fn piece(&self, [s0, s1]: [f64; 2], can_split: bool) -> Piece {
-        let m = 0.5 * (s0 + s1);
+    fn piece(&self, [s0, s1]: [f64; 2], can_split: bool, scratch: &mut PieceScratch) -> Piece {
+        let m = if s0 == s1 { s0 } else { 0.5 * (s0 + s1) };
         let rho = (Ivl::from(s1) - Ivl::from(m))
             .hi
             .max((Ivl::from(m) - Ivl::from(s0)).hi);
@@ -1035,87 +1075,138 @@ impl Setup<'_> {
         let Some(kp) = span_holding(cp, m, [s0, s1]) else {
             return Piece::Loose;
         };
-        let Some((theta, a_lo, a_hi, [ax, ay], inversion)) = self.angle(kp, m, rho) else {
-            return if can_split {
-                Piece::Split
-            } else {
-                Piece::Loose
-            };
-        };
-        let (far, big, narrows) = self.events([s0, s1], theta, inversion);
-        let base = inversion + self.a4;
-        if far > 2.0 * base && narrows && can_split && s1 - s0 > 4.0 * EFF_ZERO * (1.0 + m.abs()) {
-            return Piece::Split;
-        }
-        let alpha_deg = base.max(far + self.a4);
-        let chord = (Ivl::from(alpha_deg) * pi() / Ivl::from(180.0)).hi.min(2.0);
-        // the rows
-        let Some(first) = self.rows.first() else {
-            return Piece::Loose;
-        };
-        let Some(ks) = span_holding(first, m, [s0, s1]) else {
-            return Piece::Loose;
-        };
-        let aa = {
-            let mut s = mul(&ax, &ax);
-            add_scaled(&mut s, &mul(&ay, &ay), Ivl::from(1.0));
-            s
-        };
-        let mut rows = Vec::new();
-        for row in &self.rows {
-            let Some(r) = self.row(row, ks, m, rho, &ax, &ay, &aa, a_lo, a_hi) else {
-                return Piece::Loose;
-            };
-            rows.push(r);
-        }
-        // the linear direction's spans
-        let (lk, q, nl) = self.lam;
-        let (e0, e1) = (knot(lk, q as isize), knot(lk, nl as isize));
-        let mut worst = 0.0_f64;
-        let mut k = q;
-        while k < nl {
-            let (l0, l1) = (knot(lk, k as isize), knot(lk, k as isize + 1));
-            k += 1;
-            if !(l0 < l1 && l0 >= e0 && l1 <= e1) {
-                continue;
-            }
-            match self.linear_span(&rows, k - 1, [l0, l1], rho, chord, big) {
-                Some(b) => worst = worst.max(b),
-                None => return Piece::Loose,
-            }
-        }
-        if worst.is_finite() {
-            Piece::Bound(worst)
-        } else {
-            Piece::Loose
-        }
+        with_ders_basis(
+            &cp.u,
+            kp,
+            cp.p,
+            Ivl::from(m),
+            cp.p,
+            |polar_ders, p_stride| {
+                let Some((theta, a_lo, a_hi, [ax, ay], aa, inversion)) =
+                    self.angle(kp, polar_ders, p_stride, rho)
+                else {
+                    return if can_split {
+                        Piece::Split
+                    } else {
+                        Piece::Loose
+                    };
+                };
+                let (far, big, narrows) = self.events([s0, s1], theta, inversion, scratch);
+                let base = inversion + self.a4;
+                if far > 2.0 * base
+                    && narrows
+                    && can_split
+                    && s1 - s0 > 4.0 * EFF_ZERO * (1.0 + m.abs())
+                {
+                    return Piece::Split;
+                }
+                let alpha_deg = base.max(far + self.a4);
+                let chord = (Ivl::from(alpha_deg) * pi() / Ivl::from(180.0)).hi.min(2.0);
+                // the rows
+                let Some(first) = self.rows.first() else {
+                    return Piece::Loose;
+                };
+                let Some(ks) = span_holding(first, m, [s0, s1]) else {
+                    return Piece::Loose;
+                };
+                let eval_rows =
+                    |row_ders: &[Ivl], r_stride: usize, rows_out: &mut Vec<Row>| -> bool {
+                        rows_out.clear();
+                        let mut prev_cyl: Option<(Poly, Poly, Poly, f64)> = None;
+                        for row in &self.rows {
+                            let Some((r, cyl_key)) = self.row(
+                                row,
+                                ks,
+                                row_ders,
+                                r_stride,
+                                rho,
+                                &ax,
+                                &ay,
+                                &aa,
+                                a_lo,
+                                a_hi,
+                                prev_cyl.as_ref(),
+                            ) else {
+                                return false;
+                            };
+                            if let Some(key) = cyl_key {
+                                prev_cyl = Some(key);
+                            }
+                            rows_out.push(r);
+                        }
+                        true
+                    };
+                let same_basis = first.p == cp.p && ks == kp && first.u == cp.u;
+                let rows_ok = if same_basis {
+                    eval_rows(polar_ders, p_stride, &mut scratch.rows)
+                } else {
+                    with_ders_basis(
+                        &first.u,
+                        ks,
+                        first.p,
+                        Ivl::from(m),
+                        first.p,
+                        |row_ders, r_stride| eval_rows(row_ders, r_stride, &mut scratch.rows),
+                    )
+                };
+                if !rows_ok {
+                    return Piece::Loose;
+                }
+                // the linear direction's spans
+                let (lk, q, nl) = self.lam;
+                let (e0, e1) = (knot(lk, q as isize), knot(lk, nl as isize));
+                let mut worst = 0.0_f64;
+                let mut k = q;
+                while k < nl {
+                    let (l0, l1) = (knot(lk, k as isize), knot(lk, k as isize + 1));
+                    k += 1;
+                    if !(l0 < l1 && l0 >= e0 && l1 <= e1) {
+                        continue;
+                    }
+                    match self.linear_span(scratch, k - 1, [l0, l1], rho, chord, big) {
+                        Some(b) => worst = worst.max(b),
+                        None => return Piece::Loose,
+                    }
+                }
+                if worst.is_finite() {
+                    Piece::Bound(worst)
+                } else {
+                    Piece::Loose
+                }
+            },
+        )
     }
 
-    /// One row's polynomials and bounds at a piece.
-    #[allow(clippy::too_many_arguments)]
+    /// One row's polynomials and bounds at a piece. For cylinders (`self.t == 0.0`), rows
+    /// sharing identical `(bx, by, w)` reuse `t3` directly without recomputing `cross`,
+    /// `dotp`, `dotp²`, `c²`, and `aa * c²`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn row(
         &self,
         row: &NurbsCurve,
         ks: usize,
-        m: f64,
+        ders: &[Ivl],
+        stride: usize,
         rho: f64,
         ax: &[Ivl],
         ay: &[Ivl],
         aa: &[Ivl],
         a_lo: f64,
         a_hi: f64,
-    ) -> Option<Row> {
-        let tr = curve_taylor(row, ks, m);
+        prev_cyl: Option<&(Poly, Poly, Poly, f64)>,
+    ) -> Option<(Row, Option<(Poly, Poly, Poly, f64)>)> {
+        let tr = curve_taylor_with_ders(row, ks, ders, stride);
         let [nx, ny, nz, w] = &tr;
-        let d: Vec<Poly> = [nx, ny, nz]
-            .iter()
-            .zip(&self.o)
-            .map(|(nk, &ok)| {
-                let mut d = (*nk).clone();
-                add_scaled(&mut d, w, Ivl::from(0.0) - ok);
-                d
-            })
-            .collect();
+        let shift_coord = |nk: &Poly, ok: Ivl| {
+            let mut d = nk.clone();
+            add_scaled(&mut d, w, Ivl::from(0.0) - ok);
+            d
+        };
+        let d = [
+            shift_coord(nx, self.o[0]),
+            shift_coord(ny, self.o[1]),
+            shift_coord(nz, self.o[2]),
+        ];
         let w_lo = range(w, rho).lo;
         let positive = w_lo > 0.0;
         if !positive {
@@ -1126,30 +1217,42 @@ impl Setup<'_> {
             combine(&d, &self.y),
             combine(&d, &self.z),
         );
-        // across: cross(a, b_j)
-        let mut cross = mul(ax, &by);
-        add_scaled(&mut cross, &mul(ay, &bx), Ivl::from(-1.0));
-        let perp = range(&cross, rho).mag();
-        // along: dot(a, b_j) − |a| c_j, through dot² − |a|² c²
-        let mut dotp = mul(ax, &bx);
-        add_scaled(&mut dotp, &mul(ay, &by), Ivl::from(1.0));
-        let mut c = Vec::new();
-        add_scaled(&mut c, w, Ivl::from(self.r0));
-        add_scaled(&mut c, &zz, Ivl::from(self.t));
-        let mut diff = mul(&dotp, &dotp);
-        add_scaled(&mut diff, &mul(aa, &mul(&c, &c)), Ivl::from(-1.0));
-        let big_m = size(&diff, rho);
-        let (dr, crr) = (range(&dotp, rho), range(&c, rho));
-        let mut e = (Ivl::from(dr.mag()) + Ivl::from(a_hi) * Ivl::from(crr.mag())).hi;
-        let same = (dr.lo >= 0.0 && crr.lo >= 0.0) || (dr.hi <= 0.0 && crr.hi <= 0.0);
-        if same && big_m.is_finite() {
-            e = e.min(Ivl::from(big_m).sqrt().hi);
-            let den = Ivl::from(dr.mig()) + Ivl::from(a_lo) * Ivl::from(crr.mig());
-            if den.lo > 0.0 {
-                e = e.min((Ivl::from(big_m) / den).hi);
+        let is_cyl = self.t == 0.0;
+        let cached_t3 = if is_cyl {
+            prev_cyl.and_then(|(pbx, pby, pw, pt3)| {
+                (*bx == **pbx && *by == **pby && **w == **pw).then_some(*pt3)
+            })
+        } else {
+            None
+        };
+        let t3 = if let Some(t3) = cached_t3 {
+            t3
+        } else {
+            // across: cross(a, b_j)
+            let mut cross = mul(ax, &by);
+            add_scaled(&mut cross, &mul(ay, &bx), Ivl::from(-1.0));
+            let perp = range(&cross, rho).mag();
+            // along: dot(a, b_j) − |a| c_j, through dot² − |a|² c²
+            let mut dotp = mul(ax, &bx);
+            add_scaled(&mut dotp, &mul(ay, &by), Ivl::from(1.0));
+            let mut c = Poly::new();
+            add_scaled(&mut c, w, Ivl::from(self.r0));
+            add_scaled(&mut c, &zz, Ivl::from(self.t));
+            let mut diff = square_poly(&dotp);
+            add_scaled(&mut diff, &mul(aa, &square_poly(&c)), Ivl::from(-1.0));
+            let big_m = size(&diff, rho);
+            let (dr, crr) = (range(&dotp, rho), range(&c, rho));
+            let mut e = (Ivl::from(dr.mag()) + Ivl::from(a_hi) * Ivl::from(crr.mag())).hi;
+            let same = (dr.lo >= 0.0 && crr.lo >= 0.0) || (dr.hi <= 0.0 && crr.hi <= 0.0);
+            if same && big_m.is_finite() {
+                e = e.min(Ivl::from(big_m).sqrt().hi);
+                let den = Ivl::from(dr.mig()) + Ivl::from(a_lo) * Ivl::from(crr.mig());
+                if den.lo > 0.0 {
+                    e = e.min((Ivl::from(big_m) / den).hi);
+                }
             }
-        }
-        let t3 = ((Ivl::from(perp) + Ivl::from(e)) / (Ivl::from(a_lo) * Ivl::from(w_lo))).hi;
+            ((Ivl::from(perp) + Ivl::from(e)) / (Ivl::from(a_lo) * Ivl::from(w_lo))).hi
+        };
         let reach = d
             .iter()
             .fold(zero(), |acc, dk| {
@@ -1158,20 +1261,27 @@ impl Setup<'_> {
             })
             .sqrt();
         let to_origin = (reach / Ivl::from(w_lo)).hi;
-        (t3.is_finite() && to_origin.is_finite()).then_some(Row {
-            w: w.clone(),
-            zz,
-            w_lo,
-            t3,
-            to_origin,
-        })
+        if !(t3.is_finite() && to_origin.is_finite()) {
+            return None;
+        }
+        let next_cyl = (is_cyl && prev_cyl.is_none()).then(|| (bx, by, w.clone(), t3));
+        Some((
+            Row {
+                w: w.clone(),
+                zz,
+                w_lo,
+                t3,
+                to_origin,
+            },
+            next_cyl,
+        ))
     }
 
-    /// The bound over a sweep piece (`rows`, `rho`, the chord of its angle error and the
+    /// The bound over a sweep piece (`scratch.rows`, `rho`, the chord of its angle error and the
     /// angles' size) and the linear span `k` over `[l0, l1]`.
     fn linear_span(
         &self,
-        rows: &[Row],
+        scratch: &mut PieceScratch,
         k: usize,
         [l0, l1]: [f64; 2],
         rho: f64,
@@ -1183,20 +1293,26 @@ impl Setup<'_> {
         let rl = (Ivl::from(l1) - Ivl::from(lm))
             .hi
             .max((Ivl::from(lm) - Ivl::from(l0)).hi);
-        let basis = basis_polys(lk, k, q, lm);
+        basis_polys_into(lk, k, q, lm, &mut scratch.basis);
         let h_mid = self.map.at(Ivl::from(lm));
-        let h_poly: Poly = vec![h_mid, self.map.slope()];
+        let h_poly = Poly::from_slice(&[h_mid, self.map.slope()]);
         // G = Σ_j B_j (h W_j − zz_j), by powers of μ
-        let mut g: Vec<Poly> = vec![Vec::new(); q + 2];
+        let g_len = q + 2;
+        if scratch.g.len() < g_len {
+            scratch.g.resize_with(g_len, Poly::new);
+        }
+        for slot in scratch.g.iter_mut().take(g_len) {
+            slot.clear();
+        }
         let (mut w_lo, mut t3, mut to_origin) = (f64::INFINITY, 0.0_f64, 0.0_f64);
-        for (i, b) in basis.iter().enumerate() {
+        for (i, b) in scratch.basis.iter().enumerate() {
             let j = (k + i).checked_sub(q)?;
-            let row = rows.get(j)?;
+            let row = scratch.rows.get(j)?;
             w_lo = w_lo.min(row.w_lo);
             t3 = t3.max(row.t3);
             to_origin = to_origin.max(row.to_origin);
             let bh = mul(b, &h_poly);
-            for (pw, slot) in g.iter_mut().enumerate() {
+            for (pw, slot) in scratch.g.iter_mut().take(g_len).enumerate() {
                 if let Some(&c) = bh.get(pw) {
                     add_scaled(slot, &row.w, c);
                 }
@@ -1207,7 +1323,7 @@ impl Setup<'_> {
         }
         let mut g_size = zero();
         let mut power = Ivl::from(1.0);
-        for slot in &g {
+        for slot in scratch.g.iter().take(g_len) {
             g_size = g_size + Ivl::from(size(slot, rho)) * power;
             power = power * Ivl::from(rl);
         }
@@ -1588,6 +1704,7 @@ fn enclose(
         partition.into_iter().rev().partition(|p| !reaches_past(*p));
     let mut worst = 0.0_f64;
     let mut pieces = inside.len() + ends.len();
+    let mut scratch = PieceScratch::default();
     for piece in inside.into_iter().chain(ends) {
         if k.check_cancelled(OP).is_err() {
             *cancelled = true;
@@ -1620,7 +1737,16 @@ fn enclose(
         }
         let before = pieces;
         k.work_counters.add_cone_residual_piece();
-        let (b, budget_cut) = bisect(k, &setup, piece, sweep, worst, &mut pieces, cancelled)?;
+        let (b, budget_cut) = bisect(
+            k,
+            &setup,
+            piece,
+            sweep,
+            worst,
+            &mut pieces,
+            &mut scratch,
+            cancelled,
+        )?;
         worst = worst.max(b);
         if let (Some([bound_key, cuts_key]), false) = (keys, budget_cut) {
             certificates::keep_proved(k, bound_key, b);
@@ -1642,6 +1768,7 @@ fn enclose(
 /// Also whether the budget may have stopped a cut: some piece was bounded with the count at the
 /// budget, so the answer may differ from one with room left. `None` (and `cancelled` set)
 /// where the kernel was cancelled.
+#[allow(clippy::too_many_arguments)]
 fn bisect(
     k: &Kernel,
     setup: &Setup<'_>,
@@ -1649,6 +1776,7 @@ fn bisect(
     sweep: Option<[f64; 2]>,
     floor: f64,
     pieces: &mut usize,
+    scratch: &mut PieceScratch,
     cancelled: &mut bool,
 ) -> Option<(f64, bool)> {
     // a piece meets the window's sweep range (closed), or there is none
@@ -1672,30 +1800,47 @@ fn bisect(
             continue;
         }
         k.work_counters.add_cone_residual_evaluation();
-        let m = 0.5 * (s0 + s1);
+        let m = if s0 == s1 { s0 } else { 0.5 * (s0 + s1) };
         budget_cut |= *pieces + 1 >= MAX_PIECES;
         let can_split = depth < MAX_DEPTH && *pieces + 1 < MAX_PIECES && s0 < m && m < s1;
-        let (b, cut_cap) = match setup.piece([s0, s1], can_split) {
-            Piece::Bound(b) if can_split && reaches_past([s0, s1]) => (None, cap.min(b)),
-            Piece::Bound(b) => (Some(b), cap),
-            Piece::Loose => (Some(setup.loose), cap),
-            Piece::Split => (None, cap),
-        };
-        if let Some(b) = b {
-            worst = worst.max(b.min(cap));
-        } else {
-            *pieces += 1;
-            // (the last pushed is taken first: a half inside the range is bounded before one
-            // reaching past it, so its bound can end the other's halving sooner; the answer is
-            // the largest bound, whatever the order)
-            let halves = if reaches_past([m, s1]) && !reaches_past([s0, m]) {
-                [[m, s1], [s0, m]]
-            } else {
-                [[s0, m], [m, s1]]
-            };
-            for half in halves {
-                if meets(half) {
-                    stack.push((half, depth + 1, cut_cap));
+        match setup.piece([s0, s1], can_split, scratch) {
+            Piece::Bound(b) if can_split && reaches_past([s0, s1]) => {
+                // We already have a proved bound `cut_cap` over all of `[s0, s1]` (guaranteeing
+                // `<= whole`). Rather than halving 35–60 times toward the window edge, clamp
+                // directly to `[s0, s1] ∩ [w0, w1]` under `cut_cap`: any bound on the clamped
+                // interval is capped by `cut_cap`, so the result stays both sound and `<= whole`.
+                let cut_cap = cap.min(b);
+                if cut_cap <= worst.max(floor) {
+                    continue;
+                }
+                if let Some([w0, w1]) = sweep {
+                    let (c0, c1) = (s0.max(w0), s1.min(w1));
+                    if c0 <= c1 {
+                        *pieces += 1;
+                        stack.push(([c0, c1], depth + 1, cut_cap));
+                    }
+                }
+            }
+            Piece::Bound(b) => {
+                worst = worst.max(b.min(cap));
+            }
+            Piece::Loose => {
+                worst = worst.max(setup.loose.min(cap));
+            }
+            Piece::Split => {
+                *pieces += 1;
+                // (the last pushed is taken first: a half inside the range is bounded before one
+                // reaching past it, so its bound can end the other's halving sooner; the answer is
+                // the largest bound, whatever the order)
+                let halves = if reaches_past([m, s1]) && !reaches_past([s0, m]) {
+                    [[m, s1], [s0, m]]
+                } else {
+                    [[s0, m], [m, s1]]
+                };
+                for half in halves {
+                    if meets(half) {
+                        stack.push((half, depth + 1, cap));
+                    }
                 }
             }
         }
@@ -1810,6 +1955,300 @@ fn loose_bound(setup: &Setup<'_>, net: &Nurbs) -> Option<f64> {
         + Ivl::from(setup.frame.0) * (Ivl::from(radius) + Ivl::from(v.mag()))
         + Ivl::from(setup.evaluation(setup.big, v.mag()));
     total.is_finite().then_some(total.hi)
+}
+
+/// Certified same-parameter (and therefore Hausdorff) gap bound `sup_{t in [lo, hi]}
+/// |C_comp(t) - S_eval(W_comp(t))|` for a [`crate::surface::surface::SurfaceKind::Cone`] along a
+/// constant-sweep end-snap ruling (e.g. a cylinder/cone seam edge at `u = u_min` or `u = u_max`),
+/// with affine 3D `C` and affine 2D `W`.
+///
+/// Whenever `W_comp(t)` stays strictly inside one of the polar circle's end-snap windows
+/// (`|σ - nat_end| < EFF_ZERO` and away from the opposite end), `ConvertToPolarParameter` snaps
+/// every `σ` on the trim to a constant angle `x` (accounting conservatively for any table-end
+/// `±360°` seam shift and angle clamping). At a fixed angle, the cone's STEP formula
+/// `E(x, v) = O + R_0 u_dir + v (t u_dir + Z)` is affine in `v`, and `v(λ)` is affine in the
+/// trim's linear parameter `λ` (with `HeightMap::rounding` and clamping overshoot enclosed as
+/// interval error). By convexity of the Euclidean norm on `[lo, hi]`, the maximum gap is
+/// rigorously bounded by the larger of the two endpoint interval norms plus `formula_rounding`,
+/// without constructing `NetSurface`, `TrimPair`, or sweeping `cone_net_residual_within`.
+pub(super) fn cone_ruling_affine_gap_from_endpoints(
+    surface: &crate::surface::surface::Surface,
+    c: AffineCurveEndpoints,
+    w: AffineCurveEndpoints,
+) -> Option<f64> {
+    use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
+    use crate::surface::surface::SurfaceKind;
+
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return None;
+    };
+    if surface.procedural_sweep().is_some()
+        || cone.rev.base.form() == BSplineSurfaceForm::Polynomial
+    {
+        return None;
+    }
+    cone.rev.base.gw_nurb()?;
+    let rev = &cone.rev;
+    let circle = rev.polar_curve()?;
+    let table = &rev.polar;
+    if !table.has_curve || table.natural_knots.is_empty() || table.angles.is_empty() {
+        return None;
+    }
+    let swap = rev.swap_uv;
+    let (sig_end, sig_eval_err, lam_end, lam_eval_err) = if swap {
+        (
+            [w.exact[0].y, w.exact[1].y],
+            w.eval_err[1],
+            [w.exact[0].x, w.exact[1].x],
+            w.eval_err[0],
+        )
+    } else {
+        (
+            [w.exact[0].x, w.exact[1].x],
+            w.eval_err[0],
+            [w.exact[0].y, w.exact[1].y],
+            w.eval_err[1],
+        )
+    };
+    // Add a conservative evaluation-rounding margin even for degree-1 B-spline trims (where
+    // `w.eval_err` is 0) so `BSplineCurve::evaluate_point` rounding cannot leave the snap window.
+    let sig_scale = sig_end[0].mag().max(sig_end[1].mag());
+    let lam_scale = lam_end[0].mag().max(lam_end[1].mag());
+    let sig_err = sig_eval_err.max(16.0 * U * (1.0 + sig_scale));
+    let lam_err = lam_eval_err.max(16.0 * U * (1.0 + lam_scale));
+    if !(sig_err.is_finite() && lam_err.is_finite()) {
+        return None;
+    }
+    let sigma_box = sig_end[0].hull(sig_end[1]) + Ivl::new(-sig_err, sig_err);
+    if !sigma_box.is_finite() {
+        return None;
+    }
+
+    // Prove that `ConvertToPolarParameter` takes a single end-snap constant over all of `sigma_box`.
+    let nat = circle.base.natural_interval();
+    let (n0, n1) = (nat.min(), nat.max());
+    let anal = circle.anal_domain;
+    let (a0, a1) = (anal.min(), anal.max());
+    if !([n0, n1, a0, a1].iter().all(|v| v.is_finite()) && n0 < n1) {
+        return None;
+    }
+    let d_start = (sigma_box - Ivl::from(n0)).mag();
+    let d_end = (sigma_box - Ivl::from(n1)).mag();
+    let far_end = (sigma_box - Ivl::from(n1)).mig();
+    let far_start = (sigma_box - Ivl::from(n0)).mig();
+    let polar_deg = if d_start < EFF_ZERO && far_end > EFF_ZERO {
+        if circle.inside_out {
+            a1
+        } else {
+            a0
+        }
+    } else if d_end < EFF_ZERO && far_start > EFF_ZERO {
+        if circle.inside_out {
+            a0
+        } else {
+            a1
+        }
+    } else {
+        return None;
+    };
+
+    // Account conservatively for table-end `±360°` seam turns (`convert_to_polar_parameter`).
+    let (&k0, &k1) = (table.natural_knots.first()?, table.natural_knots.last()?);
+    let (&g0, &g1) = (table.angles.first()?, table.angles.last()?);
+    if ![k0, k1, g0, g1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let scaled_zero = (k1 - k0) / 360.0 * EFF_ZERO_DEG;
+    let turn_win = |c: f64| scaled_zero.abs() * (1.0 + 8.0 * U) + 8.0 * U * c.abs() + 1.0e-300;
+    let turns = if circle.inside_out {
+        [(k1, g0, -360.0), (k0, g1, 360.0)]
+    } else {
+        [(k0, g1, -360.0), (k1, g0, 360.0)]
+    };
+    let mut cands = [polar_deg; 3];
+    let mut n_cand = 1_usize;
+    for (kt, ang, shift) in turns {
+        if (sigma_box - Ivl::from(kt)).mig() <= turn_win(kt)
+            && (polar_deg - ang).abs() <= EFF_ZERO_DEG * (1.0 + 1.0e-9) + 1.0e-15
+        {
+            if let Some(slot) = cands.get_mut(n_cand) {
+                *slot = polar_deg + shift;
+                n_cand += 1;
+            }
+        }
+    }
+
+    // Clamp candidate angles when out-of-bounds is disabled and hull `sin`/`cos`.
+    let oob = rev.is_out_of_bounds_enabled();
+    let u_dom = rev.anal_uv_domain.u_interval();
+    let v_dom = rev.anal_uv_domain.v_interval();
+    if !oob
+        && (u_dom.min().is_nan()
+            || u_dom.max().is_nan()
+            || u_dom.min() > u_dom.max()
+            || v_dom.min().is_nan()
+            || v_dom.max().is_nan()
+            || v_dom.min() > v_dom.max())
+    {
+        return None;
+    }
+    let mut sin_ivl: Option<Ivl> = None;
+    let mut cos_ivl: Option<Ivl> = None;
+    let mut big_deg = 0.0_f64;
+    for &raw_x in cands.get(..n_cand)? {
+        let x = if oob {
+            raw_x
+        } else {
+            raw_x.max(u_dom.min()).min(u_dom.max())
+        };
+        if !x.is_finite() {
+            return None;
+        }
+        big_deg = big_deg.max(x.abs());
+        let rad = Ivl::from(x) * pi() / Ivl::from(180.0);
+        let (s_ivl, c_ivl) = sin_cos_certified(rad);
+        if !(s_ivl.is_finite() && c_ivl.is_finite()) {
+            return None;
+        }
+        sin_ivl = Some(sin_ivl.map_or(s_ivl, |acc| acc.hull(s_ivl)));
+        cos_ivl = Some(cos_ivl.map_or(c_ivl, |acc| acc.hull(c_ivl)));
+    }
+    let (sin_ivl, cos_ivl) = (sin_ivl?, cos_ivl?);
+
+    // Enclose the linear height map `λ -> v` and any clamping overshoot.
+    let nurb_domain = rev.base.natural_uv_domain();
+    let nurb_ivl = if swap {
+        nurb_domain.u_interval()
+    } else {
+        nurb_domain.v_interval()
+    };
+    let linear = rev.is_bounded().ok()?
+        || crate::surface::cone::p1::unbounded_maps_linearly(cone.inside_out, &v_dom, &nurb_ivl);
+    let map = if linear {
+        if cone.inside_out {
+            HeightMap::Affine {
+                s0: v_dom.min(),
+                n0: nurb_ivl.max(),
+                l: -nurb_ivl.length(),
+                ls: v_dom.length(),
+            }
+        } else {
+            HeightMap::Affine {
+                s0: v_dom.min(),
+                n0: nurb_ivl.min(),
+                l: nurb_ivl.length(),
+                ls: v_dom.length(),
+            }
+        }
+    } else {
+        HeightMap::Sign(if cone.inside_out { -1.0 } else { 1.0 })
+    };
+    if let HeightMap::Affine { s0, n0, l, ls } = map {
+        if !([s0, n0, l, ls].iter().all(|v| v.is_finite()) && l != 0.0) {
+            return None;
+        }
+    }
+    let h_exact = [map.at(lam_end[0]), map.at(lam_end[1])];
+    let slope_mag = map.slope().mag();
+    if !(h_exact[0].is_finite() && h_exact[1].is_finite() && slope_mag.is_finite()) {
+        return None;
+    }
+    let h_lam_err = (Ivl::from(slope_mag) * Ivl::from(lam_err)).hi;
+    let h_pre_hull = h_exact[0].hull(h_exact[1]) + Ivl::new(-h_lam_err, h_lam_err);
+    let h_round = map.rounding(h_pre_hull);
+    let mut h_err = (Ivl::from(h_lam_err) + Ivl::from(h_round)).hi;
+    if !(h_err.is_finite() && h_err >= 0.0) {
+        return None;
+    }
+    let mut h_comp = [
+        h_exact[0] + Ivl::new(-h_err, h_err),
+        h_exact[1] + Ivl::new(-h_err, h_err),
+    ];
+    let mut v_hull = h_comp[0].hull(h_comp[1]);
+    if !oob {
+        let (v0, v1) = (v_dom.min(), v_dom.max());
+        let v_slack = 1.0e-9 * (1.0 + v0.abs().max(v1.abs()));
+        for &he in &h_exact {
+            if he.hi < v0 - v_slack || he.lo > v1 + v_slack {
+                return None;
+            }
+        }
+        let overshoot = |ivl: Ivl| -> Option<f64> {
+            let below = if ivl.lo < v0 {
+                (Ivl::from(v0) - Ivl::from(ivl.lo)).hi
+            } else {
+                0.0
+            };
+            let above = if ivl.hi > v1 {
+                (Ivl::from(ivl.hi) - Ivl::from(v1)).hi
+            } else {
+                0.0
+            };
+            let over = below.max(above);
+            (over.is_finite() && over >= 0.0).then_some(over)
+        };
+        let clamp_v = overshoot(h_comp[0])?.max(overshoot(h_comp[1])?);
+        if clamp_v > 0.0 {
+            h_err = (Ivl::from(h_err) + Ivl::from(clamp_v)).hi;
+            h_comp = [
+                h_exact[0] + Ivl::new(-h_err, h_err),
+                h_exact[1] + Ivl::new(-h_err, h_err),
+            ];
+        }
+        v_hull = Ivl::new(v_hull.lo.max(v0).min(v1), v_hull.hi.min(v1).max(v0));
+    }
+    if !(h_comp[0].is_finite() && h_comp[1].is_finite() && v_hull.is_finite()) {
+        return None;
+    }
+
+    // Frame, radius, and 2-endpoint affine difference bound (origin-subtracted first for
+    // far-from-origin precision).
+    let pos = &rev.position;
+    let (orig, x_ax, y_ax, z_ax) = (pos.origin(), pos.x_axis(), pos.y_axis(), pos.z_axis());
+    let (r0, tan_a) = (cone.base_radius, cone.tan_semi_angle());
+    if !([
+        orig.x, orig.y, orig.z, x_ax.x, x_ax.y, x_ax.z, y_ax.x, y_ax.y, y_ax.z, z_ax.x, z_ax.y,
+        z_ax.z, r0, tan_a,
+    ]
+    .iter()
+    .all(|v| v.is_finite()))
+    {
+        return None;
+    }
+    let (o, x, y, z) = (ivl3(orig), ivl3(x_ax), ivl3(y_ax), ivl3(z_ax));
+    let u_dir = [
+        cos_ivl * x[0] + sin_ivl * y[0],
+        cos_ivl * x[1] + sin_ivl * y[1],
+        cos_ivl * x[2] + sin_ivl * y[2],
+    ];
+    let r0_u = [
+        Ivl::from(r0) * u_dir[0],
+        Ivl::from(r0) * u_dir[1],
+        Ivl::from(r0) * u_dir[2],
+    ];
+    let slope_v = [
+        Ivl::from(tan_a) * u_dir[0] + z[0],
+        Ivl::from(tan_a) * u_dir[1] + z[1],
+        Ivl::from(tan_a) * u_dir[2] + z[2],
+    ];
+    let c_err = [
+        Ivl::new(-c.eval_err[0], c.eval_err[0]),
+        Ivl::new(-c.eval_err[1], c.eval_err[1]),
+        Ivl::new(-c.eval_err[2], c.eval_err[2]),
+    ];
+    let end_gap = |c_ex: V3<Ivl>, h: Ivl| -> Option<f64> {
+        let diff = V3 {
+            x: (c_ex.x - o[0]) + c_err[0] - (r0_u[0] + slope_v[0] * h),
+            y: (c_ex.y - o[1]) + c_err[1] - (r0_u[1] + slope_v[1] * h),
+            z: (c_ex.z - o[2]) + c_err[2] - (r0_u[2] + slope_v[2] * h),
+        };
+        super::norm_upper(diff)
+    };
+    let d0 = end_gap(c.exact[0], h_comp[0])?;
+    let d1 = end_gap(c.exact[1], h_comp[1])?;
+    let eval_round = formula_rounding([&o, &x, &y, &z], r0, tan_a, big_deg, v_hull.mag());
+    let total = (Ivl::from(d0.max(d1)) + Ivl::from(eval_round)).hi;
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 #[cfg(test)]
@@ -2665,5 +3104,311 @@ mod tests {
             }
         }
         assert!(checked > 0, "some cone's residual was found");
+    }
+
+    #[test]
+    fn cone_ruling_affine_fast_path_certifies_seams_and_rejects_adversarial_trims() {
+        use super::super::{analytic_affine_trim_gap_bound, trim_same_parameter_gap_bound_within};
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+        let k = Kernel::default();
+        let make_uv_bspline = |a: Point2, b: Point2, t0: f64, t1: f64| -> Curve {
+            let n = NurbCurve::new(
+                vec![
+                    CPoint::new(a.x, a.y, NOZ, NOW),
+                    CPoint::new(b.x, b.y, NOZ, NOW),
+                ],
+                1,
+                vec![t0, t0, t1, t1],
+            )
+            .unwrap();
+            Curve::from(BSplineCurve::from_nurb(n, 2, false))
+        };
+        let make_3d_line = |p0: Point3, p1: Point3| -> Curve {
+            let mut l = Line::from_points(p0, p1, 3);
+            l.make_nurb().unwrap();
+            Curve::from(l)
+        };
+
+        for origin in [Point3::ZERO, Point3::new(1.0e5, -2.0e5, 3.0e4)] {
+            for (bot, top) in [(2.0, 2.0), (2.0, 0.5)] {
+                for (a0, a1) in [(0.0, 360.0), (30.0, 190.0)] {
+                    for swap in [false, true] {
+                        for inside_out in [false, true] {
+                            let mut c = Cone::new_bounded(
+                                origin,
+                                Vec3::X,
+                                Vec3::Y,
+                                bot,
+                                top,
+                                a0,
+                                a1,
+                                12.0,
+                                swap,
+                                inside_out,
+                                true,
+                            );
+                            c.make_nurb(&k).unwrap();
+                            let dom = c.rev.base.natural_uv_domain();
+                            let s = Surface::from(c.clone());
+                            let (sig0, sig1, lam0, lam1) = if swap {
+                                (dom.min().y, dom.max().y, dom.min().x, dom.max().x)
+                            } else {
+                                (dom.min().x, dom.max().x, dom.min().y, dom.max().y)
+                            };
+                            let mk_uv = |sig: f64, lam: f64| {
+                                if swap {
+                                    Point2::new(lam, sig)
+                                } else {
+                                    Point2::new(sig, lam)
+                                }
+                            };
+                            for sig_end in [sig0, sig1] {
+                                // 1. Exact seam ruling (both full domain & sub-interval)
+                                let uv0 = mk_uv(sig_end, lam0);
+                                let uv1 = mk_uv(sig_end, lam1);
+                                let p0 = s.evaluate_point(&k, uv0).unwrap();
+                                let p1 = s.evaluate_point(&k, uv1).unwrap();
+                                let c3 = make_3d_line(p0, p1);
+                                let uv = make_uv_bspline(uv0, uv1, 0.0, 1.0);
+
+                                let bound =
+                                    analytic_affine_trim_gap_bound(&s, &c3, &uv, [0.0, 1.0], 1e-5)
+                                        .expect("exact seam ruling should certify");
+                                assert!(bound <= 1.0e-9, "seam bound too loose: {bound:e}");
+                                for m in 0..=8 {
+                                    let t = f64::from(m) / 8.0;
+                                    let cp = c3.evaluate_point(&k, t).unwrap();
+                                    let wp = uv.evaluate_point(&k, t).unwrap();
+                                    let sp = s.evaluate_point(&k, Point2::new(wp.x, wp.y)).unwrap();
+                                    let gap = (cp - sp).length();
+                                    assert!(gap <= bound, "sampled gap {gap:e} > bound {bound:e}");
+                                }
+
+                                // 2. `trim_same_parameter_gap_bound_within` certifies with 0 cone_net_residual sweeps
+                                let before = k.work_counters.cone_net_residuals();
+                                let res = trim_same_parameter_gap_bound_within(
+                                    &k,
+                                    &s,
+                                    &c3,
+                                    &uv,
+                                    [0.0, 1.0],
+                                    1.0e-7,
+                                    [1.0e-5, 1.0e-5],
+                                    Some(64),
+                                )
+                                .unwrap();
+                                assert!(res.is_some_and(|g| g <= 1.0e-5));
+                                assert_eq!(
+                                    k.work_counters.cone_net_residuals(),
+                                    before,
+                                    "cone ruling fast path should avoid cone_net_residual sweep"
+                                );
+
+                                // 3. Off-surface ruling shifted by 1e-3 must report >= 1e-3
+                                let shifted = make_3d_line(
+                                    p0 + Vec3::new(1.0e-3, 0.0, 0.0),
+                                    p1 + Vec3::new(1.0e-3, 0.0, 0.0),
+                                );
+                                let off_bound = analytic_affine_trim_gap_bound(
+                                    &s,
+                                    &shifted,
+                                    &uv,
+                                    [0.0, 1.0],
+                                    1e-5,
+                                )
+                                .expect("shifted seam ruling still gives valid upper bound");
+                                assert!(
+                                    off_bound >= 0.99e-3,
+                                    "shifted bound {off_bound:e} failed soundness"
+                                );
+                            }
+
+                            // 4. Non-seam interior ruling returns None (clean fallback)
+                            let sig_mid = 0.5 * (sig0 + sig1);
+                            let uv0 = mk_uv(sig_mid, lam0);
+                            let uv1 = mk_uv(sig_mid, lam1);
+                            let c3 = make_3d_line(
+                                s.evaluate_point(&k, uv0).unwrap(),
+                                s.evaluate_point(&k, uv1).unwrap(),
+                            );
+                            let uv_mid = make_uv_bspline(uv0, uv1, 0.0, 1.0);
+                            assert!(analytic_affine_trim_gap_bound(
+                                &s,
+                                &c3,
+                                &uv_mid,
+                                [0.0, 1.0],
+                                1e-5
+                            )
+                            .is_none());
+
+                            // 5. Diagonal trim across sweep returns None (clean fallback)
+                            let uv_diag =
+                                make_uv_bspline(mk_uv(sig0, lam0), mk_uv(sig1, lam1), 0.0, 1.0);
+                            assert!(analytic_affine_trim_gap_bound(
+                                &s,
+                                &c3,
+                                &uv_diag,
+                                [0.0, 1.0],
+                                1e-5
+                            )
+                            .is_none());
+
+                            // 6. Height genuinely outside clamping domain returns None
+                            let uv_oob = make_uv_bspline(
+                                mk_uv(sig0, lam0 - 1.0),
+                                mk_uv(sig0, lam1 + 1.0),
+                                0.0,
+                                1.0,
+                            );
+                            assert!(analytic_affine_trim_gap_bound(
+                                &s,
+                                &c3,
+                                &uv_oob,
+                                [0.0, 1.0],
+                                1e-5
+                            )
+                            .is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cone_fitted_within_and_bound_stay_consistent_on_scale_1000_tiny_radius_cylinder() {
+        use super::super::{
+            trim_image_gap_bound_within_any, trim_image_gap_within,
+            trim_same_parameter_gap_bound_within,
+        };
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+        let k = Kernel::default();
+        // Scale-1000 r=1e-4 quarter cylinder (as on crown at scale 1000, d=1e-4):
+        // `cone_net_residual_within` (~1.57e-4) exceeds tol=4e-5 and the cylinder's width
+        // (~1.41e-4), so `keep_trim_covered`'s fitted before/after checks must evaluate both
+        // the exact ruling and a slightly nudged trim under the same `TrimPair` prover while
+        // `trim_same_parameter_gap_bound_within` still certifies the ruling with zero residual
+        // sweeps.
+        let mut c = Cone::new_bounded(
+            Point3::new(57_000.0, 37_000.0, 22_000.0),
+            Vec3::X,
+            Vec3::Z,
+            1.0e-4,
+            1.0e-4,
+            0.0,
+            90.0,
+            44_000.0,
+            false,
+            false,
+            true,
+        );
+        c.make_nurb(&k).unwrap();
+        let s = Surface::from(c.clone());
+        let dom = c.rev.base.natural_uv_domain();
+        let uv0 = Point2::new(dom.min().x, dom.min().y);
+        let uv1 = Point2::new(dom.min().x, dom.max().y);
+        let p0 = s.evaluate_point(&k, uv0).unwrap();
+        let p1 = s.evaluate_point(&k, uv1).unwrap();
+        let mut l = Line::from_points(p0, p1, 3);
+        l.make_nurb().unwrap();
+        let c3 = Curve::from(l);
+        let uv = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(uv0.x, uv0.y, NOZ, NOW),
+                    CPoint::new(uv1.x, uv1.y, NOZ, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let uv_nudged = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(uv0.x + 1.0e-6, uv0.y, NOZ, NOW),
+                    CPoint::new(uv1.x, uv1.y, NOZ, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let tol = 4.0e-5;
+        let floor = 4.0e-8;
+
+        // 1. Same-parameter path keeps the zero-sweep cone-ruling fast path.
+        let before_sweeps = k.work_counters.cone_net_residuals();
+        let same_param = trim_same_parameter_gap_bound_within(
+            &k,
+            &s,
+            &c3,
+            &uv,
+            [0.0, 1.0],
+            floor,
+            [tol, tol],
+            Some(64),
+        )
+        .unwrap();
+        assert!(
+            same_param.is_some_and(|g| g <= tol),
+            "same_param={same_param:?}"
+        );
+        assert_eq!(k.work_counters.cone_net_residuals(), before_sweeps);
+
+        // 2. Fitted `within` and `bound_within_any` agree on the exact ruling and stay
+        // consistent with the nudged trim (no false `keep_trim_covered` tolerance inflation).
+        let within = trim_image_gap_within(&k, &s, &c3, &uv, [0.0, 1.0], floor, tol).unwrap();
+        let bound_exact = trim_image_gap_bound_within_any(
+            &k,
+            &s,
+            &c3,
+            &uv,
+            [0.0, 1.0],
+            floor,
+            [tol, f64::INFINITY],
+            Some(64),
+            false,
+        )
+        .unwrap();
+        let bound_nudged = trim_image_gap_bound_within_any(
+            &k,
+            &s,
+            &c3,
+            &uv_nudged,
+            [0.0, 1.0],
+            floor,
+            [tol, f64::INFINITY],
+            Some(64),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            within,
+            bound_exact.is_some_and(|b| b <= tol),
+            "within={within} bound_exact={bound_exact:?}"
+        );
+        assert!(
+            !within,
+            "before-trim must match TrimPair residual on r=1e-4 cylinder"
+        );
+        assert!(
+            bound_nudged.is_some_and(|b| b > tol),
+            "nudged trim bound={bound_nudged:?}"
+        );
     }
 }

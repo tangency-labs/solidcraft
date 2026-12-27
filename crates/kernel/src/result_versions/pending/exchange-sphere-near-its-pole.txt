@@ -1,0 +1,1 @@
+exchange: a sphere patch read from its NURBS form that starts near a pole takes its frame and its angles from its middle parallel where the first one's rounding would carry past the check's tolerance, so it is recognised and agrees with its form wherever it sits (#33478)
