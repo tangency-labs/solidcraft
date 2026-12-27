@@ -1296,6 +1296,33 @@ fn two_curved_rails_beside_one_corner_keep_their_own_points() {
     assert!(corner.iter().flatten().all(|p| matches!(*p, (0, 1.0) | (1, 0.0))), "{corner:?}");
 }
 
+/// (#36832 review) An arc rail 0.002 mm before a corner of both sections, and a connector at that
+/// corner below and 0.002 mm past it above. The rail was taken to both corners and the connector
+/// counted as going with it, though the two part on the upper section: the rail keeps its own points.
+/// It goes to the corners with a connector that is at both.
+#[test]
+fn an_arc_rail_parts_from_a_connector_that_is_beside_one_corner() {
+    let sq = square(1.0);
+    let sections = [(at(0.0), sq.segs.as_slice()), (at(1.0), sq.segs.as_slice())];
+    let (a, b) = (Vec3::new(0.998, -1.0, 0.0), Vec3::new(0.998, -1.0, 1.0));
+    // 0.1 mm off the straight line at its middle.
+    let (half, rise) = (0.5 * a.dist(b), 0.1);
+    let r = (half * half + rise * rise) / (2.0 * rise);
+    let center = a.lerp(b, 0.5) + Vec3::Y.cross(b - a) * ((r - rise) / a.dist(b));
+    let seg = crate::PathSeg::Arc { a, center, axis: Vec3::Y, angle: 2.0 * (half / r).det_asin() };
+    assert!(seg.end().dist(b) < 1e-9, "{:?}", seg.end());
+    let arc = [crate::guide_rail_points(&crate::PointPath { pieces: vec![crate::PointPiece::Spans(vec![seg])] })];
+    let met = |above: crate::LoftPoint| -> Vec<(usize, f64)> {
+        let connector = vec![crate::LoftPoint { piece: 0, fraction: 1.0 }, above];
+        let found = crate::loft_rails::rail_points(&sections, &arc, &[connector]).unwrap();
+        found.iter().flatten().map(|p| (p.piece, p.fraction)).collect()
+    };
+    let at_both = met(crate::LoftPoint { piece: 1, fraction: 0.0 });
+    assert!(at_both.iter().all(|p| matches!(*p, (0, 1.0) | (1, 0.0))), "{at_both:?}");
+    let beside = met(crate::LoftPoint { piece: 1, fraction: 0.001 });
+    assert!(beside.len() == 2 && beside.iter().all(|p| p.0 == 0 && (p.1 - 0.999).abs() < 1e-6), "{beside:?}");
+}
+
 /// (#36832 review) An arc 0.004 mm before a corner and a straight rail between the two, 0.002 mm
 /// before it. Both were taken to the corner; parted again, the arc still reached it (its polyline may
 /// be 0.006 mm off it) and the straight rail went back to its own point, so the arc came after the

@@ -953,9 +953,11 @@ pub(crate) fn rail_points(
                     .iter()
                     .enumerate()
                     .any(|(j, w)| j != i && w.get(k) == Some(&Some(v)) && !(exact && w == mine && mine.iter().all(Option::is_some)));
-                let connector = connectors.iter().any(|c| {
-                    held(k, c, within) == Some(v) && !(exact && mine.iter().enumerate().all(|(s, v)| v.is_some() && held(s, c, within) == *v))
-                });
+                // (a connector beside the vertex is not at it: it goes with the rail only where it is at
+                // the rail's vertex of every section, #36832 review)
+                let connector = connectors
+                    .iter()
+                    .any(|c| held(k, c, within) == Some(v) && !(exact && mine.iter().enumerate().all(|(s, v)| v.is_some() && held(s, c, 0.0) == *v)));
                 if rail || connector {
                     *p = point(k, a, if exact { 0.0 } else { a.reach })?;
                 }
