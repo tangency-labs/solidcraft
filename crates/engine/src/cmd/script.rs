@@ -53,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          design does not have. Also listed in omitted, having no step: identification colours, drawings, notes, design notes, model annotations, welds, \
          weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
-         named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
+         named selections, spur gear settings, collision shapes, material contact properties, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
     ),
 ];
@@ -654,7 +654,7 @@ script_fields! {
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
-        welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
+        welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials,
     ],
@@ -739,6 +739,7 @@ fn timeline_steps(
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
+        (doc.material_contacts.is_empty(), "material contact properties (material.contact)"),
         (doc.edgeless_bodies.is_empty() && doc.triangle_edge_bodies.is_empty(), "edge display of bodies (body.edge_lines, body.triangle_edges)"),
         (doc.plane_extents.is_empty(), "construction plane sizes"),
         (doc.view_frame.is_none(), "the design's Front and Top"),
