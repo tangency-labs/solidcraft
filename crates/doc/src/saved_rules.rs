@@ -15,7 +15,23 @@ use crate::{Document, Feature, FeatureKind};
 /// missing here is built as before the rule, also when new.
 type Row = (Rule, fn(&FeatureKind) -> bool);
 
-const TABLE: &[Row] = &[];
+const TABLE: &[Row] = &[(Rule::FlatToolReach, cuts_by_a_face)];
+
+/// Which features [`Rule::FlatToolReach`] may reach: those whose bodies the kernel may cut by the
+/// surface of a body's face, extended (`kernel::SplitTool::Face`). A face picked as the tool or as
+/// the end to run to, the surfaces of a Mutual Trim or of a surface fillet or chamfer, and every
+/// Extend, which is also checked against the surface it starts from.
+fn cuts_by_a_face(kind: &FeatureKind) -> bool {
+    match kind {
+        FeatureKind::SurfaceExtend { .. } | FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => true,
+        FeatureKind::SurfaceTrim { tool, with, .. } => tool.is_some() || with.is_some(),
+        FeatureKind::SplitFace { tool, .. } => tool.is_some(),
+        FeatureKind::Split { tool, tool_plane, .. } => tool.is_some() && !tool_plane,
+        FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => extent.named_picks().contains(&true),
+        FeatureKind::FrameTrim { to, .. } => to.iter().any(|t| matches!(t, crate::frame::TrimTarget::Surface { .. })),
+        _ => false,
+    }
+}
 
 /// The rules a new feature of `kind` saves.
 #[must_use]

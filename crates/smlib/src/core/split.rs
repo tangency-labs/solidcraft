@@ -23,8 +23,8 @@ pub(crate) const MAX_TOOLS: usize = 4096;
 /// NURBS net's is its knot range, rows of `nv` points, weighted as homogeneous points.
 fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     use solidcore_ops::split::Tool;
-    use solidcraft_kernel_services::result_rules::{self, Rule};
     use solidcore_record::brep::{Frame, Surface as R};
+    use solidcraft_kernel_services::result_rules::{self, Rule};
     // a revolution's frame as the record holds it: unit, square axes, the x axis along the
     // given one and the y axis turned square to it in their plane, as the kernel's
     // constructors took the given axes
