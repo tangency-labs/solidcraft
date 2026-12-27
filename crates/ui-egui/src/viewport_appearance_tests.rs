@@ -492,6 +492,46 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
 }
 
+/// Component Colors can mark the bore separately from the stock. Editing a mark or hiding
+/// it with one body colour must update the cached palette even when the geometry is unchanged.
+#[test]
+fn feature_colours_follow_the_cut_in_the_view_and_on_hover() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#335577"})).unwrap();
+    let cut = app.run("solid.cylinder", json!({"base":[10,10,-1],"radius":3,"height":12,"operation":"cut"})).unwrap()["feature"].clone();
+    app.run("select.clear", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let wall = doc::appearance::one_face_at(plate, Vec3::new(10.0, 13.0, 5.0)).unwrap();
+    let top = doc::appearance::one_face_at(plate, Vec3::new(3.0, 3.0, 10.0)).unwrap();
+    let colours = |app: &SolveApp| {
+        let scene = build_scene(app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Plate").unwrap();
+        [wall, top].map(|face| scene.palette.get(slots.face(face)).unwrap())
+    };
+    let grey = [120, 120, 120, 255];
+    app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120]})).unwrap();
+    assert_eq!(colours(&app), [grey, grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();
+    assert_eq!(colours(&app), [[200, 20, 20, 255], grey]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":[240,80,40]})).unwrap();
+    let orange = [240, 80, 40, 255];
+    assert_eq!(colours(&app), [orange, grey]);
+    app.viewport.hover = Some(super::Hit::Face { body: "Plate".into(), index: wall, point: Vec3::new(10.0, 13.0, 5.0) });
+    let highlight = super::build_highlight(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Plate").unwrap().face(wall);
+    assert!(!highlight.hover_faces.is_empty());
+    assert_eq!(highlight.palette.get(slot), Some(orange));
+    app.viewport.hover = None;
+    for (uniform, expected) in [(true, grey), (false, orange)] {
+        app.run("appearance.identification_color", json!({"body":"Plate","color":[120,120,120],"uniform":uniform})).unwrap();
+        assert_eq!(colours(&app), [expected, grey]);
+    }
+    app.run("inspect.colored_components", json!({"enabled":false})).unwrap();
+    assert_eq!(colours(&app), [[51, 85, 119, 255]; 2]);
+}
+
 #[test]
 fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1922,6 +1962,75 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
         h.frames(2);
         assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
     }
+    // Snapping to the reference line's midpoint or endpoint produces a linked snap argument (#41651),
+    // and clicking creates linked geometry in the active sketch.
+    h.app.start("sketch.line");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_snap = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert_eq!(mid_snap.1.as_deref(), Some(format!("sketch:{reference}:mid:edge").as_str()));
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    let end_snap = super::sketch_point_at(&h.app, &proj, egui::pos2(ex as f32, ey as f32)).unwrap();
+    assert!(
+        end_snap.1.as_deref().is_some_and(|arg| arg.starts_with(&format!("sketch:{reference}:p:"))),
+        "endpoint snap returns a linked sketch point ref: {end_snap:?}"
+    );
+    // Once the reference line is already projected into the active sketch, snapping to its
+    // midpoint reuses that projected line instead of dropping an unlinked midpoint.
+    h.app.run("sketch.project", json!({"refs":[{"sketch":reference,"curve":"edge"}]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":[x,y]})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_projected = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(mid_projected.1.as_deref().is_some_and(|arg| arg.starts_with("mid:")), "midpoint snap reuses the projected curve: {mid_projected:?}");
+}
+
+#[test]
+fn center_circle_on_another_sketch_endpoint_keeps_the_link() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let working = h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap()["sketch"].as_u64().unwrap();
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    h.app.start("sketch.circle.center");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    h.step(&json!({"move":[ex,ey]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":[ex,ey]})).unwrap();
+    h.frames(2);
+    let [rx, ry] = h.at(&json!({"world":[-10,-10,0]})).unwrap();
+    h.step(&json!({"click":[rx,ry]})).unwrap();
+    h.settle();
+    let sk = h.app.session.doc.sketch(working).unwrap();
+    assert!(!sk.links.is_empty(), "circle center snapped to external endpoint creates a projection link");
+    let circle_center = sk.curves.iter().find_map(|c| match c.kind {
+        solidcraft_engine::sketch::CurveKind::Circle { c, .. } => Some(c),
+        _ => None,
+    });
+    let center = circle_center.and_then(|pi| sk.points.get(pi)).expect("circle center point");
+    let linked = center.link.is_some()
+        || sk.constraints.iter().any(|c| {
+            matches!(
+                c.kind,
+                solidcraft_engine::sketch::ConstraintKind::Coincident { p, q }
+                    if (Some(p) == circle_center && sk.points[q].link.is_some())
+                        || (Some(q) == circle_center && sk.points[p].link.is_some())
+            )
+        });
+    assert!(linked, "circle center stays linked to the projected endpoint: {center:?}");
 }
 
 /// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
