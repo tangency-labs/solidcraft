@@ -963,6 +963,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   endpoint's evaluation rounding encloses the cut in the existing vertex and edge zones. This permits squeezing the cut at the
   point chosen during imprinting. The regression is
   `a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds` in the blend ops tests.
+- **A chamfer that reaches in under a post** (#39562). The chamfer executive carries the chamfer of
+  an edge on under a post or block that stands on a flat face beside it, and takes what the post
+  stands on. The application (`solidcore-ops/src/blend/round_into_wall.rs`, `under_posts` and
+  `give_back_under_posts`) plans the feet that close into loops before the chamfer, by
+  `round_into_wall::plan`, and afterwards joins on the part's own material within each foot, as deep
+  as the chamfer can reach. The chamfer stands as made where that adds nothing or fails, and where
+  the material given back would undo the chamfer of another edge.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side

@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces that runs in under a post leaves the material the post stands on (#39562)
