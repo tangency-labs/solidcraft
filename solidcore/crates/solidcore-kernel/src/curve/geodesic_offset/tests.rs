@@ -619,38 +619,41 @@ fn a_geodesic_ends_past_the_seam_however_little() {
     }
 }
 
+/// The tube `h` high from z = 0 over the ellipse of half axes `a` (x, the seam's) and `b`, a
+/// rational B-spline: the unit circle's points and knots stretched along x and y.
+fn elliptical_tube(a: f64, b: f64, h: f64) -> Surface {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let circle = crate::primitive::api_curves::create_arc(Vec3::ZERO, 1.0, 0.0, 360.0).unwrap();
+    let (knots, counts) = circle.knots(None).unwrap();
+    let knots: Vec<f64> = knots
+        .iter()
+        .zip(&counts)
+        .flat_map(|(x, m)| (0..*m).map(|_| *x))
+        .collect();
+    let points = circle.control_points().unwrap();
+    let net: Vec<Vec<CPoint>> = points
+        .iter()
+        .map(|p| {
+            [0.0, h]
+                .map(|z| CPoint::new(p.x * a, p.y * b, z * p.w, p.w))
+                .to_vec()
+        })
+        .collect();
+    let (n, m) = (net.len() - 1, knots.len() - 1);
+    let up = [0.0, 0.0, 1.0, 1.0];
+    Surface::from(BSplineSurface::from_data(n, 1, 2, 1, m, 3, &net, &knots, &up).unwrap())
+}
+
 /// The same on tubes over an ellipse, where the box's tolerance (1e-4 of the parameter) is a length
 /// that grows with the tube: half axes 12 (the seam's) and 8, the end 0.001 past the seam, and 1200
 /// and 800, 0.1 past. The end lies on the ellipse as far past the seam as the length says (the arc
 /// there is its own height to a hundred-millionth of it).
 #[test]
 fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
-    use crate::nurbs::b_spline_surface::BSplineSurface;
-    use crate::nurbs::math::CPoint;
     let k = Kernel::default();
     for (a, b, past) in [(12.0, 8.0, 1e-3), (12.0, 8.0, 5e-5), (1200.0, 800.0, 0.1)] {
-        // the circle's points and knots, stretched along x and y
-        let circle = crate::primitive::api_curves::create_arc(Vec3::ZERO, 1.0, 0.0, 360.0).unwrap();
-        let (knots, counts) = circle.knots(None).unwrap();
-        let knots: Vec<f64> = knots
-            .iter()
-            .zip(&counts)
-            .flat_map(|(x, m)| (0..*m).map(|_| *x))
-            .collect();
-        let net: Vec<Vec<CPoint>> = circle
-            .control_points()
-            .unwrap()
-            .iter()
-            .map(|p| {
-                [0.0, b]
-                    .map(|z| CPoint::new(p.x * a, p.y * b, z * p.w, p.w))
-                    .to_vec()
-            })
-            .collect();
-        let (n, m) = (net.len() - 1, knots.len() - 1);
-        let up = [0.0, 0.0, 1.0, 1.0];
-        let s = BSplineSurface::from_data(n, 1, 2, 1, m, 3, &net, &knots, &up).unwrap();
-        let s = Surface::from(s);
+        let s = elliptical_tube(a, b, b);
         let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
         // from 20 degrees before the seam: the length to it by Simpson's rule on 2000 parts
         let h = f64::to_radians(20.0) / 2000.0;
@@ -682,28 +685,35 @@ fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
 }
 
 /// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
-/// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long. The
+/// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long.
+/// Straight along the circle it meets no side and runs all it is asked, 3 radii. The same wall as a
+/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius: there the
 /// shortest steps over the whole length, a fiftieth of a radius, are too long to settle the part it
-/// runs on the largest wall; over twice that part they do. Straight along the circle it meets no
-/// side and runs all it is asked, 3 radii.
+/// runs (two step counts end 5e-7 apart); over twice that part they do.
 #[test]
 fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     use crate::geom::axis2_placement::Axis2Placement;
     let k = Kernel::default();
-    for r in [0.1, 10.0, 1000.0] {
+    let cone = |r: f64| {
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false);
+        Surface::from(cone.unwrap())
+    };
+    let up = (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt());
+    let down = (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt());
+    let round = (0.5, 0.0, 3.0, 3.0);
+    let spline = elliptical_tube(1000.0, 1000.0, 1000.0);
+    for (r, s, ways) in [
+        (0.1, cone(0.1), &[up, down, round][..]),
+        (10.0, cone(10.0), &[up, down, round][..]),
+        (1000.0, cone(1000.0), &[up, down, round][..]),
+        (1000.0, spline, &[up, down][..]),
+    ] {
         // (a start is dropped on the surface to a billionth of its size)
         let near = 2e-7_f64.max(1e-9 * r);
-        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
-        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
-            .unwrap();
-        let s = Surface::from(cone);
         let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
         let at = |th: f64, z: f64| Vec3::new(r * det::cos(th), r * det::sin(th), z * r);
-        for (z, up, asked, runs) in [
-            (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt()),
-            (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt()),
-            (0.5, 0.0, 3.0, 3.0),
-        ] {
+        for &(z, up, asked, runs) in ways {
             let from = 0.3;
             let along = Vec3::new(-det::sin(from), det::cos(from), up);
             let g = geodesic_from(&k, &s, &dom, at(from, z), along, asked * r, 1e-7)

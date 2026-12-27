@@ -11393,9 +11393,9 @@ mod tests {
     /// knots). That edge extended 20 Natural: every point of the new face lies within 20 of the
     /// old face, so the box grows by at most 20 each way past the old one's (y to 140, z within
     /// -7.1 - 20 and 10.5 + 20); measured at the side's middle only (before #32916) it ran to
-    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent is the
-    /// stated limit (part of #32916): the geodesics across the continuation's seam with the
-    /// surface do not converge, so it keeps the middle extension and says so.
+    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent does the
+    /// same: until a geodesic's steps were cut where the continuation meets the surface they did
+    /// not converge there, and it kept the middle extension and said so.
     #[test]
     fn extend_a_lofted_edge_the_distance_all_along_it() {
         let mut s = Session::default();
@@ -11414,21 +11414,18 @@ mod tests {
         let loft: Vec<_> = (0..4).map(|k| json!({"sketch": format!("S{k}"), "curves": ["s1"]})).collect();
         run(&mut s, "surface.loft", json!({"sections": loft, "name": "Loft", "body_name": "Sheet"}));
         let old = bbox(&s, "Sheet");
-        let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": "natural"}));
-        assert!(reply["warning"].is_null(), "natural: {reply}");
-        let id = s.doc.features.last().unwrap().id;
-        assert!(s.model.result(id).unwrap().warning.is_none(), "natural");
-        let bb = bbox(&s, "Sheet");
         // within the modelling tolerance a new edge may sit off its surface by
         let tol = 1e-3;
-        assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + tol, "natural: {bb:?}");
-        assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "natural: {bb:?} from {old:?}");
-        run(&mut s, "edit.undo", json!({}));
-        let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": "tangent"}));
-        let said = reply["warning"].as_str().unwrap_or_default();
-        assert!(said.contains("at its middle only"), "tangent: {reply}");
-        assert!(bbox(&s, "Sheet").max.y > 135.0, "tangent");
-        run(&mut s, "edit.undo", json!({}));
+        for mode in ["natural", "tangent"] {
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": mode}));
+            assert!(reply["warning"].is_null(), "{mode}: {reply}");
+            let id = s.doc.features.last().unwrap().id;
+            assert!(s.model.result(id).unwrap().warning.is_none(), "{mode}");
+            let bb = bbox(&s, "Sheet");
+            assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + tol, "{mode}: {bb:?}");
+            assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "{mode}: {bb:?} from {old:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
     }
 
     /// #30989: a trimmed edge of a curved sheet extends up to a target too. The half cylinder
@@ -11768,7 +11765,7 @@ mod tests {
                 let (p, q) = (at(10.0, from), at(10.0, to));
                 let on = |t: f64| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
                 let chord = ("sketch.line", json!({"points": [on(-0.5), on(1.5)], "closed": false}));
-                drawn_sheet(&mut s, "Cut", json!("XY"), &[chord], "surface.extrude", json!({"distance": 20}));
+                drawn_sheet(&mut s, "Cut", json!("XY"), &[chord], "surface.extrude", json!({"curves": ["l1"], "distance": 20}));
                 let (keep, other) = (at(10.0, (from + to) / 2.0), on(-0.4));
                 run(
                     &mut s,
