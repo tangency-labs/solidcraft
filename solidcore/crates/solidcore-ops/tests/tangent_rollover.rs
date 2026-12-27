@@ -32,9 +32,10 @@ use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
-    blend_with, edge_rides_left, make_box, make_cone, make_cylinder, make_wedge, session,
-    BlendOptions, Body, BooleanOp, CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
+    blend_with, edge_rides_left, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp,
+    CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
 };
+use solidcore_ops::{make_cone, make_wedge};
 use solidcore_record::brep::Surface as RecordSurface;
 
 const LENGTH: f64 = 10.0;
