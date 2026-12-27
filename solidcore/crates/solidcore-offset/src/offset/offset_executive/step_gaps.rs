@@ -1290,9 +1290,10 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // Only by the rules of a shell's second try: without them the chord on this face is
-        // taken.
-        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+        // Only by the rules of a shell's second try and (#41630) at a corner whose ends the
+        // trim chose, beside a round face: elsewhere the chord on this face is taken.
+        let settled = original_vertex.is_some_and(|v| self.settled_corners.contains(&v));
+        let section = if pinched || (straight && !settled && !kernel.touching_wall_rules()) {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -1642,6 +1643,22 @@ impl OffsetExecutive {
             } else {
                 tol
             };
+        // At a corner whose ends the trim chose (#41630), a face in the plane of `f` itself (a flat
+        // bottom split in two there) holds whatever `f` does: it says nothing about the segment,
+        // which may run along a round wall.
+        let of_f = if chord.is_some() && self.settled_corners.contains(&v0) {
+            Some(ext.is_planar(kernel, tol)?).filter(|found| found.is_planar)
+        } else {
+            None
+        };
+        let own_plane = |origin: Point3, normal: Vec3| {
+            of_f.as_ref().is_some_and(|own| {
+                own.normal
+                    .parallel_sense(normal, crate::geom::tol::ANG_TOL_DEG)
+                    .0
+                    && (own.point - origin).dot(normal).abs() <= tol
+            })
+        };
         for g in bp1::faces(b, None)? {
             if g == f {
                 continue;
@@ -1669,7 +1686,7 @@ impl OffsetExecutive {
             // and no section is sought. Any other plane is passed over.
             if chord.is_some() {
                 let off = |p: Point3| (p - origin).dot(normal).abs();
-                if off(from) > tol || off(to) > tol {
+                if off(from) > tol || off(to) > tol || own_plane(origin, normal) {
                     continue;
                 }
                 return Ok(None);
@@ -4617,7 +4634,7 @@ impl OffsetExecutive {
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Option<CornerSplit>> {
-        if pinches_an_outline(original, v0)? {
+        if self.settled_corners.contains(&v0) || pinches_an_outline(original, v0)? {
             return Ok(None);
         }
         let mut edges = crate::topology::vertex::edges(original, v0, None)?;

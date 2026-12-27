@@ -413,6 +413,12 @@ pub struct OffsetExecutive {
     /// Not upstream (#24625): the source uses whose mated offset had for its end at the
     /// vertex only the vertex's drop (no neighbour's offset bounds it there), with the vertex.
     pub(super) dropped_ends: BTreeSet<(EdgeuseId, VertexId)>,
+    /// Not upstream (#41630): the original's corners of two walls on a tangent edge whose
+    /// edges' ends the trim chose (`end_beside_kept_tangent_edge`): `curved_corner_split`
+    /// can't tell there which face the new corner lies over, two of its faces being tangent.
+    pub(super) settled_corners: BTreeSet<VertexId>,
+    /// Not upstream (#41630): whether the trim chooses them ([`Self::set_settles_corners`]).
+    settles_corners: bool,
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
@@ -653,6 +659,8 @@ impl OffsetExecutive {
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
+            settled_corners: BTreeSet::new(),
+            settles_corners: false,
             open_lens_vertices: BTreeSet::new(),
             creases_at: BTreeMap::new(),
             open_lens_rings: Vec::new(),
@@ -1385,6 +1393,22 @@ impl OffsetExecutive {
     /// tangent (`OffsetGeometryCreation::end_on_kept_tangent_edge`).
     pub(crate) fn set_exact_blunt_ends(&mut self) {
         self.exact_blunt_ends = true;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#41630): a local operation ends the edges at a corner
+    /// of two walls on a tangent edge by the side the new corner comes to lie on
+    /// (`OffsetGeometryCreation::end_beside_kept_tangent_edge`).
+    pub(crate) fn set_settles_corners(&mut self) {
+        self.settles_corners = true;
+    }
+
+    pub(super) fn settles_corners(&self) -> bool {
+        self.settles_corners
+    }
+
+    /// Whether [`Self::set_settles_corners`] gave an edge an end.
+    pub(crate) fn settled_a_corner(&self) -> bool {
+        !self.settled_corners.is_empty()
     }
 
     pub(super) fn exact_blunt_ends(&self) -> bool {

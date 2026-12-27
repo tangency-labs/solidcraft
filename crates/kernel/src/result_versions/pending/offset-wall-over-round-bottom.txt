@@ -1,0 +1,1 @@
+offset: a wall moved over a bottom that turns from flat to round follows both parts of it, without a sliver (#41630)

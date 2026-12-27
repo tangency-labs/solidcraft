@@ -1880,6 +1880,42 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     rounded_seam_joined: bool,
 ) -> Result<bool> {
+    // (not upstream, tangency-labs/solidcraft#41630) the corner of two walls on a tangent edge is
+    // settled by the side it comes to lie on first; refused so, the operation is tried as it was
+    // before, and its result or refusal is the one given.
+    let settled_a_corner = Cell::new(false);
+    let mut tried = |surfaces, settles_corners| {
+        let corners = Corners {
+            settles_corners,
+            settled_a_corner: &settled_a_corner,
+        };
+        local_operation_with(
+            k,
+            b,
+            faces,
+            surfaces,
+            &mut *notifications,
+            rounded_seam_joined,
+            corners,
+        )
+    };
+    let before = surfaces.clone();
+    match tried(surfaces, true) {
+        Err(e) if settled_a_corner.get() && !e.is_unported_or_cancelled() => tried(before, false),
+        done => done,
+    }
+}
+
+/// [`local_operation_for_thread`], the corners of two walls on a tangent edge taken by `corners`.
+fn local_operation_with(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    rounded_seam_joined: bool,
+    corners: Corners<'_>,
+) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1914,6 +1950,7 @@ pub(crate) fn local_operation_for_thread(
         attempt: Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
         closed_a_recess: &closed_a_recess,
+        corners,
     };
     let before = surfaces.clone();
     let last = surfaces.clone();
@@ -2036,6 +2073,17 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
+    corners: Corners<'a>,
+}
+
+/// How a run takes the corners of two walls on a tangent edge between two faces that stay.
+#[derive(Debug, Clone, Copy)]
+struct Corners<'a> {
+    /// Whether their edges end by the side the new corner comes to lie on
+    /// ([`OffsetExecutive::set_settles_corners`]).
+    settles_corners: bool,
+    /// Set by a run that ended an edge so.
+    settled_a_corner: &'a Cell<bool>,
 }
 
 /// What one run of a local operation came to.
@@ -2466,6 +2514,9 @@ fn local_operation_on(
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
     executive.set_extend_convex_edges(true);
+    if how.corners.settles_corners {
+        executive.set_settles_corners();
+    }
     executive.set_close_recesses(how.attempt != Attempt::RecessesLeftOpen);
 
     // (not upstream) `b`'s own attributes go to the offset under the original
@@ -2490,6 +2541,9 @@ fn local_operation_on(
         .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
+    }
+    if executive.settled_a_corner() {
+        how.corners.settled_a_corner.set(true);
     }
     if matches!(how.attempt, Attempt::BluntEndsExact(_) | Attempt::AsGiven) {
         how.closed_a_recess.set(executive.closed_a_recess());
