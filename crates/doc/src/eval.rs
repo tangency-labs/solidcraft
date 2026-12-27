@@ -21790,7 +21790,8 @@ fn blend_raw(
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
             // No cavity opens into it, as in [`fillet_fitted`].
-            let (b, tapers) = kernel::with_voids_kept(|| kernel::fillet_tapered(&mb.body, edges, r))?;
+            let (b, tapers, removed) = kernel::with_voids_kept(|| kernel::fillet_tapered_removing(&mb.body, edges, r))?;
+            gone = removed;
             if let Some(note) = tapered_note(&tapers) {
                 append_warning(warning, note);
             }

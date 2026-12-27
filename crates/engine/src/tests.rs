@@ -17406,6 +17406,53 @@ fn a_design_saved_before_format_14_with_fewer_body_names_opens_and_names_every_b
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #42550: a stepped ring, 22 high with a top 4 wide, turned 200 degrees, on a plate with a wall
+/// before which the plate's top narrows from 10 to 3. A 4.1 round on the ring's top inner edge takes
+/// the ring's whole top off, and the edge at its end with it. Taper says so as Exact does, where
+/// nothing tapers and where the plate's front edge does, beside the note of the taper; the part is
+/// the same as without the end edge picked. Without the larger round the end edge has its own, and
+/// nothing is said of it.
+#[test]
+fn a_tapered_fillet_names_the_edge_its_larger_round_removes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [18, 0], [18, -6], [9, -14], [8, -22], [4, -22]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "A", "axis": "Z", "operation": "new", "angle": "200 deg", "body_name": "S"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 10, "corner": [-40, -35, -10], "operation": "join", "targets": ["S"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.line", json!({"points": [[-40, -25], [40, -32], [40, -15], [-40, -15]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 8, "operation": "join", "targets": ["S"]}));
+    let mut round = |edges: &[[f64; 3]], fit: &str| {
+        let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4.1, "fit": fit}));
+        let v = volume(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        (out["warning"].as_str().unwrap_or_default().to_string(), v)
+    };
+    let (top, end, front) = ([-0.695, 3.939, 22.0], [6.0, 0.0, 22.0], [0.0, -35.0, 0.0]);
+    let gone = "the edge at (6, 0, 22) was removed by the larger round, so it is not rounded";
+    let tapers = |n: usize| format!("the radius tapers to the room on 1 of {n} edges, down to 2.7 mm");
+
+    let exact = round(&[top, end], "exact");
+    assert_eq!(exact.0, gone);
+    let tapered = round(&[top, end], "taper");
+    assert_eq!(tapered.0, gone, "nothing tapers");
+    assert!(rel(tapered.1, exact.1) < 1e-9, "{} vs {}", tapered.1, exact.1);
+    assert_eq!(round(&[top], "taper").0, "");
+
+    let (said, without) = round(&[front, top], "taper");
+    assert_eq!(said, tapers(2));
+    let (said, v) = round(&[front, top, end], "taper");
+    assert_eq!(said, format!("{}; {gone}", tapers(3)));
+    assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");
+
+    let (_, without) = round(&[front], "taper");
+    let (said, v) = round(&[front, end], "taper");
+    assert_eq!(said, tapers(2), "the end edge has its own round");
+    assert!(v < without - 1.0, "{v}, without the end edge {without}");
+}
+
 /// R21 on the bottom front edge of a 50 x 50 x 20 block overflows the 20 mm front face (its circle
 /// about (y, z) = (21, 21) reaches the top only at y = 21 - sqrt(440)) and goes first; the front
 /// left upright, picked with it, lies wholly in what it removes (every (0, 0, z) is outside that
