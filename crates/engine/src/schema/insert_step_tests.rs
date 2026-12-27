@@ -550,3 +550,94 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
 }
+
+/// #40824: a solid that a STEP file gives by how it is made is in `not_used` beside a body that came
+/// in, and a file with nothing else is refused with what it has.
+#[test]
+fn a_solid_given_by_how_it_is_made_is_named_or_refused_with_its_kind() {
+    let dir = folder("made-solids");
+    let block = std::fs::read_to_string(block_file(&dir)).unwrap();
+    let (head, tail) = block.rsplit_once("ENDSEC;").unwrap();
+    let tree = "#9001=BLOCK('',$,10.,20.,5.);\n#9002=RIGHT_CIRCULAR_CYLINDER('',$,5.,2.);\n\
+                #9003=BOOLEAN_RESULT('',.DIFFERENCE.,#9001,#9002);\n#9004=CSG_SOLID('Csg',#9003);\n";
+    let file = |name: &str, text: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().to_string()
+    };
+    let beside = file("beside.step", format!("{head}{tree}ENDSEC;{tail}"));
+    let (header, _) = block.split_once("DATA;").unwrap();
+    let only = file("only.step", format!("{header}DATA;\n{tree}ENDSEC;\nEND-ISO-10303-21;\n"));
+
+    let read = Session::default().execute("file.insert_step", &json!({"path": beside})).unwrap();
+    matches(&read);
+    assert_eq!(read["bodies"].as_array().map(Vec::len), Some(1), "{read}");
+    let expected = json!([{"kind": "constructed_solid", "name": "solids given by how they are made", "count": 1, "records": ["BOOLEAN_RESULT"]}]);
+    assert_eq!((&read["not_used"], &read["warnings"]), (&expected, &json!([])), "{read}");
+    for command in ["file.insert_step", "doc.open"] {
+        let error = Session::default().execute(command, &json!({"path": only})).unwrap_err().to_string();
+        assert!(error.contains("no bodies (the file has 1 solid given as a Boolean tree, which SolidCraft can't read yet)"), "{error}");
+    }
+}
+
+/// #39233: `not_used` says by kind what else a STEP file holds that the import did not use, the
+/// same from `file.insert_step`, split to files too, and `doc.open`, also when the import is
+/// reused; it is left out for a file of parts alone, and is no warning.
+#[test]
+fn not_used_names_the_kinds_the_import_left_and_is_absent_for_a_plain_part() {
+    let dir = folder("not-used");
+    let block = block_file(&dir);
+    let mechanism = dir.join("mechanism.step");
+    let text = std::fs::read_to_string(&block).unwrap();
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    // A hinge, two holes placed and records nobody knows, beside the block.
+    let more = "#9001=KINEMATIC_LINK('base',#1);\n#9002=KINEMATIC_LINK('lid',#1);\n#9003=KINEMATIC_JOINT('hinge',#9001,#9002);\n\
+                #9010=BASIC_ROUND_HOLE('6','',$,$,$,$);\n#9011=BASIC_ROUND_HOLE_OCCURRENCE('6','',#1,.T.,#9010);\n\
+                #9012=BASIC_ROUND_HOLE_OCCURRENCE('6','',#1,.T.,#9010);\n\
+                #9020=VENDOR_A();\n#9021=VENDOR_B();\n#9022=VENDOR_C();\n#9023=VENDOR_D();\n#9024=VENDOR_D();\n";
+    std::fs::write(&mechanism, format!("{head}{more}ENDSEC;{tail}")).unwrap();
+    let mechanism = mechanism.to_string_lossy().to_string();
+    let expected = json!([
+        {"kind": "joint", "name": "joints", "count": 1, "records": ["KINEMATIC_JOINT"]},
+        {"kind": "hole_feature", "name": "hole features", "count": 2, "records": ["BASIC_ROUND_HOLE_OCCURRENCE"]},
+        {"kind": "other", "name": "other records", "count": 5, "records": ["VENDOR_D", "VENDOR_A", "VENDOR_B"], "more_records": 1},
+    ]);
+
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let plain = s.execute("file.insert_step", &json!({"path": block})).unwrap();
+    matches(&plain);
+    assert!(plain.get("not_used").is_none(), "{plain}");
+    let read = s.execute("file.insert_step", &json!({"path": mechanism})).unwrap();
+    matches(&read);
+    assert_eq!(read["not_used"], expected, "{read}");
+    assert_eq!(read["warnings"], plain["warnings"], "it is no warning");
+    let one = s.execute("file.insert_step", &json!({"path": mechanism, "body_index": 0})).unwrap();
+    assert!(one.get("not_used").is_none(), "one body was asked for: {one}");
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let split = json!({"path": mechanism, "split_to_files": true, "split_folder": parts.to_string_lossy()});
+    let split = s.execute("file.insert_step", &split).unwrap();
+    matches(&split);
+    assert_eq!(split["not_used"], expected, "{split}");
+    for _ in 0..2 {
+        let opened = Session::default().execute("doc.open", &json!({"path": mechanism})).unwrap();
+        assert_eq!(opened["not_used"], expected, "{opened}");
+    }
+}
+
+/// The files a split writes hold no PMI, so `split_to_files` lists it as not used also when
+/// `pmi: true` asked for it: it isn't lost without a word (#40678).
+#[test]
+fn a_split_lists_the_pmi_it_was_asked_for() {
+    let dir = folder("split-pmi");
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let mut s = Session::default();
+    for pmi in [false, true] {
+        let split = json!({"path": sample, "pmi": pmi, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+        let reply = s.execute("file.insert_step", &split).unwrap();
+        matches(&reply);
+        let listed: Vec<_> = reply["not_used"].as_array().unwrap().iter().map(|n| (&n["kind"], &n["count"])).collect();
+        assert_eq!((listed, reply.get("pmi")), (vec![(&json!("pmi"), &json!(6))], None), "{reply}");
+        assert!(!s.doc.annotations.has_pmi());
+    }
+}

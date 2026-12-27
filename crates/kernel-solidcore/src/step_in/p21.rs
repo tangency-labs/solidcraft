@@ -1,6 +1,6 @@
 //! The Part 21 parser is `solidcore-record`'s (re-exported by `solidcore-step`); this reads with the kernel's progress watch.
 
-pub use solidcore_step::p21::{Entity, Exchange, Param};
+pub use solidcore_step::p21::{Entity, Exchange, Param, listed_names};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

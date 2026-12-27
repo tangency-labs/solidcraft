@@ -1,0 +1,42 @@
+{
+  "en": {
+    "import_not_used.analysis_volume": "volumes for analysis ({count})",
+    "import_not_used.constructed_solid": "solids given by how they are made ({count})",
+    "import_not_used.unsupported_surface": "surfaces of unsupported kinds ({count})"
+  },
+  "ar": {
+    "import_not_used.analysis_volume": "أحجام للتحليل ({count})",
+    "import_not_used.constructed_solid": "مجسمات صلبة موصوفة بطريقة إنشائها ({count})",
+    "import_not_used.unsupported_surface": "أسطح من أنواع غير مدعومة ({count})"
+  },
+  "de": {
+    "import_not_used.analysis_volume": "Volumen für Berechnungen ({count})",
+    "import_not_used.constructed_solid": "durch ihre Entstehung beschriebene Volumenkörper ({count})",
+    "import_not_used.unsupported_surface": "Flächen nicht unterstützter Art ({count})"
+  },
+  "he": {
+    "import_not_used.analysis_volume": "נפחים לניתוח ({count})",
+    "import_not_used.constructed_solid": "מוצקים המתוארים לפי אופן יצירתם ({count})",
+    "import_not_used.unsupported_surface": "משטחים מסוגים שאינם נתמכים ({count})"
+  },
+  "ja": {
+    "import_not_used.analysis_volume": "解析用ボリューム ({count})",
+    "import_not_used.constructed_solid": "作成方法で記述されたソリッド ({count})",
+    "import_not_used.unsupported_surface": "未対応の種類のサーフェス ({count})"
+  },
+  "ko": {
+    "import_not_used.analysis_volume": "해석용 볼륨({count})",
+    "import_not_used.constructed_solid": "생성 방법으로 기술된 솔리드({count})",
+    "import_not_used.unsupported_surface": "지원되지 않는 종류의 곡면({count})"
+  },
+  "vi": {
+    "import_not_used.analysis_volume": "thể tích dùng cho phân tích ({count})",
+    "import_not_used.constructed_solid": "khối đặc được mô tả bằng cách tạo ra chúng ({count})",
+    "import_not_used.unsupported_surface": "bề mặt thuộc loại không được hỗ trợ ({count})"
+  },
+  "zh": {
+    "import_not_used.analysis_volume": "分析用体积（{count}）",
+    "import_not_used.constructed_solid": "以构造方式描述的实体（{count}）",
+    "import_not_used.unsupported_surface": "不支持类型的曲面（{count}）"
+  }
+}
