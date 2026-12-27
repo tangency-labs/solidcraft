@@ -56,6 +56,9 @@ pub const STEP: &str = "surface::mid_joint::step_side";
 /// [`without_slits`]'s name in its refusals.
 pub const SLITS: &str = "surface::mid_joint::without_slits";
 
+/// Why a line beside a polygon's plane is refused.
+const OUTSIDE: &str = "the line is not in the polygon's plane";
+
 /// The most corners a polygon may have.
 pub const MAX_CORNERS: usize = 100_000;
 
@@ -139,7 +142,7 @@ fn crossing(
     if (on_first - on_second).length() > kernel.tolerances.zone_tol_3d {
         return Err(SolidError::InvalidInput {
             operation: MOVE,
-            reason: "the line is not in the polygon's plane",
+            reason: OUTSIDE,
         });
     }
     Ok(Some(on_first))
@@ -332,7 +335,8 @@ pub enum EdgeMove {
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, a
 /// corner or line that is not finite, an edge index past the corners, a line's direction of zero
 /// length, or a line that is not in the polygon's plane (it does not meet a neighbouring edge
-/// within the zone tolerance).
+/// within the zone tolerance). [`SolidError::Cancelled`] when the kernel's cancel token is set
+/// before or while the moved outline is searched for sides that cross.
 pub fn move_edge_onto_line(
     kernel: &Kernel,
     polygon: &[Point3],
@@ -430,12 +434,8 @@ pub fn move_edge_onto_line(
     // not beside them. The polygon's plane holds the target and the side before the moved one,
     // which are not parallel (they crossed): their cross is not zero, however short.
     let normal = unit(first.1.cross(along))?;
-    if let Some(side) = crossed(
-        &moved,
-        &[kp, k, k1],
-        (new_a, along, normal.cross(along)),
-        zone,
-    ) {
+    let frame = (new_a, along, normal.cross(along));
+    if let Some(side) = crossed(kernel, MOVE, &moved, &[kp, k, k1], frame)? {
         return Ok(EdgeMove::Crosses { side });
     }
     Ok(EdgeMove::Moved(moved))
@@ -468,15 +468,20 @@ pub struct Stepped {
 
 /// `polygon` with parts of side `edge` (from its corner `edge` to the next) moved onto other
 /// lines, each as its [`Contact`] says, in order along the side; the rest of the side stays where
-/// it is. `None` when that makes no outline: no contact, a side of no length, a line the side is
-/// not parallel to within the angular tolerance or already lies on, a step that crosses the side
-/// past its ends or not at all, contacts out of order, or an outline folded over or crossing
-/// itself.
+/// it is. `None` when that makes no outline: no contact, a side of no length, corners all on the
+/// side's line, a line the side is not parallel to within the angular tolerance, a part both of
+/// whose ends its line leaves where they are (within the zone tolerance of the side's line), a
+/// step that crosses the side past its ends or not at all, contacts out of order, or an outline
+/// folded over or crossing itself. Where a line's stored point lies along it makes no difference.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners (the new
 /// ones counted), a corner or line that is not finite, a line's direction of zero length, an edge
-/// past the corners, or a line that is not in the polygon's plane.
+/// past the corners, or a line that is not in the polygon's plane: one that leaves its direction
+/// by more than the angular tolerance, or on which a new corner would lie farther than the zone
+/// tolerance from it. The plane is the one through the side and the corner farthest from the
+/// side's line. [`SolidError::Cancelled`] when the kernel's cancel token is set before or while
+/// the stepped outline is searched for sides that cross.
 pub fn step_side(
     kernel: &Kernel,
     polygon: &[Point3],
@@ -524,14 +529,30 @@ pub fn step_side(
     let k1 = next(edge, n);
     let (a, b) = (corner(edge)?, corner(k1)?);
     let (p, q) = (corner(before(edge, n))?, corner(next(k1, n))?);
-    let (Some(u), Some(first)) = (longer(b - a), contacts.first()) else {
+    let Some(u) = longer(b - a).filter(|_| !contacts.is_empty()) else {
         return Ok(None);
     };
-    // Across the side in the polygon's plane, toward the first line.
-    let off = line_of(&first.line)?.0 - a;
-    let Some(across) = longer(off - (u * off.dot(u))) else {
+    // Across the side in the polygon's plane, toward the corner farthest from the side's line: read
+    // from the polygon alone, so that no contact line can set the plane it is held against.
+    let off = |at: Point3| {
+        let r = at - a;
+        r - (u * r.dot(u))
+    };
+    let farthest = polygon
+        .iter()
+        .map(|c| off(*c))
+        .max_by(|c, d| c.length().total_cmp(&d.length()));
+    let Some(across) = farthest.and_then(longer) else {
         return Ok(None);
     };
+    let normal = u.cross(across);
+    for contact in contacts {
+        for line in std::iter::once(&contact.line).chain(contact.ends.iter().flatten()) {
+            if line_of(line)?.1.dot(normal).abs() > sine {
+                return Err(bad(OUTSIDE));
+            }
+        }
+    }
     let along = |at: Point3| (at - a).dot(u);
     // Where the side's own corners go, and the new corners between them: where each is cut on the
     // side, and where it then stands.
@@ -550,7 +571,12 @@ pub fn step_side(
         let step = |line: &Line3| -> Result<Option<(Point3, Point3)>> {
             let line = line_of(line)?;
             let on = crossing(kernel, (a, u), line)?;
-            Ok(on.zip(crossing(kernel, line, target)?))
+            let to = crossing(kernel, line, target)?;
+            // The two lines cross, but the target can run beside the plane where they do.
+            if to.is_some_and(|to| (to - a).dot(normal).abs() > zone) {
+                return Err(bad(OUTSIDE));
+            }
+            Ok(on.zip(to))
         };
         // Where a corner of the side slides to along the side beside it, not past that side's
         // other corner `far`.
@@ -597,6 +623,9 @@ pub fn step_side(
         if (end - start).dot(u) <= zone {
             return Ok(None);
         }
+        if [start, end].iter().all(|to| off(*to).length() <= zone) {
+            return Ok(None);
+        }
     }
     if !ended && along(b) <= reached + zone {
         return Ok(None);
@@ -618,7 +647,7 @@ pub fn step_side(
     })
     .chain((edge..=edge + cuts.len() + 1).map(|i| if i >= m { i - m } else { i }))
     .collect();
-    if crossed(&corners, &changed, (a, u, across), zone).is_some() {
+    if crossed(kernel, STEP, &corners, &changed, (a, u, across))?.is_some() {
         return Ok(None);
     }
     Ok(Some(Stepped {
@@ -741,12 +770,20 @@ pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<P
 /// crosses, other than the sides beside it. Only a proper crossing counts: each side's ends lie
 /// more than `zone` either side of the other's line, so a side touching another, or one with no
 /// length (closed up by a move), crosses nothing.
+///
+/// Every side changed is held against every side of the outline, up to [`MAX_CORNERS`] of each, so
+/// the kernel's cancel token is polled before each side changed.
+///
+/// # Errors
+/// [`SolidError::Cancelled`], for `operation`, when the token is set.
 fn crossed(
+    kernel: &Kernel,
+    operation: &'static str,
     polygon: &[Point3],
     changed: &[usize],
     (origin, u, w): (Point3, Vec3, Vec3),
-    zone: f64,
-) -> Option<usize> {
+) -> Result<Option<usize>> {
+    let zone = kernel.tolerances.zone_tol_3d;
     let n = polygon.len();
     let flat = |i: usize| {
         polygon.get(i).map(|p| {
@@ -769,6 +806,7 @@ fn crossed(
         (p > zone && q < -zone) || (p < -zone && q > zone)
     };
     for c in changed.iter().copied() {
+        kernel.check_cancelled(operation)?;
         let Some(mine) = side(c) else { continue };
         for j in 0..n {
             if j == c || j == before(c, n) || j == next(c, n) {
@@ -776,11 +814,11 @@ fn crossed(
             }
             let Some(other) = side(j) else { continue };
             if apart(mine, other) && apart(other, mine) {
-                return Some(j);
+                return Ok(Some(j));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
@@ -2510,6 +2548,122 @@ mod tests {
             ends: inside,
         };
         assert!(step_side(&k, &plate(), 0, &[nowhere]).is_err());
+    }
+
+    #[test]
+    fn a_contact_beside_the_polygons_plane_is_refused() {
+        // The plate lies in z = 0. Steps straight up from (5, 0, 0) and (35, 0, 0) meet a line
+        // along the bottom side 2 above it, at (5, 0, 2) and (35, 0, 2): every crossing is there,
+        // but the outline would leave its plane.
+        let k = kernel();
+        let line = |point: Point3, direction: Vec3| Line3 { point, direction };
+        let step = |target: Line3, dir: Vec3| {
+            let ends = [
+                Some(line(v(5.0, 0.0, 0.0), dir)),
+                Some(line(v(35.0, 0.0, 0.0), dir)),
+            ];
+            step_side(&k, &plate(), 0, &[Contact { line: target, ends }])
+        };
+        let along = v(1.0, 0.0, 0.0);
+        let refused = |r: Result<Option<Stepped>>| matches!(r, Err(SolidError::InvalidInput { reason, .. }) if reason == OUTSIDE);
+        let up = v(0.0, 0.0, 1.0);
+        assert!(refused(step(line(v(0.0, 0.0, 2.0), along), up)));
+        // Steps that lean out by 1 in 256 (0.22 degrees, within the angular tolerance of 0.5) meet
+        // a line at y = -2 that is 2 / 256 = 0.0078 above the plane, past the zone tolerance.
+        let lean = v(0.0, -256.0, 1.0);
+        let above = line(v(0.0, -2.0, 2.0 / 256.0), along);
+        assert!(refused(step(above, lean)));
+        // In the plane the same steps are made: 800 + 30 * 2.
+        let s = step(level(-2.0), v(0.0, -1.0, 0.0)).unwrap().unwrap();
+        assert!((area(&s.corners) - 860.0).abs() < 1e-9, "{s:?}");
+        // A contact after one that makes no outline is held against the plane too.
+        let off = Contact {
+            line: level(0.0),
+            ends: [None, Some(upright(10.0))],
+        };
+        let beside = Contact {
+            line: level(-2.0),
+            ends: [Some(line(v(20.0, 0.0, 0.0), up)), None],
+        };
+        assert!(refused(step_side(&k, &plate(), 0, &[off, beside])));
+    }
+
+    #[test]
+    fn a_step_does_not_depend_on_where_its_lines_point_lies() {
+        // The bottom side stepped over x 8..32 onto y = -x / 256 (0.22 degrees off it, within the
+        // angular tolerance): corners at (8, -1/32) and (32, -1/8), so the plate grows by
+        // 24 * (1/32 + 1/8) / 2 = 1.875. The line's stored point may be the side's own corner,
+        // (0, 0), or any other on it.
+        let k = kernel();
+        let stepped = |x: f64| {
+            let contact = Contact {
+                line: Line3 {
+                    point: v(x, -x / 256.0, 0.0),
+                    direction: v(256.0, -1.0, 0.0),
+                },
+                ends: [Some(upright(8.0)), Some(upright(32.0))],
+            };
+            step_side(&k, &plate(), 0, &[contact]).unwrap()
+        };
+        let want = [
+            [0.0, 0.0],
+            [8.0, 0.0],
+            [8.0, -0.03125],
+            [32.0, -0.125],
+            [32.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 20.0],
+            [0.0, 20.0],
+        ];
+        for x in [0.0, 16.0, -512.0] {
+            let s = stepped(x).unwrap_or_else(|| panic!("not stepped from x = {x}"));
+            assert!(close(&s.corners, &want), "{x}: {s:?}");
+            assert!((area(&s.corners) - 801.875).abs() < 1e-9, "{x}: {s:?}");
+        }
+        // A line that leaves the part where it is steps nothing, whichever contact it is of.
+        let part = |y: f64, from: f64, to: f64| Contact {
+            line: level(y),
+            ends: [Some(upright(from)), Some(upright(to))],
+        };
+        let both = |first: f64, second: f64| {
+            let contacts = [part(first, 5.0, 10.0), part(second, 20.0, 30.0)];
+            step_side(&k, &plate(), 0, &contacts).unwrap()
+        };
+        assert_eq!(both(0.0, -2.0), None);
+        assert_eq!(both(-2.0, 0.0), None);
+        // 800 + 5 * 2 + 10 * 2.
+        let s = both(-2.0, -2.0).unwrap();
+        assert!((area(&s.corners) - 830.0).abs() < 1e-9, "{s:?}");
+        // Corners all on the side's line span no plane to step in.
+        let flat = [v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(20.0, 0.0, 0.0)];
+        let one = [part(-2.0, 5.0, 10.0)];
+        assert_eq!(step_side(&k, &flat, 0, &one).unwrap(), None);
+    }
+
+    #[test]
+    fn the_search_for_crossed_sides_stops_when_cancelled() {
+        // The token is polled before each side changed. A move changes three. A step over x 5..35
+        // changes the side before (1), the bottom in five pieces (5) and the side after (1): seven.
+        let polled = |n: u64| {
+            let mut k = kernel();
+            k.set_cancel_token(CancelToken::after_polls(n));
+            k
+        };
+        let step = |n: u64| {
+            let ends = [Some(upright(5.0)), Some(upright(35.0))];
+            let line = level(-2.0);
+            step_side(&polled(n), &plate(), 0, &[Contact { line, ends }])
+        };
+        let shift = |n: u64| move_edge_onto_line(&polled(n), &plate(), 0, &level(-2.0));
+        for n in [1, 7] {
+            assert!(matches!(step(n), Err(SolidError::Cancelled { .. })), "{n}");
+        }
+        for n in [1, 3] {
+            assert!(matches!(shift(n), Err(SolidError::Cancelled { .. })), "{n}");
+        }
+        let s = step(8).unwrap().unwrap();
+        assert!((area(&s.corners) - 860.0).abs() < 1e-9, "{s:?}");
+        assert!((area(&moved(shift(4).unwrap())) - 880.0).abs() < 1e-9);
     }
 
     #[test]
