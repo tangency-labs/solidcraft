@@ -80,7 +80,7 @@ fn along_edges(body: &Body, curve: &scx_curve::Curve, iv: [f64; 2]) -> Result<bo
     let near = body.size() * 1e-9 + 1e-9;
     for f in [0.25, 0.5, 0.75] {
         let p = curve.point(iv[0] + (iv[1] - iv[0]) * f);
-        match body.closest_to_point(&[], &edges, [p.x, p.y, p.z])? {
+        match body.closest_to_point(&[], &edges, p.to_array())? {
             Some(at) if at.distance <= near => {}
             _ => return Ok(false),
         }

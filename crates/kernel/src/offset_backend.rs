@@ -626,8 +626,7 @@ pub(crate) fn offset_faces_warned(b: &Body, chosen: &[usize], distance: f64) -> 
 /// ended on the round at a boss's foot and stayed where it was, cut by the moved face: scx takes the
 /// face past that corner without a word, where the corner goes along (decision 197, until scx PF10346).
 fn corner_left_behind(b: &Body, chosen: &[usize], moved: &Body) -> Result<()> {
-    use crate::surface_kind::{FaceSurface, face_edge_indices, face_surface};
-    use solidcraft_geom::Vec3Geom as _;
+    use crate::surface_kind::{FaceSurface, face_edge_indices, face_surface, same_surface};
     let topology = b.topology();
     // The faces across `face`'s edges, and whether each edge is a smooth join.
     let beside = |face: usize| -> Result<Vec<(usize, bool)>> {
@@ -635,16 +634,9 @@ fn corner_left_behind(b: &Body, chosen: &[usize], moved: &Body) -> Result<()> {
         let smooth = crate::blend::smooth_joins(b, &edges)?;
         Ok(edges.iter().zip(smooth).flat_map(|(&e, s)| topology.edge_faces(e).into_iter().filter(move |&g| g != face).map(move |g| (g, s))).collect())
     };
-    let stands = |round: &FaceSurface| {
-        let FaceSurface::Cylinder { origin, axis, radius } = *round else { return false };
-        (0..moved.face_count()).any(|f| match face_surface(moved, f) {
-            Some(FaceSurface::Cylinder { origin: o, axis: a, radius: r }) => {
-                let off = o - origin;
-                let along = axis.vec() * off.dot(axis.vec());
-                (r - radius).abs() <= 1e-9 && a.vec().dot(axis.vec()).abs() >= 1.0 - 1e-12 && (off - along).length() <= 1e-9
-            }
-            _ => false,
-        })
+    let stands = |round: &FaceSurface| -> Result<bool> {
+        let (region, _) = b.conservative_bounds()?;
+        Ok((0..moved.face_count()).any(|f| face_surface(moved, f).is_some_and(|s| same_surface(&s, round, 1e-9, &region))))
     };
     for &face in chosen {
         if !matches!(face_surface(b, face), Some(FaceSurface::Plane { .. })) {
@@ -657,7 +649,7 @@ fn corner_left_behind(b: &Body, chosen: &[usize], moved: &Body) -> Result<()> {
                 let curved = !matches!(face_surface(b, foot), Some(FaceSurface::Plane { .. }));
                 on_foot |= !smooth && curved && beside(foot)?.iter().any(|&(g, smooth)| smooth && g != corner);
             }
-            if on_foot && stands(&round) {
+            if on_foot && stands(&round)? {
                 return Err(KernelError::Failed(
                     "offset faces: the rounded corner beside the moved face ends on the round at the foot of a boss, and can't follow the face there \
                      yet; offset the face before that round is made"

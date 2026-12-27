@@ -1751,7 +1751,7 @@ fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
 /// chamfer, from radius R - 2 to R and sqrt 2 long per mm of that, its area is
 /// sqrt 2 ((2R - 2) pi - 2 (2 + (1 / (R - 2) - 1 / R) / 6)).
 ///
-/// Test change (r46, behaviour decision 144): main cuts the piece in two at the chamfer's seam, and
+/// In main (behaviour decision 144) the chamfer's seam cuts the piece in two, and
 /// its part from the slot to the seam was 133.052 mm² for R = 20. Here a seam cuts no face, so the piece
 /// picked is the whole of it: 163.170 mm² for R = 20 and 180.942 for R = 22.
 fn chamfer_piece(radius: f64) -> f64 {
@@ -1763,6 +1763,9 @@ fn chamfer_piece(radius: f64) -> f64 {
 /// height 12 mm (`H`), its upper rim chamfered 2 mm and cut by a slot 2 mm wide, and `K`, an Offset of
 /// 0 mm of one piece of the chamfer, 133.052 mm². A disc of radius 22 mm and height 11 mm has its top at
 /// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
+///
+/// Test change (r46, behaviour decision 144): main's piece ends at the chamfer's seam; here it is the
+/// whole piece beside the slot, of the area derived at [`chamfer_piece`].
 #[test]
 fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
     let (picked, larger) = (chamfer_piece(20.0), chamfer_piece(22.0));
@@ -1778,6 +1781,9 @@ fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() 
 
 /// The same disc and copy, made larger before it was saved by an older build with no bodies. The top
 /// is at the picked point then, and the copy is still the chamfer's piece.
+///
+/// Test change (r46, behaviour decision 144): main's piece ends at the chamfer's seam; here it is the
+/// whole piece beside the slot, of the area derived at [`chamfer_piece`].
 #[test]
 fn a_chamfers_piece_keeps_its_name_where_the_top_came_to_its_point_before_the_save() {
     let mut s = crate::session();
