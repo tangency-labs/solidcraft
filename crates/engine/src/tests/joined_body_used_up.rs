@@ -68,9 +68,11 @@ fn stays(s: &mut Session, want: [f64; 6], what: &str) {
     let edits = [
         ("timeline.compute_all", json!({})),
         ("timeline.compute_all", json!({})),
+        ("timeline.compute_all", json!({})),
         ("parameters.add", json!({"name": "zz", "expression": "5 mm"})),
         ("solid.box", json!({"length": 5, "width": 5, "height": "zz", "corner": [0, 300, 0], "body_name": "Other", "operation": "new"})),
         ("parameters.change", json!({"name": "zz", "expression": "6 mm"})),
+        ("timeline.compute_all", json!({})),
         ("parameters.change", json!({"name": "zz", "expression": "7 mm"})),
     ];
     for (command, params) in &edits {
@@ -86,6 +88,8 @@ fn stays(s: &mut Session, want: [f64; 6], what: &str) {
     for z in ["8 mm", "9 mm"] {
         run(&mut opened, "parameters.change", json!({"name": "zz", "expression": z}));
         assert_eq!(extent(&opened, "Frame"), want, "{what}, opened and {z}");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        assert_eq!(extent(&opened, "Frame"), want, "{what}, opened, {z} and computed");
     }
 }
 
@@ -150,15 +154,79 @@ fn a_part_kept_by_the_combine_keeps_its_joint() {
     stays(&mut s, FRAME_AND_ARM, "kept");
 }
 
-/// The part the other one stands on is used up: the joint says so, and the part on it stays where it is.
+/// The part the other one stands on is used up. Grounded, as the first part of a design is, it stands where the
+/// Combine took it from: the part on it stays joined to the result, and follows its height.
 #[test]
-fn a_part_stays_when_the_one_it_stands_on_is_used_up() {
+fn a_part_follows_a_grounded_one_that_is_used_up() {
     let mut s = arm_on_base([0, 0, 0], [60, 60, 10]);
     combine(&mut s, "Base", "join", false);
-    assert_eq!((extent(&s, "Arm"), joint_errors(&mut s).len()), (ARM, 1));
-    run(&mut s, "timeline.edit", json!({"feature": "Base box", "set": {"height": "15 mm"}}));
-    run(&mut s, "timeline.compute_all", json!({}));
-    assert_eq!((extent(&s, "Arm"), joint_errors(&mut s).len()), (ARM, 1));
+    let follows = |s: &mut Session, bottom: f64, what: &str| {
+        assert_eq!((extent(s, "Arm")[2], joint_errors(s)), (bottom, Vec::new()), "{what}");
+    };
+    follows(&mut s, 10.0, "combined");
+    for height in [15.0, 12.0] {
+        run(&mut s, "timeline.edit", json!({"feature": "Base box", "set": {"height": height}}));
+        for what in ["the edit", "Compute All", "Compute All again", "Compute All a third time"] {
+            if what != "the edit" {
+                run(&mut s, "timeline.compute_all", json!({}));
+            }
+            follows(&mut s, height, &format!("{height} mm high, after {what}"));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grounded.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    follows(&mut opened, 12.0, "opened");
+    run(&mut opened, "timeline.edit", json!({"feature": "Base box", "set": {"height": 9}}));
+    follows(&mut opened, 9.0, "opened and edited");
+}
+
+/// A part a joint can move loses its face when it is used up, and the one on it stays. Grounding it, and letting it
+/// go again, is seen at once.
+#[test]
+fn a_part_stays_when_a_loose_one_it_stands_on_is_used_up() {
+    let mut s = arm_on_base([0, 0, 0], [60, 60, 10]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": false}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Arm:1", "grounded": true}));
+    combine(&mut s, "Base", "join", false);
+    let base = |s: &Session| s.doc.occurrences.iter().find(|o| o.name == "Base:1").unwrap().transform;
+    let stood = base(&s);
+    assert_eq!(joint_errors(&mut s).len(), 1);
+    for (grounded, errors) in [(true, 0), (false, 1), (true, 0)] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": grounded}));
+        assert_eq!((joint_errors(&mut s).len(), extent(&s, "Arm"), base(&s)), (errors, ARM, stood), "grounded: {grounded}");
+    }
+}
+
+/// A part that was drawn where the joint holds it. The result has only a piece of its face, with another centre:
+/// found there, the part went back and forth by less and less, 5 mm at first.
+#[test]
+fn a_part_drawn_in_its_place_stays_there() {
+    let mut s = Session::default();
+    let part = |name| ("component.create", json!({"name": name, "activate": true}));
+    let root = || ("component.activate", json!({"component": 0}));
+    let steps = [
+        // Overlaps the arm: only part of its bottom face is left in the result, with another centre.
+        block("Frame", [15, 90, 5], [60, 60, 10]),
+        part("Base"),
+        block("Base", [0, 100, 0], [30, 30, 10]),
+        root(),
+        part("Arm"),
+        block("Arm", [5, 105, 10], [20, 20, 10]),
+        root(),
+        (
+            "joint.create",
+            json!({"type": "rigid", "a": {"occurrence": "Arm:1", "face": [15, 115, 10]}, "b": {"occurrence": "Base:1", "face": [15, 115, 10]}}),
+        ),
+    ];
+    for (command, params) in steps {
+        run(&mut s, command, params);
+    }
+    assert_eq!(extent(&s, "Arm"), ARM);
+    combine(&mut s, "Arm", "join", false);
+    stays(&mut s, [5.0, 90.0, 5.0, 75.0, 150.0, 20.0], "drawn in its place");
 }
 
 /// A body given to another component is still the joint's, however it got there: the part on it follows its
