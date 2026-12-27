@@ -25881,6 +25881,58 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let corner = [4.6 - 0.5 * side, -5.0, 8.5 - 0.5 * side];
         cut(b, leaning(corner, [side, 19.0, side], [4.6, 8.5], 45.0))
     };
+    // a pocket with a round rib, and a hole with a ridge that ends in line with the pocket's far side:
+    // at the old plane the rib shows one side of the hole only
+    let ridged = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 2.5], [13.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.3, 14.0, 1.0], 0.5, h - 1.0).unwrap());
+        let side = 2.5 * 2f64.sqrt();
+        let corner = [15.0 - 0.5 * side, -5.0, 8.1 - 0.5 * side];
+        cut(b, leaning(corner, [side, 19.0, side], [15.0, 8.1], 45.0))
+    };
+    // the hole narrower from between the pocket's near side and a rib, or a post, on
+    let bored = |h: f64, rib: Body, end: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = cut(join(b, rib), y_cylinder([15.0, 9.5], 1.0, 9.0));
+        cut(b, y_cylinder([15.0, 9.5], 0.8, end))
+    };
+    let bored_rib = |h: f64| {
+        let rib = make_box([14.5, 13.0, 1.0], [1.0, 2.0, h - 1.0]).unwrap();
+        bored(h, rib, 14.0)
+    };
+    let bored_post = |h: f64| {
+        let post = make_cylinder([15.0, 10.5, 1.0], 0.5, h - 1.0).unwrap();
+        bored(h, post, 25.0)
+    };
+    // the tip of a drill over a thin pin in the pocket
+    let drilled = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 9.65, 1.0], 0.25, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 8.5], 3.0, 9.3));
+        let tip = crate::make_cone([0.0; 3], 3.0, 0.0, 1.8).unwrap();
+        let swing = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -0.5 * PI).unwrap();
+        tip.transform(&swing).unwrap();
+        tip.transform(&crate::affine::translation([15.0, 9.3, 8.5]).unwrap())
+            .unwrap();
+        cut(b, tip)
+    };
+    // the hole that ends in a post, and away from it a notch with a slope whose plane goes over the
+    // post, or a hole through the block's side that is in line with it
+    let sloped = |h: f64| {
+        let notch = leaning([-60.0, 16.0, 10.0], [180.0, 3.0, 60.0], [4.0, 10.0], -11.3);
+        cut(ended(h), notch)
+    };
+    let crossed = |h: f64| cut(ended(h), x_cylinder(-5.0, 13.0, 9.5, 2.0, 8.0));
+    // a pin in a pocket, and a blind hole in the block's side that ends before the pocket
+    let pinned = |h: f64| {
+        let b = make_box([0.0; 3], [30.0, 20.0, h]).unwrap();
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [18.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 10.0, 1.0], 1.0, h - 1.0).unwrap());
+        cut(b, x_cylinder(-5.0, 9.7, 10.25, 0.7, 9.7))
+    };
     // the edge between the hole and the wall below it rounded
     let rounded = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -25913,7 +25965,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 29] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 36] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -25957,6 +26009,38 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         ("a hole ends in a post", &ended, &[2.4, 3.0], false),
         ("a hole ends in a post, under it", &ended, &[0.5, 1.2], true),
         ("a pocket's side taken, flush", &edged, &[1.5, 2.5], false),
+        ("a stepped hole over a rib", &bored_rib, &[0.8, 1.0], false),
+        (
+            "a stepped hole over a post",
+            &bored_post,
+            &[0.8, 1.0],
+            false,
+        ),
+        ("a drill's tip over a pin", &drilled, &[2.8, 4.0], false),
+        (
+            "a hole ends in a post, a slope beside",
+            &sloped,
+            &[2.4, 3.0],
+            false,
+        ),
+        (
+            "a hole ends in a post, a hole across",
+            &crossed,
+            &[2.4, 3.0],
+            false,
+        ),
+        (
+            "a pin, a blind hole across",
+            &pinned,
+            &[0.5, 1.0, 2.0],
+            true,
+        ),
+        (
+            "a hole's ridge over a rib",
+            &ridged,
+            &[0.7, 1.0, 3.0],
+            false,
+        ),
         (
             "tilted, a short way",
             &|h| tilted(h, 31.5, 5.7),

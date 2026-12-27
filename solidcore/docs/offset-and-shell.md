@@ -1136,8 +1136,11 @@ number of holes, pockets and corners a plate may have would be bounded. Outward 
 where a hole, or a post that leans over it, has taken a wall at the old plane, all of it or a part,
 that would stand again further out, or the whole wall that a floor beside it ended at, unless the
 hole or the post still covers that wall's place at the new height. A hole goes on past a pocket, to
-the walls behind it. Without an event the local operation builds it. The local operation is not tried after the Booleans, nor they after it: a
-move the chosen one cannot build is refused, with the Booleans' own error where they fail, else
+the walls behind it, also where a step of another radius or only its pointed end is left there. The
+move is refused too where two leaning sides of a hole meet past the old plane and a rib shows only
+one of them there. Without an event the local operation builds it. The local operation is not tried
+after the Booleans, nor they after it: a move the chosen one cannot build is refused, with the
+Booleans' own error where they fail, else
 naming the distance at which the surface beside it ends where that is the event
 (`OffsetRefusal::PastSide`). (Inside the Booleans, the body's own part is tried before the cells of
 the layer; and a whole cylinder wall moved as a ring, #27064, still gives way to the local operation
