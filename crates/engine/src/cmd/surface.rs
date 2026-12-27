@@ -73,13 +73,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown; never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them (in an edit: the sheet the saved ones are on); never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr | {sizes}, …] (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it; a list gives each point of `edges` its own distance, in its order (points on one edge are one pick of it, and take one distance): edges at one distance are extended together, as by one distance, and each distance's edges after the one before (refused at different distances: two edges whose faces are joined beside them, which are extended together, and in an Angle extension (mode law) two edges meeting at a corner); {sizes}: a distance that varies along its edge, a size at each of the edge's two ends, `at` within a thousandth of the sheet's size of the end, changing evenly between them, on a flat sheet of one face with straight edges, natural, neighbours on (elsewhere, and a size at more than two places: not supported yet); with one edge picked it can be given without the list); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr | {sizes}, …] (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it; a list gives each point of `edges` its own distance, in its order (points on one edge are one pick of it, and take one distance): edges at one distance are extended together, as by one distance, and each distance's edges after the one before (refused at different distances: two edges whose faces are joined beside them, which are extended together, and in an Angle extension (mode law) two edges meeting at a corner); {sizes}: a distance that varies along its edge, a size at each of the edge's two ends, `at` within a thousandth of the sheet's size of the end (in world coordinates, or with `frame: component` where the sheet is modelled, as a saved feature has them), changing evenly between them, on a flat sheet of one face with straight edges, natural, neighbours on (elsewhere, and a size at more than two places: not supported yet); with one edge picked it can be given without the list); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -1739,7 +1739,9 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let (thickness, varying) = thicken_thickness(s, p, cmd)?;
     let (varying, places_on) = match varying {
         Some(places) => {
-            let (places, on) = keep_places_on_first_sheet(s, places, given.first(), &bodies, &body_features);
+            let modelled = p.get("thickness").is_some_and(crate::schema::sizes::in_component);
+            let (places, on) =
+                keep_places_on_first_sheet(s, places, modelled, given.first(), &bodies, &body_features).map_err(|why| bad(cmd, why))?;
             (Some(places), on)
         }
         None => (None, None),
@@ -1799,23 +1801,27 @@ pub(super) fn sheet_now<'a>(state: &'a solidcraft_doc::ModelState, sheet: &str) 
     state.body(sheet).or_else(|| state.bodies.iter().find(|b| b.split_from.as_deref() == Some(sheet)))
 }
 
-/// The places of a varying thickness, given where the sheets are shown, in the own frame of the first
-/// sheet, so that they go with it when its part moves (#34045); and the name of that sheet where
+/// The places of a varying thickness, given where the sheets are shown or (`modelled`) in the own
+/// frame of a sheet, in that of the first sheet, so that they go with it when its part moves
+/// (#34045); and the name of that sheet where
 /// `bodies` gives none ([`solidcraft_doc::sheet_of_places`]). They are all on that one, also with
 /// more sheets: in the frames of two, the distance between two places would mean nothing. `given` is
 /// the first sheet as the command names it, `bodies` the sheets by their own names, and
 /// `body_features` make more of them.
 ///
-/// An edit that gives the places as the feature has them saved leaves them as they are while their
-/// sheet is the first one; else they go from where they are shown on it. With that sheet gone they are
-/// given again, where the sheets are shown: `timeline.redefine` refuses an edit that leaves them.
+/// Places given as modelled are, in an edit of a varying thickness, on the sheet that has them saved:
+/// they stay as they are while that is the first one, else go from where they are shown on it, and with
+/// that sheet gone they are nowhere (`Err`). Otherwise they are on the first sheet. Which of the two
+/// a point is given in is said, not told by its numbers: where the part has moved, a place given anew
+/// can have those of a saved one.
 fn keep_places_on_first_sheet(
     s: &Session,
     mut places: solidcraft_doc::SizePlaces,
+    modelled: bool,
     given: Option<&String>,
     bodies: &[String],
     body_features: &[solidcraft_doc::FeatureId],
-) -> (solidcraft_doc::SizePlaces, Option<BodyName>) {
+) -> std::result::Result<(solidcraft_doc::SizePlaces, Option<BodyName>), String> {
     let state = s.model.state();
     let placed_doc = s.placed_document();
     let shown = placed_doc.body_frames_with_source(&state);
@@ -1834,24 +1840,23 @@ fn keep_places_on_first_sheet(
         Some(placed.map_or_else(as_built, |(.., m)| *m))
     };
     let sheets = super::features::resolved_body_names(s, bodies, body_features);
-    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id))
-        && let FeatureKind::Thicken { varying: Some(saved), .. } = &old.kind
-        && let Some(on) = solidcraft_doc::sheet_of_places(&old.kind)
-        && places.points() == saved.points()
-        && let Some(from) = frame(on)
-    {
+    let first = bodies.first().or_else(|| sheets.first());
+    let named = |sheet: &String| bodies.is_empty().then(|| BodyName::from(sheet));
+    if modelled {
+        let saved_on = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|old| solidcraft_doc::sheet_of_places(&old.kind));
+        let Some(on) = saved_on else { return Ok((places, first.and_then(named))) };
         // Features give their sheets anew each time: the places' own is kept while it is one of them.
         let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet), |first| on == first);
         if stays {
-            return (places, bodies.is_empty().then(|| on.clone()));
+            return Ok((places, bodies.is_empty().then(|| on.clone())));
         }
-        places.move_by(&from);
+        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(on))?);
     }
-    let Some(first) = bodies.first().or_else(|| sheets.first()) else { return (places, None) };
+    let Some(first) = first else { return Ok((places, None)) };
     if let Some(into) = frame(first).and_then(|frame| solidcraft_doc::mat_inverse(&frame)) {
         places.move_by(&into);
     }
-    (places, bodies.is_empty().then(|| BodyName::from(first)))
+    Ok((places, named(first)))
 }
 
 /// Surface Thicken's `thickness` (#34045): one length, or one that varies between two places
@@ -11998,6 +12003,28 @@ mod tests {
         }
     }
 
+    /// `surface-extend-each-name-taken-0.74.0.sc`: four 20 × 20 mm sheets, each with its edges x = 20 and
+    /// z = 20 extended by 1 mm and by b, 21 · (20 + b), and boxes with a 5 × 5 mm section. The 0.74.0 release
+    /// CLI, which reads only the first distance, added `Taker`, 30 mm long, and gave it the free name d6,
+    /// which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (630 mm²) under another name; `Own`, 3 mm, is as it was (483).
+    /// - `Direct`, `d6 / 2`, and `Through`, a parameter that is `d6 / 2`, were 5 mm (525) and would be 15
+    ///   (735). They are dropped, with a warning each: both edges move by 1 mm as in that release, 441.
+    /// - `Box`, `d6 + 5 mm` long, was 15 mm and is 35 there and here (875 mm³), and a warning says so.
+    #[test]
+    fn distances_per_edge_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-extend-each-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [("Named", 630.0, false), ("Direct", 441.0, true), ("Through", 441.0, true), ("Own", 483.0, false)] {
+            assert!((area(&s, name) - want).abs() < 1e-6, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d6`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 875.0).abs() < 1e-6, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d6`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        assert_eq!(saved_feature(&s, "Taker")["param_names"][0], "d6");
+        assert_eq!(saved_feature(&s, "Own")["param_names"], json!(["d11", "d12"]));
+    }
+
     /// The model saved with distances of the edges' own, or one that varies, says so, also in its
     /// format, which an older build (one that moves every edge by the first) then doesn't read: it
     /// would keep these sheets as bodies of its own. Without the mark it is such a build's, and is
@@ -14931,16 +14958,17 @@ mod tests {
         };
         let reach = 100.0 + 65.0 / 6.0;
         let want = (100.0 + reach) / 2.0 * 65.0;
-        for active in ["root", "Part"] {
+        for (active, frame) in [("root", "world"), ("Part", "world"), ("root", "component"), ("Part", "component")] {
             let (mut s, f) = quarter_turned_part(plate, active);
-            let place = |y: f64, size: i64| json!({"at": shown_at(&f, [100.0, y, 0.0]), "size": size});
-            let distance = json!([{"sizes": [place(0.0, 0), place(60.0, 10)]}, 5]);
+            let at = |y: f64| if frame == "world" { json!(shown_at(&f, [100.0, y, 0.0])) } else { json!([100.0, y, 0.0]) };
+            let place = |y: f64, size: i64| json!({"at": at(y), "size": size});
+            let distance = json!([{"sizes": [place(0.0, 0), place(60.0, 10)], "frame": frame}, 5]);
             let edges = json!([shown_at(&f, [100.0, 30.0, 0.0]), shown_at(&f, [50.0, 60.0, 0.0])]);
             run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": distance}));
             let (got, b) = own_area_and_box(&s, "Sheet");
-            assert!((got - want).abs() < want * 1e-9 && (b.max.x - reach).abs() < 1e-9, "{active} active: {got} {b:?}");
+            assert!((got - want).abs() < want * 1e-9 && (b.max.x - reach).abs() < 1e-9, "{active} active, {frame}: {got} {b:?}");
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-            assert!((own_area_and_box(&cold, "Sheet").0 - want).abs() < want * 1e-9, "{active} active: reopened");
+            assert!((own_area_and_box(&cold, "Sheet").0 - want).abs() < want * 1e-9, "{active} active, {frame}: reopened");
         }
     }
 
@@ -16482,8 +16510,9 @@ mod tests {
     /// the sheet is shown: 1 at x = 7 rising to 3 at x = 27 is t = 1 + x/10 where the sheet is
     /// drawn (0…20), so 800 (read as drawn, it would be 1 at x = 7: t = 0.3 + x/10 and 520). A
     /// redefine that gives the start back keeps the saved points as they are (800), as does one
-    /// that gives them as saved (in either form; to 5 at the saved x = 20, 1200), and another's
-    /// points are read where the sheet is shown too: to 5 at x = 27, 1200.
+    /// that gives them as saved and says so (`frame`; in either form; to 5 at the saved x = 20, 1200), and
+    /// another's points are read where the sheet is shown too: to 5 at x = 27, 1200. So are points with
+    /// the saved ones' numbers: 1 at x = 0, 7 mm before the sheet, to 3 at x = 20 is t = 1.7 + x/10, 1080.
     #[test]
     fn a_varying_thickness_in_a_moved_part_is_read_where_the_sheet_is_shown() {
         let mut s = Session::default();
@@ -16497,16 +16526,25 @@ mod tests {
         run(&mut s, "surface.thicken", p);
         let check = |s: &Session, want: f64, what: &str| {
             let FeatureKind::Thicken { varying: Some(places), .. } = &s.doc.find_feature("Thicken").unwrap().kind else { panic!("{what}: varies") };
-            assert_eq!(places.points(), [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)], "{what}");
+            let first = if want == 1080.0 { -7.0 } else { 0.0 };
+            assert_eq!(places.points(), [first, first + 20.0].map(|x| cad_values::Vec3::new(x, 0.0, 0.0)), "{what}");
             assert!((volume(s, "Wedge") - want).abs() < 1e-6, "{what}: {}", volume(s, "Wedge"));
         };
         check(&s, 800.0, "made");
         let object = |x: f64, size: i64| json!({"sizes": [{"at": {"x": x, "y": 0, "z": 0}, "size": 1}, {"at": {"x": x + 20.0, "y": 0, "z": 0}, "size": size}]});
+        let framed = |mut thickness: Value, frame: Value| {
+            thickness["frame"] = frame;
+            thickness
+        };
         for (thickness, want, what) in [
             (json!(1), 800.0, "its first size given back"),
-            (along_x(0.0, 1.0, 20.0, 3.0), 800.0, "given back as saved"),
+            (framed(along_x(0.0, 1.0, 20.0, 3.0), json!("component")), 800.0, "given back as saved"),
+            (along_x(0.0, 1.0, 20.0, 3.0), 1080.0, "given anew with the saved points' numbers"),
+            (json!(1), 1080.0, "those kept in turn"),
+            (framed(along_x(0.0, 1.0, 20.0, 3.0), json!("world")), 1080.0, "in the world, and said so"),
+            (framed(along_x(7.0, 1.0, 27.0, 3.0), Value::Null), 800.0, "no frame said"),
             (along_x(7.0, 1.0, 27.0, 5.0), 1200.0, "given where the sheet is shown"),
-            (object(0.0, 5), 1200.0, "saved points as objects"),
+            (framed(object(0.0, 5), json!("component")), 1200.0, "saved points as objects"),
             (object(7.0, 3), 800.0, "points as objects"),
             (json!({"sizes": [{"at": {"x": 7, "y": 0, "z": 0}, "size": 1}, {"at": [27, 0, 0], "size": 5}]}), 1200.0, "one of each"),
         ] {
@@ -16995,6 +17033,40 @@ mod tests {
             let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
             assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
         }
+    }
+
+    /// `thicken-varying-name-taken-0.74.0.sc`: a 20 × 10 mm sheet (200 mm²) thickened five times from 1 mm
+    /// at x = 0, and boxes with a 5 × 5 mm section. The 0.74.0 release CLI, which reads only the first size,
+    /// added `Taker`, 30 mm long, and gave it the free name d3, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (1100 mm³) under another name; `Own`, to 3 mm, is as it was (400).
+    /// - `Direct`, to `d3 / 2`, `Through`, to a parameter that is `d3 / 2`, and `Chained`, to `Through`'s
+    ///   size + 1 mm, were 5, 5 and 6 mm and would be 15, 15 and 16. They are dropped, with a warning
+    ///   each, and are 1 mm thick as in that release: 200.
+    /// - `Box`, `d3 + 5 mm` long, was 15 mm and is 35 there and here (875), and a warning says so.
+    #[test]
+    fn sizes_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-name-taken-0.74.0.sc");
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [
+            ("Named", 1100.0, false),
+            ("Own", 400.0, false),
+            ("Direct", 200.0, true),
+            ("Through", 200.0, true),
+            ("Chained", 200.0, true),
+            ("Box", 875.0, false),
+            ("Taker", 750.0, false),
+        ] {
+            let got = volume(&s, name);
+            assert!((got - want).abs() < want * 1e-6, "{name}: {got} for {want}");
+            assert_eq!(said.contains(&format!("{name}: depends on `d")), dropped, "{name}: {opened}");
+        }
+        assert!(said.contains("Named: an older SolidCraft gave `d3`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        assert_eq!(feature_in_file(&s, "Taker")["param_names"][0], "d3");
+        assert_eq!(feature_in_file(&s, "Own")["param_names"], json!(["d10", "d11"]));
     }
 
     /// The model saved with a varying thickness says so, also in its format, which an older build

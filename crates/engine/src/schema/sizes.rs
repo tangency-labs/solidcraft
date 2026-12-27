@@ -6,12 +6,18 @@
 //! The contract and the handler read it by the one [`sizes`], so both say the same; a feature
 //! saves it as [`solidcraft_doc::SizePlaces`]. `places` in each function says where the two places a
 //! tool builds a size between go ("one at each end of the edge").
+//!
+//! The places are in world coordinates, where the sheet is shown, or with `"frame": "component"` where
+//! it is modelled, as a feature saves them ([`in_component`]). As for a net's points
+//! ([`super::control_net::NetFrame`]) the frame is said and never guessed: a point has the same numbers
+//! in both when it is on another place of a moved sheet.
 
 use cad_values::Vec3;
 use schemars::{Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::Expr;
 
+use super::control_net::{NetFrame, net_frame};
 use super::types::{LengthExpr, Point3};
 use crate::params;
 
@@ -22,8 +28,11 @@ const FORM: &str = r#"`{"sizes": [{"at": [x, y, z], "size": length}, …]}`"#;
 /// wrong, for after the name of the parameter it is given in. Whether a size works out to a
 /// length, and whether the places suit the sheet, are not read here.
 pub(crate) fn sizes(given: &Map<String, Value>, places: &str) -> Result<Vec<(Vec3, Expr)>, String> {
-    if let Some(key) = given.keys().find(|key| *key != "sizes") {
+    if let Some(key) = given.keys().find(|key| !matches!(key.as_str(), "sizes" | "frame")) {
         return Err(format!("a size that varies is {FORM}; it takes no `{key}`"));
+    }
+    if net_frame(given.get("frame")).is_none() {
+        return Err(r#"`frame` must be "world" or "component""#.into());
     }
     let Some(list) = given.get("sizes").filter(|list| !list.is_null()) else {
         return Err(format!("a size that varies needs `sizes`: {FORM}"));
@@ -38,6 +47,11 @@ pub(crate) fn sizes(given: &Map<String, Value>, places: &str) -> Result<Vec<(Vec
         Some(problem) => Err(problem),
         None => Ok(read),
     }
+}
+
+/// Whether the places of `given`, a size that varies, are where the sheet is modelled.
+pub(crate) fn in_component(given: &Value) -> bool {
+    given.is_object() && net_frame(given.get("frame")) == Some(NetFrame::Component)
 }
 
 /// One place of [`sizes`]; `Err` with the key at fault (`.at`, or none) and what is wrong.
@@ -69,6 +83,11 @@ pub(crate) fn sizes_schema(generator: &mut SchemaGenerator, description: &str) -
                 "items": {"type": "object", "properties": {"at": at, "size": size}, "required": ["at", "size"], "additionalProperties": false},
                 "minItems": 2,
                 "maxItems": 2
+            },
+            "frame": {
+                "description": "What the places are in: `world`, where the sheet is shown, or `component`, where it is modelled, as `timeline.inspect` has a saved feature's.",
+                "enum": ["world", "component", null],
+                "default": "world"
             }
         },
         "required": ["sizes"],
@@ -78,12 +97,16 @@ pub(crate) fn sizes_schema(generator: &mut SchemaGenerator, description: &str) -
 
 /// `given` with the `at` of each place mapped by `map` (`None`: it stays), into another frame:
 /// `given` is one size that varies, or a list with some. `None` where nothing is changed.
-/// Anything that isn't of the form stays as it is, for the handler to refuse.
+/// Anything that isn't of the form stays as it is, for the handler to refuse, and so do places given
+/// where the sheet is modelled ([`in_component`]).
 pub(crate) fn map_places(given: &Value, map: &mut dyn FnMut(&Value) -> Option<Value>) -> Option<Value> {
     if let Value::Array(list) = given {
         let mapped: Vec<Option<Value>> = list.iter().map(|entry| entry.is_object().then(|| map_places(entry, &mut *map)).flatten()).collect();
         let changed = mapped.iter().any(Option::is_some);
         return changed.then(|| Value::Array(mapped.into_iter().zip(list).map(|(new, old)| new.unwrap_or_else(|| old.clone())).collect()));
+    }
+    if in_component(given) {
+        return None;
     }
     let mut out = given.clone();
     let mut changed = false;
@@ -106,6 +129,15 @@ pub(crate) fn given_back(own: &Expr, places: &solidcraft_doc::SizePlaces, at: &d
     };
     let then = places.then.iter().map(|next| place(next.at.0, &next.size));
     json!({"sizes": std::iter::once(place(places.at.0, own)).chain(then).collect::<Vec<_>>()})
+}
+
+/// [`given_back`] with the places as the feature has them saved, and their frame said.
+pub(crate) fn given_back_as_saved(own: &Expr, places: &solidcraft_doc::SizePlaces, size: &dyn Fn(&Expr) -> Value) -> Value {
+    let mut given = given_back(own, places, &|at| at, size);
+    if let Some(given) = given.as_object_mut() {
+        given.insert("frame".into(), json!("component"));
+    }
+    given
 }
 
 #[cfg(test)]
@@ -133,6 +165,8 @@ mod tests {
         for (given, says) in [
             (json!({"start": 1, "end": 3}), "it takes no `end`"),
             (json!({"sizes": [a, b], "smooth": true}), "it takes no `smooth`"),
+            (json!({"sizes": [a, b], "frame": "sheet"}), "`frame` must be \"world\" or \"component\""),
+            (json!({"sizes": [a, b], "frame": 1}), "`frame` must be \"world\" or \"component\""),
             (json!({}), "needs `sizes`"),
             (json!({"sizes": null}), "needs `sizes`"),
             (json!({"sizes": a}), "`sizes` must be a list of places"),
@@ -163,6 +197,10 @@ mod tests {
             assert_eq!(map_places(&stays, &mut right), None, "{stays}");
         }
         assert_eq!(map_places(&varies(0.0), &mut |_| None), None);
+        let mut modelled = varies(0.0);
+        modelled["frame"] = json!("component");
+        assert_eq!(map_places(&modelled, &mut right), None);
+        assert_eq!(map_places(&json!([modelled, varies(0.0)]), &mut right), Some(json!([modelled, varies(7.0)])));
     }
 
     /// What a feature saved reads back as it was given.

@@ -259,6 +259,43 @@ fn distances_an_older_build_took_to_another_sheet_are_dropped() {
     assert!((edges, varying) == (0, 0) && said.contains("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm to 12 mm)"), "{said}");
 }
 
+/// An older build gave `z`, the name of A's 10 mm at its second edge, to the one distance of another
+/// extension. B goes by `z / 2` at its second edge and C by it at the end of one that varies: both are
+/// dropped with a warning that names `z`. A keeps its 10 mm under a new name.
+#[test]
+fn distances_that_read_a_name_an_older_build_gave_away_are_dropped_with_a_warning() {
+    let mut d = Document::new("Sheets");
+    let mut add = |name: &str, second: &str, end: &str, names: &[&str]| {
+        let mut kind = each().features[0].kind.clone();
+        if let FeatureKind::SurfaceExtend { edge_distances, varying, .. } = &mut kind {
+            *edge_distances = vec![second.into()];
+            varying[0].places.then[0].size = end.into();
+        }
+        let id = d.add_feature(kind, Some(name)).unwrap();
+        d.feature_mut(id).unwrap().param_names = names.iter().map(|name| (*name).into()).collect();
+    };
+    add("A", "10 mm", "12 mm", &["d1", "z", "y"]);
+    add("B", "z / 2", "12 mm", &["d2", "d3", "d4"]);
+    add("C", "10 mm", "z / 2", &["d5", "d6", "d7"]);
+    add("Taker", "1 mm", "1 mm", &["d8", "d9", "d10"]);
+    let mut file = saved(&d);
+    for (at, first) in [(0, "d1"), (1, "d2"), (2, "d5"), (3, "z")] {
+        file["features"][at]["param_names"] = json!([first]);
+    }
+    let taker = file["features"][3].as_object_mut().unwrap();
+    for key in ["edge_distances", "varying", "distances_saved_with"] {
+        taker.remove(key);
+    }
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let own = |f: &crate::Feature| matches!(&f.kind, FeatureKind::SurfaceExtend { edge_distances, .. } if !edge_distances.is_empty());
+    assert_eq!(opened.features.iter().map(own).collect::<Vec<_>>(), [true, false, false, false]);
+    assert_eq!(opened.features[0].param_names, ["d1", "d8", "y"], "the lowest free name that wasn't a size's");
+    assert_eq!(opened.features[3].param_names, ["z"]);
+    let [b, c] = opened.load_warnings.as_slice() else { panic!("{:?}", opened.load_warnings) };
+    assert!(b.starts_with("B: depends on `z`, which was a size of A ") && b.contains("(5 mm, z / 2 to 12 mm)"), "{b}");
+    assert!(c.starts_with("C: depends on `z`, which was a size of A ") && c.contains("(5 mm, 10 mm to z / 2)"), "{c}");
+}
+
 /// A Surface Extend given on its own (`timeline.add`), as its file has it, keeps its distances in
 /// any design; one an older build made 7, or gave other picks, loses them and says which.
 #[test]

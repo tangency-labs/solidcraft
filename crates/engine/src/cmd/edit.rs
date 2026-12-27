@@ -6023,15 +6023,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // The Thicken window has one thickness box, which shows a varying thickness's first size
     // (#34045): an edit that leaves it at that (`is_stored_length`) keeps the thickness varying,
     // as Surface Extend's does; one that changes it makes that the thickness everywhere.
-    // The stored places are in the frame of the sheet they are on; the command leaves places given as
-    // they are saved there, so they go in as they are.
+    // The stored places are in the frame of the sheet they are on: they go in as they are, and say so.
     let mut places_left_on = None;
     if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &old.kind
         && cid == "surface.thicken"
         && let Some(parameters) = params.as_object_mut()
         && super::varying_size::is_stored_length(s, parameters.get("thickness"), thickness)
     {
-        parameters.insert("thickness".into(), crate::schema::sizes::given_back(thickness, places, &|at| at, &stored_length));
+        parameters.insert("thickness".into(), crate::schema::sizes::given_back_as_saved(thickness, places, &stored_length));
         places_left_on = solidcraft_doc::sheet_of_places(&old.kind);
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
