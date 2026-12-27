@@ -890,6 +890,64 @@ pub struct AddParams {
     pub dry_run: Option<bool>,
 }
 
+/// One reviewed pair. A match is never inferred from a number, a label or proximity.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CompareParams {
+    /// Annotation plane and the dimension constraint on it (annotation.list).
+    pub plane: u64,
+    pub constraint: String,
+    /// Sheet and view ids from drawing.inspect in the open drawing.
+    pub sheet: String,
+    pub view: String,
+    pub dimension: DimensionIdParam,
+    /// Reviewed occurrence path from the root, explicitly [] for the root itself.
+    #[serde(deserialize_with = "deserialize_path")]
+    #[schemars(with = "Vec<u64>")]
+    pub path: Vec<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonStatus {
+    Equivalent,
+    Changed,
+    Ambiguous,
+    Unresolved,
+}
+
+/// Unrounded values, in mm or degrees. Limits are absolute, even for signed deviations.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionReading {
+    pub nominal: f64,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+/// One comparison, scoped to the explicit match. No differences are claimed without both readings.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ComparisonResult {
+    pub drawing: String,
+    pub sheet: String,
+    pub view: String,
+    pub dimension: String,
+    pub plane: u64,
+    pub constraint: String,
+    pub path: Vec<u64>,
+    pub status: ComparisonStatus,
+    pub why: Option<String>,
+    /// Effective paper to model ratio. Never applied to a measured model length.
+    pub scale: Option<f64>,
+    pub model_unit: String,
+    pub sheet_unit: String,
+    /// Common unit of both readings.
+    pub unit: Option<String>,
+    pub model: Option<DimensionReading>,
+    pub on_sheet: Option<DimensionReading>,
+    pub differences: Vec<String>,
+}
+
 /// What `drawing.dimension.inspect` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.drawing.dimension.compare": "مقارنة بُعد الرسم ببُعد النموذج"
+  },
+  "de": {
+    "cmd.drawing.dimension.compare": "Zeichnungsmaß mit Modellmaß vergleichen"
+  },
+  "en": {
+    "cmd.drawing.dimension.compare": "Compare Drawing Dimension with Model"
+  },
+  "he": {
+    "cmd.drawing.dimension.compare": "השוואת מידת השרטוט למידת המודל"
+  },
+  "ja": {
+    "cmd.drawing.dimension.compare": "図面寸法とモデル寸法を比較"
+  },
+  "ko": {
+    "cmd.drawing.dimension.compare": "도면 치수와 모델 치수 비교"
+  },
+  "vi": {
+    "cmd.drawing.dimension.compare": "So sánh kích thước bản vẽ với mô hình"
+  },
+  "zh": {
+    "cmd.drawing.dimension.compare": "比较图纸尺寸与模型尺寸"
+  }
+}
