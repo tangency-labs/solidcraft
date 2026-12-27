@@ -4789,7 +4789,8 @@ mod tests {
         };
         let n = 20_000;
         let h = std::f64::consts::FRAC_PI_2 / f64::from(n);
-        let round = h / 3.0 * (at(0.0) + at(h * f64::from(n)) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * at(h * f64::from(i))).sum::<f64>());
+        let round = h / 3.0
+            * (at(0.0) + at(h * f64::from(n)) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * at(h * f64::from(i))).sum::<f64>());
         24_000.0 - (4.0 - std::f64::consts::PI) * 20.0 + 5.0 * (12.0 - off) * 2.0 + round
     }
 
