@@ -5124,14 +5124,17 @@ impl Session {
             }
             return Ok(());
         }
+        if self.joint_value_hold.is_none() {
+            return Ok(());
+        }
+        // The copies and the pieces of joined Patterns as the frames left them, of the design as it
+        // is still held: what the build below adds is new.
+        self.note_pattern_pieces();
+        let copies = self.snapshot_copy_bodies();
         let Some(hold) = self.joint_value_hold.take() else { return Ok(()) };
         self.joint_hold_pushed = false;
         let superseded = std::mem::take(&mut self.joint_hold_superseded);
         self.joint_param_cycle = None;
-        // The copies and the pieces of joined Patterns as the frames left them: what the build
-        // below adds is new.
-        self.note_pattern_pieces();
-        let copies = self.snapshot_copy_bodies();
         // A cycle found now fails the release and puts the start design back.
         self.joint_release_refused = !hold.unsettled;
         self.refresh();
@@ -5153,6 +5156,7 @@ impl Session {
             _ => {
                 // As after a command: joined Patterns' pieces keep their names, new copies look
                 // like their source and new rows get their item numbers.
+                let built = self.doc.clone();
                 self.settle_pattern_names();
                 let numbered = self.doc.clone();
                 if cmd::record_item_numbers(self) {
@@ -5162,6 +5166,9 @@ impl Session {
                 self.pin_body_names();
                 self.pin_dropped_link_names();
                 self.settle_cap_names();
+                if !Arc::ptr_eq(&built, &self.doc) && *built != *self.doc {
+                    self.commit_design_token();
+                }
                 // The frames kept every step they pushed: the history is trimmed once, now.
                 self.trim_undo_history();
                 Ok(())

@@ -1679,6 +1679,54 @@ fn joint_value_copies_added_at_the_release_look_like_their_source() {
     }
 }
 
+/// Six plates in a joined Pattern, 100 apart less the slider's value, copies 3 and 5 skipped and
+/// each plate moved up by its own height. A drag brings them 40 apart: copies 1 and 2 touch, and
+/// copies 4 and 6 are pieces of their own as before, each with its own move.
+#[test]
+fn joint_value_pattern_pieces_keep_their_names_at_the_release() {
+    for by_command in [true, false] {
+        let mut s = rail_and_reader();
+        let row = |skip: Value| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 6, "spacing1": "100 mm - slide", "join": true, "skip": skip, "name": "Row"});
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 40, "width": 40, "height": 5, "corner": [0, 500, 0], "operation": "new_body", "name": "PlateBox", "body_name": "Plate"}),
+        );
+        run(&mut s, "solid.pattern.rectangular", row(json!([2, 5])));
+        // Every body's ends along x and its height.
+        let places = |s: &mut Session| -> Vec<(String, i64, i64, i64)> {
+            let m = run(s, "inspect.measure", json!({}));
+            let at = |b: &Value, end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap().round() as i64;
+            let mut all: Vec<_> = m["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| at(b, "min", 1) == 500)
+                .map(|b| (b["name"].as_str().unwrap().to_string(), at(b, "min", 0), at(b, "max", 0), at(b, "min", 2)))
+                .collect();
+            all.sort_by_key(|b| b.1);
+            all
+        };
+        for (name, x, ..) in places(&mut s).into_iter().skip(1) {
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, (x / 100 + 1) * 10], "name": format!("Lift {}", x / 100 + 1)}));
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(json!([3, 5]))}));
+        let lifted = |s: &mut Session| places(s).into_iter().map(|b| (b.1, b.2, b.3)).filter(|b| b.2 != 0).collect::<Vec<_>>();
+        assert_eq!(lifted(&mut s), [(300, 340, 40), (500, 540, 60)], "apart");
+        // As in a design just opened: no piece has been worked out yet.
+        s.renote_patterns();
+        for v in [30.0, 60.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+        }
+        if by_command {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 60, "continuous": true, "quiet": true}));
+        } else {
+            s.end_joint_value_hold().unwrap();
+        }
+        assert_eq!(lifted(&mut s), [(120, 160, 40), (200, 240, 60)], "together (release by a command: {by_command})");
+    }
+}
+
 /// The check that refuses a conflicting parameter edit before the rebuild leaves out what reads a
 /// named joint value, straight or through a parameter: the joints are not solved yet, so the
 /// value it would read may be the old one.

@@ -37,10 +37,11 @@ impl Session {
         !self.model.is_stale() && !self.deferred_dirty && !self.sketch_finish_pending && !self.live_drag
     }
 
-    /// Pattern `id` as it is built now.
+    /// Pattern `id` as it is built now: of the design a drag's frames hold, while they do.
     fn built_pattern(&self, id: u64) -> Option<NotedPattern> {
         let r = self.model.result(id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept())?;
-        Some(NotedPattern { doc: self.doc.clone(), before: self.model.state_before(id), after: r.state.clone(), pieces: None })
+        let doc = self.held_design().unwrap_or_else(|| self.doc.clone());
+        Some(NotedPattern { doc, before: self.model.state_before(id), after: r.state.clone(), pieces: None })
     }
 
     /// Note each joined Pattern as it is now, before a command changes it.
