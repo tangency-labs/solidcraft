@@ -1446,16 +1446,27 @@ pub struct MirrorParams {
     pub common: FeatureCommon,
 }
 
-/// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
+/// Faces, edges, vertices or a pair of adjacent faces, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
     // Keep the alternatives as required keys so find_commands can list them.
-    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["between_faces"]}]));
+    schema.insert(
+        "anyOf".into(),
+        json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["vertices"]}, {"required": ["between_faces"]}]),
+    );
     schema.insert(
         "not".into(),
         json!({
-            "required": ["between_faces"],
-            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+            "anyOf": [
+                {
+                    "required": ["vertices"],
+                    "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}, {"required": ["between_faces"]}]
+                },
+                {
+                    "required": ["between_faces"],
+                    "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+                }
+            ]
         }),
     );
 }
@@ -1465,6 +1476,10 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// Pick the edges meeting at each vertex on one body. The fillet stores the selected
+    /// edges. Use separately from faces, edges, between_faces and edge_radii.
+    #[serde(default)]
+    pub vertices: Option<super::vertex_chamfer::VertexPoints>,
     /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
     /// the end to round and the parallel side. Other types round each face's eligible boundary
     /// edges, found again on replay.
@@ -1473,7 +1488,7 @@ pub struct FilletParams {
     /// Round only the edges shared by two faces on one solid, saving those edges. If a
     /// single straight Chamfer separates two planar faces, replace its bevel with a
     /// constant, exact round instead. This saves both faces and the bevel.
-    /// Omit `faces`, `edges` and `edge_radii`. Tangent propagation must be off.
+    /// Omit `faces`, `edges`, `vertices` and `edge_radii`. Tangent propagation must be off.
     #[serde(default)]
     pub between_faces: Option<[FaceRef; 2]>,
     /// The edges to round: a point on each, or `{body, index}`.
@@ -1549,6 +1564,7 @@ pub struct FilletParams {
 pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "edges",
     "between_faces",
+    "vertices",
     "radius",
     "distance",
     "distance2",

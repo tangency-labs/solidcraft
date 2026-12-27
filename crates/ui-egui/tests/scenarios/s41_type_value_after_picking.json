@@ -11,5 +11,15 @@
  {"click": {"world": [30, 0, 15]}},
  {"text": "3"},
  {"key": "Enter"},
- {"expect": {"dialog": null, "volume": 35884.13}}
+ {"expect": {"dialog": null, "volume": 35884.13}},
+ {"note": "Select Other offers the vertex at the corner. At R3 three quarter circles replace square strips of lengths 57, 37 and 12. An octant of the ball replaces the 3 mm corner cube."},
+ {"key": "Escape"},
+ {"call": "engine.execute", "params": {"command": "edit.undo"}},
+ {"expect": {"volume": 36000}},
+ {"start": "solid.fillet"},
+ {"hold": {"world": [60, 0, 15]}},
+ {"click": {"handle": "select_other:0"}},
+ {"text": "3"},
+ {"key": "Enter"},
+ {"expect": {"dialog": null, "errors": 0, "volume": 35782.41}}
 ]

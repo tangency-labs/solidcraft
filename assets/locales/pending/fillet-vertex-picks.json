@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fillet_edges_tip": "Pick an edge or face. To round the edges meeting at a corner, press and hold there and choose the vertex in Select Other.",
+    "ui.fillet_vertex_no_edges": "Fillet found no edges to round at this vertex. Pick an edge or another vertex."
+  },
+  "ar": {
+    "ui.fillet_edges_tip": "اختر حافة أو وجهًا. لتدوير الحواف الملتقية عند زاوية، اضغط مطولًا عليها واختر الرأس من «تحديد آخر».",
+    "ui.fillet_vertex_no_edges": "لم يُعثر على حواف يمكن تدويرها عند هذا الرأس. اختر حافة أو رأسًا آخر."
+  },
+  "de": {
+    "ui.fillet_edges_tip": "Wählen Sie eine Kante oder Fläche. Um die Kanten einer Ecke abzurunden, halten Sie die Maustaste dort gedrückt und wählen Sie unter „Andere auswählen“ den Eckpunkt.",
+    "ui.fillet_vertex_no_edges": "An diesem Eckpunkt wurden keine Kanten zum Abrunden gefunden. Wählen Sie eine Kante oder einen anderen Eckpunkt."
+  },
+  "he": {
+    "ui.fillet_edges_tip": "בחרו צלע או פאה. לעיגול הצלעות הנפגשות בפינה, לחצו לחיצה ארוכה על הפינה ובחרו את הקודקוד בתפריט „בחירת אחר”.",
+    "ui.fillet_vertex_no_edges": "לא נמצאו צלעות לעיגול בקודקוד הזה. בחרו צלע או קודקוד אחר."
+  },
+  "ja": {
+    "ui.fillet_edges_tip": "エッジまたは面を選択します。角に集まるエッジを丸めるには、角を長押しして「その他を選択」で頂点を選びます。",
+    "ui.fillet_vertex_no_edges": "この頂点には丸められるエッジがありません。エッジまたは別の頂点を選択してください。"
+  },
+  "ko": {
+    "ui.fillet_edges_tip": "모서리 또는 면을 선택하세요. 꼭짓점에서 만나는 모서리를 둥글게 하려면 그 지점을 길게 누르고 ‘다른 항목 선택’에서 꼭짓점을 선택하세요.",
+    "ui.fillet_vertex_no_edges": "이 꼭짓점에는 둥글게 만들 수 있는 모서리가 없습니다. 모서리나 다른 꼭짓점을 선택하세요."
+  },
+  "vi": {
+    "ui.fillet_edges_tip": "Chọn một cạnh hoặc một mặt. Để bo tròn các cạnh gặp nhau tại một đỉnh, nhấn giữ tại đỉnh đó rồi chọn đỉnh trong mục Chọn đối tượng khác.",
+    "ui.fillet_vertex_no_edges": "Không tìm thấy cạnh nào có thể bo tròn tại đỉnh này. Hãy chọn một cạnh hoặc một đỉnh khác."
+  },
+  "zh": {
+    "ui.fillet_edges_tip": "选择边或面。要对相交于同一顶点的边进行圆角处理，请长按该顶点，然后在“选择其他”中选取顶点。",
+    "ui.fillet_vertex_no_edges": "在此顶点未找到可以倒圆角的边。请选择一条边或另一个顶点。"
+  }
+}

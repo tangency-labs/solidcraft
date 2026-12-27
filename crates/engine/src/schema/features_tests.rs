@@ -310,6 +310,7 @@ fn schemas_and_the_key_check_agree() {
             "tangent_chain",
             "turn",
             "type",
+            "vertices",
         ],
     );
     assert_keys(
@@ -1158,6 +1159,18 @@ fn replies_match_the_output_schema() {
     let mut bad = ok.clone();
     bad.as_object_mut().map(|o| o.remove("name"));
     assert!(!conforms(schema, schema, &bad), "{bad}");
+}
+
+#[test]
+fn fillet_vertex_and_shared_face_picks_are_separate_alternatives() {
+    let schema = input_schema_for::<FilletParams>();
+    let schema = schema.as_value();
+    let mut picks = json!({"radius": 2, "vertices": [[0, 0, 0]]});
+    assert!(conforms(schema, schema, &picks));
+    picks["between_faces"] = json!([[5, 15, 10], [20, 0, 5]]);
+    assert!(!conforms(schema, schema, &picks));
+    let faces = json!({"radius": 2, "between_faces": [[5, 15, 10], [20, 0, 5]]});
+    assert!(conforms(schema, schema, &faces));
 }
 
 /// `solid.fillet` replies with `FilletResult` in each of its forms, its contract taking each: a

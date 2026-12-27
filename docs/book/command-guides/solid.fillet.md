@@ -11,7 +11,7 @@ Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Edges | The edges to round. Click edges one by one, or click a face to take all of its edges. | The four vertical corners of a block, or the top face. |
+| Edges | The edges to round. Click an edge, a face for its boundary edges, or a vertex for the edges meeting there (press and hold at the corner to pick it in **Select Other**). | The four vertical corners of a block, or the top face. |
 | Radius | The radius of the round. A new fillet starts at 2 mm, shown in the design's unit. | 0.03 in for a typical edge break. |
 | Type | Constant radius: one radius all along the edge. Chord length: the width across the round stays the same whatever angle the faces meet at. Variable radius: a radius at each end, and more along the edge if you add them. Curvature continuous: a smoother section where it meets flat faces (G2). Spline: the radius follows control radii you set along the edge. | Constant radius for almost everything on a machined part. Variable radius for a round that has to grow along an edge. |
 | Full round | Pick a side, the end to round, then the parallel side. The radius is half the distance between the sides and changes when you move a side. | A 6 mm thick tab gets a 3 mm radius at its end. |
