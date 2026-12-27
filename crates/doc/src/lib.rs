@@ -182,8 +182,10 @@ mod sheet_surface_junction;
 mod sheet_surface_perforation;
 mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_sides;
 mod sheet_surface_split;
 mod sheet_surface_tab;
+mod sheet_surface_through;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
@@ -207,6 +209,7 @@ pub use sheet_surface_cuts::Recess;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+pub use sheet_surface_through::RUNS_THROUGH;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
@@ -306,6 +309,7 @@ pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::curve_pick_error;
+pub use eval::deleted_face_at_point;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
@@ -392,9 +396,9 @@ pub use eval::{LooseLettersText, loose_letters_parts};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, solved_shape};
+pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use eval::{sheet_walls, sheet_walls_in_use};
@@ -670,7 +674,8 @@ impl DocError {
 /// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
 pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
 
-/// What a feature that lost a reference says ([`DocError::Reselect`]).
+/// What a feature that lost a reference says ([`DocError::Reselect`]), with what is gone where that
+/// is known, and the way to pick it again where the feature has none of the usual ones.
 fn reselect_message(feature: &str, reference: &str, lost: Option<&str>) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
     if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
@@ -679,19 +684,27 @@ fn reselect_message(feature: &str, reference: &str, lost: Option<&str>) -> Strin
         );
     }
     let lost = lost.map(|lost| format!("{RESELECT_LOST}{lost}{RESELECT_LOST_END}")).unwrap_or_default();
-    format!("{feature}: the reference `{reference}{RESELECT_END}{lost}")
+    format!("{feature}: the reference `{reference}{RESELECT_END}{lost}{}", reselect_tip(reference))
 }
 
 const RESELECT_END: &str = "` no longer exists as it was picked; reselect it";
 const RESELECT_LOST: &str = " (lost: ";
 const RESELECT_LOST_END: &str = ")";
 
+/// How a [`DocError::Reselect`] message ends, where the feature has a way of its own to pick the
+/// reference again.
+fn reselect_tip(reference: &str) -> String {
+    tspline_surface::LostTip::of(reference).map_or_else(String::new, |tip| format!(". Tip: {}", tip.text()))
+}
+
 /// A [`DocError::Reselect`] message read back: the feature, the reference, and the description of
-/// what is gone where it has one.
+/// what is gone where it has one. The tip may be missing: a design saved before there was one keeps
+/// its message as it was.
 fn read_reselect(text: &str) -> Option<(&str, &str, Option<&str>)> {
     let (feature, rest) = text.split_once(": the reference `")?;
     // The reference can be a name the user typed, so it ends where the sentence goes on.
     let (reference, rest) = rest.split_once(RESELECT_END)?;
+    let rest = rest.strip_suffix(reselect_tip(reference).as_str()).unwrap_or(rest);
     if rest.is_empty() {
         return Some((feature, reference, None));
     }
@@ -700,7 +713,8 @@ fn read_reselect(text: &str) -> Option<(&str, &str, Option<&str>)> {
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text
-/// (a feature's error is kept as text): `None` for any other message.
+/// (a feature's error is kept as text): `None` for any other message. The tip may be missing: a
+/// design saved before there was one keeps its message as it was.
 pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
     read_reselect(text).map(|(feature, reference, _)| (feature, reference))
 }
