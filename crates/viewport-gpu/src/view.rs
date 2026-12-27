@@ -8134,6 +8134,37 @@ mod tests {
         assert_ne!(super::frame_key(&f), off);
     }
 
+    /// #31154: in the even light every face that can be seen shows between half and all of its colour,
+    /// whichever way it looks on the screen, and the three faces of a block seen from a corner, from
+    /// above or from below, differ enough to be told apart. Worked out here from the lamps in the shader.
+    #[test]
+    fn the_even_light_leaves_no_face_dark_or_washed_out() {
+        let numbers = |text: &str| text.split([',', '(', ')']).filter_map(|t| t.trim().parse::<f64>().ok()).collect::<Vec<_>>();
+        let around = super::SHADER.split_once("const EVEN_AROUND: f32 = ").unwrap().1.split_once(';').unwrap().0.parse::<f64>().unwrap();
+        let lamps = numbers(super::SHADER.split_once("const EVEN_LAMPS").unwrap().1.split_once('=').unwrap().1.split_once(';').unwrap().0);
+        assert_eq!(lamps.len(), 12, "three lamps, each a direction and a strength: {lamps:?}");
+        let light =
+            |n: [f64; 3]| around + lamps.as_chunks::<4>().0.iter().map(|[x, y, z, w]| w * (x * n[0] + y * n[1] + z * n[2]).max(0.0)).sum::<f64>();
+        for [x, y, z, _] in lamps.as_chunks::<4>().0 {
+            assert!((x * x + y * y + z * z - 1.0).abs() < 2e-3, "a lamp's direction is one long");
+        }
+        for up in 0..=90 {
+            for round in 0..360 {
+                let (s, c) = f64::from(up).to_radians().sin_cos();
+                let (t, d) = f64::from(round).to_radians().sin_cos();
+                let shown = light([c * d, c * t, s]);
+                assert!((0.5..=1.0).contains(&shown), "{up} degrees toward the eye, {round} round it: {shown}");
+            }
+        }
+        let (side, down, toward) = (0.5f64.sqrt(), (1.0f64 / 6.0).sqrt(), (1.0f64 / 3.0).sqrt());
+        for from in [1.0, -1.0] {
+            let faces = [[0.0, from * 2.0 * down, toward], [-side, -from * down, toward], [side, -from * down, toward]].map(light);
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!((faces[a] - faces[b]).abs() > 0.08, "seen from {from}: {faces:?}");
+            }
+        }
+    }
+
     #[test]
     fn render_lights_preview_shader_uniform_and_frame_cache_include_light_state() {
         let source = format!("{}\n{}", super::SHADER, crate::pbr::SOURCE);

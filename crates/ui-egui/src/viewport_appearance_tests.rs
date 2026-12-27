@@ -1192,11 +1192,13 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     let up = solidcraft_viewport::UpAxis::Z;
     let sky = |app: &SolveApp| {
         let p = &app.preferences;
-        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, up)
+        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, p.viewport_even_light, up)
     };
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_look": "classic"})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 10.0], "the classic look");
+    crate::prefs::set(&mut app, &json!({"viewport_look": "even", "viewport_even_light": 120})).unwrap();
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, f32::from(16 + 120 * 256u16)], "the even light, as bright as set");
     crate::prefs::set(&mut app, &json!({"viewport_look": "studio"})).unwrap();
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");

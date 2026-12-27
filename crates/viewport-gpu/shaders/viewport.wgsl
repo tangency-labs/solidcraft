@@ -1356,6 +1356,38 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     return vec4<f32>(srgb_encode(mapped), base.a);
 }
 
+/// The view is lit evenly from three sides (bit 4 of `sky.w`, #31154), at the brightness in percent
+/// that the bits from the eighth on hold.
+fn even_light() -> bool {
+    return (u32(u.sky.w) & 16u) != 0u;
+}
+
+/// The even light: a part of it from everywhere, and three lamps that turn with the view, one from
+/// above on the left, one from the right and one from below. Their directions are to the right on the
+/// screen, up on it and toward the eye. A face that can be seen looks toward the eye, so it gets
+/// between about a half and all of its colour, whichever way the model is turned, and faces that
+/// meet still differ, as each lamp has its own strength. No highlight, so no face turns white.
+/// Pinned by `the_even_light_leaves_no_face_dark_or_washed_out` (view.rs), which reads these lines.
+const EVEN_AROUND: f32 = 0.45;
+const EVEN_LAMPS: array<vec4<f32>, 3> = array<vec4<f32>, 3>(
+    vec4<f32>(-0.447, 0.537, 0.716, 0.46),
+    vec4<f32>(0.704, 0.1, 0.704, 0.14),
+    vec4<f32>(0.0, -0.814, 0.581, 0.14),
+);
+
+/// How much of its colour a face that looks along `n` shows in the even light. Ambient occlusion
+/// (`visibility`) takes from the light that comes from everywhere.
+fn evenly_lit(n: vec3<f32>, visibility: f32) -> f32 {
+    let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
+    let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
+    let seen = vec3<f32>(dot(n, right), dot(n, above), dot(n, normalize(u.back.xyz)));
+    let light = EVEN_AROUND * visibility
+        + EVEN_LAMPS[0].w * max(dot(seen, EVEN_LAMPS[0].xyz), 0.0)
+        + EVEN_LAMPS[1].w * max(dot(seen, EVEN_LAMPS[1].xyz), 0.0)
+        + EVEN_LAMPS[2].w * max(dot(seen, EVEN_LAMPS[2].xyz), 0.0);
+    return light * f32(u32(u.sky.w) >> 8u) / 100.0;
+}
+
 /// [`lit`] in a colour of its own: a whole highlighted body is lit in its colour lifted by the
 /// hover amount, or in the selection colour, from the model's own plan triangles. `finish`: an
 /// opaque face, which takes its material finish (`finished`) where the viewport shows them.
@@ -1390,6 +1422,9 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         if (!only_finished() || (i.h >> 24u) != 0u) {
             return finished(i, n, visibility, base);
         }
+    }
+    if (even_light()) {
+        return out_color(vec4<f32>(min(base.rgb * evenly_lit(n, visibility), vec3<f32>(1.0)), base.a));
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);

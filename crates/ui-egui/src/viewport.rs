@@ -2294,9 +2294,20 @@ fn supersampling(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 
 /// still for a moment, fewer while it moves, so orbiting with AO on stays quick.
 /// The shader's sky: the world's up direction, then its switches (Preferences › Graphics): 1 to
 /// shade dark parts in linear light with a sky fill (#7974), plus 2 to give opaque faces their
-/// material finish in a studio around that up direction, plus 8 for the classic look.
-pub(crate) fn sky_uniform(dark_parts: bool, finish: bool, look: crate::prefs::ViewportLook, up: solidcraft_viewport::UpAxis) -> [f32; 4] {
-    let w = f32::from(u8::from(dark_parts) + 2 * u8::from(finish) + 8 * u8::from(look == crate::prefs::ViewportLook::Classic));
+/// material finish in a studio around that up direction, plus 8 for the classic look. The even light
+/// (#31154) needs none of these: it is 16, and its brightness in percent times 256.
+pub(crate) fn sky_uniform(
+    dark_parts: bool,
+    finish: bool,
+    look: crate::prefs::ViewportLook,
+    brightness: u8,
+    up: solidcraft_viewport::UpAxis,
+) -> [f32; 4] {
+    let w = if finish && look == crate::prefs::ViewportLook::Even {
+        f32::from(16 + 256 * u16::from(brightness.clamp(50, 150)))
+    } else {
+        f32::from(u8::from(dark_parts) + 2 * u8::from(finish) + 8 * u8::from(look == crate::prefs::ViewportLook::Classic))
+    };
     match up {
         solidcraft_viewport::UpAxis::Z => [0.0, 0.0, 1.0, w],
         solidcraft_viewport::UpAxis::Y => [0.0, 1.0, 0.0, w],
@@ -14119,6 +14130,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::safe_graphics::dark_parts_shading(app),
                 crate::safe_graphics::material_finish(app),
                 app.preferences.viewport_look,
+                app.preferences.viewport_even_light,
                 proj.cam.up,
             ),
             moving,

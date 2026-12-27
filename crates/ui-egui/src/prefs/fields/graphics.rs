@@ -112,7 +112,9 @@ macro_rules! graphics_preferences {
             /// Supersample only while the view holds still (full speed while orbiting).
             supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_id_help("prefs.graphics_page.supersampling_adaptive", "prefs.graphics_page.supersampling_adaptive_tip");
             viewport_analysis_status: bool = true, PAGE_GRAPHICS;
-            /// The look `viewport_material_finish` gives: the clean studio, or the classic one from before it.
+            /// The brightness of the even light (`viewport_look`), in percent.
+            viewport_even_light: u8 = 100, PAGE_GRAPHICS, accept(50..=150);
+            /// The look `viewport_material_finish` gives: the clean studio, the classic one from before it, or the even light.
             viewport_look: ViewportLook = ViewportLook::Studio, PAGE_GRAPHICS;
             /// Opaque bodies are lit by a soft studio in the viewport: metal and glossy appearances (PBR)
             /// reflect it, other bodies get a satin finish. Off: shaded flat in their colour, as before.

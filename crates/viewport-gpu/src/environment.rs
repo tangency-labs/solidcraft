@@ -588,6 +588,7 @@ mod tests {
         assert_eq!([0.0, 1.0, 8.0, 9.0].map(Light::of), [None; 4], "no face is lit by a studio");
         assert_eq!([2.0, 3.0, 6.0].map(Light::of), [Some(Light::Studio); 3]);
         assert_eq!([10.0, 11.0].map(Light::of), [Some(Light::Classic); 2]);
+        assert_eq!(Light::of(f32::from(16 + 100 * 256u16)), None, "the even light needs no studio");
     }
 
     /// The light this studio had when it was the only one: the values its test pinned.

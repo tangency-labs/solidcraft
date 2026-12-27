@@ -163,9 +163,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
             let response = setting::viewport_material_finish(app, ui).backing_on_hover_text(tr!(app, "prefs.viewport_material_finish_help"));
             crate::scenario::publish_target("prefs:viewport_material_finish", response.rect);
-            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui))
-                .response
-                .on_hover_text(tr!(app, "prefs.viewport_look_help"));
+            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui)).response.on_hover_text(format!(
+                "{}\n\n{}",
+                tr!(app, "prefs.viewport_look_help"),
+                tr!(app, "prefs.viewport_look_even_help")
+            ));
         });
         ui_kit::settings_section(ui, "current_view", tr!(app, "prefs.graphics_page.current_view"), |ui| {
             ui_kit::settings_badge(ui, tr!(app, "prefs.graphics_page.view_bar"), false);
@@ -437,14 +439,15 @@ fn paint_graphics_figure(p: &egui::Painter, rect: egui::Rect, figure: Preference
     paint(p, rect);
 }
 
-/// "3D look": the clean studio or the classic look. Ambient occlusion came with the first and was
-/// off by default in the second, so choosing one sets it too; its own tile changes it afterwards.
+/// "3D look": the clean studio, the classic look or the even light, which has a brightness of its own.
+/// Ambient occlusion came with the first and was off by default in the second, so choosing one sets it
+/// too; its own tile changes it afterwards. In the even light it is off, as it darkens faces.
 fn look_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
     use crate::prefs::ViewportLook;
     ui_kit::row(ui, tr!(app, "prefs.viewport_look"), |ui| {
-        let looks = [ViewportLook::Studio, ViewportLook::Classic];
+        let looks = [ViewportLook::Studio, ViewportLook::Classic, ViewportLook::Even];
         let mut selected = looks.iter().position(|l| *l == app.preferences.viewport_look).unwrap_or(0);
-        let names = [tr!(app, "prefs.viewport_look_studio"), tr!(app, "prefs.viewport_look_classic")];
+        let names = [tr!(app, "prefs.viewport_look_studio"), tr!(app, "prefs.viewport_look_classic"), tr!(app, "prefs.viewport_look_even")];
         if ui_kit::segmented(ui, &mut selected, &names, Default::default())
             && let Some(look) = looks.get(selected)
             && *look != app.preferences.viewport_look
@@ -453,6 +456,17 @@ fn look_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.ambient_occlusion = *look == ViewportLook::Studio;
         }
     });
+    if app.preferences.viewport_look == ViewportLook::Even {
+        let mut percent = f64::from(app.preferences.viewport_even_light);
+        ui_kit::row(ui, tr!(app, "prefs.viewport_even_light"), |ui| {
+            let response = ui_kit::slider(ui, &mut percent, 50.0..=150.0, ui_kit::Slider { format: |v| format!("{v:.0} %"), ..Default::default() });
+            crate::scenario::publish_target("prefs:viewport_even_light", response.rect);
+            if response.changed() {
+                app.preferences.viewport_even_light = percent.round() as u8;
+            }
+            response
+        });
+    }
 }
 
 /// One stroked glyph of a preset card on the design's 24 x 24 grid: a cube, a bolt, a gem or three sliders.
