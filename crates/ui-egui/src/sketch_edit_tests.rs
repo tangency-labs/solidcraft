@@ -54,6 +54,28 @@ fn finishing_an_edited_sketch_undoes_the_edit_with_the_complete_design_visible()
     }
 }
 
+/// #30861: after Finish Sketch in the window, each Undo takes back one change of the edit, with the
+/// complete design shown at every step.
+#[test]
+fn undo_after_finish_sketch_takes_back_one_change_at_a_time() {
+    use serde_json::json;
+    let mut h = plate_and_cylinder();
+    let before = h.app.session.doc.to_json();
+    let id = first_sketch(&h.app);
+    h.app.edit_sketch(id);
+    for y in [40, 50, 60] {
+        h.app.run("sketch.line", json!({"points": [[0, y], [10, y]]})).unwrap();
+    }
+    h.app.finish_sketch();
+    for curves in [6, 5, 4] {
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.sketch(id).unwrap().curves.len(), curves);
+        assert_eq!((h.app.session.active_sketch, h.app.session.doc.marker), (None, None));
+        assert_eq!(h.app.session.model.state().bodies.len(), 2);
+    }
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
 #[test]
 fn engine_finish_restores_the_marker_from_a_ui_sketch_edit() {
     use serde_json::json;

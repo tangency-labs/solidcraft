@@ -407,9 +407,8 @@ drawn. It never outlives the sketch's edit:
   Finish with AutoConstrain, a sheet sketch's Finish, an undo or a redo that left the sketch), is
   `Session::execute`: after every outermost command, `sketch_group::close_unedited` closes the
   groups open in any model or drawing sketch not being edited, in that command's step.
-  `finish_model_edit` also closes the group first, so a folded edit's step holds the closed group,
-  and the history steps a finished edit leaves (`complete_edit_step`, and the redo steps of
-  `finish_edit_history`) are closed too.
+  `finish_model_edit` also closes the group first, and the undo and redo steps a finished edit
+  leaves (`complete_edit_step`) are closed too.
 - **Opening a design** closes it (`format.rs` `decode`, beside the other load-time repairs), in the
   model's sketches and in drawings' sketches: no sketch is edited in a design just opened. There it
   closes with the members the file lists (`close_open_groups_as_saved`), so stale or hostile `open`
