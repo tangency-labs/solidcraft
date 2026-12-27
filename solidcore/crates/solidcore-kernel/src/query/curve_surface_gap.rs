@@ -6755,11 +6755,12 @@ fn bisected_surface_gap_bound(
         return Ok(None);
     }
     let evaluated = Curve::from(curve.clone_exact());
+    let point_at = |t: f64| -> Result<Option<crate::math::Vec3>> {
+        Ok(ignored(evaluated.evaluate(k, t, 0, true, false))?.and_then(|d| d.into_iter().next()))
+    };
     // (the nearest point of the curve's point at `t`, from `guess`; `None` where it is not found)
     let drop_at = |t: f64, guess: Option<Point2>| -> Result<Option<Point2>> {
-        let Some(point) =
-            ignored(evaluated.evaluate(k, t, 0, true, false))?.and_then(|d| d.into_iter().next())
-        else {
+        let Some(point) = point_at(t)? else {
             return Ok(None);
         };
         let opts = DropPointOptions {
@@ -6816,8 +6817,7 @@ fn bisected_surface_gap_bound(
             *slot = Some(uv);
         }
     }
-    let feet: Vec<Point2> = feet.into_iter().flatten().collect();
-    let feet_box = uv_window(&feet);
+    let mut feet: Vec<Point2> = feet.into_iter().flatten().collect();
     // (tangency-labs/solidcraft#29124) an offset of a surface with an exact net is bounded
     // through that net, as [`point_face_gap_bound`] bounds a point against it
     let net = match NetSurface::of(k, surface, &feet)? {
@@ -6832,13 +6832,39 @@ fn bisected_surface_gap_bound(
     let Some(net) = net else {
         return Ok(None);
     };
+    // over seams, a drop beside a seam is put on the side its point is on ([`beside_the_seam`])
+    let closed = if over_seams {
+        closed_ranges(k, surface, domain)?
+    } else {
+        Vec::new()
+    };
+    let foot_at = |t: f64, guess: Option<Point2>| -> Result<Option<Point2>> {
+        let Some(uv) = drop_at(t, guess)? else {
+            return Ok(None);
+        };
+        if closed.is_empty() {
+            return Ok(Some(uv));
+        }
+        Ok(Some(match point_at(t)? {
+            Some(point) => beside_the_seam(&net, domain, &closed, point, uv),
+            None => uv,
+        }))
+    };
+    if !closed.is_empty() {
+        for (&t, uv) in cuts.iter().zip(&mut feet) {
+            if let Some(point) = point_at(t)? {
+                *uv = beside_the_seam(&net, domain, &closed, point, *uv);
+            }
+        }
+    }
+    let feet_box = uv_window(&feet);
     // the first pieces with their ends' nearest points, over seams one across a seam cut there
     let mut starts: Vec<(f64, f64, [Point2; 2])> = Vec::new();
     for (ts, ws) in cuts.windows(2).zip(feet.windows(2)) {
         if let (&[a, b], &[wa, wb]) = (ts, ws) {
             let piece = (a, b, [wa, wb]);
             if over_seams {
-                starts.extend(cut_at_the_seam(k, surface, domain, piece, &drop_at)?);
+                starts.extend(cut_at_the_seam(&closed, piece, &foot_at)?);
             } else {
                 starts.push(piece);
             }
@@ -6922,12 +6948,8 @@ fn bisected_surface_gap_bound(
             }
             let [wa, wb] = ends;
             let straight = Point2::new(0.5 * (wa.x + wb.x), 0.5 * (wa.y + wb.y));
-            let wm = drop_at(mid, Some(straight))?.unwrap_or(straight);
-            let wm = if over_seams {
-                on_the_side_of(k, surface, domain, wm, straight)?
-            } else {
-                wm
-            };
+            let wm = foot_at(mid, Some(straight))?.unwrap_or(straight);
+            let wm = on_the_side_of(&closed, wm, straight);
             uv_box_add(&mut used_box, wm);
             made += 2;
             stack.push((mid, b, [wm, wb], depth + 1, slack));
@@ -7018,10 +7040,32 @@ fn bisected_surface_gap_bound(
     })
 }
 
-/// The parameters a surface may be closed in, each with its range over `domain`.
-fn param_ranges(
+/// A parameter of a surface with its range.
+type ParamRange = (crate::nurbs::b_spline_surface::SurfParamType, f64, f64);
+
+/// The parameters `surface` is closed on itself in over `domain`.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn closed_ranges(
+    k: &Kernel,
+    surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
-) -> [(crate::nurbs::b_spline_surface::SurfParamType, f64, f64); 2] {
+) -> Result<Vec<ParamRange>> {
+    let mut closed = Vec::new();
+    for range in param_ranges(domain) {
+        if crate::error::ignored(surface.is_closed(k, domain, range.0, None, false))?
+            .is_some_and(|(round, _)| round)
+        {
+            closed.push(range);
+        }
+    }
+    Ok(closed)
+}
+
+/// The two parameters of a surface, each with its range over `domain`.
+fn param_ranges(domain: &crate::geom::extent2d::Extent2d) -> [ParamRange; 2] {
     use crate::nurbs::b_spline_surface::SurfParamType;
     let (min, max) = (domain.min(), domain.max());
     [
@@ -7057,11 +7101,104 @@ const SEAM_HALVINGS: usize = 64;
 /// sphere jumps elsewhere.
 const SEAM_NEAR: f64 = 1.0e-6;
 
+/// How near an end of a closed parameter (a fraction of its range) a nearest point is checked
+/// against the seam's other side ([`beside_the_seam`]). A drop takes a point within its tolerance
+/// (2e-5 mm) of the seam for one on it: this fraction of the way round a cylinder is longer than
+/// that for any radius over 3e-4 mm.
+const SEAM_BESIDE: f64 = 1.0e-2;
+
+/// The steps [`beside_the_seam`] takes from the seam: a drop's tolerance away, each leaves about a
+/// millionth of the error before it.
+const SEAM_STEPS: usize = 3;
+
+/// The nearest point `uv` of `point` on `net`, on the side of the seam that `point` is on. A drop
+/// takes a point within its tolerance of the seam for one on it, at either end of the closed
+/// parameter: the wrong end puts the nearest point on the seam, off by as much as `point` is past
+/// it, which may be more than the bound asked for. So where `uv` lies beside a seam of the `closed`
+/// parameters, the feet a few steps from the seam at either end give ([`step_from`]) are tried too,
+/// and the nearest to `point` on the net is kept (`uv` itself unless one is nearer by more than
+/// rounding). Any point of the net is a witness, so the bound holds whichever is taken.
+fn beside_the_seam(
+    net: &NetSurface<'_>,
+    domain: &crate::geom::extent2d::Extent2d,
+    closed: &[ParamRange],
+    point: crate::math::Vec3,
+    uv: Point2,
+) -> Point2 {
+    let rounding = crate::math::EFF_ZERO * (1.0 + point.x.abs() + point.y.abs() + point.z.abs());
+    let mut best = uv;
+    for &(param, lo, hi) in closed {
+        let at = param_of(param, best);
+        if (at - lo).min(hi - at) > SEAM_BESIDE * (hi - lo) {
+            continue;
+        }
+        let Some(mut gap) = net.point(best).map(|p| p.distance(point)) else {
+            continue;
+        };
+        let from = best;
+        for end in [lo, hi] {
+            let mut foot = with_param(param, from, end);
+            for _ in 0..SEAM_STEPS {
+                let Some(to) = step_from(net, domain, foot, point) else {
+                    break;
+                };
+                foot = to;
+            }
+            let Some(g) = net.point(foot).map(|p| p.distance(point)) else {
+                continue;
+            };
+            if g + rounding < gap {
+                (best, gap) = (foot, g);
+            }
+        }
+    }
+    best
+}
+
+/// One Gauss-Newton step from `from` toward the nearest point of `point` on `net`, its tangents
+/// taken as chords a millionth of `domain` long, into it, and stopped at `domain`'s sides. `None`
+/// where they span no plane (a pole).
+fn step_from(
+    net: &NetSurface<'_>,
+    domain: &crate::geom::extent2d::Extent2d,
+    from: Point2,
+    point: crate::math::Vec3,
+) -> Option<Point2> {
+    let start = net.point(from)?;
+    // (a chord's length in the parameter, into the domain)
+    let into = |at: f64, lo: f64, hi: f64| {
+        let h = SEAM_NEAR * (hi - lo);
+        if at - lo < hi - at {
+            h
+        } else {
+            -h
+        }
+    };
+    let (min, max) = (domain.min(), domain.max());
+    let (hu, hv) = (into(from.x, min.x, max.x), into(from.y, min.y, max.y));
+    let du = net.point(Point2::new(from.x + hu, from.y))? - start;
+    let dv = net.point(Point2::new(from.x, from.y + hv))? - start;
+    let off = point - start;
+    let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
+    let (ou, ov) = (off.dot(du), off.dot(dv));
+    let det = uu * vv - uv * uv;
+    if !(det > 0.0) {
+        return None;
+    }
+    let u = from.x + hu * ((ou * vv - ov * uv) / det);
+    let v = from.y + hv * ((ov * uu - ou * uv) / det);
+    Some(Point2::new(
+        u.max(min.x).min(max.x),
+        v.max(min.y).min(max.y),
+    ))
+}
+
 /// The piece `[a, b]` of a curve with its ends' nearest points `wa` and `wb` on `surface`, in two
-/// where it crosses the seam of the surface closed on itself (its ends more than half the closed
-/// parameter's range apart): each with the seam at its own end of the parameter; one part alone
-/// where an end lies on the seam itself, read at its other side. `drop_at` gives the
-/// curve's nearest point at a parameter, from a guess. Any correspondence inside the domain is a
+/// where it crosses the seam of the surface in one of its `closed` parameters (its ends more than
+/// half the range apart): each with the seam at its own end of the parameter; one part alone
+/// where an end lies on the seam itself, read at its other side. `foot_at` gives the
+/// curve's nearest point at a parameter, from a guess, on the side of the seam it is on
+/// ([`beside_the_seam`]). Any correspondence inside the domain is a
 /// witness, so the bound over the parts holds whatever is cut. A piece that crosses none is given
 /// back whole.
 ///
@@ -7069,20 +7206,15 @@ const SEAM_NEAR: f64 = 1.0e-6;
 ///
 /// The kernel's unported and cancelled statuses.
 fn cut_at_the_seam(
-    k: &Kernel,
-    surface: &Surface,
-    domain: &crate::geom::extent2d::Extent2d,
+    closed: &[ParamRange],
     piece: (f64, f64, [Point2; 2]),
-    drop_at: &dyn Fn(f64, Option<Point2>) -> Result<Option<Point2>>,
+    foot_at: &dyn Fn(f64, Option<Point2>) -> Result<Option<Point2>>,
 ) -> Result<Vec<(f64, f64, [Point2; 2])>> {
     let (a, b, [wa, wb]) = piece;
-    for (param, lo, hi) in param_ranges(domain) {
+    for &(param, lo, hi) in closed {
         let half = 0.5 * (hi - lo);
         let across = |p: Point2, q: Point2| (param_of(param, p) - param_of(param, q)).abs() > half;
-        if !across(wa, wb)
-            || !crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
-                .is_some_and(|(closed, _)| closed)
-        {
+        if !across(wa, wb) {
             continue;
         }
         let (mut before, mut after) = ((a, wa), (b, wb));
@@ -7093,7 +7225,7 @@ fn cut_at_the_seam(
             }
             // (from no guess: beside the seam a point has a foot on either side of it, and a drop
             // from a guess takes the one nearest the guess, not the point)
-            let Some(w) = drop_at(mid, None)? else {
+            let Some(w) = foot_at(mid, None)? else {
                 return Ok(vec![piece]);
             };
             if across(w, before.1) {
@@ -7124,31 +7256,18 @@ fn cut_at_the_seam(
     Ok(vec![piece])
 }
 
-/// The nearest point `w` kept on the side of a closed `surface`'s seam that `beside` is on: across
-/// the seam from it (more than half the closed parameter's range away), it is put on the seam at
+/// The nearest point `w` kept on the side of the seam of the `closed` parameters that `beside` is
+/// on: across the seam from it (more than half the parameter's range away), it is put on the seam at
 /// `beside`'s end, as [`on_one_side_of_the_seam`] puts a sample.
-///
-/// # Errors
-///
-/// The kernel's unported and cancelled statuses.
-fn on_the_side_of(
-    k: &Kernel,
-    surface: &Surface,
-    domain: &crate::geom::extent2d::Extent2d,
-    w: Point2,
-    beside: Point2,
-) -> Result<Point2> {
+fn on_the_side_of(closed: &[ParamRange], w: Point2, beside: Point2) -> Point2 {
     let mut w = w;
-    for (param, lo, hi) in param_ranges(domain) {
+    for &(param, lo, hi) in closed {
         let near = param_of(param, beside);
-        if (param_of(param, w) - near).abs() > 0.5 * (hi - lo)
-            && crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
-                .is_some_and(|(closed, _)| closed)
-        {
+        if (param_of(param, w) - near).abs() > 0.5 * (hi - lo) {
             w = with_param(param, w, if near - lo < hi - near { lo } else { hi });
         }
     }
-    Ok(w)
+    w
 }
 
 /// Not upstream (tangency-labs/solidcraft#23213): whether `cn` over `[lo, hi]` is one
@@ -18528,12 +18647,190 @@ mod tests {
             )
             .unwrap()
         };
-        for (from, to) in [(-30.0, 30.0), (30.0, -30.0), (-29.0, 31.7), (-0.4, 60.0)] {
+        for (from, to) in [
+            (-30.0, 30.0),
+            (30.0, -30.0),
+            (-29.0, 31.7),
+            (31.7, -29.0),
+            (-0.4, 60.0),
+        ] {
             let on = bound(from, to, 0.0);
             assert!(on.is_some_and(|g| g <= 1e-6), "{from} to {to}: {on:?}");
             let off = bound(from, to, 2e-5);
             assert!(off.is_some_and(|g| g > 1e-6), "{from} to {to}: {off:?}");
         }
+    }
+
+    /// The same on other closed surfaces, their seams at y = 0, x > 0: thin and wide cylinders,
+    /// cones, and a rational B-spline tube over an ellipse, by a cubic through 257 points of a slant
+    /// path on it. Its rows are at 257 even parameters, so the cubic is off the surface by about
+    /// `(L / 256)^4 / (384 r^3)` for a path `L` long: under 1e-10 of the size. It is held to 1e-7 of
+    /// the size and 3e-7 (a cylinder's or cone's net is off it by up to 1.05e-7 at its seam), and the
+    /// same curve 1e-5 of the size out along x and y is past that.
+    #[test]
+    fn a_curve_across_the_seam_of_a_closed_surface_is_bounded_by_its_distance() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::{det, Vec3};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        let k = Kernel::default();
+        // (radius `r` at the bottom and `grow` times it at `h`)
+        let cone = |r: f64, grow: f64, h: f64| {
+            let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+            let mut c = crate::surface::cone::Cone::create_canonical(
+                &k,
+                &frame,
+                r,
+                r * grow,
+                h,
+                false,
+                false,
+            )
+            .unwrap();
+            c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 360.0, h))
+                .unwrap();
+            Surface::from(c)
+        };
+        let tube = |a: f64, b: f64, h: f64| {
+            let circle =
+                crate::primitive::api_curves::create_arc(Vec3::ZERO, 1.0, 0.0, 360.0).unwrap();
+            let (knots, counts) = circle.knots(None).unwrap();
+            let knots: Vec<f64> = knots
+                .iter()
+                .zip(&counts)
+                .flat_map(|(x, m)| (0..*m).map(|_| *x))
+                .collect();
+            let net: Vec<Vec<CPoint>> = circle
+                .control_points()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    [0.0, h]
+                        .map(|z| CPoint::new(p.x * a, p.y * b, z * p.w, p.w))
+                        .to_vec()
+                })
+                .collect();
+            let (n, m) = (net.len() - 1, knots.len() - 1);
+            let up = [0.0, 0.0, 1.0, 1.0];
+            Surface::from(BSplineSurface::from_data(n, 1, 2, 1, m, 3, &net, &knots, &up).unwrap())
+        };
+        for (name, surface, [a, b, grow, h]) in [
+            ("thin cylinder", cone(0.1, 1.0, 0.2), [0.1, 0.1, 1.0, 0.2]),
+            ("wide cylinder", cone(1e3, 1.0, 2e3), [1e3, 1e3, 1.0, 2e3]),
+            ("cone", cone(10.0, 0.5, 20.0), [10.0, 10.0, 0.5, 20.0]),
+            ("widening cone", cone(1.0, 3.0, 2.0), [1.0, 1.0, 3.0, 2.0]),
+            (
+                "elliptical tube",
+                tube(12.0, 8.0, 20.0),
+                [12.0, 8.0, 1.0, 20.0],
+            ),
+            ("needle tube", tube(3.0, 12.0, 20.0), [3.0, 12.0, 1.0, 20.0]),
+        ] {
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let size = a.max(b);
+            let limit = 3e-7 + 1e-7 * size;
+            for (from, to) in [
+                (-30.0, 30.0),
+                (30.0, -30.0),
+                (-29.0, 31.7),
+                (31.7, -29.0),
+                (-0.4, 60.0),
+                (17.3, -41.1),
+            ] {
+                let bound = |out: f64| {
+                    let params: Vec<f64> = (0..=256).map(|i| f64::from(i) / 256.0).collect();
+                    let points: Vec<Vec3> = params
+                        .iter()
+                        .map(|t| {
+                            let at = f64::to_radians(from + (to - from) * t);
+                            let up = 0.4 + 0.2 * t;
+                            let wide = (1.0 + (grow - 1.0) * up) * (1.0 + out);
+                            Vec3::new(a * wide * det::cos(at), b * wide * det::sin(at), h * up)
+                        })
+                        .collect();
+                    let curve = BSplineCurve::create_interpolating_curve_with_params(
+                        ParamMethod::ChordLength,
+                        3,
+                        3,
+                        &points,
+                        &[],
+                        None,
+                        false,
+                        Some(&params),
+                    )
+                    .unwrap();
+                    let within = [limit, limit];
+                    curve_surface_gap_bound_over_seams(
+                        &k,
+                        &surface,
+                        &domain,
+                        &curve,
+                        [0.0, 1.0],
+                        1e-9 * size,
+                        within,
+                        true,
+                    )
+                    .unwrap()
+                };
+                let on = bound(0.0);
+                assert!(
+                    on.is_some_and(|g| g <= limit),
+                    "{name}, {from} to {to}: {on:?}"
+                );
+                let off = bound(1e-5);
+                assert!(
+                    off.is_some_and(|g| g > limit),
+                    "{name}, {from} to {to}: {off:?}"
+                );
+            }
+        }
+    }
+
+    /// A point beside the seam, however little, whichever end of the closed parameter its nearest
+    /// point was read at: put on its own side, at its own distance. On a cylinder of radius 10,
+    /// points 1e-9 to 1e-3 mm either side; one away from the seam keeps its nearest point as read.
+    #[test]
+    fn a_nearest_point_read_across_the_seam_is_put_on_its_own_side() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::{det, Vec3};
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let mut round = crate::surface::cone::Cone::create_canonical(
+            &k, &frame, 10.0, 10.0, 20.0, false, false,
+        )
+        .unwrap();
+        round
+            .adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 360.0, 20.0))
+            .unwrap();
+        let round = Surface::from(round);
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let net = NetSurface::of(&k, &round, &[]).unwrap().unwrap();
+        let closed = closed_ranges(&k, &round, &domain).unwrap();
+        assert_eq!(closed.len(), 1);
+        let v = 0.5 * (lo.y + hi.y);
+        for along in [1e-9, 1e-7, 1e-6, 2e-5, 1e-3] {
+            for side in [1.0, -1.0] {
+                let at = side * along / 10.0;
+                let z = net.point(Point2::new(lo.x, v)).unwrap().z;
+                let point = Vec3::new(10.0 * det::cos(at), 10.0 * det::sin(at), z);
+                for read in [lo.x, hi.x] {
+                    let foot = beside_the_seam(&net, &domain, &closed, point, Point2::new(read, v));
+                    let gap = net.point(foot).unwrap().distance(point);
+                    assert!(gap < 1e-10, "{along:e} {side} from {read}: {gap:e}");
+                    assert_eq!(
+                        foot.x - lo.x < hi.x - foot.x,
+                        side > 0.0,
+                        "{along:e} {side} from {read}: {foot:?}"
+                    );
+                }
+            }
+        }
+        let away = Point2::new(lo.x + 0.3 * (hi.x - lo.x), v);
+        let point = net.point(away).unwrap();
+        assert_eq!(beside_the_seam(&net, &domain, &closed, point, away), away);
     }
 
     /// The knots a curve may bend at, by its continuity C^(p−m): a cubic's double and triple
