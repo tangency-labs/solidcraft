@@ -437,6 +437,42 @@ fn last_says(s: &Session) -> (Option<String>, Option<String>) {
     (r.error.clone(), r.warning.clone())
 }
 
+/// A loft whose end can only be fitted loosely is made and says so: over a jagged loop of twelve
+/// corners, about 194 across, the end lies about 0.0034 mm off, more than the 0.001 mm by which curves
+/// may miss each other and still meet. Between bent squares nothing is said.
+#[test]
+fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
+    let mut s = crate::session();
+    let loft = |s: &mut Session| run(s, "solid.loft", json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Hi" }], "operation": "new" }));
+    loops_sketch(&mut s, "Lo", &[&bent_square(0.0, 2.0)], &[]);
+    loops_sketch(&mut s, "Hi", &[&bent_square(30.0, 2.0)], &[]);
+    loft(&mut s);
+    assert_eq!(last_says(&s), (None, None));
+
+    let mut s = crate::session();
+    let low = [
+        [99.0, 6.0, 1.0],
+        [98.94, 6.08, 1.0],
+        [75.0, 34.0, -3.0],
+        [41.0, 84.0, -20.0],
+        [0.0, 91.0, 29.0],
+        [-60.0, 70.0, 13.0],
+        [-92.0, 22.0, -28.0],
+        [-81.0, -29.0, -7.0],
+        [-46.0, -63.0, 25.0],
+        [-5.0, -96.0, 25.0],
+        [31.0, -84.0, 24.0],
+        [78.0, -49.0, -24.0],
+    ];
+    loops_sketch(&mut s, "Lo", &[&low], &[]);
+    loops_sketch(&mut s, "Hi", &[&low.map(|[x, y, _]| [x, y, 60.0])], &[]);
+    loft(&mut s);
+    let (error, warning) = last_says(&s);
+    assert_eq!(error, None);
+    let warning = warning.unwrap();
+    assert!(warning.contains("end over section 1 lies up to 0.00") && !warning.contains("section 2"), "{warning}");
+}
+
 /// A parameter that raises one corner of a loft's first section by b takes the loop from flat to
 /// bent and back, in one loft: its lower end's mean height rises by b/4, so the volume to the flat
 /// square 30 above is 400 · (30 − b/4), but for a term in b³. The end is a height over the loop's

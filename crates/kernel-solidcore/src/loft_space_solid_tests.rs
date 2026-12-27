@@ -53,7 +53,7 @@ fn arched(h: f64, z: f64, b: f64) -> SpaceLoftSection {
 
 fn loft(sections: &[SpaceLoftSection]) -> crate::Result<(Body, Vec<Vec<usize>>)> {
     let joins = vec![Vec::new(); sections.len()];
-    loft_space_solid(sections, &joins, false)
+    loft_space_solid(sections, &joins, false).map(|(b, numbers, _)| (b, numbers))
 }
 
 /// The volume of a sound solid of `faces` faces and `edges` edges: closed, each edge between two
@@ -250,7 +250,7 @@ fn a_curved_end_is_proved_to_run_along_its_whole_loop() {
         let [start, _] = caps(&b);
         let around: Vec<usize> = (0..b.record().edges.len()).filter(|e| b.record().edges[*e].uses.iter().any(|u| u.face as usize == start)).collect();
         assert_eq!(around.len(), 4, "{what}");
-        let end = crate::fill::patch_edge_loop(&b, &around).unwrap();
+        let (end, _) = crate::fill::patch_edge_loop(&b, &around).unwrap();
         let faces = end.smlib().unwrap();
         let mut record = end.record().clone();
         assert!(crate::loft_space_solid::holds_its_edges(&record, &faces).unwrap(), "{what}");
@@ -483,6 +483,50 @@ fn a_loop_of_eight_corners_is_closed_in_a_short_loft_as_in_a_long_one() {
         assert!(close(between, area * 1940.0, 1e-7), "{between}");
         one_end(&end_net(&high, false), &end_net(&low, false), "60 and 2000 high");
     }
+}
+
+/// A loop of twelve corners, about 194 across, with a side of 0.1 (0.06 by 0.08, level): no grid follows
+/// it within 1e-5 of its size (0.0019), so its end is held to a twentieth of that side, 0.005, and lies
+/// about 0.0034 off it (by a separate reckoning of the fit), which the loft says. Its edges hold twice the
+/// tolerance, 0.01, and it closes: twelve walls and two ends on 36 edges, each between two faces, the
+/// side of 0.1 still there at both ends with its two corners apart. Under the loop's flat shadow at 60 and
+/// at 260 the walls are upright, so the second loft is the first and a prism 200 high of the shadow's
+/// area, 24100.62 by the shoelace formula.
+///
+/// Another such loop, which no grid follows within 0.005 (0.012 at best), is refused.
+#[test]
+fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
+    let held = [[99.0, 6.0, 1.0], [98.94, 6.08, 1.0], [75.0, 34.0, -3.0], [41.0, 84.0, -20.0], [0.0, 91.0, 29.0], [-60.0, 70.0, 13.0]];
+    let held =
+        [held, [[-92.0, 22.0, -28.0], [-81.0, -29.0, -7.0], [-46.0, -63.0, 25.0], [-5.0, -96.0, 25.0], [31.0, -84.0, 24.0], [78.0, -49.0, -24.0]]];
+    let held: Vec<[f64; 3]> = held.concat();
+    let made = |z: f64| {
+        let (b, _, loose) = loft_space_solid(&[ring(&held, 0, false), flat(&held, z)], &[vec![], vec![]], false).unwrap();
+        let [(0, off)] = loose[..] else { panic!("{z}: one loose end, at the first section: {loose:?}") };
+        assert!(off > 0.0019 && off <= 0.005, "{z}: {off}");
+        let v = solid(&b, 14, 36, "a short side");
+        let r = b.record();
+        let start = caps(&b)[0] as u32;
+        let around: Vec<_> = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face == start)).collect();
+        assert_eq!(around.len(), 12, "{z}");
+        assert!(around.iter().all(|e| e.tolerance >= off), "{z}: an edge that claims less than the gap");
+        let long = |e: &solidcore_record::brep::Edge| {
+            let [p, q] = e.vertices.map(|v| Vec3::from(r.vertices[v as usize].point));
+            (p - q).len()
+        };
+        let short: Vec<f64> = r.edges.iter().map(long).filter(|l| *l < 1.0).collect();
+        assert_eq!(short.len(), 2, "{z}: {short:?}");
+        assert!(short.iter().all(|l| (l - 0.1).abs() < 1e-6), "{z}: {short:?}");
+        v
+    };
+    let between = made(260.0) - made(60.0);
+    assert!(close(between, 24100.62 * 200.0, 1e-6), "{between}");
+    let past = [[92.0, -13.0, 5.0], [91.94, -12.92, 5.0], [78.0, 55.0, -14.0], [50.0, 86.0, -26.0], [-13.0, 90.0, 27.0], [-52.0, 77.0, -25.0]];
+    let past =
+        [past, [[-86.0, 27.0, 21.0], [-93.0, -15.0, -21.0], [-67.0, -73.0, 21.0], [-20.0, -73.0, -28.0], [37.0, -66.0, 17.0], [85.0, -44.0, 26.0]]];
+    let past: Vec<[f64; 3]> = past.concat();
+    let refused = loft(&[ring(&past, 0, false), flat(&past, 60.0)]).unwrap_err();
+    assert!(matches!(&refused, KernelError::Failed(m) if m.contains("over section 1 could not be closed")), "{refused:?}");
 }
 
 /// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no

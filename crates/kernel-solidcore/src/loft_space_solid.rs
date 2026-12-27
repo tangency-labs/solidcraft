@@ -32,6 +32,9 @@ const CUTS: u32 = 24;
 /// without a surface fitted through it.
 const INSTEAD: &str = "make that loop flat, or end the loft on a flat section there";
 
+/// A solid loft, what each section's segments are, and its loose ends ([`loft_space_solid`]).
+pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
+
 /// The solid lofted through `sections`, all closed: 3D sketch loops that need not be flat, and
 /// planar profiles. `joins[s]` says which pieces of a planar section `s` come from the sketch
 /// curve of the piece before them; the pieces of one curve of a 3D loop are one curve always.
@@ -40,7 +43,8 @@ const INSTEAD: &str = "make that loop flat, or end the loft on a flat section th
 /// Its faces' history: the caps [`crate::history::FaceOrigin::Cap`], the walls the section
 /// segments they are skinned from, numbered section after section. The second value says for each
 /// section what those segments are: a planar section's own segments, a 3D loop's drawn curves by
-/// their place in its path.
+/// their place in its path. The third names the ends that could only be fitted loosely: the section's
+/// place and how far (mm) the end lies off its loop there, more than the fit's own tolerance.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for fewer than 2 or more than 50 sections, one that is open, has no
@@ -48,7 +52,7 @@ const INSTEAD: &str = "make that loop flat, or end the loft on a flat section th
 /// [`KernelError::Failed`] where an end cannot be closed (the section is named) or the solid
 /// would pass through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it
 /// was at; else the walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
-pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<LoftedSolid> {
     solid_through(sections, joins, homogeneous_spacing).map_err(|e| match e {
         e @ KernelError::Stopped(_) => e,
         // a step that was stopped may say only that it failed, which is no answer about the loft
@@ -58,14 +62,18 @@ pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homo
 }
 
 /// [`loft_space_solid`], step by step.
-fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<LoftedSolid> {
     if let Some(k) = sections.iter().position(|s| !space_loft_section_closed(s)) {
         return Err(KernelError::Invalid(format!("loft section {} is not closed: a solid loft takes closed loops", k + 1)));
     }
     // No rails: the fit says nothing. Closed sections: nor does how open halves are matched.
     let (walls, numbers) = lofted_sheet_space(sections, Some(joins), &[], crate::RailFit::Scale, true, homogeneous_spacing, false)?;
     let [first, last] = ends_of(&walls, sections)?;
-    let caps = [closed_end(&walls, &first, 1)?, closed_end(&walls, &last, sections.len())?];
+    let (start, start_off) = closed_end(&walls, &first, 1)?;
+    let (end, end_off) = closed_end(&walls, &last, sections.len())?;
+    let caps = [start, end];
+    let last = sections.len().saturating_sub(1);
+    let loose = [(0, start_off), (last, end_off)].into_iter().filter_map(|(k, off)| Some((k, off?))).collect();
     if meet(&caps)? {
         return Err(KernelError::Invalid(format!(
             "the loft's two ends, over sections 1 and {}, meet or pass through each other: move the sections apart",
@@ -74,7 +82,7 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
     }
     let solid = sewn(walls, caps)?;
     sound(&solid, sections)?;
-    Ok((solid, numbers))
+    Ok((solid, numbers, loose))
 }
 
 /// The free edges of `walls` at the first section and at the last: the loop nearer the point the
@@ -114,12 +122,13 @@ fn start_of(section: &SpaceLoftSection) -> Result<Option<Vec3>> {
     })
 }
 
-/// The face over the free edges `edges` of `walls`, the end at section `section` (from 1).
-fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<Body> {
+/// The face over the free edges `edges` of `walls`, the end at section `section` (from 1), and how far
+/// off them it is where it could only be fitted loosely ([`crate::fill::patch_edge_loop`]).
+fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<(Body, Option<f64>)> {
     let unclosed = |why: &str| {
         KernelError::Failed(format!("the loft's end over section {section} could not be closed, whose loop is not flat ({why}): {INSTEAD}"))
     };
-    let cap = crate::fill::patch_edge_loop(walls, edges).map_err(|e| match e {
+    let (cap, off) = crate::fill::patch_edge_loop(walls, edges).map_err(|e| match e {
         // work that was stopped, or a fault of the kernel's own, says nothing about the loop
         e @ (KernelError::Stopped(_) | KernelError::Internal(_)) => e,
         e => unclosed(&e.failed_words().unwrap_or_else(|| e.to_string())),
@@ -128,7 +137,7 @@ fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<Body> {
     if !holds_its_edges(cap.record(), &faces)? {
         return Err(unclosed("the surface fitted through it is not proved to run along it all the way"));
     }
-    Ok(cap)
+    Ok((cap, off))
 }
 
 /// Whether each edge of `record`, whose body `faces` is, is proved to lie within the edge's own

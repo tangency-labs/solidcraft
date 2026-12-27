@@ -2425,11 +2425,15 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
 }
 
 /// The solid lofted through closed loops of 3D sketch curves that need not be flat, planar
-/// profiles beside them, and what each section's segments are.
+/// profiles beside them, what each section's segments are, and how far its loose ends are off.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_space_solid(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+pub fn loft_space_solid(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _homogeneous_spacing: bool,
+) -> Result<(Body, Vec<Vec<usize>>, Vec<(usize, f64)>)> {
     refused("loft space solid")
 }
 

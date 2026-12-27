@@ -289,6 +289,15 @@ impl LoopShape {
         self.sides.len()
     }
 
+    /// The length of the loop's shortest side.
+    #[must_use]
+    pub fn shortest_side(&self) -> f64 {
+        self.sides
+            .iter()
+            .map(|side| side.iter().map(|s| s.length).sum::<f64>())
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// The edge the loop starts on, and whether it runs along it.
     #[must_use]
     pub fn first(&self) -> Option<(usize, bool)> {
@@ -324,7 +333,7 @@ impl LoopShape {
         let lengths: Vec<f64> = self
             .sides
             .iter()
-            .map(|side| side.iter().map(|s| s.length).sum())
+            .map(|side| side.iter().map(|s| s.length).sum::<f64>())
             .collect();
         let total: f64 = lengths.iter().sum();
         let mut pieces = Vec::new();

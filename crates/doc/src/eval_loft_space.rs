@@ -65,12 +65,21 @@ enum Named {
 /// The solid lofted through `sections`, one of them at least a 3D sketch loop that is not flat,
 /// each other a profile of its sketch or a flat 3D loop. The kernel makes the walls Surface Loft
 /// makes through the same loops and closes both ends (`loft_space_solid`); the faces are named as
-/// every solid loft's are: `start`, `end`, and each side by the curves it runs between.
+/// every solid loft's are: `start`, `end`, and each side by the curves it runs between. An end that
+/// lies off its loop by more than curves may and still meet ([`kernel::PATH_JOIN`]) because it could not
+/// be fitted closer is named in `warning`.
 ///
 /// # Errors
 /// A section that is not one closed loop, has a hole or, where it is not flat, closed curves inside
 /// it; a loop that has lost a curve or no longer closes; whatever the kernel refuses.
-pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sections: &[LoftSection], homogeneous_spacing: bool) -> Result<Traced> {
+pub(super) fn through_loops(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[LoftSection],
+    homogeneous_spacing: bool,
+    warning: &mut Option<String>,
+) -> Result<Traced> {
     let mut given: Vec<kernel::SpaceLoftSection> = Vec::with_capacity(sections.len());
     let mut joins: Vec<Vec<bool>> = Vec::with_capacity(sections.len());
     let mut named: Vec<Named> = Vec::with_capacity(sections.len());
@@ -121,7 +130,16 @@ pub(super) fn through_loops(doc: &Document, st: &ModelState, f: &Feature, sectio
             named.push(Named::Segments(ids));
         }
     }
-    let (body, numbers) = kernel::loft_space_solid(&given, &joins, homogeneous_spacing)?;
+    let (body, numbers, loose) = kernel::loft_space_solid(&given, &joins, homogeneous_spacing)?;
+    for (k, off) in loose.into_iter().filter(|(_, off)| *off > kernel::PATH_JOIN) {
+        super::append_warning(
+            warning,
+            format!(
+                "the loft's end over section {} lies up to {off:.4} mm off its loop, which turns too sharply for one smooth face to follow it closer: make the loop flatter, or flat, for a closer end",
+                k + 1
+            ),
+        );
+    }
     let lost = || DocError::Invalid("the loft's walls name a curve its sections do not have".into());
     let mut roles = Vec::with_capacity(named.len());
     for (k, n) in named.iter().enumerate() {

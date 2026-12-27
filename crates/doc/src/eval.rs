@@ -26812,7 +26812,7 @@ fn feature_tools_with_constructor(
                         "not supported yet: {extra} on a loft through a 3D sketch loop that is not flat: remove them, or make the loop flat"
                     )));
                 }
-                return Ok(vec![loft_space::through_loops(doc, st, f, sections, !*measured_spacing)?]);
+                return Ok(vec![loft_space::through_loops(doc, st, f, sections, !*measured_spacing, warning)?]);
             }
             let mut secs = Vec::new();
             let mut sketches = Vec::new();

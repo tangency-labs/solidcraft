@@ -527,7 +527,9 @@ fn a_loops_pieces_are_about_as_long_as_each_other() {
     assert_eq!(count(&square, 8), [2, 2, 2, 2]);
     assert_eq!(count(&square, 9), [3, 3, 3, 3]);
     assert_eq!(square.pieces(8)[1], (0, [0.5, 1.0]));
-    let mut got = count(&loop_of([30.0, 10.0], 0.0), 5);
+    let flat = loop_of([30.0, 10.0], 0.0);
+    assert!((flat.shortest_side() - 10.0).abs() < 1e-12);
+    let mut got = count(&flat, 5);
     got.sort_unstable();
     assert_eq!(got, [1, 1, 2, 2]);
 }

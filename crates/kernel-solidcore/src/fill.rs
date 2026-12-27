@@ -699,18 +699,22 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 ///
 /// A loop too jagged for every grid within the first tolerance takes the closest grid within a
 /// looser one, up to [`LOOSER`]'s last: what a body as many times longer than the loop would have
-/// allowed, but by the loop alone.
+/// allowed, but by the loop alone. That tolerance stays under a [`SIDE_PARTS`]th of the loop's
+/// shortest side, so that its corners are told apart. The second value is how far such an end lies off
+/// the loop's points; `None` for one within the first tolerance.
 ///
 /// A loop that bounds no height field gets the general fill, whose patches end on the body's own
 /// edges: its surface is the same for two bodies that cut the loop into the same edges. One with an
-/// edge that has no spline form (a bare circle, a traced curve) has no shape to read, and is closed
-/// as Patch closes it: its plane first, so a flat end needs no spline form.
-pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
+/// edge that has no spline form ([`has_spline_form`]) has no shape to read: it is closed by its plane
+/// where it is flat, and refused where it is not, since no fitted surface can end on such an edge.
+pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Option<f64>)> {
     let record = crate::native::brep_record(body)?;
     let mut chain = closed_chain(&record, edges.to_vec())?;
-    let Ok(shape) = loop_shape(&record, &chain) else {
-        return fill_chain(body, &record, &chain, 0.0, None);
-    };
+    let bare = |&(e, _): &(usize, bool)| record.edges.get(e).is_some_and(|edge| !has_spline_form(edge.parameters()));
+    if chain.iter().any(bare) {
+        return Ok((fill_chain(body, &record, &chain, 0.0, None)?, None));
+    }
+    let shape = loop_shape(&record, &chain)?;
     // The edges as the loop's shape runs them.
     let (first, along) = shape.first().ok_or_else(|| KernelError::Failed("patch: the loop's start".into()))?;
     chain.rotate_left(first);
@@ -728,7 +732,8 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
     let curves = chain.iter().map(|&(e, _)| Some(&record.edges.get(e)?.curve)).collect::<Option<Vec<_>>>();
     let plane = curves.and_then(|curves| FlatLoop::through(points, &curves, flat_tolerance(size))?.surface());
     if let Some(plane) = plane {
-        return patch_body(body, &record, &chain, &[chain.len()], plane, Facing { ccw: true, sheet: None }, &Pcurves::Computed, tol);
+        let made = patch_body(body, &record, &chain, &[chain.len()], plane, Facing { ccw: true, sheet: None }, &Pcurves::Computed, tol)?;
+        return Ok((made, None));
     }
     // As many pieces as the loop's length needs, and no more than the fill takes.
     let most = u32::try_from(MAX_LOOP_SIDES.saturating_sub(shape.sides())).unwrap_or(0);
@@ -737,21 +742,22 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
         let &(side, [a, z]) = pieces.get(k)?;
         shape.point(side, a + (z - a) * t)
     };
-    let looser = LOOSER.map(|by| fitted_tolerance(size * by));
+    let looser = LOOSER.map(|by| fitted_tolerance(size * by).min(shape.shortest_side() / SIDE_PARTS).max(tol));
     let rule = FillRule { tol, loosest: looser.into_iter().fold(tol, f64::max), alike: solidcore_nurbs::loop_shape::ALIKE };
     match solidcraft_geom::fill::fill_loop_by(pieces.len(), &mut point, rule, 0.0) {
         Ok(fill) => {
+            let off = (fill.deviation > tol).then_some(fill.deviation);
             // The edges hold the gap that was needed.
             let tol = [tol].into_iter().chain(looser).find(|t| fill.deviation <= *t).unwrap_or(rule.loosest);
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             let facing = Facing { ccw: fill.counter_clockwise, sheet: None };
             let surface = crate::surfaces::spline_surface(&fill.surface);
-            patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)
+            Ok((patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?, off))
         }
         // Not a height field over its plane.
         Err(SplineError::Unsupported(_)) => {
             let orders = vec![Continuity::G0; chain.len()];
-            general_fill(body, &record, &chain, &orders, &[], 0.0, tol).map(|(b, _)| b)
+            general_fill(body, &record, &chain, &orders, &[], 0.0, tol).map(|(b, _)| (b, None))
         }
         Err(e) => Err(spline_error(e)),
     }
@@ -762,6 +768,19 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
 /// radius up and down, misses the first about one time in six and hardly ever the second; of twelve
 /// corners, one in three misses the second and few the third.
 const LOOSER: [f64; 2] = [10.0, 100.0];
+/// A looser tolerance is at most the loop's shortest side over this. An end's vertices hold four times
+/// its gap ([`hold_gap`]) and it is sewn to the walls at ten times it, so two corners stay apart by more
+/// than what their vertices hold together, and the end is sewn at half the side at most.
+const SIDE_PARTS: f64 = 20.0;
+
+/// Whether the curve is a polynomial or rational one, whose control points [`iso_edge`] reads. A circle
+/// or ellipse held without its NURBS form and a traced curve are not.
+fn has_spline_form(curve: &b::Curve) -> bool {
+    match curve {
+        b::Curve::Line { .. } | b::Curve::Polyline { .. } | b::Curve::Spline { .. } | b::Curve::RationalSpline { .. } => true,
+        b::Curve::Circle { .. } | b::Curve::Ellipse { .. } | b::Curve::SurfaceIntersection { .. } => false,
+    }
+}
 
 /// At how many places along each side of a loop its size and its plane are read.
 const SHAPE_POINTS: u32 = 16;
@@ -1557,7 +1576,8 @@ mod tests {
         let edge = &mut walls.edges[rim];
         (edge.curve, edge.nurbs, edge.interval) = (b::Curve::Circle { frame, radius: 10.0 }, None, [0.0, std::f64::consts::TAU]);
         let walls = Body::from_record(walls).unwrap();
-        let end = super::patch_edge_loop(&walls, &[rim]).unwrap();
+        let (end, off) = super::patch_edge_loop(&walls, &[rim]).unwrap();
+        assert_eq!(off, None);
         assert!(matches!(first_surface(&end), b::Surface::Plane { .. }));
         let area = measure(&end).unwrap().area;
         assert!((area - 100.0 * std::f64::consts::PI).abs() < 1e-6, "{area}");

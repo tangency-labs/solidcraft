@@ -123,7 +123,11 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
 }
 
 /// [`solidcraft_kernel_solidcore::loft_space_solid`], marking the Loft operation's family used.
-pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<(Body, Vec<Vec<usize>>)> {
+pub fn loft_space_solid(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    homogeneous_spacing: bool,
+) -> Result<solidcraft_kernel_solidcore::LoftedSolid> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::loft_space_solid(sections, joins, homogeneous_spacing)
 }
