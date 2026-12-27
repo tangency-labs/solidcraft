@@ -28,7 +28,7 @@ fn importing_a_theme_reports_in_the_interface_language() {
     assert_eq!(status(&app), ("Designdatei importiert: Papier".into(), false));
     super::import_theme_bytes(&mut app, vec![0xff, 0xfe]);
     let (said, error) = status(&app);
-    assert!(error && said.starts_with("Designdatei importieren: "), "{said}");
+    assert!(error && said.starts_with("Die Designdatei konnte nicht importiert werden: "), "{said}");
 }
 
 /// A theme named like an engine sentence keeps its name.
@@ -59,7 +59,7 @@ fn recovering_over_unsaved_changes_reports_in_the_interface_language() {
     assert!(app.session.is_dirty());
     let entry = solidcraft_engine::recovery::Entry { id: "e1".into(), path: None, name: "Halter".into(), saved_at: 0, features: 1 };
     crate::recovery_ui::apply(&mut app, entry, true);
-    let said = "Vor dem Wiederherstellen eines anderen Designs die Änderungen am offenen Design speichern oder verwerfen";
+    let said = "Vor dem Wiederherstellen eines anderen Designs die Änderungen am geöffneten Design speichern oder verwerfen";
     assert_eq!(status(&app), (said.into(), true));
     assert_eq!(app.recoverable.len(), 1, "the entry is still offered");
 }
