@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect_unused_step_data": "Unused STEP Data"
+  },
+  "ar": {
+    "cmd.inspect_unused_step_data": "بيانات STEP غير المستخدمة"
+  },
+  "de": {
+    "cmd.inspect_unused_step_data": "Nicht genutzte STEP-Daten"
+  },
+  "he": {
+    "cmd.inspect_unused_step_data": "נתוני STEP שלא נוצלו"
+  },
+  "ja": {
+    "cmd.inspect_unused_step_data": "未使用の STEP データ"
+  },
+  "ko": {
+    "cmd.inspect_unused_step_data": "사용되지 않은 STEP 데이터"
+  },
+  "vi": {
+    "cmd.inspect_unused_step_data": "Dữ liệu STEP chưa dùng"
+  },
+  "zh": {
+    "cmd.inspect_unused_step_data": "未使用的 STEP 数据"
+  }
+}

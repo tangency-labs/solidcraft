@@ -415,6 +415,20 @@ fn is_tolerance(e: &Entity) -> bool {
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
+    counted_notes_and_drawings(ex).0
+}
+
+/// How many text notes and only drawn callouts [`notes_and_drawings`] counts.
+pub(super) fn notes_and_drawn(ex: &Exchange) -> usize {
+    counted_notes_and_drawings(ex).1
+}
+
+/// Whether `e` is a datum feature, datum target, tolerance or dimension, read or not.
+pub(super) fn is_item(e: &Entity) -> bool {
+    e.has("DATUM_FEATURE") || is_datum_target(e) || is_tolerance(e) || is_dimension(e)
+}
+
+fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
     let mut notes: BTreeSet<u64> = BTreeSet::new();
     // The callouts and drawn annotations linked to a datum, tolerance or dimension, and to texts.
     let mut semantic: BTreeSet<u64> = BTreeSet::new();
@@ -479,7 +493,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
     if drawn > 0 {
         out.push(format!("{}: only drawn, with no datum, tolerance or dimension to read", count(drawn, "callout")));
     }
-    out
+    (out, notes.len() + drawn)
 }
 
 /// What the file's other records say of a tolerance.

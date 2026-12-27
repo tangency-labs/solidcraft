@@ -797,3 +797,27 @@ fn grazing_cut_names_the_original_selectable_face() {
     }
     assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
 }
+
+/// What a STEP file holds that the import did not use is one note on stderr, by kind, and no
+/// warning: `--fail-on-import-warnings` goes on (#39233).
+#[test]
+fn what_a_step_import_did_not_use_is_a_note_and_no_warning() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let mut session = solidcraft_engine::Session::default();
+    session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+    session.execute("file.export", &json!({"path": part})).unwrap();
+    let eval = || {
+        let output = cli().args(["eval", "--fail-on-import-warnings"]).arg(&part).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    assert!(!eval().contains("not used"), "a part alone has nothing left");
+    let text = std::fs::read_to_string(&part).unwrap();
+    let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
+    let more = "#9001=KINEMATIC_JOINT('hinge',#1,#1);\n#9002=HARNESS_SEGMENT('W1','',#1,.T.);\n#9003=HARNESS_SEGMENT('W2','',#1,.T.);\n";
+    std::fs::write(&part, format!("{head}{more}ENDSEC;{tail}")).unwrap();
+    let stderr = eval();
+    assert_eq!(stderr.matches("part.step: note: not used from the file: joints (1), wire harness segments (2)\n").count(), 1, "{stderr}");
+}
