@@ -3784,7 +3784,8 @@ fn a_piece_is_put_back_whole_when_its_source_has_another_number_of_points() {
 /// Three pieces one after the other, whose source moves by 50 and gains two knots, and with them each
 /// piece two points: six in all, after two for the source. In a sketch with room for those eight the
 /// pieces follow. With room for seven none does, though two of them would fit: all three are ordinary
-/// splines where they were, still joined.
+/// splines where they were, still joined. An end goes to its share of the length, which is measured to
+/// about 1e-8 of some 80 mm for each of a few spans, so within 1e-5.
 #[test]
 fn pieces_with_shared_ends_follow_all_or_stay_all_where_the_sketch_is_full() {
     let up = |p: Vec2| p + Vec2::new(0.0, 50.0);
@@ -3813,7 +3814,7 @@ fn pieces_with_shared_ends_follow_all_or_stay_all_where_the_sketch_is_full() {
             if follow {
                 let (at, [from, to]) = (along(&sk, id), ends_of(&sk, id));
                 assert!(at.iter().all(|p| p.dist(up(on_s(p.x))) < 1e-9), "{id}: {at:?}");
-                assert!((from.x - x[0]).abs() < 1e-6 && (to.x - x[1]).abs() < 1e-6, "{id} from {from:?} to {to:?}");
+                assert!(from.dist(up(on_s(x[0]))) < 1e-5 && to.dist(up(on_s(x[1]))) < 1e-5, "{id} from {from:?} to {to:?}");
             } else {
                 assert_eq!((along(&sk, id), ends_of(&sk, id)), (along(&was, id), ends_of(&was, id)), "{id} is as it was");
             }
