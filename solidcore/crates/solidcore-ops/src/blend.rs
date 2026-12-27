@@ -8131,6 +8131,41 @@ fn rims_before_feet(
     made.map(Some)
 }
 
+/// What `turn` makes with `options`, a turn of [`rims_then_feet`]. Where it is refused having kept an
+/// edge ([`edges_kept`]: a turn of one edge does, as a lone round), what it makes rolling past that
+/// edge; refused both ways, the first refusal, with what the session held for it.
+///
+/// A caller rolls a refused blend past the edges it kept, all of it built again. A turn refused
+/// both ways has had that, so it leaves the count as it was and the rims are not built twice more
+/// (tangency-labs/solidcraft#41317). `turn` leaves its body as it was where it refuses.
+fn or_rolled_past<T>(options: BlendOptions, turn: impl Fn(BlendOptions) -> Result<T>) -> Result<T> {
+    let kept = edges_kept();
+    let refused = match turn(options) {
+        Err(e)
+            if options.edge_overflow == EdgeOverflow::KeepEdges
+                && edges_kept() != kept
+                && !ends_the_work(&e) =>
+        {
+            e
+        }
+        made => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    EDGES_KEPT.with(|n| n.set(kept));
+    let past = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    match turn(past) {
+        Err(e) if !ends_the_work(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
+}
+
 /// The two turns of [`rims_before_feet`]: the picks at `places` of `body` as it was when it had been
 /// open to change `seen` times, those `first` says before the others.
 ///
@@ -8153,17 +8188,6 @@ fn rims_then_feet(
     } = asked;
     #[cfg(test)]
     RIMS_TURNS.with(|n| n.set(n.get() + 1));
-    // the asked blend is of several edges, which rolls past a face it is bigger than whatever is
-    // asked ([`blend_session`]): so do its turns, a lone edge's among them. Where one kept its
-    // edges, the caller built all of a refused blend once more to roll past
-    // (tangency-labs/solidcraft#41317)
-    let options = BlendOptions {
-        edge_overflow: match options.edge_overflow {
-            EdgeOverflow::KeepEdges => EdgeOverflow::RollPast,
-            other => other,
-        },
-        ..options
-    };
     let (out, copied) = body.copy_counted()?;
     if copied != seen {
         return Err(Error::ChangedMeanwhile);
@@ -8178,22 +8202,25 @@ fn rims_then_feet(
         }
     }
     // the caller's judge is asked of the body it keeps, after the second turn
-    let rims = blend_impl_in(
-        &out,
-        None,
-        Blend::Round,
-        &at,
-        &sizes,
-        &turns,
-        &[],
-        Corners::Filled,
-        BlendOptions {
-            judge: None,
-            ..options
-        },
-        InTurn::No,
-        split,
-    )?;
+    let judged_last = BlendOptions {
+        judge: None,
+        ..options
+    };
+    let rims = or_rolled_past(judged_last, |options| {
+        blend_impl_in(
+            &out,
+            None,
+            Blend::Round,
+            &at,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::No,
+            split,
+        )
+    })?;
     // what the rims left of the other edges: the edges whose middles lie on them
     let left = with_body(CALL, &out, |k, b| {
         let faces = b.face_list().to_vec();
@@ -8284,19 +8311,21 @@ fn rims_then_feet(
         .iter()
         .filter_map(|&(_, i)| edge_turns.get(i).copied())
         .collect();
-    let foot = blend_impl_in(
-        &out,
-        None,
-        Blend::Round,
-        &at,
-        &sizes,
-        &turns,
-        &[],
-        Corners::Filled,
-        options,
-        InTurn::No,
-        split,
-    )?;
+    let foot = or_rolled_past(options, |options| {
+        blend_impl_in(
+            &out,
+            None,
+            Blend::Round,
+            &at,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::No,
+            split,
+        )
+    })?;
     // the marks off; the faces both turns made, by index
     let made = with_body(CALL, &out, |_, b| {
         let mut made = foot.made.clone();

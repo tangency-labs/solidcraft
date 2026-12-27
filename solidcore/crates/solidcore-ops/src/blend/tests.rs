@@ -752,7 +752,8 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     let refused = refused.into_inner();
     assert!(refused[0].is_err(), "it builds now: take another part");
     assert_eq!(refused[0], refused[1]);
-    // the turns roll past as the blend of several edges does: a caller has nothing to ask again
+    // a turn refused keeping an edge has been tried rolling past it: a caller has nothing to ask
+    // again
     assert_eq!(edges_kept(), kept);
     let bar = on(
         crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
@@ -771,6 +772,78 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     assert_eq!(turns(&|| round(&disc, &picks, 1.5).unwrap()), 1);
     let volume = disc.volume(1e-9).unwrap();
     assert!((volume - 7400.7237).abs() < 5e-3, "{volume}");
+}
+
+/// tangency-labs/solidcraft#41317: a turn refused keeping an edge rolls past it by itself, once,
+/// and refused both ways it keeps the first refusal and leaves nothing for a caller to try again.
+#[test]
+fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
+    let options = BlendOptions::default();
+    assert_eq!(options.edge_overflow, EdgeOverflow::KeepEdges);
+    // a turn that keeps an edge where it is asked to, and what it says each way
+    let tried = |keeping: Result<u8>, past: Result<u8>| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let before = edges_kept();
+        let made = or_rolled_past(options, |o| {
+            asked.borrow_mut().push(o.edge_overflow);
+            if o.edge_overflow.keeps_edges() {
+                EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+                return keeping.clone();
+            }
+            past.clone()
+        });
+        (made, asked.into_inner(), edges_kept() != before)
+    };
+    let (keep, roll) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
+    let (first, second) = (Error::Empty, Error::Exception);
+    assert_eq!(tried(Ok(1), Ok(2)), (Ok(1), vec![keep], true));
+    assert_eq!(
+        tried(Err(first.clone()), Ok(2)),
+        (Ok(2), vec![keep, roll], false)
+    );
+    assert_eq!(
+        tried(Err(first.clone()), Err(second)),
+        (Err(first.clone()), vec![keep, roll], false)
+    );
+    assert_eq!(
+        tried(Err(first.clone()), Err(Error::Cancelled)),
+        (Err(Error::Cancelled), vec![keep, roll], false)
+    );
+    assert_eq!(
+        tried(Err(Error::Cancelled), Ok(2)),
+        (Err(Error::Cancelled), vec![keep], true)
+    );
+    // a turn that kept no edge rolled past already
+    let runs = std::cell::Cell::new(0);
+    let made: Result<u8> = or_rolled_past(options, |_| {
+        runs.set(runs.get() + 1);
+        Err(first.clone())
+    });
+    assert_eq!((made, runs.get()), (Err(first), 1));
+}
+
+/// tangency-labs/solidcraft#41317: the refusal of a foot says why, as the lone round keeping its
+/// edges finds it: a post stands a millionth of a millimetre past a plate's side, so the plate's top
+/// narrows to a point there.
+#[test]
+fn a_foot_refused_after_its_rims_says_where_the_face_narrows() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let plate = crate::boolean::boolean(
+        crate::make_box([-30.0, -9.614, 0.0], [60.0, 19.228, 1.75]).unwrap(),
+        crate::make_cylinder([-3.456, 5.010_001, 0.0], 4.604, 13.75).unwrap(),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let picks = edges_at(&plate, 1.75, -1e-6);
+    let kept = edges_kept();
+    let refused = blend(&plate, Blend::Round, &picks, &[2.53], &[], Corners::Filled).map(|_| ());
+    assert!(
+        matches!(refused, Err(Error::FaceClosesToPoint { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(edges_kept(), kept);
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
