@@ -6108,6 +6108,40 @@ fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     })
 }
 
+/// Whether any vertex of the picked edges has three or more incident edges, all of which are
+/// picked. Only such a corner differs between `ChamferCorner::Mitre` and `ChamferCorner::Facet`.
+fn has_all_picked_corner(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    read_body("has_all_picked_corner", body, |_, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            if let Some(&e) = edge_order.get(i) {
+                if b.edge_list().contains(&e) {
+                    picked.push(e);
+                }
+            }
+        }
+        let mut seen_vertices = Vec::new();
+        for &e in &picked {
+            for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                if seen_vertices.contains(&v) {
+                    continue;
+                }
+                seen_vertices.push(v);
+                let incident = vertex::edges(b, v, None)?;
+                if incident.len() >= 3 && incident.iter().all(|inc| picked.contains(inc)) {
+                    return Ok(Ok::<_, Error>(true));
+                }
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
 /// The routes of [`blend_impl_in`], without the split's last try.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_routes(
@@ -6146,6 +6180,13 @@ fn blend_routes(
         return Err(Error::Unsupported(
             "a chamfer's corners are bevelled: they take no setback",
         ));
+    }
+    let mut options = options;
+    if kind == Blend::Chamfer
+        && options.chamfer_corner == ChamferCorner::Facet
+        && !has_all_picked_corner(body, order, edges)?
+    {
+        options.chamfer_corner = ChamferCorner::Mitre;
     }
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
@@ -6305,7 +6346,11 @@ fn blend_routes(
     // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
-    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+    if kind == Blend::Chamfer
+        && options.chamfer_corner == ChamferCorner::Mitre
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+    {
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
@@ -6378,6 +6423,7 @@ fn blend_routes(
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
     // (a swept turn is not a mitre: those rounds are the executives' to build or refuse)
     if matches!(kind, Blend::Chamfer | Blend::Round)
+        && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
         && in_turn == InTurn::No
         && setbacks.is_empty()
         && corners == Corners::Filled
@@ -6908,6 +6954,7 @@ fn blend_routes(
             if in_turn == InTurn::No
                 && limit.get().near
                 && matches!(kind, Blend::Round | Blend::Chamfer)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
@@ -6955,6 +7002,7 @@ fn blend_routes(
                     Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }
                 ))
                 && matches!(kind, Blend::Chamfer | Blend::Round)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && setbacks.is_empty() =>
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
@@ -7024,6 +7072,7 @@ fn blend_routes(
             // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
             // result; the rounds were tried before the executives
             if kind == Blend::Chamfer
+                && options.chamfer_corner == ChamferCorner::Mitre
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && !any_swept(turn, edge_turns)
@@ -7080,6 +7129,7 @@ fn blend_routes(
             // a whole circular rim's round or chamfer likewise, its section turned about the
             // rim's axis ([`solidcore::blend::rim_run_out`])
             if matches!(kind, Blend::Round | Blend::Chamfer)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && in_turn == InTurn::No
                 && !any_swept(turn, edge_turns)
             {
@@ -7190,6 +7240,7 @@ fn blend_routes(
             // ([`taken_whole::at_limit_apart`])
             let taken_at_limit = in_turn == InTurn::No
                 && limit.get().at
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
@@ -7394,6 +7445,7 @@ fn blend_routes(
         // refused for anything else but the picks: nothing above is tried for those
         Err(refused)
             if kind == Blend::Chamfer
+                && options.chamfer_corner == ChamferCorner::Mitre
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
