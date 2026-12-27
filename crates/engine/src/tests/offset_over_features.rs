@@ -764,8 +764,8 @@ fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "B"}));
         run(&mut s, "solid.offset_face", json!({"faces": [[0, -30, 5]], "distance": -d}));
-        let strip = 0.5 * (d * (196.0 - d * d).sqrt() + 196.0 * (d / 14.0).asin());
-        let bevel = 0.5 * (4.0 - d).max(0.0).powi(2);
+        let strip = 0.5 * (d * (196.0 - d * d).sqrt() + 196.0 * cad_geom::det::asin(d / 14.0));
+        let bevel = 0.5 * cad_geom::det::powi((4.0 - d).max(0.0), 2);
         let want = 10.0 * ((50.0 - d) * 44.0 - bevel + 196.0 * PI - (49.0 * PI - strip));
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-3, "by {d}: {got} against {want}");
@@ -778,7 +778,7 @@ fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
-    let (tan, cos) = (3f64.to_radians().tan(), 3f64.to_radians().cos());
+    let (tan, cos) = (cad_geom::det::tan(3f64.to_radians()), cad_geom::det::cos(3f64.to_radians()));
     let bar = |steps: &[f64]| {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
