@@ -186,6 +186,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "plugin.check",
     "inspect.measure",
     "document.inspect",
+    // The kernel's check of every body, then every edge against the faces it lies near.
+    "inspect.check_body",
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
@@ -440,6 +442,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "model.faces"
             | "model.select"
             | "inspect.measure"
+            | "inspect.check_body"
             | "inspect.machinability"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
@@ -649,6 +652,19 @@ fn is_restore_checkpoint_restore(req: &ControlRequest) -> bool {
 fn shows_design(session: &solidcraft_engine::Session, doc: &Arc<solidcraft_engine::doc::Document>) -> bool {
     Arc::ptr_eq(&session.doc, doc) || session.undo.iter().chain(&session.redo).any(|snap| Arc::ptr_eq(&snap.doc, doc))
 }
+
+/// Whether `req` changes an open design: once a quit is chosen ([`crate::SolveApp::quit_under_way`])
+/// it would be lost, so it is answered with [`closing`].
+pub(crate) fn lost_by_a_quit(req: &ControlRequest) -> bool {
+    crate::SolveApp::is_mutating_existing_tab(req) || is_restore_checkpoint_restore(req)
+}
+
+/// The reply to a request a chosen quit refuses ([`lost_by_a_quit`]).
+pub(crate) fn closing() -> Value {
+    json!({"ok": false, "error": CLOSING})
+}
+
+const CLOSING: &str = "SolidCraft is closing: it takes no more changes";
 
 /// The reply to a request whose design left the window while it computed.
 fn design_replaced(label: &str) -> Value {
@@ -2701,6 +2717,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
+        let quitting = self.quit_under_way();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2772,12 +2789,13 @@ impl SolveApp {
                     continue;
                 }
                 let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::Whole { doc, .. } if !shows_design(&slot.session, doc));
-                if left {
+                let lost = quitting && lost_by_a_quit(&job.req);
+                if left || lost {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         if let Work::Whole { progress, .. } = &job.work {
                             progress.cancel();
                         }
-                        let _ = job.req.reply.send(design_replaced(&job.label));
+                        let _ = job.req.reply.send(if lost { closing() } else { design_replaced(&job.label) });
                         check_idle_release = true;
                     }
                     continue;
@@ -2950,6 +2968,7 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
+        let quitting = self.quit_under_way();
         // Snapshot which background tabs are held by `file_load` and which queued mutating
         // requests are blocked by linked-hierarchy reservations before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -3040,6 +3059,13 @@ impl SolveApp {
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
                     {
                         break;
+                    }
+                    if quitting && slot.jobs.chat_jobs.held.front().is_some_and(lost_by_a_quit) {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(closing());
+                            check_idle_release = true;
+                        }
+                        continue;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
                         && crate::SolveApp::is_mutating_existing_tab(front)
