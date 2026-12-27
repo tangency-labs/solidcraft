@@ -256,6 +256,7 @@ const ANSWERING: &[&str] = &[
     "extend_distances_at_corners",
     "extend_room_to_a_turn",
     "face_points",
+    "face_point",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
@@ -477,6 +478,7 @@ fn every_entry_point_answers() {
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
+    says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
@@ -494,7 +496,7 @@ fn every_entry_point_answers() {
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says(
         "refuting_point",
-        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]]),
+        a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]], 0.0),
     );
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());

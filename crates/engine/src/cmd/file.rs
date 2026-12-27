@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -587,6 +587,15 @@ const SAVE_MESH_CONTRACT: crate::schema::TypedContract<crate::schema::save_mesh:
 
 fn path_arg<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
     str_(p, "path").filter(|x| usable_path(x)).ok_or_else(|| bad(cmd, "`path` is required"))
+}
+
+/// Refuses a STEP export to a `.stpx` path: that ending names STEP's XML encoding (ISO 10303-28),
+/// and SolidCraft writes the text one (Part 21), which the name would misdescribe (#37706).
+fn refuse_step_xml_path(path: &str, cmd: &str) -> Result<()> {
+    if std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("stpx")) {
+        return Err(bad(cmd, "`.stpx` is for STEP written as XML, which SolidCraft does not write yet: name the file `.step` or `.stp`"));
+    }
+    Ok(())
 }
 
 /// Whether `path` is one a command takes: not blank, under 4096 bytes.
@@ -3214,6 +3223,14 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
+    // A kept rebuild lets both doc.open and the stepped open skip comparing it with the
+    // file's saved model. Key that decision by the comparison code too (#39355), without
+    // reading the stale bodies on a hit. With no saved model, keep the shared key with --in.
+    if (unread.is_some() || file.stale.is_some())
+        && let Some(content) = &mut file.content
+    {
+        *content = format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON"));
+    }
     Ok((file, unread))
 }
 
@@ -3623,6 +3640,43 @@ fn write(
     {
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
+    // Worked out once, for every part of the save.
+    let own_file = s.saves_own_file(path);
+    s.own_file_save = Some(own_file);
+    let save = OwnFileSave(&mut *s);
+    let saved = write_design(save.0, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    drop(save);
+    if saved.is_ok() {
+        s.saved_to_another_file = !own_file;
+    }
+    saved
+}
+
+/// A running save's hold on [`Session::own_file_save`]: let go of however the save ends, also by a
+/// panic, after which the session is used on.
+pub(super) struct OwnFileSave<'a>(pub(super) &'a mut Session);
+
+impl Drop for OwnFileSave<'_> {
+    fn drop(&mut self) {
+        self.0.own_file_save = None;
+    }
+}
+
+/// [`write`] once the path and the folder are fine and [`Session::own_file_save`] is set.
+#[allow(clippy::too_many_arguments)]
+fn write_design(
+    s: &mut Session,
+    path: &str,
+    format: &str,
+    compression: &str,
+    cache_level: Option<u8>,
+    preview: bool,
+    cache: bool,
+    linked_bodies: Option<bool>,
+    overwrite: bool,
+    sign: bool,
+    signing_key: Option<&str>,
+) -> Result<Value> {
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -3636,6 +3690,9 @@ fn write(
             moved.join(", ")
         )));
     }
+    // The version of the design's own file this save may replace: checked here, before the work of
+    // making the bytes, and again by the write itself.
+    let mut expected = None;
     // The design's own file however it is spelt (`dir/./part.sc`, `PART.sc` where case is ignored).
     if s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, path)) {
         if s.read_only {
@@ -3644,6 +3701,7 @@ fn write(
         if !overwrite && s.disk_changed() {
             return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
+        expected = s.disk.filter(|_| !overwrite);
     }
     // A file marked read-only on disk (a PDM marks checked-in files so) is never replaced: Unix
     // would let the rename through. Refused before the drawings or the backup are written.
@@ -3676,7 +3734,8 @@ fn write(
     // The save's own level, else the design's, else the default; a level given here is this
     // save's alone, and nothing is shown or asked about it (#19988).
     let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
-    let mut r = solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key));
+    let mut r =
+        solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key, expected));
     if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
         && let Some(reply) = reply.as_object_mut()
     {
@@ -3707,13 +3766,14 @@ fn write_file(
     cache: bool,
     sign: bool,
     signing_key: Option<&str>,
+    expected: Option<solidcraft_io::design_lock::FileStamp>,
 ) -> Result<Value> {
     let compression = match compression {
         "fast" => solidcraft_io::DesignCompression::Fast,
         "compact" => solidcraft_io::DesignCompression::Compact,
         _ => return Err(bad("file.save", "compression must be fast or compact")),
     };
-    write_bytes(s, path, format, compression, preview, cache, sign, signing_key)
+    write_bytes(s, path, format, compression, preview, cache, sign, signing_key, expected)
 }
 
 /// Report a requested model cache missing from the file just written. Inspecting the
@@ -3922,6 +3982,7 @@ fn write_bytes(
     cache: bool,
     sign: bool,
     signing_key: Option<&str>,
+    expected: Option<solidcraft_io::design_lock::FileStamp>,
 ) -> Result<Value> {
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
@@ -4016,12 +4077,16 @@ fn write_bytes(
         None
     } else {
         let drawings = super::drawing_file::write_all(s, path)?;
-        match solidcraft_io::safe_write::write_design_atomic(std::path::Path::new(path), &bytes) {
+        match solidcraft_io::safe_write::write_design_atomic(std::path::Path::new(path), &bytes, expected.as_ref()) {
             Ok(disk) => disk,
             Err(e) => {
+                let left = drawings.put_back();
+                if left.is_empty() && solidcraft_io::safe_write::is_changed_on_disk(&e) {
+                    return Err(EngineError::FileChangedOnDisk(path.to_owned()));
+                }
                 // A refused write already names the file.
                 let why = if solidcraft_io::safe_write::is_write_denied(&e) { e.to_string() } else { format!("{path}: {e}") };
-                return Err(EngineError::Other(format!("{why}{}", drawings.put_back())));
+                return Err(EngineError::Other(format!("{why}{left}")));
             }
         }
     };
@@ -4365,9 +4430,11 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
-        // fall back to full validation when the document statically needs either, or when the
-        // adopted final state reveals unpinned/unreserved body names.
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results, and
+        // so does noting which bodies a Move with Copy copied (#41327); fall back to full validation
+        // when the document statically needs any of them, or when the adopted final state reveals
+        // unpinned/unreserved body names.
+        let final_only = final_only && !Self::doc_copies_by_feature(&doc);
         let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
             let mut session = Self::opened_validating_final_only(doc, saved, validation);
             if session.model.has_unkept() {
@@ -4433,6 +4500,8 @@ impl Session {
         // 5,484-feature design). The pinned names are the ones the file's bodies have, so
         // opening is no change: the pinned design is the saved one.
         let unpinned = session.doc.reserved_body_names.is_empty() && session.doc.features.iter().all(|f| f.body_names.is_empty());
+        // Before `before`: read from the results, it is nothing opening changed.
+        session.note_copied_bodies();
         let before = session.doc.clone();
         session.pin_body_names();
         // Links whose design dropped a guessed name as it opened keep the name of what they were
@@ -4711,8 +4780,8 @@ impl Session {
                 self.refresh();
             }
         }
-        // Saved to another file: the drawing files stay the original's, as in the save itself.
-        if done.path.as_deref().is_some_and(|path| !self.writes_drawing_files(path)) {
+        // Saved to another file: the drawing files stay the original's, as the save itself had it.
+        if done.saved_to_another_file {
             self.drawing_files.clear();
         }
         self.path.clone_from(&done.path);
@@ -5105,7 +5174,7 @@ fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) 
     if formats.is_empty() {
         return reply;
     }
-    let written = super::also_export::export_beside(s, path, formats, None);
+    let written = super::also_export::export_beside(s, path, formats, None, None);
     if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
         fields.insert("also_exported".into(), list);
     }
@@ -6057,6 +6126,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         format => format?,
     };
+    if format == Format::STEP {
+        refuse_step_xml_path(path, cmd)?;
+    }
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
     if format == Format::USD
@@ -6241,6 +6313,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
+    refuse_step_xml_path(path, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
@@ -6312,8 +6385,19 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+        let sketches = s.doc.sketch_pmi(&s.model);
+        let (bytes, warnings, mut report) = solidcraft_io::export_step_with_pmi(
+            &state,
+            &bodies,
+            Some(&names),
+            persistent,
+            &name,
+            &s.doc.metadata,
+            edition,
+            &now,
+            &sketches,
+            &s.doc.units,
+        )?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -10690,6 +10774,63 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another program writes the design's file while a save of it is under way, after the check the
+    /// save starts with: the save is refused as one that starts later is, and replaces neither that
+    /// version nor the backup. `overwrite` still replaces it, and a file deleted meanwhile is
+    /// written again.
+    #[test]
+    fn a_file_changed_while_its_design_is_being_saved_is_not_replaced() {
+        use solidcraft_kernel::watch::{Watch, watching};
+
+        /// The other program: acts once, when the save says it is writing its temporary file.
+        struct Meanwhile<F>(std::sync::Mutex<Option<F>>);
+        impl<F: FnOnce() + Send> Watch for Meanwhile<F> {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "writing"
+                    && let Some(act) = self.0.lock().unwrap().take()
+                {
+                    act();
+                }
+            }
+        }
+        fn meanwhile(act: impl FnOnce() + Send + 'static) -> std::sync::Arc<dyn Watch> {
+            std::sync::Arc::new(Meanwhile(std::sync::Mutex::new(Some(act))))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Bracket.sc");
+        let backup = solidcraft_io::backup_path(&path);
+        let theirs = b"the other program's version".to_vec();
+        let writes = {
+            let (path, theirs) = (path.clone(), theirs.clone());
+            move || std::fs::write(path, theirs).unwrap()
+        };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.execute("file.save", &json!({})).unwrap();
+        let first = std::fs::read(&backup).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+
+        let refused = watching(meanwhile(writes.clone()), || s.execute("file.save", &json!({})));
+        assert_eq!(std::fs::read(&path).unwrap(), theirs, "the other program's version is not replaced");
+        assert!(matches!(&refused, Err(EngineError::FileChangedOnDisk(p)) if std::path::Path::new(p) == path), "{refused:?}");
+        assert_eq!(std::fs::read(&backup).unwrap(), first, "nor is the backup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
+        assert!(s.is_dirty() && s.disk_changed(), "nothing was saved, and the next save is refused too");
+
+        watching(meanwhile(writes), || s.execute("file.save", &json!({"overwrite": true}))).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), theirs, "replaced as asked, and kept as the backup");
+        assert!(!s.is_dirty() && !s.disk_changed());
+
+        let gone = path.clone();
+        watching(meanwhile(move || std::fs::remove_file(gone).unwrap()), || s.execute("file.save", &json!({}))).unwrap();
+        assert!(path.is_file() && !s.disk_changed());
+    }
+
     /// A design whose file is read-only on disk opens read-only, as `read_only: true` does, and the
     /// reply says why; saving to its own file is refused and the file stays byte for byte, while
     /// Save As to another file works. A writable file opens as before (#35308).
@@ -12386,8 +12527,8 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     /// #39055: a rebuild that finds one body more names those after it one on. The bodies kept as
-    /// saved are not in the design a second time under their new names, and a body the saved
-    /// design never had stays.
+    /// saved are not in the design a second time under their new names. A body the saved design
+    /// never had, of a step that built when it was saved, is left out too (#37589).
     #[test]
     fn a_rebuild_with_one_body_more_leaves_no_saved_body_in_twice() {
         let dir = tempfile::tempdir().unwrap();
@@ -12409,7 +12550,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
             let said = reply["warnings"].to_string();
             assert!(said.contains("came out differently") && !said.contains("could not be kept"), "{reply}");
-            opened
+            (opened, said)
         };
         let (a, b, c) = ((0.0, 10.0, 10.0), (20.0, 5.0, 6.0), (30.0, 4.0, 5.0));
         let now = plates(&[a, b, c]);
@@ -12418,7 +12559,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let mut opened = open("one-more.sc", &now, &saved);
+        let (mut opened, _) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
@@ -12426,10 +12567,15 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
 
-        // Saved without the last, the first wider: the last is no saved body, and stays.
-        let mut kept = rounded(&open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b])));
+        // Saved without the last, the first wider: the last is no saved body, and is left out. It is
+        // named, and Undo brings it in.
+        let (mut opened, said) = open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b]));
+        let mut kept = rounded(&opened);
         kept.sort_by(f64::total_cmp);
-        assert_eq!(kept, [20.0, 30.0, 120.0]);
+        assert_eq!(kept, [30.0, 120.0]);
+        assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }
 
     /// A design opened from a model another build saved, whose rebuild here gives a body another
@@ -13854,7 +14000,15 @@ Shape { geometry Box { size 2 2 2 } }",
             }
             s
         };
-        let size = |s: &Session| serde_json::to_vec(&saved_geometry(s, &s.doc).unwrap().records).unwrap().len();
+        // Each feature's time counts as 0: how many digits a measured time has changes from run to run.
+        let size = |s: &Session| {
+            let mut records = saved_geometry(s, &s.doc).unwrap().records;
+            for feature in records["features"].as_array_mut().unwrap() {
+                assert!(feature["ms"].is_number(), "{feature}");
+                feature["ms"] = json!(0);
+            }
+            serde_json::to_vec(&records).unwrap().len()
+        };
         let (few, s) = (design(4), design(12));
         let markings = &s.model.state().threads;
         assert_eq!(markings.len(), 12, "one marking per cylinder");
@@ -14899,6 +15053,49 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39355: the old comparison accepted this rebuild of the 0.70.0 surface as the saved
+    /// one. Its modelling source still matches, but opening must compare the two again.
+    #[test]
+    fn a_reopen_checks_the_saved_model_again_when_the_comparison_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "boundary-crown-narrow-loop-0.70.0.sc";
+        let path = super::super::design_link::absolute(&dir.path().join(name));
+        let path = path.to_str().unwrap();
+        std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name), path).unwrap();
+        let file = solidcraft_io::read_design_file_once(path, None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        let rebuilt = Session::opened(file.doc, None);
+        // Seed pre-versioned and earlier-comparison entries with this build's model.
+        let cache = import_cache().unwrap().within(OPENED_DESIGNS);
+        let content = file.content.as_deref().unwrap();
+        let earlier = format!("compared:{}:{content}", "0".repeat(64));
+        let saved = rebuilt.model.saved(&rebuilt.doc).unwrap();
+        for content in [content, &earlier] {
+            let key = solidcraft_io::ImportCache::design_key(content, path);
+            cache.write(&key, &rebuilt.doc, &saved, &json!({})).unwrap();
+            let (_, current) = cache.read_design(&key).unwrap();
+            assert!(current, "the kept model is current by modelling source");
+        }
+        let current = super::read_design(&mut Session::default(), path, false, false).unwrap().0.content.unwrap();
+        assert_eq!(current, format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON")));
+        let key = solidcraft_io::ImportCache::design_key(&current, path);
+        assert!(cache.read_design(&key).is_none(), "the earlier comparison must not satisfy this one");
+
+        let params = json!({"path": path});
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &params).unwrap();
+        assert!(reply["warnings"].to_string().contains("B came out differently"), "{reply}");
+        let area = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((area(&mut opened) - 303.204).abs() < 1e-3, "the area measured by 0.70.0");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((area(&mut opened) - 303.204).abs() > 10.0, "Undo shows the rebuild");
+
+        let steps = open_steps::OpenSteps::start(&params, solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        let mut window = Session::default();
+        steps.finish(&mut window).unwrap();
+        assert!(window.rechecking() && (area(&mut window) - 303.204).abs() < 1e-3, "the window shows the saved surface at once");
+        assert!(window.settle_recheck(true).join(" ").contains("B came out differently"));
     }
 
     /// A design another build saved, opened again once this build kept its model (#29815): the
