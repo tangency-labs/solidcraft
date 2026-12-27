@@ -607,6 +607,35 @@ fn save_limit_guidance(locale: Locale, after: &str) -> String {
     }
 }
 
+/// A blend edge that is gone, described in `locale`: each feature's name is shown as a name is
+/// ([`LocaleNames::given_name`]), apart from the words around it.
+fn lost_edge(locale: Locale, edge: &solidcraft_engine::doc::lost_edge::LostEdge) -> Option<String> {
+    use solidcraft_engine::doc::lost_edge::{LostEdge, LostFace};
+    let face = |face: &LostFace| -> Option<String> {
+        let key = match face.role {
+            "top" => "diagnostic.edge_face_top",
+            "bottom" => "diagnostic.edge_face_bottom",
+            "start" => "diagnostic.edge_face_start",
+            "end" => "diagnostic.edge_face_end",
+            "base" => "diagnostic.edge_face_base",
+            "side" => "diagnostic.edge_face_side",
+            _ => return None,
+        };
+        Some(locale.format(key, &[("feature", &locale.given_name(&face.feature))]))
+    };
+    Some(match edge {
+        LostEdge::Between(first, second) => {
+            tr!(locale, "diagnostic.edge_between_faces", first = &face(first)?, second = &face(second)?)
+        }
+        LostEdge::MadeBy(features) => {
+            let names: Vec<String> = features.iter().map(|name| locale.given_name(name)).collect();
+            tr!(locale, "diagnostic.edge_made_by", features = &names.join(", "))
+        }
+        LostEdge::DeletedSource => tr!(locale, "diagnostic.edge_deleted_source").to_string(),
+        LostEdge::Picked => tr!(locale, "diagnostic.edge_picked").to_string(),
+    })
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
@@ -632,7 +661,23 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            return tr!(self, "diagnostic.reselect_reference", feature = &self.given_name(feature), reference = reference);
+            // Where the message describes what is gone, that is shown in place of the saved name.
+            let described = solidcraft_engine::doc::reselect_lost(text)
+                .and_then(solidcraft_engine::doc::lost_edge::LostEdge::read)
+                .and_then(|edge| lost_edge(self, &edge));
+            let message = tr!(
+                self,
+                "diagnostic.reselect_reference",
+                feature = &self.given_name(feature),
+                reference = described.as_deref().unwrap_or(reference)
+            );
+            use solidcraft_engine::doc::tspline_surface::LostTip;
+            return match LostTip::of(reference) {
+                None => message,
+                Some(LostTip::Side) => tr!(self, "diagnostic.tspline_lost_side", message = &message),
+                Some(LostTip::Fill) => tr!(self, "diagnostic.tspline_lost_fill", message = &message),
+                Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
+            };
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
@@ -704,6 +749,10 @@ impl LocaleNames for Locale {
             return format!("{out}{rest}");
         }
 
+        if let Some(note) = solidcraft_engine::doc::loose_letters_parts(text) {
+            let message = tr!(self, "diagnostic.loose_letters", bodies = note.bodies, text = note.text);
+            return format!("{}{message}{}", note.before, note.after);
+        }
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
@@ -885,6 +934,12 @@ pub fn tr_engine_error(error: &str) -> String {
     }
     if text == "a closed curve needs two crossings to trim" {
         return tr!("sketch.error.closed_curve_two_crossings").to_string();
+    }
+    if let Some(id) = text
+        .strip_prefix("point `")
+        .and_then(|rest| rest.strip_suffix("` is projected and follows its source: change the source, or use Break Link on it first"))
+    {
+        return tr!("sketch.error.point_is_projected_follows_source", id = id);
     }
     if let Some(id) = point_error_id(text, "projected") {
         return tr!("sketch.error.point_is_projected", id = id);
@@ -1147,6 +1202,23 @@ mod tests {
     }
 
     #[test]
+    fn the_loose_letters_of_a_text_are_named_in_the_interface_language() {
+        install();
+        let before = "Combine Join keeps the 3 separate pieces of `Body1` in one body; ";
+        for (bodies, text) in [("`Body1 (4)`, `Body1 (5)`", "\"KLMNO\""), ("`Body1 (4)`, \u{2026} (+3)", "\"A of the text B\", \u{2026}")] {
+            let english = format!(
+                "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
+            );
+            assert_eq!(Locale::for_language("en").diagnostic(&english), english);
+            for language in ["ar", "de", "es", "fr", "he", "ja", "vi", "zh"] {
+                let said = Locale::for_language(language).diagnostic(&format!("{before}{english}"));
+                assert!(said.starts_with(before) && !said.contains("letters left"), "{language}: {said}");
+                assert!(said.contains(bodies) && said.contains(text), "{language}: {said}");
+            }
+        }
+    }
+
+    #[test]
     fn boundary_fill_refusals_are_translated() {
         install();
         let _scope = scope("de");
@@ -1192,6 +1264,13 @@ mod tests {
         assert_eq!(
             super::tr_engine_error("invalid parameters for `sketch.move`: point `p8` is projected and cannot move"),
             "Der Punkt `p8` ist projiziert und kann nicht verschoben werden"
+        );
+        // #35219: the refusal names the way out, and so does its translation.
+        assert_eq!(
+            super::tr_engine_error(
+                "invalid parameters for `sketch.scale`: point `p2` is projected and follows its source: change the source, or use Break Link on it first"
+            ),
+            "Der Punkt `p2` ist projiziert und folgt seiner Quelle: Ändern Sie die Quelle oder wenden Sie zuerst Verknüpfung trennen auf ihn an"
         );
         assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -1621,6 +1700,52 @@ mod tests {
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
         }
+        // A T-spline's says how to pick again, in each language.
+        for reference in ["side t0's edge F1:+y|F1:+z", "the fill's rim's edge F1:+y|F1:+z", "the replaced face F1:+z"] {
+            let message = solidcraft_engine::doc::DocError::reselect(reference).in_feature("Sheet").to_string();
+            assert!(message.contains(". Tip: "), "{message}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // Saved before there was a tip, it is read as the same message; with other words after it, not.
+            let saved = message.split_once(". Tip: ").map(|(saved, _)| saved).unwrap_or_default();
+            assert_eq!(solidcraft_engine::doc::reselect_parts(saved), Some(("Sheet", reference)));
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&format!("{saved} later")), None);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(saved), locale.diagnostic(&message), "{language}");
+                let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
+                let translated = locale.diagnostic(&message);
+                assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_edge_keeps_each_feature_name_apart_from_the_words_around_it() {
+        use solidcraft_engine::doc::DocError;
+        use solidcraft_engine::doc::lost_edge::{LostEdge, LostFace};
+        install();
+        let face = |role, feature: &str| LostFace { role, feature: feature.to_string() };
+        let message = |edge: LostEdge| DocError::reselect_described("F4:top", edge.to_string()).in_feature("Fillet1").to_string();
+        let between = message(LostEdge::Between(face("top", "Stock meets Fixture"), face("side", "Stock meets Fixture")));
+        let en = Locale::for_language("en").diagnostic(&between);
+        assert!(en.contains("edge where top face of Stock meets Fixture meets side face of Stock meets Fixture"), "{en}");
+        assert!(!en.contains("F4:top"), "{en}");
+        let made = message(LostEdge::MadeBy(vec!["Extrude3".to_string(), "Plate, left".to_string()]));
+        for language in ["de", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.diagnostic(&between);
+            assert!(translated.contains("Stock meets Fixture") && !translated.contains("face of"), "{language}: {translated}");
+            // A default name is translated; a custom one, commas and all, is kept.
+            let translated = locale.diagnostic(&made);
+            let extrude = locale.given_name("Extrude3");
+            assert!(translated.contains(&extrude) && translated.contains("Plate, left"), "{language}: {translated}");
+            assert!(!translated.contains("edge made by") && !translated.contains('"'), "{language}: {translated}");
+        }
+        // Right-to-left names come back in display order.
+        let hebrew = Locale::for_language("he");
+        let name = "לוח עליון קטן";
+        let translated = hebrew.diagnostic(&message(LostEdge::MadeBy(vec![name.to_string()])));
+        assert!(translated.contains(&hebrew.given_name(name)), "{translated}");
     }
 
     #[test]
