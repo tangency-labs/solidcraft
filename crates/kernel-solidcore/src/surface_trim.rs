@@ -1378,7 +1378,7 @@ fn near_reach([a, b]: [&Body; 2]) -> f64 {
 /// be extended alone ([`left_alone`]) but would meet a side of the other, both extended, is said
 /// here instead, and marked so in it ([`OtherThere::Free`]). Only a stop is an error: the trim
 /// stands, and what can't be measured is said.
-fn left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut Vec<FurtherSide>) -> Result<Vec<String>> {
+fn left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut [FurtherSide]) -> Result<Vec<String>> {
     match sides_left_short(bodies, one, now, told, further) {
         Err(e) if !halted(&e) => Ok(vec![format!("whether another side of the surfaces is left short can't be measured: {}", said(&e))]),
         notes => notes,
@@ -1386,7 +1386,7 @@ fn left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3]
 }
 
 /// [`left_short`]'s notes.
-fn sides_left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut Vec<FurtherSide>) -> Result<Vec<String>> {
+fn sides_left_short(bodies: [&Body; 2], one: [bool; 2], now: [&Body; 2], told: &[Vec3], further: &mut [FurtherSide]) -> Result<Vec<String>> {
     let ([a, b], [now_a, now_b], within) = (bodies, now, near_reach(bodies));
     let [mut left_a, mut left_b] = sides_left(bodies, one, now)?;
     for left in [&mut left_a, &mut left_b] {
