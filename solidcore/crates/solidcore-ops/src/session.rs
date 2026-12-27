@@ -1851,8 +1851,17 @@ fn run_work(
     let counted = counting_fuel
         || fuel_limit.is_some()
         || token.as_ref().is_some_and(|c| c.polls().is_some());
-    let mut k = if counted { fresh() } else { take() };
-    if let Some(memos) = thread_memos() {
+    // Under a limit on evaluations it shares none: that limit decides whether a part is built, and
+    // a part refused once is refused when asked again.
+    let apart = token.as_ref().is_some_and(CancelToken::counts_evaluations);
+    let mut k = if apart {
+        Kernel::new(&KernelOptions::default())
+    } else if counted {
+        fresh()
+    } else {
+        take()
+    };
+    if let Some(memos) = thread_memos().filter(|_| !apart) {
         k.share_memos(&memos);
     }
     start_clean(&mut k);

@@ -1254,6 +1254,9 @@ pub(crate) struct Known {
     /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
     /// give up.
     pub(crate) unclosed: Vec<(Vec<solidcore_ops::Lids>, KernelError)>,
+    /// Rounds of the foot of a boss as wide as its flat face whose two sides did not join
+    /// ([`solidcore_ops::blend_by_part`]), for the same reason: a join gives up after ten seconds.
+    pub(crate) unjoined: Vec<crate::blend::FootRound>,
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,

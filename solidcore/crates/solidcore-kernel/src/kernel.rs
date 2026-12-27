@@ -3384,6 +3384,11 @@ fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
 /// solver and its corners, the boolean's classification and merge, offset, stitch and heal,
 /// integration), so the count is a function of the input and never of the clock: the same
 /// call spends the same fuel on every machine. Polling changes nothing an operation computes.
+///
+/// Not upstream: a token made by [`Self::after_evaluations`] counts the evaluations of blend faces
+/// between its polls instead. One poll may stand for a hundred times the evaluations of another
+/// where two blend faces are intersected, so there a count of polls says little about the time an
+/// operation takes and this one says it closely.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -3402,7 +3407,8 @@ enum CancelObserver {
     Proof(crate::geom::context::ProofWork),
 }
 
-/// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts.
+/// The polls a [`CancelToken::after_polls`] or [`CancelToken::with_fuel`] token counts, or the
+/// evaluations a [`CancelToken::after_evaluations`] one does.
 #[derive(Debug)]
 struct PollCount {
     /// The poll the token is cancelled from (1: the first).
@@ -3412,11 +3418,17 @@ struct PollCount {
     /// Whether the count is a fuel budget ([`CancelToken::with_fuel`]): its stop is
     /// [`SolidError::OutOfFuel`].
     fuel: bool,
+    /// Whether evaluations are counted ([`CancelToken::after_evaluations`]): a poll then only reads
+    /// the count.
+    evaluations: bool,
 }
 
 impl PollCount {
     /// Counts one poll: whether the token is cancelled from it on.
     fn poll(&self) -> bool {
+        if self.evaluations {
+            return self.made.load(Ordering::Relaxed) >= self.from;
+        }
         let made = self.made.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         made >= self.from
     }
@@ -3453,9 +3465,50 @@ impl CancelToken {
                 from: n,
                 made: AtomicU64::new(0),
                 fuel: false,
+                evaluations: false,
             })),
             ..Self::default()
         }
+    }
+
+    /// Not upstream: an uncancelled token that counts the evaluations of blend faces made under it,
+    /// and is cancelled at the first poll after `n` of them. An evaluation of a blend's net counts
+    /// as one, one of its definition as [`Self::DEFINITION_EVALUATION`], which is about what they
+    /// take. As [`Self::after_polls`]' count it is a function of the input alone, and clones and
+    /// joined tokens share it.
+    #[must_use]
+    pub fn after_evaluations(n: u64) -> Self {
+        Self {
+            polls: Some(Arc::new(PollCount {
+                from: n,
+                made: AtomicU64::new(0),
+                fuel: false,
+                evaluations: true,
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// How many evaluations of a blend's net one of its definition counts as
+    /// ([`Self::after_evaluations`]): a station's solve and its section take about 12 microseconds
+    /// where a point of the net takes 0.7.
+    pub const DEFINITION_EVALUATION: u64 = 16;
+
+    /// Counts `n` evaluations for each token of the chain that counts them.
+    pub(crate) fn evaluated(&self, n: u64) {
+        for token in std::iter::successors(Some(self), |token| token.also.as_deref()) {
+            if let Some(count) = token.polls.as_deref().filter(|p| p.evaluations) {
+                count.made.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether this token, or one it was joined with, counts evaluations
+    /// ([`Self::after_evaluations`]).
+    #[must_use]
+    pub fn counts_evaluations(&self) -> bool {
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.as_deref().is_some_and(|p| p.evaluations))
     }
 
     /// Not upstream: an uncancelled token with `limit` units of fuel. Each poll spends one;
@@ -3469,6 +3522,7 @@ impl CancelToken {
                 from: limit.saturating_add(1),
                 made: AtomicU64::new(0),
                 fuel: true,
+                evaluations: false,
             })),
             ..Self::default()
         }
@@ -3497,8 +3551,8 @@ impl CancelToken {
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
-    /// [`Self::reset`], for a token made by [`Self::after_polls`]; `None` for one made by
-    /// [`Self::new`], which counts nothing. A token made by [`Self::either`] counts as the
+    /// [`Self::reset`], for a token made by [`Self::after_polls`] (the evaluations made, for one by
+    /// [`Self::after_evaluations`]); `None` for one made by [`Self::new`], which counts nothing. A token made by [`Self::either`] counts as the
     /// token it was made from (`self`): a poll of it is a poll of `self` and of the token it
     /// was joined with, and is counted by each of them that counts.
     #[must_use]
@@ -4660,6 +4714,38 @@ mod tests {
                 .map_err(|e| e.kind()),
             Err(crate::error::ErrorKind::OutOfFuel)
         );
+    }
+
+    /// Polls spend nothing of a limit on evaluations; evaluations do, each blend face's by its kind,
+    /// and through every token of a chain. The stop is a cancel, at the first poll after them.
+    #[test]
+    fn after_evaluations_cancels_at_the_poll_after_its_nth_evaluation() {
+        let t = CancelToken::after_evaluations(20);
+        assert!(t.counts_polls() && t.counts_evaluations());
+        assert!((0..100).all(|_| !t.is_cancelled()));
+        let app = CancelToken::new();
+        assert!(!app.counts_evaluations());
+        let joined = app.either(&t);
+        assert!(joined.counts_evaluations());
+        let k = Kernel {
+            cancel: Some(joined),
+            ..Kernel::default()
+        };
+        crate::surface::procedural_blend::count_evaluation(&k);
+        assert_eq!(t.polls(), Some(CancelToken::DEFINITION_EVALUATION));
+        assert!(!k.is_cancelled());
+        (0..4).for_each(|_| crate::surface::procedural_blend::count_net_evaluation(&k));
+        assert_eq!(t.polls(), Some(20));
+        assert_eq!(
+            k.check_cancelled("kernel::a"),
+            Err(SolidError::cancelled("kernel::a"))
+        );
+        assert!(t.is_cancelled() && !app.is_cancelled());
+        assert_eq!(t.out_of_fuel(), None);
+        // a count of polls takes no evaluation for one
+        let polls = CancelToken::after_polls(2);
+        polls.evaluated(5);
+        assert_eq!(polls.polls(), Some(0));
     }
 
     #[test]

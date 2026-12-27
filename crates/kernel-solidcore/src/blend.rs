@@ -581,7 +581,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                             (b, gone) if gone.is_empty() => Ok(b),
                             _ => Err(KernelError::Failed("the fillet of a part of the foot takes in whole edges".into())),
                         };
-                        concave_loop_round(body, edges, radius, whole, Some(&part))
+                        concave_loop_round(body, edges, radius, whole, Some((turn, &part)))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -1112,9 +1112,24 @@ fn concave_loop_round(
     picks: &[Vec3],
     reach: f64,
     blend: impl Fn(&Body) -> Result<Body>,
-    part: Option<&dyn Fn(&[Vec3]) -> Result<Body>>,
+    part: Option<PartRound<'_>>,
 ) -> Result<Option<Body>> {
     crate::validation::validating(crate::Validation::EachStep, || carried_on_loop(body, picks, reach, blend, part)).0
+}
+
+/// How the rounds of [`concave_loop_round`]'s foot turn, and the round of some of its picks alone.
+type PartRound<'a> = (FilletTurn, &'a dyn Fn(&[Vec3]) -> Result<Body>);
+
+/// A round asked of a boss's foot: its edges, the bits of its radius, and what the thread's
+/// settings make of it. Kept with the body where its sides did not join
+/// ([`crate::validation::Known`]): a refused fillet is run up to four times, and the join would give
+/// up as late each time.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FootRound {
+    edges: Vec<usize>,
+    radius: u64,
+    turn: FilletTurn,
+    overflow: solidcraft_smlib::Overflow,
 }
 
 /// [`concave_loop_round`]'s steps: where it applies, the kernel's recipe
@@ -1124,7 +1139,7 @@ fn carried_on_loop(
     picks: &[Vec3],
     reach: f64,
     blend: impl Fn(&Body) -> Result<Body>,
-    part: Option<&dyn Fn(&[Vec3]) -> Result<Body>>,
+    part: Option<PartRound<'_>>,
 ) -> Result<Option<Body>> {
     if picks.len() < 2 {
         return Ok(None);
@@ -1140,12 +1155,18 @@ fn carried_on_loop(
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
     let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
-    let groups = part.and_then(|part| Some((part, solidcore_ops::record_check::edges_by_touching_part(&rec.rec, &plan.faces, &picked)?)));
-    if let Some((part, groups)) = groups {
+    let groups = part.and_then(|(turn, part)| {
+        let groups = solidcore_ops::record_check::edges_by_touching_part(&rec.rec, &plan.faces, &picked)?;
+        let asked = FootRound { edges: picked.clone(), radius: reach.to_bits(), turn, overflow: solidcraft_smlib::overflow() };
+        let tried = body.known.lock().is_ok_and(|known| known.unjoined.contains(&asked));
+        (!tried).then_some((part, groups, asked))
+    });
+    if let Some((part, groups, foot)) = groups {
         let asked = Traced::asked(body);
+        let rounded = std::cell::Cell::new(0);
         let round = |group: &[usize]| {
             let (picks, at): (Vec<Vec3>, Vec<usize>) = picks.iter().zip(&at).filter(|(_, e)| group.contains(e)).map(|(p, &e)| (*p, e)).unzip();
-            asked.blended(&picks, &at, |_| part(&picks))
+            asked.blended(&picks, &at, |_| part(&picks)).inspect(|_| rounded.set(rounded.get() + 1))
         };
         let made = solidcore_ops::blend_by_part(&steps, &asked, &groups, round);
         if cancelled() {
@@ -1154,6 +1175,11 @@ fn carried_on_loop(
         // Deliberate: where the parts can't be joined, the refusal of the whole loop below.
         if let Ok(Some(b)) = made {
             return Ok(Some(over_body_alone(b.body, b.from, body, &picked)));
+        }
+        if rounded.get() == groups.len()
+            && let Ok(mut known) = body.known.lock()
+        {
+            known.unjoined.push(foot);
         }
     }
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
@@ -1297,6 +1323,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
                 known.unclosed.push((lids.to_vec(), e.clone()));
             }
         })
+    }
+
+    fn within_evaluations(&self, most: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, join);
+        (!spent).then_some(made)
     }
 
     fn raised(&self, c: &solidcore_ops::CarriedFace) -> Result<solidcore_ops::Raised> {
@@ -4358,6 +4389,35 @@ mod tests {
             let (made, _) = round(after);
             assert!(made.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "after {after} of {asked}: {made:?}");
         }
+    }
+
+    /// The two sides of a foot as wide as its flat face meet in a pair of rounds that takes minutes
+    /// to intersect on some parts (#42380, here the plate above ten times its size, rounded by 10).
+    /// Their join is stopped at its limit, once, however often the fillet is run: the foot is
+    /// refused as too large, as before the sides were joined, and the body is what it was.
+    #[test]
+    fn a_foot_whose_sides_take_too_long_to_join_is_refused_as_too_large() {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(600.0, 800.0, 200.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(600.0, 400.0, 200.0), Vec3::new(0.0, 400.0, 200.0)], 50.0).unwrap();
+        let boss = crate::cylinder(Vec3::new(300.0, 400.0, 200.0), Vec3::Z, 250.0, 150.0).unwrap();
+        let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let foot = tangent_chain(&body, &[Vec3::new(300.0, 650.0, 200.0)]).unwrap();
+        let is = |b: &Body| (crate::measure(b).unwrap().volume.to_bits(), b.face_count(), b.edge_count());
+        let before = is(&body);
+        let run = || {
+            let tries = crate::smlib_boolean::tries();
+            let refused = fillet_removing(&body, &foot, 10.0, FilletTurn::Mitre).map(|_| ());
+            assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
+            (refused.unwrap_err().to_string(), crate::smlib_boolean::tries() - tries)
+        };
+        let (first, again) = (run(), run());
+        assert_eq!(again.0, first.0);
+        assert!(first.1 > 0 && again.1 < first.1, "{} booleans, then {}", first.1, again.1);
+        assert_eq!(body.known.lock().unwrap().unjoined.len(), 1);
+        assert_eq!(is(&body), before);
+        // twice the radius joins in time
+        let built = fillet_removing(&body, &foot, 20.0, FilletTurn::Mitre).unwrap().0;
+        assert!(crate::measure(&built).unwrap().volume > crate::measure(&body).unwrap().volume);
     }
 
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
