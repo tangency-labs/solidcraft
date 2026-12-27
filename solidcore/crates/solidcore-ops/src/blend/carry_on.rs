@@ -431,7 +431,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
-    let faces = found
+    let mut faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
@@ -444,7 +444,18 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    match over_holes(ops, body, &faces, size, &blend) {
+    let mut made = over_holes(ops, body, &faces, size, &blend);
+    // a mouth on a cone that can't be cut out of the blend as it is: open over all of its cylinder,
+    // which leaves a ledge no wider than the hole leans over its mouth
+    if made.is_err() && faces.iter().any(|(_, r)| !r.open_cones.is_empty()) {
+        for (_, r) in &mut faces {
+            for cone in &mut r.open_cones {
+                cone.narrow = cone.radius;
+            }
+        }
+        made = over_holes(ops, body, &faces, size, &blend);
+    }
+    match made {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
         out => match carry_on(ops, body, &whole, size, &blend) {

@@ -1526,7 +1526,8 @@ pub struct ConeMouth {
     pub axis: Vec3,
     /// The cylinder's radius.
     pub radius: f64,
-    /// The cone's radius at the lower of `heights`.
+    /// The cone's radius at the lower of `heights`; where it is `radius`, the opening is all of the
+    /// cylinder.
     pub narrow: f64,
     /// A height along the axis from `foot` that is under the face all round the mouth, and the one
     /// where the cone meets the cylinder.
@@ -1539,19 +1540,20 @@ impl ConeMouth {
     /// where it meets the cylinder, and the cylinder from there. Under the face, where only what closed
     /// the hole is left, it is as wide as the cylinder.
     #[must_use]
-    pub fn opening(&self, from: f64, to: f64) -> [[f64; 2]; 7] {
+    pub fn opening(&self, from: f64, to: f64) -> Vec<[f64; 2]> {
         let [under, meets] = self.heights;
         let more = meets - under;
         let (from, to) = (from.min(under - more), to.max(meets + more));
-        [
-            [0.0, from],
-            [self.radius, from],
-            [self.radius, under],
-            [self.narrow, under],
-            [self.radius, meets],
-            [self.radius, to],
-            [0.0, to],
-        ]
+        let mut outline = vec![[0.0, from], [self.radius, from]];
+        if self.narrow < self.radius {
+            outline.extend([
+                [self.radius, under],
+                [self.narrow, under],
+                [self.radius, meets],
+            ]);
+        }
+        outline.extend([[self.radius, to], [0.0, to]]);
+        outline
     }
 }
 
