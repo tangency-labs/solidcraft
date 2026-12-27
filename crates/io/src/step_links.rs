@@ -22,7 +22,7 @@ use crate::{IoError, Result, StepFeature, design, limits, step_text, vfs};
 pub struct Limits {
     pub bytes: usize,
     pub entities: usize,
-    /// Expanded instances and document references.
+    /// Expanded instances and document references in the parent and each member read.
     pub references: usize,
     /// Depth from the parent root through the selected member's own tree.
     pub depth: usize,
@@ -82,6 +82,7 @@ pub struct Assembly<'a> {
     source: &'a [u8],
     limits: Limits,
     structure: ProductStructure,
+    warnings: Vec<String>,
     instances: Vec<Instance>,
     depths: Vec<usize>,
     remaining: Limits,
@@ -94,6 +95,11 @@ impl Assembly<'_> {
     /// The unmodified parent with all document references and occurrence overrides.
     pub fn source(&self) -> &[u8] {
         self.source
+    }
+
+    /// Warnings from reading the parent. See [`StepFeature::warnings`] for each loaded part.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Products, definitions, roots, representations and per-occurrence placements.
@@ -146,10 +152,16 @@ pub fn inspect(bytes: &[u8], limits: Limits) -> Result<Assembly<'_>> {
     let structure = guard("STEP assembly", || product::read(&ex).map_err(KernelError::Invalid))?;
     let mut depths = Vec::new();
     let instances = expand(&structure, 0, &mut budget, |depth| depths.push(depth))?;
+    let mut warnings = Vec::new();
+    if let Some(first) = ex.duplicates.first() {
+        let count = ex.duplicates.len();
+        warnings.push(format!("Duplicate STEP definitions ({count}, starting with #{first}). The first definition of each id was used."));
+    }
     let mut assembly = Assembly {
         source: bytes,
         limits,
         structure,
+        warnings,
         instances,
         depths,
         remaining: budget,
@@ -163,12 +175,7 @@ pub fn inspect(bytes: &[u8], limits: Limits) -> Result<Assembly<'_>> {
             .revisions
             .entry(d.formation)
             .or_insert_with(|| ex.get(d.formation).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or_default().to_owned());
-        let Some(ids) =
-            ex.get(d.entity).and_then(|e| e.record("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")).and_then(|p| p.get(4)).and_then(Param::as_list)
-        else {
-            continue;
-        };
-        spend(&mut assembly.remaining.references, ids.len(), "references")?;
+        let ids = document_references(&ex, d.entity, &mut assembly.remaining)?;
         for id in ids.iter().filter_map(Param::as_ref_id) {
             checkpoint()?;
             assembly.by_definition.entry(d.entity).or_default().push(id);
@@ -182,6 +189,19 @@ pub fn inspect(bytes: &[u8], limits: Limits) -> Result<Assembly<'_>> {
     Ok(assembly)
 }
 
+// Charge the whole list, including unresolved references. Only the parent
+// needs a document index. A member never causes another file to be opened.
+fn document_references<'a>(ex: &'a Exchange, definition: u64, budget: &mut Limits) -> Result<&'a [Param]> {
+    let ids = ex
+        .get(definition)
+        .and_then(|e| e.record("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"))
+        .and_then(|p| p.get(4))
+        .and_then(Param::as_list)
+        .unwrap_or_default();
+    spend(&mut budget.references, ids.len(), "references")?;
+    Ok(ids)
+}
+
 // A syntax error belongs to the individual document. Cancellation and
 // exhaustion of the shared budget must instead stop the entire selection.
 fn parse(text: &str, budget: &mut Limits) -> Result<std::result::Result<Exchange, String>> {
@@ -193,10 +213,9 @@ fn parse(text: &str, budget: &mut Limits) -> Result<std::result::Result<Exchange
             Err(IoError::Invalid("STEP assembly exceeds the limit for entities".into()))
         }
         Err(e) => Ok(Err(e.to_string())),
-        Ok(ex) => match ex.duplicates.first() {
-            Some(id) => Ok(Err(format!("duplicate STEP entity #{id}"))),
-            None => Ok(Ok(ex)),
-        },
+        // Part 21 keeps the first definition. The inventory and the ordinary
+        // geometry import each report duplicates to their caller.
+        Ok(ex) => Ok(Ok(ex)),
     }
 }
 
@@ -233,6 +252,7 @@ pub enum Geometry {
     Pending,
     Missing,
     Unreadable(String),
+    /// Includes the ordinary STEP reader's warnings, including duplicate ids.
     Loaded(Arc<StepFeature>),
 }
 
@@ -255,6 +275,10 @@ pub struct Selection<'a> {
     assembly: &'a Assembly<'a>,
     rows: Vec<bool>,
     members: BTreeMap<(usize, u64), Geometry>,
+    // UTF-8 members already retain their exact bytes in the import feature.
+    // Share one original across all interpretations of a legacy-encoded file.
+    #[cfg(not(target_arch = "wasm32"))]
+    originals: BTreeMap<u64, Arc<Vec<u8>>>,
     usage: Usage,
 }
 
@@ -317,8 +341,9 @@ impl Selection<'_> {
                             let FeatureKind::Import { step, .. } = &feature.kind else {
                                 return Err(IoError::Invalid("the STEP member has no source text".into()));
                             };
-                            spend(&mut remaining, step.len(), "exported bytes")?;
-                            files.push(File { path, bytes: step.as_bytes().to_vec() });
+                            let bytes = self.originals.get(&id).map_or(step.as_bytes(), |raw| raw.as_slice());
+                            spend(&mut remaining, bytes.len(), "exported bytes")?;
+                            files.push(File { path, bytes: bytes.to_vec() });
                         }
                         "loaded"
                     }
@@ -427,6 +452,8 @@ impl Assembly<'_> {
         if wanted.is_some_and(|ids| ids != found) {
             return Err(IoError::Invalid("unknown STEP document in the selected branches".into()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut originals = BTreeMap::new();
         let mut usage = Usage::default();
         let total = plans.values().map(|plan| plan.contexts.len()).sum();
         for (path, plan) in plans {
@@ -435,12 +462,12 @@ impl Assembly<'_> {
             for (i, keys) in plan.contexts.into_values().enumerate() {
                 checkpoint()?;
                 let state = match &source {
-                    Ok((bytes, text)) => {
+                    Ok(source) => {
                         // Each distinct interpretation keeps its own import text.
                         if i > 0 {
-                            spend(&mut budget.bytes, text.len(), "expanded bytes")?;
+                            spend(&mut budget.bytes, source.text.len(), "expanded bytes")?;
                         }
-                        build_member(&path, bytes, text, &mut budget, &mut usage)?
+                        build_member(&path, source, &mut budget, &mut usage)?
                     }
                     Err(state) => state.clone(),
                 };
@@ -449,8 +476,12 @@ impl Assembly<'_> {
                 {
                     watch.progress("loaded STEP definition", usage.definitions_loaded, total);
                 }
-                for key in keys {
-                    members.insert(key, state.clone());
+                for (definition, id) in keys {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let (Geometry::Loaded(_), Ok(MemberSource { original: Some(raw), .. })) = (&state, &source) {
+                        originals.entry(id).or_insert_with(|| raw.clone());
+                    }
+                    members.insert((definition, id), state.clone());
                 }
             }
         }
@@ -459,7 +490,14 @@ impl Assembly<'_> {
         usage.entities = self.limits.entities - budget.entities;
         usage.references = self.limits.references - budget.references;
         usage.geometry_bytes = self.limits.geometry_bytes - budget.geometry_bytes;
-        Ok(Selection { assembly: self, rows, members, usage })
+        Ok(Selection {
+            assembly: self,
+            rows,
+            members,
+            #[cfg(not(target_arch = "wasm32"))]
+            originals,
+            usage,
+        })
     }
 }
 
@@ -473,7 +511,7 @@ fn relative_path(name: &str) -> std::io::Result<String> {
     let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "expected a local STEP part inside the assembly folder");
     if name.len() > 4096
         || vfs::windows_refusal(name).is_some()
-        || !Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("step") || s.eq_ignore_ascii_case("stp"))
+        || !Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|s| ["step", "stp", "p21"].iter().any(|ext| s.eq_ignore_ascii_case(ext)))
     {
         return Err(refused());
     }
@@ -515,9 +553,12 @@ fn member_path(folder: &str, name: &str) -> std::io::Result<String> {
     Ok(path.to_owned())
 }
 
-type MemberSource = std::result::Result<(Vec<u8>, String), Geometry>;
+struct MemberSource {
+    text: String,
+    original: Option<Arc<Vec<u8>>>,
+}
 
-fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage) -> Result<MemberSource> {
+fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage) -> Result<std::result::Result<MemberSource, Geometry>> {
     let size = match vfs::len(path) {
         Ok(size) => size,
         Err(e) => return Ok(Err(file_error(e))),
@@ -552,9 +593,18 @@ fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage)
         Ok(Err(e)) => return Err(e),
         Ok(Ok(None)) => {}
     }
-    let text = step_text(&bytes);
+    // Move UTF-8 bytes straight into the text without copying. Only decoding
+    // a legacy encoding needs a separate snapshot of the file as delivered.
+    let (text, original) = match String::from_utf8(bytes) {
+        Ok(text) => (text, None),
+        Err(e) => {
+            let raw = e.into_bytes();
+            let text = step_text(&raw);
+            spend(&mut budget.bytes, text.len().saturating_sub(raw.len()), "expanded bytes")?;
+            (text, Some(Arc::new(raw)))
+        }
+    };
     design::check_step_importable(&text)?;
-    spend(&mut budget.bytes, text.len().saturating_sub(bytes.len()), "expanded bytes")?;
     let ex = match parse(&text, budget)? {
         Ok(ex) => ex,
         Err(reason) => return Ok(Err(Geometry::Unreadable(reason))),
@@ -564,15 +614,20 @@ fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage)
         Err(e) => return Ok(Err(Geometry::Unreadable(e.to_string()))),
     };
     expand(&structure, depth, budget, |_| {})?;
-    Ok(Ok((bytes, text)))
+    for definition in &structure.definitions {
+        checkpoint()?;
+        document_references(&ex, definition.entity, budget)?;
+    }
+    Ok(Ok(MemberSource { text, original }))
 }
 
 // The temporary record index has been dropped before geometry allocation.
-fn build_member(path: &str, bytes: &[u8], text: &str, budget: &mut Limits, usage: &mut Usage) -> Result<Geometry> {
+fn build_member(path: &str, source: &MemberSource, budget: &mut Limits, usage: &mut Usage) -> Result<Geometry> {
     if budget.geometry_bytes == 0 {
         return Err(IoError::Invalid("STEP assembly exceeds the limit for resident geometry".into()));
     }
-    let feature = match crate::restated_import_feature(text.to_owned(), Vec::new(), bytes, path, Default::default(), None) {
+    let bytes = source.original.as_ref().map_or(source.text.as_bytes(), |raw| raw.as_slice());
+    let feature = match crate::restated_import_feature(source.text.clone(), Vec::new(), bytes, path, Default::default(), None) {
         Ok(feature) => feature,
         Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
     };

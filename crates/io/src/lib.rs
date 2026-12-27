@@ -4995,6 +4995,7 @@ ENDSEC;END-ISO-10303-21;";
     #[test]
     fn inspect_linked_step_before_any_part_is_available() {
         let assembly = step_links::inspect(LINKED_STEP, Default::default()).unwrap();
+        assert!(assembly.warnings().is_empty());
         assert_eq!(assembly.structure().roots, [0]);
         assert_eq!(assembly.branch(0).unwrap(), 0..3);
         assert_eq!(assembly.branch(1).unwrap(), 1..2);
@@ -5011,6 +5012,90 @@ ENDSEC;END-ISO-10303-21;";
         ] {
             assert!(step_links::inspect(LINKED_STEP, limits).is_err());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_warns_and_uses_the_first_definition_in_each_file() {
+        use step_links::{Geometry, inspect};
+
+        let parent =
+            std::str::from_utf8(LINKED_STEP).unwrap().replace("#8=DOCUMENT_TYPE", "#7=DOCUMENT_FILE('wrong.step','',$,#8,'',$);\n#8=DOCUMENT_TYPE");
+        let assembly = inspect(parent.as_bytes(), Default::default()).unwrap();
+        assert_eq!(assembly.documents(1).next().unwrap().path, "parts/pin.step");
+        assert!(assembly.warnings().iter().any(|w| w.contains("#7") && w.contains("first definition")));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        let pin = frame_step();
+        let product = pin.lines().find(|line| line.contains("PRODUCT('','Frame',")).unwrap();
+        let (id, _) = product.split_once('=').unwrap();
+        let duplicate = product.replace("'Frame'", "'Wrong'");
+        let pin = pin.replace(product, &format!("{product}\n{duplicate}"));
+        std::fs::write(dir.path().join("parts/pin.step"), &pin).unwrap();
+        let selected = assembly.load_branch(dir.path().to_str().unwrap(), 1).unwrap();
+        let Some(Geometry::Loaded(feature)) = selected.geometry(1, 7) else { panic!("duplicate id prevented loading") };
+        assert_eq!(feature.name, "Frame");
+        assert!(feature.warnings.iter().any(|w| w.contains(id) && w.contains("first definition")), "{:?}", feature.warnings);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_saves_the_original_legacy_encoded_p21_snapshot() {
+        use step_links::{Geometry, inspect};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        let parent = std::str::from_utf8(LINKED_STEP).unwrap().replace("pin.step", "pin.P21");
+        let assembly = inspect(parent.as_bytes(), Default::default()).unwrap();
+        let path = dir.path().join("parts/pin.P21");
+        // A windows-1252 product name, with the original CRLF line endings.
+        let mut bytes = frame_step().replace('\n', "\r\n").into_bytes();
+        let start = bytes.windows(7).position(|w| w == b"'Frame'").unwrap();
+        bytes[start..start + 7].copy_from_slice(b"'Caf\xe9s'");
+        assert!(std::str::from_utf8(&bytes).is_err());
+        std::fs::write(&path, &bytes).unwrap();
+        let selected = assembly.load_branch(dir.path().to_str().unwrap(), 0).unwrap();
+        let Some(Geometry::Loaded(feature)) = selected.geometry(1, 7) else { panic!("missing P21 member") };
+        let FeatureKind::Import { step, .. } = &feature.kind else { panic!("missing STEP import") };
+        assert_ne!(step.as_bytes(), bytes);
+        assert_eq!(selected.usage().member_reads, 1);
+        std::fs::write(&path, b"changed after loading").unwrap();
+        let destination = dir.path().join("selection");
+        selected.save(&destination).unwrap();
+        assert_eq!(std::fs::read(destination.join("parts/pin.P21")).unwrap(), bytes);
+        assert_eq!(std::fs::read(destination.join("assembly.step")).unwrap(), parent.as_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_charges_member_documents_once_without_following_them() {
+        use step_links::{Geometry, Limits, inspect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap();
+        let pin = solidcraft_kernel::step_export(&[&block], "pin").unwrap();
+        let (before, tail) = pin.split_once("PRODUCT_DEFINITION(").unwrap();
+        let (params, after) = tail.split_once(");").unwrap();
+        let pin = format!(
+            "{before}PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS({params},(#90001,#90002));
+#90001=DOCUMENT_FILE('inner.p21','',$,#90003,'',$);
+#90002=DOCUMENT_FILE('other.step','',$,#90003,'',$);
+#90003=DOCUMENT_TYPE('digital file');{after}"
+        );
+        std::fs::write(dir.path().join("parts/pin.step"), pin).unwrap();
+
+        // The parent has three instances and one document. The shared member adds one instance and two documents.
+        let limited = inspect(LINKED_STEP, Limits { references: 6, ..Default::default() }).unwrap();
+        assert!(matches!(limited.load_branch(root, 0), Err(e) if e.to_string().contains("references")));
+        let assembly = inspect(LINKED_STEP, Limits { references: 7, ..Default::default() }).unwrap();
+        let selected = assembly.load_branch(root, 0).unwrap();
+        assert_eq!(selected.usage().references, 7);
+        assert_eq!(selected.usage().member_reads, 1);
+        assert!(matches!(selected.geometry(1, 7), Some(Geometry::Loaded(_))));
+        assert!(matches!(selected.geometry(2, 7), Some(Geometry::Loaded(_))));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
