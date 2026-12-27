@@ -159,7 +159,8 @@ A signature binds the authoritative content of a container:
 - `container.json`, as exact bytes;
 - every other entry that the design itself uses: `blobs/…` payloads (imported STEP, meshes, canvas
   images, point clouds, HDR and texture payloads), and any entry an earlier build kept beside the
-  design because it did not understand it.
+  design because it did not understand it, another program's included (any entry outside
+  SolidCraft's own files and folders, which saving keeps).
 
 Not covered, by design:
 

@@ -477,7 +477,8 @@ type DesignChoice = (Option<(String, Vec<u8>)>, Option<&'static str>, Option<&'s
 fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
     if let Some(report) = crash {
         let path = report.get("design_path").and_then(Value::as_str).map(std::path::PathBuf::from);
-        let Some(bytes) = path.and_then(|p| read_bounded(&p, solidcraft_engine::crash::MAX_DESIGN_BYTES)) else {
+        let bytes = path.and_then(|p| read_bounded(&p, solidcraft_engine::crash::MAX_DESIGN_BYTES));
+        let Some(bytes) = bytes.and_then(solidcraft_engine::io::design_file_for_report) else {
             return (None, Some("report.design_none_crash"), Some("none: the crashed session left no saved copy of its design"));
         };
         let base = report.get("base").and_then(|b| b.get("file")).and_then(Value::as_str);

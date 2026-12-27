@@ -233,7 +233,8 @@ pub struct SaveResult {
     /// faces are not kept (#11512); the design on screen keeps them. Empty when it has none or
     /// they are kept.
     pub print_faces_left_out: Vec<String>,
-    /// A newer file: what could not be kept, one item each, when something could not.
+    /// What the opened file held and could not be kept, one item each, when something could not: of
+    /// a newer SolidCraft's file, or another program's data in a design saved as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<Vec<String>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
