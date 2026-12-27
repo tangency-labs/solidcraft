@@ -3045,25 +3045,28 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
 
 /// An agent's change to the design it names in `document` lands there, also when the person opens a
 /// file while it computes: it waits for the file, which then has its own tab in front. It had lost
-/// the name by then and changed the design just opened.
+/// the name by then and changed the design just opened (#42338). With its design closed meanwhile it
+/// is refused, and no other design changes.
 #[test]
 fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
-    for batch in [false, true] {
+    for (batch, closed) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut h, tx) = agent_harness();
         h.app.preferences.file_operations_wait = true;
-        let opened = h.dir.join(format!("opened-{batch}.sc"));
+        let opened = h.dir.join("opened.sc");
         let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
         other.execute("file.save", &json!({"path": opened})).unwrap();
         let named = h.app.session.document_id.clone();
         let features = h.app.session.doc.features.len();
-        let reply = if batch {
-            ask(&tx, "engine.batch", json!({"commands": [second_hole(), boss_step()], "document": named}))
-        } else {
-            let mut request = second_hole();
-            request["document"] = json!(named);
-            ask(&tx, "engine.execute", request)
-        };
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.document_id, named);
+        let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
+        request["document"] = json!(named);
+        let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
         h.frames(1);
         assert!(h.app.agent_computing().is_some(), "computed off the window thread");
         crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
@@ -3072,12 +3075,29 @@ fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
         let ctx = h.ctx.clone();
         h.app.poll_control_jobs(&ctx);
         assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+        if closed {
+            crate::documents::close(&mut h.app, 0, true);
+            assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        }
         let reply = reply_to(&mut h, &reply);
+        for _ in 0..500 {
+            if !h.app.file_load.busy() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         until_settled(&mut h);
-        assert_ne!(h.app.session.document_id, named, "the opened file is in front");
-        assert_eq!(h.app.session.doc.features.len(), 1, "batch {batch}: the opened design is as it was saved: {reply}");
-        let design = crate::documents::open_sessions(&h.app).into_iter().find(|s| s.document_id == named).unwrap();
-        assert_eq!((reply["ok"] == true, design.doc.features.len()), (true, features + 1 + usize::from(batch)), "{reply}");
+        let designs: Vec<_> = crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect();
+        assert_eq!(designs.len(), if closed { 2 } else { 3 }, "{reply}");
+        for (id, now) in &designs {
+            let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
+            assert_eq!(*now, want, "batch {batch}, {id} (named {named}, beside {beside}): {reply}");
+        }
+        assert_eq!(reply["ok"] == true, !closed, "{reply}");
+        if closed {
+            assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
+        }
     }
 }
 

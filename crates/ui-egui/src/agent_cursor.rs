@@ -157,6 +157,8 @@ pub struct Job {
     ticket: Arc<Ticket>,
     /// Original request serial, preserved if handed back to a background tab on tab switch.
     serial: u64,
+    /// The design in the window as it began ([`solidcraft_engine::Session::uid`]).
+    session: u64,
 }
 
 /// An in-flight cursor job extracted when its owning tab moves to the background.
@@ -506,6 +508,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         ahead,
         ticket: ticket.clone(),
         serial: req.serial,
+        session: app.session.uid,
     });
     true
 }
@@ -580,6 +583,16 @@ pub fn step(app: &mut SolveApp, ctx: &egui::Context) {
     if job.ticket.is_cancelled() {
         if let Some(job) = app.agent.job.take() {
             let _ = job.reply.send(crate::control_job::stopped_reply(&command_label(&job), false));
+        }
+        ctx.request_repaint();
+        return;
+    }
+    // Another design came to the front, which the request is not for. An Assistant turn takes what
+    // it does along or leaves it with its tab (`documents::switch`).
+    if job.chat_turn.is_none() && job.session != app.session.uid {
+        if let Some(job) = app.agent.job.take() {
+            job.ticket.stop();
+            let _ = job.reply.send(crate::control_job::design_replaced(&command_label(&job)));
         }
         ctx.request_repaint();
         return;
@@ -1002,6 +1015,50 @@ mod tests {
         h.app.cam.orbit(150.0, 40.0);
         h.frames(2);
         (before, h.app.agent.pos.unwrap())
+    }
+
+    /// The person turns to another design while the pointer acts out a change: the change is not
+    /// made in that one. It was, whether the request named its design or not (#42338).
+    #[test]
+    fn a_change_acted_out_never_lands_in_the_design_the_user_turned_to() {
+        for (off_thread, named) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let first = h.app.session.document_id.clone();
+            h.app.run("file.new", json!({"new_tab": true})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            crate::documents::switch(&mut h.app, 0);
+            h.app.apply_off_thread = off_thread.then_some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = off_thread;
+            assert_eq!(h.call("ui.agent_cursor", json!({"show": true, "speed": 1.0}))["ok"], true);
+            h.frames(3);
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let mut request = json!({"command": "solid.box", "params": boxed});
+            if named {
+                request["document"] = json!(first);
+            }
+            let (req, reply) = crate::control::ControlRequest::new("engine.execute", request);
+            tx.send(req).unwrap();
+            h.frame();
+            assert!(h.app.agent.busy(), "the pointer acts it out");
+            crate::documents::switch(&mut h.app, 1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let got = loop {
+                h.frame();
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let features: Vec<usize> = crate::documents::open_sessions(&h.app).into_iter().map(|s| s.doc.features.len()).collect();
+            assert_eq!(features, [1, 1], "off thread {off_thread}, named {named}: {got}");
+            assert_eq!(got["ok"], false, "{got}");
+            assert!(got["error"].as_str().unwrap().contains("the design was replaced"), "{got}");
+        }
     }
 
     #[test]

@@ -2593,6 +2593,12 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
             return Err(format!("`document` \"{key}\" matches more than one open tab; pass document_id or file path"));
         }
         let Some(index) = matched else {
+            if let Some(id) = req.design.as_deref().filter(|_| kept.as_ref() == Some(selector)) {
+                return Err(format!(
+                    "no open design matches `document`: {id} was closed or replaced while the request waited; nothing was applied (document.list \
+                     names the open designs)"
+                ));
+            }
             return Err("no open design matches `document` (document.list names the open designs)".into());
         };
         if let Some(path) = sessions[index].path.as_deref()
