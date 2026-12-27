@@ -95,6 +95,7 @@ pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod parted;
+pub mod passing;
 pub mod path;
 pub mod path_corner;
 pub mod placed_copy;

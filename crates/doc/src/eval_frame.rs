@@ -1779,11 +1779,12 @@ fn along(plane: Plane, regions: &[Region2], d: Vec3) -> (Plane, Cow<'_, [Region2
 /// How far past its line's end fitted end `f` is built: on an open section (an angle, a channel), out to the far side of
 /// the members it fits against (where the end's line leaves the box round each one's section, at any angle), so the fit
 /// leaves the end reaching across their open side to the face beyond, not stopping at their lines. A tube's or a bar's
-/// fit fills its whole side, so their ends (and their faces' names) stay as they were: built to the line's end.
+/// fit fills its whole side, so their ends (and their faces' names) stay as they were, built to the line's end, unless
+/// the middle of a member they fit against is offset past it (#42185): then out to its far side too, or where it covers
+/// only part of theirs, to its near side, as a butt ends. Where a crossing cuts the line, never for a member that passes
+/// beside it or lies past the line's next piece.
 fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dyn Fn(usize, Vec3) -> Plane, f: &Fit) -> f64 {
-    if !frame_multi_trim::is_open(regions) {
-        return 0.0;
-    }
+    let open = frame_multi_trim::is_open(regions);
     let Some((_, a, b)) = segments.get(f.member) else { return 0.0 };
     let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
     let length = a.dist(*b);
@@ -1792,6 +1793,9 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
     // member's own section box runs on until it too leaves the far side, and the end reaches the farthest of them.
     let own = placed(f.member, end);
     let sections: Vec<[Vec3; 4]> = corners.as_chunks::<4>().0.iter().map(|r| r.map(|q| own.to_world(q))).collect();
+    // Where a crossing cuts its line, the next piece runs on from here.
+    let tol = frame_corners::CORNER_TOL;
+    let room = segments.iter().filter_map(|(_, p, q)| cad_geom::passing::runs_on(end, toward, (*p, *q), tol)).fold(f64::INFINITY, f64::min);
     let reach = f
         .against
         .iter()
@@ -1803,7 +1807,25 @@ fn fit_reach(segments: &[(String, Vec3, Vec3)], regions: &[Region2], placed: &dy
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter_map(|r| solidcraft_kernel::planar::reach_through_box(end, toward, &sections, r.map(|q| plane.to_world(q))))
+                .filter_map(|r| {
+                    let r = r.map(|q| plane.to_world(q));
+                    let out = |p: Vec3, t: Vec3| solidcraft_kernel::planar::reach_through_box(p, t, &[], r);
+                    // Whether it covers the member's whole side; none where they pass beside each other.
+                    let covered = cad_geom::passing::covers_side((toward, sections.as_flattened()), (*d - *c, &r), tol);
+                    // How far back from the end its near side lies: less than none where it lies past the end.
+                    let back = out(end, -toward);
+                    if room.is_finite() && (covered.is_none() || back.is_some_and(|back| -back > room - tol)) {
+                        return None;
+                    }
+                    if !open && out(end, toward)? - back? <= tol {
+                        return None;
+                    }
+                    if open || covered? {
+                        solidcraft_kernel::planar::reach_through_box(end, toward, &sections, r)
+                    } else {
+                        sections.as_flattened().iter().filter_map(|&p| out(p, -toward)).map(|back| -back).reduce(f64::max)
+                    }
+                })
                 .reduce(f64::max)
         })
         .fold(0.0, f64::max);
@@ -2018,11 +2040,9 @@ fn fit_members(
             let member = body.take().ok_or_else(|| (i, no_member(m)))?;
             let crossing = crossed.get(m) == Some(&true);
             let fit = || {
-                if crossing {
-                    frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
-                } else {
-                    frame_multi_trim::fit_corner_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
-                }
+                let fitted = frame_multi_trim::fit_corner_end(&member, end, toward, middle, &against, gap_of(f), id)?;
+                // Only a piece cut where tubes cross may have nothing left.
+                if fitted.is_none() && !crossing { Err(frame_multi_trim::gone(id)) } else { Ok(fitted) }
             };
             body = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)).map_err(|e| (i, e))?;
             if let (true, None, Some(d)) = (crossing, body.as_ref(), is_dropped.as_mut()) {

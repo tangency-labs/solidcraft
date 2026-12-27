@@ -2884,6 +2884,29 @@ fn cross_member_frame(s: &mut Session) {
     run(s, "sketch.finish", json!({}));
 }
 
+/// #42185: where a crossing cuts a line, and at a T, its pieces end at the sides of a tube offset from its own line,
+/// with Auto and with Butt; a tube that passes over them leaves them whole.
+#[test]
+fn crossed_tubes_end_at_a_tube_offset_from_its_line() {
+    let cross = [("a", [0.0, 0.0], [600.0, 0.0]), ("b", [300.0, -200.0], [300.0, 200.0])];
+    let tee = [cross[0], ("b", [300.0, 0.0], [300.0, 200.0])];
+    for corner in ["auto", "butt"] {
+        for off in [0.0, 10.0, 25.0, 60.0, -25.0] {
+            let (sides, what) = ([off - 20.0, off + 20.0], format!("{corner} {off}"));
+            let (tubes, over) = offset_corner(corner, 40.0, [off, 0.0], &cross);
+            let ends: Vec<[f64; 2]> = tubes.iter().skip(1).map(|t| [t.0[1], t.1[1]]).collect();
+            assert!(over.abs() < 1e-3 && ends.len() == 2, "{what}: {over} {tubes:?}");
+            for (got, want) in ends.as_flattened().iter().zip([-200.0, sides[0], sides[1], 200.0]) {
+                assert!((got - want).abs() < 1e-6, "{what}: {ends:?}");
+            }
+            let (tubes, over) = offset_corner(corner, 40.0, [off, 0.0], &tee);
+            assert!(over.abs() < 1e-3 && (tubes[1].0[1] - sides[1]).abs() < 1e-6, "{what}: {over} {tubes:?}");
+        }
+        let (tubes, over) = offset_corner(corner, 40.0, [0.0, 50.0], &cross);
+        assert!(over.abs() < 1e-3 && tubes[1].1[1].abs() < 1e-6 && tubes[2].0[1].abs() < 1e-6, "{corner}: {over} {tubes:?}");
+    }
+}
+
 /// Two or more tubes that meet at (300, 0), the first line's (`a`) `offset` from it: their boxes and overlap.
 fn offset_corner(corner: &str, size: f64, offset: [f64; 2], lines: &[(&str, [f64; 2], [f64; 2])]) -> (Vec<([f64; 3], [f64; 3], f64)>, f64) {
     let mut s = Session::default();
@@ -2901,11 +2924,22 @@ fn offset_corner(corner: &str, size: f64, offset: [f64; 2], lines: &[(&str, [f64
 }
 
 /// #41021: a tube offset so far that a piece of the other sticks out past it is still what that one ends at in an
-/// Auto corner, as in a Butt one, a third tube there too.
+/// Auto corner, as in a Butt one, a third tube there too; one offset away from it is reached (#42185).
 #[test]
 fn an_auto_corner_cuts_to_a_tube_offset_from_its_line() {
     let ell = [("a", [0.0, 0.0], [300.0, 0.0]), ("b", [300.0, 0.0], [300.0, 300.0])];
-    for (size, off) in [(40.0, 0.0), (40.0, 25.0), (40.0, 60.0), (40.0, 100.0), (40.0, 200.0), (50.0, 30.0), (60.0, 40.0)] {
+    for (size, off) in [
+        (40.0, 0.0),
+        (40.0, -10.0),
+        (40.0, -25.0),
+        (40.0, -60.0),
+        (40.0, 25.0),
+        (40.0, 60.0),
+        (40.0, 100.0),
+        (40.0, 200.0),
+        (50.0, 30.0),
+        (60.0, 40.0),
+    ] {
         let (auto, over) = offset_corner("auto", size, [off, 0.0], &ell);
         let (butt, _) = offset_corner("butt", size, [off, 0.0], &ell);
         assert!(over.abs() < 1e-3, "{size} {off}: {over}");
