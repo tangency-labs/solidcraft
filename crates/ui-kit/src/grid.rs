@@ -24,6 +24,7 @@ use std::borrow::Cow;
 
 use crate::BackingTooltipExt as _;
 use egui::{Event, Key, Response, Ui, vec2};
+use solidcraft_display_units::{shown as with_minus, typed};
 use solidcraft_theme::Tokens;
 
 use super::grid_tsv::{read_tsv, write_tsv};
@@ -57,6 +58,11 @@ impl CellKind {
     /// Whether the cell edits as text in a box.
     fn types(&self) -> bool {
         matches!(self, CellKind::Text | CellKind::Number { .. } | CellKind::Expression)
+    }
+
+    /// Whether the cell holds a value, where a typed or pasted minus sign becomes `-`, and not words.
+    fn is_value(&self) -> bool {
+        matches!(self, CellKind::Number { .. } | CellKind::Expression)
     }
 
     /// Whether a paste, fill or clear may write to the cell.
@@ -141,7 +147,8 @@ impl GridColumn {
 }
 
 /// The row an edit is for: one the source has (by its key), or the `n`th new row a paste below
-/// the last row asks for (only when [`GridSource::add_row`] offers rows).
+/// the last row asks for (only when [`GridSource::add_row`] offers rows). A new row's texts are as
+/// pasted: a source with values in it reads their minus signs with `solidcraft_display_units::typed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowRef {
     Existing(String),
@@ -275,7 +282,8 @@ pub trait GridSource {
     fn editor(&mut self, ui: &mut Ui, row: usize, col: usize, id: egui::Id, text: &mut String) -> CellEditor {
         let invalid = self.message(row, col).is_some_and(|(_, error)| error);
         let expression = matches!(self.kind(row, col), Some(CellKind::Expression));
-        let response = crate::cell_editor(ui, id, text, "", invalid);
+        let value = self.kind(row, col).or_else(|| self.columns().get(col).map(|column| column.kind.clone())).is_some_and(|kind| kind.is_value());
+        let response = if value { crate::value_cell_editor(ui, id, text, "", invalid) } else { crate::cell_editor(ui, id, text, "", invalid) };
         let taken = expression && crate::expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, text));
         CellEditor { response, taken }
     }
@@ -899,12 +907,13 @@ fn draw_cell<S: GridSource>(
         };
         let font = cell_font();
         let text_rect = rect.shrink2(vec2(inset, 0.0));
+        let painted = painted(&kind, &text);
         if matches!(kind, CellKind::Number { .. }) {
-            let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x.min(text_rect.width());
+            let width = ui.painter().layout_no_wrap(painted.to_string(), font.clone(), ink).size().x.min(text_rect.width());
             let right = egui::Rect::from_min_max(egui::pos2(text_rect.right() - width, text_rect.top()), text_rect.max);
-            super::text::paint_text(ui, right, &text, font, ink, false);
+            super::text::paint_text(ui, right, &painted, font, ink, false);
         } else {
-            super::text::paint_text(ui, text_rect, &text, font, ink, false);
+            super::text::paint_text(ui, text_rect, &painted, font, ink, false);
         }
     }
     if let Some(drawn) = &drawn {
@@ -946,7 +955,7 @@ fn draw_cell<S: GridSource>(
         if response.double_clicked() {
             clicks.push(Click::Edit { row, col, caret: Caret::All });
         } else if response.clicked() && cell.column.edit_on_click {
-            let caret = response.interact_pointer_pos().map_or(Caret::End, |pos| Caret::At(caret_at(ui, &text, rect, pos)));
+            let caret = response.interact_pointer_pos().map_or(Caret::End, |pos| Caret::At(caret_at(ui, &painted(&kind, &text), rect, pos)));
             clicks.push(Click::Edit { row, col, caret });
         }
     }
@@ -957,6 +966,12 @@ fn draw_cell<S: GridSource>(
 fn cell_name(cell: &Cell<'_>) -> String {
     let column = if cell.column.label.is_empty() { cell.column.key.as_str() } else { solidcraft_ui_text::tr_label(&cell.column.label) };
     format!("{column}, {}", cell.key)
+}
+
+/// What a cell of `kind` paints for its `text`: a value has a real minus sign on its negative
+/// numbers. The cell still copies and edits `text`.
+fn painted<'a>(kind: &CellKind, text: &'a str) -> Cow<'a, str> {
+    if kind.is_value() { with_minus(text) } else { Cow::Borrowed(text) }
 }
 
 /// The font a text cell is drawn, hit-tested and measured (`ContentWidth::cell_text`) in.
@@ -1013,6 +1028,9 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
         info = info.with_tag(super::fields::CELL_INVALID);
     }
     let editor = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| source.editor(ui, cell.source_row, cell.col, id, &mut text)).inner;
+    if source.kind(cell.source_row, cell.col).as_ref().unwrap_or(&cell.column.kind).is_value() {
+        crate::fold_typed_minus(&editor.response, &mut text);
+    }
     crate::keep_tab_in_cell(ui, &editor.response);
     let Some(edit) = state.edit.as_mut() else { return };
     edit.text = text;
@@ -1085,14 +1103,17 @@ fn commit<S: GridSource>(state: &mut State, source: &mut S, shown: &Shown, key: 
         state.pending_all = Some(edit.text);
         return;
     }
-    if edit.text == source.text(source_row, col) {
+    // The text that opened the cell has not been through its editor when Enter comes right after it.
+    let value = kind_of(source, &source.columns(), source_row, col).is_value();
+    let text = if value { typed(&edit.text).into_owned() } else { edit.text };
+    if text == source.text(source_row, col) {
         state.edit = None;
     } else {
-        match source.set_cell(source_row, col, &edit.text) {
+        match source.set_cell(source_row, col, &text) {
             Ok(()) => {
                 state.refused.retain(|(k, c, _)| !(*k == row_key && *c == col));
-                state.last = Some((edit.at.clone(), edit.text.clone(), by_key));
-                out.edits = vec![Edit::Set { row: RowRef::Existing(row_key), col, text: edit.text.clone() }];
+                state.last = Some((edit.at.clone(), text.clone(), by_key));
+                out.edits = vec![Edit::Set { row: RowRef::Existing(row_key), col, text }];
                 out.gesture = Some(Gesture::Commit);
                 out.by_key = by_key;
                 state.edit = None;
@@ -1214,9 +1235,12 @@ fn write<S: GridSource>(
     out: &mut GridOutput,
 ) {
     let Some(source_row) = shown.source(row) else { return };
-    if col >= columns.len() || !kind_of(source, columns, source_row, col).writable() {
+    let kind = kind_of(source, columns, source_row, col);
+    if col >= columns.len() || !kind.writable() {
         return;
     }
+    let text = if kind.is_value() { typed(text) } else { Cow::Borrowed(text) };
+    let text = &*text;
     if !clear && source.text(source_row, col) == text {
         return;
     }
@@ -1473,6 +1497,8 @@ fn paste_block<S: GridSource>(
                 if row < rows {
                     write(state, source, shown, columns, row, col, value, false, &mut edits, out);
                 } else if grows && columns.get(col).is_some_and(|c| c.kind.writable()) {
+                    // As pasted: a new row has no kind of its own yet, and its other cells may say
+                    // that this one holds words (a parameter with the unit `text`).
                     edits.push(Edit::Set { row: RowRef::New(row - rows), col, text: value.clone() });
                 }
             }

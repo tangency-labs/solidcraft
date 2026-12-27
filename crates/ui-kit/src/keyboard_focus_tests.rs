@@ -293,7 +293,7 @@ fn a_box_given_the_keyboard_selects_its_text_unless_its_caret_was_placed() {
         let mut rect = egui::Rect::NOTHING;
         raw_frame(ctx, egui::RawInput { events, ..Default::default() }, |ui| {
             ui.set_width(280.0);
-            let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true) };
+            let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true, false) };
             rect = response.rect;
             if let Some(given) = give {
                 if given != Given::Plain {
@@ -367,7 +367,7 @@ fn a_box_reopened_after_escape_selects_its_text_again() {
         let draw = |text: &mut String, events: Vec<egui::Event>, give: bool| {
             raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
                 ui.set_width(280.0);
-                let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true) };
+                let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true, false) };
                 if give {
                     response.request_focus();
                 }

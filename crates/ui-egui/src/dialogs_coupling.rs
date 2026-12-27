@@ -7,6 +7,7 @@
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
 use serde_json::{Value, json};
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -194,9 +195,9 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
     let shown = match f.command {
         "joint.gear" => size(s, f, inputs, 0)
             .zip(size(s, f, inputs, 1))
-            .map(|(ra, rb)| format!("{} deg / deg", trim(ra / rb * sign(!f.internal) * sign(f.reverse)))),
-        "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / deg", trim(r.to_radians() * sign(f.reverse)))),
-        _ => size(s, f, inputs, 0).map(|p| format!("{} mm / deg", trim(p / 360.0 * sign(f.reverse)))),
+            .map(|(ra, rb)| format!("{} deg / deg", shown_trim(ra / rb * sign(!f.internal) * sign(f.reverse)))),
+        "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / deg", shown_trim(r.to_radians() * sign(f.reverse)))),
+        _ => size(s, f, inputs, 0).map(|p| format!("{} mm / deg", shown_trim(p / 360.0 * sign(f.reverse)))),
     };
     host.show([Field::value("ratio", "Ratio", shown.as_deref().unwrap_or("-"))]);
     let mut toggle_animation = false;
@@ -216,11 +217,14 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
     enter
 }
 
-/// A number without trailing zeros.
+/// A number without trailing zeros, for the text of a field: with the typed `-`.
 pub(crate) fn trim(v: f64) -> String {
-    let s = format!("{v:.4}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".into() } else { s.into() }
+    typed(&shown_trim(v)).into_owned()
+}
+
+/// [`trim`] for people to read: with a real minus sign.
+pub(crate) fn shown_trim(v: f64) -> String {
+    format!("{:.4}", Signed(v)).trim_end_matches('0').trim_end_matches('.').into()
 }
 
 /// The command OK runs.

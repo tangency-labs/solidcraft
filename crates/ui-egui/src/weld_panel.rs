@@ -1163,7 +1163,8 @@ pub enum WeldPanelEvent {
     NewBead,
     TypePicked(WeldType),
     Pick(WhereKind),
-    PicksChanged,
+    /// Picks taken out of the panel's list, as their places in it.
+    PicksRemoved(Vec<usize>),
     /// Tangent Chain ticked or unticked, for the sketch curves picked.
     SketchChain(bool),
     UseFit(usize),

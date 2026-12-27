@@ -1,6 +1,9 @@
 //! Numeric editing and keyboard focus bookkeeping. Not a drawn element, so it
 //! lives outside the element files the gallery guard checks.
 
+use solidcraft_display_units::{shown, typed};
+use std::sync::Arc;
+
 /// A short pause disambiguates a unit such as `m` while `mm` is being typed.
 const UNIT_PREFIX_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -28,11 +31,25 @@ struct Shown {
     typed: Option<f64>,
 }
 
+/// The text a number field is edited as, from what its formatter gave: with `-` for a minus, and no
+/// sign on a number that rounds to zero (`-0.00`). People read [`shown`] of it.
+pub(crate) fn number_text(formatted: &str) -> String {
+    let text = typed(formatted);
+    let zero = text.strip_prefix('-').filter(|rest| {
+        let mut digits = rest.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).peekable();
+        digits.peek().is_some() && digits.all(|c| !matches!(c, '1'..='9'))
+    });
+    zero.map_or_else(|| text.to_string(), str::to_owned)
+}
+
 /// Add `drag`, shown by `format` and read by `parse`, so that its text is read back only when
 /// it was edited. The shown text is the value rounded for display (10 mm is "0.3937" in
 /// inches), and egui's DragValue reads its text back when it loses the keyboard: focusing the
 /// field and leaving it, or typing the shown text back, set 9.99998 mm and reported a change.
 /// Text that is still what the field showed when it took the keyboard keeps the exact value.
+///
+/// At rest the number has a real minus sign. While the field has the keyboard its text is the one
+/// that is typed, copied and read back, with `-`: egui's DragValue paints that text as it is.
 pub(crate) fn add_number<'a>(
     ui: &mut egui::Ui,
     drag: egui::DragValue<'a>,
@@ -44,17 +61,18 @@ pub(crate) fn add_number<'a>(
     let (shown_ctx, parse_ctx) = (ui.ctx().clone(), ui.ctx().clone());
     let drag = drag
         .custom_formatter(move |value, decimals| {
-            let text = format(value, decimals);
+            let text = number_text(&format(value, decimals));
+            let editing = shown_ctx.memory(|memory| memory.has_focus(id));
             // Taken when the field takes the keyboard (no entry, or one from an earlier focus)
             // and when its value changes other than by typing.
             let pass = shown_ctx.cumulative_pass_nr();
             let stale = shown_ctx
                 .data(|data| data.get_temp::<Shown>(key))
                 .is_none_or(|shown| pass > shown.focused + 1 || (shown.value != value && shown.typed != Some(value)));
-            if stale && shown_ctx.memory(|memory| memory.has_focus(id)) {
+            if stale && editing {
                 shown_ctx.data_mut(|data| data.insert_temp(key, Shown { text: text.clone(), value, focused: pass, typed: None }));
             }
-            text
+            if editing { text } else { shown(&text).into_owned() }
         })
         .custom_parser(move |text| {
             let shown = parse_ctx.data(|data| data.get_temp::<Shown>(key));
@@ -80,6 +98,39 @@ pub(crate) fn add_number<'a>(
         }
     });
     response
+}
+
+/// Right after typing or pasting in a value field, writes each minus sign, and each dash that
+/// stands for one, as `-` ([`typed`]). So the field's own controls, its owner and the design it is
+/// saved in always get the `-` they read. The cursor stays: one character stands for one.
+pub(crate) fn fold_typed_minus(response: &egui::Response, value: &mut String) {
+    if response.changed()
+        && let std::borrow::Cow::Owned(read) = typed(value)
+        && read != *value
+    {
+        *value = read;
+        // The field drew what was typed: draw what it holds now.
+        response.ctx.request_repaint();
+    }
+}
+
+/// Lays out the text of a value field in `font` as people read it, with a real minus sign on its
+/// negative numbers ([`shown`]). The field still holds the `-` that was typed, so the cursor, the
+/// selection, copying and undo work on that text: one character is painted for one. `wrap` is the
+/// width a field of several lines wraps at. Its ink is the field's own.
+pub(crate) fn value_galley(ui: &egui::Ui, text: &str, font: &egui::FontId, wrap: Option<f32>) -> Arc<egui::Galley> {
+    let (text, font, ink) = (shown(text).into_owned(), font.clone(), egui::Color32::PLACEHOLDER);
+    let mut job = match wrap {
+        Some(width) => egui::text::LayoutJob::simple(text, font.clone(), ink, width),
+        None => egui::text::LayoutJob::simple_singleline(text, font.clone(), ink),
+    };
+    // As egui lays out a text field: spaces typed at the end count, and so does its line spacing.
+    job.keep_trailing_whitespace = true;
+    let line = ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing;
+    for section in &mut job.sections {
+        section.format.line_height = Some(line);
+    }
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 /// [`add_number`] with egui's own number text, for a field without a formatter of its own.

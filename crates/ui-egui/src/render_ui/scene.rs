@@ -8,6 +8,7 @@ use crate::{
 };
 use egui::Color32;
 use serde_json::json;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::{
     Sel,
     doc::{ModelBody, appearance::Look},
@@ -170,7 +171,7 @@ pub(crate) fn environment(app: &SolveApp) -> (String, String) {
         },
         ImageMethod::Raster => fixed(),
     };
-    (name, tr!("render.tree_environment_values", rotation = &format!("{:.0}", rotation.to_degrees()), intensity = &format!("{intensity:.2}")))
+    (name, tr!("render.tree_environment_values", rotation = &format!("{:.0}", Signed(rotation.to_degrees())), intensity = &format!("{intensity:.2}")))
 }
 
 pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {

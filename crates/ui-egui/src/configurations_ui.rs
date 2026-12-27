@@ -3,6 +3,7 @@ use super::{cell_value, column_parts, configuration_rules_ui, table, unit_of};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::doc::DEFAULT_MATERIAL;
 fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize> {
     let mut counts = std::collections::BTreeMap::new();
@@ -378,7 +379,8 @@ pub(super) fn configurations_rows(
                                         commit |= focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                                         return;
                                     }
-                                    let (response, choice) = value_control(ui, ui.scope_id().with(column), &mut value, kind, &material_names);
+                                    let words = holds_words(app, column);
+                                    let (response, choice) = value_control(ui, ui.scope_id().with(column), &mut value, kind, words, &material_names);
                                     let picked = choice.is_some();
                                     if let Some(choice) = choice {
                                         value = choice;
@@ -498,7 +500,7 @@ fn with_units(app: &SolveApp, mut tb: super::Table) -> super::Table {
     for (_, vals) in &mut tb.rows {
         for (unit, val) in units.iter().zip(vals.iter_mut()) {
             if let Some(unit) = unit
-                && val.trim().parse::<f64>().is_ok()
+                && typed(val.trim()).parse::<f64>().is_ok()
             {
                 *val = format!("{} {unit}", val.trim());
             }
@@ -851,6 +853,13 @@ fn display_cell(kind: &str, value: &str) -> String {
     }
 }
 
+/// Whether the cells of `column` hold words: anything but a parameter's value, and the text of a
+/// text parameter.
+fn holds_words(app: &SolveApp, column: &str) -> bool {
+    let (kind, name) = column_parts(column);
+    kind != "param" || app.session.doc.text_param(name).is_some()
+}
+
 /// A suppression cell is a check box, ticked while the feature is suppressed, so the table reads
 /// at a glance and one click or Space changes it. The `toggled` value is the new suppression;
 /// Enter is left to move between cells, as it does from a value cell, rather than toggling.
@@ -867,7 +876,15 @@ fn suppress_box(ui: &mut egui::Ui, column: &str, value: &str) -> (egui::Response
     (response, toggled.then_some(on))
 }
 
-fn value_control(ui: &mut egui::Ui, id: egui::Id, text: &mut String, kind: &str, material_names: &[String]) -> (egui::Response, Option<String>) {
+/// `words` says the cell holds a text and not a value: it stays as typed.
+fn value_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    kind: &str,
+    words: bool,
+    material_names: &[String],
+) -> (egui::Response, Option<String>) {
     let appearance = matches!(kind, "appearance" | "component_appearance" | "face_appearance");
     let mut choice = None;
     let response = if kind == "material" || appearance {
@@ -897,8 +914,10 @@ fn value_control(ui: &mut egui::Ui, id: egui::Id, text: &mut String, kind: &str,
                 }
             }
         })
-    } else {
+    } else if words {
         ui_kit::cell_editor(ui, id, text, "", false)
+    } else {
+        ui_kit::value_cell_editor(ui, id, text, "", false)
     };
     (response, choice)
 }
@@ -1058,7 +1077,8 @@ fn value_cell(
     let key = (name.to_owned(), column.to_owned());
     let mut text = rule_editor.drafts.get(&key).cloned().unwrap_or_else(|| shown.clone());
     let id = ui.make_persistent_id(&key);
-    let (response, choice) = value_control(ui, id, &mut text, kind, materials);
+    let words = holds_words(app, column);
+    let (response, choice) = value_control(ui, id, &mut text, kind, words, materials);
     // Escape blurs the editor before widgets render; discard rather than commit the draft.
     if ui_kit::text_edit_escape_owner(ui.ctx()) == Some(response.id) {
         rule_editor.drafts.remove(&key);

@@ -1664,3 +1664,28 @@ fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
         });
     }
 }
+
+/// A cell that shows a number with a real minus sign copies it with the `-` a spreadsheet reads. A
+/// name keeps its characters.
+#[test]
+fn a_copied_cell_writes_a_hyphen_for_its_minus_sign() {
+    for (shown, copied) in [("−40.5 mm", "-40.5 mm"), ("(−1, 2, −3) mm", "(-1, 2, -3) mm"), ("0.00 mm", "0.00 mm"), ("Alloy−A", "Alloy−A")]
+    {
+        let ctx = crate::test_support::context();
+        let corner = std::cell::Cell::new(egui::Pos2::ZERO);
+        let mut draw = |ui: &mut egui::Ui| {
+            corner.set(ui.available_rect_before_wrap().left_top());
+            crate::copy_cell(ui, shown, "Position", true, "");
+        };
+        harness::frame(&ctx, vec![], &mut draw);
+        let mut texts = Vec::new();
+        for pressed in [true, false] {
+            let output = harness::frame_output(&ctx, harness::pointer(corner.get() + egui::vec2(4.0, 6.0), pressed), &mut draw);
+            texts.extend(output.platform_output.commands.into_iter().filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            }));
+        }
+        assert_eq!(texts, [copied], "{shown}");
+    }
+}

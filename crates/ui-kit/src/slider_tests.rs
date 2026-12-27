@@ -180,7 +180,7 @@ fn formatted_slider_editor_fits_without_shifting_the_track_during_a_scale_drag()
 #[test]
 fn a_sliders_value_box_takes_typed_numbers_and_clamps_them_to_its_range() {
     use crate::test_support::*;
-    for (typed, expected) in [("1.5", 1.5), ("9", 3.0), ("-4", 0.0), ("0", 0.0)] {
+    for (typed, expected) in [("1.5", 1.5), ("9", 3.0), ("-4", 0.0), ("−4", 0.0), ("–4", 0.0), ("0", 0.0)] {
         let ctx = crate::test_support::context();
         let mut value = 1.0_f32;
         let mut draw = |ui: &mut Ui| {
@@ -789,4 +789,47 @@ fn integer_and_integral_sliders_use_effective_step_and_round_typed_values() {
     frame(&ctx_u, key(egui::Key::Enter), &mut draw_u);
     frame(&ctx_u, vec![], &mut draw_u);
     assert_eq!(u_val, 2, "u32 slider must round 1.9 to 2 instead of truncating");
+}
+
+/// A slider's value box shows a real minus sign, and none on a value that rounds to zero, except
+/// while it holds the keyboard: then its text is the one that is typed and copied, with `-`. The
+/// keyboard on the slider itself leaves the minus sign.
+#[test]
+fn a_slider_value_box_shows_a_minus_sign_and_edits_a_hyphen() {
+    for by_tab in [false, true] {
+        for (exact, text) in [(-1.234_567, "-1.23"), (-0.001, "0.00")] {
+            let minus = text.replace('-', "−");
+            let ctx = crate::test_support::context();
+            let mut value: f64 = exact;
+            let mut changed = false;
+            let mut draw =
+                |events| slider_test_frame(&ctx, events, |ui| changed |= slider_preserving(ui, &mut value, -2.0..=2.0, Slider::default()).changed());
+            let shown =
+                |output: &egui::FullOutput| crate::test_support::text_shapes(output).map(|text| text.galley.text().to_owned()).collect::<Vec<_>>();
+            assert_eq!(shown(&draw(vec![])), [minus.as_str()], "at rest");
+            let track = registry::rect_of("dialog:slider_track:").expect("slider track");
+            if by_tab {
+                draw(test_support::key(egui::Key::Tab));
+                assert_eq!(shown(&draw(vec![])), [minus.as_str()], "the keyboard on the slider");
+                draw(test_support::key(egui::Key::Tab));
+            } else {
+                let at = registry::rect_of("dialog:slider:").expect("the slider").right_center() - vec2(6.0, 0.0);
+                draw(test_support::pointer(at, true));
+                draw(test_support::pointer(at, false));
+            }
+            let output = draw(vec![]);
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("the value box has the keyboard");
+            assert!(focused.rect.left() >= track.right(), "tab {by_tab}: {:?} beside {track:?}", focused.rect);
+            assert_eq!(shown(&output), [text], "tab {by_tab}: the text that is edited");
+            let copied = draw(vec![egui::Event::Copy]).platform_output.commands.into_iter().find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            });
+            assert_eq!(copied.as_deref(), Some(text), "tab {by_tab}: what it copies");
+            draw(test_support::key(egui::Key::Enter));
+            draw(vec![]);
+            assert_eq!(shown(&draw(vec![])), [minus.as_str()], "tab {by_tab}: once it is left");
+            assert_eq!((value, changed), (exact, false), "tab {by_tab}: only looked at");
+        }
+    }
 }

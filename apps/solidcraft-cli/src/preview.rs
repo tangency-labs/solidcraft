@@ -7,6 +7,7 @@
 //! with the same appearances assigned, and a script can do the same thing without the options.
 
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::Session;
 
 /// How see-through the bodies around a `--tool` are drawn: enough to read the tool through them,
@@ -119,7 +120,7 @@ pub fn parse_section(spec: &str) -> Result<Value, String> {
             let (axis, at) = plane.split_once('=').ok_or_else(|| {
                 format!("--section `{spec}` must be z=27 (a world coordinate on an axis), XY, XZ, YZ, or the JSON inspect.section takes")
             })?;
-            let at: f64 = at.trim().parse().map_err(|_| format!("--section {axis}: `{}` is not a number", at.trim()))?;
+            let at: f64 = typed(at.trim()).parse().map_err(|_| format!("--section {axis}: `{}` is not a number", at.trim()))?;
             if !at.is_finite() {
                 return Err(format!("--section {axis}: `{at}` is not a finite coordinate"));
             }
@@ -389,6 +390,7 @@ mod tests {
         // The plane normal to each axis, cutting at that coordinate.
         assert_eq!(p("z=27"), json!({"plane": "XY", "at": 27.0}));
         assert_eq!(p("y=-5.5"), json!({"plane": "XZ", "at": -5.5}));
+        assert_eq!(p("y=−5.5"), p("y=-5.5"));
         assert_eq!(p("X=0"), json!({"plane": "YZ", "at": 0.0}));
         assert_eq!(p("z=27,flip"), json!({"plane": "XY", "at": 27.0, "flip": true}));
         // A named plane through the origin, and the command's own parameters.

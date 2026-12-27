@@ -1346,6 +1346,25 @@ fn config_cell(h: &Harness, row: &str, column: usize) -> String {
     h.app.session.doc.configs.rows.iter().find(|r| r.name == row).and_then(|r| r.cells.get(column).cloned()).unwrap_or_default()
 }
 
+/// #40331: a minus pasted into a parameter's configuration cell is a typed one; a text
+/// parameter's cell keeps its characters.
+#[test]
+fn a_configuration_cell_takes_a_pasted_minus_as_typed_and_keeps_words() {
+    let mut h = fixture();
+    h.app.run("parameters.add", json!({"name":"label","expression":"Strip","unit":"text"})).unwrap();
+    h.app.run("config.configure", json!({"params":["width","label"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    let row = h.app.session.doc.configs.rows[0].name.clone();
+    for (column, name, pasted, saved) in [(0, "width", "−5 mm", "-5 mm"), (1, "label", "STRIP−4", "STRIP−4")] {
+        h.run(&json!([{"click":{"handle":format!("config:cell:{row}:param:{name}")}}, {"key":"A","cmd":true}])).unwrap();
+        h.frame_with(vec![egui::Event::Paste(pasted.into())]);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(config_cell(&h, &row, column), saved);
+    }
+}
+
 /// Enter commits a configuration cell and moves down its column with the text selected,
 /// Shift+Enter moves up, the last row's Enter only commits, and arrows stay with the caret.
 #[test]

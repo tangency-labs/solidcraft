@@ -120,7 +120,7 @@ fn picked_gear_faces_choose_their_joints_and_radii() {
     frame(&mut app);
     let out = frame(&mut app);
     let shown: Vec<_> = crate::test_support::text_shapes(&out).map(|t| t.galley.text().to_string()).collect();
-    assert!(shown.iter().any(|t| t == "-2 deg / deg"), "{shown:?}");
+    assert!(shown.iter().any(|t| t == "−2 deg / deg"), "{shown:?}");
     assert!(shown.iter().any(|t| t.starts_with("20 mm")), "{shown:?}");
     let d = app.dialog.as_ref().expect("the dialog stays open");
     let c = apply_commands(&app, d).unwrap();
@@ -232,4 +232,12 @@ fn the_dialog_labels_translate() {
         assert_eq!(de.label(english), german);
     }
     assert_eq!(solidcraft_ui_text::Locale::for_language("ja").label("not a round face"), "円筒面ではありません");
+}
+
+/// The ratio's readout has a real minus sign, and none when it rounds to zero; the text of a field
+/// keeps the typed hyphen (#40332).
+#[test]
+fn a_ratio_shows_a_minus_sign_and_a_field_keeps_its_hyphen() {
+    assert_eq!((shown_trim(-0.5), trim(-0.5)), ("−0.5".into(), "-0.5".into()));
+    assert_eq!((shown_trim(-0.00001), trim(-0.00001)), ("0".into(), "0".into()));
 }

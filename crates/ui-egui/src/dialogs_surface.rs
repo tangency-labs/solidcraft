@@ -5,6 +5,7 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Field, Numeric};
+use solidcraft_display_units::Signed;
 
 pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
@@ -1130,7 +1131,7 @@ pub(crate) fn rows(
             // direction is picked. Shown whatever the Direction pick holds, so a pick changes only
             // its own value and never the rows around it.
             if let Some(d) = direction {
-                let shown = format!("{}, {}, {}", d.x, d.y, d.z);
+                let shown = format!("{}, {}, {}", Signed(d.x), Signed(d.y), Signed(d.z));
                 render(host, [Field::value("split_face_saved_direction", "ui.split_face_saved_direction", &shown)]);
                 render(
                     host,

@@ -12,6 +12,7 @@
 //! of mass in the view with the principal axes standing out of it.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
@@ -515,13 +516,12 @@ fn point(v: &Value) -> Option<Vec3> {
 }
 
 /// `x` with the length decimals, or with more where those would leave fewer than three
-/// significant digits; never a signed zero.
+/// significant digits; a real minus sign, and none on a rounded zero.
 fn number_text(app: &SolveApp, x: f64) -> String {
     let decimals = i32::from(app.preferences.length_decimals.min(8));
     let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().det_log10().floor() as i32 };
     let digits = decimals.max(2 - lead).clamp(0, 12);
-    let x = if x.abs() < 0.5 * 10f64.det_powi(-digits) { 0.0 } else { x };
-    format!("{x:.*}", digits as usize)
+    format!("{:.*}", digits as usize, Signed(x))
 }
 
 /// The tensor the window shows (#8095): in g × the design's length unit squared, with the
@@ -567,7 +567,7 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     }
     for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
         let Some(e) = point(axis) else { continue };
-        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
+        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", Signed(x))).to_vec()));
     }
     rows
 }
@@ -1487,7 +1487,8 @@ mod tests {
         let decimals = usize::from(h.app.preferences.length_decimals);
         assert_eq!(super::number_text(&h.app, 1234.5678), format!("{:.decimals$}", 1234.5678));
         assert_eq!(super::number_text(&h.app, 0.000_012_34), "0.0000123");
-        assert!(!super::number_text(&h.app, -1e-30).starts_with('-'));
+        assert!(!super::number_text(&h.app, -1e-30).starts_with(['-', '−']));
+        assert_eq!(super::number_text(&h.app, -1234.5678), format!("−{:.decimals$}", 1234.5678));
         assert_eq!(super::number_text(&h.app, 0.0), format!("{:.decimals$}", 0.0));
     }
 

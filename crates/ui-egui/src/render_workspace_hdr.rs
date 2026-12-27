@@ -1,6 +1,7 @@
 //! HDR selection is local until the engine captures its verified bytes into the design.
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::render_resources::HdrId;
 
 use super::{ImageMethod, cpu, studio};
@@ -222,7 +223,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui, target: Target) {
         let title = tr!(app, "render.hdr_details").to_string();
         ui_kit::section(ui, "hdr_source_details", &title, false, |ui| {
             ui_kit::text(ui, &format!("SHA-256: {}", metadata.sha256), ui_kit::Text::Inline);
-            if let Some([rx, ry, gx, gy, bx, by, wx, wy]) = metadata.primaries {
+            if let Some([rx, ry, gx, gy, bx, by, wx, wy]) = metadata.primaries.map(|p| p.map(Signed)) {
                 ui_kit::text(ui, &format!("CIE xy · R ({rx:.6}, {ry:.6}) · G ({gx:.6}, {gy:.6})"), ui_kit::Text::Inline);
                 ui_kit::text(ui, &format!("CIE xy · B ({bx:.6}, {by:.6}) · W ({wx:.6}, {wy:.6})"), ui_kit::Text::Inline);
             }

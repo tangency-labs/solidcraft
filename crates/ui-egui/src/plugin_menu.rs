@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::plugin::conditions::{FieldConditions, InputConditions, validate_conditions, visible_values};
 
@@ -747,7 +748,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Boolean(b) => Some(json!(b)),
         Input::Text(s) if !s.is_empty() || field.prefilled || lists_empty(field) => Some(json!(s)),
         Input::Typed(s) => match field.kind {
-            Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
+            Kind::Integer { .. } => typed(s.trim()).parse::<i64>().ok().map(|n| json!(n)),
             _ => typed_number(field, s).map(|n| json!(n)),
         },
         Input::Choice(Some(i)) => {
@@ -878,7 +879,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
             },
             (Kind::Integer { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
-                t => Some(json!(t.parse::<i64>().map_err(|_| invalid())?)),
+                t => Some(json!(typed(t).parse::<i64>().map_err(|_| invalid())?)),
             },
             (Kind::Boolean, Input::Boolean(b)) => Some(json!(b)),
             (Kind::Choice { .. }, Input::Choice(None)) => None,

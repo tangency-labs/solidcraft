@@ -7,6 +7,7 @@ use crate::{
     selection::SelInput,
 };
 use serde_json::{Map, Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::{CapturedJoint, CapturedOccurrenceMove, Document, Mat, MoveSpace, expr::Kind as ValueKind, joints::JointKind};
 use solidcraft_ui_intent::form::Quantity;
 use solidcraft_ui_text::tr_by_id;
@@ -182,7 +183,16 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
 
 /// Submit occurrence moves and joint degrees of freedom together, including collapsed cards.
 pub(crate) fn fields(c: &mut CapturePosition, body: &mut impl ToolBody) {
-    let axes: Vec<_> = c.moves.iter().map(|m| m.rotate_axis.map(|[x, y, z]| format!("{x:.4}, {y:.4}, {z:.4}"))).collect();
+    let axes: Vec<_> = c
+        .moves
+        .iter()
+        .map(|m| {
+            m.rotate_axis.map(|axis| {
+                let [x, y, z] = axis.map(Signed);
+                format!("{x:.4}, {y:.4}, {z:.4}")
+            })
+        })
+        .collect();
     let titles: Vec<_> = c.joints.iter().map(|j| crate::dialogs_assembly::joint_choice(&j.name, j.kind)).collect();
     let ids: Vec<_> = (0..c.joints.iter().map(|j| j.dofs.len()).max().unwrap_or_default()).map(|i| format!("dof:{i}")).collect();
     let mut cards = Vec::with_capacity(c.moves.len() + usize::from(!c.joints.is_empty()));

@@ -988,3 +988,17 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }
+
+/// A measured point reads with real minus signs, and none on a coordinate that rounds to zero (#40332).
+#[test]
+fn measured_points_show_a_minus_sign_and_no_signed_zero() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"length":3,"width":4,"height":12,"corner":[-3,-0.001,-12],"body_name":"Box"})).unwrap();
+    h.app.session.selection = vec![Sel::Vertex { body: "Box".into(), point: [-3., -0.001, -12.].into() }];
+    h.app.start("inspect.measure");
+    h.frames(4);
+    let texts = painted_text(&mut h);
+    assert!(texts.iter().any(|text| text.contains("−3.00 mm, 0.00 mm, −12.00 mm")), "{texts:?}");
+}

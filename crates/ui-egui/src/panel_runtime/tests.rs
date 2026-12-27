@@ -14534,6 +14534,10 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
     assert_eq!(spec.allowed_zones, [Zone::Bottom, Zone::Floating].into_iter().collect());
     assert_eq!(spec.edge_rule, EdgeRule::None);
     assert_eq!(spec.side_height_policy, SideHeightPolicy::Content);
+    // Two diameters on the negative side: one reads −25.4 mm, one rounds to zero (#40332).
+    let negative = [("/tools/1/diameter", -25.4), ("/tools/2/diameter", -0.001)];
+    panel.data.set_data(&negative.map(|(path, v)| Datum { path: path.into(), value: UiValue::Number(v) })).unwrap();
+    panel.data.merge_frame();
     let mut long = panel.clone();
     long.plugin = "a".repeat(64);
     long.panel.id = "b".repeat(64);
@@ -14561,6 +14565,8 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
         let output = frame(Vec::new());
         let text: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
         assert!(text.iter().any(|text| text == "1.000 in"), "table length uses design units: {text:?}");
+        assert!(text.iter().any(|text| text == "−1.000 in"), "a negative length has a minus sign: {text:?}");
+        assert!(text.iter().any(|text| text.starts_with("0.000") && text.ends_with(" in")), "a rounded zero has no sign: {text:?}");
         assert!(text.iter().filter(|text| text.starts_with("Cutter")).count() < 20, "table rows must scroll virtually");
         let at = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap().center();
         frame(crate::test_support::pointer(at, true));

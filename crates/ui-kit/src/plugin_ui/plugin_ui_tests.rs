@@ -618,3 +618,26 @@ fn a_screen_readers_step_is_sent_without_the_keyboard_focus() {
     assert_eq!(fired.len(), 1, "{fired:?}");
     assert_eq!((fired[0].id.as_str(), fired[0].entry.as_str()), ("depth", "set-depth"));
 }
+
+/// A number a plugin's data gives for a text is shown with a real minus sign. A text of the plugin's
+/// own is shown as it wrote it.
+#[test]
+fn a_bound_negative_number_shows_a_minus_sign() {
+    let data = |path: &str| match path {
+        "/level" => Some(json!(-3)),
+        "/offset" => Some(json!(-0.5)),
+        "/zero" => Some(json!(-0.0)),
+        "/word" => Some(json!("-3 dB")),
+        _ => None,
+    };
+    for (path, shown) in [("/level", "−3"), ("/offset", "−0.5"), ("/zero", "0.0"), ("/word", "-3 dB")] {
+        let ctx = context();
+        let tree = json!({"control": "button", "id": "a", "label": {"bind": path}, "options": "normal"});
+        let host = host("plugin-panel:x:y", &data);
+        let output = frame_output(&ctx, Vec::new(), |ui| {
+            draw(ui, &tree, VERSION, &host, &declared).unwrap();
+        });
+        let texts = text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>();
+        assert!(texts.iter().any(|text| text == shown), "{path} is shown as {shown}: {texts:?}");
+    }
+}

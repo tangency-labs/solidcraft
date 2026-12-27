@@ -4,6 +4,7 @@
 
 use egui::Color32;
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_kernel::FaceKind;
 use solidcraft_theme::Tokens;
 
@@ -180,9 +181,9 @@ fn mm(v: f64) -> String {
 
 /// `v` to four decimals, without trailing zeros.
 fn short(v: f64) -> String {
-    let s = format!("{v:.4}");
+    let s = format!("{:.4}", Signed(v));
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
-    if s == "-0" { "0".to_owned() } else { s.to_owned() }
+    s.to_owned()
 }
 
 /// The rows `inspect.face_kernel_info`'s reply `v` gives the tooltip.
@@ -242,7 +243,7 @@ pub(crate) fn describe(v: &Value) -> Lines {
         rows.push(tr!("ui.surface_types_area", area = &format!("{} mm²", short(a))).to_string());
     }
     if let Some(tol) = v["tolerance"].as_f64() {
-        rows.push(tr!("ui.surface_types_tolerance", tolerance = &format!("{tol:.1e} mm")).to_string());
+        rows.push(tr!("ui.surface_types_tolerance", tolerance = &format!("{:.1e} mm", Signed(tol))).to_string());
     }
     if let Some(d) = v["domain"].as_array() {
         let at = |i: usize, j: usize| d.get(i).and_then(|r| r[j].as_f64()).map(short).unwrap_or_default();

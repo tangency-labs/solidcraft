@@ -1,6 +1,7 @@
 //! Forms editor fields and topology actions. Geometry changes go through engine commands.
 use super::*;
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_display_units::shown;
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::schema::forms_prototype::FinishOptions;
 
@@ -372,8 +373,12 @@ fn kept_moves(app: &SolveApp, ui: &mut egui::Ui) {
         let count = shift.shares.len();
         let key = if count == 1 { "forms.selection.point_one" } else { "forms.selection.points" };
         let points = locale.format(key, &[("count", &count.to_string())]);
-        let offsets: Vec<String> =
-            axes.iter().zip(&shift.by).filter(|(_, by)| by.as_str().trim() != "0").map(|(axis, by)| format!("{axis} {by}")).collect();
+        let offsets: Vec<String> = axes
+            .iter()
+            .zip(&shift.by)
+            .filter(|(_, by)| by.as_str().trim() != "0")
+            .map(|(axis, by)| format!("{axis} {}", shown(by.as_str())))
+            .collect();
         let line = tr!(locale, "forms.edit_face.kept_move", points = &points, offsets = &offsets.join(locale.text("forms.selection.separator")));
         let shown = ui.add(egui::Label::new(line).wrap());
         crate::scenario::publish_target("forms_kept_move", shown.rect);

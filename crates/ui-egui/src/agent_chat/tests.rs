@@ -8395,6 +8395,11 @@ fn tool_calls_read_as_what_they_did() {
     assert_eq!(summary::summary("execute: solid.fillet", Some(&one), None, true, inches).as_deref(), Some("Fillet 1 edge (r 0.1 in)"));
     let expr = json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": "2 * depth"}});
     assert_eq!(said("execute: solid.extrude", expr, None).as_deref(), Some("Extrude Sketch1 by 2 * depth"));
+    // A negative length has a real minus sign, as a number and as text, and none when it rounds to zero (#40332).
+    for (distance, by) in [(json!(-10), "−10 mm"), (json!("-10 mm"), "−10 mm"), (json!(-0.001), "0 mm")] {
+        let p = json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": distance}});
+        assert_eq!(said("execute: solid.extrude", p, None), Some(format!("Extrude Sketch1 by {by}")));
+    }
     // A long batch names its first steps and counts the rest.
     let steps: Vec<Value> = (0..6).map(|_| json!({"command": "edit.undo"})).collect();
     assert_eq!(said("batch: edit.undo", json!({"commands": steps}), None).as_deref(), Some("Undo, then Undo, then Undo, then Undo, and 2 more"));

@@ -324,16 +324,16 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 for &i in mine.iter().rev() {
                     selected.remove(i);
                 }
-                *event = WeldPanelEvent::PicksChanged;
+                *event = WeldPanelEvent::PicksRemoved(mine);
             } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
                 selected.remove(i);
-                *event = WeldPanelEvent::PicksChanged;
+                *event = WeldPanelEvent::PicksRemoved(vec![i]);
             } else if let Some(on) = outcome.chain {
                 *event = WeldPanelEvent::SketchChain(on);
             } else if outcome.activate {
                 *event = WeldPanelEvent::Pick(kind);
             }
-            if matches!(event, WeldPanelEvent::PicksChanged) {
+            if matches!(event, WeldPanelEvent::PicksRemoved(_)) {
                 break;
             }
         }

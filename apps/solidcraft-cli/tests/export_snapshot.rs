@@ -82,6 +82,13 @@ fn export_snapshot_writes_the_design_at_the_values_given() {
     assert_eq!(w["value"]["quantity"]["length"].as_f64(), Some(35.0));
     assert!(snapshot["bodies"][0].get("record").is_none_or(Value::is_null), "no record unless asked");
 
+    // A pasted minus is read like a typed one (#40331).
+    let pasted = dir.0.join("pasted.json");
+    let o = export(&design, &pasted, &["--param", "w=40 mm−5 mm"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pasted: Value = serde_json::from_slice(&std::fs::read(&pasted).unwrap()).unwrap();
+    assert!((largest_x(&pasted) - 35.0).abs() < 1e-9);
+
     // `--record`: each body's exact B-rep, as many faces as the body lists.
     let exact = dir.0.join("exact.json");
     let o = export(&design, &exact, &["--record"]);

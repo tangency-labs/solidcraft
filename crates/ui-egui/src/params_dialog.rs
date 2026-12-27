@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_display_units::{Signed, shown, typed};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -504,8 +505,8 @@ const INDENT: &str = "\u{2003}\u{2003}";
 
 fn show_value(r: &Row) -> String {
     match r.value {
-        Some(v) if r.unit.is_empty() => format!("{v:.4}"),
-        Some(v) => format!("{v:.4} {}", r.unit),
+        Some(v) if r.unit.is_empty() => format!("{:.4}", Signed(v)),
+        Some(v) => format!("{:.4} {}", Signed(v), r.unit),
         None => r.text.clone().unwrap_or_else(|| "—".into()),
     }
 }
@@ -786,7 +787,7 @@ fn check(app: &mut SolveApp, e: &str, unit: &str) -> Result<String, String> {
         return Ok(text.to_string());
     }
     if r["ok"].as_bool().unwrap_or(false) {
-        let v = r["display_value"].as_f64().unwrap_or(0.0);
+        let v = Signed(r["display_value"].as_f64().unwrap_or(0.0));
         Ok(if unit.is_empty() { format!("{v:.4}") } else { format!("{v:.4} {unit}") })
     } else {
         Err(r["error"].as_str().unwrap_or("invalid").to_string())
@@ -970,7 +971,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME => Cow::Borrowed(&r.name),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
-            VALUE => Cow::Owned(self.shown(r).0),
+            // What the cell copies: its number with the `-` a file or a formula reads.
+            VALUE if is_text_param(r) => Cow::Owned(self.shown(r).0),
+            VALUE => Cow::Owned(typed(&self.shown(r).0).into_owned()),
             COMMENT => Cow::Borrowed(self.d.comments.get(&r.name).unwrap_or(&r.comment)),
             redesign::MEASURES => Cow::Borrowed(&r.measures),
             redesign::USED => Cow::Owned(r.readers.len().to_string()),
@@ -983,7 +986,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let r = self.row(row)?;
         // A model parameter's unit is the dimension's: shown, not chosen.
         // A driven dimension's expression is measured, not edited (#14426).
-        ((col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only)).then_some(ui_kit::CellKind::ReadOnly)
+        if (col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only) {
+            return Some(ui_kit::CellKind::ReadOnly);
+        }
+        // A text parameter's expression is words, which stay as typed.
+        (col == EXPRESSION && is_text_param(r)).then_some(ui_kit::CellKind::Text)
     }
 
     fn message(&self, row: usize, col: usize) -> Option<(std::borrow::Cow<'_, str>, bool)> {
@@ -1057,6 +1064,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 Some(response)
             }
             UNIT if r.source != "user" => Some(ui_kit::text(ui, unit_label(&r.unit), ui_kit::Text::MonoCell)),
+            EXPRESSION if r.read_only && !is_text_param(r) => Some(ui_kit::text(ui, &shown(&r.expression), ui_kit::Text::MonoCell)),
             EXPRESSION if r.read_only => Some(ui_kit::text(ui, &r.expression, ui_kit::Text::MonoCell)),
             VALUE => {
                 let (shown, error) = self.shown(r);
@@ -1103,7 +1111,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     (Some(Ok(value)), _) => (value.clone(), false),
                     (None, None) => (show_value(&r), false),
                 };
-                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error));
+                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error), is_text_param(&r));
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
                 if self.app.preferences.parameters_apply_live && response.has_focus() {
@@ -1549,6 +1557,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         }
         let unit = if unit_text.trim().is_empty() { Ok(unit) } else { unit_from(&unit_text) };
         let unit = unit.unwrap_or("mm");
+        // The grid hands a new row over as pasted; only here its unit is known. A text keeps its
+        // characters, a value gets the typed `-`.
+        let expression = if unit == "text" { expression } else { solidcraft_display_units::typed(&expression).into_owned() };
         let group = group_id(salt);
         let name = draft_name(app, group, name.trim());
         add_steps(&mut all, group, &name, &expression, unit, &comment);
@@ -1975,7 +1986,8 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         Err(e) => (e, true),
                     };
                     if col == EXPRESSION {
-                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid));
+                        let words = unit.eq_ignore_ascii_case("text");
+                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid), words);
                         crate::scenario::publish_handle("param:new:expression", response.rect.center());
                         let completed = complete(ui, &response, &mut d.new_expr);
                         submit = !completed && enter_for(ui, focused_id.is_some());
@@ -3358,6 +3370,40 @@ mod tests {
         escape_closed(&mut h, &before, "10 mm");
     }
 
+    /// #40331: a pasted minus is saved as a typed one in a value, in both layouts of the window; a
+    /// name's, a comment's and a text parameter's characters stay.
+    #[test]
+    fn a_pasted_minus_is_saved_as_typed_in_values_and_kept_in_words() {
+        let mut h = escape_dialog();
+        h.app.run("parameters.add", json!({"name":"label","expression":"Strip","unit":"text"})).unwrap();
+        h.frames(3);
+        let paste = |h: &mut crate::scenario::Harness, handle: &str, text: &str| {
+            h.run(&json!([{"click":{"handle":handle}}, {"key":"A","cmd":true}])).unwrap();
+            h.frame_with(vec![egui::Event::Paste(text.into())]);
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(3);
+        };
+        paste(&mut h, "param:width", "20 mm − 5 mm");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "20 mm - 5 mm");
+        paste(&mut h, "param:label", "STRIP−4");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "STRIP−4");
+        for name in ["width", "label"] {
+            h.app.run("parameters.favorite", json!({"name":name,"favorite":true})).unwrap();
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:key:toggle"}})).unwrap();
+        h.frames(3);
+        paste(&mut h, "params:key:width", "−7 mm");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "-7 mm");
+        assert!(crate::scenario::rect_of("params:key:slider:width").is_some());
+        paste(&mut h, "params:key:label", "STRIP−9");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "STRIP−9");
+        // A text that reads as a number has no slider, which would write a number over it.
+        paste(&mut h, "params:key:label", "−5");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "−5");
+        assert!(crate::scenario::rect_of("params:key:slider:label").is_none());
+    }
+
     #[test]
     fn escape_discards_invalid_parameter_expression() {
         let mut h = escape_dialog();
@@ -3931,6 +3977,21 @@ mod tests {
         let r = rows(&mut app);
         let row = |n: &str| r.iter().find(|x| x.name == n).cloned().unwrap_or_default();
         assert_eq!(show_value(&row("grease")), "0.0500 kg");
+        // A negative value has a real minus sign, and none when it rounds to zero (#40332).
+        app.run("parameters.add", json!({"name": "neg", "expression": "-5 mm"})).unwrap();
+        app.run("parameters.add", json!({"name": "tiny", "expression": "-0.00001 mm"})).unwrap();
+        let signed = rows(&mut app);
+        let value = |n: &str| signed.iter().find(|x| x.name == n).map(show_value);
+        assert_eq!((value("neg"), value("tiny")), (Some("−5.0000 mm".into()), Some("0.0000 mm".into())));
+        assert_eq!(check(&mut app, "neg * 2", "mm"), Ok("−10.0000 mm".to_string()));
+        // What the Value cell copies has the hyphen a spreadsheet reads.
+        let mut d = ParamsDialog::new();
+        let cols = redesign::column_order(&d);
+        let (columns, value_col) = (redesign::columns(120.0, 60.0, cols), cols.iter().position(|c| *c == VALUE).unwrap());
+        let neg = signed.iter().find(|x| x.name == "neg").cloned().unwrap_or_default();
+        let grid =
+            ParamGrid { app: &mut app, d: &mut d, rows: &[&neg], salt: "user", columns: &columns, right: 800.0, live: Default::default(), cols };
+        assert_eq!((grid.shown(&neg).0.as_str(), ui_kit::GridSource::text(&grid, 0, value_col).as_ref()), ("−5.0000 mm", "-5.0000 mm"));
         assert_eq!(check(&mut app, "grease * 4", "kg"), Ok("0.2000 kg".to_string()));
         assert_eq!(check(&mut app, "500 ml", "cm³"), Ok("500.0000 cm³".to_string()));
         assert!(check(&mut app, "grease", "mm").is_err());
@@ -5168,6 +5229,17 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.param("pitch").is_none());
         assert_eq!(h.app.session.doc.user_parameter_groups.membership("tag"), Some(id));
+        // Rows pasted below the last: a value's minus sign is the typed one, a text's stays (#40331).
+        let rows = [["shift", "mm", "−5 mm"], ["mark", "text", "STRIP−4"]];
+        let edits = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(n, cells)| [NAME, UNIT, EXPRESSION].into_iter().zip(cells).map(move |(col, text)| (n, col, *text)))
+            .map(|(n, col, text)| ui_kit::Edit::Set { row: ui_kit::RowRef::New(n), col, text: text.into() })
+            .collect();
+        apply_grid(&mut h.app, &h.ctx, &mut d, &[], &format!("user-group:{id}"), ui_kit::GridOutput { edits, ..Default::default() });
+        assert_eq!(h.app.session.doc.param("shift").unwrap().expr, "-5 mm");
+        assert_eq!(h.app.session.doc.text_param("mark").unwrap().text, "STRIP−4");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::{
     weld_panel::{Face, NoticeKind, Picks, SpotRow, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
 };
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
 use solidcraft_engine::doc::weld::{WeldPick, WeldSettings};
@@ -1614,22 +1615,27 @@ fn chip(sel: &Sel) -> Option<String> {
     match sel {
         Sel::Face { body, index, .. } => Some(tr!("ui.weld.pick.face", body = body, index = &index.to_string()).to_string()),
         Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
-        Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
+        Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", Signed(point.x), Signed(point.y), Signed(point.z))),
         Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
         Sel::Profile { index, .. } => Some(format!("Contour {}", index + 1)),
         _ => None,
     }
 }
 
-/// Show the dialog's picks as the panel's chips, in pick order, in the list the weld type shows;
-/// `removed`: a chip was removed in the panel, so its pick is dropped.
-fn chips(d: &mut Dialog, removed: bool) {
+/// Drop the picks whose chips stood at the places `removed` in the panel. By place: two points
+/// closer than a chip's text tells apart have the same one.
+fn remove_picks(d: &mut Dialog, removed: &[usize]) {
+    if let Some(input) = d.inputs.first_mut() {
+        let mut place = 0..;
+        input.items.retain(|sel| chip(sel).is_some() && place.next().is_none_or(|i: usize| !removed.contains(&i)));
+    }
+    chips(d);
+}
+
+/// Show the dialog's picks as the panel's chips, in pick order, in the list the weld type shows.
+fn chips(d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
     let Some(input) = d.inputs.first_mut() else { return };
-    if removed {
-        let kept = state.panel.pick_list().clone();
-        input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
-    }
     let groups = groups(state, &input.items);
     // where the spots are, for the panel's symbol of a row of them (d ○ n (e))
     let spot_points: Vec<[f64; 3]> = input
@@ -1789,7 +1795,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
         }
         input.items = items;
     }
-    chips(&mut d, false);
+    chips(&mut d);
     Some(d)
 }
 
@@ -1960,7 +1966,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
         }
         None => d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned())),
     }
-    chips(d, false);
+    chips(d);
 }
 
 /// "All points of this sketch" (pg2 task 8): every lone point of the sketch a point was picked
@@ -1981,7 +1987,7 @@ fn all_sketch_points(app: &SolveApp, d: &mut Dialog) {
             input.items.push(Sel::Vertex { body: String::new(), point });
         }
     }
-    chips(d, true);
+    chips(d);
 }
 
 /// OK on picks of several types (#24180 W7): every weld of the "Will create" list made through
@@ -2089,10 +2095,10 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         }
         WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
-        WeldPanelEvent::PicksChanged => chips(d, true),
+        WeldPanelEvent::PicksRemoved(places) => remove_picks(d, &places),
         WeldPanelEvent::SketchChain(on) => {
             d.set_input_chain(&app.session, 0, on);
-            chips(d, false);
+            chips(d);
         }
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
@@ -2186,7 +2192,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     if reached {
         size_up_to(app, d);
     }
-    chips(d, false);
+    chips(d);
     // a stud picked by its own part (its foot edge or its side) takes its size from that part
     let stud_picked =
         d.inputs.first().and_then(|input| input.items.iter().find(|sel| matches!(sel, Sel::Face { .. } | Sel::Edge { .. }))).is_some_and(|sel| {
@@ -2224,7 +2230,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         // (soon: a preview is often ready within a few milliseconds)
         host.request_frame_after(std::time::Duration::from_millis(5));
     }
-    chips(d, false);
+    chips(d);
     if let (Kind::Weld(state), Some(input)) = (&mut d.kind, d.inputs.first()) {
         list_rows(app, state, &input.items);
     }

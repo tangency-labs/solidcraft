@@ -25,6 +25,7 @@ use crate::viewport::Proj;
 use cad_geom::det::DetMath;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandleSection, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
@@ -491,7 +492,7 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> 
             let mut text = slot.0.clone();
             let warning = if read(&text).is_none() {
                 Some(if field == 0 {
-                    tr!("ui.loft_angle_out_of_range", min = &format!("{}", -ANGLE), max = &format!("{ANGLE}"))
+                    tr!("ui.loft_angle_out_of_range", min = &Signed(-ANGLE).to_string(), max = &format!("{ANGLE}"))
                 } else {
                     tr!("ui.loft_strength_out_of_range", min = &format!("{}", STRENGTH.0), max = &format!("{}", STRENGTH.1))
                 })
@@ -565,10 +566,11 @@ fn unplaced(d: &Dialog) -> (usize, Vec<usize>) {
     (count, (0..stored).filter(|i| !shown.handles.connectors.iter().any(|c| c.stored == Some(*i))).collect())
 }
 
-/// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with
-/// no trailing zeros.
+/// A value as its row's text holds it: an angle in degrees with its unit, a strength as a number,
+/// with no trailing zeros, the typed `-`, and no sign on a rounded zero.
 fn shown_value(field: usize, v: f64) -> String {
-    let number = format!("{v:.2}");
+    let number = format!("{:.2}", Signed(v));
+    let number = typed(&number);
     let number = number.trim_end_matches('0').trim_end_matches('.');
     if field == 0 { format!("{number} deg") } else { number.to_string() }
 }
@@ -1099,7 +1101,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         if s_hot {
             readout(painter, st, tr!("ui.loft_strength_readout", value = &format!("{strength_now:.2}")));
         } else if a_hot {
-            readout(painter, at, tr!("ui.loft_angle_readout", value = &format!("{angle_now:.0}")));
+            readout(painter, at, tr!("ui.loft_angle_readout", value = &format!("{:.0}", Signed(angle_now))));
         }
     }
 }

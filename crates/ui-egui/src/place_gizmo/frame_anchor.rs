@@ -21,6 +21,7 @@
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::shown;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
@@ -373,7 +374,7 @@ fn arrow_label(app: &SolveApp, letter: &str, mm: f64) -> String {
     if !mm.is_finite() || mm.abs() < SHOWN_ZERO {
         return letter.to_string();
     }
-    format!("{letter} {}", crate::length_input::model_drag(&app.session.doc, mm, 0.1, 1))
+    format!("{letter} {}", shown(&crate::length_input::model_drag(&app.session.doc, mm, 0.1, 1)))
 }
 
 /// The dialog's Angle (radians; empty is 0), none when it is not an angle.

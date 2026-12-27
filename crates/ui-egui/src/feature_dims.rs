@@ -13,6 +13,7 @@
 //! step, and Escape leaves it as it was. A value that is an expression has no arrowhead to drag,
 //! so a drag never replaces the parameter it reads.
 
+use solidcraft_display_units::Signed;
 use std::cell::RefCell;
 
 use cad_values::Vec3;
@@ -304,17 +305,16 @@ fn shown_text(app: &SolveApp, input: &Input, value: f64) -> String {
     match input.kind {
         Kind::Length => {
             let units = &app.session.doc.units;
-            format!("{} {units}", crate::prefs::length_number(value, units, app.preferences.length_decimals))
+            format!("{} {units}", crate::prefs::shown_length_number(value, units, app.preferences.length_decimals))
         }
-        Kind::Angle => format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), value),
+        Kind::Angle => format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), Signed(value)),
         _ => trimmed(value, 6),
     }
 }
 
 fn trimmed(v: f64, decimals: u8) -> String {
-    let text = format!("{:.*}", usize::from(decimals.min(8)), v);
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    if text == "-0" { "0".into() } else { text.into() }
+    let text = format!("{:.*}", usize::from(decimals.min(8)), Signed(v));
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').into() } else { text }
 }
 
 /// The feature's values as they are drawn, a dragged one where the drag has it.
@@ -721,7 +721,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                 ui.set_max_width(EDIT_W);
                 ui.horizontal(|ui| {
                     crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
-                    let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
+                    let r = crate::ui_kit::value_cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
                     solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
                     if !edit.focused {
                         r.request_focus();
@@ -761,6 +761,11 @@ mod tests {
         assert_eq!(snapped(12.34, 0.5, false), 12.5);
         assert_eq!(snapped(12.34, 1.0, true), 12.34);
         assert_eq!(snapped(12.34, 0.0, false), 12.34, "no step: as dragged");
+    }
+
+    #[test]
+    fn a_negative_value_has_a_minus_sign_and_a_rounded_zero_none() {
+        assert_eq!((trimmed(-12.5, 6), trimmed(-0.001, 2), trimmed(-20.0, 0)), ("−12.5".into(), "0".into(), "−20".into()));
     }
 
     #[test]
