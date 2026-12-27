@@ -40251,9 +40251,11 @@ struct Openings<'a> {
 }
 
 impl Openings<'_> {
-    /// The faces of `cavity` that `made`, a body less it, still has a piece of where the shell was
-    /// to open: there the cavity stops inside the wall. Read from the exact histories, so it costs
-    /// no geometry. `None` where one of them is not known.
+    /// The faces of `cavity` that stay closed in `made`, a body less it, where the shell was to
+    /// open: `made` has the whole face as an inner wall, so the cavity stops inside the wall there.
+    /// A part of it can stay in a good shell too: beside an inside corner the wall on the next face
+    /// covers a strip as wide as it is thick. The pieces are read from the exact histories, and
+    /// only a face with a piece left is measured. `None` where one of these is not known.
     fn closed(&self, made: &kernel::Body, cavity: &Traced) -> Option<Vec<usize>> {
         use kernel::history::FaceOrigin;
         let from = &cavity.lineage.as_ref()?.history;
@@ -40261,11 +40263,24 @@ impl Openings<'_> {
             let origins = from.faces.get(i).map(|f| f.origins.as_slice()).unwrap_or_default();
             origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if self.faces.contains(face)))
         };
-        let left = made.history()?.faces.iter().flat_map(|f| &f.origins).filter_map(|o| match *o {
-            FaceOrigin::Face { operand: 1, face } if opens(face) => Some(face),
-            _ => None,
-        });
-        Some(left.collect::<std::collections::BTreeSet<_>>().into_iter().collect())
+        let mut left: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+        for (piece, made_from) in made.history()?.faces.iter().enumerate() {
+            for origin in &made_from.origins {
+                if let FaceOrigin::Face { operand: 1, face } = *origin
+                    && opens(face)
+                {
+                    *left.entry(face).or_default() += made.face_area(piece).ok()??;
+                }
+            }
+        }
+        let mut closed = Vec::new();
+        for (face, area) in left {
+            // within what the areas are measured to
+            if area >= cavity.body.face_area(face).ok()?? * (1.0 - 1e-6) {
+                closed.push(face);
+            }
+        }
+        Some(closed)
     }
 }
 
