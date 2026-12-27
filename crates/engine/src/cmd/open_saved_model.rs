@@ -3368,8 +3368,8 @@ mod tests {
     }
 
     /// #41275: a Combine on a linked body, refused when the design was saved, builds now. The body
-    /// follows its file, so the Combine shows, and its tool is used up. With the link broken both
-    /// bodies are kept as saved, and Undo shows the Combine.
+    /// follows its file, so the Combine shows, and its tool is used up. With the link broken it is
+    /// shown as rebuilt as any step that builds now is (#37848), and Undo shows both bodies as saved.
     #[test]
     fn a_combine_that_builds_now_on_a_linked_body_uses_its_tool_up() {
         for (operation, size) in [("cut", 992.0), ("intersect", 8.0), ("join", 1056.0)] {
@@ -3385,10 +3385,13 @@ mod tests {
             let (mut s, a) = linked_with(true, &|s, a| combine(s, "C1", a, "B", operation, false));
             let model = saved_refusing(&s, &["C1"]);
             let said = super::keep_saved_model(&mut s, &model).join(" ");
-            assert_eq!(sizes(&s), of(&[(&a, 1000.0), ("B", 64.0)]), "{operation}, link broken: {said}");
-            assert!(said.contains("B Saved Model") && !said.contains("C1 failed"), "{operation}, link broken: {said}");
+            assert_eq!(sizes(&s), of(&[(&a, size)]), "{operation}, link broken: {said}");
+            assert!(
+                said.contains("C1 failed when this design was saved and can be built") && said.contains("Undo shows"),
+                "{operation}, link broken: {said}"
+            );
             s.execute("edit.undo", &json!({})).unwrap();
-            assert_eq!(sizes(&s), of(&[(&a, size)]), "{operation}, link broken, after Undo");
+            assert_eq!(sizes(&s), of(&[(&a, 1000.0), ("B", 64.0)]), "{operation}, link broken, after Undo");
         }
     }
 
@@ -3430,7 +3433,8 @@ mod tests {
     }
 
     /// #41275: one body is the tool of two Combines. Each shows its work whole: the one on the linked
-    /// body as rebuilt, the one on another body as saved.
+    /// body as rebuilt, and the one on another body as rebuilt too, with Undo giving its bodies as saved
+    /// (#37848).
     #[test]
     fn a_tool_of_two_combines_is_never_there_beside_its_work() {
         let design = |keep: bool| {
@@ -3449,13 +3453,14 @@ mod tests {
                 s.refresh();
             })
         };
-        // C1 keeps B for C2. Refused both: C2 changes no linked body, so its bodies are as saved.
+        // C1 keeps B for C2. Refused both: C2 changes no linked body, so Undo gives its bodies as saved.
         let (mut s, a) = design(true);
         let model = saved_refusing(&s, &["C1", "C2"]);
         let said = super::keep_saved_model(&mut s, &model).join(" ");
-        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("B", 64.0), ("D", 125.0)]), "{said}");
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("D", 124.0)]), "{said}");
+        assert!(said.contains("C2 failed when this design was saved and can be built"), "{said}");
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("D", 124.0)]), "after Undo");
+        assert_eq!(sizes(&s), of(&[(&a, 992.0), ("B", 64.0), ("D", 125.0)]), "after Undo");
         // C1 takes B, so C2, which had it when the design was saved, fails now. Its work is kept.
         let (mut s, a) = design(false);
         let model = saved_refusing(&s, &["C1"]);
