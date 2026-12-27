@@ -2709,19 +2709,23 @@ fn own_surfaces_stops_when_cancelled() {
     }
 }
 
-/// A flat sheet on S(u, v) = (1000 u, v, 0) with a knot at u = 1/4, trimmed at u = 0.250000001,
-/// 1e-6 mm past the knot. Its edge there stands at x = `edge`, with a tolerance of 4e-6 mm.
-fn trimmed_beside_a_knot(edge: f64) -> Brep {
+/// An edge for [`one_face`]: its curve, the interval of it, and its two vertices.
+type EdgeOf = (Curve, [f64; 2], [u32; 2]);
+
+/// A use for [`one_face`]: its edge, whether the loop runs along it, and the ends of its straight
+/// pcurve in the edge's own direction.
+type UseOf = (u32, bool, [[f64; 2]; 2]);
+
+/// The sheet of one face on `surface` over `domain`, its one loop the `uses` of `edges`.
+fn one_face(
+    surface: Surface,
+    domain: [[f64; 2]; 2],
+    vertices: &[[f64; 3]],
+    edges: &[EdgeOf],
+    uses: &[UseOf],
+    tolerance: f64,
+) -> Brep {
     use solidcore_record::brep::{Face, OrientedEdge, OrientedFace, Region, Vertex};
-    let trim = 0.250_000_001;
-    let corners = [
-        ([0.0, 0.0], [0.0, 0.0, 0.0]),
-        ([trim, 0.0], [edge, 0.0, 0.0]),
-        ([trim, 1.0], [edge, 1.0, 0.0]),
-        ([0.0, 1.0], [0.0, 1.0, 0.0]),
-    ];
-    let sides = || corners.iter().zip(corners.iter().cycle().skip(1));
-    let tolerance = 4e-6;
     let loose = Brep {
         version: solidcore_record::brep::VERSION,
         tolerance: 1e-6,
@@ -2737,50 +2741,90 @@ fn trimmed_beside_a_knot(edge: f64) -> Brep {
             wires: vec![],
         }],
         faces: vec![Face {
-            surface: Surface::Spline {
-                u_knots: vec![0.0, 0.0, 0.25, 1.0, 1.0],
-                v_knots: vec![0.0, 0.0, 1.0, 1.0],
-                points: [0.0, 250.0, 1000.0]
-                    .iter()
-                    .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
-                    .collect(),
-            },
+            surface,
             nurbs: None,
-            domain: [[0.0, trim], [0.0, 1.0]],
+            domain,
             loops: vec![Loop::Edges {
-                edges: sides()
-                    .zip(0..)
-                    .map(|((a, b), edge)| OrientedEdge {
-                        edge,
-                        forward: true,
-                        pcurve: Curve2::Spline {
-                            knots: vec![0.0, 0.0, 1.0, 1.0],
-                            points: vec![a.0, b.0],
-                        },
+                edges: uses
+                    .iter()
+                    .map(|&(edge, forward, ends)| {
+                        let [a, b] = edges[edge as usize].1;
+                        OrientedEdge {
+                            edge,
+                            forward,
+                            pcurve: Curve2::Spline {
+                                knots: vec![a, a, b, b],
+                                points: ends.to_vec(),
+                            },
+                        }
                     })
                     .collect(),
             }],
         }],
-        edges: sides()
-            .zip([[0, 1], [1, 2], [2, 3], [3, 0]])
-            .map(|((a, b), vertices)| Edge {
-                curve: Curve::Line {
-                    start: a.1,
-                    end: b.1,
-                },
+        edges: edges
+            .iter()
+            .map(|(curve, interval, vertices)| Edge {
+                curve: curve.clone(),
                 nurbs: None,
-                interval: [0.0, 1.0],
-                vertices,
+                interval: *interval,
+                vertices: *vertices,
                 tolerance,
                 uses: vec![],
             })
             .collect(),
-        vertices: corners
+        vertices: vertices
             .iter()
-            .map(|&(_, point)| Vertex { point, tolerance })
+            .map(|&point| Vertex { point, tolerance })
             .collect(),
     };
     loose.canonical().unwrap().brep
+}
+
+/// The straight edge from `start` to `end`, between the vertices `ends`.
+fn straight(start: [f64; 3], end: [f64; 3], ends: [u32; 2]) -> EdgeOf {
+    (Curve::Line { start, end }, [0.0, 1.0], ends)
+}
+
+/// A flat sheet on S(u, v) = (1000 u, v, 0) with a knot at u = 1/4, trimmed at u = `trim`. Its edge
+/// there stands at x = `edge`, with a tolerance of 4e-6 mm.
+fn trimmed_flat_sheet(trim: f64, edge: f64) -> Brep {
+    let surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.25, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 250.0, 1000.0]
+            .iter()
+            .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect(),
+    };
+    let [a, b, c, d] = [
+        [0.0, 0.0, 0.0],
+        [edge, 0.0, 0.0],
+        [edge, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    one_face(
+        surface,
+        [[0.0, trim], [0.0, 1.0]],
+        &[a, b, c, d],
+        &[
+            straight(a, b, [0, 1]),
+            straight(b, c, [1, 2]),
+            straight(c, d, [2, 3]),
+            straight(d, a, [3, 0]),
+        ],
+        &[
+            (0, true, [[0.0, 0.0], [trim, 0.0]]),
+            (1, true, [[trim, 0.0], [trim, 1.0]]),
+            (2, true, [[trim, 1.0], [0.0, 1.0]]),
+            (3, true, [[0.0, 1.0], [0.0, 0.0]]),
+        ],
+        4e-6,
+    )
+}
+
+/// [`trimmed_flat_sheet`] trimmed at u = 0.250000001, 1e-6 mm past the knot.
+fn trimmed_beside_a_knot(edge: f64) -> Brep {
+    trimmed_flat_sheet(0.250_000_001, edge)
 }
 
 /// Putting the side on the knot moves the surface under it by 1e-6 mm, which half its edge's 4e-6
@@ -2799,4 +2843,104 @@ fn a_side_is_moved_only_as_far_as_its_edge_still_lies_on_it() {
     let (own, done) = own_surfaces(&far, &[0]).unwrap();
     assert_eq!((done.made, done.left), (vec![], vec![0]));
     assert_eq!(own, far);
+}
+
+/// The same sheet trimmed at u = 0.3, clear of the knot: every pcurve is exactly on its side of the
+/// box already, so none moves. The edge at the trim is proved on the new surface all the same: one
+/// 2.6e-6 mm off it is within its tolerance of 4e-6 mm, and one 4.4e-6 mm off it is not and its
+/// face stays the trim it was.
+#[test]
+fn an_edge_whose_pcurve_stays_is_proved_on_the_new_surface() {
+    let near = trimmed_flat_sheet(0.3, 300.0 + 2.6e-6);
+    let (own, done) = own_surfaces(&near, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(own.faces[0].domain, near.faces[0].domain);
+    assert_eq!(own.faces[0].loops, near.faces[0].loops, "no pcurve moved");
+    let far = trimmed_flat_sheet(0.3, 300.0 + 4.4e-6);
+    let (own, done) = own_surfaces(&far, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, far);
+}
+
+/// A closed wall 8 mm high on periodic knots: the uniform cubic through six points and round again
+/// (knots -3 to 9, period [0, 6]). Cut across at z = 3 it keeps a whole turn, and with it the
+/// periodic knots, which no net edit takes: it stays a trim and is said. The piece from u = 1.5 to
+/// u = 4 below the same cut is clamped where it is cut, gets its own surface, and its net can be
+/// edited.
+///
+/// The cubic at a knot is (P0 + 4 P1 + P2) / 6 and halfway between two (P0 + 23 P1 + 23 P2 + P3) /
+/// 48: (25/6, 7.5) at u = 0, (-7.1875, 4.3125) at u = 1.5 and (25/6, -7.5) at u = 4.
+#[test]
+fn a_whole_turn_on_periodic_knots_stays_a_trim() {
+    use solidcore_ops::surface_cvs::face_surface_net;
+    let ring = [
+        [10.0, 0.0],
+        [5.0, 9.0],
+        [-5.0, 9.0],
+        [-10.0, 0.0],
+        [-5.0, -9.0],
+        [5.0, -9.0],
+    ];
+    let round: Vec<[f64; 2]> = ring.iter().copied().cycle().take(9).collect();
+    let knots: Vec<f64> = (-3..=9).map(f64::from).collect();
+    let wall = Surface::Spline {
+        u_knots: knots.clone(),
+        v_knots: vec![0.0, 0.0, 8.0, 8.0],
+        points: round
+            .iter()
+            .map(|&[x, y]| vec![[x, y, 0.0], [x, y, 8.0]])
+            .collect(),
+    };
+    let level = |z: f64| Curve::Spline {
+        knots: knots.clone(),
+        points: round.iter().map(|&[x, y]| [x, y, z]).collect(),
+    };
+    let at = |[x, y]: [f64; 2], z: f64| [x, y, z];
+
+    let seam = [25.0 / 6.0, 7.5];
+    let (low, high) = (at(seam, 0.0), at(seam, 3.0));
+    let turn = one_face(
+        wall.clone(),
+        [[0.0, 6.0], [0.0, 3.0]],
+        &[low, high],
+        &[
+            (level(0.0), [0.0, 6.0], [0, 0]),
+            straight(low, high, [0, 1]),
+            (level(3.0), [0.0, 6.0], [1, 1]),
+        ],
+        &[
+            (0, true, [[0.0, 0.0], [6.0, 0.0]]),
+            (1, true, [[6.0, 0.0], [6.0, 3.0]]),
+            (2, false, [[0.0, 3.0], [6.0, 3.0]]),
+            (1, false, [[0.0, 0.0], [0.0, 3.0]]),
+        ],
+        1e-6,
+    );
+    let (own, done) = own_surfaces(&turn, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, turn);
+
+    let (from, to) = ([-7.1875, 4.3125], [25.0 / 6.0, -7.5]);
+    let corners = [at(from, 0.0), at(to, 0.0), at(to, 3.0), at(from, 3.0)];
+    let piece = one_face(
+        wall,
+        [[1.5, 4.0], [0.0, 3.0]],
+        &corners,
+        &[
+            (level(0.0), [1.5, 4.0], [0, 1]),
+            straight(corners[1], corners[2], [1, 2]),
+            (level(3.0), [1.5, 4.0], [3, 2]),
+            straight(corners[0], corners[3], [0, 3]),
+        ],
+        &[
+            (0, true, [[1.5, 0.0], [4.0, 0.0]]),
+            (1, true, [[4.0, 0.0], [4.0, 3.0]]),
+            (2, false, [[1.5, 3.0], [4.0, 3.0]]),
+            (3, false, [[1.5, 0.0], [1.5, 3.0]]),
+        ],
+        1e-6,
+    );
+    let (own, done) = own_surfaces(&piece, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(face_surface_net(&own, 0, 100).unwrap().edit_refusal(), None);
 }

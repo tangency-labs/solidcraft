@@ -90,7 +90,7 @@ fn on_own_surfaces(mb: &ModelBody, body: Body) -> ModelBody {
 /// What to say of `left` faces that keep the whole surface, beside `made` that do not.
 fn kept_whole(made: usize, left: usize) -> Option<String> {
     let faces = |n: usize| if n == 1 { "1 face".to_string() } else { format!("{n} faces") };
-    let why = "a face keeps the whole surface unless one loop bounds it, each edge along a parameter line of the surface within its tolerance";
+    let why = "a face keeps the whole surface unless one loop bounds it, each edge along a parameter line of the surface within its tolerance, and its net has no periodic knots left";
     match (made, left) {
         (_, 0) => None,
         (0, n) => Some(format!("the surface is not shrunk to {}: {why}", faces(n))),
