@@ -295,7 +295,7 @@ use crate::geom::tol::{
     approx_tol3d, are_same, scaled_zero2, within_contact_tol, zone_tol_3d_of_curve,
 };
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
-use crate::kernel::{HookTurns, Kernel, NodeEnds};
+use crate::kernel::{Kernel, NodeEnds};
 use crate::math::det;
 use crate::math::{
     max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI,
@@ -3211,16 +3211,9 @@ fn join_through_tangent_points(
             break;
         }
         let Some((a, b)) = join else {
-            // Only in a shell's first try (`settling_node_ends` in solidcore-ops, which begins with
-            // these two readings). A refused shell is made again with the ends at such a point
-            // drawn or turned otherwise, or by the rules for a touching wall, which can end an
-            // edge there on a half of its own: those tries keep every piece, so what they build
-            // stays.
-            let readings = k.contact_readings();
-            if k.touching_wall_rules()
-                || readings.node_ends() != NodeEnds::Straight
-                || readings.hook_turns() != HookTurns::ByControlPoint
-            {
+            // (a refused shell is made again with every piece, or by the rules for a touching
+            // wall, which can end an edge there on a half of its own)
+            if k.touching_wall_rules() || !k.contact_readings().keeps_edges_whole() {
                 return Ok(());
             }
             let mut twice = None;
@@ -3234,6 +3227,7 @@ fn join_through_tangent_points(
             let Some(twice) = twice else {
                 return Ok(());
             };
+            k.contact_readings().note_edge_kept_whole();
             drop_piece(ssi, twice);
             continue;
         };
@@ -7875,7 +7869,8 @@ impl OffsetGeometryCreation {
             // once that edge is mated the cut at its end is taken, not the one nearest the old
             // vertex: the rims ended at another cut than the edge did, and the corner's vertex
             // needed a tolerance the check refuses.
-            let several = found_at.and_then(|ix| {
+            let several = found_at.filter(|_| k.contact_readings().keeps_edges_whole());
+            let several = several.and_then(|ix| {
                 let &(lo, hi) = face_solutions
                     .iter()
                     .find(|&&(lo, hi)| lo <= ix && ix < hi)?;
@@ -7893,7 +7888,8 @@ impl OffsetGeometryCreation {
                 let at_end = open_cuts
                     .iter()
                     .find(|(_, point)| ends.iter().any(|&end| distance(end, *point) <= same_tol));
-                if let Some(&(t, _)) = at_end {
+                if let Some(&(t, _)) = at_end.filter(|&&(t, _)| t != found_param) {
+                    k.contact_readings().note_edge_kept_whole();
                     found_param = t;
                 }
             }
@@ -14355,7 +14351,7 @@ mod tests {
     #[test]
     fn a_half_marched_twice_does_not_keep_a_branch_from_being_joined() {
         let mut k = Kernel::default();
-        let first_try = || ContactReadings::default().turning(HookTurns::ByControlPoint);
+        let first_try = || ContactReadings::default().keeping_edges_whole();
         k.set_contact_readings(first_try());
         let p = Point3::new;
         let bilinear = |z: [f64; 4]| {
@@ -14420,12 +14416,15 @@ mod tests {
                     );
                 }
 
-                // the tries after a refused one keep every piece of that branch
-                k.set_contact_readings(ContactReadings::drawing(NodeEnds::Paired));
+                assert!(k.contact_readings().kept_an_edge_whole());
+
+                // without that reading every piece of the branch stays
+                k.set_contact_readings(ContactReadings::default());
                 let mut again = as_marched;
                 join_through_tangent_points(&k, &mut again, [&saddle, &plane], 1e-6, tangency)
                     .unwrap();
                 assert!(again.curves_3d.len() > 2, "{pieces:?}");
+                assert!(!k.contact_readings().kept_an_edge_whole());
                 k.set_contact_readings(first_try());
             }
         }
