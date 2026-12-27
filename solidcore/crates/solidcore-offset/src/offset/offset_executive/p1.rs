@@ -1835,7 +1835,9 @@ impl OffsetExecutive {
             // stay implicit (a sheet offset's) and whose base keeps its own offset definition is
             // the offset of that definition's base by the total distance ([`first_base_offset`];
             // docs/offset-and-shell.md §8, invariant 1). The shell's and the thicken's faces, which
-            // must have a sheet, are the offset of the sheet they were given, as they always were
+            // must have a sheet, are the offset of the sheet they were given, as they always were;
+            // so are those a local operation moves, which it knows again by the distance their
+            // definition states (`offset_faces::lies_on_offset`)
             let keep_implicit = uncertifiable == Uncertifiable::KeepImplicit;
             let composed = if keep_implicit {
                 match first_base_offset(kernel, implicit) {
@@ -8611,6 +8613,62 @@ mod tests {
         assert!(reach.is_finite() && bound <= 1.0e-4, "{reach} {bound}");
         let none = composed_sheet_reach(&kernel, &implicit, &dome);
         assert!(none.is_err(), "no reach is proved of it: {none:?}");
+    }
+
+    /// #32919: under `Refuse` a face is the offset of the surface it was given, by the distance it
+    /// was given, though that surface keeps an offset definition: Offset Face knows the face it
+    /// moved by that distance (`lies_on_offset`), and refused the move as one of no face when the
+    /// sheet stated the total from the first base. Under `KeepImplicit`, a sheet offset's, it is
+    /// the first base's offset by the total. The dome moved 2 and kept, then 3 more: 3 and 5.
+    #[test]
+    fn a_moved_face_states_its_own_distance_and_a_sheet_offset_the_total() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut kernel = Kernel::default();
+        let rows: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let inner = (1..3).contains(&i) && (1..3).contains(&j);
+                        let z = if inner { 6.0 } else { 0.0 };
+                        CPoint::new(10.0 * f64::from(i), 10.0 * f64::from(j), z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let dome = Surface::from(BSplineSurface::from_nurb(
+            Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap(),
+            false,
+        ));
+        let once = OffsetSurface::new(&kernel, 2.0, dome, true, 0).unwrap();
+        let (kept, _) = certified_offset_surface(&kernel, &once, 1.0e-4).unwrap();
+        for (uncertifiable, distance) in [
+            (Uncertifiable::Refuse, 3.0),
+            (Uncertifiable::KeepImplicit, 5.0),
+        ] {
+            let twice = OffsetSurface::new(&kernel, 3.0, kept.clone(), true, 0).unwrap();
+            let mut brep = Brep::new();
+            let (f, _) = add_face(&mut brep, Surface::from(twice));
+            let (mut records, mut attributes) =
+                (topology::NotifyRecords::new(), AttributeStore::default());
+            OffsetExecutive::replace_implicit_offsets_where(
+                &mut kernel,
+                &mut brep,
+                1.0e-4,
+                uncertifiable,
+                &mut NotificationStores {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    key_of: &loopuse::notify_ref,
+                },
+            )
+            .unwrap();
+            let sheet = brep.face(f).unwrap().surface.clone().unwrap();
+            let definition = sheet.offset_definition().expect("a certified sheet");
+            assert_eq!(definition.distance(), distance, "{uncertifiable:?}");
+        }
     }
 
     #[test]

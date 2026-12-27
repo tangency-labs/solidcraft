@@ -781,3 +781,118 @@ fn a_saved_fitted_mark_on_a_kept_offset_is_dropped() {
     let fitted = |body: &str| adopted.state().body(body).unwrap().body.fitted_faces();
     assert_eq!((fitted("Wall"), fitted("Cutter")), (vec![(0, 0.5)], Vec::new()));
 }
+
+/// The volume of `body`, a solid.
+fn solid(s: &mut Session, body: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    bodies.iter().find(|b| b["name"] == json!(body)).unwrap_or_else(|| panic!("{body}: {m}"))["volume_mm3"].as_f64().unwrap()
+}
+
+/// The volume between [`CUTTER`]'s wall moved by `a` and by `b`, `height` tall, its ends square to
+/// it: L (b - a) - θ (b² - a²) / 2 for each mm of height, L the arch's length and θ the angle it
+/// turns through, 2 atan 1.5 (it leaves its ends 3 for 2).
+fn between(a: f64, b: f64, height: f64) -> f64 {
+    let (length, _) = CUTTER.measures(0.0, 0.0);
+    let turned = 2.0 * 1.5_f64.det_atan();
+    height * (length * (b - a) - 0.5 * turned * (b * b - a * a))
+}
+
+/// Offset Face and the other direct edits take a face that keeps its offset, and the faces beside
+/// it, as 0.74.0 does (tangency-labs/solidcraft#32919). A face that keeps its offset by 2 and is
+/// moved 0.5 is known again as moved by 0.5; stated as the wall's offset by 2.5, it was taken for
+/// one that hadn't moved, and the edit was refused with "moved no face onto its new surface".
+///
+/// The wall's Thicken by 2, and the same solid with that face taken off and a new Surface Offset
+/// stitched in: 30 tall, 817.807. The face moved out and in by 0.5, in two moves and by Press Pull,
+/// slid along itself, and with the outer one; the top moved up 2 and put onto a plane there.
+#[test]
+fn a_face_that_keeps_its_offset_is_edited_as_0_74_0_does() {
+    following_designs(|| kept_face_edited(false));
+    kept_face_edited(true);
+}
+
+/// [`a_face_that_keeps_its_offset_is_edited_as_0_74_0_does`] with the design's Certify geometry
+/// `certify`.
+fn kept_face_edited(certify: bool) {
+    let kept = [0.0, 2.5, 10.0];
+    let offset = |at: &[[f64; 3]], distance: f64| ("solid.offset_face", json!({"faces": at, "distance": distance}));
+    let edits = [
+        (vec![offset(&[kept], 0.5)], between(0.0, 2.5, 30.0)),
+        (vec![offset(&[kept], -0.5)], between(0.0, 1.5, 30.0)),
+        (vec![offset(&[kept], 0.3), offset(&[[0.0, 2.2, 10.0]], 0.2)], between(0.0, 2.5, 30.0)),
+        (vec![offset(&[kept, [0.0, 4.5, 10.0]], 0.25)], between(-0.25, 2.25, 30.0)),
+        (vec![("solid.press_pull", json!({"face": kept, "distance": 0.5}))], between(0.0, 2.5, 30.0)),
+        (vec![("solid.transform_face", json!({"face": kept, "translate": [0, 0, 1]}))], between(0.0, 2.0, 30.0)),
+        (vec![offset(&[[0.0, 3.5, 25.0]], 2.0)], between(0.0, 2.0, 32.0)),
+        (
+            vec![("solid.replace_face", json!({"faces": [[0, 3.5, 25]], "target": {"origin": [0, 0, 27], "normal": [0, 0, 1]}}))],
+            between(0.0, 2.0, 32.0),
+        ),
+    ];
+    for stitched in [false, true] {
+        for (edit, want) in &edits {
+            let mut s = Session::default();
+            if certify {
+                run(&mut s, "document.certify_geometry", json!({"on": true}));
+            }
+            let world = Placed(false);
+            world.wall(&mut s, "Wall", 0.0, &[CUTTER.p]);
+            run(&mut s, "surface.thicken", json!({"bodies": ["Wall"], "thickness": 2, "body_name": "Thick"}));
+            if stitched {
+                run(&mut s, "face.delete", json!({"body": "Thick", "faces": [kept], "heal": false}));
+                world.offset(&mut s, "Wall", "Lid", &[[0.0, 4.5, 10.0]]);
+                run(&mut s, "surface.stitch", json!({"bodies": ["Thick", "Lid"]}));
+            }
+            let was = solid(&mut s, "Thick");
+            assert!(rel(was, between(0.0, 2.0, 30.0)) < 1e-6, "stitched {stitched}: {was}");
+            for (command, params) in edit {
+                let mut params = params.clone();
+                params[if *command == "solid.press_pull" { "face_body" } else { "body" }] = json!("Thick");
+                run(&mut s, command, params);
+            }
+            builds(&s);
+            let now = solid(&mut s, "Thick");
+            assert!(rel(now, *want) < 1e-6, "stitched {stitched}, certified {certify}, {edit:?}: {now}, not {want}");
+        }
+    }
+}
+
+/// `thickened-wall-faces-moved-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`):
+/// [`CUTTER`]'s wall, "Wall", and five Thickens of it by 2, whose far face keeps its offset. That
+/// face is moved out 0.5 by Offset Face ("Offset"), out 0.3 and then 0.2 ("Twice"), in 0.5 by Press
+/// Pull ("Pulled") and slid 1 along itself by Move Face ("Slid"); the last has its top moved up 2
+/// ("Taller").
+///
+/// Opened and rebuilt, all are what 0.74.0 saved, with no edit refused, and so they are built again
+/// from the design alone. The moved face moves again: 0.5 more is the wall 3 thick.
+#[test]
+fn faces_0_74_0_moved_on_a_thicken_still_move() {
+    following_designs(|| {
+        let mut s = opened("thickened-wall-faces-moved-0.74.0.sc");
+        sampled(&s);
+        let want = [
+            ("Offset", between(0.0, 2.5, 30.0)),
+            ("Twice", between(0.0, 2.5, 30.0)),
+            ("Pulled", between(0.0, 1.5, 30.0)),
+            ("Slid", between(0.0, 2.0, 30.0)),
+            ("Taller", between(0.0, 2.0, 32.0)),
+        ];
+        let stands = |s: &mut Session| {
+            for (body, volume) in want {
+                let now = solid(s, body);
+                assert!(rel(now, volume) < 1e-6, "{body}: {now}, not {volume}");
+            }
+        };
+        stands(&mut s);
+        rebuilt_the_same(&mut s);
+        stands(&mut s);
+        let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        builds(&fresh);
+        stands(&mut fresh);
+        run(&mut s, "solid.offset_face", json!({"body": "Offset", "faces": [[0, 2, 10]], "distance": 0.5}));
+        builds(&s);
+        let now = solid(&mut s, "Offset");
+        assert!(rel(now, between(0.0, 3.0, 30.0)) < 1e-6, "{now}");
+    });
+}

@@ -1407,8 +1407,10 @@ A reviewer checks each of these on a change to offsets or shells.
    offsets a net where a definition exists; the ledger `blend_definition_ledger/offset.md` only
    shrinks. Shell and Thicken are the known exception, not a precedent: they offset the sheet
    they are given, so where its face keeps an offset definition the new face is the offset of
-   that face's net, certified against the net. Only a sheet offset (Surface Offset) is composed
-   from the definition's base (`first_base_offset`).
+   that face's net, certified against the net. So does a local operation (Offset Face), which
+   knows a face it moved by the distance the face's definition states (`lies_on_offset`): a total
+   from another base reads as a face that did not move. Only a sheet offset (Surface Offset) is
+   composed from the definition's base (`first_base_offset`).
 2. **Exact or certified.** An analytic offset is exact; a net standing for S + d n is certified at
    every parameter (`certified_offset`), never fitted and checked at samples. The revolved
    generator's fit (§3) and the round offset as its net (§3.2) are known exceptions, not
