@@ -14627,7 +14627,8 @@ fn combine_tube_and_overlapping_quarter_sector() {
 
 /// #23706: a cut with a clearance by a tool with a modeled thread clear of the part. A 20 × 20 × 8
 /// block, with an M4 thread in a blind hole that ends 1 mm under the part, goes through a
-/// 30 × 30 × 2 plate: the plate loses (20 + 2 d)² × 2 mm³. The offset of the whole block was
+/// 30 × 30 × 2 plate: the plate loses (20 + 2 d)² × 2 of its 1800 mm³, so 983.92 are left at 0.1 mm
+/// (816.08 less) and 991.98 at 0.05 mm (808.02 less). The offset of the whole block was
 /// refused for the thread's end, though no part of the thread comes near the plate.
 #[test]
 fn combine_cut_offset_of_a_tool_whose_thread_is_clear_of_the_part() {
@@ -14639,10 +14640,9 @@ fn combine_cut_offset_of_a_tool_whose_thread_is_clear_of_the_part() {
     run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 2, "body_name": "Plate"}));
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
     run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block"], "operation": "cut", "keep_tools": true, "offset": "gap"}));
-    for d in [0.1, 0.05] {
+    for (d, want) in [(0.1, 983.92), (0.05, 991.98)] {
         run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
         let vol = |name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
-        let want = 1800.0 - 2.0 * (20.0 + 2.0 * d) * (20.0 + 2.0 * d);
         assert!(rel(vol("Plate"), want) < 1e-9, "offset {d}: {} vs {want}", vol("Plate"));
         assert!(rel(vol("Block"), before) < 1e-12, "the tool is not changed: {}", vol("Block"));
     }
@@ -14667,7 +14667,8 @@ fn combine_cut_offset_of_a_threaded_rod_does_not_depend_on_where_the_rod_ends() 
 /// grown corner reaches the part from farther away. The knife's tip lies 6 mm from the part, more
 /// than ten offsets of 0.5 mm, and its two sides meet there at a slope of 0.15: grown, they meet
 /// at x = 80 + (0.5 + 0.5 √1.0225) / 0.15 = 86.704, and take a wedge of 0.704² × 0.15 / 2 × 11 =
-/// 0.4088 mm³ out of the part beside the 10 × 10.5 × 11 mm³ the arm takes.
+/// 0.4088 mm³ out of the part beside the 10 × 10.5 × 11 mm³ the arm takes: 3844.5912 of its
+/// 5000 mm³ are left.
 #[test]
 fn combine_cut_offset_keeps_a_knife_tip_that_reaches_the_part_only_when_grown() {
     let mut s = Session::default();
@@ -14686,9 +14687,7 @@ fn combine_cut_offset_keeps_a_knife_tip_that_reaches_the_part_only_when_grown() 
     run(&mut s, "solid.box", json!({"corner": [86, -20, -5], "length": 10, "width": 25, "height": 20, "body_name": "Part"}));
     run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Tool"], "operation": "cut", "keep_tools": true, "offset": 0.5}));
     let left = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap().volume;
-    let tip = (0.5 + 0.5 * 1.0225f64.sqrt()) / 0.15 - 6.0;
-    let want = 5000.0 - 10.0 * 10.5 * 11.0 - tip * tip * 0.15 / 2.0 * 11.0;
-    assert!((left - want).abs() < 1e-3, "{left} vs {want}");
+    assert!((left - 3844.59117).abs() < 1e-3, "{left}");
 }
 
 /// Combine keeps its tools on request and can put its result in a new component.
