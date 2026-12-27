@@ -70,6 +70,9 @@ fn a_loft_older_versions_folded_between_circles_opens_as_saved_and_rebuilds_righ
 /// Rounded rectangles 94, 6, 6 and 5 wide on planes 3, 1 and 11 apart, each well to the side of the
 /// one before (one of the lofts of #38194's sweep). Every wall tried between them runs through
 /// itself. The loft used to build one that does; it is refused, with what to do about it.
+///
+/// Test change (scx's words for the same refusal): main says that the walls cross between the sections, scx
+/// where: the wall comes back through the inside of the first or the last one.
 #[test]
 fn a_loft_whose_walls_cross_however_they_are_made_is_refused() {
     // The centre, half the width and height, and the corners' radius.
@@ -98,5 +101,5 @@ fn a_loft_whose_walls_cross_however_they_are_made_is_refused() {
     }
     let list: Vec<_> = (0..4).map(|i| json!({"sketch": format!("S{i}")})).collect();
     let said = s.execute("solid.loft", &json!({"sections": list, "operation": "new"})).unwrap_err().to_string();
-    assert!(said.contains("loft walls cross between sections"), "{said}");
+    assert!(said.contains("the loft's wall would come back through the inside of an end section"), "{said}");
 }

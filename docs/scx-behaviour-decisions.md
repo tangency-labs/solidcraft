@@ -1669,11 +1669,14 @@ Each entry says:
 - **Decided:** this port, 2026-12-27.
 - **Tests:** engine `a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with`, `an_upright_round_between_rims_of_two_radii_takes_what_it_should_on_the_original_too`.
 
-### 195. Flip swaps a chamfer's two distances on an upright edge too
+### 195. An upright edge's first face goes by the shape, and Flip swaps a chamfer's two distances there too
 - **Before (scx builds to round 45):** the two faces of an upright edge lean alike along up, and Flip changed nothing there. Several such edges in one chamfer could take the first distance on different sides.
-- **Now:** as in SolidCraft on solidcore, Flip gives the first distance to the edge's other face, and edges that share a face or a tangent chain keep one side. A design with such a chamfer, saved by an earlier scx build, keeps its saved shape as it opens and changes when it is edited.
+- **Round 46:** Flip gives the first distance to the edge's other face, and edges that share a face or a tangent chain keep one side, as in SolidCraft on solidcore. Which face came first still went by the way the edge runs on the body, which is how scx's cut happened to make it: both edges of a flat on a shaft had the first distance on the shaft, where solidcore has it on the flat for the one and on the shaft for the other.
+- **Now:** the first distance is on the face to the right of the edge, seen from outside with up upward, however the part was made; Flip takes the other face. This is what solidcore does (its upright edges run up): SolidCraft 0.74.0 gives the same face on all 48 upright edges tried, of boxes, extrusions drawn either way round and up or down, pockets, bosses, steps, flats on a shaft and a bar with a bite. For several edges in one chamfer the first edge picked decides (main #41384), as before.
+- **Saved designs:** a design with such a chamfer, saved by an earlier build, keeps its saved shape as it opens and changes when it is edited.
+- **Unchanged:** a level edge between two faces that lean alike takes its first face by the way the edge runs. A distance on a round face is measured round it (decision 99).
 - **Decided:** this port, 2026-12-27 (parity).
-- **Tests:** kernel `the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes`, `two_distance_chamfer_on_symmetric_upright_edges_is_symmetric`.
+- **Tests:** kernel `the_first_face_of_an_upright_edge_is_the_one_the_plain_chamfer_takes`, `the_first_face_of_a_flats_upright_edges_goes_by_the_shape`, `two_distance_chamfer_on_symmetric_upright_edges_is_symmetric`; engine `both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked` and its neighbours in `chamfer_beside_round_faces.rs`.
 
 ### 196. A profile picked by a body section's old curves follows the section when scx gives it in one piece
 - **The case:** a sketch's intersection with a body, saved from solidcore, can be two curves that close one outline (a cone's oblique section: two splines). scx gives the same outline as one curve (an exact ellipse), so neither saved name is left, and an extrusion that picked both failed with "unknown complete source profile".
@@ -1683,7 +1686,7 @@ Each entry says:
 
 ### 197. (Withdrawn) Offset Face refused to leave a rounded corner behind under a boss's foot round
 - **Was:** scx b6eba297e0 left the corner where it was and let the moved side cut it, without a word: 21946.779 mm³ where 21886.396 is right (scx PF10346), so round 46 refused the move itself.
-- **Withdrawn:** 2026-12-27, with scx a06090b3ed (PF10346, PF10364), which moves the corner along.
+- **Withdrawn:** 2026-12-27: scx a06090b3ed (PF10346, PF10364) refuses such a move itself, in every case found, two of which our own check missed. Building the shape is still to come at scx.
 - **Tests:** engine `a_side_that_would_leave_its_corner_behind_is_refused` and its neighbours in `offset_side_beside_foot_round.rs`.
 
 ### 198. A wall fitted less closely than usual says so
@@ -1753,3 +1756,11 @@ Each entry says:
 - **Saved designs:** nobody's design changes. One saved without the choice reads as Automatic, and the next save writes that word (`as_before`). New features start at Automatic too, for now (`BlendEnd::NEW`). Stop at Edge's End is to become the default later, in a change of its own, and won't reach a saved design.
 - **Decided:** this port, 2026-12-27.
 - **Tests:** engine `a_blend_stops_at_its_edges_end_or_runs_on_as_asked`, `a_saved_end_without_its_choice_says_so_and_gets_it_back`, `the_automatic_end_beside_a_round_runs_on_and_stop_does_not`, `an_end_that_cant_be_as_asked_says_why`, `a_blend_runs_on_into_a_part_that_gets_wider`, `an_automatic_end_that_no_choice_gives_is_said_once`; kernel `an_end_that_cannot_be_read_keeps_its_saved_rule`; UI `a_fillets_ends_row_shows_where_an_end_has_a_choice`.
+
+### 207. A pin or boss that a round or chamfer runs under stays, and goes on down to it
+- **The case:** a pin of radius 0.725 stands on the flat of a cut shaft (radius 4.176, the middle 0.867 past the flat, 10 long), and a chamfer of 6.516 on the flat and 0.796 round the shaft runs under it.
+- **SolidCraft on solidcore:** refuses the chamfer as too large.
+- **Now:** it builds. The pin keeps its place, and what the shaft had under it stays, down to the chamfer: 191.973848 mm³ of 215.655891, where the chamfer alone takes 24.804124 and 1.122080 stays under the pin (both worked out by hand).
+- **Only** where that makes one valid body. A chamfer that would run into a hole beside the edge is still refused.
+- **Decided:** scx, its rule since early December for rounds and chamfers alike; confirmed 2026-12-27.
+- **Tests:** engine `a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone`.

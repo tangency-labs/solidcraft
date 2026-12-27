@@ -5715,6 +5715,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once.
         "separate-rib-copies-apart-38232".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Chamfer { distance2, angle, .. } if distance2.is_some() || angle.is_some()) {
+        // Which face of an upright edge has the first distance goes by the shape (decision 195):
+        // such chamfers rebuild once, so a design that comes out differently says so.
+        "chamfer-first-face-of-an-upright-edge-41384".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);

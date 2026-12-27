@@ -12,24 +12,6 @@ use solidcraft_engine::weld_beads::{build_weld_preview_noted, weld_groove_shape,
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// The kernel's own scopes in `calls` (solidcore-ops call profiles), the 14 largest by own time.
-#[cfg(feature = "solidcore-profile")]
-macro_rules! kernel_top {
-    ($calls:expr) => {{
-        let mut by: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
-        for summary in $calls.iter().flat_map(|c| &c.profile.summary) {
-            let row = by.entry(summary.name).or_default();
-            row.0 += summary.count;
-            row.1 += summary.total_ns.unwrap_or(0);
-            row.2 += summary.self_ns.unwrap_or(0);
-        }
-        let mut rows: Vec<(&str, (u64, u64, u64))> = by.into_iter().collect();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.1.2));
-        let ms = |ns: u64| ns as f64 / 1e6;
-        rows.iter().take(14).map(|(n, (c, t, s))| format!("{:.0}/{:.0} ms {n} x{c}", ms(*s), ms(*t))).collect::<Vec<_>>().join("; ")
-    }};
-}
-
 fn weld(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)>, edit: impl FnOnce(&mut WeldSettings)) -> WeldSettings {
     let mut settings = WeldSettings {
         weld_type: weld_type.into(),
@@ -656,15 +638,8 @@ fn weld_interactions_timing() {
         };
         solidcraft_profile::reset();
         solidcraft_profile::set_enabled(true);
-        // with the engine's `solidcore-profile` feature, the kernel's own scopes inside the cold
-        // preview's solidcore-ops calls (a bead sweep's stations, fits and checks) by own time
-        #[cfg(feature = "solidcore-profile")]
-        let ((cold, outcome), calls) = solidcraft_doc::kernel::profiled(|| preview(&steps[0], world));
-        #[cfg(not(feature = "solidcore-profile"))]
         let (cold, outcome) = preview(&steps[0], world);
         solidcraft_profile::set_enabled(false);
-        #[cfg(feature = "solidcore-profile")]
-        println!("WI   kernel own/total (cold) {}", kernel_top!(&calls));
         let cold_spans = spans();
         let cold_stages = stage_spans();
         // the panel's stand-in, shown while a slow build runs
@@ -952,12 +927,7 @@ fn weld_floor_timing() {
             println!("WF | {name} | parts, faces or joint not found |");
             continue;
         };
-        #[cfg(feature = "solidcore-profile")]
-        let ((cold, built), calls) = solidcraft_doc::kernel::profiled(|| preview(&w, &world));
-        #[cfg(not(feature = "solidcore-profile"))]
         let (cold, built) = preview(&w, &world);
-        #[cfg(feature = "solidcore-profile")]
-        println!("WF   kernel own/total (cold) {}", kernel_top!(&calls));
         solidcraft_profile::reset();
         solidcraft_profile::set_enabled(true);
         let (warm, _) = preview(&w, &world);
@@ -1004,7 +974,7 @@ fn weld_floor_timing() {
         let (mut make, mut mesh) = (f64::INFINITY, f64::INFINITY);
         for _ in 0..3 {
             let start = Instant::now();
-            let made: Vec<Body> = records.iter().filter_map(|r| Body::from_record(r.clone()).ok()).collect();
+            let made: Vec<Body> = records.iter().map(|r| Body::of_brep(r.clone())).collect();
             make = make.min(ms(start));
             let start = Instant::now();
             let meshed = made.iter().filter(|b| b.mesh(&tolerance(b)).is_ok()).count();
@@ -1068,7 +1038,7 @@ fn weld_scale_timing() {
         let (mut make, mut mesh) = (f64::INFINITY, f64::INFINITY);
         for _ in 0..3 {
             let start = Instant::now();
-            let made: Vec<Body> = records.iter().filter_map(|r| Body::from_record(r.clone()).ok()).collect();
+            let made: Vec<Body> = records.iter().map(|r| Body::of_brep(r.clone())).collect();
             make = make.min(ms(start));
             let start = Instant::now();
             for b in &made {

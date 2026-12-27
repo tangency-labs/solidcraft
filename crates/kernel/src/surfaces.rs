@@ -1762,14 +1762,15 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
                 Err(e) if crate::watch::stopped() => Err(e),
                 Ok(None) | Err(_) => {
                     if let Some(at) = open_corner(body, &sheets, thickness)? {
-                        crate::validation::notice_once(
+                        let words = crate::validation::warned_at(
                             format!(
                                 "thicken: the sheets don't touch along the edge at ({:.3}, {:.3}, {:.3}), so each was thickened on its own and \
                                  the corner between them is left with a notch: extend one sheet to the other to fill it",
                                 at.x, at.y, at.z
                             ),
-                            vec![crate::failure::location::Site::point(at)],
+                            crate::failure::location::Site::point(at),
                         );
+                        crate::validation::notice_once(words, Vec::new());
                     }
                     Ok(walls)
                 }

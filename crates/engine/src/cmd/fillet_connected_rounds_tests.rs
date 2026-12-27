@@ -741,6 +741,36 @@ fn body1_smooth_seam_jumps(s: &Session) -> (f64, f64, usize) {
     (all, clear, n)
 }
 
+/// Body1, [`drafted_block_corner_rounded`], passes the kernel's full check, and its flat faces are the
+/// block's six sides: the bottom at z = 0, the top at z = 10, and the four walls through the 30 x 20
+/// rectangle's sides at z = 0, each leaning in by 15 degrees.
+fn holds_the_drafted_blocks_planes(s: &Session) {
+    let state = s.model.state();
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(crate::kernel::full_check_findings(body).unwrap(), None, "the full check");
+    let (sin, cos) = 15f64.to_radians().det_sin_cos();
+    // Each side's outward normal, and how far it is from the origin along it.
+    let mut sides = vec![
+        ([0.0, 0.0, -1.0], 0.0),
+        ([0.0, 0.0, 1.0], 10.0),
+        ([0.0, -cos, sin], 0.0),
+        ([0.0, cos, sin], 20.0 * cos),
+        ([-cos, 0.0, sin], 0.0),
+        ([cos, 0.0, sin], 30.0 * cos),
+    ];
+    for face in 0..body.face_count() {
+        let Some(crate::kernel::FaceSurface::Plane { normal, point }) = crate::kernel::face_surface(body, face) else { continue };
+        let at = sides.iter().position(|([x, y, z], off)| {
+            (normal.x - x).abs() < 1e-9
+                && (normal.y - y).abs() < 1e-9
+                && (normal.z - z).abs() < 1e-9
+                && (point.x * x + point.y * y + point.z * z - off).abs() < 1e-6
+        });
+        sides.remove(at.unwrap_or_else(|| panic!("face {face} at {point:?} facing {normal:?} is no side of the block")));
+    }
+    assert!(sides.is_empty(), "sides without a face: {sides:?}");
+}
+
 fn body1_faces(s: &mut Session) -> u64 {
     run(s, "inspect.measure", json!({"bodies": ["Body1"]}))["bodies"][0]["faces"].as_u64().unwrap()
 }
@@ -757,7 +787,7 @@ fn body1_faces(s: &mut Session) -> u64 {
 /// it as saved, and Undo shows it rebuilt, as the design built fresh here: the fill's 2n = 6
 /// faces (a setback patch per round and three interior parts) in place of the one patch, so 15
 /// faces, G2 across every seam (within [`G2_CORNER_EXACT_JUMP`] clear of the hole's corners,
-/// [`G2_CORNER_JUMP_AT_R2`] at them; measured, 2.8e-13 at most), and 4731.954353652 mm3.
+/// [`G2_CORNER_JUMP_AT_R2`] at them; measured, 2.8e-13 at most).
 ///
 /// The change in volume is bounded by the corner's setback region. Both corners fill the same
 /// hole: the rounds are set back the same 3 along each edge from `v`, so beyond the three section
@@ -768,13 +798,15 @@ fn body1_faces(s: &mut Session) -> u64 {
 /// `e_1·e_3 = e_2·e_3 = -t / |(t, t, 10)| = -0.25056`), whose eight vertices are 0, 3 on each
 /// axis, (3, 3, 0), (4.0030, 0, 4.0030), (0, 4.0030, 4.0030) and (4.2904, 4.2904, 5.1500), of
 /// volume 49.799; mapped by the edges (`|det E| = 10 / |(t, t, 10)| = 0.93511`) that is 46.568
-/// mm3. So the bodies differ by less than 46.568 mm3, and by more than rounding (1e-6): measured,
-/// the fill holds 0.1019 mm3 less than the patch. The rebuilt volume, measured on aarch64 macOS,
-/// is pinned to 1e-3 mm3: about a hundredth of that change, with room for another platform's
-/// rounding in the fill's solve and its volume integration.
+/// mm3. So the bodies differ by less than 46.568 mm3, and by more than rounding (1e-6).
+///
+/// Test change (scx's own G2 fill): main pinned the rebuilt volume, 4731.954353652 mm3, measured on
+/// its own build. No volume follows from the input: a corner is asked to meet its rounds and faces with
+/// their curvature, and more than one fill does. What is asked is checked instead: the body is sound,
+/// its flat faces lie on the block's six sides, and every seam of the corner is G2.
 #[test]
 fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differently() {
-    let (saved_volume, rebuilt_volume) = (4732.056248097208, 4731.954353652);
+    let saved_volume = 4732.056248097208;
     let region = 46.568;
     let mut fresh = Session::default();
     drafted_block_corner_rounded(&mut fresh);
@@ -786,8 +818,8 @@ fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differ
         body1_faces(&mut fresh)
     );
     assert!((now - saved_volume).abs() > 1e-6 && (now - saved_volume).abs() < region, "the fill differs, within the corner: {now} vs {saved_volume}");
-    assert!((now - rebuilt_volume).abs() < 1e-3, "built here: {now} vs {rebuilt_volume}");
     assert_eq!(body1_faces(&mut fresh), 15, "6 planes, 3 rounds and the fill's 6 faces");
+    holds_the_drafted_blocks_planes(&fresh);
     assert!(
         n > 0 && clear <= G2_CORNER_EXACT_JUMP && all <= G2_CORNER_JUMP_AT_R2,
         "G2: {all:.3e} at most, {clear:.3e} clear of the corners over {n} stations"
@@ -814,6 +846,7 @@ fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differ
     let rebuilt = valid_volume(&mut opened, "Body1");
     assert!((rebuilt - now).abs() < 1e-6, "rebuilt as built here: {rebuilt} vs {now}");
     assert_eq!(body1_faces(&mut opened), 15, "rebuilt: the fill's 6 faces");
+    holds_the_drafted_blocks_planes(&opened);
     let (all, clear, n) = body1_smooth_seam_jumps(&opened);
     assert!(
         n > 0 && clear <= G2_CORNER_EXACT_JUMP && all <= G2_CORNER_JUMP_AT_R2,
@@ -879,16 +912,24 @@ fn a_wall_moves_and_drafts_after_a_curvature_corner_in_a_pocket() {
 /// is. Offset Face and Draft say so, Transform Face that the face can't be moved by this amount.
 /// 0.70.0 refused the same four with its fitted corner (Transform Face in other words, reworded by
 /// #36754). The design is left as it was.
+///
+/// Test change (scx's words for the same four refusals): Offset Face names the rounds that run on into the one it
+/// cannot take off, Draft the blend it cannot carry along, and Transform Face says to remove the fillets
+/// first.
 #[test]
 fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
     let mut s = pocket_corner_rounded();
     let (whole, features) = (valid_volume(&mut s, "Body1"), s.doc.features.len());
     let (floor, wall) = (json!([25, 17, 10]), json!([45, 18, 15]));
     for (command, params, why) in [
-        ("solid.offset_face", json!({"body": "Body1", "faces": [floor], "distance": -1}), "to put it back"),
-        ("solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 1}), "to put it back"),
-        ("solid.draft", json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}), "to put it back"),
-        ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "the face can't be moved by this amount"),
+        ("solid.offset_face", json!({"body": "Body1", "faces": [floor], "distance": -1}), "runs on into a round left in the body"),
+        ("solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 1}), "runs on into a round left in the body"),
+        (
+            "solid.draft",
+            json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}),
+            "a blend cannot be carried through the offset",
+        ),
+        ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "remove the fillets first"),
     ] {
         let said = s.execute(command, &params).expect_err("a face the rounds roll on").to_string();
         eprintln!("{command} {params}: {said}");

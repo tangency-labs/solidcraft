@@ -57,11 +57,15 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
 /// ([`a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked`]), and the two are clear of
 /// each other. The first distance is on the flat, or on the shaft with the edges picked the other way
 /// round.
+///
+/// Test change (decision 99): the distance on the shaft is measured round it ([`across`]); main's was
+/// the straight distance itself. Which distance is on the shaft is main's (decision 195).
 #[test]
 fn both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked() {
     for (r, c, first, second) in [(2.97f64, 1.83f64, 0.41f64, 1.77f64), (9.35, 3.28, 0.639, 7.601), (15.09, -3.18, 0.629, 9.404)] {
         let x = (r * r - c * c).sqrt();
         let one = |flat: f64, round: f64| {
+            let round = across(r, round);
             let between = (c / r).det_acos() - (round / (2.0 * r)).det_asin();
             flat * round * between.det_sin() / 2.0 + sliver(r, round)
         };
@@ -79,9 +83,12 @@ fn both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked() {
 }
 
 /// #41202: the four edges of two flats across a shaft from each other, in one chamfer.
+///
+/// Test change (decision 99): the second distance is round the shaft, as above.
 #[test]
 fn the_edges_of_two_flats_in_one_chamfer_are_built_at_the_size_asked() {
     let (r, first, second) = (4.85f64, 0.19f64, 1.661f64);
+    let round = across(r, second);
     let flats = [3.95f64, -1.2f64];
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
@@ -95,8 +102,8 @@ fn the_edges_of_two_flats_in_one_chamfer_are_built_at_the_size_asked() {
     let want: f64 = flats
         .iter()
         .map(|y| {
-            let between = (-y.abs() / r).det_acos() - (second / (2.0 * r)).det_asin();
-            20.0 * (first * second * between.det_sin() / 2.0 + sliver(r, second))
+            let between = (-y.abs() / r).det_acos() - (round / (2.0 * r)).det_asin();
+            20.0 * (first * round * between.det_sin() / 2.0 + sliver(r, round))
         })
         .sum();
     assert!((cut - want).abs() < 1e-4, "{cut} against {want}");
@@ -167,9 +174,15 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
     }
 }
 
-/// The flat cut takes nothing but the chamfer's own corner: where it would run into a pin on the
-/// flat, or into a hole beside the edge, the chamfer is refused as it was before and the part stays
-/// as it is. Without the pin or the hole the same size builds.
+/// The flat cut takes nothing but the chamfer's own corner. Where it would run into a hole beside the
+/// edge, the chamfer is refused as it was before and the part stays as it is. A pin on the flat keeps
+/// its place and goes on down to the chamfer. Without the pin or the hole the same size builds.
+///
+/// Test change (decision 207): main refuses the chamfer that runs
+/// under the pin; it builds, and what the shaft had under the pin stays. Per slice of the pin at `x`
+/// that is down to the chamfer's flat, from (x0 - 6.516, 0) to its end on the shaft, and past that end
+/// down to the shaft's own wall. The second distance is an arc round the shaft (decision 99).
+/// Beside the hole scx refuses as main does, but in its own words, without the largest size that fits.
 #[test]
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
@@ -185,9 +198,26 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
             }
             let before = volume(&mut s);
             let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
-            if blocked {
+            if blocked && !flip {
+                made.unwrap();
+                let (from, far) = (x - first, (-c).det_atan2(x) - second / r);
+                let (px, py) = (r * far.det_cos(), c + r * far.det_sin());
+                let chord = across(r, second);
+                let cut = 10.0 * (first * -py / 2.0 + sliver(r, chord));
+                let n = 200_000;
+                let kept: f64 = (0..n)
+                    .map(|i| {
+                        let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+                        let at = 3.22 - 0.725 * t.det_cos();
+                        let deep = if at <= px { py * (from - at) / (px - from) } else { (r * r - at * at).max(0.0).sqrt() - c };
+                        deep.max(0.0) * 2.0 * (0.725 * t.det_sin()) * (0.725 * t.det_sin()) * PI / f64::from(n)
+                    })
+                    .sum();
+                let (got, want) = (volume(&mut s), before - cut + kept);
+                assert!((got - want).abs() < 1e-5, "{got} against {want}");
+            } else if blocked {
                 let refused = made.unwrap_err().to_string();
-                assert!(refused.contains("the largest that fits is"), "{refused}");
+                assert!(refused.contains("the overflow is not built"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
             } else {
                 made.unwrap();
@@ -340,6 +370,8 @@ fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
 /// 6.254 with a flat 3.177 beyond its middle, both edges of the flat chamfered 0.685 by 3.391 in one step. 0.73.0 took
 /// off 292.3 mm³, by hand it is 21.8. The design opens as saved, the note says that it came out differently, and Undo
 /// shows the chamfers at the size asked.
+///
+/// Test change (decision 99): the 3.391 is round the shaft, as above.
 #[test]
 fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-both-edges-of-a-flat-0.73.0.sc");
@@ -351,6 +383,7 @@ fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() 
     run(&mut s, "edit.undo", json!({}));
     let (r, c, h, first, second) = (5.25f64, -3.177f64, 6.254f64, 0.685f64, 3.391f64);
     let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let second = across(r, second);
     let between = (c / r).det_acos() - (second / (2.0 * r)).det_asin();
     let cut = 2.0 * h * (first * second * between.det_sin() / 2.0 + sliver(r, second));
     let got = volume(&mut s);
@@ -358,19 +391,39 @@ fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() 
 }
 
 /// #41202: `chamfer-flat-edges-and-end-0.73.0.sc`, saved by SolidCraft 0.73.0: both edges of a flat and the edge at its
-/// end in one chamfer, which took off 213 mm³ of a shaft of 343 mm³. Such a chamfer is refused now. The design opens as
-/// saved, the note says that the chamfer can't be rebuilt, and Undo shows the shaft without it.
+/// end in one chamfer of 0.351 by 4.843, which took off 213 mm³ of a shaft of 343 mm³. The design opens as saved, the
+/// note says that it came out differently, and Undo shows the shaft with its three chamfers.
+///
+/// Test change (kernel rules: a size that fits is built): main refuses this chamfer, as its three do not come out at the
+/// size asked there; scx builds it at that size, which is worked out here. At each side the 0.351 is on the flat and the
+/// 4.843 round the shaft (decisions 195 and 99), which takes the section of
+/// [`both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked`] off along the shaft. At the end the 0.351 is on the
+/// end and the 4.843 down the flat. So `v` under the flat that chamfer is 4.843 (1 - v / 0.351) high, as wide as the
+/// section between the two side chamfers, each a straight line from the flat to its end on the shaft, far below 0.351.
 #[test]
 fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-flat-edges-and-end-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Ch can't be rebuilt") && said.contains("do not come out at the size asked"), "{said}");
+    assert!(said.contains("P came out differently"), "{said}");
     assert!((volume(&mut s) - 129.58883).abs() < 1e-4, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
-    let (r, c, h) = (5.523f64, -0.988f64, 5.831f64);
-    let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let (r, c, h, first, second) = (5.523f64, -0.988f64, 5.831f64, 0.351f64, 4.843f64);
+    let x = (r * r - c * c).sqrt();
+    let part = h * (r * r * (c / r).det_acos() - c * x);
+    let round = across(r, second);
+    let between = (c / r).det_acos() - (round / (2.0 * r)).det_asin();
+    let sides = 2.0 * h * (first * round * between.det_sin() / 2.0 + sliver(r, round));
+    // Where a side's chamfer ends on the shaft, 4.843 round it from the edge.
+    let (sin, cos) = ((-c / r).det_asin() - second / r).det_sin_cos();
+    let (half, deep) = (r * cos, -(c + r * sin));
+    assert!(deep > first && second < h, "the end's chamfer stays between the lines of the sides' and on the flat");
+    // The half width v under the flat is `top + lean v`, and 4.843 (1 - v / 0.351) times twice it is summed up to 0.351.
+    let top = x - first;
+    let lean = (half - top) / deep;
+    let end = 2.0 * second * (top * first / 2.0 + lean * first * first / 6.0);
+    let want = part - sides - end;
     let got = volume(&mut s);
-    assert!((got - part).abs() < 1e-4, "{got} against {part}");
+    assert!((got - want).abs() < 1e-4, "{got} against {want}");
 }

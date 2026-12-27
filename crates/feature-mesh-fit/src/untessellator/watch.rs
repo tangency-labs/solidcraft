@@ -26,19 +26,32 @@ pub enum Stage {
 }
 
 /// Why watched work returned no result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// The watch's `cancelled` said yes.
     Cancelled,
     /// The input cannot be reconstructed: what is wrong with it.
     Refused(String),
+    /// As [`Error::Refused`], with the point (mm) its words name.
+    RefusedAt(String, [f64; 3]),
+}
+
+impl Error {
+    /// This refusal with the point its words name; a cancel names none.
+    #[must_use]
+    pub fn at(self, point: [f64; 3]) -> Error {
+        match self {
+            Error::Cancelled => Error::Cancelled,
+            Error::Refused(why) | Error::RefusedAt(why, _) => Error::RefusedAt(why, point),
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Cancelled => f.write_str("cancelled"),
-            Error::Refused(why) => f.write_str(why),
+            Error::Refused(why) | Error::RefusedAt(why, _) => f.write_str(why),
         }
     }
 }

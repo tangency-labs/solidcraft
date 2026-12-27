@@ -9,6 +9,7 @@ use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
+use solidcraft_kernel::failure::location::Site;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
 
 /// What Reconstruct made of a mesh.
@@ -51,6 +52,7 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     let refused = |e: Error| match e {
         Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
         Error::Refused(why) => KernelError::Invalid(why),
+        Error::RefusedAt(why, at) => KernelError::Invalid(why).at(Site::at(at)),
     };
     let mut fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
     // The kernel's check refuses some solids of the right shape: a round read by the rows of facets
