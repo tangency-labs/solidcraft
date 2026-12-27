@@ -8499,5 +8499,17 @@ fn a_pick_on_a_view_of_another_configuration_names_that_configurations_edges() {
     assert_eq!(repaired["status"], "ok", "{repaired}");
     let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": lost, "slot": "edge", "pick": pick}));
     assert_eq!(repaired["status"], "ok", "{repaired}");
+    // A point is given where the design places the part, also on a view that draws it exploded.
+    run(&mut s, "occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]}));
+    let apart = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": part, "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": apart["view"]}}));
+    let hole = json!({"point": [32, 0, 15], "path": [part]});
+    let radial = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": hole}}}));
+    assert_eq!(radial["status"], "ok", "{radial}");
+    assert!((radial["value"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{radial}");
+    let bottom = json!({"point": [30, 0, 0], "path": [part]});
+    let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": bottom, "at": [50, -40]}));
+    assert_eq!(balloon["status"], "ok", "{balloon}");
     assert_eq!(s.doc.configs.active_row().map(|row| row.name.as_str()), Some("Plain"), "the design stays as it was");
 }

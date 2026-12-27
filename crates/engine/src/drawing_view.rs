@@ -695,6 +695,10 @@ pub fn rebuilt_design(s: &Session, d: &Drawing, view: u64) -> Option<Session> {
     if !choice.evaluates() {
         return None;
     }
+    // Only what rebuilds the parts: a point is given where the design places them, and a name
+    // doesn't depend on where they stand.
+    let study = choice.study.filter(|_| choice.study_evaluates);
+    let choice = Choice { exploded: Exploded::Assembled, pose: Vec::new(), study, ..choice };
     copy_for(s, &choice).ok().map(|copy| copy.session)
 }
 
