@@ -107,11 +107,11 @@
       const keepForWorker = (response) => {
         const base = new URL("./", location.href), at = response.url, file = at.slice(base.href.length);
         const headers = { "Content-Type": response.headers.get("Content-Type") || "" };
-        let cache, parts, buffer, filled = 0, i = 0, failed = false;
+        let cache, listed, parts, buffer, filled = 0, i = 0, failed = false;
         const put = async () => {
           const bytes = buffer.subarray(0, filled), digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
           if (Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("") !== parts[i]) throw new Error("not this build's");
-          await cache.put(`${at}~part/${i}`, new Response(bytes, { headers }));
+          await cache.put(listed.parts ? `${at}~part/${i}` : at, new Response(bytes, { headers }));
           i += 1;
           filled = 0;
         };
@@ -123,9 +123,10 @@
         const { readable, writable } = new TransformStream({
           start: () => attempt(async () => {
             const build = await fetchFirst("build.json", { cache: "no-store", signal: AbortSignal.timeout(4000) }).then((r) => r.json());
-            const listed = build.files.find((f) => f.file === file && f.parts);
-            parts = listed.parts;
-            buffer = new Uint8Array(listed.part_size);
+            listed = build.files.find((f) => f.file === file);
+            // A small file is kept whole, as sw.js does.
+            parts = listed.parts || [listed.sha256];
+            buffer = new Uint8Array(listed.parts ? listed.part_size : listed.size);
             cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
           }),
           transform: async (chunk, controller) => {

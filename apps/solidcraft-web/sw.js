@@ -116,14 +116,17 @@ async function keepParts(cache, { file, parts, part_size: size }, response) {
   }
 }
 
-/** The kept copy of `request`'s file in the cache `name`, its parts put together one at a time. */
+/**
+ * The kept copy of `request`'s file in the cache `name`, its parts put together one at a time. Only a
+ * complete build has all of them.
+ */
 async function stored(request, name) {
-  const whole = await caches.match(request, { cacheName: name, ignoreSearch: true });
-  if (whole) return whole;
+  const kept = await caches.match(request, { cacheName: name, ignoreSearch: true });
+  if (kept) return kept;
   const at = request.url.split(/[?#]/)[0];
   const find = (i) => caches.match(part(at, i), { cacheName: name });
   let next = await find(0), i = 0;
-  if (!next) return undefined;
+  if (!next || !(await whole(name))) return undefined;
   const body = new ReadableStream({
     async pull(controller) {
       controller.enqueue(new Uint8Array(await next.arrayBuffer()));

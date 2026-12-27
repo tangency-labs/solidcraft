@@ -1025,15 +1025,22 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     if site.is_none() {
         // The page kept v1's large wasm.
         check_kept_in_parts(&mut cdp, "v1")?;
+        check_unfinished_parts(&mut cdp, "v1")?;
         check_compute_bundle(&mut cdp, "v1")?;
     }
 
     // The other copy is always online, with build v2.
+    let asked = server.app_wasm.load(Ordering::SeqCst);
     let t = launch_at(&mut cdp, ELSEWHERE, "v2")?;
     let elsewhere = kept.get(1).map(|(v, n)| (cache_name(ELSEWHERE, v), n + 1)).unwrap_or_default();
     wait_for(&mut cdp, &state_js, "the other copy keeps build v2", |s| {
         s["controlled"] == true && s["kept"] == json!({ elsewhere.0.clone(): elsewhere.1 })
     })?;
+    // v2's wasm is too small to have parts; the page keeps its download of it too.
+    let asked = server.app_wasm.load(Ordering::SeqCst) - asked;
+    if site.is_none() && asked != 1 {
+        return Err(format!("app-v2.wasm was asked for {asked} times, not once (by the page)"));
+    }
     launch(&mut cdp, "v1")?;
     step("another copy at another path keeps its own build; offline, v1 still starts here", t);
 
@@ -1408,6 +1415,26 @@ fn check_kept_in_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Offline: parts of a build that isn't complete are never answered with, as some may be missing.
+fn check_unfinished_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href, mark = new URL('build-complete', location.href).href;
+            const names = await caches.keys();
+            const name = (await Promise.all(names.map(async (n) => (await caches.match(at + '~part/0', {{ cacheName: n }})) && n))).find(Boolean);
+            const cache = await caches.open(name), complete = await cache.match(mark);
+            await cache.delete(mark);
+            const answered = await fetch(at).then((r) => r.ok, () => false);
+            await cache.put(mark, complete);
+            return {{ answered, again: await fetch(at).then((r) => r.ok, () => false) }};
+        }})()"
+    ))?;
+    if result != json!({ "answered": false, "again": true }) {
+        return Err(format!("app-{build}.wasm from an unfinished build: {result}"));
+    }
+    Ok(())
+}
+
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
 fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
@@ -1511,7 +1538,7 @@ struct Server {
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
-    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for at PREFIX.
+    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for.
     app_wasm: Arc<AtomicUsize>,
     /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
@@ -1649,7 +1676,7 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     };
     let file = file.map(|f| if f.is_empty() { "index.html" } else { f }).filter(|f| !f.contains(".."));
     let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
-    if app_wasm && !other {
+    if app_wasm {
         seen.app_wasm.fetch_add(1, Ordering::SeqCst);
     }
     // The mode when the request comes, not when the connection was opened: Chrome opens
