@@ -184,14 +184,12 @@ pub fn revolve_curves(
 ///
 /// As [`revolve_curves`]: a profile not planar, not closed or bounding several regions; a
 /// direction of no length or not square to the profile; a distance out of range. Without
-/// `cap`, not made yet (no caller asks for it).
+/// `cap` the walls alone make one sheet, a tube open at both ends; a profile with a hole is then
+/// refused, as its walls would be sheets apart.
 pub fn extrude_curves(profile: &[ProfileCurve], direction: [f64; 3], distance: f64, cap: bool) -> Result<Body, ProfileRefused> {
     const WHAT: &str = "extrude_curves";
     if !(distance.is_finite() && distance > 1e-9 && distance < MAX_COORD) {
         return Err(refused(format!("{WHAT}: the distance {distance} is out of range")));
-    }
-    if !cap {
-        return Err(not_made(WHAT, "an uncapped extrusion of a region: scx_make::extrude_sheet takes one open or closed polycurve, not a region"));
     }
     let d = crate::scx::vector(direction).normalized().ok_or_else(|| refused(format!("{WHAT}: the direction has no length")))?.as_vec();
     let pieces = scx_pieces(profile)?;
@@ -203,6 +201,17 @@ pub fn extrude_curves(profile: &[ProfileCurve], direction: [f64; 3], distance: f
         let frame = Frame::new(on.origin(), d, hint).ok_or_else(|| refused(format!("{WHAT}: no frame square to the direction")))?;
         let r = one_region(WHAT, &pieces, &frame, cx)?;
         let span = scx_make::Span::new(Length::from_mm(0.0), Length::from_mm(distance));
+        if !cap {
+            if !r.region.holes().is_empty() {
+                return Err(not_made(WHAT, "an uncapped extrusion of a profile with a hole: its walls are sheets apart"));
+            }
+            let outline = scx_planar::Polycurve::new(r.region.outer().segments().to_vec(), cx.doc.resolution())
+                .map_err(|e| refused(format!("{WHAT}: the profile: {e}")))?;
+            let joins = r.joins.first().map_or(&[][..], Vec::as_slice);
+            let made = scx_make::extrude_sheet_joined(&outline, joins, &frame, span, cx).map_err(|e| refused(format!("{WHAT}: {e}")))?;
+            crate::scx::warned::say_all("extrusion", None, &made.warnings());
+            return Ok(made.body);
+        }
         let made = scx_make::extrude_joined(&r.region, &r.joins, &frame, span, cx).map_err(|e| refused(format!("{WHAT}: {e}")))?;
         crate::scx::warned::say_all("extrusion", None, &made.warnings());
         Ok(made.body)
@@ -297,6 +306,7 @@ pub fn seg_spans(seg: &Seg2) -> Option<Vec<Vec<[f64; 3]>>> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     use super::*;
@@ -427,9 +437,23 @@ mod tests {
         ];
         let b = extrude_curves(&arch, [0.0, 0.0, 1.0], 2.0, true).unwrap();
         assert!(rel(volume(&b), 64.0 / 3.0) < 1e-9, "{}", volume(&b));
-        // Aslant to the profile's plane, and uncapped.
+        // Aslant to the profile's plane.
         assert!(extrude_curves(&square, [1.0, 0.0, 1.0], 5.0, true).is_err());
-        assert!(extrude_curves(&square, [0.0, 0.0, 1.0], 5.0, false).unwrap_err().0.contains("unported"));
+        // Uncapped: the walls alone, one for each profile curve (the arch's two spans are one
+        // curve). The arch is 2 (√17 + asinh(4) / 4) long over its base of 4.
+        let arc = 2.0 * (17f64.sqrt() + 4f64.det_asinh() / 4.0);
+        for (profile, height, walls, around) in [(&square[..], 5.0, 4, 40.0), (&circle[..], 3.0, 1, 4.0 * PI), (&arch[..], 2.0, 2, arc + 4.0)] {
+            let b = extrude_curves(profile, [0.0, 0.0, 1.0], height, false).unwrap();
+            let m = crate::measure(&b).unwrap();
+            assert!(b.is_surface() && b.face_count() == walls, "{} walls", b.face_count());
+            assert!(rel(m.area, around * height) < 1e-9, "{} not {}", m.area, around * height);
+            assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - height).abs() < 1e-9, "{:?}", m.bbox);
+        }
+        // With a hole its walls would be two sheets: refused by name.
+        let hole =
+            ProfileCurve::Arc { center: [5.0, 5.0, 0.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 2.0, start: 0.0, end: TAU };
+        let holed: Vec<ProfileCurve> = square.iter().cloned().chain([hole]).collect();
+        assert!(extrude_curves(&holed, [0.0, 0.0, 1.0], 5.0, false).unwrap_err().0.contains("profile with a hole"));
         assert!(extrude_curves(&square, [0.0, 0.0, 1.0], 0.0, true).is_err());
     }
 
