@@ -10485,7 +10485,6 @@ pub(crate) fn note_extrude_object_pick(d: &mut Dialog, target: usize, hit: &Hit,
 /// until something is picked. A curve's middle or centre stays the place it was picked.
 pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
     use solidcraft_engine::snap::SnapKind;
-    let Sel::Vertex { body, point } = &sel else { return sel };
     let object = app.dialog.as_ref().is_some_and(|d| {
         d.active_input().is_some_and(|i| match d.kind {
             Kind::Extrude { .. } => [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label),
@@ -10493,11 +10492,21 @@ pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
             _ => false,
         })
     });
-    if object
-        && body.is_empty()
-        && let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = crate::snap_wake::snapped(app, *point)
-        && matches!(snap.kind, SnapKind::End | SnapKind::Vertex)
-        && let Some(id) = curve_point_at(app, *sketch, curve, *point)
+    if !object {
+        return sel;
+    }
+    let woken = match &sel {
+        Sel::Vertex { body, point } if body.is_empty() => {
+            crate::snap_wake::snapped(app, *point).filter(|(_, snap)| matches!(snap.kind, SnapKind::End | SnapKind::Vertex))
+        }
+        // A loose point drawn over the curve's end is hit itself: the curve still gives its end.
+        Sel::ExternalSketchPoint { sketch, id } => {
+            sketch_point_of_pick(&app.session, *sketch, id).and_then(|at| crate::snap_wake::snapped_end_near(app, at, 1e-6 * (1.0 + at.len())))
+        }
+        _ => None,
+    };
+    if let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = woken
+        && let Some(id) = curve_point_at(app, *sketch, curve, snap.at)
     {
         return Sel::ExternalSketchPoint { sketch: *sketch, id };
     }
