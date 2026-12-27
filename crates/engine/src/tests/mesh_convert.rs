@@ -1135,6 +1135,38 @@ fn reconstruct_keeps_the_rounds_of_a_coarse_mesh_saved_here() {
     }
 }
 
+/// (#36372) Rings and rounded boxes come back from their own STL, coarse and fine. @bherbruck found these five refused,
+/// each about its mesh's chord off (0.893, 0.360, 0.195, 0.042 and 0.122 mm), while the solid was right. A ring
+/// of radii `R` and `r` has the volume `2 π² R r²`; a box whose four upright edges are rounded by `r` lacks
+/// `(4 - π) r²` of its floor.
+#[test]
+fn reconstruct_keeps_rings_and_rounded_boxes_saved_here() {
+    let ring = 2.0 * PI * PI * 20.0 * 36.0;
+    let rounded = 20.0 * (40.0 * 30.0 - (4.0 - PI) * 25.0);
+    let cases = [(true, 1.0, "0.05 mm"), (true, 0.4, "0.01 mm"), (true, 0.2, "0.01 mm"), (true, 0.05, "0.01 mm"), (false, 0.2, "0.01 mm")];
+    for (is_ring, chord, tolerance) in cases {
+        let mut s = Session::default();
+        let exact = if is_ring {
+            run(&mut s, "solid.torus", json!({"major": 20, "minor": 6}));
+            ring
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20}));
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [0, 30, 10], [40, 30, 10]], "radius": 5}));
+            rounded
+        };
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-ring-{}-{is_ring}-{chord}.stl", std::process::id()));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": tolerance, "method": "reconstruct"}));
+        assert_no_errors(&s);
+        assert!(!s.model.state().bodies[0].body.is_mesh(), "ring {is_ring}, chord {chord}");
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-6 * exact, "ring {is_ring}, chord {chord}: {got} against {exact}");
+    }
+}
+
 /// #38298: two balls joined, or one cut out of the other, come back from their STL as the part, whichever way the
 /// balls lie from each other. About x each ball came back as the small cap on the other side of its rim, the part the
 /// balls share, 421.95 mm³ of 3159.47.
