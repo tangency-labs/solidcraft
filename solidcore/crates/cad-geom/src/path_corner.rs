@@ -13,7 +13,8 @@
 //! The mitre is followed from the corner inward, a conic for each pair of path segments its feet
 //! stand on, until the section reaches no farther or the two feet stand opposite each other, where
 //! the distance stops growing and the corner's mitre with it. Past the end of a side it goes on
-//! beside the straight line on from there, as a run is swept straight on past its next corner.
+//! beside the straight line on from there, if it leaves the section soon; else (the two sides end
+//! nearly parallel) only as far as the run is swept straight on past its next corner.
 //!
 //! Beside a free curve (an ellipse, a spline) the locus is no conic: that mitre is not known here.
 
@@ -32,8 +33,16 @@ const FLAT: f64 = 1e-6;
 
 /// How far a mitre may leave the plane halving the corner (mm, and as a share of what the section
 /// reaches in) where the plane still gives the sweep's volume: what one run loses to it the other
-/// keeps, all but a millionth of the whole or less.
+/// keeps, all but about a hundred-thousandth of the whole or less.
 const NEAR_PLANE: (f64, f64) = (5e-3, 3e-3);
+
+/// How far past a side's end its mitre may go on to leave the section, in what the section reaches
+/// in: enough for a path that turns by up to 150 degrees between lines.
+const GOES_ON: f64 = 4.0;
+
+/// Two feet stand opposite each other at the end of a segment where the directions in from them are
+/// opposite but for this (radians): the joints of a smooth side may be out of tangent by as much.
+const OPPOSED: f64 = 1e-3;
 
 /// Lengths no edge of a cut is made for (mm).
 const NO_LENGTH: f64 = 1e-9;
@@ -74,7 +83,7 @@ pub struct MitreCut {
     /// How high the prism is.
     pub height: f64,
     /// Whether the mitre lies so near the plane halving the corner that a cut on that plane gives
-    /// the same volume, but for a millionth or less.
+    /// the same volume, but for about a hundred-thousandth or less.
     pub near_plane: bool,
 }
 
@@ -136,12 +145,13 @@ impl Step {
         })
     }
 
-    /// The straight line on past the segment's far end: without an end of its own.
-    fn beyond(&self) -> Step {
+    /// The straight line on past the segment's far end, `length` long.
+    fn beyond(&self, length: f64) -> Step {
         Step {
             from: self.to,
+            to: self.to + self.ways[1] * length,
             ways: [self.ways[1]; 2],
-            length: f64::INFINITY,
+            length,
             round: None,
             ..*self
         }
@@ -352,6 +362,10 @@ fn mitre_piece(a: &Step, b: &Step, p: Vec2, q: Vec2) -> Option<Seg2> {
 /// A corner's mitre on its inside: its pieces from the corner on, the point it ends at with its
 /// level, the segments its feet stand on there, and the level the cuts reach to.
 struct Mitre {
+    /// The segments of each side it was followed beside.
+    sides: [Vec<Step>; 2],
+    /// Whether it ends because one of `sides` does, inside the section.
+    short: bool,
     pieces: Vec<Seg2>,
     end: Vec2,
     level: f64,
@@ -365,9 +379,12 @@ struct Mitre {
 pub struct PathCorner {
     frame: Plane,
     axis: Vec3,
-    /// Each side's segments, from the corner away, and the straight line on past the last of them
-    /// where they are the whole side.
+    /// Each side's segments, from the corner away.
     sides: [Vec<Step>; 2],
+    /// Whether they are the whole side.
+    whole: [bool; 2],
+    /// How far the section is carried straight on past each side's far end.
+    past: [f64; 2],
 }
 
 impl PathCorner {
@@ -390,19 +407,28 @@ impl PathCorner {
         };
         // The path turns to the left about the axis, so its inside is on the left of the way out
         // and on the right going back along the way in.
-        let back = steps(
+        let (back, back_whole) = steps(
             before
                 .iter()
                 .rev()
                 .map(|s| on_plane(s, &frame, axis).map(|s| s.reversed())),
             -1.0,
         );
-        let on = steps(after.iter().map(|s| on_plane(s, &frame, axis)), 1.0);
+        let (on, on_whole) = steps(after.iter().map(|s| on_plane(s, &frame, axis)), 1.0);
         (!back.is_empty() && !on.is_empty()).then_some(PathCorner {
             frame,
             axis,
             sides: [back, on],
+            whole: [back_whole, on_whole],
+            past: [0.0; 2],
         })
+    }
+
+    /// The corner with the section carried straight on past the far ends of the side before it and
+    /// the one after it by `past`: as far as the next mitres there take, 0 where the path ends.
+    #[must_use]
+    pub fn carried_on(self, past: [f64; 2]) -> PathCorner {
+        PathCorner { past, ..self }
     }
 
     /// The corner.
@@ -485,10 +511,10 @@ impl PathCorner {
             return None;
         }
         let normal = self.normal(side);
-        let steps = self.steps(side);
-        let foot = match side {
-            CornerSide::Before => mitre.feet[0],
-            CornerSide::After => mitre.feet[1],
+        let [before, after] = &mitre.sides;
+        let (steps, foot) = match side {
+            CornerSide::Before => (before, mitre.feet[0]),
+            CornerSide::After => (after, mitre.feet[1]),
         };
         let (cos, sin) = (halving.dot(normal), halving.cross(normal).abs());
         // How far behind the corner the section carried on past it is taken away: no farther than
@@ -551,8 +577,24 @@ impl PathCorner {
 
     /// The mitre on the inside of the corner for a section reaching `inner`, followed to `reach`
     /// (or as near it as an arc's centre lets it).
-    fn mitre(&self, inner: f64, mut reach: f64) -> Option<Mitre> {
-        let [before, after] = &self.sides;
+    fn mitre(&self, inner: f64, reach: f64) -> Option<Mitre> {
+        let on = self.followed(inner, reach, self.past.map(|p| p.max(GOES_ON * inner)))?;
+        if on.short {
+            // Beside sides nearly parallel it would run on where there is no run to cut.
+            return self.followed(inner, reach, self.past);
+        }
+        Some(on)
+    }
+
+    /// [`PathCorner::mitre`], each side going straight on past its end by `past`.
+    fn followed(&self, inner: f64, mut reach: f64, past: [f64; 2]) -> Option<Mitre> {
+        let mut sides = self.sides.clone();
+        for ((side, whole), past) in sides.iter_mut().zip(self.whole).zip(past) {
+            if whole && past > NO_LENGTH {
+                side.extend(side.last().map(|s| s.beyond(past)));
+            }
+        }
+        let [before, after] = &sides;
         let (mut i, mut j) = (0, 0);
         let (mut p, mut level) = (Vec2::ZERO, 0.0);
         let mut pieces = Vec::new();
@@ -568,38 +610,43 @@ impl PathCorner {
                 }
             }
             // Where this pair's piece may end: over the end of either segment, at the reach, or
-            // where the feet stand opposite.
+            // where the feet stand opposite; the last two end the mitre for good.
             let mut ends: Vec<(Vec2, f64, bool)> = [(a, b), (b, a)]
                 .into_iter()
-                .filter(|(s, _)| s.length.is_finite())
                 .map(|(s, o)| {
                     let level = s.level_over_end(o);
-                    (s.to + s.normals()[1] * level, level, false)
+                    let q = s.to + s.normals()[1] * level;
+                    let opposed = o
+                        .inward(q)
+                        .is_some_and(|n| (n + s.normals()[1]).len() <= OPPOSED);
+                    (q, level, opposed)
                 })
                 .collect();
             ends.extend(both_at(a, b, reach).into_iter().map(|q| (q, reach, true)));
             ends.extend(opposite(a, b).into_iter().map(|(q, l)| (q, l, true)));
-            let shorter = Some(a.length.min(b.length)).filter(|l| l.is_finite());
-            let slack = 1e-9 * (1.0 + shorter.unwrap_or(0.0) + reach);
+            let slack = 1e-9 * (1.0 + a.length.min(b.length) + reach);
             let (from_a, from_b) = (a.along(p), b.along(p));
-            // The first of them the mitre comes to, going away from the corner on both sides.
-            let (q, l, last) = ends
-                .into_iter()
-                .filter(|(q, l, _)| {
-                    let (on_a, on_b) = (a.along(*q), b.along(*q));
-                    q.is_finite()
-                        && *l > level - slack
-                        && *l <= reach + slack
-                        && (a.level(*q) - l).abs() <= slack
-                        && (b.level(*q) - l).abs() <= slack
-                        && on_a >= from_a - slack
-                        && on_a <= a.length + slack
-                        && on_b >= from_b - slack
-                        && on_b <= b.length + slack
-                })
-                .min_by(|x, y| {
-                    (a.along(x.0) + b.along(x.0)).total_cmp(&(a.along(y.0) + b.along(y.0)))
-                })?;
+            ends.retain(|(q, l, _)| {
+                let (on_a, on_b) = (a.along(*q), b.along(*q));
+                q.is_finite()
+                    && *l > level - slack
+                    && *l <= reach + slack
+                    && (a.level(*q) - l).abs() <= slack
+                    && (b.level(*q) - l).abs() <= slack
+                    && on_a >= from_a - slack
+                    && on_a <= a.length + slack
+                    && on_b >= from_b - slack
+                    && on_b <= b.length + slack
+            });
+            // The first of them the mitre comes to, going away from the corner on both sides; of
+            // those in one place, one it ends at for good.
+            let gone = |e: &(Vec2, f64, bool)| a.along(e.0) + b.along(e.0);
+            let first = *ends.iter().min_by(|x, y| gone(x).total_cmp(&gone(y)))?;
+            let near = gone(&first) + 4.0 * slack;
+            let (q, l, last) = *ends
+                .iter()
+                .find(|e| e.2 && gone(e) <= near)
+                .unwrap_or(&first);
             if p.dist(q) > NO_LENGTH {
                 pieces.push(mitre_piece(a, b, p, q)?);
             }
@@ -611,13 +658,17 @@ impl PathCorner {
             if b.along(q) >= b.length - slack {
                 j += 1;
             }
-            if last || level > inner + slack {
+            let out = last || level > inner + slack;
+            let ended = (i == before.len() && self.whole[0]) || (j == after.len() && self.whole[1]);
+            if out || ended {
                 return Some(Mitre {
+                    short: !out,
                     pieces,
                     end: p,
                     level,
                     feet,
                     reach: reach.max(level),
+                    sides,
                 });
             }
         }
@@ -658,22 +709,21 @@ fn on_plane(span: &PathSpan, frame: &Plane, axis: Vec3) -> Option<Seg2> {
 }
 
 /// The segments of one side of a corner from it away, as far as each is known and carries on
-/// smoothly from the one before it, and after all of them the straight line on ([`Step::beyond`]).
-fn steps(segs: impl Iterator<Item = Option<Seg2>>, left: f64) -> Vec<Step> {
+/// smoothly from the one before it, and whether that is all of them.
+fn steps(segs: impl Iterator<Item = Option<Seg2>>, left: f64) -> (Vec<Step>, bool) {
     let mut out: Vec<Step> = Vec::new();
     for seg in segs {
         let Some(step) = seg.and_then(|s| Step::new(&s, left)) else {
-            return out;
+            return (out, false);
         };
         if out.last().is_some_and(|l| {
             l.to.dist(step.from) > FLAT || l.ways[1].cross(step.ways[0]).abs() > SMOOTH
         }) {
-            return out;
+            return (out, false);
         }
         out.push(step);
     }
-    out.extend(out.last().map(Step::beyond));
-    out
+    (out, true)
 }
 
 #[cfg(test)]
@@ -924,7 +974,7 @@ mod tests {
         // A circle of radius 20 closed by a chord 1 long, a section 15 wide carried on by 0.015:
         // the circle's other end stands 1 behind its start.
         let up = (400.0f64 - 0.25).sqrt();
-        let turn = 2.0 * PI - 2.0 * 0.025f64.asin();
+        let turn = 2.0 * PI - 2.0 * crate::det::asin(0.025);
         let c = PathCorner::new(
             &[line([-0.5, 0.0], [0.5, 0.0])],
             &[arc([0.5, 0.0], [0.0, up], turn)],
@@ -958,6 +1008,57 @@ mod tests {
             for side in [CornerSide::Before, CornerSide::After] {
                 let cut = c.as_ref().and_then(|c| c.cut(side, &reach(8.0, 0.0), 2.0));
                 assert!(cut.is_none(), "{side:?}");
+            }
+        }
+    }
+
+    /// How far from the corner a cut's outline goes.
+    fn farthest(cut: &MitreCut) -> f64 {
+        cut.outline
+            .segs
+            .iter()
+            .map(|s| cut.plane.to_world(s.start()).dist(cut.plane.origin))
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_mitre_ends_where_two_sides_end_facing_each_other() {
+        // A quarter disc: a line to its corner and the quarter arc of radius r back over it. The
+        // arc ends over the line's other end, r / 2 from both: the mitre ends there, with sides
+        // that turn a hair less or more too, though the straight lines on from them part.
+        for r in [6.0, 8.0, 10.0, 0.3, 1234.5] {
+            for (hair, lead) in [0.0, 1e-13, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2]
+                .into_iter()
+                .flat_map(|h| [h, -h])
+                .flat_map(|h| [(h, 0.0), (h, 0.02), (h, r)])
+            {
+                for (x, y) in [(0.0, 0.0), (10.0, 20.0)] {
+                    let c = PathCorner::new(
+                        &[line([x, y], [x + r, y])],
+                        &[arc([x + r, y], [x, y], FRAC_PI_2 - hair)],
+                    )
+                    .unwrap()
+                    .carried_on([lead; 2]);
+                    for side in [CornerSide::Before, CornerSide::After] {
+                        let cut = c.cut(side, &reach(0.6 * r, 0.0), 0.02).unwrap();
+                        assert!(cut.outline.is_closed(1e-9 * r.max(1.0)));
+                        assert!(
+                            farthest(&cut) < 1.2 * r + 1.5 * lead + 1.0,
+                            "{r} {hair}: {cut:?}"
+                        );
+                        // The parabola's end: over the arc's centre, half the radius up.
+                        let end = Vec3::new(-r, 0.5 * r, 0.0);
+                        let near = cut
+                            .outline
+                            .segs
+                            .iter()
+                            .flat_map(|s| [s.start(), s.end()])
+                            .map(|p| cut.plane.to_world(p) - c.at())
+                            .map(|p| Vec3::new(p.x, p.y, 0.0).dist(end))
+                            .fold(f64::MAX, f64::min);
+                        assert!(near < 1e-3 * r + 2.0 * r * hair.abs(), "{r} {hair}: {near}");
+                    }
+                }
             }
         }
     }

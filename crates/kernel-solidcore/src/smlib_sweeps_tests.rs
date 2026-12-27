@@ -1676,6 +1676,79 @@ fn a_sweep_round_a_circle_closed_by_a_short_chord_keeps_both_its_ends() {
     close(volume(&b), 4.0 * (area(20.0, up) - area(5.0, up - 15.0)), 1e-6, "a bar round a circle with a short chord");
 }
 
+#[test]
+fn a_sweep_fills_an_outline_whose_sides_end_facing_each_other() {
+    // A quarter arc that ends over the other end of the line it starts from (a quarter disc), or
+    // part of the way back over it (a tombstone), and a bar more than half as wide as it is high:
+    // it fills the outline, 3 high.
+    let quarter = |r: f64, x: f64, y: f64, base: f64, round: bool| {
+        let (a, b) = (Vec2::new(x + base + r, y), Vec2::new(x + base, y + r));
+        let mut m = Vec2::new(x + base + r * 0.5f64.sqrt(), y + r * 0.5f64.sqrt());
+        if round {
+            m = Vec2::new((m.x * 1e3).round() / 1e3, (m.y * 1e3).round() / 1e3);
+        }
+        // the circle through the three
+        let (u, v) = (b - a, m - a);
+        let k = 1.0 / (2.0 * u.cross(v));
+        let c = a + Vec2::new(v.y * u.dot(u) - u.y * v.dot(v), u.x * v.dot(v) - v.x * u.dot(u)) * k;
+        let turn = 2.0 * (m - a).cross(b - m).det_atan2((m - a).dot(b - m));
+        let mut points = vec![Vec2::new(x, y), a, b];
+        if base > 0.0 {
+            points.push(Vec2::new(x, y + r));
+        }
+        let at = |p: Vec2| Vec3::new(p.x, p.y, 0.0);
+        let mut path =
+            vec![crate::PathSeg::Line { a: at(points[0]), b: at(a) }, crate::PathSeg::Arc { a: at(a), center: at(c), axis: Vec3::Z, angle: turn }];
+        path.extend((2..points.len()).map(|i| crate::PathSeg::Line { a: at(points[i]), b: at(points[(i + 1) % points.len()]) }));
+        let straight: f64 = (0..points.len()).map(|i| 0.5 * points[i].cross(points[(i + 1) % points.len()])).sum();
+        (path, straight + 0.5 * (a - c).dot(a - c) * (turn - turn.det_sin()))
+    };
+    for (r, x, y, base, round, area) in [
+        (8.0, 10.0, 20.0, 0.0, false, 150.79644737 / 3.0),
+        (6.0, 10.0, 20.0, 0.0, false, 84.82300165 / 3.0),
+        (10.0, 0.0, 0.0, 0.0, true, 235.61646790 / 3.0),
+        (10.0, 0.0, 0.0, 20.0, false, 835.61944902 / 3.0),
+        // The arc runs into the top line 1e-5 out of tangent.
+        (10.0, 0.0, 0.0, 20.0, true, 835.61646790 / 3.0),
+    ] {
+        let (path, exact) = quarter(r, x, y, base, round);
+        close(exact, area, 1e-9, "the outline");
+        let plane = Plane { origin: Vec3::new(x, y, 0.0), ..ACROSS_X };
+        let bar = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(0.6 * r, 0.0), Vec2::new(0.6 * r, 3.0), Vec2::new(0.0, 3.0)]));
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap();
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "R {r}, base {base}");
+        close(volume(&b), 3.0 * exact, 1e-6, &format!("R {r}, base {base}"));
+    }
+}
+
+/// A sweep one of whose mitres lies near the plane halving its corner is checked where it is made,
+/// so that one the check refuses is made with the flat cut; the check at the feature's end takes
+/// that verdict. Any other sweep is checked at the feature's end only.
+#[test]
+fn a_sweep_with_a_mitre_near_the_plane_is_checked_where_it_is_made() {
+    let bar = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(8.0, 3.0), Vec2::new(0.0, 3.0)]));
+    for (radius, near) in [(2e4, true), (100.0, false)] {
+        let corner = Vec3::new(40.0, 0.0, 0.0);
+        let path = [
+            crate::PathSeg::Line { a: Vec3::ZERO, b: corner },
+            crate::PathSeg::Arc { a: corner, center: Vec3::new(40.0 - radius, 0.0, 0.0), axis: Vec3::Z, angle: 40.0 / radius },
+        ];
+        // As an evaluation runs it.
+        let (b, left) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &path, false).unwrap());
+        assert!(left);
+        assert_eq!(crate::validation::known_now(&b).map(|c| c.is_valid()), near.then_some(true), "radius {radius}");
+        crate::check_kept(&b).unwrap();
+        // d in from both: the line less x(d), the arc less the angle to where it is d high.
+        let side = |d: f64| {
+            let r = radius - d;
+            r * (40.0 / radius - (d / r).det_asin()) + 40.0 - radius + (r * r - d * d).sqrt()
+        };
+        // (Simpson's rule on 100 pairs of steps of 0.04)
+        let area: f64 = (0..100).map(|i| 0.08 * f64::from(i)).map(|d| 0.04 / 3.0 * (side(d) + 4.0 * side(d + 0.04) + side(d + 0.08))).sum();
+        close(volume(&b), 3.0 * area, 1e-6, "a bar round the corner");
+    }
+}
+
 /// The fit points of #17014's circle of radius 15 about (0, 20) and its ellipse of half-axes 20
 /// and 18, 12 each, starting at the bottom and running counter-clockwise.
 const ROUND: [[f64; 2]; 12] = [
