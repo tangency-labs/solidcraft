@@ -11830,9 +11830,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // faceted mesh compared each with all before it, a minute a frame (#34268).
     let mut seen = crate::selection::ItemSet::default();
     let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
-    let shown = crate::open_meshing::still_world(app);
+    let world = crate::open_meshing::still_world(app);
     for item in &items {
-        if grouping.gave(&shown, item) {
+        if grouping.gave(&world, item) {
             continue;
         }
         for piece in
