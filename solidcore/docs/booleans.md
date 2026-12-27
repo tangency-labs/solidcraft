@@ -813,6 +813,24 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+Two intersection curves of one tool face can end at one point that a third runs through. A hole's
+flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
+the bore: a narrower hole through the floor meets the bore in one closed curve, and the floor in an
+arc on either side of the line, and all three pass the two points where the hole's wall crosses the
+line. The closed curve has to be split at both, or the arcs have no vertex on the bore's face and are
+left out (tangency-labs/solidcraft#40935). Where the two proto edges already share one of the points
+nothing intersected them, so an end of one within the tolerance of the other is looked for
+(`split_where_the_other_ends`, `proto_topology/p3.rs`). An edge that never goes more than four times
+the tolerance from the other runs along it instead, and is not split: the walls of a prism turned
+about a leaning axis have such edges, and splitting them left strips that no union joined
+(`leaves_the_other`; `a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together`). Where they share none, the curves touch
+there, and the solver answers a point, or a short overlap, up to the root of the tolerance off the
+end; the split is made at the end instead (`touch_at_an_end`, `touching_stretch_at_an_end`). The
+split's point is classified on the curve's own face where the body's nearest object there is an edge
+that face does not have and the tool's face crosses it there (`source_point_3d_classify`); a second
+floor that only touches the bore along the same line parts nothing (`solidcore-ops` `boolean.rs`,
+`a_hole_through_a_floor_that_touches_a_bore_opens_into_the_bore`).
+
 A point's tolerance is how well it is known across the curves that fix it. Along an edge that a
 curve crosses at angle θ, the crossing is known only to tolerance / sin θ: a curve moved by the
 tolerance moves its crossing that far along the edge (the bound of the near-coincident strips
@@ -1304,8 +1322,10 @@ What the port does today:
   arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
   on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
   tolerance each band takes the class of the point a hundred intersection tolerances off its
-  middle, away from the other band. There is no lower bound: the circles are imprinted below the
-  contact tolerance too.
+  middle, away from the other band: the region the other band's face bounds on that side, read
+  from the face itself. (A ray cast from that point can pass a thin band within its edges'
+  tolerance and meet nothing, and took a point inside a ring for one outside.) There is no lower
+  bound: the circles are imprinted below the contact tolerance too.
   The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
   two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
   ball centred on it, and two tori. Each circle meridian passes through both of the circles'

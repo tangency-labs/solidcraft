@@ -3119,6 +3119,40 @@ mod tests {
         assert_eq!(said, crate::friendly_error("drawing.view.edit", why), "the rule's words, before anything is sent");
     }
 
+    /// A section of its cut face alone has a straight line, so its Edit View offers no Kind (#37702); Flip
+    /// direction works as on any section, in one undo step, and it goes on showing its cut face alone.
+    #[test]
+    fn edit_view_flips_a_cut_face_alone_and_offers_no_kind() {
+        use serde_json::json;
+        use solidcraft_engine::doc::{drawing::view::ViewKind, ids};
+        let line = json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"});
+        let (mut h, front, _) = section_in_edit_view(line.clone());
+        assert!(crate::scenario::handle_at("drawing:edit:cut_kind").is_some(), "a whole section has a Kind");
+        for only in ["revolved", "removed"] {
+            let mut p = json!({"parent": ids::encode(front), "line": line, "cut_only": only});
+            if only == "removed" {
+                p["place"] = json!({"at": [230, 60]});
+            }
+            let made = h.app.run("drawing.view.section", p).unwrap();
+            let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+            edit(&mut h.app, section, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(section))), "{only}");
+            assert!(crate::scenario::handle_at("drawing:edit:cut_kind").is_none(), "{only}: no Kind");
+            let now = |h: &Harness| {
+                let d = h.app.session.drawing("test").unwrap().clone();
+                let ViewKind::Section { line, .. } = d.view(section).unwrap().kind.clone() else { panic!("a section view") };
+                (line, d.view_centre(section).unwrap(), d.cut_only(section).map(|only| only.name()))
+            };
+            let (before, place, _) = now(&h);
+            let steps = h.app.session.undo.len();
+            h.step(&json!({"widget": "Flip direction"})).unwrap();
+            h.frames(2);
+            assert_eq!(now(&h), (before.flipped().unwrap(), place, Some(only)), "{only}: {:?}", h.app.status);
+            assert_eq!(h.app.session.undo.len(), steps + 1, "{only}: one undo step");
+        }
+    }
+
     fn native_break_fixture(width: u32, height: u32) -> (Harness, u64, u64) {
         use serde_json::json;
         use solidcraft_engine::doc::ids::decode;

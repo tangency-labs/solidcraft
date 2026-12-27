@@ -56,6 +56,9 @@ pub(super) enum Want {
     /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
     /// and the nearest may be an outline.
     Centre,
+    /// The nearest of a view that can be cut, as the sheet shows it: none of a section that shows its cut
+    /// face alone, which may lie over the view it cuts ([`drawing_scene::line_shown_to_cut_at`]).
+    ToCut,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -281,8 +284,13 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
 
 /// [`pick`], taking among the lines within `band` the one `want` says.
 pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
-    if want == Want::Nearest {
-        return pick(app, sheet, point, band, draw);
+    match want {
+        Want::Nearest => return pick(app, sheet, point, band, draw),
+        Want::ToCut => {
+            let line = drawing_scene::line_shown_to_cut_at(&mut app.session, sheet, point, band);
+            return Ok(line.map_err(|error| error.to_string())?.map(picked));
+        }
+        Want::Centre => {}
     }
     let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
     let mut hits = hits.into_iter().map(picked);

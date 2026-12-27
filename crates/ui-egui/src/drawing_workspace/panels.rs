@@ -655,9 +655,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .unwrap_or_default();
     let mut callout = None;
     // A section view's cutting line, for Flip direction and Kind: each runs one `drawing.view.edit` of
-    // its `line` at once, as a callout button does (#32740). A kind not cut yet offers neither.
+    // its `line` at once, as a callout button does (#32740). A kind not cut yet offers neither, and a
+    // section of its cut face alone, whose line is always straight, no Kind (#37702).
     let cut = app.session.drawing("drawing.inspect").ok().and_then(|drawing| match &drawing.view(view)?.kind {
-        ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some(line.clone()),
+        ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some((line.clone(), drawing.cut_only(view).is_none())),
         _ => None,
     });
     let mut recut = None;
@@ -723,7 +724,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             valid &= pick.valid;
             orient_apply = pick.apply;
         }
-        if let Some(line) = &cut {
+        if let Some((line, switches)) = &cut {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.cutting_line"));
             if let Some(mut on) = line_shown
                 && ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_cutting_line"), &mut on).changed()
@@ -735,7 +736,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             }
             // Full and half switch; an offset line keeps its steps.
             let kinds = [SectionKind::Full, SectionKind::Half];
-            if let Some(mut chosen) = kinds.iter().position(|kind| *kind == line.kind()) {
+            if let Some(mut chosen) = kinds.iter().position(|kind| *switches && *kind == line.kind()) {
                 let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
                 let row = ui_kit::choice_row(ui, tr!("ui.drawing_section.kind"), "drawing:edit:cut_kind", &mut chosen, &labels);
                 crate::scenario::publish_handle("drawing:edit:cut_kind", row.rect.right_center() - egui::vec2(12.0, 0.0));

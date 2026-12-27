@@ -1871,7 +1871,7 @@ mod tests {
                 let d = &app.session.doc.drawings[0];
                 let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
                 let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-                let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+                let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
                 let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
                 let what = format!("turned {turn}: {over:?}, the pointer at {pointer:?}");
                 let picks: Vec<Picked> = over
@@ -1929,7 +1929,7 @@ mod tests {
         let d = &app.session.doc.drawings[0];
         let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
         let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-        let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+        let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
         let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
         let picks: Vec<Picked> =
             [(17.0, 10.0), (47.0, 30.0)].iter().map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap().1).collect();
@@ -2122,7 +2122,7 @@ mod tests {
             let d = &app.session.doc.drawings[0];
             let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
             let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
             let mut picked = |x: f64, z: f64| {
                 let at = frame.to_paper(Vec3::new(x, 25.0, z));
                 let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("{turn}: nothing at {at:?}"));
