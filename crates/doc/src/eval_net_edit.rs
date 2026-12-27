@@ -337,18 +337,20 @@ fn same_way_round(then: NetDirections, now: NetDirections) -> bool {
 /// `knots`, named by the u and v of the net `made_on`, for face `face` of `mb`, picked at `at`, as it
 /// is now: as it is, or each knot along the other direction where the face's u and v are swapped
 /// ([`net_runs`]); refused, naming the change, where that can't be told. A face whose net the edit
-/// would not take is refused in the kernel's words.
+/// would not take is refused in the kernel's words, first: it has no net to be `made_on` either.
 fn on_the_net_now(
     what: &str,
     (doc, st): (&Document, &ModelState),
     (mb, face, at): (&ModelBody, usize, Vec3),
-    made_on: &NetMadeOn,
+    made_on: Option<&NetMadeOn>,
     knots: Vec<KnotTimes>,
 ) -> Result<Vec<KnotTimes>> {
     // (the tolerance is not in a net's refusal)
     let no_net = |why| knots_refused(what, 0.0)(NetEditRefused::Net { face, why });
     let net = kernel::nets::face_net(&mb.body, face, usize::MAX).map_err(no_net)?;
     net.editable.clone().map_err(no_net)?;
+    let made_on =
+        made_on.ok_or_else(|| DocError::Invalid(format!("{what}: the net its knots were read on is not saved with it; make the edit again")))?;
     let now = NetMadeOn::of(doc, st, mb, face, at, &net);
     match net_runs(made_on, &now) {
         Some(NetRuns::AsMade) => Ok(knots),
@@ -416,17 +418,11 @@ pub(super) fn eval_knots(
     // The knots named, with the net they were read on; none for a removal of every removable knot.
     let (what, body, face, named, tolerance, continuity) = match &f.kind {
         FeatureKind::SurfaceInsertKnot { body, face, direction, value, times, made_on } => {
-            ("Insert Knot", body, face, Some((vec![knot(*direction, *value, *times)], made_on)), None, NetContinuity::Keep)
+            ("Insert Knot", body, face, Some((vec![knot(*direction, *value, *times)], Some(made_on))), None, NetContinuity::Keep)
         }
         FeatureKind::SurfaceRemoveKnots { body, face, knots, made_on, tolerance, continuity } => {
-            let named = if knots.is_empty() {
-                None
-            } else {
-                let on = made_on.as_ref().ok_or_else(|| {
-                    DocError::Invalid("Remove Knots: the net its knots were read on is not saved with it; make the edit again".into())
-                })?;
-                Some((knots.iter().map(|k: &NetKnot| knot(k.direction, k.value, k.times)).collect(), on))
-            };
+            let named =
+                (!knots.is_empty()).then(|| (knots.iter().map(|k: &NetKnot| knot(k.direction, k.value, k.times)).collect(), made_on.as_ref()));
             ("Remove Knots", body, face, named, Some(tolerance), *continuity)
         }
         _ => return Err(DocError::Invalid("not a knot edit".into())),
@@ -452,7 +448,7 @@ pub(super) fn eval_knots(
             // otherwise. A design that didn't keep the point has the pick as it was saved. A point the
             // face has left since leaves the pick.
             let saved = || doc.feature(f.id).and_then(|saved| saved.kind.face_points().first().copied());
-            let read = made_on.own.map(|own| crate::apply_point(&mb.support_frame(), own.at)).or_else(saved);
+            let read = made_on.and_then(|on| on.own).map(|own| crate::apply_point(&mb.support_frame(), own.at)).or_else(saved);
             let at = read.filter(|at| directions_at(&mb, fi, *at).is_some()).unwrap_or(face.0);
             Some(on_the_net_now(what, (doc, st), (&mb, fi, at), made_on, knots)?)
         }

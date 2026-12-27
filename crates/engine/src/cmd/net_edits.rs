@@ -275,12 +275,17 @@ fn picked_on_one_body(s: &Session, cmd: &str, body: Option<&str>, faces: &[Rebui
 }
 
 /// The reply of a net edit added as feature `out`: each edited face's nets, bound and areas, and
-/// each edge's kind, read back from the evaluated state (`mb`: the body before).
+/// each edge's kind, read back from the evaluated state (`mb`: the body before). One kept in its
+/// failed state ([`Session::set_keep_failed_features`]) says why in `error` and edited none.
 fn edit_reply(s: &mut Session, cmd: &str, mut out: Value, model_name: String, mb: &solidcraft_doc::ModelBody, tolerance_mm: f64) -> Result<Value> {
-    let id = out.get("feature").and_then(Value::as_u64);
-    let report = id
-        .and_then(|id| s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned())
-        .ok_or_else(|| bad(cmd, "the edit made no report"))?;
+    let report = if out.get("error").is_some_and(|why| !why.is_null()) {
+        crate::kernel::nets::NetEdited { faces: Vec::new(), edges: Vec::new() }
+    } else {
+        out.get("feature")
+            .and_then(Value::as_u64)
+            .and_then(|id| s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned())
+            .ok_or_else(|| bad(cmd, "the edit made no report"))?
+    };
     let after = s.model.state();
     let rebuilt = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the edit")))?;
     let names = solidcraft_doc::naming::face_names(rebuilt);

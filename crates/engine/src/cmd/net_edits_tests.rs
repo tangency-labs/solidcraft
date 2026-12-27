@@ -1761,6 +1761,103 @@ fn a_saved_knot_keeps_its_direction_when_a_rebuild_before_it_trades_u_and_v() {
     }
 }
 
+/// A knot edit and its sheet are shown where they were when either goes into a component turned a
+/// quarter turn about Z without the other, or both do: the sheet's points in the world are the same,
+/// in the same order, also after a cold reopen. The net is the same both ways, so directions that
+/// turned with the knot edit while the sheet stayed, or stayed while the sheet turned, would read as
+/// a swap that can't be told, and the move would be refused.
+#[test]
+fn a_saved_knot_and_its_sheet_move_into_a_turned_component_apart_or_together() {
+    let world_net = |s: &Session| crate::kernel::nets::face_net(&s.world_state().unwrap().body("Skin").unwrap().body, 0, usize::MAX).unwrap().points;
+    for insert in [true, false] {
+        for moved in ["the edit", "the sheet", "both"] {
+            let what = format!("insert {insert}, {moved} moved");
+            let mut s = Session::default();
+            patch(&mut s);
+            run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+            let sheet: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+            let made = if insert {
+                run(&mut s, "surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0.25}))
+            } else {
+                let knots = json!([{"direction": "u", "value": 0.5}]);
+                run(&mut s, "surface.remove_knots", json!({"face": [0, 0, 0], "knots": knots, "tolerance": 1e-6}))
+            };
+            let edit = made["feature"].as_u64().unwrap();
+            let want = if insert { 30 } else { 20 };
+            let before = world_net(&s);
+            assert_eq!(before.len(), want, "{what}");
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+            let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+            let turn =
+                json!({"occurrence": placed, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+            run(&mut s, "occurrence.move", turn);
+            let features: Vec<u64> = match moved {
+                "the edit" => vec![edit],
+                "the sheet" => sheet,
+                _ => sheet.into_iter().chain([edit]).collect(),
+            };
+            run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&s, &cold] {
+                for r in &s.model.results {
+                    assert!(r.error.is_none(), "{what}: {:?}", r.error);
+                }
+                let after = world_net(s);
+                assert_eq!(after.len(), want, "{what}");
+                for (a, b) in after.iter().zip(&before) {
+                    assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "{what}: {a:?}, was {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A named Remove Knots on a face with no net, a box's flat top, is refused for that, in the words an
+/// Insert Knot there is, not for the net that was not saved with it.
+#[test]
+fn a_named_knot_on_a_flat_face_is_refused_for_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let at = [5, 5, 10];
+    let insert = knots_refused(&mut s, "surface.insert_knot", json!({"face": at, "direction": "u", "value": 0.5}));
+    let knots = json!([{"direction": "u", "value": 0.5}]);
+    let remove = knots_refused(&mut s, "surface.remove_knots", json!({"face": at, "knots": knots, "tolerance": 0.01}));
+    assert!(remove.contains("(not_spline)") && !remove.contains("not saved"), "{remove}");
+    assert_eq!(remove.replace("Remove Knots", "Insert Knot").replace("surface.remove_knots", "surface.insert_knot"), insert);
+}
+
+/// A session that keeps failed features (#34504) keeps a knot edit, or a Rebuild, that fails: its
+/// reply has the feature's id and why it failed, with no face or edge edited, and the sheet is as it
+/// was. Off, the same edit is refused in the same words.
+#[test]
+fn a_net_edit_kept_in_its_failed_state_says_why() {
+    let edits = [
+        ("surface.insert_knot", json!({"face": [0, 0, 0], "direction": "u", "value": 0}), "knot_outside"),
+        ("surface.remove_knots", json!({"face": [0, 0, 0], "knots": [{"direction": "u", "value": 0.3}], "tolerance": 0.01}), "not_a_knot"),
+        (
+            "surface.rebuild",
+            json!({"faces": [[0, 0, 0]], "degree": {"u": 1, "v": 1}, "spans": {"u": 1, "v": 1}, "tolerance": 1e-6}),
+            "past_tolerance",
+        ),
+    ];
+    for (command, params, code) in edits {
+        let mut s = Session::default();
+        patch(&mut s);
+        run(&mut s, "surface.rebuild", patch_spans([2, 2]));
+        let was = skin_net(&mut s);
+        let refused = knots_refused(&mut s, command, params.clone());
+        assert!(refused.contains(code), "{command}: {refused}");
+        s.set_keep_failed_features(true);
+        let reply = run(&mut s, command, params);
+        let id = reply["feature"].as_u64().unwrap();
+        let why = reply["error"].as_str().unwrap_or_else(|| panic!("{command}: {reply}"));
+        assert!(why.contains(code), "{command}: {reply}");
+        assert_eq!(s.model.result(id).unwrap().error.as_deref(), Some(why), "{command}");
+        assert_eq!((&reply["body"], &reply["faces"], &reply["edges"]), (&json!("Skin"), &json!([]), &json!([])), "{command}");
+        assert_eq!(skin_net(&mut s), was, "{command}");
+    }
+}
+
 fn convert(s: &mut Session, p: Value) -> Value {
     run(s, "surface.convert_to_nurbs", p)
 }
