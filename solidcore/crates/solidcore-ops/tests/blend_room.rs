@@ -6478,3 +6478,92 @@ fn an_upright_edge_s_chamfer_runs_up_a_round_rise_beside_the_corner() {
     let got = whole - volume(&b);
     assert!((got - want).abs() < 1e-5, "{got} vs {want}");
 }
+
+/// The corner face of the last test rising from the edge to a ridge across the corner, inside the
+/// chamfer: the ridge goes with the chamfer, and it is higher than the edge and than the chamfer's
+/// sides. With `t` as there, the top rises by `up` for each unit up to `t = m` and by `past` after.
+/// The edge upright, and the whole turned, where the way out along the edge is no axis.
+#[test]
+fn a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer() {
+    all_fixes();
+    let h = det::sqrt(0.5);
+    // across the corner at the z axis, 60 before it
+    let across = [[-60.0 * h, 60.0 * h, 0.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+    for (up, past, m) in [(0.4, -0.3, 2.0), (1.5, -1.5, 3.0)] {
+        let far = 80.0;
+        let roof = [
+            (-2.0, 30.0 - 2.0 * up / h),
+            (m * h, 30.0 + up * m),
+            (far * h, 30.0 + up * m + past * (far - m)),
+            (far * h, 200.0),
+            (-2.0, 200.0),
+        ];
+        let block = make_box([0.0; 3], [40.0, 40.0, 100.0]).unwrap();
+        let b = with_tool(
+            block,
+            prism_in(across, &roof, 0.0, 130.0),
+            BooleanOp::Subtract,
+        );
+        for axis in [[0.0, 0.0, 1.0], [0.48, 0.6, 0.64]] {
+            let what = format!("{up} up to {m}, the edge along {axis:?}");
+            let b = placed(b.copy().unwrap(), [0.0; 3], axis);
+            let whole = volume(&b);
+            let edge = edge_at(&b, axis.map(|a| 15.0 * a));
+            blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let want = 12.5 * 30.0 + up * 125.0 / 3.0
+                - (up - past) * (125.0 / 3.0 - m * 12.5 + m * m * m / 6.0);
+            let got = whole - volume(&b);
+            assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The chamfer of 5 on one of the two straight edges a leaning cut leaves on a cylinder
+/// (tangency-labs/solidcraft#42168). On the edge beside the cylinder's seam the retry with one
+/// offset traced a band whose side on the flat turns back to the foot below the top: the trim took
+/// off all of the body over it, 1366 of 1782 mm3, without a word. That band is refused; the same
+/// chamfer on the other edge builds.
+#[test]
+fn a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off() {
+    all_fixes();
+    let yz = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // the radius, the height, how far the flat leans in at the top, the chamfer, and what is left
+    // with either edge chamfered
+    for (r, height, lean, size, want) in [
+        (10.0, 14.0, 3.0, 5.0, 1_657.675_096),
+        (20.0, 30.0, 6.0, 10.0, 14_213.693_316),
+    ] {
+        // the flat from the axis at the foot, a height more at each end
+        let cut = [
+            (-lean, -height),
+            (2.0 * lean, 2.0 * height),
+            (-2.0 * r, 2.0 * height),
+            (-2.0 * r, -height),
+        ];
+        let part = with_tool(
+            seamed_cylinder(r, 0.0, 1.0, height, 0.6131),
+            prism_in(yz, &cut, -2.0 * r, 4.0 * r),
+            BooleanOp::Subtract,
+        );
+        let x = det::sqrt(r * r - lean * lean / 4.0);
+        for (x, by_seam) in [(x, true), (-x, false)] {
+            let what = format!("radius {r}, the edge at x = {x}");
+            let b = part.copy().unwrap();
+            let whole = volume(&b);
+            let edge = edge_at(&b, [x, lean / 2.0, height / 2.0]);
+            let made = blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            // refused, or built as on the other edge: never the piece under the band alone
+            let want = match made {
+                Ok(_) => want,
+                Err(Error::TooLarge { .. }) if by_seam => whole,
+                Err(e) if by_seam && format!("{e:?}").contains("beyond its sheet") => whole,
+                Err(e) => panic!("{what}: {e:?}"),
+            };
+            let got = volume(&b);
+            assert!((got / want - 1.0).abs() < 1e-7, "{what}: {got} vs {want}");
+        }
+    }
+}
