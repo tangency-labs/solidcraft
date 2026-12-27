@@ -39,7 +39,11 @@ mod order;
 // Pierce constraints read their curve again with the links.
 #[path = "project_pierce.rs"]
 mod pierce;
+
+#[path = "project_sampled.rs"]
+mod sampled;
 pub use pierce::pierced_curve;
+pub(crate) use sampled::mark as mark_sampled_sections;
 
 /// Apply the paste offset after resolving the support plane, so picks and evaluation
 /// use the same sketch coordinates even when the support moves.
@@ -459,8 +463,10 @@ enum CacheQuery {
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
+/// `Sampled`: the section of the body, or of one face, as [`sampled`] reads it.
 enum CacheQueryRef<'a> {
     Edge { at: [u64; 3] },
     Face { at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
@@ -473,6 +479,7 @@ enum CacheQueryRef<'a> {
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
     FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    Sampled { face: Option<usize>, by_name: bool },
 }
 
 impl CacheQuery {
@@ -496,6 +503,7 @@ impl CacheQuery {
                 Self::FaceOffset { at, edge, distance, tolerance },
                 CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
             ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
+            (Self::Sampled { face, by_name }, CacheQueryRef::Sampled { face: q_face, by_name: q_by_name }) => face == q_face && by_name == q_by_name,
             _ => false,
         }
     }
@@ -557,6 +565,11 @@ impl CacheQueryRef<'_> {
                 distance.hash(state);
                 tolerance.hash(state);
             }
+            Self::Sampled { face, by_name } => {
+                11u8.hash(state);
+                face.hash(state);
+                by_name.hash(state);
+            }
         }
     }
 
@@ -575,6 +588,7 @@ impl CacheQueryRef<'_> {
             Self::FaceOffset { at, edge, distance, tolerance } => {
                 CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
             }
+            Self::Sampled { face, by_name } => CacheQuery::Sampled { face: *face, by_name: *by_name },
         }
     }
 }
@@ -2226,7 +2240,7 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
 /// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:
 /// an arc, a control point spline, a fit spline (joined into one C1 cubic B-spline), a line,
 /// or a linked curve's own exact pieces. Empty for a point or a polyline-only wire.
-fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
+pub(crate) fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     use solidcraft_kernel::api::record::brep::Curve;
     if let Some(arc) = &wire.arc {
         let sweep = solidcraft_sketch::arc_sweep(arc);
@@ -2236,24 +2250,10 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     if let Some(c) = wire.control_curve() {
         return Ok(vec![c]);
     }
-    if wire.fit.len() >= 3 {
-        let spans = solidcraft_geom::catmull_rom::beziers(&wire.fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
-        if let Some(first) = spans.first() {
-            let mut points = Vec::with_capacity(spans.len() * 3 + 1);
-            let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
-            points.push([first[0].x, first[0].y, first[0].z]);
-            let mut u = 0.0;
-            knots.extend([u; 4]);
-            for (i, span) in spans.iter().enumerate() {
-                for p in &span[1..] {
-                    points.push([p.x, p.y, p.z]);
-                }
-                u += span[0].dist(span[3]).sqrt().max(1e-9);
-                let mult = if i + 1 == spans.len() { 4 } else { 3 };
-                knots.extend(std::iter::repeat_n(u, mult));
-            }
-            return Ok(vec![WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }]);
-        }
+    if wire.fit.len() >= 3
+        && let Some(spline) = through_points(&wire.fit)?
+    {
+        return Ok(vec![spline]);
     }
     if let [a, b] = wire.fit.as_slice()
         && a.dist(*b) > 1e-9
@@ -2261,6 +2261,28 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
         return Ok(vec![WireCurve { curve: Curve::Line { start: (*a).into(), end: (*b).into() }, interval: [0.0, 1.0] }]);
     }
     Ok(wire.exact.clone())
+}
+
+/// The centripetal Catmull–Rom spline through three or more points as one C1 cubic B-spline, a span
+/// between each two of them; `None` for fewer points.
+pub(crate) fn through_points(fit: &[Vec3]) -> Result<Option<WireCurve>> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let spans = solidcraft_geom::catmull_rom::beziers(fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
+    let Some(first) = spans.first() else { return Ok(None) };
+    let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+    let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+    points.push([first[0].x, first[0].y, first[0].z]);
+    let mut u = 0.0;
+    knots.extend([u; 4]);
+    for (i, span) in spans.iter().enumerate() {
+        for p in &span[1..] {
+            points.push([p.x, p.y, p.z]);
+        }
+        u += span[0].dist(span[3]).sqrt().max(1e-9);
+        let mult = if i + 1 == spans.len() { 4 } else { 3 };
+        knots.extend(std::iter::repeat_n(u, mult));
+    }
+    Ok(Some(WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }))
 }
 
 /// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the
@@ -4047,11 +4069,17 @@ pub fn omitted_edges(body: &crate::ModelBody, omit: &[String]) -> Result<std::co
     if omit.len() > solidcraft_sketch::MAX_LINK_OMIT {
         return Err(DocError::Invalid("too many deleted projection members".into()));
     }
-    let keys: Vec<String> = crate::naming::edge_name_index(body).names.iter().map(|n| omit_name(n)).collect();
+    let names = crate::naming::edge_name_index(body);
+    let families = |names: &[String]| -> Vec<String> { names.iter().map(|n| omit_name(n)).collect() };
+    let (keys, by_numbers) = (families(&names.names), families(&names.by_numbers));
     let mut skip = std::collections::BTreeSet::new();
     for name in omit {
         let key = omit_name(name);
-        let hits: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect();
+        let of = |keys: &[String]| -> Vec<usize> { keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect() };
+        let mut hits = of(&keys);
+        if hits.is_empty() {
+            hits = of(&by_numbers);
+        }
         if hits.is_empty() {
             return Err(DocError::Unknown(format!("deleted projected edge `{name}` no longer exists")));
         }
@@ -4313,6 +4341,7 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
+        let by_name = named_face.is_some();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
@@ -4384,6 +4413,16 @@ pub(crate) fn refresh_sketch_links_with(
         };
         match resolved {
             Ok(mut r) => {
+                // A section link made before sections were exact keeps its curves (#40999).
+                let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
+                if let Some(section) = section {
+                    r = section;
+                }
+                if reading != l.section
+                    && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                {
+                    link.section = reading;
+                }
                 if let Some(relative) = &relative {
                     map_wires(&mut r, relative);
                 }
@@ -6195,7 +6234,7 @@ fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result
 /// trims ([`exact_face_sections`]). `None` when it has none: a mesh body, or a face whose exact
 /// section the kernel cannot make or the sketch cannot hold, which [`section`] then cuts from the
 /// display mesh as before.
-fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+pub(crate) fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
     Ok(exact_face_sections(body, plane, &[face])?.pop().flatten())
 }
 
@@ -6203,7 +6242,7 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
 /// the plane holds a face's axis, else the kernel's section curves with the arcs of one circle
 /// joined. The body is sectioned once for all the faces that need the kernel's curves. A face
 /// whose exact section fails is `None`, never an error, so a link main drew is not refused.
-fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
+pub(crate) fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
     #[cfg(test)]
     if projection_cache_tests::FAIL_EXACT_SECTION.get() {
         return Ok(vec![None; faces.len()]);

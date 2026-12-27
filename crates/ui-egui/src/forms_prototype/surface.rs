@@ -195,19 +195,26 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             visible(app, proj, p).then(|| proj.to_screen(p).map(|screen| (i, p, screen))).flatten()
         })
         .collect();
+    // The cage check's marks, while it is on (`cage_check`): under the selection and hover.
+    let marks = cage_check::marks(app, ui.ctx());
     for (i, (edge, initial)) in form.surface.boundaries.iter().enumerate() {
         let curve = boundary_curve(app, i, initial);
         let selected = app.forms_prototype.elements.contains(&Element::Edge(*edge));
         let hovered = app.forms_prototype.hover == Some(Element::Edge(*edge));
-        if selected || hovered {
-            let exact = highlight_curve(app, *edge);
+        let marked = marks.and_then(|marks| marks.edge(*edge, &tokens));
+        if selected || hovered || marked.is_some() {
+            let exact = if selected || hovered { highlight_curve(app, *edge) } else { None };
             let curve = exact.as_ref().unwrap_or(curve);
+            let stroke = match marked {
+                Some(color) if !selected && !hovered => Stroke::new(2.0, color),
+                _ => Stroke::new(2.5, if selected { tokens.sel_edge } else { tokens.hover_edge }),
+            };
             for pair in curve.windows(2) {
                 if !visible(app, proj, (pair[0] + pair[1]) * 0.5) {
                     continue;
                 }
                 if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
-                    ui.painter().line_segment([a, b], Stroke::new(2.5, if selected { tokens.sel_edge } else { tokens.hover_edge }));
+                    ui.painter().line_segment([a, b], stroke);
                 }
             }
         }
@@ -217,8 +224,10 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         let hover = app.forms_prototype.hover == Some(Element::Vertex(i));
         // Frozen points always show, in the colour of locked sketch geometry.
         let frozen = form.frozen.contains(&i);
+        // A star point or T-point of the cage check shows too, with a ring of its colour.
+        let marked = marks.and_then(|marks| marks.point(i, &tokens));
         if !(form.pipe.is_some() && tool_panel::active(app))
-            && (selected || hover || frozen || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
+            && (selected || hover || frozen || marked.is_some() || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
         {
             let color = if selected {
                 tokens.sel_vertex
@@ -231,6 +240,9 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             let ring = if frozen && selected { Stroke::new(2.0, tokens.sketch_locked) } else { Stroke::new(1.0, tokens.viewport_top) };
             ui.painter().circle_filled(p, radius, color);
             ui.painter().circle_stroke(p, radius, ring);
+            if let Some(mark) = marked {
+                ui.painter().circle_stroke(p, radius + 3.0, Stroke::new(2.0, mark));
+            }
         }
     }
 }
