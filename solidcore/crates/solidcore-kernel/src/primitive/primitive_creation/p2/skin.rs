@@ -531,7 +531,7 @@ fn skin_with_scratch(
         starts,
         Some((on_a_line, &mut left_out)),
         side_faces,
-        trace.as_deref_mut(),
+        trace,
     )?;
 
     // A planar loft (all profiles coplanar) has no depth to cap. A nonplanar
