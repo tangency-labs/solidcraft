@@ -28,7 +28,7 @@
 //! interpolated weights are not all above 0 has no rational form and is refused.
 //!
 //! Between sections of very different size the spline can overshoot: the wall then runs through
-//! itself, as an open skin's does (tangency-labs/solidcraft#38194). [`ring_walls_are_wrong`] tells, and
+//! itself, as an open skin's does (tangency-labs/solidcraft#38194). [`ring_walls`] tells, and
 //! [`skinned_surface_closed_again`] makes the skin that takes its place, by the rule of
 //! [`crate::sweep::skin_through_stack`] carried round the ring: cubic Hermite pieces, the first
 //! section treated as every other. It is smooth to the first derivative across a section, not the
@@ -51,7 +51,7 @@ use crate::nurbs::crv_tool::p2::{share_full_breaks, KnotMap};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::srf_basic::Surface;
 #[cfg(doc)]
-use crate::sweep::ring_walls::ring_walls_are_wrong;
+use crate::sweep::ring_walls::ring_walls;
 use crate::sweep::skin_ends::{measured_params, prepared};
 use crate::sweep::skin_through_stack::{
     hermite_skin, inner_slopes, rows_of, shares_of, steps_between, MappedSkin, Row,

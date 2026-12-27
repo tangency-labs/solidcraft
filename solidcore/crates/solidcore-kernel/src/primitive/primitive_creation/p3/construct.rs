@@ -92,7 +92,7 @@ use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::ring_walls::ring_walls_are_wrong;
+use crate::sweep::ring_walls::{ring_walls, RingWalls};
 use crate::sweep::skin_closed::{
     skinned_surface_closed, skinned_surface_closed_again, CLOSED_SKIN_FEWEST_SECTIONS,
 };
@@ -101,8 +101,8 @@ use crate::sweep::skin_ends::{
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
-    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
-    Stack, WALLS_CROSS,
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls,
+    LoftWallsFound, MappedSkin, Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -897,6 +897,8 @@ impl SectionPlanes {
 enum ThroughStack {
     /// None is shown wrong, or, for an open skin, the sections are no stack of planes in order.
     AsTheyAre,
+    /// They are kept, though one could not be looked at closely enough ([`LoftWallsFound`]).
+    Unsure(LoftWallsFound),
     /// One is, and these are the skins to take for them.
     Again(Vec<MappedSkin>),
     /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
@@ -949,7 +951,7 @@ fn through_stack(
 }
 
 /// [`through_stack`] for a closed skin (#34056), whose sections need be no stack: where the skin
-/// as it is is shown to run through itself ([`ring_walls_are_wrong`]) it is made again
+/// as it is is shown to run through itself ([`ring_walls`]) it is made again
 /// ([`skinned_surface_closed_again`]), leaning at the sections as their neighbours have it or, where
 /// that is wrong too, square there. A try that cannot be made is no better than one that is wrong.
 fn round_ring(
@@ -960,16 +962,21 @@ fn round_ring(
     want_maps: bool,
     walls: LoftWalls,
 ) -> Result<ThroughStack> {
-    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+    // (one skin: sections with holes are refused)
+    let found = |skins: &[MappedSkin]| -> Result<RingWalls> {
         for (s, _) in skins {
-            if ring_walls_are_wrong(k, s, tolerance)? {
-                return Ok(true);
+            let found = ring_walls(k, s, tolerance)?;
+            if found != RingWalls::NotWrong {
+                return Ok(found);
             }
         }
-        Ok(false)
+        Ok(RingWalls::NotWrong)
     };
-    if !wrong(surfaces)? {
-        return Ok(ThroughStack::AsTheyAre);
+    match found(surfaces)? {
+        RingWalls::Wrong => {}
+        RingWalls::NotWrong => return Ok(ThroughStack::AsTheyAre),
+        RingWalls::Unconfirmed => return Ok(ThroughStack::Unsure(LoftWallsFound::Unconfirmed)),
+        RingWalls::Unchecked => return Ok(ThroughStack::Unsure(LoftWallsFound::Unchecked)),
     }
     if walls == LoftWalls::Refused {
         return Ok(ThroughStack::AllWrong);
@@ -979,7 +986,7 @@ fn round_ring(
             .iter()
             .map(|curves| skinned_surface_closed_again(curves, ease, want_maps))
             .collect::<Result<Vec<_>>>()
-            .and_then(|again| Ok((!wrong(&again)?).then_some(again)));
+            .and_then(|again| Ok((found(&again)? == RingWalls::NotWrong).then_some(again)));
         match made {
             Ok(Some(again)) => return Ok(ThroughStack::Again(again)),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1705,8 +1712,9 @@ impl PrimitiveCreation {
             match found {
                 Ok(ThroughStack::Again(again)) => {
                     surfaces = again;
-                    a.kernel(brep)?.note_loft_walls_remade();
+                    a.kernel(brep)?.note_loft_walls(LoftWallsFound::MadeAgain);
                 }
+                Ok(ThroughStack::Unsure(found)) => a.kernel(brep)?.note_loft_walls(found),
                 Ok(ThroughStack::AllWrong) => {
                     return Err(SolidError::invalid_input(OP, WALLS_CROSS));
                 }

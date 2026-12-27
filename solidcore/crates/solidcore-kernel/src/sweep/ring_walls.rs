@@ -9,6 +9,9 @@
 //! crossing are wound round `k`, `k + 1`, `k + 1` and `k + 2` times. So a wall crosses itself where
 //! two of its winding numbers differ by more than one, wherever they are found.
 //!
+//! A section drawn across itself (a limaçon's inner loop) is wound so by its own outline, and a wall
+//! through such sections is as they are: its numbers may differ by as much as theirs do.
+//!
 //! The wall is sampled, and cut by a plane between each two neighbouring rows of samples, square
 //! to the section there. Lines in that plane, through the section and on past it, meet all of the wall,
 //! and the winding number along each is the sum of the crossings so far. Three things show no
@@ -20,13 +23,14 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::srf_basic::Surface;
 use crate::sweep::skin_through_stack::{
     points_on, stations, Flat, Grid, COLUMNS, GRIDS, MARGIN, MOST_POINTS,
 };
 
-const OP: &str = "sweep::ring_walls::ring_walls_are_wrong";
+const OP: &str = "sweep::ring_walls::ring_walls";
 
-/// The most lines sent each way through a section.
+/// The lines sent each way through a section, at most, and about as many where it has few points.
 const LINES: usize = 32;
 /// The least two neighbouring levels of a section's points lie apart, over its size, for a line
 /// to be sent between them.
@@ -42,6 +46,20 @@ fn round<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> + Clone {
     items.iter().zip(items.iter().cycle().skip(1))
 }
 
+/// What is found of the wall of a closed skin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingWalls {
+    /// Not shown to run through itself. That proves nothing: the wall is sampled, and one through
+    /// open sections encloses nothing and is not looked at.
+    NotWrong,
+    /// Shown to run through itself or to lie on itself.
+    Wrong,
+    /// It seems to on the coarser grid, and the finer one would take more than [`MOST_POINTS`].
+    Unconfirmed,
+    /// The coarser grid would already take more than [`MOST_POINTS`].
+    Unchecked,
+}
+
 /// A closed wall sampled: rows along the sections, columns across them, each closed (its last point
 /// is followed by its first).
 struct Ring {
@@ -53,41 +71,31 @@ struct Ring {
 }
 
 impl Ring {
-    /// `None` for a wall that is not closed both ways (sections that are open), and for one of more
-    /// than [`MOST_POINTS`].
-    fn of(
-        k: &Kernel,
-        surface: &BSplineSurface,
-        grid: Grid,
-        tolerance: f64,
-    ) -> Result<Option<Self>> {
-        let Some(net) = surface.gw_nurb() else {
-            return Err(SolidError::invalid_input(OP, "a skin without its net"));
-        };
+    /// `None` where the grid takes more than [`MOST_POINTS`].
+    fn of(k: &Kernel, surface: &BSplineSurface, grid: Grid) -> Result<Option<Self>> {
+        let net = net_of(surface)?;
         let (across, along) = net.knot_vectors()?;
         let across_at = stations(across.knots(), net.p(), grid.rows.saturating_sub(1));
         let sides = stations(along.knots(), net.q(), 0).len().saturating_sub(1);
-        let side = COLUMNS
+        let wanted = COLUMNS
             .checked_div(sides)
             .map_or(1, |each| each.max(1))
             .saturating_mul(grid.columns_between.saturating_add(1));
+        // (a side of a polygon is straight between its corners: columns inside it only make the
+        // wall's twist finer, and are left out where they do not fit)
+        let side = if net.q() == 1 {
+            MOST_POINTS
+                .checked_div(sides.saturating_mul(across_at.len()))
+                .map_or(1, |most| most.min(wanted).max(1))
+        } else {
+            wanted
+        };
         let columns = sides.saturating_mul(side);
-        if columns < 3 || columns.saturating_mul(across_at.len()) > MOST_POINTS {
+        if columns.saturating_mul(across_at.len()) > MOST_POINTS {
             return Ok(None);
         }
         let along_at = stations(along.knots(), net.q(), side.saturating_sub(1));
         let mut rows = points_on(k, surface, across_at, along_at)?;
-        let meet = |a: Option<&Point3>, b: Option<&Point3>| {
-            a.zip(b).is_some_and(|(a, b)| a.distance(*b) <= tolerance)
-        };
-        let closes = rows.iter().all(|row| meet(row.first(), row.last()))
-            && rows
-                .first()
-                .zip(rows.last())
-                .is_some_and(|(a, b)| a.iter().zip(b).all(|(p, q)| meet(Some(p), Some(q))));
-        if !closes {
-            return Ok(None);
-        }
         // (the last row is the first, and each row's last point its first)
         rows.pop();
         for row in &mut rows {
@@ -98,6 +106,41 @@ impl Ring {
             step: grid.rows,
             side,
         }))
+    }
+
+    /// The most two winding numbers of one section's own outline differ by: 1 where no section
+    /// crosses itself. Every level between two of an outline's points is asked, so that no loop of
+    /// it is passed over.
+    fn own_windings(&self, k: &Kernel) -> Result<i32> {
+        let mut most = 1;
+        for (i, row) in self.rows.iter().enumerate() {
+            if i.checked_rem(self.step) != Some(0) {
+                continue;
+            }
+            let (middle, _) = middle_and_area(row);
+            // (not by its area, which a figure of eight has none of)
+            let farthest = |of: &dyn Fn(Vec3) -> Vec3| {
+                row.iter()
+                    .map(|p| of(*p - middle))
+                    .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+                    .unwrap_or(Vec3::ZERO)
+            };
+            let spoke = farthest(&|d| d);
+            let Some((_, normal)) = farthest(&|d| spoke.cross(d)).length_and_unit() else {
+                continue;
+            };
+            let plane = Plane::new(middle, normal)?;
+            let own: Vec<Flat> = row.iter().map(|p| plane.place(*p)).collect();
+            let pieces: Vec<Piece> = round(&own).map(|(p, q)| (*p, *q)).collect();
+            let (levels, size) = levels_of(own, usize::MAX);
+            let mut found = Windings::default();
+            for at in levels {
+                k.check_cancelled(OP)?;
+                found.add(&hits_along(&pieces, at), LEVELS_APART * size);
+            }
+            most = most.max(found.differ());
+        }
+        Ok(most)
     }
 
     /// How far the flat pieces between the samples can lie from the wall: the bow of each three
@@ -233,6 +276,32 @@ fn cut_triangle([a, b, c]: [Placed; 3]) -> Option<Piece> {
     down.zip(up)
 }
 
+/// The least and the most a wall or an outline winds round the points asked, 0 far away.
+#[derive(Debug, Clone, Copy, Default)]
+struct Windings {
+    least: i32,
+    most: i32,
+}
+
+impl Windings {
+    /// Takes in the numbers along a line that meets the wall at `hits`, where it stays longer than
+    /// `longer` between two of them.
+    fn add(&mut self, hits: &[(f64, i32)], longer: f64) {
+        let mut winds = 0;
+        for (p, q) in hits.iter().zip(hits.iter().skip(1)) {
+            winds += p.1;
+            if q.0 - p.0 > longer {
+                self.least = self.least.min(winds);
+                self.most = self.most.max(winds);
+            }
+        }
+    }
+
+    fn differ(self) -> i32 {
+        self.most - self.least
+    }
+}
+
 /// A plane with coordinates in it.
 struct Plane {
     origin: Point3,
@@ -277,41 +346,76 @@ fn middle_and_area(row: &[Point3]) -> (Point3, Vec3) {
     (middle, area)
 }
 
-/// Whether the wall `surface` of a closed skin (its sections U isoparameters) is shown to run
-/// through itself by more than [`MARGIN`] of a section's size, or to lie on itself within
-/// `tolerance` (the module's documentation). `false` proves nothing: the wall is sampled, one of
-/// more than [`MOST_POINTS`] is not looked at, and one through open sections encloses nothing.
+/// The control net of a skin just made.
+fn net_of(surface: &BSplineSurface) -> Result<&Surface> {
+    surface
+        .gw_nurb()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a skin without its net"))
+}
+
+/// Whether the sections of the closed skin `surface` are closed, their ends within `tolerance`. Asked
+/// at the sections alone, where the skin has their own points: between two of them the ends of
+/// one that closes just within the tolerance may come a little further apart.
+fn sections_close(k: &Kernel, surface: &BSplineSurface, tolerance: f64) -> Result<bool> {
+    let net = net_of(surface)?;
+    let (across, along) = net.knot_vectors()?;
+    let sections = stations(across.knots(), net.p(), 0);
+    let ends = stations(along.knots(), net.q(), 0);
+    let ends: Vec<f64> = ends
+        .first()
+        .into_iter()
+        .chain(ends.last())
+        .copied()
+        .collect();
+    Ok(points_on(k, surface, sections, ends)?
+        .iter()
+        .all(|row| matches!(row.as_slice(), [a, b] if a.distance(*b) <= tolerance)))
+}
+
+/// What the wall `surface` of a closed skin (its sections U isoparameters) is found to be: wrong
+/// where it runs through itself by more than [`MARGIN`] of a section's size, or lies on itself
+/// within `tolerance` (the module's documentation).
 ///
 /// # Errors
 ///
 /// A cancellation; those of evaluating the surface.
-pub(crate) fn ring_walls_are_wrong(
+pub(crate) fn ring_walls(
     k: &Kernel,
     surface: &BSplineSurface,
     tolerance: f64,
-) -> Result<bool> {
-    // The coarser grid finds, the finer one confirms, with its own error let off.
-    for (grid, confirms) in GRIDS.into_iter().zip([false, true]) {
-        let Some(ring) = Ring::of(k, surface, grid, tolerance)? else {
-            return Ok(false);
-        };
-        let slack = if confirms { ring.slack() } else { 0.0 };
-        if !is_wrong(k, &ring, tolerance, slack)? {
-            return Ok(false);
-        }
+) -> Result<RingWalls> {
+    if !sections_close(k, surface, tolerance)? {
+        return Ok(RingWalls::NotWrong);
     }
-    Ok(true)
+    // The coarser grid finds, the finer one confirms, with its own error let off.
+    let [coarse, fine] = GRIDS;
+    let Some(ring) = Ring::of(k, surface, coarse)? else {
+        return Ok(RingWalls::Unchecked);
+    };
+    if !is_wrong(k, &ring, tolerance, 0.0)? {
+        return Ok(RingWalls::NotWrong);
+    }
+    drop(ring);
+    let Some(ring) = Ring::of(k, surface, fine)? else {
+        return Ok(RingWalls::Unconfirmed);
+    };
+    Ok(if is_wrong(k, &ring, tolerance, ring.slack())? {
+        RingWalls::Wrong
+    } else {
+        RingWalls::NotWrong
+    })
 }
 
-/// [`ring_walls_are_wrong`] on one sampled wall, whose samples join up within `slack` of it.
+/// Whether one sampled wall, whose samples join up within `slack` of it, is wrong ([`ring_walls`]).
 fn is_wrong(k: &Kernel, ring: &Ring, tolerance: f64, slack: f64) -> Result<bool> {
     if ring.stands_on_a_point() {
         return Ok(true);
     }
     let boxes = ring.boxes();
     let shapes: Vec<(Point3, Vec3)> = ring.rows.iter().map(|r| middle_and_area(r)).collect();
-    // The least and the most the wall winds round any point asked.
-    let (mut least, mut most) = (0_i32, 0_i32);
+    let mut found = Windings::default();
+    // (what the sections' own outlines allow, asked once the wall is wound otherwise than most are)
+    let mut own_windings = None;
     for ((a, b), ((m, s), (n, t))) in round(&ring.rows).zip(round(&shapes)) {
         k.check_cancelled(OP)?;
         let along: f64 = a.iter().zip(b).map(|(p, q)| (*p - *m).dot(*q - *n)).sum();
@@ -334,19 +438,18 @@ fn is_wrong(k: &Kernel, ring: &Ring, tolerance: f64, slack: f64) -> Result<bool>
         let other_own = own.iter().map(|p| turned(*p)).collect();
         let other = pieces.iter().map(|(p, q)| (turned(*p), turned(*q)));
         for (own, pieces) in [(own, pieces.clone()), (other_own, other.collect())] {
-            let (levels, size) = levels_of(own);
+            let (levels, size) = levels_of(own, LINES);
             for at in levels {
                 let hits = hits_along(&pieces, at);
-                let mut winds = 0_i32;
-                for (p, q) in hits.iter().zip(hits.iter().skip(1)) {
-                    winds += p.1;
-                    if q.0 - p.0 > MARGIN * size + 2.0 * slack {
-                        least = least.min(winds);
-                        most = most.max(winds);
+                found.add(&hits, MARGIN * size + 2.0 * slack);
+                if found.differ() > 1 {
+                    let allowed = match own_windings {
+                        Some(allowed) => allowed,
+                        None => *own_windings.insert(ring.own_windings(k)?),
+                    };
+                    if found.differ() > allowed {
+                        return Ok(true);
                     }
-                }
-                if most - least > 1 {
-                    return Ok(true);
                 }
                 let lies = |hits: &[(f64, i32)]| {
                     hits.iter()
@@ -368,8 +471,9 @@ fn is_wrong(k: &Kernel, ring: &Ring, tolerance: f64, slack: f64) -> Result<bool>
 }
 
 /// The levels to send a line at through the points `own` of a section: one between each two
-/// neighbours of theirs, [`LINES`] at most; and the section's size.
-fn levels_of(own: Vec<Flat>) -> (Vec<f64>, f64) {
+/// neighbours of theirs, evenly picked down to about `lines`, or evenly added up to about [`LINES`];
+/// and the section's size.
+fn levels_of(own: Vec<Flat>, lines: usize) -> (Vec<f64>, f64) {
     let bounds = |values: &mut dyn Iterator<Item = f64>| {
         values.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
             (low.min(v), high.max(v))
@@ -380,18 +484,21 @@ fn levels_of(own: Vec<Flat>) -> (Vec<f64>, f64) {
     let size = det::hypot(right - left, high - low);
     let mut at: Vec<f64> = own.into_iter().map(|p| p.1).collect();
     at.sort_by(f64::total_cmp);
-    let between: Vec<f64> = at
+    let gaps: Vec<(f64, f64)> = at
         .iter()
         .zip(at.iter().skip(1))
         .filter(|(a, b)| *b - *a > LEVELS_APART * size)
-        .map(|(a, b)| (a + b) * 0.5)
+        .map(|(a, b)| (*a, *b))
         .collect();
-    let every = between.len().checked_div(LINES).unwrap_or(0) + 1;
-    let levels = between
+    let every = gaps.len().checked_div(lines).unwrap_or(0) + 1;
+    let each = LINES.checked_div(gaps.len()).unwrap_or(0).max(1);
+    let levels = gaps
         .into_iter()
         .enumerate()
         .filter(|(i, _)| i.checked_rem(every) == Some(0))
-        .map(|(_, at)| at)
+        .flat_map(|(_, (a, b))| {
+            (0..each).map(move |i| a + (b - a) * (i as f64 + 0.5) / each as f64)
+        })
         .collect();
     (levels, size)
 }
@@ -455,7 +562,11 @@ mod tests {
     /// Whether the closed skin through `sections` is wrong, then that made again leaning and square.
     fn wrong(sections: &[BSplineCurve]) -> [bool; 3] {
         let k = Kernel::new(&KernelOptions::default());
-        let asked = |s: &BSplineSurface| ring_walls_are_wrong(&k, s, 1e-6).unwrap();
+        let asked = |s: &BSplineSurface| match ring_walls(&k, s, 1e-6).unwrap() {
+            RingWalls::Wrong => true,
+            RingWalls::NotWrong => false,
+            unsure => panic!("{unsure:?}"),
+        };
         let again = |ease| {
             let made = skinned_surface_closed_again(sections, ease, false).unwrap();
             asked(&made.0)
@@ -526,6 +637,64 @@ mod tests {
         };
         let sections = [line(0.0, 0.0), line(5.0, 0.0), line(10.0, 0.0)];
         let (skin, _) = skinned_surface_closed(&sections, false).unwrap();
-        assert!(!ring_walls_are_wrong(&k, &skin, 1e-6).unwrap());
+        assert_eq!(ring_walls(&k, &skin, 1e-6).unwrap(), RingWalls::NotWrong);
+    }
+    /// The limaçon `r = 1 + 2 cos t` about 50 from the axis at quarter `k`, `size` times as large:
+    /// its inner loop is wound twice, `sides` corners round it all.
+    fn limacon(k: usize, size: f64, sides: usize) -> BSplineCurve {
+        let (c, s) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][k];
+        let corners: Vec<[f64; 3]> = (0..sides)
+            .map(|i| {
+                let t = std::f64::consts::TAU * (i as f64 + 0.5) / sides as f64;
+                let r = size * (1.0 + 2.0 * det::cos(t));
+                let out = 50.0 + r * det::cos(t);
+                [out * c, out * s, r * det::sin(t)]
+            })
+            .collect();
+        outline(&corners)
+    }
+
+    /// Sections drawn across themselves are wound twice by their own outline, however the wall runs
+    /// between them: that is not the wall's doing. The same ring with one section 40 times the
+    /// others is turned inside out between two of them, wound the other way too, and that is.
+    #[test]
+    fn a_ring_through_sections_that_cross_themselves_is_as_they_are() {
+        let even: Vec<_> = (0..4).map(|k| limacon(k, 5.0, 40)).collect();
+        assert_eq!(wrong(&even), [false; 3]);
+        let uneven: Vec<_> = [10.0, 0.25, 0.25, 0.25]
+            .into_iter()
+            .enumerate()
+            .map(|(k, size)| limacon(k, size, 40))
+            .collect();
+        assert_eq!(wrong(&uneven), [true, false, false]);
+    }
+
+    /// A polygon's wall is confirmed on its corners alone where more columns do not fit: eight
+    /// sections of 1000 corners take `8 · 96 · 1000` samples, not four times that. With 3000 corners
+    /// they no longer fit, and what the coarser grid shows is said to be unconfirmed.
+    #[test]
+    fn a_wall_too_large_to_confirm_is_not_called_sound() {
+        let k = Kernel::new(&KernelOptions::default());
+        let asked = |sides: usize| {
+            let sections: Vec<BSplineCurve> = (0..8)
+                .map(|i| {
+                    let turn = std::f64::consts::TAU * f64::from(i) / 8.0;
+                    let (c, s) = (det::cos(turn), det::sin(turn));
+                    let size = if i == 0 { 20.0 } else { 0.5 };
+                    let corners: Vec<[f64; 3]> = (0..sides)
+                        .map(|j| {
+                            let t = std::f64::consts::TAU * j as f64 / sides as f64;
+                            let out = 50.0 + size * det::cos(t);
+                            [out * c, out * s, size * det::sin(t)]
+                        })
+                        .collect();
+                    outline(&corners)
+                })
+                .collect();
+            let (skin, _) = skinned_surface_closed(&sections, false).unwrap();
+            ring_walls(&k, &skin, 1e-6).unwrap()
+        };
+        assert_eq!(asked(1000), RingWalls::Wrong);
+        assert_eq!(asked(3000), RingWalls::Unconfirmed);
     }
 }

@@ -1011,10 +1011,10 @@ pub struct Caches {
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
-    /// Not upstream (tangency-labs/solidcraft#38194): whether a loft's wall was made again because
-    /// it ran through itself ([`Kernel::with_loft_walls_noted`]). A [`Cell`] as
+    /// Not upstream (tangency-labs/solidcraft#38194): what was found of a loft's wall that runs
+    /// through itself, or may ([`Kernel::with_loft_walls_noted`]). A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
-    pub(crate) loft_walls_remade: Cell<bool>,
+    pub(crate) loft_walls_found: Cell<crate::sweep::skin_through_stack::LoftWallsFound>,
     /// Not upstream (tangency-labs/solidcraft#38194): what becomes of a loft whose wall runs
     /// through itself ([`Kernel::with_loft_walls_noted`]).
     pub(crate) loft_walls: Cell<crate::sweep::skin_through_stack::LoftWalls>,
@@ -1056,7 +1056,7 @@ impl Default for Caches {
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
-            loft_walls_remade: Cell::new(false),
+            loft_walls_found: Cell::default(),
             loft_walls: Cell::default(),
             trace_ends: TraceEnds::default(),
             closing_hairs: ClosingHairs::default(),
@@ -4246,24 +4246,23 @@ impl Kernel {
     }
 
     /// Runs `f`, with `walls` saying what becomes of a loft whose wall runs through itself, and
-    /// gives with its result whether it made a loft whose wall had to be made again
-    /// (tangency-labs/solidcraft#38194): where the body of such a loft then fails, its sections are
-    /// the reason.
+    /// gives with its result what was found of such a wall (tangency-labs/solidcraft#38194). Where the
+    /// body of a loft whose wall was made again then fails, its sections are the reason.
     pub fn with_loft_walls_noted<T>(
         &mut self,
         walls: crate::sweep::skin_through_stack::LoftWalls,
         f: impl FnOnce(&mut Kernel) -> T,
-    ) -> (T, bool) {
-        let held = self.caches.loft_walls_remade.replace(false);
+    ) -> (T, crate::sweep::skin_through_stack::LoftWallsFound) {
+        let held = self.caches.loft_walls_found.take();
         let before = self.caches.loft_walls.replace(walls);
         let out = f(self);
         self.caches.loft_walls.set(before);
-        (out, self.caches.loft_walls_remade.replace(held))
+        (out, self.caches.loft_walls_found.replace(held))
     }
 
-    /// Notes that a loft's wall was made again ([`Self::with_loft_walls_noted`]).
-    pub(crate) fn note_loft_walls_remade(&self) {
-        self.caches.loft_walls_remade.set(true);
+    /// Notes what was found of a loft's wall ([`Self::with_loft_walls_noted`]).
+    pub(crate) fn note_loft_walls(&self, found: crate::sweep::skin_through_stack::LoftWallsFound) {
+        self.caches.loft_walls_found.set(found);
     }
 
     /// Whether rounds are run on past an end where a curved side comes back

@@ -47,6 +47,22 @@ pub enum LoftWalls {
     AsTheyAre,
 }
 
+/// What was found of a loft's wall, and done with it, that whoever asked for the loft should know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoftWallsFound {
+    /// Nothing: the wall is as asked, not shown to run through itself.
+    #[default]
+    Nothing,
+    /// It ran through itself and was made again: tangent-continuous at the sections, not
+    /// curvature-continuous.
+    MadeAgain,
+    /// It seems to run through itself, but has too many points to look closely enough to be sure
+    /// (closed skins only). It is as asked.
+    Unconfirmed,
+    /// It has too many points to look at all (closed skins only). It is as asked.
+    Unchecked,
+}
+
 /// How finely a wall is sampled.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Grid {
@@ -73,8 +89,8 @@ pub(super) const GRIDS: [Grid; 2] = [
 pub(super) const COLUMNS: usize = 96;
 /// The heights contours are made at together.
 const HEIGHTS_AT_ONCE: usize = 64;
-/// The most points a wall is looked at on. A wall of more keeps the skin it has: 50 sections of
-/// 440 corners, or 8 of 3000, are within it.
+/// The most points a wall is looked at on. A wall of more keeps the skin it has: 50 polygons of
+/// 440 corners, or 8 of 3000, are within it, open. Closed there is one span more: 8 of 2700.
 pub(super) const MOST_POINTS: usize = 1 << 21;
 /// What a contour must be wrong by to count, over its own size: above what sampling can invent.
 pub(super) const MARGIN: f64 = 1e-3;
