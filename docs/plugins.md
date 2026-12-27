@@ -756,13 +756,15 @@ respect each panel's allowed zones and place each panel only once. Each workspac
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
 `browser`; one the layout the user came from does not have is left out, and entering never fails for it.
 
-While a plugin workspace is shown it holds exactly the panels it places; the plugin's other
-panels open again in the built-in workspaces. Entering a workspace seeds its declared panel
-placements once. User rearrangements are remembered per workspace, and leaving restores the
-previous workspace's layout. On restart, the host workspace opens first while plugins are
-discovered; returning to the plugin restores its saved arrangement. Updating a plugin with
-registered workspace panels requires restarting SolidCraft before re-entry. No design-format
-default changes. Missing, disabled or unsupported plugins leave Design and Render available.
+Entering a plugin workspace seeds only the panels its `panels` map places once; the plugin's other
+declared panels stay closed on entry, and other plugins' panels wait for built-in workspaces. While
+the plugin workspace is active, calling `show-panel(id, true)` on one of that plugin's own unplaced
+panels opens it in the workspace at its declared default dock zone, and `show-panel(id, false)`
+closes it. User rearrangements are remembered per workspace, and leaving restores the previous
+workspace's layout. On restart, the host workspace opens first while plugins are discovered;
+returning to the plugin restores its saved arrangement. Updating a plugin with registered workspace
+panels requires restarting SolidCraft before re-entry. No design-format default changes. Missing,
+disabled or unsupported plugins leave Design and Render available.
 
 `on_enter` and `on_exit` name optional `read` command entries. Their parameters contain
 `{"workspace":"cam"}` in this example, so the entry's `input_schema` must accept that object;
@@ -1662,6 +1664,22 @@ Panel clicks put the event in the host command envelope's `ui_event` field and p
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
 `{"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null}`.
+When an event carries a value (such as a form field's `change` event), `value` is encoded as a
+typed `UiValue`, not a plain JSON scalar:
+
+| `UiValue` variant | JSON shape in `ui_event.value` and `params.value` |
+| --- | --- |
+| absent (`None` option) | `null` |
+| `none` | `"none"` |
+| `flag` | `{"flag": true}` |
+| `integer` | `{"integer": 42}` |
+| `number` | `{"number": 6.0}` |
+| `text` | `{"text": "6"}` |
+| `geometry-ref` | `{"geometry-ref": "Face1"}` |
+
+For example, changing a numeric form field `diameter` in a form bound to `/filter` on panel
+`tools` sends
+`{"panel":"tools","event":"change","path":"/filter/diameter","row":null,"value":{"number":6.0}}`.
 An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an envelope containing
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
@@ -1707,14 +1725,19 @@ workspaces' placements and does not cancel a command already running.
 A panel with nothing to show until one of the plugin's commands runs can declare
 `"initially_visible": false`. It then stays out of the dock until the plugin calls
 `show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
-keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+keeps it closed until then. A panel that belongs to the active workspace's plugin, even if the
+workspace does not list it in `panels`, also stays closed on entry and opens at its declared
+default dock zone when the plugin calls `show-panel(id, true)`. Without the key a panel is docked
+as soon as the plugin loads in built-in workspaces.
 
 A panel with little content, such as a button row over a short table, can declare the height it
 opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
 the bottom or in a side column. A height below one control row opens at one control row, and a
 height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
-Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
-Changing the height keeps the panel's remembered placement.
+Once the user resizes the panel, their height wins. If a saved height came from an earlier
+plugin default rather than a user resize, a changed manifest default replaces it. Existing
+saved layouts without this distinction keep their saved height until reset. Without the key
+a panel opens 320 points tall. Changing the height keeps the panel's remembered placement.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
@@ -1973,7 +1996,9 @@ plugin and importer.
   case uses its own temporary user-settings folder, removed after the run. Cases never read or
   write the native settings folder or the folder named by `SOLIDCRAFT_SETTINGS_DIR`. A
   folder's cases are in its `tests/` folder; a `.zip`'s are the `tests/` folder it holds, so a
-  `.zip` made without one has none. A case names the entry, its parameters or file, the grants
+  `.zip` made without one has none. A case names the entry, its parameters or file, an optional
+  panel `ui_event` (when `params` is omitted, `plugin test` passes `ui_event` as both `ui_event`
+  and `params`, matching how the desktop app delivers panel actions and `UiValue` values), the grants
   (default: everything the manifest asks for, stored in the scratch folder's grant store as an
   install stores them, see [Headless use](#headless-use)), and what to expect: an error kind,
   values in the reply, values `inspect.measure` gives, files written. An entry with no case runs

@@ -15,6 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
+use solidcore_ops::prism::plane_section_regions_within;
 use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
@@ -3855,6 +3856,49 @@ fn a_section_of_a_drilled_block_is_measured_exactly() {
     assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
     assert!(matches!(
         section_measure(&body, &at(10.0), 0.0),
+        Err(Error::Argument)
+    ));
+}
+
+/// #6620: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20) by y = 20,
+/// through the hole's axis, is two regions of 22 x 25 = 550. Kept to x <= 10 it is one of 10 x 25 =
+/// 250, to z <= 12 as well 10 x 12 = 120; kept to z <= 12 alone two of 22 x 12 = 264. A half-space
+/// whose plane is the section's keeps it whole, one that hides the plane, y <= 15, nothing.
+#[test]
+fn a_section_is_kept_to_half_spaces() {
+    /// A point of its plane and the plane's normal.
+    type HalfSpace = (Vec3, Vec3);
+    all_fixes();
+    let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let drill = make_cylinder([30.0, 20.0, -5.0], 8.0, 40.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 20.0, 0.0),
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    let x10 = (Vec3::new(10.0, 0.0, 0.0), Vec3::X);
+    let z12 = (Vec3::new(0.0, 0.0, 12.0), Vec3::Z);
+    let y = |y: f64| (Vec3::new(0.0, y, 0.0), Vec3::Y);
+    let cases: [(&[HalfSpace], &[f64]); 6] = [
+        (&[], &[550.0, 550.0]),
+        (&[y(20.0)], &[550.0, 550.0]),
+        (&[y(15.0)], &[]),
+        (&[x10], &[250.0]),
+        (&[x10, z12], &[120.0]),
+        (&[z12], &[264.0, 264.0]),
+    ];
+    for (half_spaces, areas) in cases {
+        let cut = plane_section_regions_within(&body, &plane, half_spaces, 1e-6).unwrap();
+        assert_eq!(cut.len(), areas.len(), "{half_spaces:?}");
+        for (region, expected) in cut.iter().zip(areas) {
+            assert!((area(region) - expected).abs() < 1e-9, "{half_spaces:?}");
+        }
+    }
+    assert!(matches!(
+        plane_section_regions_within(&body, &plane, &[(Vec3::X, Vec3::ZERO)], 1e-6),
         Err(Error::Argument)
     ));
 }
