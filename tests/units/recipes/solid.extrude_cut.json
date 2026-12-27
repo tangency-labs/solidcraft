@@ -21,9 +21,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048767999.234,
-        "text": 1048767999.234,
-        "unit": 1048767999.234
+        "number": 16382967.234,
+        "text": 16382967.234,
+        "unit": 16382967.234
       },
       "text": "design"
     },
@@ -33,13 +33,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -91,9 +91,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048751612.17,
-        "text": 1048751612.17,
-        "unit": 1048751612.17
+        "number": 16366580.17,
+        "text": 16366580.17,
+        "unit": 16366580.17
       },
       "text": "design"
     },
@@ -103,13 +103,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -165,7 +165,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048509902.976,
+        "number": 16124870.976,
         "text": "refused",
         "unit": "refused"
       },
@@ -179,13 +179,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -234,7 +234,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048509902.976,
+        "number": 16124870.976,
         "text": "refused",
         "unit": "refused"
       },
@@ -248,13 +248,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -301,7 +301,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048755708.936,
+        "number": 16370676.936,
         "text": "refused",
         "unit": "refused"
       },
@@ -315,13 +315,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -400,9 +400,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 550589124.626,
-        "text": 550589124.626,
-        "unit": 550593060.102
+        "number": 9816012.626,
+        "text": 9816012.626,
+        "unit": 9819948.102
       },
       "text": "mm"
     },
@@ -412,13 +412,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -483,9 +483,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 550580931.094,
-        "text": 550580931.094,
-        "unit": 550584866.57
+        "number": 9807819.094,
+        "text": 9807819.094,
+        "unit": 9811754.57
       },
       "text": "mm"
     },
@@ -495,13 +495,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -566,9 +566,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 550580931.094,
-        "text": 550580931.094,
-        "unit": 550584866.57
+        "number": 9807819.094,
+        "text": 9807819.094,
+        "unit": 9811754.57
       },
       "text": "mm"
     },
@@ -578,13 +578,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -649,9 +649,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 550589124.626,
-        "text": 550589124.626,
-        "unit": 550593060.102
+        "number": 9816012.626,
+        "text": 9816012.626,
+        "unit": 9819948.102
       },
       "text": "mm"
     },
@@ -661,13 +661,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -732,9 +732,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 550589124.626,
-        "text": 550589124.626,
-        "unit": 550593060.102
+        "number": 9816012.626,
+        "text": 9816012.626,
+        "unit": 9819948.102
       },
       "text": "mm"
     },
@@ -744,13 +744,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -809,7 +809,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048739321.872,
+        "number": 16354289.872,
         "text": "refused",
         "unit": "refused"
       },
@@ -823,13 +823,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -881,9 +881,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 550593060.102,
-        "text": 550593060.102,
-        "unit": 550593060.102
+        "number": 9819948.102,
+        "text": 9819948.102,
+        "unit": 9819948.102
       },
       "text": "design"
     },
@@ -893,13 +893,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "21 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "6 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -952,9 +952,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048767999.234,
-        "text": 1048767999.234,
-        "unit": 1048767999.234
+        "number": 16382967.234,
+        "text": 16382967.234,
+        "unit": 16382967.234
       },
       "text": "design"
     },
@@ -964,13 +964,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1027,9 +1027,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048766360.5276,
-        "text": 1048766360.5276,
-        "unit": 1048766360.5276
+        "number": 16381328.5276,
+        "text": 16381328.5276,
+        "unit": 16381328.5276
       },
       "text": "design"
     },
@@ -1039,13 +1039,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1102,7 +1102,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048739321.872,
+        "number": 16354289.872,
         "text": "refused",
         "unit": "refused"
       },
@@ -1116,13 +1116,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1214,9 +1214,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 1048771934.71,
-        "text": 1048771934.71,
-        "unit": 1048767999.234
+        "number": 16386902.71,
+        "text": 16386902.71,
+        "unit": 16382967.234
       },
       "text": "mm"
     },
@@ -1226,13 +1226,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1296,9 +1296,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 1048747354.114,
-        "text": 1048747354.114,
-        "unit": 1048743418.638
+        "number": 16362322.114,
+        "text": 16362322.114,
+        "unit": 16358386.638
       },
       "text": "mm"
     },
@@ -1308,13 +1308,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1378,9 +1378,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 1048747354.114,
-        "text": 1048747354.114,
-        "unit": 1048743418.638
+        "number": 16362322.114,
+        "text": 16362322.114,
+        "unit": 16358386.638
       },
       "text": "mm"
     },
@@ -1390,13 +1390,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1460,9 +1460,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 1048771934.71,
-        "text": 1048771934.71,
-        "unit": 1048767999.234
+        "number": 16386902.71,
+        "text": 16386902.71,
+        "unit": 16382967.234
       },
       "text": "mm"
     },
@@ -1472,13 +1472,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1542,9 +1542,9 @@
     "recorded": {
       "number": "mm",
       "reads": {
-        "number": 1048771934.71,
-        "text": 1048771934.71,
-        "unit": 1048767999.234
+        "number": 16386902.71,
+        "text": 16386902.71,
+        "unit": 16382967.234
       },
       "text": "mm"
     },
@@ -1554,13 +1554,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1617,7 +1617,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 1048722934.808,
+        "number": 16337902.808,
         "text": "refused",
         "unit": "refused"
       },
@@ -1631,13 +1631,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1721,9 +1721,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048735225.106,
-        "text": 1048735225.106,
-        "unit": 1048735225.106
+        "number": 16350193.106,
+        "text": 16350193.106,
+        "unit": 16350193.106
       },
       "text": "design"
     },
@@ -1733,13 +1733,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {
@@ -1824,9 +1824,9 @@
     "recorded": {
       "number": "design",
       "reads": {
-        "number": 1048718838.042,
-        "text": 1048718838.042,
-        "unit": 1048718838.042
+        "number": 16333806.042,
+        "text": 16333806.042,
+        "unit": 16333806.042
       },
       "text": "design"
     },
@@ -1836,13 +1836,13 @@
         "params": {
           "body_name": "Stock",
           "corner": [
-            "-20 in",
-            "-20 in",
-            "-20 in"
+            "-5 in",
+            "-5 in",
+            "-5 in"
           ],
-          "height": "40 in",
-          "length": "40 in",
-          "width": "40 in"
+          "height": "10 in",
+          "length": "10 in",
+          "width": "10 in"
         }
       },
       {

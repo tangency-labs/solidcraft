@@ -831,3 +831,43 @@ fn extrude_cut_refuses_another_operation_and_leaves_the_design_alone() {
     run(&mut s, "solid.extrude_cut", json!({"distance": 3, "operation": "Cut"}));
     assert!(close(volume(&s, "Block"), 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 3.0));
 }
+
+/// Refused for its operation, an Extrude Cut has begun no edit: the sketch that is being drawn stays
+/// open, and can be cut with afterwards.
+#[test]
+fn an_extrude_cut_refused_for_its_operation_leaves_the_sketch_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [25, 15]}));
+    let open = s.active_sketch;
+    assert!(open.is_some());
+    assert!(s.execute("solid.extrude_cut", &json!({"distance": 3, "operation": "join"})).is_err());
+    assert_eq!(s.active_sketch, open);
+    run(&mut s, "solid.extrude_cut", json!({"distance": 3}));
+    assert!(close(volume(&s, "Block"), 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 3.0), "{}", volume(&s, "Block"));
+}
+
+/// Redefined by Extrude Cut's name, an Extrude keeps what it keeps by its own: a symmetric distance
+/// stored as the distance on each side (as older designs have it) stays that. 2 mm on each side of
+/// z = 5 leave a slot 4 mm high.
+#[test]
+fn an_extrude_redefined_as_an_extrude_cut_keeps_its_distance_per_side() {
+    let redefined = |command: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [25, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"distance": 1, "direction": "symmetric", "convention": "legacy_per_side", "operation": "cut", "name": "Slot"});
+        run(&mut s, "solid.extrude", cut);
+        let params = json!({"distance": 2, "direction": "symmetric", "operation": "cut"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Slot", "command": command, "params": params}));
+        assert_eq!(errors(&s), Vec::<String>::new(), "{command}");
+        volume(&s, "Block")
+    };
+    for command in ["solid.extrude", "solid.extrude_cut"] {
+        let left = redefined(command);
+        assert!(close(left, 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 4.0), "{command}: {left}");
+    }
+}

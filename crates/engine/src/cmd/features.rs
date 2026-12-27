@@ -571,7 +571,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
     // Extrude with its operation set to Cut, so that a cut has a button, a key and a search entry of
     // its own (#9507, #10714). Its window is Extrude's, which runs `solid.extrude`.
-    CommandSpec::new("solid.extrude_cut", "Extrude Cut", crate::checked!("solid.extrude_cut", extrude_cut)).begins_edit()
+    CommandSpec::new("solid.extrude_cut", "Extrude Cut", crate::checked!("solid.extrude_cut", extrude_cut))
+        .begins_edit_when(extrude_cut_begins_edit)
         .at("SOLID", "CREATE")
         .icon("extrude_cut")
         .contract(&EXTRUDE_CONTRACT)
@@ -2217,15 +2218,29 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
 /// Extrude Cut (#9507): [`extrude`] with its operation set to Cut. An operation given anyway must
 /// be `cut`: another one is refused, never quietly replaced.
 fn extrude_cut(s: &mut Session, p: &Value) -> Result<Value> {
+    extrude(s, &extrude_cut_params(p)?)
+}
+
+/// The operation given to an Extrude Cut that isn't a cut.
+fn other_than_cut(p: &Value) -> Option<&Value> {
+    p.get("operation").filter(|v| !v.is_null() && !v.as_str().is_some_and(|op| op.eq_ignore_ascii_case("cut")))
+}
+
+/// Whether an Extrude Cut begins an edit: one refused for its operation leaves a sketch that is
+/// being drawn open, as an unknown command does.
+fn extrude_cut_begins_edit(p: &Value) -> bool {
+    other_than_cut(p).is_none()
+}
+
+/// What `solid.extrude` is asked for by an Extrude Cut's `p`.
+pub(crate) fn extrude_cut_params(p: &Value) -> Result<Value> {
     let cmd = "solid.extrude_cut";
     let mut params = p.as_object().cloned().unwrap_or_default();
-    if let Some(given) = params.get("operation").filter(|v| !v.is_null())
-        && !given.as_str().is_some_and(|op| op.eq_ignore_ascii_case("cut"))
-    {
+    if let Some(given) = other_than_cut(p) {
         return Err(bad(cmd, format!("the operation is always cut, not {given}: use solid.extrude for the others")));
     }
     params.insert("operation".into(), serde_json::json!("cut"));
-    extrude(s, &Value::Object(params))
+    Ok(Value::Object(params))
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {

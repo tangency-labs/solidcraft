@@ -5965,6 +5965,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+    // An Extrude Cut is an Extrude: what this keeps of the old one is asked for by that name.
+    let (cid, spec) = if cid == "solid.extrude_cut" {
+        params = super::features::extrude_cut_params(&params)?;
+        ("solid.extrude", super::find_command("solid.extrude").ok_or_else(|| bad(cmd, "no command `solid.extrude`"))?)
+    } else {
+        (cid, spec)
+    };
     let kept_vectors = params.as_object_mut().and_then(|o| o.remove(crate::frames::KEPT_VECTORS));
     rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;

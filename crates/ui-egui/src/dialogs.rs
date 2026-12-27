@@ -10621,8 +10621,9 @@ fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
 /// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
 /// `last_used`; none where its extent isn't a plain distance (Through All, To Object).
 pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<String> {
-    let Kind::Extrude { distance, all, .. } = &d.kind else { return None };
-    if d.editing.is_some() || *all || to_object_on(&d.inputs) {
+    let Kind::Extrude { distance, all, smart, .. } = &d.kind else { return None };
+    // an Extrude Cut's distance is its own ([`remember`])
+    if d.editing.is_some() || *all || smart.extrude_cut || to_object_on(&d.inputs) {
         return None;
     }
     usable_extrude_distance(app, distance).map(|v| format!("{v} mm"))

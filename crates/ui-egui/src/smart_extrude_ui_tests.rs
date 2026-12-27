@@ -533,3 +533,20 @@ fn extrude_cut_stays_a_cut_with_start_in_new_body() {
     h.frames(3);
     assert_eq!(state(&h), (1, CUT, false));
 }
+
+/// A distance typed for an Extrude Cut is not the one the next Extrude opens with (Last Used).
+#[test]
+fn extrude_cut_leaves_the_last_extrude_distance_alone() {
+    let mut h = box_with_top_extrude(false);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.preferences.extrude_last_distance = "7 mm".into();
+    h.step(&json!({"start":"solid.extrude_cut"})).unwrap();
+    h.frames(3);
+    let Some(Dialog { kind: Kind::Extrude { distance, all, .. }, .. }) = &mut h.app.dialog else { panic!("Extrude Cut is open") };
+    *all = false;
+    *distance = "3".into();
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!((volume(&h) - 3700.0).abs() < 1e-6, "a 10 x 10 pocket, 3 mm deep: {}", volume(&h));
+    assert_eq!(h.app.preferences.extrude_last_distance, "7 mm");
+}
