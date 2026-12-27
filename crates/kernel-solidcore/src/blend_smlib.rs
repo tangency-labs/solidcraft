@@ -256,7 +256,7 @@ mod imp {
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
     use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
-    use crate::surfaces::joined_sheets::{apart, rejoined};
+    use crate::surfaces::joined_sheets::{Aside, apart, rejoined};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -783,7 +783,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let sizes = vec![radius; picked.points.len()];
         let distances = [radius * 1e-3];
-        let Operand { form: sb, order, .. } = operand(body)?;
+        let Operand { form: sb, order, .. } = operand(body, &picked.edges)?;
         let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
         let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
         let made = match edge_ids {
@@ -963,7 +963,7 @@ mod imp {
         let picked = resolve(body, edges)?;
         let tol = pick_tolerance(body);
         guard("hold line", || {
-            let Operand { form: sb, order, .. } = operand(body)?;
+            let Operand { form: sb, order, .. } = operand(body, &picked.edges)?;
             let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
             let (at, on) = ([start.x, start.y, start.z], [on.x, on.y, on.z]);
             let line: Vec<[f64; 3]> = hold.iter().map(|p| [p.x, p.y, p.z]).collect();
@@ -1044,18 +1044,20 @@ mod imp {
         order: Option<solidcraft_smlib::history::Order>,
         /// Whether `form` is the body's own form, not one of a copy.
         own: bool,
+        /// The body's sheets that are not in `form`.
+        aside: Option<Aside>,
     }
 
-    /// `body` for a blend, which takes sheets that edges join: a sheet that a corner alone holds
-    /// to another (three sheets meeting at a line) is on corners of its own in it, and any other
-    /// body is as it is.
-    fn operand(body: &Body) -> Result<Operand> {
-        let Some(apart) = apart(body)? else {
+    /// `body` for a blend of its edges `edges`, which takes sheets that edges join: of sheets that a
+    /// corner alone holds to each other (three sheets meeting at a line), it has those with an edge
+    /// to blend, each on corners of its own, and the others are set aside. Any other body is as it is.
+    fn operand(body: &Body, edges: &[usize]) -> Result<Operand> {
+        let Some((apart, aside)) = apart(body, edges)? else {
             let (form, order) = smlib_operand_ordered(body)?;
-            return Ok(Operand { form, order, own: true });
+            return Ok(Operand { form, order, own: true, aside: None });
         };
         let (form, order) = smlib_operand_ordered(&apart.body)?;
-        Ok(Operand { form, order: order.map(|order| apart.order_before(order)), own: false })
+        Ok(Operand { form, order: order.map(|order| apart.order_before(order)), own: false, aside })
     }
 
     /// [`run`] for an `op` that also gives something of its own, with where SMLib's faces and
@@ -1070,9 +1072,9 @@ mod imp {
         guard(what, || {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
-            let Operand { form: sb, order, own: own_form } = match shaft {
-                Some((shaft, order)) => Operand { form: std::sync::Arc::new(shaft), order, own: false },
-                None => operand(body)?,
+            let Operand { form: sb, order, own: own_form, aside } = match shaft {
+                Some((shaft, order)) => Operand { form: std::sync::Arc::new(shaft), order, own: false, aside: None },
+                None => operand(body, edges)?,
             };
             let corners = match input {
                 BlendInput::Corners(corners) => corners,
@@ -1214,7 +1216,11 @@ mod imp {
             let (mut out, mut result_order) = body_from_smlib_ordered(&r)?;
             let mut history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
-                    Ok(mut h) => {
+                    Ok(h) => {
+                        let mut h = match &aside {
+                            Some(aside) => aside.after(&out, h, body)?,
+                            None => h,
+                        };
                         let operand = History::identity(body).edges;
                         let taken_up = taken_up(body, edges, &h);
                         solidcraft_smlib::history::blends(&mut h, &operand, edges, &taken_up);
@@ -1227,13 +1233,18 @@ mod imp {
                 },
                 _ => None,
             };
-            // The sheets given corners of their own ([`operand`]) share again those left in place.
-            if let Some(h) = history {
-                let (joined, h, rebuilt) = rejoined(out, h, &[body])?;
-                (out, history) = (joined, Some(h));
-                if let Some(rebuilt) = rebuilt {
-                    result_order = result_order.map(|order| rebuilt.order_after(order));
-                }
+            // The sheets set aside ([`operand`]) come back, and those that shared corners share again
+            // the ones left in place.
+            let mut rebuilt = None;
+            if let Some(aside) = &aside {
+                let (joined, h) = aside.put_back(&out, history, body)?;
+                (out, history, rebuilt) = (joined.body.clone(), h, Some(joined));
+            } else if let Some(h) = history {
+                let (joined, h, shared) = rejoined(out, h, &[body])?;
+                (out, history, rebuilt) = (joined, Some(h), shared);
+            }
+            if let Some(rebuilt) = rebuilt {
+                result_order = result_order.map(|order| rebuilt.order_after(order));
             }
             let out = out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body);
             // Checked here when the evaluation's validation mode checks each step
@@ -1244,7 +1255,9 @@ mod imp {
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
                 // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
-                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&sb), &detail)];
+                // (with sheets set aside, the whole body: the result has them too)
+                let whole = if aside.is_some() { smlib_operand_ordered(body)?.0 } else { sb.clone() };
+                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&whole), &detail)];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     let detail = crate::validation::with_loose_edge_note(detail, std::iter::once((body.record(), body.face_sources())));
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));

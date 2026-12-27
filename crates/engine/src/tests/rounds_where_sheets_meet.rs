@@ -111,6 +111,48 @@ fn a_body_of_three_sheets_on_a_line_is_rounded_with_another_sheet() {
     }
 }
 
+/// A tube of radius 10 with a wall 30 long that starts on its seam, stitched and cut to 15 high, and
+/// a plate that stands across the wall 25 from the axis. A Surface Fillet or Chamfer of 2 between wall
+/// and plate, the wall or the plate given first, keeps the wall to the plate (15 long) and 5 of the
+/// plate, less 2 of each at the blend, and the tube beside it as it is: 2 pi 10 · 15 of the tube,
+/// (15 + 5 - 4) · 15 and a quarter round of 2 pi 2 · 15 or a chamfer 2 √2 · 15. The wall still starts
+/// on the tube's two vertices, with four at the blend and two at the plate's end: one shell, 8.
+#[test]
+fn a_blend_beside_a_tube_builds_whichever_sheet_is_given_first() {
+    let pi = std::f64::consts::PI;
+    for (id, size, wide) in
+        [("surface.fillet", json!({"radius": 2}), pi), ("surface.chamfer", json!({"distance": 2}), 2.0 * std::f64::consts::SQRT_2)]
+    {
+        for plate_first in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Ring", "distance": 20, "body_name": "Tube"}));
+            for (name, origin, x_dir, corners) in [
+                ("Wall", [10, 0, 0], [1, 0, 0], [[0, 0], [30, 0], [30, 20], [0, 20]]),
+                ("Plate", [25, -5, 0], [0, 1, 0], [[0, 5], [10, 5], [10, 20], [0, 20]]),
+            ] {
+                let sketch = format!("Of{name}");
+                let y_dir = [0, 0, 1];
+                run(&mut s, "sketch.create", json!({"name": sketch, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+                run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+            }
+            run(&mut s, "surface.stitch", json!({"bodies": ["Tube", "Wall"]}));
+            let at_5 = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            run(&mut s, "surface.trim", json!({"body": "Tube", "plane": at_5, "keep": [-10, 0, 12]}));
+            let (wall, plate) = (json!({"body": "Tube", "point": [20, 0, 12]}), json!({"body": "Plate", "point": [25, 4, 12]}));
+            let (first, a, b) = if plate_first { ("Plate", plate, wall) } else { ("Tube", wall, plate) };
+            let mut params = json!({"a": a, "b": b, "trim": "both"});
+            params.as_object_mut().unwrap().extend(size.as_object().unwrap().clone());
+            run(&mut s, id, params);
+            holds(&mut s, first, (1, 4, 8), 15.0 * (20.0 * pi + 16.0 + wide), &format!("{id}, the plate first: {plate_first}"));
+        }
+    }
+}
+
 /// The design of `rounds-where-sheets-meet-0.73.0.sc`: [`longer`]'s walls rounded by 2 on their
 /// line, the same chamfered by 2, and [`STAR_AND_ONE`]'s walls turned over and rounded by 2 where the
 /// fourth one starts.

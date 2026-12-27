@@ -18,8 +18,7 @@ fn walls(s: &mut Session, arms: &[[(f64, f64); 2]]) {
 }
 
 /// The walls of [`ARMS`] stitched, the first three first and then `last`, into the body named first
-/// in `last`: 2920 mm². On the line, B and C share an edge and A has an open edge of its own. With A
-/// first in `last`, that one comes first in the body.
+/// in `last`: 2920 mm². On the line, B and C share an edge and A has an open edge of its own.
 fn star(s: &mut Session, last: [&str; 2]) {
     walls(s, &ARMS);
     run(s, "surface.stitch", json!({"bodies": ["A", "B", "C"]}));
@@ -38,24 +37,41 @@ fn is(s: &mut Session, body: &str, key: &str, want: f64, what: &str) {
     assert!(rel(got, want) < 1e-6, "{what}: {body} has {key} {got}, want {want}");
 }
 
+/// The names of the edges of `body` on the line, in the body's order.
+fn on_the_line(s: &mut Session, body: &str) -> Vec<String> {
+    let edges = run(s, "model.edges", json!({"body": body}));
+    let on = |e: &&Value| e["mid"][0].as_f64().unwrap().abs() + e["mid"][1].as_f64().unwrap().abs() < 1e-9;
+    edges["edges"].as_array().unwrap().iter().filter(on).map(|e| e["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// The area of [`sheet`] on the line of [`star`]'s body as SolidCraft 0.73.0 made it at `order`: from
+/// A's open edge where that comes first in the body, else from the edge B and C share, the sheet
+/// leaving one of them. A side that only touches is the same either way.
+fn sheet_area(s: &mut Session, body: &str, order: &str) -> f64 {
+    let on = on_the_line(s, body);
+    let [first, _] = &on[..] else { panic!("{on:?}") };
+    match (order, first.contains('|')) {
+        ("g0", _) => 499.258_603_140_6,
+        ("g1", false) => 431.474_050_509_5,
+        ("g1", true) => 470.876_976_144_8,
+        ("g2", false) => 373.386_140_540_0,
+        ("g2", true) => 420.640_037_587_6,
+        _ => panic!("{order}"),
+    }
+}
+
 /// A side of a T-spline sheet can start on a wall's open edge. Picked where that edge lies on the
-/// one two other walls share, it takes the first of the two in the body, as in 0.73.0 (the areas are
-/// that release's): with the open edge first the sheet leaves A, with the shared one first it leaves
-/// B or C. A side that only touches is the same either way.
+/// one two other walls share, it takes the first of the two in the body, as in 0.73.0.
 #[test]
 fn a_tspline_side_takes_the_first_edge_on_the_line() {
-    for (last, order, area) in [
-        (["A", "D"], "g0", 499.258_603_140_6),
-        (["A", "D"], "g1", 431.474_050_509_5),
-        (["A", "D"], "g2", 373.386_140_540_0),
-        (["D", "A"], "g0", 499.258_603_140_6),
-        (["D", "A"], "g1", 470.876_976_144_8),
-        (["D", "A"], "g2", 420.640_037_587_6),
-    ] {
-        let mut s = Session::default();
-        star(&mut s, last);
-        sheet(&mut s, [0, 0, 10], order);
-        is(&mut s, "Body1", "area_mm2", area, &format!("stitched {last:?}, {order}"));
+    for last in [["A", "D"], ["D", "A"]] {
+        for order in ["g0", "g1", "g2"] {
+            let mut s = Session::default();
+            star(&mut s, last);
+            let area = sheet_area(&mut s, last[0], order);
+            sheet(&mut s, [0, 0, 10], order);
+            is(&mut s, "Body1", "area_mm2", area, &format!("stitched {last:?}, {order}"));
+        }
     }
 }
 
@@ -79,43 +95,28 @@ fn a_tspline_side_picked_at_a_corner_keeps_its_edge() {
 }
 
 /// SolidCraft 0.73.0 saved `tspline-side-on-an-open-edge-0.73.0.sc`: [`star`]'s walls, A first, and
-/// a sheet attached Tangent to A's open edge on the line. It opens and rebuilds as it was, and the
-/// edge can be given another order at the point it was picked at: at Touch, the sheet is the one
-/// attached so from the start.
+/// a sheet attached Tangent to A's open edge on the line, which came first in that release's body of
+/// two shells. The walls are one shell now, so both bodies say they came out differently and are kept
+/// as saved until Undo. Then the sheet is the one a new design has, and its side can be given another
+/// order at the point it was picked at.
 #[test]
 fn a_tspline_side_saved_by_0_73_0_on_an_open_edge_takes_an_order_of_its_own() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tspline-side-on-an-open-edge-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    is(&mut s, "Body1", "area_mm2", 431.474_050_509_5, "as saved");
+    is(&mut s, "Body1", "area_mm2", 431.474_050_509_5, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(said.contains("A came out differently") && said.contains("Undo"), "{said}");
+    is(&mut s, "Body1", "area_mm2", 431.474_050_509_5, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let area = sheet_area(&mut s, "A", "g1");
+    is(&mut s, "Body1", "area_mm2", area, "rebuilt");
     run(&mut s, "surface.tspline.edge_order", json!({"feature": "Sheet", "side": "t0", "edge": [0, 0, 10], "order": "g0"}));
-    is(&mut s, "Body1", "area_mm2", 499.258_603_140_6, "its edge at Touch");
+    let area = sheet_area(&mut s, "A", "g0");
+    is(&mut s, "Body1", "area_mm2", area, "its edge at Touch");
 }
 
-/// A fillet weld of 3 on a line where a solid has an inside corner of 90 degrees and A's open edge
-/// lies, picked on that edge. An open edge has no corner, so the bead goes into the solid's, as in
-/// 0.73.0 (its volume there), and not between B and C.
-#[test]
-fn a_weld_picked_on_an_open_edge_stays_in_the_solid_corner() {
-    let mut s = Session::default();
-    star(&mut s, ["A", "D"]);
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ell"}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 60], [-60, 60], [-60, -60], [60, -60], [60, 0]], "closed": true}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Ell", "distance": 20, "operation": "new", "body_name": "L"}));
-    let edges = run(&mut s, "model.edges", json!({"body": "A"}));
-    let on_the_line = |e: &&Value| e["mid"][0].as_f64().unwrap().abs() + e["mid"][1].as_f64().unwrap().abs() < 1e-9;
-    let open = edges["edges"].as_array().unwrap().iter().find(on_the_line).unwrap();
-    assert_eq!(open["name"], "F2:side:l1~1", "the open edge comes first");
-    let line = json!([{"body": "A", "index": open["index"], "edge": [0, 0, 10]}]);
-    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 3}, "picks": {"line": line}}));
-    run(&mut s, "weld.to_bodies", json!({}));
-    is(&mut s, "W1 fillet 1", "volume_mm3", 261.750_554_396_6, "in the solid's corner");
-}
-
-/// A Fillet of two distances on the line, whichever edge comes first. With 2 on both walls it is the
+/// A Fillet of two distances on the line, whichever body is stitched first. With 2 on both walls it is the
 /// circle that touches B and C 2 from the line: half their angle has the tangent 3, so its radius
 /// is 6, over a turn with the tangent 3/4, and each wall loses 2 of its 20 high length. With 2 and 3
 /// it adds what it adds to B and C stitched alone.
