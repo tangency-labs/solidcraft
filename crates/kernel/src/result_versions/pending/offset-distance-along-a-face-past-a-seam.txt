@@ -1,0 +1,1 @@
+offset: a distance measured along a closed surface that ends just past its seam, as Inset Surface and Surface Extend measure it, ends past the seam rather than on it (#42019)

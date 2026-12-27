@@ -1,0 +1,1 @@
+sketch: an Offset Curve on a closed surface that ends just past the surface's seam lies past it by what is left of the distance, where it stayed on the seam (#42019)

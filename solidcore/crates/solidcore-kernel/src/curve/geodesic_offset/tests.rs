@@ -1,8 +1,9 @@
 //! Geodesic offsets against closed forms: a line on a plane (a parallel line), a circle round a
 //! cylinder (the circles above and below it), the equator of a sphere (the latitudes `d / R`
-//! from it); the parameter box left; the inputs refused. One geodesic from a point (a helix, a ruling
-//! stopped at the box, one along its side) and one station's end with its carried tangent; an
-//! offset whose ends lie on the box's sides.
+//! from it); the parameter box left; the inputs refused; a ruling of a closed tube offset just
+//! past its seam. One geodesic from a point (a helix, a ruling stopped at the box, one along its
+//! side) and one station's end with its carried tangent; an offset whose ends lie on the box's
+//! sides.
 
 use super::*;
 use crate::math::det;
@@ -287,6 +288,147 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     // a span (no step reads across the seam)
     for o in &offsets {
         assert!(o.stations == 17 && o.worst <= 1e-5, "{o:?}");
+    }
+}
+
+/// The wall of a closed tube `h` high as SolidCraft extrudes a circle (`circle`, radius `a`) or
+/// the ellipse of half axes `a` along x and `b` along y: the rational quadratic ring of four
+/// quarters, weights 1 and 1/√2, its seam at `(a, 0)`, u turning from x to y. A circle's u runs
+/// over [0, 2πa] (each quarter's span πa/2), on its cylinder; an ellipse's over [0, 4]. A
+/// quarter's speed at its ends is √2 times the half axis across over its span, so the box's
+/// tolerance of 1e-4 in u is 9e-5 mm along a circle at its seam, and 0.113 mm along an ellipse
+/// with `b` = 800.
+fn tube(k: &Kernel, a: f64, b: f64, h: f64, circle: bool) -> (Surface, Extent2d) {
+    use crate::eval::{Frame, Surface as Record};
+    use crate::surface::face_surface::face_surface;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (a, 0.0, 1.0),
+        (a, b, w),
+        (0.0, b, 1.0),
+        (-a, b, w),
+        (-a, 0.0, 1.0),
+        (-a, -b, w),
+        (0.0, -b, 1.0),
+        (a, -b, w),
+        (a, 0.0, 1.0),
+    ];
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| vec![[x * w, y * w, 0.0, w], [x * w, y * w, h * w, w]])
+        .collect();
+    let span = if circle {
+        std::f64::consts::FRAC_PI_2 * a
+    } else {
+        1.0
+    };
+    let u_knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0]
+        .map(|q| q * span)
+        .to_vec();
+    let net = Record::RationalSpline {
+        u_knots,
+        v_knots: vec![0.0, 0.0, h, h],
+        homogeneous,
+    };
+    let domain = [[0.0, 4.0 * span], [0.0, h]];
+    let f = if circle {
+        let label = Record::Cylinder {
+            frame: Frame {
+                origin: [0.0; 3],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: a,
+        };
+        face_surface(k, &label, Some(&net), domain, &[])
+    } else {
+        face_surface(k, &net, None, domain, &[])
+    }
+    .unwrap();
+    (f.surface, f.uv_domain)
+}
+
+/// A ruling of a closed tube offset toward the tube's seam, by a distance that ends just past it,
+/// lies past it by what is left of the distance, as when it ends farther past. It used to lie on
+/// the seam, with a measured deviation of nearly 0: a geodesic that ended past the seam by less
+/// than the box's tolerance kept its u past the box's end, where the surface reads the seam's
+/// point, and the geodesics the deviation is measured against were read there too.
+///
+/// - The cylinder of radius 10, 20 high, its ruling at 15 degrees from z = 5 to 15, offset toward
+///   the seam within 1e-6: each point turns d / 10 radians, so the offset is the ruling at
+///   `15π/180 − d/10`, `y = 10 sin(15π/180 − d/10)`. The seam is `10 · 15π/180 = 2.6179939` mm
+///   away. By 2.6179 the offset stops 0.0000939 short of it. By 2.618, 2.61805 and 2.61807 it
+///   lies 0.0000061, 0.0000561 and 0.0000761 past it, within the box's tolerance of 9e-5 mm past
+///   the seam. By 2.6182 it lies 0.0002061 past it.
+/// - The geodesic from that ruling's point at z = 10 along the circle toward the seam, 2.61807
+///   long, within 1e-7: it ends 0.0000761 past the seam, at y = −0.0000761.
+/// - The elliptical tube of half axes 1200 and 800, 2000 high, its ruling at t = 15° (x = 1200
+///   cos t, y = 800 sin t) from z = 500 to 1500, offset toward the seam within 0.01 by 0.1 more
+///   than the ellipse's arc from t = 0 to 15°, `∫ √(1200² sin² t + 800² cos² t) dt =
+///   212.35323113052` (composite 20-point Gauss-Legendre, panels doubled to 1e-15). The offset
+///   is the ruling at `t1 = −1.2499999959e-4`, where the arc from t1 to 0 is 0.1:
+///   (1199.999990625, −0.0999999994). 0.1 is within the box's 0.113 mm past the seam.
+#[test]
+fn a_ruling_offset_just_past_a_tubes_seam_lies_past_it() {
+    use std::f64::consts::PI;
+    let k = Kernel::default();
+    let (c0, s0) = (det::cos(PI / 12.0), det::sin(PI / 12.0));
+    let (s, dom) = tube(&k, 10.0, 10.0, 20.0, true);
+    let ruling = through(5, |t| Vec3::new(10.0 * c0, 10.0 * s0, 5.0 + 10.0 * t));
+    let ivl = ruling.natural_interval();
+    for d in [2.6179, 2.618, 2.61805, 2.61807, 2.6182] {
+        let o = geodesic_offset(&k, &s, &dom, &ruling, &ivl, d, Side::Left, 1e-6).unwrap();
+        let a = PI / 12.0 - d / 10.0;
+        let (x, y) = (10.0 * det::cos(a), 10.0 * det::sin(a));
+        assert!(o.worst <= 1e-6, "{d}: {o:?}");
+        for p in along(&k, &o.curve) {
+            assert!(
+                det::hypot(p.x - x, p.y - y) <= 1e-6 && (5.0 - 1e-9..=15.0 + 1e-9).contains(&p.z),
+                "{d}: {p:?} against ({x}, {y})"
+            );
+        }
+    }
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(10.0 * c0, 10.0 * s0, 10.0),
+        Vec3::new(s0, -c0, 0.0),
+        2.61807,
+        1e-7,
+    )
+    .unwrap();
+    let end = g
+        .curve
+        .evaluate_point(&k, g.curve.natural_interval().max())
+        .unwrap();
+    assert!(
+        (end.y + 0.0000761220085).abs() <= 1e-6 && (end.x - 10.0).abs() <= 1e-6,
+        "{end:?}"
+    );
+
+    let (s, dom) = tube(&k, 1200.0, 800.0, 2000.0, false);
+    let t0 = PI / 12.0;
+    let (x0, y0) = (1200.0 * det::cos(t0), 800.0 * det::sin(t0));
+    let ruling = through(5, |t| Vec3::new(x0, y0, 500.0 + 1000.0 * t));
+    let ivl = ruling.natural_interval();
+    let o = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &ruling,
+        &ivl,
+        212.45323113052,
+        Side::Left,
+        0.01,
+    )
+    .unwrap();
+    assert!(o.worst <= 0.01, "{o:?}");
+    for p in along(&k, &o.curve) {
+        assert!(
+            det::hypot(p.x - 1199.999990625, p.y + 0.0999999994) <= 0.01,
+            "{p:?}"
+        );
     }
 }
 

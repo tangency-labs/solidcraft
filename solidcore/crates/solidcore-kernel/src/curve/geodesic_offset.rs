@@ -764,11 +764,30 @@ impl Shoot<'_> {
     /// `uv` taken into the parameter box, across a periodic surface's seam where it runs over
     /// one; `None` where it lies outside the box (by more than `EFF_ZERO_DEG`, the tolerance
     /// [`Extent2d::contains_periodic_point`] reads a zero as).
+    ///
+    /// That containment keeps a parameter that lies past a periodic seam by less than its
+    /// tolerance where it is, outside the box. The surface reads a parameter outside its box at
+    /// the box's side, so a geodesic that ended there would end on the seam. Such a parameter is
+    /// taken a period round, into the box, too.
     fn inside(&self, uv: Point2) -> Option<Point2> {
         let (inside, at) =
             self.domain
                 .contains_periodic_point(uv, self.periods.0, self.periods.1, 0.0);
-        inside.then_some(at)
+        let round = |x: f64, side: Extent1d, period: f64| {
+            if period > 0.0 && x < side.min() {
+                x + period
+            } else if period > 0.0 && x > side.max() {
+                x - period
+            } else {
+                x
+            }
+        };
+        inside.then(|| {
+            Point2::new(
+                round(at.x, self.domain.u_interval(), self.periods.0),
+                round(at.y, self.domain.v_interval(), self.periods.1),
+            )
+        })
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
