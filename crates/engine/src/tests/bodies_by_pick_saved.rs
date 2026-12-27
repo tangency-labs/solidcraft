@@ -113,6 +113,83 @@ fn the_first_command_on_a_design_of_0_74_0_may_drop_a_body() {
     assert_eq!(at(&mut s), saved);
 }
 
+/// The same with the sketch opened for it, as in the window: while it is open the Extrude after it is
+/// not built.
+#[test]
+fn a_circle_deleted_in_the_open_sketch_of_a_design_of_0_74_0_leaves_the_names() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (file, saved) = (s.doc.features.clone(), at(&mut s));
+    // Opened and left without a change: nothing to undo, no mark.
+    run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!((s.doc.features.clone(), s.undo.len()), (file.clone(), 0));
+    // Cancelled after a change.
+    run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
+    run(&mut s, "sketch.cancel", json!({}));
+    assert_eq!(s.doc.features, file);
+    assert_eq!(at(&mut s), saved);
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Posts"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(marked(&s), ["PostPad"]);
+    let left: Vec<(String, f64)> = saved.iter().filter(|(name, _)| name != "Post (2)").cloned().collect();
+    assert_eq!(at(&mut s), left);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features, file);
+    assert_eq!(at(&mut s), saved);
+}
+
+/// A new sketch in such a design can be cancelled, and an edit that sets a value to what it is leaves
+/// the design as its file has it, without an undo step.
+#[test]
+fn a_command_that_changes_nothing_leaves_a_design_of_0_74_0_unmarked() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (file, saved) = (s.doc.clone(), at(&mut s));
+    run(&mut s, "timeline.suppress", json!({"feature": "PostPad", "suppressed": false}));
+    assert_eq!((marked(&s), s.undo.len()), (Vec::new(), 0));
+    assert!(!s.is_dirty());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [90, 90], "radius": 1}));
+    run(&mut s, "sketch.cancel", json!({}));
+    assert_eq!(s.doc.features.len(), file.features.len());
+    assert_eq!(at(&mut s), saved);
+    while !s.undo.is_empty() {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.features, file.features);
+}
+
+/// The first command of an older design that drops a body tells which steps fail for it: the one on the
+/// body that is gone, not the one on a later body.
+#[test]
+fn the_first_edit_of_an_older_design_names_the_step_that_lost_its_body() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Pin (2)"], "translate": [0, 0, 7], "name": "Second"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Pin (3)"], "translate": [0, 0, 7], "name": "Third"}));
+    // As a release without the mark saved it.
+    let pins = s.doc.find_feature("Pins").unwrap().id;
+    s.doc_mut().feature_mut(pins).unwrap().names_by_pick = false;
+    s.refresh();
+    run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b"]}));
+    let reply = run(&mut s, "sketch.finish", json!({}));
+    let named: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
+    assert_eq!(named, ["Second"]);
+    assert_eq!(at(&mut s), are(&[("Pin", -5.0), ("Pin (3)", 35.0)]));
+}
+
 /// The design of #42077: three pins of one Extrude, the middle one removed, then its circle deleted.
 /// The pin at x = 40 stays `Pin (3)`, and the Remove says that it has nothing to remove.
 #[test]

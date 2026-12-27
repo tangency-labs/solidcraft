@@ -2034,7 +2034,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
+        let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) };
+        if let Some(first) = continuing {
+            entry.by_pick = first.by_pick.clone();
+        }
+        s.sketch_entry = Some(entry);
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2067,6 +2071,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        by_pick: std::sync::Arc::new(s.counted_with_a_body_per_pick()),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         edit_redo_len: None,
@@ -2128,12 +2133,16 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
-        // design with the older counter (#30199).
+        // design with the older counter (#30199). In an older design Create Sketch also marks the
+        // features whose bodies are named by pick from then on (#42077).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
-                || (doc.next_id < entry.doc.next_id && {
+                || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
+                    for f in &mut raised.features {
+                        f.names_by_pick |= entry.doc.feature(f.id).is_some_and(|marked| marked.names_by_pick);
+                    }
                     raised == *entry.doc
                 })
         };
