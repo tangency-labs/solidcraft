@@ -631,7 +631,7 @@ fn plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
 /// # Errors
 ///
 /// Those of reading the face and its face use.
-fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(crate) fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some((origin, normal)) = plane(b, f)? else {
         return Ok(None);
     };

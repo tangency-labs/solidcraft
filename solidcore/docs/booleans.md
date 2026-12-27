@@ -443,6 +443,13 @@ the crossing an edge, whose ends are picked per body and never related, and `mak
 intersected, and makes no curve, edge definition or vertex definition for such a crossing
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
+The pair may part by up to the intersection tolerance, the two faces' together, while the merge's
+readings of one face against the other (the radial sector, a point's class) take the faces for one
+up to a face's own tolerance only. In between, a union read each of two faces that face each other as
+outside the other body and kept both, two bodies with a sliver of nothing between them. So a union
+deletes both where they are bounded by exactly the same related edges: their distance, affine, is
+largest on that boundary, which lies on both (`delete_facing_pairs_kept_twice`, `merge/p4.rs`; test
+`a_slab_that_crosses_a_blocks_side_within_the_tolerance_joins` in `solidcore-ops`).
 
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line

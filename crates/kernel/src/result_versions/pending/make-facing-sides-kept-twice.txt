@@ -1,0 +1,1 @@
+make: an extrude, revolve, sweep, loft or primitive that joins a body along a flat side turned by a hair against it makes one body, as the boolean does (#39505)
