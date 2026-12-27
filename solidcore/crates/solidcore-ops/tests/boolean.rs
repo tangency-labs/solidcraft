@@ -22015,7 +22015,6 @@ fn a_ball_s_flat_end_meets_a_turned_tool_with_its_tip_in_the_flat() {
     assert!(near(rest, left), "{rest}, not {left}");
 }
 
-
 /// The cut of [`a_cut_along_a_body_edge_splits_the_twisted_face_that_crosses_its_front_plane`]
 /// with the left end of the shared edge `d` left of the ruling's foot, so that the leg's ruling
 /// starts beside a corner of the cut. The ruling is 30 mm long: however near the corner it
