@@ -1978,7 +1978,7 @@ impl Net {
             })
         };
         let mut spans = 0..points.len().saturating_sub(degree);
-        !spans.all(|at| points.get(at..=at + degree).is_some_and(&apart))
+        !spans.all(|at| points.get(at..=at + degree).is_some_and(apart))
     }
 
     /// The sides (`BoxSide::ALL` order) whose boundary row on the net itself (not its offset,
