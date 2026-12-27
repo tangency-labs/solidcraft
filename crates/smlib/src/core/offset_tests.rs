@@ -1026,6 +1026,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     use super::sweep::screw_sweep;
     use crate::check::CheckLevel;
     use crate::sweeps::Curve as Profile;
+    use solidcore_ops::sweep::ScrewWalls;
     use std::f64::consts::TAU;
     let (pitch, crest, height) = (1.75, 6.0, 1.75);
     // H = √3 / 2 P; the root at 6 − 5H/8 and the profile out past the crest at 6 + P/20, the
@@ -1038,7 +1039,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     let groove: Vec<Profile> = (0..4).map(|i| Profile::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
     // three turns from z below -0.9 carry the groove past both caps (its top above 2.6)
     let tolerance = pitch * 1e-4;
-    let tool = screw_sweep(&groove, [0.0; 3], [0.0, 0.0, 1.0], pitch, 3.0, None, tolerance, true).unwrap();
+    let tool = screw_sweep(&groove, [0.0; 3], [0.0, 0.0, 1.0], pitch, 3.0, None, tolerance, ScrewWalls::Joined).unwrap();
     let rod = make_cylinder([0.0; 3], crest, height).unwrap();
     let thread = super::boolean::boolean(&rod, &tool, BooleanOp::Subtract).unwrap().unwrap();
     let before = volume(&thread, 1e-8).unwrap();

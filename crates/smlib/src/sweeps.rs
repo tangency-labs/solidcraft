@@ -7,6 +7,7 @@
 //! ([`Error::NotSolid`] otherwise); without, it is the swept sheet.
 
 use serde_json::json;
+use solidcore_ops::sweep::ScrewWalls;
 
 use crate::trace;
 use crate::{Brep, Result, core};
@@ -412,8 +413,9 @@ impl Brep {
 
     /// [`screw_sweep`](Self::screw_sweep) with the profile curve each face of the result comes
     /// from: entry `i` is the index into `profile` of the curve that face `i` is a wall of, and
-    /// `None` for a cap. With `join_spline_walls` a spline wall is one face over all the turns, else
-    /// a face each half turn.
+    /// `None` for a cap. With `join_spline_walls` a spline wall is one face over all the turns, with
+    /// no crease in it whatever their number ([`ScrewWalls::JoinedEvenly`]), else a face each half
+    /// turn.
     pub fn screw_sweep_faces(
         profile: &[Curve],
         origin: [f64; 3],
@@ -423,7 +425,8 @@ impl Brep {
         tolerance: f64,
         join_spline_walls: bool,
     ) -> Result<(Brep, Vec<Option<usize>>)> {
-        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, join_spline_walls)
+        let walls = if join_spline_walls { ScrewWalls::JoinedEvenly } else { ScrewWalls::Pieces };
+        let r = core::sweep::screw_sweep_faces(profile, origin, direction, pitch, turns, None, tolerance, walls)
             .map(|(body, faces)| (Brep::made_core(body), faces));
         trace::call(
             "screw_sweep",
@@ -457,7 +460,7 @@ impl Brep {
         law: &[(f64, f64)],
         tolerance: f64,
     ) -> Result<Brep> {
-        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, Some(law), tolerance, false).map(Brep::made_core);
+        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, Some(law), tolerance, ScrewWalls::Pieces).map(Brep::made_core);
         trace::made("screw_sweep", &[], &r, || {
             json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "pitch": pitch, "turns": turns,
                 "law": law, "tolerance": tolerance})
@@ -475,8 +478,8 @@ impl Brep {
         turns: f64,
         options: ScrewSweepOptions<'_>,
     ) -> Result<Brep> {
-        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, options.law, options.tolerance, options.join_spline_walls)
-            .map(Brep::made_core);
+        let walls = if options.join_spline_walls { ScrewWalls::Joined } else { ScrewWalls::Pieces };
+        let r = core::sweep::screw_sweep(profile, origin, direction, pitch, turns, options.law, options.tolerance, walls).map(Brep::made_core);
         trace::made("screw_sweep", &[], &r, || {
             json!({
                 "profile": trace::curves(profile), "origin": origin, "direction": direction,

@@ -1467,65 +1467,103 @@ fn a_bead_of_one_turn_taller_than_its_pitch_joins_its_cylinder() {
     }
 }
 
-/// A bead 2 mm square at radius 15, three turns of pitch 5, swept along the helix of an equation
-/// curve or the Helix of a cylinder's face. Each flank is one face, so the next feature takes it
-/// whole, as on a sweep along any other path: moved out 0.1 mm it adds 0.1 times its area, 2π · 3 ·
-/// ∫ √(r² + (5/2π)²) dr. The start's face, pulled 0.5 mm, adds 0.5 times its area; a round of 0.2 mm
-/// along its four edges takes off (1 − π/4) · 0.2² times their length, but for its corners. In half
-/// turns, the flank was refused ("a blend on a moved face whose section is no circle", #36997).
+/// A bead 2 mm square at radius 15, `turns` of pitch 5 from height 5 up, swept along the helix of an
+/// equation curve or the Helix of a cylinder's face.
+fn bead_on_a_helix(equation: bool, turns: f64) -> Session {
+    let mut s = crate::session();
+    if equation {
+        run(&mut s, "sketch.create3d", json!({"name": "H"}));
+        run(
+            &mut s,
+            "sketch.equation_curve",
+            json!({"sketch": "H", "x": "15 * cos(t * 360)", "y": "15 * sin(t * 360)", "z": "5 + 5 * t", "start": 0, "end": turns}),
+        );
+    } else {
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 5], "radius": 15, "height": 5.0 * turns, "operation": "new", "body_name": "Bar"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+        let end = json!({"angle": 360.0 * turns.fract()});
+        run(&mut s, "sketch.helix", json!({"face": [15, 0, 5.0 + 2.5 * turns], "input": "turns", "turns": turns, "end": end}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}));
+    run(&mut s, "sketch.line", json!({"points": [[14, 4], [16, 4], [16, 6], [14, 6]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "orientation": [0, 0, 1], "body_name": "Bead"}),
+    );
+    s
+}
+
+/// `command` on [`bead_on_a_helix`]: the bead's own volume first, then a valid body and what it
+/// adds, within `within` of `adds`.
+fn next_step_adds(equation: bool, turns: f64, what: &str, command: &str, params: &Value, adds: f64, within: f64) {
+    let mut s = bead_on_a_helix(equation, turns);
+    let bead = 4.0 * 2.0 * PI * 15.0 * turns;
+    let before = measure(&s, "Bead").volume;
+    let case = format!("equation curve {equation}, {turns} turns, {what}");
+    assert!((before - bead).abs() < 1e-8 * bead, "{case}: {before} vs {bead}");
+    s.execute(command, params).unwrap_or_else(|e| panic!("{case}: {e}"));
+    let v = solidcraft_kernel::validity(&s.world_state().unwrap().body("Bead").unwrap().body);
+    assert!(v.ok(), "{case}: {v:?}");
+    let got = measure(&s, "Bead").volume - before;
+    assert!((got - adds).abs() < within, "{case}: adds {got} vs {adds}");
+}
+
+/// How long the helix of [`bead_on_a_helix`] is at radius `r`, over one radian of turn.
+fn helix_slant(r: f64) -> f64 {
+    r.det_hypot(5.0 / (2.0 * PI))
+}
+
+/// The area of a flank of [`bead_on_a_helix`]: 2π · `turns` · ∫ √(r² + (5/2π)²) dr.
+fn flank_area(turns: f64) -> f64 {
+    2.0 * PI * turns * 2.0 / 6.0 * (helix_slant(14.0) + 4.0 * helix_slant(15.0) + helix_slant(16.0))
+}
+
+/// Three turns of [`bead_on_a_helix`]. Each flank is one face, so the next feature takes it whole, as
+/// on a sweep along any other path: moved out 0.1 mm it adds 0.1 times its area. The start's face,
+/// pulled 0.5 mm, adds 0.5 times its area; a round of 0.2 mm along its four edges takes off (1 − π/4)
+/// · 0.2² times their length, but for its corners, and one of 0.1 mm along a flank's edges as much of
+/// theirs. In half turns, the flank was refused ("a blend on a moved face whose section is no circle",
+/// #36997).
 #[test]
 fn a_flank_and_an_end_of_a_bead_swept_along_a_helix_take_the_next_feature() {
-    let (turns, rise) = (3.0, 5.0 / (2.0 * PI));
-    let bead = 4.0 * 2.0 * PI * 15.0 * turns;
-    let slant = |r: f64| r.det_hypot(rise);
-    let flank = 2.0 * PI * turns * 2.0 / 6.0 * (slant(14.0) + 4.0 * slant(15.0) + slant(16.0));
+    let turns = 3.0;
+    let flank = flank_area(turns);
+    let rounded = |radius: f64, length: f64| -(1.0 - PI / 4.0) * radius * radius * length;
+    let flank_edges = 2.0 * PI * turns * (helix_slant(14.0) + helix_slant(16.0)) + 4.0;
     // On the bead 1.25 turns up, at angle 90°, outside the cylinder: its lower and its upper flank.
     let on_flank = |z: f64| json!([[0, 15.5, 5.0 + 5.0 * 1.25 + z]]);
     let steps = [
         ("the lower flank", "solid.offset_face", json!({"faces": on_flank(-1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
         ("the upper flank", "solid.offset_face", json!({"faces": on_flank(1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
         ("the start", "solid.press_pull", json!({"face": [15.5, 0, 5.5], "distance": 0.5}), 2.0, 1e-2),
-        ("the start's edges", "solid.fillet", json!({"faces": [[15.5, 0, 5.5]], "radius": 0.2}), -(1.0 - PI / 4.0) * 0.04 * 8.0, 1e-2),
+        ("the start's edges", "solid.fillet", json!({"faces": [[15.5, 0, 5.5]], "radius": 0.2}), rounded(0.2, 8.0), 1e-2),
+        ("the upper flank's edges", "solid.fillet", json!({"faces": on_flank(1.0), "radius": 0.1}), rounded(0.1, flank_edges), 1e-2),
     ];
     for equation in [true, false] {
         for (what, command, params, adds, within) in &steps {
-            let mut s = crate::session();
-            if equation {
-                run(&mut s, "sketch.create3d", json!({"name": "H"}));
-                run(
-                    &mut s,
-                    "sketch.equation_curve",
-                    json!({"sketch": "H", "x": "15 * cos(t * 360)", "y": "15 * sin(t * 360)", "z": "5 + 5 * t", "start": 0, "end": turns}),
-                );
-            } else {
-                run(
-                    &mut s,
-                    "solid.cylinder",
-                    json!({"base": [0, 0, 5], "radius": 15, "height": 5.0 * turns, "operation": "new", "body_name": "Bar"}),
-                );
-                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
-                run(&mut s, "sketch.helix", json!({"face": [15, 0, 5.0 + 2.5 * turns], "input": "turns", "turns": turns}));
-                run(&mut s, "sketch.finish", json!({}));
-            }
-            run(
-                &mut s,
-                "sketch.create",
-                json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
-            );
-            run(&mut s, "sketch.line", json!({"points": [[14, 4], [16, 4], [16, 6], [14, 6]], "closed": true}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(
-                &mut s,
-                "solid.sweep",
-                json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "orientation": [0, 0, 1], "body_name": "Bead"}),
-            );
-            let before = measure(&s, "Bead").volume;
-            assert!((before - bead).abs() < 1e-8 * bead, "{before} vs {bead}");
-            s.execute(command, params).unwrap_or_else(|e| panic!("equation curve {equation}, {what}: {e}"));
-            let v = solidcraft_kernel::validity(&s.world_state().unwrap().body("Bead").unwrap().body);
-            assert!(v.ok(), "equation curve {equation}, {what}: {v:?}");
-            let got = measure(&s, "Bead").volume - before;
-            assert!((got - adds).abs() < *within, "equation curve {equation}, {what}: adds {got} vs {adds}");
+            next_step_adds(equation, turns, what, command, params, *adds, *within);
         }
     }
+}
+
+/// [`bead_on_a_helix`] of turns that are no multiple of a half. The spans of the last part of a turn
+/// were narrower than the half turns' and met them at a small kink, a crease in the middle of the
+/// flank: Offset Face refused it ("the face can't be moved by this amount", #36997). Now every span
+/// is as wide, and the flank moved out 0.1 mm adds 0.1 times its area, to the tolerance of the
+/// offset; a round along its edges takes off what it takes off whole turns.
+#[test]
+fn a_flank_of_a_bead_of_part_turns_moves_and_rounds() {
+    let on_flank = |z: f64| json!([[0, 15.5, 5.0 + 5.0 * 1.25 + z]]);
+    for (equation, turns) in [(true, 2.6), (false, 2.6), (true, 5.1)] {
+        let flank = flank_area(turns);
+        let params = json!({"faces": on_flank(1.0), "distance": 0.1});
+        next_step_adds(equation, turns, "the upper flank", "solid.offset_face", &params, 0.1 * flank, 1e-6 * flank);
+    }
+    let turns = 2.6;
+    let edges = 2.0 * PI * turns * (helix_slant(14.0) + helix_slant(16.0)) + 4.0;
+    let params = json!({"faces": on_flank(1.0), "radius": 0.1});
+    next_step_adds(true, turns, "the upper flank's edges", "solid.fillet", &params, -(1.0 - PI / 4.0) * 0.01 * edges, 1e-2);
 }

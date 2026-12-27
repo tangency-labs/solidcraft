@@ -892,6 +892,72 @@ fn joined_walls_run_on_across_the_half_turns() {
     assert!(dev <= tol, "a wall strays {dev}, {tol} asked");
 }
 
+/// Evenly joined walls: where the turns are no multiple of a half, the flanks' spans are all of
+/// one width, so no two meet at a kink, and the cylinders break at the flanks' stations. The solid
+/// is the pieces' within the tolerance; over whole half turns the walls are the joined ones.
+#[test]
+fn evenly_joined_walls_have_spans_of_one_width() {
+    let mut k = Kernel::default();
+    let p = 1.5;
+    let tol = p * 1e-4;
+    let m = m10_groove(p);
+    let mut swept = |turns: f64, layout: Walls| {
+        let b = screw_sweep_with(&mut k, &m.curves(), O, Z, p, turns, None, tol, layout).unwrap();
+        assert!(p2::is_manifold_solid(&b).unwrap(), "{turns} turns");
+        b
+    };
+    // the last piece: longer than a half turn, a sliver, or a part of one
+    for turns in [0.3, 0.55, 1.05, 1.3, 2.6, 2.7, 3.45] {
+        let mut pieces = swept(turns, Walls::Pieces);
+        let mut even = swept(turns, Walls::JoinedEvenly);
+        let flanks = walls(&even);
+        assert_eq!(flanks.len(), 2, "{turns} turns: one face per flank");
+        for wall in &flanks {
+            let c = check_wall(wall, p, &[]);
+            assert!(c.bound <= tol, "bound {} past the tolerance {tol}", c.bound);
+            let d = wall.procedural_sweep().unwrap();
+            let halves = d.definition().half_angles();
+            let widest = halves.iter().fold(0.0_f64, |a, &h| a.max(h));
+            assert!(
+                halves.iter().all(|&h| widest - h <= 1e-12),
+                "{turns} turns: spans of one width: {halves:?}"
+            );
+            let stations = d.definition().stations();
+            let (first, last) = (stations[0], stations[stations.len() - 1]);
+            assert!(first == 0.0 && (last - turns * 2.0 * PI).abs() <= 1e-12);
+        }
+        let k = Kernel::default();
+        let (dev, cylinders) = screw_deviation(&k, &even, &m, p, turns, &[]);
+        assert!(
+            dev <= tol,
+            "{turns} turns: a wall strays {dev}, {tol} asked"
+        );
+        assert!(!cylinders.is_empty(), "{turns} turns: exact cylinders");
+        let (ve, vp) = (volume(&k, &mut even), volume(&k, &mut pieces));
+        assert!(
+            (ve - vp).abs() <= 1e-9 * vp,
+            "{turns} turns: {ve}, pieces {vp}"
+        );
+    }
+    for turns in [1.0, 2.5] {
+        let (even, joined) = (
+            swept(turns, Walls::JoinedEvenly),
+            swept(turns, Walls::Joined),
+        );
+        assert_eq!(even.face_list().len(), joined.face_list().len());
+        for (a, b) in walls(&even).iter().zip(&walls(&joined)) {
+            let of = |s: &Surface| {
+                s.procedural_sweep()
+                    .unwrap()
+                    .definition()
+                    .stations()
+                    .to_vec()
+            };
+            assert_eq!(of(a), of(b), "{turns} turns: the same stations");
+        }
+    }
+}
+
 /// Stress corpus S0252 (a modelled M100x6 thread on a 100 mm stud): a joined flank runs on
 /// across the half turns, and each cylinder piece beside it meets it along half a turn of its
 /// row, so the flank holds a trim along each such piece of its row, under the edge the stitch
