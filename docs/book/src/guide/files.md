@@ -530,6 +530,12 @@ entries in a recovery folder, and the next launch offers to recover each design.
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
 
+Some shared folders on Windows let you change a file but not delete it, so a new file can't take the
+old one's place. There SolidCraft copies the old version to `<file>.bak`, then writes the design in
+place. A crash during that write can leave the design incomplete. To recover the previous version,
+copy `<file>.bak` to a new name ending in `.sc`. An export has no backup, so SolidCraft does not
+replace an existing export in such a folder: export under another name.
+
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
 desktop; **Save As JSON** is also available in the File menu on desktop and web. Both start
@@ -747,8 +753,10 @@ this option existed open with them off.
 With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
 also exports the whole design in that format to the same folder with the same name: saving
 `Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
-Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
-**Export STEP and IGES with cadmpeg** is on.
+Export** writes with nothing selected and its default options, with two exceptions. STEP uses the
+cadmpeg writer while **Export STEP and IGES with cadmpeg** is on. STL and 3MF follow the **Flat
+faces** choice last used in **Save As Mesh**: **Shaped** (the default) or **Compact**, which writes
+far fewer triangles for flat faces.
 
 - **A file already there with that name is overwritten.** Each is written to a temporary file
   first and then replaces the old one in one step, so a failed export never leaves a half-written
@@ -764,7 +772,8 @@ Export** writes with nothing selected and its default options; STEP uses the cad
 Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
 ["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
 `also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
-and any error.
+and any error. A save that names its own `also_export`, or runs without the window, writes shaped
+flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
