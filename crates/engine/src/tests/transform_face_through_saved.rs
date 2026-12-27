@@ -243,6 +243,71 @@ fn a_pins_ball_end_is_tilted_about_its_apex() {
     }
 }
 
+/// A pin's or a block's round top, or the dish in a pin's end, turned over about a line through its
+/// middle (#39008's review): the body ends in the side of the moved ball that the face was turned to, a
+/// round top in a dish and a dish in a round top. It ended past the ball instead, 24721.921 mm³ for
+/// the first, or was refused. By hand: that side's height over
+/// the outline. 0.73.0 builds the first two; where a surface's seam or pole is in the way it refuses, as
+/// for the last two, and a refusal leaves the body as it was.
+#[test]
+fn a_round_top_turned_over_ends_the_body_in_its_other_side() {
+    // half the cylinder's top over a width of 16: 2 (8 sqrt(16^2 - 8^2) / 2 + 16^2 asin(1/2) / 2)
+    let arch = 8.0 * 192.0_f64.sqrt() + 256.0 * PI / 6.0;
+    // the ball's cap over a pin of radius 10: the ball of radius 20 less its height of sqrt(300) there
+    let dome = 2.0 * PI / 3.0 * (8000.0 - 300.0 * 300.0_f64.sqrt());
+    for (shape, axis, degrees, want, builds) in [
+        ("round", [1, 0, 0], 180, PI * 100.0 * 60.0 - dome, true),
+        ("dish", [1, 0, 0], 180, PI * 100.0 * 10.0 + dome, true),
+        // (the ball's lower side summed over the pin's outline)
+        ("round", [0, 1, 0], 170, 12_992.541_714_904_9, false),
+        ("cylinder", [1, 0, 0], 180, 16.0 * (16.0 * 40.0 - arch), false),
+    ] {
+        let mut s = Session::default();
+        // a round top is what is left of the pin or block under a box with the ball or cylinder cut out
+        let (top, above) = match shape {
+            "dish" => (30, None),
+            "round" => (40, Some(20)),
+            _ => (24, Some(8)),
+        };
+        let height = if shape == "dish" { 50 } else { top };
+        if shape == "cylinder" {
+            run(&mut s, "solid.box", json!({"corner": [-8, -8, 0], "length": 16, "width": 16, "height": top, "body_name": "B"}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 10, "height": height, "body_name": "B"}));
+        }
+        let from = if above.is_some() { "T" } else { "B" };
+        if let Some(z) = above {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-50, -50, z], "length": 100, "width": 100, "height": 25, "operation": "new", "body_name": "T"}),
+            );
+        }
+        if shape == "cylinder" {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [-150, 0, 8], "axis": [1, 0, 0], "radius": 16, "height": 300, "operation": "cut", "targets": [from]}),
+            );
+        } else {
+            let centre = above.unwrap_or(50);
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, centre], "radius": 20, "operation": "cut", "targets": [from]}));
+        }
+        if above.is_some() {
+            run(&mut s, "solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"}));
+        }
+        let before = volume(&mut s);
+        let turn =
+            json!({"body": "B", "face": [0, 0, top], "translate": [0, 0, 0], "origin": [0, 0, top], "axis": axis, "angle": format!("{degrees} deg")});
+        let turned = s.execute("solid.transform_face", &turn);
+        let what = format!("{shape}, {degrees} degrees about {axis:?}");
+        assert!(turned.is_ok() || !builds, "{what}: {turned:?}");
+        let want = if turned.is_ok() { want } else { before };
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "{what}: {got} not {want}");
+    }
+}
+
 /// A block 24 high under a cylinder's round top, `length` x `width`, the cylinder along `axis` with
 /// its top line at 24.
 fn block_under_a_cylinder(length: f64, width: f64, radius: f64, axis: [f64; 3]) -> Session {

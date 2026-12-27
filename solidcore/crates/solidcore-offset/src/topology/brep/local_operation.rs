@@ -5131,7 +5131,9 @@ pub struct MovedSupport {
     pub surface: Surface,
     /// Whether it is turned by a right angle or more, what turns it onto itself left out: a
     /// direction on the face and the same direction moved may then be opposite, so comparing the
-    /// two tells nothing (`OffsetExecutive::set_turned_over`, solidcraft#39008).
+    /// two tells nothing (`OffsetExecutive::set_turned_over`, solidcraft#39008). So for a ball or
+    /// a cylinder whose face comes to lie on the far side (`lands_on_its_far_side`): `surface` is
+    /// then moved by the whole motion.
     pub turned_over: bool,
     /// The support of a ball or a cylinder moved by the whole motion, where `surface` leaves out
     /// a turn onto itself of no more than a right angle: the same points with the poles and the seam
@@ -5228,6 +5230,77 @@ fn motion_of_support(
     Ok((Some(moved), false))
 }
 
+/// Not upstream (solidcraft#39008): whether `motion`, which turns by more than a right angle, takes
+/// the face of `own` over `domain` to the far side of its ball or cylinder, `moved` being where that
+/// comes to lie.
+///
+/// A ball's top turned over about its apex is the bottom of the ball above it: the body under it
+/// ends in a dish, and no longer in the top of the moved ball, which lies past it. Turned over about
+/// the ball's centre instead, and moved a little, the ball is where it was but for that little, and
+/// the body still ends in its top. The two differ in where the ball goes: with `out` the direction
+/// from its centre (its axis) in which the face lies, the far side is the nearer one to the face's
+/// middle `centre + radius out` where that point lies on the other side of the moved centre. About a
+/// line through the middle that is so past a right angle and not before it.
+///
+/// Told only of a face on one side of its ball or cylinder, all of it less than a right angle from
+/// `out`: the whole wall of a pin, or most of a ball, has no side to turn over, and is only moved.
+/// `false` for any other surface.
+///
+/// # Errors
+///
+/// Those of evaluating `own`.
+fn lands_on_its_far_side(
+    k: &Kernel,
+    own: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    moved: &Surface,
+    motion: &FaceMotion,
+) -> Result<bool> {
+    // (evenly spread, so that all round an axis they cancel)
+    const SPREAD: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+    use AnalyticSupport as A;
+    // the centre, and the axis (none: zero), from which a point's direction is measured
+    let centre = |s: &Surface| match A::of(s) {
+        Some(A::Sphere { placement, .. }) => Some((placement.origin(), Vec3::ZERO)),
+        Some(A::Cylinder { placement, .. }) => Some((placement.origin(), placement.z_axis())),
+        _ => None,
+    };
+    let (Some(was), Some(now)) = (centre(own), centre(moved)) else {
+        return Ok(false);
+    };
+    let from = |(origin, axis): (Point3, Vec3), p: Point3| {
+        let v = p - origin;
+        v - axis * v.dot(axis)
+    };
+    let mut sum = Vec3::ZERO;
+    for u in SPREAD {
+        for v in SPREAD {
+            sum = sum + from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
+        }
+    }
+    let Ok(out) = sum.unitize() else {
+        return Ok(false);
+    };
+    let mut radius = 0.0_f64;
+    for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at = from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
+            if at.dot(out) <= 0.0 {
+                return Ok(false);
+            }
+            radius = at.length();
+        }
+    }
+    if motion.placement.transform_vector(out).dot(out) >= 0.0 {
+        return Ok(false);
+    }
+    // the face's middle: on a cylinder at the height of its domain's
+    let along = |(_, axis): (Point3, Vec3), v: Vec3| axis * v.dot(axis);
+    let middle = own.evaluate_point(k, domain.evaluate(0.5, 0.5))?;
+    let middle = was.0 + along(was, middle - was.0) + out * radius;
+    Ok(from(now, middle).dot(out) < 0.0)
+}
+
 /// The selected face's support under `motion`, without the part of it that takes the support
 /// onto itself (`motion_of_support`). Returns `None` for an invariant
 /// support; otherwise the replacement is an independent copy, including its definition.
@@ -5311,6 +5384,20 @@ pub fn transformed_face_surface(
             ));
         }
         return Ok(None);
+    }
+    // (solidcraft#39008) turned over onto its far side the face is no longer the side it was: the
+    // surface goes where it was sent, poles and seam with it, and is met as upstream meets it
+    if det::cos(angle) <= 0.0 {
+        let domain = b.face(face)?.uv_domain;
+        if lands_on_its_far_side(k, own, &domain, &moved, motion)? {
+            let mut surface = own.copy(k)?;
+            surface.transform(k, &motion.placement, None)?;
+            return Ok(Some(MovedSupport {
+                surface,
+                turned_over: true,
+                as_asked: None,
+            }));
+        }
     }
     // (solidcraft#39008) a tilt of a shallow ball top about its apex shifts the ball's centre far
     // sideways, and shifted only, its pole leaves the top, where the turn as asked holds it: the
