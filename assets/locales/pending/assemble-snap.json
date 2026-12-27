@@ -6,13 +6,6 @@
     "ui.assemble_snap_corners": "Corners",
     "ui.assemble_snap_middles": "Middles"
   },
-  "af": {
-    "ui.assemble_snap": "Vang",
-    "ui.assemble_snap_axes": "Asse",
-    "ui.assemble_snap_centres": "Middelpunte",
-    "ui.assemble_snap_corners": "Hoeke",
-    "ui.assemble_snap_middles": "Randmiddelpunte"
-  },
   "ar": {
     "ui.assemble_snap": "الالتقاط",
     "ui.assemble_snap_axes": "المحاور",

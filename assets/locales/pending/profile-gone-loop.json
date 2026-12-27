@@ -2,9 +2,6 @@
   "en": {
     "diagnostic.profile_gone": "no profile of {sketch} is bounded by exactly {curves} any more (each of those curves deleted or made construction); leaving it out of the feature"
   },
-  "af": {
-    "diagnostic.profile_gone": "geen profiel van {sketch} word meer presies deur {curves} begrens nie (elkeen van daardie krommes uitgevee of konstruksie gemaak); laat dit uit die bewerking"
-  },
   "zh": {
     "diagnostic.profile_gone": "{sketch} 中不再有恰好由 {curves} 围成的轮廓（这些曲线均已删除或改为构造线）；该轮廓已从特征中省略"
   },

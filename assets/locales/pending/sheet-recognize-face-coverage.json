@@ -5,12 +5,6 @@
     "diagnostic.sheet_recognize_skip_one": "Pick this face in Skip Faces to leave it out.",
     "diagnostic.sheet_recognize_unaccounted_face": "Cannot recognise sheet metal: face `{face}` at {point} is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged."
   },
-  "af": {
-    "diagnostic.sheet_recognize_fold_on_bend": "Kan nie plaatmetaal herken nie: 'n soom of vou volg 'n buiging by vlak `{face}` by {point}. Hierdie torusvlak krom in twee rigtings en kan nie ontvou word nie. Die vastestof is onveranderd.",
-    "diagnostic.sheet_recognize_skip_all": "Dieselfde geld vir: {faces}. Kies al hierdie vlakke in Slaan Vlakke oor om hulle uit te laat.",
-    "diagnostic.sheet_recognize_skip_one": "Kies hierdie vlak in Slaan Vlakke oor om dit uit te laat.",
-    "diagnostic.sheet_recognize_unaccounted_face": "Kan nie plaatmetaal herken nie: vlak `{face}` by {point} word nie deur 'n paneel, buiging, rol of plaatrand verantwoord nie. Die vastestof is onveranderd."
-  },
   "ar": {
     "diagnostic.sheet_recognize_fold_on_bend": "يتعذّر التعرّف على الصفائح المعدنية: توجد حافة مطوية أو طيّة تتبع ثنية عند الوجه `{face}` في {point}. هذا الوجه الحلقي منحنٍ في اتجاهين ولا يمكن فرده. لم يتغيّر المجسّم.",
     "diagnostic.sheet_recognize_skip_all": "وينطبق الأمر نفسه على: {faces}. لاستبعادها، اختر كل هذه الأوجه في «الأوجه المستبعدة».",

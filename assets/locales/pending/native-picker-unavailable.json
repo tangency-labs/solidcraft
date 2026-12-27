@@ -2,9 +2,6 @@
   "en": {
     "file.picker_unavailable": "The system could not open the file dialog. Your design is still open."
   },
-  "af": {
-    "file.picker_unavailable": "Die stelsel kon nie die lêerdialoog open nie. Jou ontwerp is steeds oop."
-  },
   "ar": {
     "file.picker_unavailable": "تعذّر على النظام فتح مربع حوار الملفات. لا يزال تصميمك مفتوحًا."
   },

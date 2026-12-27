@@ -5,12 +5,6 @@
     "ui.find_body_transfer_features": "Find Body Features in Timeline",
     "ui.find_body_transfer_source": "Find Source Component in Browser"
   },
-  "af": {
-    "timeline.body_transfer_design": "die ontwerp",
-    "timeline.body_transfer_moves": "Skuif {bodies} van {from} na {to}",
-    "ui.find_body_transfer_features": "Vind Liggaambewerkings in Tydlyn",
-    "ui.find_body_transfer_source": "Vind Bronkomponent in Modelboom"
-  },
   "ar": {
     "timeline.body_transfer_design": "التصميم",
     "timeline.body_transfer_moves": "ينقل {bodies} من {from} إلى {to}",

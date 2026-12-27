@@ -6,13 +6,6 @@
     "ui.hole_far_cs_diameter": "Far countersink ⌀",
     "ui.hole_far_side": "Far Side"
   },
-  "af": {
-    "ui.hole_far_cb_depth": "Ver versinkgatdiepte",
-    "ui.hole_far_cb_diameter": "Ver versinkgat ⌀",
-    "ui.hole_far_cs_angle": "Ver versinkhoek",
-    "ui.hole_far_cs_diameter": "Ver versink ⌀",
-    "ui.hole_far_side": "Ver Kant"
-  },
   "ar": {
     "ui.hole_far_cb_depth": "عمق التوسيع الأسطواني في الجانب البعيد",
     "ui.hole_far_cb_diameter": "قطر التوسيع الأسطواني في الجانب البعيد ⌀",

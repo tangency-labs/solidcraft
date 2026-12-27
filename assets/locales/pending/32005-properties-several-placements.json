@@ -3,10 +3,6 @@
     "properties.placements": "Placements",
     "properties.placements_count": "{count} placements"
   },
-  "af": {
-    "properties.placements": "Plasings",
-    "properties.placements_count": "{count} plasings"
-  },
   "ar": {
     "properties.placements": "المواضع",
     "properties.placements_count": "{count} مواضع"

@@ -13,20 +13,6 @@
     "diagnostic.profile_side_right": "right of {curve}",
     "diagnostic.profile_side_both": "on both sides of {curve}"
   },
-  "af": {
-    "diagnostic.profile_cut_by_curve": "die profiel van {sketch} begrens deur {curves} word nou deur 'n ander kromme gesny; gebruik die {count} stukke daarbinne (eilande daarbinne bly gate)",
-    "diagnostic.profile_fallback_gone": "{curves} nie meer daarop nie",
-    "diagnostic.profile_fallback_new": "{curves} nuut",
-    "diagnostic.profile_hairline": "geen profiel van {sketch} word meer presies deur {curves} begrens nie ({gone} nie meer daarop nie, 'n haarlynstuk wat die profielsoektog nou uitlaat); gebruik die profiel met die res van sy krommes",
-    "diagnostic.profile_shared_curves": "geen profiel van {sketch} word meer presies deur {curves} begrens nie ({changes}); gebruik die profiel wat {shared} van sy {total} krommes deel",
-    "diagnostic.profile_side_both": "aan albei kante van {curve}",
-    "diagnostic.profile_side_inside": "binne {curve}",
-    "diagnostic.profile_side_left": "links van {curve}",
-    "diagnostic.profile_side_outside": "buite {curve}",
-    "diagnostic.profile_side_right": "regs van {curve}",
-    "diagnostic.profile_sided_cut": "die profiel van {sketch} wat {sides} lê, word nou deur 'n ander kromme gesny; gebruik die {count} stukke daarbinne (eilande daarbinne bly gate)",
-    "diagnostic.profile_sided_shared": "geen profiel van {sketch} lê meer {sides} nie; gebruik die profiel wat op dieselfde manier op {shared} van daardie {total} krommes lê"
-  },
   "zh": {
     "diagnostic.profile_cut_by_curve": "{sketch} 中由 {curves} 围成的轮廓现在被另一条曲线切断；改用其中的 {count} 个部分（其中岛屿仍作为孔保留）",
     "diagnostic.profile_shared_curves": "{sketch} 中不再有恰好由 {curves} 围成的轮廓（{changes}）；改用与其 {total} 条曲线中 {shared} 条相同的轮廓",

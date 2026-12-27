@@ -1,10 +1,4 @@
 {
-  "af": {
-    "browser.kept_by_link": "Gehou deur die gekoppelde ontwerp {name}: verander dit in daardie ontwerp.",
-    "cmd.component_link_mode": "Verander Skakelmodus",
-    "insert_design.keep_components": "Hou sy komponente",
-    "ui.link_keep_components": "Hou Sy Komponente"
-  },
   "ar": {
     "browser.kept_by_link": "تابع للتصميم المرتبط {name}: غيّره في ذلك التصميم.",
     "cmd.component_link_mode": "تغيير وضع الارتباط",

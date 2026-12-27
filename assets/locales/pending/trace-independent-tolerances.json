@@ -3,10 +3,6 @@
     "browser.trace_active_tolerance": "Tolerance — Region {number}",
     "browser.trace_independent": "Set tolerance per region"
   },
-  "af": {
-    "browser.trace_active_tolerance": "Toleransie — Streek {number}",
-    "browser.trace_independent": "Stel toleransie per streek"
-  },
   "ar": {
     "browser.trace_active_tolerance": "التفاوت — المنطقة {number}",
     "browser.trace_independent": "ضبط التفاوت لكل منطقة"

@@ -1,14 +1,4 @@
 {
-  "af": {
-    "parts.dimension.free_height": "Vrye hoogte",
-    "parts.dimension.shoulder": "Skouerdeursnee",
-    "parts.dimension.thread": "Skroefdraad",
-    "parts.dimension.thread_length": "Skroefdraadlengte",
-    "parts.family.set_screw_cone": "Seshoek-inbusstelskroef, keëlpunt",
-    "parts.family.set_screw_dog": "Seshoek-inbusstelskroef, tappenpunt",
-    "parts.family.shoulder_screw": "Skouerskroef",
-    "parts.family.spring_washer": "Veerwaster"
-  },
   "ar": {
     "parts.dimension.free_height": "الارتفاع الحر",
     "parts.dimension.shoulder": "قطر الكتف",

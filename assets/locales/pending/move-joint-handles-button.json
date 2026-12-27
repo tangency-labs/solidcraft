@@ -4,11 +4,6 @@
     "move.joint_handles_hint": "Move the part along its joint with handles in the view, for this move only.",
     "move.constrained_by_joint": "Constrained by joint"
   },
-  "af": {
-    "move.constrained_by_joint": "Beperk deur las",
-    "move.joint_handles": "Lashandvatsels",
-    "move.joint_handles_hint": "Skuif die onderdeel langs sy las met handvatsels in die aansig, slegs vir hierdie skuif."
-  },
   "ar": {
     "move.joint_handles": "مقابض المفصل",
     "move.joint_handles_hint": "حرّك الجزء على طول مفصله بمقابض في العرض، لهذه الحركة فقط.",

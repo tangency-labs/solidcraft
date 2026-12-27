@@ -12,19 +12,6 @@
     "ui.drawing_centre_line_tool.pick": "Click holes in one drawing view. 2 holes make a center mark on each and a center line between them, 3 or more a pitch circle.",
     "ui.drawing_panel.center_line": "Center Line"
   },
-  "af": {
-    "Center Line": "Middellyn",
-    "ui.drawing_centre_line_tool.circle": "{count} gate: 'n steeksirkel deur hulle.",
-    "ui.drawing_centre_line_tool.holes": "{count} gate",
-    "ui.drawing_centre_line_tool.line": "2 gate: 'n middelmerk op elk en 'n middellyn tussen hulle.",
-    "ui.drawing_centre_line_tool.none": "Nog geen gate gekies nie.",
-    "ui.drawing_centre_line_tool.not_round": "Kies 'n sirkel of boog.",
-    "ui.drawing_centre_line_tool.one": "1 gat: kies nog een vir 'n middellyn.",
-    "ui.drawing_centre_line_tool.one_view": "Kies gate in een aansig: hierdie gat is in 'n ander aansig.",
-    "ui.drawing_centre_line_tool.overshoot": "Oorskiet",
-    "ui.drawing_centre_line_tool.pick": "Klik gate in een tekeningaansig. 2 gate maak 'n middelmerk op elk en 'n middellyn tussen hulle, 3 of meer 'n steeksirkel.",
-    "ui.drawing_panel.center_line": "Middellyn"
-  },
   "ar": {
     "Center Line": "خط المركز",
     "ui.drawing_centre_line_tool.circle": "{count} ثقوب: دائرة خطوة تمر بها.",

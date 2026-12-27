@@ -2,9 +2,6 @@
   "en": {
     "plugin_error.memory_most_stopped": "This plugin needed more than {allowed} MiB of memory, the most any plugin can have, so no setting or request can raise it. Try a smaller file or another plugin, or tell the plugin's author."
   },
-  "af": {
-    "plugin_error.memory_most_stopped": "Hierdie inprop het meer as {allowed} MiB geheue nodig gehad, die meeste wat enige inprop kan hê, so geen instelling of versoek kan dit verhoog nie. Probeer 'n kleiner lêer of 'n ander inprop, of sê vir die inprop se outeur."
-  },
   "ar": {
     "plugin_error.memory_most_stopped": "احتاج هذا الملحق إلى أكثر من {allowed} MiB من الذاكرة، وهو أقصى ما يمكن أن يحصل عليه أي ملحق، لذا لا يمكن لأي إعداد أو طلب رفعه. جرّب ملفًا أصغر أو ملحقًا آخر، أو أبلغ مؤلف الملحق."
   },

@@ -10,17 +10,6 @@
     "section.reattach": "Reattach",
     "section.stale": "Reference unavailable. Showing the last cut. Reattach or detach."
   },
-  "af": {
-    "section.binding": "Posisie",
-    "section.detach": "Ontkoppel",
-    "section.fixed": "Vas",
-    "section.follow": "Volg verwysing",
-    "section.instance": "Instansie",
-    "section.keep_world": "Hou huidige wêreldposisie",
-    "section.pick_support": "Kies 'n konstruksiewerkvlak, as, vlak of rand om te volg.",
-    "section.reattach": "Heg weer aan",
-    "section.stale": "Verwysing nie beskikbaar nie. Wys die laaste sny. Heg weer aan of ontkoppel."
-  },
   "ar": {
     "section.binding": "الموضع",
     "section.detach": "فصل",

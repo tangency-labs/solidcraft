@@ -3,10 +3,6 @@
     "ui.rail_type": "Rail Type",
     "ui.rail_type_guide": "Guide"
   },
-  "af": {
-    "ui.rail_type": "Relingtipe",
-    "ui.rail_type_guide": "Gidsreling"
-  },
   "ar": {
     "ui.rail_type": "نوع الدليل",
     "ui.rail_type_guide": "توجيه"

@@ -2,9 +2,6 @@
   "en": {
     "ui.weld.notice.joints_lost": "{count} of the weld's joints are gone and were left out ({why}): the rest is built. They come back with their part."
   },
-  "af": {
-    "ui.weld.notice.joints_lost": "{count} van die sweislas se lasse is weg en is uitgelaat ({why}): die res is gebou. Hulle kom terug saam met hul onderdeel."
-  },
   "ar": {
     "ui.weld.notice.joints_lost": "{count} من وصلات اللحام لم تعد موجودة وتُركت ({why}): يُبنى الباقي. تعود مع جزئها."
   },

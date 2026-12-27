@@ -12,19 +12,6 @@
     "ui.material_review.similar_to": "Similar to",
     "ui.material_review.tensile_modulus": "Tensile modulus"
   },
-  "af": {
-    "material.editor.card_kept": "Hierdie paneel kan nog nie alles wysig wat hierdie kaart hou nie, so die kaart word soos dit is gehou. Jy kan steeds die naam en digtheid verander.",
-    "ui.material_review.description": "Beskrywing",
-    "ui.material_review.designations": "Ander benamings",
-    "ui.material_review.elongation_break": "Verlenging by breek",
-    "ui.material_review.flexural_modulus": "Buigmodulus",
-    "ui.material_review.flexural_strength": "Buigsterkte",
-    "ui.material_review.hardness": "Hardheid",
-    "ui.material_review.heat_deflection": "Warmte-defleksietemperatuur",
-    "ui.material_review.proof_stress": "Proefspanning",
-    "ui.material_review.similar_to": "Soortgelyk aan",
-    "ui.material_review.tensile_modulus": "Trekmodulus"
-  },
   "ar": {
     "material.editor.card_kept": "لا يمكن لهذه اللوحة بعد تحرير كل ما تحويه هذه البطاقة، لذا تبقى البطاقة كما هي. لا يزال بإمكانك تغيير الاسم والكثافة.",
     "ui.material_review.description": "الوصف",

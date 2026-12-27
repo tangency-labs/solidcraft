@@ -9,16 +9,6 @@
     "ui.pattern_saved_reference": "Saved reference",
     "ui.pattern_up_to_reference": "To Object"
   },
-  "af": {
-    "ui.pattern_offset_from": "Offset vanaf",
-    "ui.pattern_offset_from_2": "Offset vanaf",
-    "ui.pattern_reference_1": "Verwysing",
-    "ui.pattern_reference_2": "Verwysing",
-    "ui.pattern_reference_direction_2": "Kies Rigting 2 vir die tweede verwysing.",
-    "ui.pattern_reference_tip": "Kies 'n reguit rand loodreg op hierdie rigting, 'n plat vlak, of 'n werkvlak.",
-    "ui.pattern_saved_reference": "Gestoorde verwysing",
-    "ui.pattern_up_to_reference": "Na Voorwerp"
-  },
   "ar": {
     "ui.pattern_offset_from": "الإزاحة عن المرجع",
     "ui.pattern_offset_from_2": "الإزاحة عن المرجع",

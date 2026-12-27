@@ -4,11 +4,6 @@
     "ui.agent_follow_opened_tabs_note": "Switch to a design tab opened by the Assistant. Off: Assistant-opened tabs open in the background without stealing the active tab.",
     "ui.agent_follow_opened_tabs_tip": "Follow tabs opened by the Assistant (click to open in background)"
   },
-  "af": {
-    "ui.agent_follow_opened_tabs": "Volg oortjies wat die Assistent oopmaak",
-    "ui.agent_follow_opened_tabs_note": "Skakel oor na 'n ontwerpoortjie wat die Assistent oopgemaak het. Af: oortjies wat die Assistent oopmaak, maak in die agtergrond oop sonder om die aktiewe oortjie te steel.",
-    "ui.agent_follow_opened_tabs_tip": "Volg oortjies wat die Assistent oopmaak (klik om in die agtergrond oop te maak)"
-  },
   "fr": {
     "ui.agent_follow_opened_tabs": "Suivre les onglets ouverts par l’Assistant",
     "ui.agent_follow_opened_tabs_note": "Basculer vers un onglet de conception ouvert par l’Assistant. Désactivé : les onglets ouverts par l’Assistant s’ouvrent en arrière-plan sans quitter l’onglet actif.",

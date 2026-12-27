@@ -5,12 +5,6 @@
     "prefs.theme_option_accent": "Accent",
     "prefs.theme_option_accent_help": "Selection, highlights and controls; workspace and status colors keep their meaning."
   },
-  "af": {
-    "prefs.accent_custom": "Pasgemaakte aksentkleur",
-    "prefs.accent_vibrancy": "Lewendigheid",
-    "prefs.theme_option_accent": "Aksent",
-    "prefs.theme_option_accent_help": "Seleksie, verligtings en kontroles; werkspasie- en statuskleure hou hul betekenis."
-  },
   "ar": {
     "prefs.accent_custom": "لون مميز مخصص",
     "prefs.accent_vibrancy": "الكثافة اللونية",

@@ -1,11 +1,4 @@
 {
-  "af": {
-    "ui.drawing_view_to_sheet.copied": "Gekopieer na {sheet}.",
-    "ui.drawing_view_to_sheet.here": "Die aansig is op hierdie vel.",
-    "ui.drawing_view_to_sheet.moved": "Geskuif na {sheet}.",
-    "ui.drawing_view_to_sheet.outside": "Aansigte buite die tekeningarea van {sheet}: {count}.",
-    "ui.drawing_view_to_sheet.select_view": "Kies eers 'n aansig op die vel."
-  },
   "ar": {
     "ui.drawing_view_to_sheet.here": "هذا المسقط على هذه الورقة.",
     "ui.drawing_view_to_sheet.select_view": "حدِّد مسقطًا على الورقة أولًا.",

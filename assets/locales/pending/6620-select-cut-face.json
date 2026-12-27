@@ -6,13 +6,6 @@
     "status.selected.cut_face_one": "{count} cut face",
     "status.selected.cut_face_other": "{count} cut faces"
   },
-  "af": {
-    "cut_face.name": "Snyvlak",
-    "cut_face.no_model_face": "Dit is 'n snyvlak van die deursnit, nie 'n vlak van die liggaam nie. Kies 'n vlak van die liggaam self.",
-    "cut_face.of_body": "Snyvlak van {body}",
-    "status.selected.cut_face_one": "{count} snyvlak",
-    "status.selected.cut_face_other": "{count} snyvlakke"
-  },
   "ar": {
     "cut_face.name": "وجه القطع",
     "cut_face.of_body": "وجه القطع في {body}",

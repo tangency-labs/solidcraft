@@ -2,9 +2,6 @@
   "en": {
     "ui.drawing_panel.scale_unread": "Type the scale as 1:2, as a number such as 3 or 0.5, or as a fraction such as 1/4."
   },
-  "af": {
-    "ui.drawing_panel.scale_unread": "Tik die skaal as 1:2, as 'n getal soos 3 of 0.5, of as 'n breuk soos 1/4."
-  },
   "ar": {
     "ui.drawing_panel.scale_unread": "اكتب مقياس الرسم بالصيغة 1:2، أو كرقم مثل 3 أو 0.5، أو ككسر مثل 1/4."
   },

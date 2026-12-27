@@ -3,10 +3,6 @@
     "forms.insert.symmetry_off": "Turn Symmetry Off",
     "forms.insert.symmetry_on": "Insert Point doesn't work while circular symmetry is on."
   },
-  "af": {
-    "forms.insert.symmetry_off": "Skakel Simmetrie Af",
-    "forms.insert.symmetry_on": "Voeg Punt In werk nie terwyl sirkelsimmetrie aan is nie."
-  },
   "de": {
     "forms.insert.symmetry_off": "Symmetrie ausschalten",
     "forms.insert.symmetry_on": "„Punkt einfügen“ ist nicht möglich, solange die Kreissymmetrie eingeschaltet ist."

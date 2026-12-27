@@ -3,10 +3,6 @@
     "ui.mirror_ok_joins": "The copy touches its body, so the operation is now Join. Press OK again to apply it, or pick New Body.",
     "ui.mirror_ok_new_body": "The copy is apart from its body, so the operation is now New Body. Press OK again to apply it."
   },
-  "af": {
-    "ui.mirror_ok_joins": "Die kopie raak sy liggaam, so die operasie is nou Voeg saam. Druk weer OK om dit toe te pas, of kies Nuwe Liggaam.",
-    "ui.mirror_ok_new_body": "Die kopie is weg van sy liggaam, so die operasie is nou Nuwe Liggaam. Druk weer OK om dit toe te pas."
-  },
   "ar": {
     "ui.mirror_ok_joins": "النسخة تلامس جسمها، لذا أصبحت العملية الآن ضم. اضغط موافق مرة أخرى لتطبيقها، أو اختر جسم جديد.",
     "ui.mirror_ok_new_body": "النسخة منفصلة عن جسمها، لذا أصبحت العملية الآن جسم جديد. اضغط موافق مرة أخرى لتطبيقها."

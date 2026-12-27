@@ -3,10 +3,6 @@
     "ui.sketch_menu.cancel_arc": "Cancel Arc",
     "ui.sketch_menu.cancel_circle": "Cancel Circle"
   },
-  "af": {
-    "ui.sketch_menu.cancel_arc": "Kanselleer Boog",
-    "ui.sketch_menu.cancel_circle": "Kanselleer Sirkel"
-  },
   "de": {
     "ui.sketch_menu.cancel_arc": "Bogen abbrechen",
     "ui.sketch_menu.cancel_circle": "Kreis abbrechen"

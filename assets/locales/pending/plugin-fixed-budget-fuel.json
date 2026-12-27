@@ -2,9 +2,6 @@
   "en": {
     "plugin_error.fuel_fixed_budget": "This plugin's listener or workspace-hook entry used all {allowed} fuel. These entries have a fixed budget that no setting can raise. Ask the plugin author to make the entry do less work."
   },
-  "af": {
-    "plugin_error.fuel_fixed_budget": "Hierdie inprop se luisteraar- of werkspasiehaak-inskrywing het al {allowed} brandstof gebruik. Hierdie inskrywings het 'n vaste begroting wat geen instelling kan verhoog nie. Vra die inprop-outeur om die inskrywing minder werk te laat doen."
-  },
   "es": {
     "plugin_error.fuel_fixed_budget": "La entrada de escucha o de gancho de espacio de trabajo de este complemento ha usado todo el combustible ({allowed}). Estas entradas tienen un presupuesto fijo que ningún ajuste puede aumentar. Pida al autor del complemento que reduzca el trabajo de la entrada."
   },

@@ -4,11 +4,6 @@
     "ui.fillet_flip_sides_tip": "Swap which face gets Distance 1 and Distance 2. Distance 1 starts on the more upward-facing face.",
     "ui.fillet_two_distance": "Two distances"
   },
-  "af": {
-    "ui.fillet_flip_sides": "Ruil kante om",
-    "ui.fillet_flip_sides_tip": "Ruil watter vlak Afstand 1 en Afstand 2 kry. Afstand 1 begin op die vlak wat meer opwaarts wys.",
-    "ui.fillet_two_distance": "Twee afstande"
-  },
   "ar": {
     "ui.fillet_flip_sides": "تبديل الجانبين",
     "ui.fillet_flip_sides_tip": "بدّل الوجه الذي يأخذ المسافة 1 والوجه الذي يأخذ المسافة 2. تبدأ المسافة 1 على الوجه الأكثر اتجاهًا إلى الأعلى.",

@@ -11,18 +11,6 @@
     "dialog.move_constraint_slider": "Constrained by joint \"{joint}\" — Slider (1 DOF): moves along joint Z only.",
     "dialog.move_constraint_zero_dof": "Fully constrained (0 DOF): {reason}. Move the anchored parent or edit the joint instead."
   },
-  "af": {
-    "dialog.move_constraint_complex": "Gedeeltelik beperk ({dof} DOF) deur {joints}. Sleep direk in die aansig of gebruik Dryf Las om langs sy meganisme te beweeg.",
-    "dialog.move_constraint_cylindrical": "Beperk deur las \"{joint}\" — Silindries (2 DOF): beweeg slegs langs en draai slegs om las-Z.",
-    "dialog.move_constraint_fixed": "Volledig beperk: {reason}.",
-    "dialog.move_constraint_joints_fallback": "lasse",
-    "dialog.move_constraint_parallel": "Beperk deur las \"{joint}\" — Parallel (4 DOF): skuif vry en draai slegs om las-Z.",
-    "dialog.move_constraint_pin_slot": "Beperk deur las \"{joint}\" — Pen-gleuf (2 DOF): beweeg slegs langs las-X en draai slegs om las-Z.",
-    "dialog.move_constraint_planar": "Beperk deur las \"{joint}\" — Planêr (3 DOF): beweeg in die las-XY-vlak en draai slegs om las-Z.",
-    "dialog.move_constraint_revolute": "Beperk deur las \"{joint}\" — Draaiend (1 DOF): draai slegs om las-Z.",
-    "dialog.move_constraint_slider": "Beperk deur las \"{joint}\" — Glyer (1 DOF): beweeg slegs langs las-Z.",
-    "dialog.move_constraint_zero_dof": "Volledig beperk (0 DOF): {reason}. Skuif eerder die vasgepende ouer of wysig die las."
-  },
   "ar": {
     "dialog.move_constraint_complex": "مقيّد جزئيًا ({dof} درجة حرية) بواسطة {joints}. اسحب مباشرة في منفذ العرض أو استخدم تحريك المفصل للتحرك على طول الآلية.",
     "dialog.move_constraint_cylindrical": "مقيّد بالمفصل \"{joint}\" — أسطواني (درجتا حرية): يتحرك ويدور حول محور Z للمفصل فقط.",

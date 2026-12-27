@@ -5,12 +5,6 @@
     "forms.scale_snap.increment": "Scale increment",
     "forms.scale_snap.invalid": "Enter a finite scale increment between 0.001 and 100."
   },
-  "af": {
-    "forms.scale_snap.enabled": "Vang skaal vas",
-    "forms.scale_snap.help": "Skaal in hele stappe van die inkrement vanaf 1, langs elke geskaalde as of eenvormig met die middelhandvatsel. Die inkrement is vas tot loslating. Ctrl/Cmd slaan vasvang oor; Alt slaan dit ook oor wanneer dit in die bestaande sleepgreepvoorkeur geaktiveer is.",
-    "forms.scale_snap.increment": "Skaalinkrement",
-    "forms.scale_snap.invalid": "Voer 'n eindige skaalinkrement tussen 0.001 en 100 in."
-  },
   "en-GB": {
     "forms.scale_snap.help": "Scale in whole steps of the increment from 1, along each scaled axis or uniformly with the centre handle. The increment is frozen until release. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
   },

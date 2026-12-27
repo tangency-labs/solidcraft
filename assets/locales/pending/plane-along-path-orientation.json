@@ -3,10 +3,6 @@
     "ui.path_plane_across": "Across",
     "ui.path_plane_along": "Along"
   },
-  "af": {
-    "ui.path_plane_across": "Dwars",
-    "ui.path_plane_along": "Langs"
-  },
   "ar": {
     "ui.path_plane_across": "عرضي",
     "ui.path_plane_along": "طولي"

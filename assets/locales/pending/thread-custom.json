@@ -1,22 +1,4 @@
 {
-  "af": {
-    "thread.angle": "Hoek",
-    "thread.custom_hint": "bv. Pasgemaak 10x1.5x60",
-    "thread.custom_row_error": "{row}: {why}",
-    "thread.diameter": "Deursnee",
-    "thread.group.custom": "Pasgemaakte skroefdrade",
-    "thread.pitch": "Steek",
-    "thread.profile": "Profiel",
-    "thread.profile.acme": "29° Acme",
-    "thread.profile.buttress_3_30": "3°/30° steundraad",
-    "thread.profile.buttress_7_45": "7°/45° steundraad",
-    "thread.profile.square": "Vierkantig",
-    "thread.profile.trapezoidal": "30° trapesvormig",
-    "thread.profile.v55": "55° V",
-    "thread.profile.v60": "60° V",
-    "thread.profile.v_angle": "V teen 'n hoek",
-    "thread.series.custom": "Pasgemaak"
-  },
   "ar": {
     "thread.angle": "زاوية السن",
     "thread.custom_hint": "مثال: Custom 10x1.5x60",

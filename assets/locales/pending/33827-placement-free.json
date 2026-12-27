@@ -2,9 +2,6 @@
   "en": {
     "browser.placement_free": "Can still move: {count} of 6 degrees of freedom left."
   },
-  "af": {
-    "browser.placement_free": "Kan nog beweeg: {count} van 6 vryheidsgrade oor."
-  },
   "ar": {
     "browser.placement_free": "لا يزال قابلًا للحركة: تبقّى {count} من 6 درجات حرية."
   },

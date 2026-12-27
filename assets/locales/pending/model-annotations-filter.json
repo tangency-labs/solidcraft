@@ -10,17 +10,6 @@
     "ui.annotations_show_frames": "Show Frames",
     "ui.annotations_show_notes": "Show Notes"
   },
-  "af": {
-    "ui.annotations_hide_datums": "Versteek Datums",
-    "ui.annotations_hide_dimensions": "Versteek Afmetings",
-    "ui.annotations_hide_frames": "Versteek Rame",
-    "ui.annotations_hide_notes": "Versteek Notas",
-    "ui.annotations_notes": "Notas",
-    "ui.annotations_show_datums": "Wys Datums",
-    "ui.annotations_show_dimensions": "Wys Afmetings",
-    "ui.annotations_show_frames": "Wys Rame",
-    "ui.annotations_show_notes": "Wys Notas"
-  },
   "ar": {
     "ui.annotations_hide_datums": "إخفاء المعالم المرجعية",
     "ui.annotations_hide_dimensions": "إخفاء الأبعاد",

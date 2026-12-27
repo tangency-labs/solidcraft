@@ -16,23 +16,6 @@
     "browser.trace_resolution_source": "Source image",
     "browser.trace_start_failed": "Could not start image tracing: {error}"
   },
-  "af": {
-    "browser.trace_computation_failed": "Beeldnasporing het nie voltooi nie. Probeer weer.",
-    "browser.trace_computing": "Spoor beeld na…",
-    "browser.trace_load_fluid": "Vinnig",
-    "browser.trace_load_heavy": "Swaar berekening",
-    "browser.trace_load_measurement": "Voorskou: {state} · {ms} ms",
-    "browser.trace_load_moderate": "Matige las",
-    "browser.trace_load_pending": "Voorskou: wag vir meting",
-    "browser.trace_resolution": "Resolusie",
-    "browser.trace_resolution_1024": "1024 px",
-    "browser.trace_resolution_2048": "2048 px",
-    "browser.trace_resolution_4096": "4096 px",
-    "browser.trace_resolution_512": "512 px",
-    "browser.trace_resolution_cost": "Hoër resolusies gebruik meer tyd en geheue.",
-    "browser.trace_resolution_source": "Bronbeeld",
-    "browser.trace_start_failed": "Kon nie beeldnasporing begin nie: {error}"
-  },
   "ar": {
     "browser.trace_computation_failed": "لم يكتمل تتبع الصورة. أعد المحاولة.",
     "browser.trace_computing": "جارٍ تتبع الصورة…",

@@ -6,13 +6,6 @@
     "ui.pattern_skip_restore_whole_note": "Restore the whole instance when some of its source members cannot be selected individually.",
     "ui.pattern_skip_unavailable": "Individual selection is unavailable for some source members."
   },
-  "af": {
-    "ui.pattern_skip_computing": "Bereken tans patroonmerkers…",
-    "ui.pattern_skip_failed": "Patroonmerkers kon nie bereken word nie. {error}",
-    "ui.pattern_skip_restore_instance": "Herstel instansie {number}",
-    "ui.pattern_skip_restore_whole_note": "Herstel die hele instansie wanneer sommige van sy bronlede nie individueel gekies kan word nie.",
-    "ui.pattern_skip_unavailable": "Individuele seleksie is nie beskikbaar vir sommige bronlede nie."
-  },
   "ar": {
     "ui.pattern_skip_computing": "جارٍ حساب علامات النمط…",
     "ui.pattern_skip_failed": "تعذّر حساب علامات النمط. {error}",

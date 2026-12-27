@@ -9,16 +9,6 @@
     "diagnostic.delete_face_grew_lump": "Delete Face: also removed {count} faces (the rest of this boss or pocket)",
     "diagnostic.delete_face_grew_lump_one": "Delete Face: also removed 1 face (the rest of this boss or pocket)"
   },
-  "af": {
-    "diagnostic.delete_face_grew_emptied": "Vee Vlak uit: het ook {count} vlakke verwyder (die vlakke wat die herstel tot niks gekrimp het)",
-    "diagnostic.delete_face_grew_emptied_one": "Vee Vlak uit: het ook 1 vlak verwyder (die vlak wat die herstel tot niks gekrimp het)",
-    "diagnostic.delete_face_grew_enclosed": "Vee Vlak uit: het ook {count} vlakke verwyder (die vlakke wat deur die keuse ingesluit is)",
-    "diagnostic.delete_face_grew_enclosed_one": "Vee Vlak uit: het ook 1 vlak verwyder (die vlak wat deur die keuse ingesluit is)",
-    "diagnostic.delete_face_grew_lump": "Vee Vlak uit: het ook {count} vlakke verwyder (die res van hierdie uitsteeksel of sak)",
-    "diagnostic.delete_face_grew_lump_one": "Vee Vlak uit: het ook 1 vlak verwyder (die res van hierdie uitsteeksel of sak)",
-    "diagnostic.delete_face_grew_stranded": "Vee Vlak uit: het ook {count} vlakke verwyder (die vlakke wat niks gehad het om teen toe te maak nie)",
-    "diagnostic.delete_face_grew_stranded_one": "Vee Vlak uit: het ook 1 vlak verwyder (die vlak wat niks gehad het om teen toe te maak nie)"
-  },
   "de": {
     "diagnostic.delete_face_grew_enclosed": "Fläche löschen: {count} weitere Flächen entfernt (die von der Auswahl eingeschlossenen Flächen)",
     "diagnostic.delete_face_grew_enclosed_one": "Fläche löschen: 1 weitere Fläche entfernt (die von der Auswahl eingeschlossene Fläche)",

@@ -4,11 +4,6 @@
     "ui.animation_saved_loop": "Saved {path}, but the motion stops short at frame {frame}: the loop through {joint} can't close any further",
     "ui.animation_saved_unmoved": "Saved {path}, but {joint} moves nothing: {reason}"
   },
-  "af": {
-    "ui.animation_saved_contact": "{path} gestoor, maar die beweging stop kort by raam {frame}: {a} sou deur {b} gaan",
-    "ui.animation_saved_loop": "{path} gestoor, maar die beweging stop kort by raam {frame}: die lus deur {joint} kan nie verder toemaak nie",
-    "ui.animation_saved_unmoved": "{path} gestoor, maar {joint} beweeg niks: {reason}"
-  },
   "de": {
     "ui.animation_saved_contact": "{path} gespeichert, aber die Bewegung endet vorzeitig bei Bild {frame}: {a} würde {b} durchdringen",
     "ui.animation_saved_loop": "{path} gespeichert, aber die Bewegung endet vorzeitig bei Bild {frame}: Die Schleife durch {joint} lässt sich nicht weiter schließen",

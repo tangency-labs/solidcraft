@@ -3,10 +3,6 @@
     "cmd.browser_expand_visible": "Expand All Visible",
     "ui.browser_expand_visible_below": "Expand Visible Below"
   },
-  "af": {
-    "cmd.browser_expand_visible": "Vou Alle Sigbares uit",
-    "ui.browser_expand_visible_below": "Vou Sigbare Onder Oop"
-  },
   "ar": {
     "cmd.browser_expand_visible": "توسيع كل العناصر المرئية",
     "ui.browser_expand_visible_below": "توسيع العناصر المرئية بالأسفل"

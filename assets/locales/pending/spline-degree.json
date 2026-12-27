@@ -4,11 +4,6 @@
     "ui.spline_degree_tip": "The degree the control point spline is drawn at, from 1 to 9. 3 is a cubic.",
     "ui.spline_degree_3d_cubic": "The curve left the sketch plane, so it was drawn as a 3D control point spline, which is always a cubic. The Degree setting applies only to a spline on the plane."
   },
-  "af": {
-    "ui.spline_degree": "Graad",
-    "ui.spline_degree_3d_cubic": "Die kromme het die sketswerkvlak verlaat, so dit is as 'n 3D-beheerpunt-Spline geteken, wat altyd 'n kubiek is. Die Graad-instelling geld net vir 'n Spline op die werkvlak.",
-    "ui.spline_degree_tip": "Die graad waarop die beheerpunt-Spline geteken word, van 1 tot 9. 3 is 'n kubiek."
-  },
   "ar": {
     "ui.spline_degree": "الدرجة",
     "ui.spline_degree_tip": "الدرجة التي يُرسم بها المنحنى الشريحي بنقاط التحكم، من 1 إلى 9. الدرجة 3 منحنى تكعيبي.",

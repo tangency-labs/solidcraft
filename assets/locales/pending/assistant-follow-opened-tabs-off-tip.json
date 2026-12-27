@@ -2,9 +2,6 @@
   "en": {
     "ui.agent_follow_opened_tabs_off_tip": "Open Assistant tabs in background (click to follow opened tabs)"
   },
-  "af": {
-    "ui.agent_follow_opened_tabs_off_tip": "Maak Assistent-oortjies in die agtergrond oop (klik om oopgemaakte oortjies te volg)"
-  },
   "fr": {
     "ui.agent_follow_opened_tabs_off_tip": "Ouvrir les onglets de l’Assistant en arrière-plan (cliquer pour suivre les onglets ouverts)"
   },

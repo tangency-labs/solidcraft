@@ -4,11 +4,6 @@
     "ui.annotations_show_welds": "Show weld symbols",
     "ui.annotations_welds": "Weld Symbols"
   },
-  "af": {
-    "ui.annotations_hide_welds": "Versteek sweissimbole",
-    "ui.annotations_show_welds": "Wys sweissimbole",
-    "ui.annotations_welds": "Sweissimbole"
-  },
   "ar": {
     "ui.annotations_hide_welds": "إخفاء رموز اللحام",
     "ui.annotations_show_welds": "إظهار رموز اللحام",

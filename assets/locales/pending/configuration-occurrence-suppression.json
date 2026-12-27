@@ -1,8 +1,4 @@
 {
-  "af": {
-    "config.add_suppress_occurrence": "Onderdruk voorkoms {name}",
-    "config.suppress_occurrence": "Onderdruk Voorkoms: {name}"
-  },
   "ar": {
     "config.add_suppress_occurrence": "تعطيل النسخة {name}",
     "config.suppress_occurrence": "تعطيل النسخة: {name}"

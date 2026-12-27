@@ -5,12 +5,6 @@
     "sketch.hint.blend_curve3d": "3D Blend Curve: click an end of a 3D curve, then an end of another; right-click or Esc to start over",
     "sketch.blend_curve3d.no_end": "Click near an end of a 3D curve or of an included model edge."
   },
-  "af": {
-    "cmd.sketch_blend_curve3d": "3D-Mengkromme",
-    "help.sketch.blend_curve3d": "Las 'n ent van een 3D-kromme aan 'n ent van 'n ander met 'n gladde kromme wat raaklynig aan albei is, met 3D-Skets aan. Gebruik dit om 'n gaping te oorbrug tussen krommes of ingeslote modelrande wat die sketsvlak verlaat.",
-    "sketch.blend_curve3d.no_end": "Klik naby 'n ent van 'n 3D-kromme of van 'n ingeslote modelrand.",
-    "sketch.hint.blend_curve3d": "3D-Oorgangskromme: klik 'n ent van 'n 3D-kromme, dan 'n ent van 'n ander; regsklik of Esc om oor te begin"
-  },
   "ar": {
     "cmd.sketch_blend_curve3d": "منحنى مزج ثلاثي الأبعاد",
     "help.sketch.blend_curve3d": "يصل نهاية منحنى ثلاثي الأبعاد بنهاية منحنى آخر بمنحنى ناعم مماس لكليهما، مع تفعيل الرسم ثلاثي الأبعاد. استخدمه لسد الفجوة بين منحنيات أو حواف نموذج مضمّنة خارجة عن مستوى الرسم.",

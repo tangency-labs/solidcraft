@@ -10,17 +10,6 @@
     "cmd.markup_reply": "Reply to Markup",
     "cmd.markup_resolve": "Resolve Markup"
   },
-  "af": {
-    "cmd.markup_add": "Voeg Merkop by",
-    "cmd.markup_delete": "Vee Merkop uit",
-    "cmd.markup_edit": "Wysig Merkop",
-    "cmd.markup_image": "Merkopprent",
-    "cmd.markup_list": "Lys Merkoppe",
-    "cmd.markup_reject": "Verwerp Merkop",
-    "cmd.markup_reopen": "Heropen Merkop",
-    "cmd.markup_reply": "Antwoord op Merkop",
-    "cmd.markup_resolve": "Los Merkop op"
-  },
   "ar": {
     "cmd.markup_add": "إضافة ملاحظة مراجعة",
     "cmd.markup_delete": "حذف ملاحظة المراجعة",

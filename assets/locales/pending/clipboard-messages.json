@@ -14,21 +14,6 @@
     "clipboard.select_to_copy": "Select sketch geometry, bodies or timeline features to copy",
     "clipboard.select_to_cut": "Select components, bodies, sketches or timeline features to cut"
   },
-  "af": {
-    "clipboard.already_there": "Reeds in daardie komponent: niks om te skuif nie",
-    "clipboard.components_gone": "Niks om te plak nie: die gekopieerde komponente is weg",
-    "clipboard.design_copied": "Ontwerp gekopieer: skakel oor na die samestelling en plak om 'n gekoppelde komponent in te voeg",
-    "clipboard.design_into_itself": "'n Ontwerp kan nie in homself geplak word nie: plak dit as 'n gekoppelde komponent in 'n ander ontwerp",
-    "clipboard.linked_pasted": "Gekoppelde komponent geplak: gebruik Skuif/Kopieer om dit te posisioneer",
-    "clipboard.nothing_features": "Niks om te plak nie: kopieer eers liggame of tydlynbewerkings",
-    "clipboard.nothing_sketch": "Niks om te plak nie: kopieer eers sketsmeetkunde",
-    "clipboard.save_before_link": "Stoor hierdie ontwerp voordat jy dit as 'n gekoppelde komponent kopieer",
-    "clipboard.select_bodies_to_cut": "Kies liggame (of, in 'n skets, sketsmeetkunde) om te knip",
-    "clipboard.select_sketch_to_copy": "Kies sketsmeetkunde om te kopieer",
-    "clipboard.select_sketch_to_cut": "Kies sketsmeetkunde om te knip",
-    "clipboard.select_to_copy": "Kies sketsmeetkunde, liggame of tydlynbewerkings om te kopieer",
-    "clipboard.select_to_cut": "Kies komponente, liggame, sketse of tydlynbewerkings om te knip"
-  },
   "es": {
     "clipboard.already_there": "Ya está en ese componente: no hay nada que mover",
     "clipboard.components_gone": "No hay nada que pegar: los componentes copiados ya no existen",

@@ -9,16 +9,6 @@
     "sdf_export.simple_collisions": "Simple collision shapes",
     "sdf_export.simple_collisions_help": "Off by default. Each body whose Collision Shape is Automatic collides as the box, cylinder or sphere that fits it best. A simulator computes these much faster than a mesh."
   },
-  "af": {
-    "sdf_export.mesh_paths": "Maaspaaie",
-    "sdf_export.mesh_paths_both": "model:// en file://",
-    "sdf_export.mesh_paths_file": "file:// (RViz)",
-    "sdf_export.mesh_paths_help": "Hoe model.sdf sy mase en beelde noem. Gazebo vind model:// deur sy hulpbronpad. RViz lees file://, die volle pad van die modelgids. Die laaste keuse skryf albei: model.sdf met model:// en model_file_uris.sdf met file://.",
-    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
-    "sdf_export.mesh_paths_relative": "Relatief tot model.sdf",
-    "sdf_export.simple_collisions": "Eenvoudige botsingsvorms",
-    "sdf_export.simple_collisions_help": "By verstek af. Elke liggaam waarvan Botsingsvorm Outomaties is, bots as die blok, silinder of bol wat dit die beste pas. 'n Simulator bereken hierdie baie vinniger as 'n maas."
-  },
   "ar": {
     "sdf_export.mesh_paths": "مسارات الشبكات",
     "sdf_export.mesh_paths_both": "model:// و file://",

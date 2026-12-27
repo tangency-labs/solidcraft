@@ -4,11 +4,6 @@
     "pattern.spacing_measured": "Measured",
     "pattern.spacing_straight": "Straight line"
   },
-  "af": {
-    "pattern.spacing_along_path": "Langs pad",
-    "pattern.spacing_measured": "Gemeet",
-    "pattern.spacing_straight": "Reguit lyn"
-  },
   "ar": {
     "pattern.spacing_along_path": "على طول المسار",
     "pattern.spacing_measured": "طريقة القياس",

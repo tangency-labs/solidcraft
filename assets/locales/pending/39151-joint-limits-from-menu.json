@@ -5,12 +5,6 @@
     "ui.reach_enable_drag": "On the navigation bar, change Drag from Nothing to move parts.",
     "ui.reach_finish_edit": "Finish or cancel the current edit before dragging a part."
   },
-  "af": {
-    "ui.joints_none_move": "Geen las kan nog beweeg nie. Voeg eers een by met Las.",
-    "ui.reach_by_dragging": "Sleep die onderdeel in die aansig na waar dit moet gaan. Sy lasse volg, binne hul perke.",
-    "ui.reach_enable_drag": "Verander op die navigasiebalk Sleep van Niks om onderdele te skuif.",
-    "ui.reach_finish_edit": "Voltooi of kanselleer die huidige redigering voordat jy 'n onderdeel sleep."
-  },
   "ar": {
     "ui.joints_none_move": "لا يوجد مفصل قابل للحركة بعد. أضف واحدًا أولًا باستخدام «مفصل».",
     "ui.reach_by_dragging": "اسحب القطعة في العرض إلى الموضع المطلوب. تتبعها مفاصلها ضمن حدودها.",

@@ -2,9 +2,6 @@
   "en": {
     "sketch.dimension_added_driven_text": "A text is placed by its start point, not by dimensions, so this one was added as a driven (reference) dimension. To move the text, use Edit Text: its position also takes parameters"
   },
-  "af": {
-    "sketch.dimension_added_driven_text": "'n Teks word deur sy beginpunt geplaas, nie deur afmetings nie, so hierdie een is as 'n aangedrewe (verwysings)afmeting bygevoeg. Om die teks te skuif, gebruik Wysig Teks: sy posisie neem ook parameters"
-  },
   "de": {
     "sketch.dimension_added_driven_text": "Ein Text wird über seinen Startpunkt platziert, nicht über Maße, daher wurde dieses Maß als abhängiges Maß (Referenzmaß) hinzugefügt. Zum Verschieben des Texts „Text bearbeiten“ verwenden: Seine Position nimmt auch Parameter an"
   },

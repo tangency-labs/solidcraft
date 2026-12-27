@@ -14,21 +14,6 @@
     "ui.weld.process.72": "72 · Electroslag",
     "ui.weld.process.group.other": "Other"
   },
-  "af": {
-    "prefs.process_textures": "Wys prosestekstuur op sweiskrale",
-    "prefs.process_textures_help": "Rimpels en kleure van elke sweis se proses, geteken op sy kraal. Die vorm bly dieselfde.",
-    "prefs.weld_bead_colour": "Standaard sweiskraalkleur",
-    "prefs.weld_bead_colour_help": "Kleur vir sweiskrale wat geen eie kleur het nie.",
-    "ui.weld.process.114": "114 · Selfbeskermde vloeikern",
-    "ui.weld.process.24": "24 · Flits",
-    "ui.weld.process.25": "25 · Weerstandstomp",
-    "ui.weld.process.45": "45 · Diffusie",
-    "ui.weld.process.47": "47 · Gasdruk",
-    "ui.weld.process.48": "48 · Koue druk",
-    "ui.weld.process.71": "71 · Termiet",
-    "ui.weld.process.72": "72 · Elektroslak",
-    "ui.weld.process.group.other": "Ander"
-  },
   "ar": {
     "prefs.process_textures": "إظهار خامة عملية اللحام على الدرزات",
     "prefs.process_textures_help": "تموجات وألوان عملية كل لحام مرسومة على درزته. يبقى الشكل كما هو.",

@@ -1,13 +1,4 @@
 {
-  "af": {
-    "nav.level_key.help": "Hou hierdie sleutel terwyl jy wentel om die aansig gelyk te hou. Sywaartse beweging draai die model om die vertikale as. Op-en-af-beweging gaan steeds oor die bokant. Laat die sleutel los om weer vry te wentel. Hierdie sleutel kan nie een wees wat jou muisinstellinge of 'n kortpad reeds gebruik nie, of dieselfde as 'n ander “terwyl gehou”-sleutel.",
-    "nav.level_key.label": "Hou gelyk terwyl gehou",
-    "nav.level_key.press": "Druk 'n sleutel…",
-    "nav.level_key.taken_holding": "{key} word reeds gebruik deur “{setting}”.",
-    "nav.level_key.taken_mouse": "{key} word reeds gebruik deur jou muisinstellinge vir {action}.",
-    "nav.level_key.taken_shortcut": "{key} is reeds die kortpad vir {command}.",
-    "nav.level_key.unusable": "{key} kan nie hier gebruik word nie omdat SolidCraft self dit gebruik. Druk 'n ander sleutel."
-  },
   "ar": {
     "nav.level_key.help": "استمر بالضغط على هذا المفتاح أثناء التدوير ليبقى العرض مستويًا. الحركة الجانبية تدير النموذج حول المحور الرأسي. الحركة لأعلى ولأسفل ما زالت تمر من فوق القمة. اترك المفتاح لتعود إلى التدوير الحر. لا يمكن أن يكون مفتاحًا تستخدمه إعدادات الفأرة أو اختصار أو إعداد آخر للضغط المستمر.",
     "nav.level_key.label": "إبقاء العرض مستويًا أثناء الضغط",

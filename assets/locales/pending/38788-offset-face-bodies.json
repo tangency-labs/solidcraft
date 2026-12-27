@@ -2,9 +2,6 @@
   "en": {
     "ui.offset_face_several_bodies": "The faces are on {bodies}. Pick faces of one body."
   },
-  "af": {
-    "ui.offset_face_several_bodies": "Die vlakke is op {bodies}. Kies vlakke van een liggaam."
-  },
   "es": {
     "ui.offset_face_several_bodies": "Las caras están en {bodies}. Elige caras de un solo cuerpo."
   },

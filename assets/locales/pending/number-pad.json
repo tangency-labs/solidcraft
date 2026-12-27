@@ -6,13 +6,6 @@
     "ui.number_pad_enter": "Enter",
     "ui.number_pad_keyboard": "Keyboard"
   },
-  "af": {
-    "ui.number_pad_backspace": "Vee uit",
-    "ui.number_pad_cancel": "Kanselleer",
-    "ui.number_pad_clear": "Maak skoon",
-    "ui.number_pad_enter": "Enter",
-    "ui.number_pad_keyboard": "Sleutelbord"
-  },
   "ar": {
     "ui.number_pad_backspace": "حذف",
     "ui.number_pad_cancel": "إلغاء",

@@ -8,15 +8,6 @@
     "cmd.generator.parse": "Read Ordering Code",
     "cmd.generator.template": "Try Code Template"
   },
-  "af": {
-    "cmd.component.set_link_parameters": "Stel Skakelparameters",
-    "cmd.generator.check": "Kontroleer Generator",
-    "cmd.generator.code": "Druk Bestelkode",
-    "cmd.generator.insert": "Voeg Onderdeel in vanaf Bestelkode",
-    "cmd.generator.list": "Lys Generators",
-    "cmd.generator.parse": "Lees Bestelkode",
-    "cmd.generator.template": "Probeer Kodesjabloon"
-  },
   "de": {
     "cmd.component.set_link_parameters": "Verknüpfungsparameter setzen",
     "cmd.generator.check": "Generator prüfen",

@@ -7,14 +7,6 @@
     "ui.model_gdt.plane_on_tip": "An origin or construction plane, or a planar face, the plane lies on.",
     "ui.model_gdt.pick_plane": "Pick a plane or a planar face, or choose a view's plane."
   },
-  "af": {
-    "PLANE": "WERKVLAK",
-    "help.annotation.plane.add": "Maak die werkvlak waarop annotasies gelees word, uit 'n werkvlak, 'n plat vlak of 'n standaardaansig, en annoteer daarop. Datums, rame en afmetings wat daarna bygevoeg word, gaan op daardie werkvlak.",
-    "ui.model_gdt.pick_plane": "Kies 'n werkvlak of 'n plat vlak, of kies 'n aansig se werkvlak.",
-    "ui.model_gdt.plane_on": "Op",
-    "ui.model_gdt.plane_on_tip": "'n Oorsprong- of konstruksiewerkvlak, of 'n plat vlak, waarop die werkvlak lê.",
-    "ui.model_gdt.plane_title": "Aantekeningwerkvlak"
-  },
   "ar": {
     "PLANE": "المستوى",
     "help.annotation.plane.add": "ينشئ المستوى الذي تُقرأ عليه التعليقات التوضيحية، من مستوى أو وجه مستوٍ أو منظر قياسي، ويبدأ التعليق عليه. تُوضع المعالم المرجعية والإطارات والأبعاد التالية على ذلك المستوى.",

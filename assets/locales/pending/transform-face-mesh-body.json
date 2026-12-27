@@ -1,6 +1,5 @@
 {
   "en": { "ui.transform_face.mesh_body": "{body} is a mesh body. Use Convert Mesh to make it a solid first." },
-  "af": { "ui.transform_face.mesh_body": "{body} is 'n maasliggaam. Gebruik Skakel Maas om om dit eers 'n vastestof te maak." },
   "ar": { "ui.transform_face.mesh_body": "{body} جسم شبكي. استخدم «تحويل الشبكة» لتحويله إلى جسم صلب أولًا." },
   "he": { "ui.transform_face.mesh_body": "{body} הוא גוף רשת משולשים. יש להשתמש תחילה בפקודה „המרת רשת משולשים” כדי להפוך אותו לגוף מוצק." },
   "ja": { "ui.transform_face.mesh_body": "{body}はメッシュボディです。先に「メッシュを変換」でソリッドにしてください。" },

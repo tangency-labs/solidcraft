@@ -3,10 +3,6 @@
     "hole.remember_last": "Remember the last hole's settings",
     "hole.remember_last_tip": "A new Hole opens with the type, sizes, extent and thread or clearance of the last hole you made. Faces and points are picked again. Kept after SolidCraft restarts."
   },
-  "af": {
-    "hole.remember_last": "Onthou die laaste gat se instellinge",
-    "hole.remember_last_tip": "'n Nuwe Gat open met die tipe, groottes, omvang en skroefdraad of speling van die laaste gat wat jy gemaak het. Vlakke en punte word weer gekies. Word gehou nadat SolidCraft herbegin."
-  },
   "de": {
     "hole.remember_last": "Einstellungen der letzten Bohrung merken",
     "hole.remember_last_tip": "Eine neue Bohrung öffnet mit Typ, Größen, Ausdehnung und Gewinde oder Durchgang der zuletzt erstellten Bohrung. Flächen und Punkte werden neu gewählt. Bleibt nach einem Neustart von SolidCraft erhalten."

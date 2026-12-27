@@ -13,20 +13,6 @@
     "Drag": "Drag",
     "ui.drag_scope_subassembly_stays": "Drag is set to Subassembly: {name} moves only with the subassembly around it, which stays where it is."
   },
-  "af": {
-    "DRAG": "SLEEP",
-    "Drag": "Sleep",
-    "cmd.assembly.drag_scope": "Sleepomvang",
-    "help.assembly.drag_scope": "Kies wat die sleep van 'n onderdeel beweeg: die hele samestelling, slegs die subsamestelling waarin dit sit, slegs sy eie las, of niks, sodat die sleep 'n seleksieboks teken. Ook op die Navigasiebalk.",
-    "navbar.description.drag_scope": "Kies wat die sleep van 'n onderdeel beweeg: die hele samestelling, slegs die subsamestelling waarin dit sit, slegs sy eie las, of niks, sodat die sleep 'n seleksieboks teken.",
-    "navbar.drag_scope": "Sleepomvang",
-    "navbar.drag_scope.assembly": "Hele samestelling",
-    "navbar.drag_scope.heading": "Wat 'n sleep beweeg",
-    "navbar.drag_scope.joint": "Plaaslike las",
-    "navbar.drag_scope.none": "Niks (seleksieboks)",
-    "navbar.drag_scope.subassembly": "Subsamestelling",
-    "ui.drag_scope_subassembly_stays": "Sleep is op Subsamestelling gestel: {name} beweeg slegs saam met die subsamestelling daaromheen, wat bly waar dit is."
-  },
   "ar": {
     "cmd.assembly.drag_scope": "نطاق السحب",
     "navbar.drag_scope": "نطاق السحب",

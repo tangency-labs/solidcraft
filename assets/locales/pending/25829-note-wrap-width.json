@@ -4,11 +4,6 @@
     "ui.drawing_note.wrap_none": "None",
     "ui.drawing_note.wrap_range": "A wrap width is a number of millimeters from 1 to 5000, or empty for no wrapping."
   },
-  "af": {
-    "ui.drawing_note.wrap": "Omvoubreedte",
-    "ui.drawing_note.wrap_none": "Geen",
-    "ui.drawing_note.wrap_range": "'n Omvoubreedte is 'n getal millimeter van 1 tot 5000, of leeg vir geen omvou nie."
-  },
   "ar": {
     "ui.drawing_note.wrap": "عرض الالتفاف",
     "ui.drawing_note.wrap_none": "بلا",

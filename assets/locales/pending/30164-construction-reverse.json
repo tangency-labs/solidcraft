@@ -3,10 +3,6 @@
     "ui.construct_reverse_direction": "Reverse direction",
     "ui.construct_reverse_normal": "Reverse normal"
   },
-  "af": {
-    "ui.construct_reverse_direction": "Keer rigting om",
-    "ui.construct_reverse_normal": "Keer normaal om"
-  },
   "ar": {
     "ui.construct_reverse_direction": "عكس الاتجاه",
     "ui.construct_reverse_normal": "عكس الاتجاه العمودي"

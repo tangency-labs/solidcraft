@@ -16,23 +16,6 @@
     "ui.drawing_break.step_view": "Pick the first break line inside a view.",
     "ui.drawing_break.vertical": "Vertical"
   },
-  "af": {
-    "help.drawing.view.break": "Kies twee parallelle snylyne oor 'n aansig om dit te verkort. Kies nog 'n paar om nog 'n breek by te voeg. Stel die hoek, verkortingsrigting en papiergaping in die opsies. Voltooi verlaat die gereedskap.",
-    "ui.drawing_break.angle": "Snylynhoek vir alle breuke",
-    "ui.drawing_break.axis": "Verkortingsrigting",
-    "ui.drawing_break.clear": "Verwyder alle breuke",
-    "ui.drawing_break.count": "Voltooide breuke: {count}",
-    "ui.drawing_break.custom": "Pasgemaak",
-    "ui.drawing_break.gap": "Gaping op papier",
-    "ui.drawing_break.horizontal": "Horisontaal",
-    "ui.drawing_break.pick_visible": "Kies 'n behoue deel van die gekose aansig.",
-    "ui.drawing_break.redraw": "Teken alle breuke weer",
-    "ui.drawing_break.redraw_note": "Om die hoek of rigting te verander, moet die bestaande breuke verwyder en weer geteken word.",
-    "ui.drawing_break.step_first": "Kies die eerste breeklyn in hierdie aansig of 'n ander aansig.",
-    "ui.drawing_break.step_second": "Kies die tweede breeklyn.",
-    "ui.drawing_break.step_view": "Kies die eerste breeklyn binne 'n aansig.",
-    "ui.drawing_break.vertical": "Vertikaal"
-  },
   "ar": {
     "help.drawing.view.break": "اختر خطّي قطع متوازيين عبر مسقط لتقصيره. اختر زوجًا آخر لإضافة فاصل آخر. اضبط الزاوية واتجاه التقصير والفجوة على الورق في الخيارات. ينهي زر الإنهاء الأداة.",
     "ui.drawing_break.angle": "زاوية خطوط القطع لجميع الفواصل",

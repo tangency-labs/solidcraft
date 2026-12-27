@@ -1,7 +1,4 @@
 {
-  "af": {
-    "help.drawing.parts_list.renumber": "Nommer die onderdelelys se rye weer vanaf 1, in die volgorde wat die lys wys, en maak die gapings toe wat 'n verwyderde onderdeel gelaat het. Elke ballon en onderdelelys van dieselfde aansig volg, en Ctrl+Z sit die nommers terug."
-  },
   "ar": {
     "help.drawing.parts_list.renumber": "يرقّم صفوف قائمة الأجزاء من جديد بدءًا من 1 بالترتيب الذي تظهر به، فيسد الفجوات التي تركها جزء محذوف. تتبعه كل البالونات وقوائم الأجزاء للعرض نفسه، ويعيد Ctrl+Z الأرقام السابقة."
   },

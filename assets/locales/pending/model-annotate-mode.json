@@ -7,14 +7,6 @@
     "help.annotation.cancel": "Leaves Annotate mode without keeping what changed in it: the design goes back to how it was when the mode began. Undo brings the work back.",
     "help.annotation.finish": "Leaves Annotate mode, keeping everything done in it as one undo step."
   },
-  "af": {
-    "FINISH ANNOTATE": "VOLTOOI ANNOTEER",
-    "cmd.annotation.begin": "Annoteer",
-    "cmd.annotation.cancel": "Kanselleer Annoteer",
-    "cmd.annotation.finish": "Voltooi Annoteer",
-    "help.annotation.cancel": "Verlaat Annoteermodus sonder om te hou wat daarin verander het: die ontwerp gaan terug na hoe dit was toe die modus begin het. Ontdoen bring die werk terug.",
-    "help.annotation.finish": "Verlaat Annoteermodus en hou alles wat daarin gedoen is as een ontdoenstap."
-  },
   "ar": {
     "FINISH ANNOTATE": "إنهاء التعليقات التوضيحية",
     "cmd.annotation.begin": "إضافة تعليقات توضيحية",

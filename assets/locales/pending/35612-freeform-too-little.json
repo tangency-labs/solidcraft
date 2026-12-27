@@ -4,11 +4,6 @@
     "refused_faces.freeform_less_advice": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into {feature}.",
     "refused_faces.freeform_less_advice_many": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them."
   },
-  "af": {
-    "refused_faces.freeform_less": "Vryvormvlakke met te min skuins",
-    "refused_faces.freeform_less_advice": "Deelvlakskuins kan nie vryvormvlakke kantel nie. Hou ongeskuins as dit uit die vorm trek; anders bou skuins in {feature} in.",
-    "refused_faces.freeform_less_advice_many": "Deelvlakskuins kan nie vryvormvlakke kantel nie. Hou ongeskuins as dit uit die vorm trek; anders bou skuins in die bewerkings in wat hulle gemaak het."
-  },
   "de": {
     "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
     "refused_faces.freeform_less_advice": "„Formschräge an Trennebene“ kann Freiformflächen nicht neigen. Lassen Sie sie ohne Formschräge, wenn sie sich aus der Form ziehen lässt; sonst bauen Sie die Formschräge in {feature} ein.",

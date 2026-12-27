@@ -4,11 +4,6 @@
     "forms.edit_face.pick_face": "Select one face of a body, then Convert to Freeform.",
     "help.form.edit_face": "Turns the selected face of a solid into a spline net you can edit and opens it in Form mode. Use it to reshape a plane, cylinder or fillet face by dragging its points."
   },
-  "af": {
-    "cmd.form.edit_face": "Skakel om na Vryvorm",
-    "forms.edit_face.pick_face": "Kies een vlak van 'n liggaam, dan Skakel om na Vryvorm.",
-    "help.form.edit_face": "Verander die gekose vlak van 'n vastestof in 'n Spline-net wat jy kan wysig en open dit in Vormmodus. Gebruik dit om 'n plat, silinder- of afrondingsvlak te hervorm deur sy punte te sleep."
-  },
   "ar": {
     "cmd.form.edit_face": "تحويل إلى شكل حر",
     "forms.edit_face.pick_face": "حدد وجهًا واحدًا من جسم، ثم اختر «تحويل إلى شكل حر».",

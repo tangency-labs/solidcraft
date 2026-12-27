@@ -9,16 +9,6 @@
     "forms.prototype.pipe_ends_help": "Start and End finish the free ends of the path, which no other segment meets; the dot marks where the selected segment starts. Soft closes an end with a grid the surface rounds off, Flat with a flat face behind a sharp rim, Round with a half sphere, and Point with a cone to a pointed tip. Open leaves it open, and the finished Form is a surface.",
     "forms.prototype.pipe_start": "Start"
   },
-  "af": {
-    "forms.prototype.pipe_end": "Ent",
-    "forms.prototype.pipe_end_flat": "Plat",
-    "forms.prototype.pipe_end_open": "Oop",
-    "forms.prototype.pipe_end_point": "Punt",
-    "forms.prototype.pipe_end_round": "Rond",
-    "forms.prototype.pipe_end_soft": "Sag",
-    "forms.prototype.pipe_ends_help": "Begin en Ent voltooi die vrye ente van die pad, wat geen ander segment ontmoet nie; die kol merk waar die gekose segment begin. Sag maak 'n ent toe met 'n rooster wat die oppervlak afrond, Plat met 'n plat vlak agter 'n skerp rand, Rond met 'n halfsfeer, en Punt met 'n keël tot 'n puntige punt. Oop laat dit oop, en die voltooide Vorm is 'n oppervlak.",
-    "forms.prototype.pipe_start": "Begin"
-  },
   "ar": {
     "forms.prototype.pipe_end": "النهاية",
     "forms.prototype.pipe_end_flat": "مسطح",

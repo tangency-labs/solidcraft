@@ -9,16 +9,6 @@
     "help.sheet.jog": "Steps a flat panel up or down by an offset along a sketch line: two bends and a short straight wall in one feature. Use it when a bracket, cover or mounting plate has to step over another part.",
     "ui.sheet_jog.measure": "Measure"
   },
-  "af": {
-    "End of Jog": "Einde van Verspringing",
-    "Jog Line": "Verspringlyn",
-    "Middle of Jog": "Middel van Verspringing",
-    "Offset": "Offset",
-    "Start of Jog": "Begin van Verspringing",
-    "cmd.sheet_jog": "Verspringing",
-    "help.sheet.jog": "Trap 'n plat paneel op of af met 'n Offset langs 'n sketslyn: twee buigings en 'n kort reguit wand in een bewerking. Gebruik dit wanneer 'n hakie, deksel of monteerplaat oor 'n ander onderdeel moet trap.",
-    "ui.sheet_jog.measure": "Meet"
-  },
   "ar": {
     "End of Jog": "نهاية الثني المتدرج",
     "Jog Line": "خط الثني المتدرج",

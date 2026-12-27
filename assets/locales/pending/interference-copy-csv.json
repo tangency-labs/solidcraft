@@ -3,10 +3,6 @@
     "dialog.interference_copy_csv": "Copy as CSV",
     "dialog.interference_csv_copied": "Interference results copied as CSV"
   },
-  "af": {
-    "dialog.interference_copy_csv": "Kopieer as CSV",
-    "dialog.interference_csv_copied": "Interferensieresultate as CSV gekopieer"
-  },
   "ar": {
     "dialog.interference_copy_csv": "نسخ بصيغة CSV",
     "dialog.interference_csv_copied": "تم نسخ نتائج التداخل بصيغة CSV"

@@ -1,6 +1,5 @@
 {
   "en": { "diagnostic.bom_missing_suppressions": "Suppressed parts were not recorded for the linked design `{design}`. This list may count them. Run Update Links to read the design again." },
-  "af": { "diagnostic.bom_missing_suppressions": "Onderdrukte onderdele is nie vir die gekoppelde ontwerp `{design}` aangeteken nie. Hierdie lys mag hulle tel. Voer Dateer Skakels op uit om die ontwerp weer te lees." },
   "ar": { "diagnostic.bom_missing_suppressions": "لم تُسجّل الأجزاء المعطّلة في التصميم المرتبط «{design}». قد يشملها العدد في هذه القائمة. اختر «تحديث الروابط» لإعادة قراءة التصميم." },
   "de": { "diagnostic.bom_missing_suppressions": "Für die verknüpfte Konstruktion „{design}“ wurde nicht gespeichert, welche Teile unterdrückt sind. Diese Liste zählt sie möglicherweise mit. Wählen Sie „Verknüpfungen aktualisieren“, um die Konstruktion erneut einzulesen." },
   "fr": { "diagnostic.bom_missing_suppressions": "Les pièces désactivées de la conception liée « {design} » n’ont pas été enregistrées. Cette liste peut les compter. Choisissez « Mettre à jour les liens » pour relire la conception." },

@@ -5,12 +5,6 @@
     "ui.tspline.split_round_star": "Split Round Star Point",
     "ui.tspline.star_point": "Star point: {count} lines"
   },
-  "af": {
-    "ui.tspline.merge_round_star": "Voeg Ronde Sterpunt Saam",
-    "ui.tspline.sides": "Kante",
-    "ui.tspline.split_round_star": "Verdeel Rondom Sterpunt",
-    "ui.tspline.star_point": "Sterpunt: {count} lyne"
-  },
   "ja": {
     "ui.tspline.merge_round_star": "スターポイントの周りを結合",
     "ui.tspline.sides": "辺の数",

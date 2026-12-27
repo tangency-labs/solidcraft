@@ -7,14 +7,6 @@
     "forms.freeze.unfreeze_all": "Unfreeze all",
     "forms.selection.frozen": "{count} frozen"
   },
-  "af": {
-    "cmd.form.prototype.freeze": "Vries Vormpunte",
-    "forms.freeze.freeze": "Vries",
-    "forms.freeze.help": "Gevriesde punte hou hul plek terwyl jy die res vorm: slepe, sagte seleksie en gereedskap laat hulle waar hulle is, en 'n gereedskap wat een sou moes skuif, word geweier. As jy die hele Vorm plaas, skuif hulle saam.",
-    "forms.freeze.unfreeze": "Ontvries",
-    "forms.freeze.unfreeze_all": "Ontvries alles",
-    "forms.selection.frozen": "{count} gevries"
-  },
   "de": {
     "cmd.form.prototype.freeze": "Formpunkte einfrieren",
     "forms.freeze.freeze": "Einfrieren",

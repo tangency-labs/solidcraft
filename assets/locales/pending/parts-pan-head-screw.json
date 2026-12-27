@@ -5,12 +5,6 @@
     "parts.dimension.recess": "Cross recess size",
     "parts.dimension.recess_depth": "Cross recess depth"
   },
-  "af": {
-    "parts.dimension.crown_radius": "Kruinradius",
-    "parts.dimension.recess": "Kruisgleufgrootte",
-    "parts.dimension.recess_depth": "Kruisgleufdiepte",
-    "parts.family.pan_head_screw": "Pankopskroef, kruisgleuf"
-  },
   "ar": {
     "parts.family.pan_head_screw": "برغي برأس مقلاة وتجويف صليبي",
     "parts.dimension.crown_radius": "نصف قطر قبة الرأس",

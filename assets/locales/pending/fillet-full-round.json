@@ -3,10 +3,6 @@
     "ui.fillet_full_round": "Full round",
     "ui.fillet_full_round_tip": "Pick three flat faces on one solid. Start with a side, then pick the end to round and the parallel side. The sides set the radius."
   },
-  "af": {
-    "ui.fillet_full_round": "Volle ronding",
-    "ui.fillet_full_round_tip": "Kies drie plat vlakke op een vastestof. Begin met 'n sy, kies dan die ent om af te rond en die parallelle sy. Die sye stel die radius."
-  },
   "ar": {
     "ui.fillet_full_round": "تدوير كامل",
     "ui.fillet_full_round_tip": "اختر ثلاثة أوجه مستوية على جسم صلب واحد. ابدأ بجانب، ثم اختر الطرف المراد تدويره ثم الجانب الموازي. يحدد الجانبان نصف القطر."

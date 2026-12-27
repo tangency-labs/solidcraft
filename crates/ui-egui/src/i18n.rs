@@ -3276,6 +3276,7 @@ mod tests {
     fn new_languages_translate_keys_labels_and_default_names() {
         install();
         for (id, name, preferences, extrude, sketch1, save) in [
+            ("af", "Afrikaans", "Voorkeure", "Ekstrudeer", "Skets1", "Stoor wysigings aan My {design}?"),
             ("bs", "Bosanski", "Postavke", "Ekstrudiraj", "Skica1", "Sačuvati promjene u My {design}?"),
             ("hr", "Hrvatski", "Postavke", "Ekstrudiraj", "Skica1", "Spremiti promjene u My {design}?"),
             ("sr", "Српски", "Подешавања", "Екструдирај", "Скица1", "Сачувати промене у My {design}?"),

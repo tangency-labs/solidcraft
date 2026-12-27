@@ -10,17 +10,6 @@
     "help.form.prototype.unweld": "Splits the cage along the edges you pick, leaving open boundaries. Use it to cut a piece free or open a hole.",
     "help.form.prototype.make_symmetric": "Mirrors one side of the cage onto the other about a plane. Use it to make a shape symmetric after editing one half."
   },
-  "af": {
-    "FINISH FORM": "VOLTOOI VORM",
-    "SYMMETRY": "SIMMETRIE",
-    "help.form.prototype.close": "Verlaat Vormmodus sonder om die Vorm te hou. Die ontwerp bly soos dit was voordat jy dit oopgemaak het.",
-    "help.form.prototype.commit": "Verlaat Vormmodus en pas die beheerkou as CAD: 'n geslote kou word 'n vastestof en 'n oop een 'n oppervlak. Wysig die Vormbewerking later om sy vorm te verander.",
-    "help.form.prototype.insert_edge": "Voeg 'n randlus oor die beheerkou by waar jy klik. Gebruik dit om detail by te voeg waar die vorm meer beheer nodig het.",
-    "help.form.prototype.insert_points": "Voeg punte op die beheerkou se rande by waar jy klik. Gebruik dit om nuwe beheerpunte presies te plaas.",
-    "help.form.prototype.make_symmetric": "Spieël een kant van die beheerkou op die ander oor 'n werkvlak. Gebruik dit om 'n vorm simmetries te maak nadat jy een helfte gewysig het.",
-    "help.form.prototype.unweld": "Verdeel die beheerkou langs die rande wat jy kies, en laat oop grense. Gebruik dit om 'n stuk vry te sny of 'n gat oop te maak.",
-    "help.form.prototype.weld": "Las die grensrande wat jy kies sodat twee oop dele van die beheerkou een word. Gebruik dit om 'n gaping tussen Vormstukke toe te maak."
-  },
   "de": {
     "FINISH FORM": "FORM FERTIGSTELLEN",
     "SYMMETRY": "SYMMETRIE",

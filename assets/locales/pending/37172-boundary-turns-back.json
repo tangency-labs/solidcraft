@@ -3,10 +3,6 @@
     "diagnostic.boundary_side_eased": "Boundary Surface: the tangent across {side} is shortened to strength {strength}, because at full length the surface would turn back over itself there",
     "diagnostic.boundary_side_turns_back": "Boundary Surface: the surface turns back over itself near {side}, so Stitch refuses it: try another tangent strength or continuity there"
   },
-  "af": {
-    "diagnostic.boundary_side_eased": "Grensoppervlak: die raaklyn oor {side} is verkort tot sterkte {strength}, omdat die oppervlak by volle lengte daar oor homself sou terugdraai",
-    "diagnostic.boundary_side_turns_back": "Grensoppervlak: die oppervlak draai naby {side} oor homself terug, so Naai weier dit: probeer 'n ander raaklynsterkte of kontinuïteit daar"
-  },
   "ar": {
     "diagnostic.boundary_side_eased": "سطح حدودي: قُصِّر المماس عبر {side} إلى الشدة {strength}، لأن السطح بالطول الكامل كان سينطوي على نفسه هناك",
     "diagnostic.boundary_side_turns_back": "سطح حدودي: ينطوي السطح على نفسه قرب {side}، لذلك ترفضه الخياطة: جرّب شدة مماس أو استمرارية أخرى هناك"

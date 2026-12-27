@@ -3,10 +3,6 @@
     "sketch.delete_pattern_released": "Deleted. The sketch pattern was released: its remaining copies are ordinary geometry now and no longer follow its quantity and spacing.",
     "sketch.lost_with_pattern_copies": "Copies of the sketch pattern were removed. Constraints and dimensions that went with them: {count}"
   },
-  "af": {
-    "sketch.delete_pattern_released": "Uitgevee. Die sketspatroon is vrygelaat: sy oorblywende kopieë is nou gewone meetkunde en volg nie meer sy hoeveelheid en spasiëring nie.",
-    "sketch.lost_with_pattern_copies": "Kopieë van die sketspatroon is verwyder. Beperkings en afmetings wat saam met hulle gegaan het: {count}"
-  },
   "ar": {
     "sketch.delete_pattern_released": "تم الحذف. فُك ارتباط نمط الرسم: نسخه المتبقية أصبحت هندسة عادية ولم تعد تتبع عدده وتباعده.",
     "sketch.lost_with_pattern_copies": "أزيلت نسخ من نمط الرسم. القيود والأبعاد التي أزيلت معها: {count}"

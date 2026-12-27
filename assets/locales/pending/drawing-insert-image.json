@@ -6,13 +6,6 @@
     "ui.drawing_title_cell.logo": "Logo…",
     "ui.drawing_title_cell.remove_logo": "Remove Logo"
   },
-  "af": {
-    "ui.drawing_image_tool.files": "Prente",
-    "ui.drawing_image_tool.place": "Klik die vel om die prent te plaas.",
-    "ui.drawing_panel.image": "Voeg Beeld In",
-    "ui.drawing_title_cell.logo": "Logo…",
-    "ui.drawing_title_cell.remove_logo": "Verwyder Logo"
-  },
   "ar": {
     "ui.drawing_panel.image": "إدراج صورة",
     "ui.drawing_image_tool.place": "انقر على الورقة لوضع الصورة.",

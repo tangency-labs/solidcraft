@@ -3,10 +3,6 @@
     "update.not_installed": "The update didn't install (Windows Installer error {code}), so this is still the earlier version. Close every SolidCraft window and install the update again, or get the installer with Download in web browser.",
     "update.not_installed_busy": "The update didn't install: Windows Installer was still busy with another installation. Wait for it to finish, or restart Windows, then install the update again."
   },
-  "af": {
-    "update.not_installed": "Die opdatering is nie geïnstalleer nie (Windows Installer-fout {code}), so dit is steeds die vroeëre weergawe. Maak elke SolidCraft-venster toe en installeer die opdatering weer, of kry die installeerder met Laai af in webblaaier.",
-    "update.not_installed_busy": "Die opdatering is nie geïnstalleer nie: Windows Installer was nog besig met 'n ander installasie. Wag tot dit klaar is, of herbegin Windows, en installeer dan die opdatering weer."
-  },
   "ar": {
     "update.not_installed": "لم يُثبَّت التحديث (خطأ Windows Installer رقم {code})، لذا ما زال هذا هو الإصدار السابق. أغلق كل نوافذ SolidCraft وثبّت التحديث مرة أخرى، أو احصل على المثبّت عبر «تنزيل في متصفح الويب».",
     "update.not_installed_busy": "لم يُثبَّت التحديث: كان Windows Installer لا يزال مشغولًا بتثبيت آخر. انتظر حتى ينتهي، أو أعد تشغيل Windows، ثم ثبّت التحديث مرة أخرى."

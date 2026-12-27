@@ -12,19 +12,6 @@
     "ui.tab_slot.relief_tip": "Round reliefs at the joint's inside corners, so the square tab fits a router-cut slot. None: a laser joint",
     "ui.tab_slot.summary_relief": "{relief} reliefs for a {diameter} bit"
   },
-  "af": {
-    "ui.tab_slot.bit_diameter": "Boorpuntdeursnee",
-    "ui.tab_slot.bit_diameter_tip": "Die freesboorpunt se deursnee; elke binnehoek kry 'n ronde verligting van hierdie grootte",
-    "ui.tab_slot.relief": "Freesverligtings",
-    "ui.tab_slot.relief_dogbone": "Hondebene",
-    "ui.tab_slot.relief_none": "Geen",
-    "ui.tab_slot.relief_side": "T-been-kant",
-    "ui.tab_slot.relief_side_tip": "Die muur waarin elke T-been-verligting byt",
-    "ui.tab_slot.relief_tab_roots": "Verlig die tongwortels",
-    "ui.tab_slot.relief_tab_roots_tip": "Ronde verligtings waar elke tong die tongplaat ontmoet, sodat die plaat plat op die gleufplaat sit",
-    "ui.tab_slot.relief_tip": "Ronde verligtings by die las se binnehoeke, sodat die vierkantige tong in 'n gefreesde gleuf pas. Geen: 'n laserlas",
-    "ui.tab_slot.summary_relief": "{relief}-verligtings vir 'n {diameter}-boorpunt"
-  },
   "ar": {
     "ui.tab_slot.bit_diameter": "قطر اللقمة",
     "ui.tab_slot.bit_diameter_tip": "قطر لقمة الراوتر؛ تحصل كل زاوية داخلية على تفريغ دائري بهذا الحجم",

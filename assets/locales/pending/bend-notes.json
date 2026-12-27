@@ -5,12 +5,6 @@
     "cmd.bend_note.place": "Move Bend Note",
     "cmd.sheet.bend_notes.add": "Bend Notes"
   },
-  "af": {
-    "cmd.bend_note.delete": "Vee Buignota uit",
-    "cmd.bend_note.list": "Lys Buignotas",
-    "cmd.bend_note.place": "Skuif Buignota",
-    "cmd.sheet.bend_notes.add": "Buignotas"
-  },
   "ar": {
     "cmd.bend_note.delete": "حذف ملاحظة الثني",
     "cmd.bend_note.list": "عرض ملاحظات الثني",

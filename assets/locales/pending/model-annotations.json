@@ -18,25 +18,6 @@
     "cmd.annotation.list": "List Annotations",
     "cmd.sketch.dimension_tolerance": "Dimension Tolerance"
   },
-  "af": {
-    "cmd.annotation.check": "Kontroleer Annotasies",
-    "cmd.annotation.choices": "Annotasie-keuses",
-    "cmd.annotation.datum.add": "Voeg Model-Datumkenmerk by",
-    "cmd.annotation.datum.delete": "Vee Model-Datumkenmerk uit",
-    "cmd.annotation.datum.edit": "Wysig Model-Datumkenmerk",
-    "cmd.annotation.datum.inspect": "Inspekteer Model-Datumkenmerk",
-    "cmd.annotation.frame.add": "Voeg Model-Kenmerkbeheerraam by",
-    "cmd.annotation.frame.delete": "Vee Model-Kenmerkbeheerraam uit",
-    "cmd.annotation.frame.edit": "Wysig Model-Kenmerkbeheerraam",
-    "cmd.annotation.frame.inspect": "Inspekteer Model-Kenmerkbeheerraam",
-    "cmd.annotation.list": "Lys Annotasies",
-    "cmd.annotation.plane.add": "Voeg Annotasiewerkvlak by",
-    "cmd.annotation.plane.delete": "Vee Annotasiewerkvlak uit",
-    "cmd.annotation.plane.edit": "Wysig Annotasiewerkvlak",
-    "cmd.annotation.plane.list": "Lys Annotasiewerkvlakke",
-    "cmd.annotation.standard": "Stel Annotasiestandaard",
-    "cmd.sketch.dimension_tolerance": "Afmetingstoleransie"
-  },
   "ar": {
     "cmd.annotation.plane.add": "إضافة مستوى تعليقات",
     "cmd.annotation.plane.edit": "تعديل مستوى التعليقات",

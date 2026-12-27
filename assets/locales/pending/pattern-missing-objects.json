@@ -6,13 +6,6 @@
     "ui.object_skipped": "skipped in {pattern}",
     "ui.object_suppressed": "its feature is suppressed"
   },
-  "af": {
-    "ui.drop_missing_objects": "Laat ontbrekende voorwerpe val en pas toe",
-    "ui.missing_objects": "Voorwerpe wat nie meer bestaan nie: {count}. Hulle is rooi bo-aan Voorwerpe. Verwyder hulle daar, of laat hulle almal val en pas toe.",
-    "ui.object_gone": "bestaan nie meer nie",
-    "ui.object_skipped": "oorgeslaan in {pattern}",
-    "ui.object_suppressed": "sy bewerking is onderdruk"
-  },
   "ar": {
     "ui.drop_missing_objects": "إسقاط الكائنات المفقودة والتطبيق",
     "ui.missing_objects": "كائنات لم تعد موجودة: {count}. تظهر باللون الأحمر في أعلى الكائنات. أزلها من هناك، أو أسقطها كلها وطبّق.",

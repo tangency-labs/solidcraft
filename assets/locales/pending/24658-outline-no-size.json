@@ -2,9 +2,6 @@
   "en": {
     "ui.drawing_dimension_tool.outline_no_size": "This outline has no size of its own to dimension: pick an edge, or the outline of a cylinder, a cone or a sphere."
   },
-  "af": {
-    "ui.drawing_dimension_tool.outline_no_size": "Hierdie buitelyn het geen eie grootte om af te meet nie: kies 'n rand, of die buitelyn van 'n silinder, 'n keël of 'n sfeer."
-  },
   "ar": {
     "ui.drawing_dimension_tool.outline_no_size": "لا يوجد لهذا المحيط بُعد خاص به يمكن وضع بُعد له: اختر حافة، أو محيط أسطوانة أو مخروط أو كرة."
   },

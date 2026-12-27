@@ -4,11 +4,6 @@
     "ui.project_surface_along_curves": "Source sketch",
     "ui.project_surface_direction_tip": "Which way the curves are projected onto the face: along the normal of this sketch, or along the normal of the source sketch each curve is drawn in."
   },
-  "af": {
-    "ui.project_surface_along_curves": "Bronskets",
-    "ui.project_surface_along_sketch": "Hierdie skets",
-    "ui.project_surface_direction_tip": "Watter kant die krommes op die vlak geprojekteer word: langs die normaal van hierdie skets, of langs die normaal van die bronskets waarin elke kromme geteken is."
-  },
   "ar": {
     "ui.project_surface_along_sketch": "هذا الرسم",
     "ui.project_surface_along_curves": "الرسم المصدر",

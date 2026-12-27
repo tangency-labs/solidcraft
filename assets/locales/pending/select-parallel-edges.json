@@ -1,6 +1,5 @@
 {
   "en": { "cmd.select_parallel_edges": "Select Parallel Edges" },
-  "af": { "cmd.select_parallel_edges": "Kies Parallelle Rande" },
   "en-GB": { "cmd.select_parallel_edges": "Select Parallel Edges" },
   "ar": { "cmd.select_parallel_edges": "تحديد الحواف المتوازية" },
   "de": { "cmd.select_parallel_edges": "Parallele Kanten auswählen" },

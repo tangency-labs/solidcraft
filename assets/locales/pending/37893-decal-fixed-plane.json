@@ -2,9 +2,6 @@
   "en": {
     "ui.image_use_fixed_plane_explained": "Use fixed plane places the image on this face's plane as it is now. It won't follow later changes to the face."
   },
-  "af": {
-    "ui.image_use_fixed_plane_explained": "Gebruik vaste werkvlak plaas die beeld op hierdie vlak se werkvlak soos dit nou is. Dit volg nie latere veranderinge aan die vlak nie."
-  },
   "ar": {
     "ui.image_use_fixed_plane_explained": "يضع «استخدام مستوى ثابت» الصورة على المستوى الحالي لهذا الوجه. ولن تتبع التعديلات اللاحقة على الوجه."
   },

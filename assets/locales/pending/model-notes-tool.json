@@ -14,21 +14,6 @@
     "ui.note_type_first": "Type the note's text first.",
     "ui.note_type_hint": "Type the note in the box at its callout. Enter finishes it; Shift+Enter starts a new line."
   },
-  "af": {
-    "help.note.add": "Speld 'n nota aan 'n punt op die model, geteken as 'n aanwysing wat altyd na jou kyk. Gebruik dit om herinneringe en hersieningskommentaar te los net waar dit van toepassing is.",
-    "ui.addNoteHere": "Voeg Nota Hier By",
-    "ui.deleteNote": "Vee uit",
-    "ui.editNote": "Wysig Nota",
-    "ui.hideNote": "Versteek",
-    "ui.note_pick_first": "Klik eers op die model waar die nota kom.",
-    "ui.note_pick_hint": "Klik 'n vlak, 'n rand of 'n hoekpunt waar die nota kom.",
-    "ui.note_point": "Punt",
-    "ui.note_point_tip": "Waar die nota vasgespeld is: 'n punt op 'n vlak, 'n rand of 'n hoekpunt.",
-    "ui.note_text_hint": "Tik 'n nota",
-    "ui.note_title": "NOTA",
-    "ui.note_type_first": "Tik eers die nota se teks.",
-    "ui.note_type_hint": "Tik die nota in die kassie by sy aanwyslyn. Enter voltooi dit; Shift+Enter begin 'n nuwe reël."
-  },
   "ar": {
     "help.note.add": "يثبّت ملاحظة على نقطة من النموذج، تُرسم كبطاقة تواجهك دائمًا. استخدمها لترك تذكيرات وتعليقات مراجعة في مكانها تمامًا.",
     "ui.addNoteHere": "إضافة ملاحظة هنا",

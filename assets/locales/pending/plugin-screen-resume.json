@@ -2,9 +2,6 @@
   "en": {
     "ui.screen_paused_resume": "{title} paused · click the screen or choose {title} on Face to go on"
   },
-  "af": {
-    "ui.screen_paused_resume": "{title} onderbreek · klik die skerm of kies {title} op Vlak om voort te gaan"
-  },
   "ar": {
     "ui.screen_paused_resume": "{title} متوقف مؤقتًا · انقر على الشاشة أو اختر {title} على الوجه للمتابعة"
   },

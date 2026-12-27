@@ -4,11 +4,6 @@
     "joint.browser_name": "{kind} Joint{number}",
     "joint.row_tip": "{kind} joint"
   },
-  "af": {
-    "constrain.browser_name": "{rule}{number}",
-    "joint.browser_name": "{kind} Las{number}",
-    "joint.row_tip": "{kind}-las"
-  },
   "ar": {
     "constrain.browser_name": "{rule} {number}",
     "joint.browser_name": "مفصل {kind} {number}",

@@ -7,14 +7,6 @@
     "ui.drawing_panel.iso_front_left": "Iso front-left",
     "ui.drawing_panel.iso_front_right": "Iso front-right"
   },
-  "af": {
-    "ui.drawing_panel.angle_invalid": "Voer 'n hoek in grade in.",
-    "ui.drawing_panel.custom_orientation": "Pasgemaakte oriëntasie — kies een hierbo om dit te vervang.",
-    "ui.drawing_panel.iso_back_left": "Iso agter-links",
-    "ui.drawing_panel.iso_back_right": "Iso agter-regs",
-    "ui.drawing_panel.iso_front_left": "Iso voor-links",
-    "ui.drawing_panel.iso_front_right": "Iso voor-regs"
-  },
   "ar": {
     "ui.drawing_panel.angle_invalid": "أدخل زاوية بالدرجات.",
     "ui.drawing_panel.custom_orientation": "اتجاه مخصص — اختر اتجاهًا أعلاه لاستبداله.",

@@ -2,9 +2,6 @@
   "en": {
     "package.done_left_out": "Packaged {path}; left out ({count}): {first}"
   },
-  "af": {
-    "package.done_left_out": "Verpak {path}; uitgelaat ({count}): {first}"
-  },
   "ar": {
     "package.done_left_out": "تم الحزم في {path}؛ لم يُضمَّن ({count}): {first}"
   },

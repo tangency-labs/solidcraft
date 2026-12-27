@@ -2,9 +2,6 @@
   "en": {
     "ui.fillet_keep_edges_not_yet": "Not yet for variable, chord-width or curvature fillets, a reduced or tapered radius, or several edges at once: those roll past the edge for now."
   },
-  "af": {
-    "ui.fillet_keep_edges_not_yet": "Nog nie vir veranderlike, koordbreedte- of krommingafrondings, 'n verminderde of vernoude radius, of verskeie rande gelyk nie: dié rol vir eers verby die rand."
-  },
   "de": {
     "ui.fillet_keep_edges_not_yet": "Noch nicht für variable, Sehnen- oder Krümmungsverrundungen, einen verkleinerten oder verjüngten Radius oder mehrere Kanten auf einmal: Diese laufen vorerst über die Kante hinaus."
   },

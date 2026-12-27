@@ -1,16 +1,4 @@
 {
-  "af": {
-    "ui.drawing_export.lines": "Lynkleure",
-    "ui.drawing_export.lines_black": "Alles swart",
-    "ui.drawing_export.lines_kinds": "Volgens soort lyn",
-    "ui.sheet_page.colour.white_one_ink": "Wit, een ink",
-    "ui.sheet_page.lines.centre": "Middellynkleur",
-    "ui.sheet_page.lines.help": "Gebruik op die wit en donker velle en in uitgevoerde en gedrukte lêers. 'n Tema kan sy eie kleure stel; joune kom eerste. Herstel gaan terug na die tema s'n.",
-    "ui.sheet_page.lines.hidden": "Versteekte lynkleur",
-    "ui.sheet_page.lines.line": "Afmetinglynkleur",
-    "ui.sheet_page.lines.reset": "Herstel na verstek",
-    "ui.sheet_page.lines.text": "Afmetingstekskleur"
-  },
   "ar": {
     "ui.drawing_export.lines": "ألوان الخطوط",
     "ui.drawing_export.lines_black": "الكل أسود",

@@ -2,9 +2,6 @@
   "en": {
     "ui.weld.notice.stops_at_gap": "The bead stops at a gap in the joint (a hole, cope or notch): built in {stretches} stretches, {length} mm in all."
   },
-  "af": {
-    "ui.weld.notice.stops_at_gap": "Die lasrups stop by 'n gaping in die las ('n gat, uitsny of keep): gebou in {stretches} stukke, {length} mm in totaal."
-  },
   "ar": {
     "ui.weld.notice.stops_at_gap": "تتوقف الدرزة عند فجوة في الوصلة (ثقب أو تجويف أو شق): أُنشئت في {stretches} مقاطع، بطول {length} مم إجمالًا."
   },

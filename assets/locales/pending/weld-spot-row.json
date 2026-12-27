@@ -1,9 +1,4 @@
 {
-  "af": {
-    "ui.weld.notice.row_end_gap": "'n Entpunt van die ry lê {value} mm van die ent van sy rand, onder {passes} mm (1.25 d, {source}).",
-    "ui.weld.notice.row_inset": "Die ry se punte lê {value} mm in van die rand, onder {passes} mm (1.25 d, {source}).",
-    "ui.weld.notice.row_spacing": "Die ry se punte is {value} mm uitmekaar, onder {passes} mm (16 t, {source})."
-  },
   "ar": {
     "ui.weld.notice.row_end_gap": "تقع نقطة طرفية في الصف على بعد {value} مم من نهاية الحافة، وهذا أقل من {passes} مم (1.25 d، {source}).",
     "ui.weld.notice.row_inset": "تقع نقاط الصف على بعد {value} مم من الحافة، وهذا أقل من {passes} مم (1.25 d، {source}).",

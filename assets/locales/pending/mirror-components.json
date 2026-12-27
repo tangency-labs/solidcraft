@@ -6,13 +6,6 @@
     "ui.mirror_opposite_hand": "Opposite Hand",
     "ui.mirror_same_part": "Same Part"
   },
-  "af": {
-    "cmd.component_mirror": "Spieël Komponente",
-    "ui.mirror_copy_as": "Kopieer As",
-    "ui.mirror_keep_mirrored": "Hou Gespieël",
-    "ui.mirror_opposite_hand": "Teenoorgestelde Hand",
-    "ui.mirror_same_part": "Selfde Onderdeel"
-  },
   "ar": {
     "cmd.component_mirror": "مرآة المكوّنات",
     "ui.mirror_copy_as": "النسخ كـ",

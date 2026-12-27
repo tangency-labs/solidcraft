@@ -1,6 +1,5 @@
 {
   "en": { "cmd.weld.import_points": "Import Weld Points" },
-  "af": { "cmd.weld.import_points": "Voer Sweispunte in" },
   "ar": { "cmd.weld.import_points": "استيراد نقاط اللحام" },
   "he": { "cmd.weld.import_points": "ייבוא נקודות ריתוך" },
   "ja": { "cmd.weld.import_points": "溶接点のインポート" },

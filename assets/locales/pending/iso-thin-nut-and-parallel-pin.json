@@ -3,10 +3,6 @@
     "parts.family.hex_nut_thin": "Thin hex nut",
     "parts.family.parallel_pin_unhardened": "Parallel pin, unhardened"
   },
-  "af": {
-    "parts.family.hex_nut_thin": "Dun seshoekmoer",
-    "parts.family.parallel_pin_unhardened": "Parallelle pen, ongehard"
-  },
   "ar": {
     "parts.family.hex_nut_thin": "صامولة سداسية رفيعة",
     "parts.family.parallel_pin_unhardened": "مسمار توجيه أسطواني، غير مقسّى"

@@ -1,5 +1,4 @@
 {
-  "af": { "plugin_import.failed_title": "Invoer het misluk" },
   "ar": { "plugin_import.failed_title": "فشل الاستيراد" },
   "de": { "plugin_import.failed_title": "Import fehlgeschlagen" },
   "en": { "plugin_import.failed_title": "Import failed" },

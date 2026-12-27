@@ -1,18 +1,4 @@
 {
-  "af": {
-    "insert_design.change_configuration_done": "Konfigurasie verander.",
-    "insert_design.change_configuration_help": "Kies 'n gestoorde konfigurasie vir hierdie plasing, of volg die bronlêer se gestoorde toestand.",
-    "insert_design.changing_configuration": "Verander konfigurasie tans…",
-    "insert_design.configuration": "Konfigurasie",
-    "insert_design.configuration_help": "Kies 'n konfigurasie, of gebruik die lêer se gestoorde toestand.",
-    "insert_design.configuration_loading": "Lees konfigurasies tans…",
-    "insert_design.configuration_read_failed": "Kon nie konfigurasies lees nie: {reason}",
-    "insert_design.configuration_target_changed": "Die samestelling het verander terwyl 'n konfigurasie gekies is. Open Verander Konfigurasie weer.",
-    "insert_design.no_saved_configurations": "Hierdie ontwerp het geen gestoorde konfigurasies nie.",
-    "insert_design.saved_state": "Gestoorde toestand",
-    "insert_design.select_configuration": "Kies 'n konfigurasie",
-    "ui.change_link_configuration": "Verander Konfigurasie…"
-  },
   "ar": {
     "insert_design.change_configuration_done": "تم تغيير التكوين.",
     "insert_design.change_configuration_help": "اختر تكوينًا محفوظًا لهذا الموضع، أو اتبع الحالة المحفوظة للملف المصدر.",

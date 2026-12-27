@@ -3,10 +3,6 @@
     "cmd.library_entry_status": "Check Library Copies",
     "cmd.library_entry_update": "Update from Library"
   },
-  "af": {
-    "cmd.library_entry_status": "Kontroleer Biblioteekkopieë",
-    "cmd.library_entry_update": "Dateer op uit Biblioteek"
-  },
   "ar": {
     "cmd.library_entry_status": "فحص نسخ المكتبة",
     "cmd.library_entry_update": "تحديث من المكتبة"

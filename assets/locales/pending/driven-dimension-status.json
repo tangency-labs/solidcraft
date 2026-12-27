@@ -2,9 +2,6 @@
   "en": {
     "ui.dim_view.driven_no_value": "A driven dimension measures the sketch; it has no value to edit"
   },
-  "af": {
-    "ui.dim_view.driven_no_value": "'n Gedrewe afmeting meet die skets; dit het geen waarde om te wysig nie"
-  },
   "ar": {
     "ui.dim_view.driven_no_value": "البعد المُقاد يقيس الرسم؛ لا توجد قيمة يمكن تحريرها"
   },

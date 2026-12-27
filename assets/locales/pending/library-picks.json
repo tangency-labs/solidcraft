@@ -3,10 +3,6 @@
     "cmd.library_entry_favorite": "Star Library Entry",
     "cmd.library_entry_picks": "List Starred and Recent Library Entries"
   },
-  "af": {
-    "cmd.library_entry_favorite": "Merk Biblioteekinskrywing met Ster",
-    "cmd.library_entry_picks": "Lys Gesterde en Onlangse Biblioteekinskrywings"
-  },
   "ar": {
     "cmd.library_entry_favorite": "تمييز عنصر مكتبة بنجمة",
     "cmd.library_entry_picks": "سرد عناصر المكتبة المميزة والأخيرة"

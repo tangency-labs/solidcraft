@@ -18,25 +18,6 @@
     "gallery.described.surfaces": "Modal, disclosure and fallbacks",
     "gallery.described.title": "Described UI"
   },
-  "af": {
-    "gallery.described.collections": "Lys, boom en tabel",
-    "gallery.described.command_section": "Aksieversamelings en kieslyste",
-    "gallery.described.deferred": "Laai eienskappe tans…",
-    "gallery.described.description": "Wysig 'n voorbeeldonderdeel en inspekteer die bedoelings wat sy lessenaarkontroles stuur.",
-    "gallery.described.do": "Hou een PresentationState per gasheer.",
-    "gallery.described.dont": "Vermy om beheer-ID's uit vertaalde etikette af te lei.",
-    "gallery.described.expression": "Uitdrukking",
-    "gallery.described.feedback": "Terugvoer, vordering en aandag",
-    "gallery.described.fields": "Waardevelde",
-    "gallery.described.filters": "Seleksiefilters",
-    "gallery.described.gallery": "Gereedskapgalery",
-    "gallery.described.log": "Laaste 20 bedoelings",
-    "gallery.described.navigation": "Oortjies en stappe",
-    "gallery.described.notice": "Die voorskou is gereed.",
-    "gallery.described.replay": "Speel verligting weer",
-    "gallery.described.surfaces": "Modaal, openbaarmaking en terugvalle",
-    "gallery.described.title": "Beskryfde UI"
-  },
   "ar": {
     "gallery.described.collections": "قائمة وشجرة وجدول",
     "gallery.described.command_section": "مجموعات الإجراءات والقوائم",

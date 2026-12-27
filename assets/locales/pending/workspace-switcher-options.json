@@ -5,12 +5,6 @@
     "ui.workspace_options.reset_done": "Reset {workspace} to its default layout",
     "ui.workspace_options.save_layout": "Save Layout As…"
   },
-  "af": {
-    "ui.workspace_options.panel_layout": "Paneeluitleg",
-    "ui.workspace_options.preferences": "Uitlegvoorkeure…",
-    "ui.workspace_options.reset_done": "{workspace} na sy verstekuitleg herstel",
-    "ui.workspace_options.save_layout": "Stoor Uitleg As…"
-  },
   "ar": {
     "ui.workspace_options.panel_layout": "تخطيط اللوحات",
     "ui.workspace_options.preferences": "تفضيلات التخطيط…",

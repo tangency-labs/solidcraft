@@ -15,22 +15,6 @@
     "ui.sketch_move_ty": "Y distance",
     "ui.sketch_move_tz": "Z distance"
   },
-  "af": {
-    "ui.sketch_move_3d": "3D-manipuleerder",
-    "ui.sketch_move_3d_note": "Geometrie buite die werkvlak word 3D-krommes. Plat afmetings en gevulde profiele geld nie vir daardie krommes nie.",
-    "ui.sketch_move_anchor": "Skuif anker",
-    "ui.sketch_move_ax": "Anker X",
-    "ui.sketch_move_ay": "Anker Y",
-    "ui.sketch_move_az": "Anker Z",
-    "ui.sketch_move_finite": "Skuif/Kopieer-waardes moet eindig wees.",
-    "ui.sketch_move_rx": "X-rotasie",
-    "ui.sketch_move_ry": "Y-rotasie",
-    "ui.sketch_move_rz": "Z-rotasie",
-    "ui.sketch_move_select": "Kies eers die sketskrommes of punte om te skuif",
-    "ui.sketch_move_tx": "X-afstand",
-    "ui.sketch_move_ty": "Y-afstand",
-    "ui.sketch_move_tz": "Z-afstand"
-  },
   "de": {
     "ui.sketch_move_3d": "3D-Manipulator",
     "ui.sketch_move_3d_note": "Geometrie außerhalb der Ebene wird zu 3D-Kurven. Ebenenbemaßungen und gefüllte Profile gelten für diese Kurven nicht.",

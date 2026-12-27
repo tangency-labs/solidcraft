@@ -2,9 +2,6 @@
   "en": {
     "ui.agent_chat_replace_unsaved": "{command}: replace the design and throw away its unsaved changes"
   },
-  "af": {
-    "ui.agent_chat_replace_unsaved": "{command}: vervang die ontwerp en gooi sy ongestoorde veranderinge weg"
-  },
   "ar": {
     "ui.agent_chat_replace_unsaved": "{command}: استبدال التصميم وتجاهل تغييراته غير المحفوظة"
   },

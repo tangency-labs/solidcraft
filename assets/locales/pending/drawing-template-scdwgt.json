@@ -1,6 +1,5 @@
 {
   "en": {"drawing.template_saved_as_scdwgt": "Saved as {name} (drawing templates are saved as .scdwgt)"},
-  "af": { "drawing.template_saved_as_scdwgt": "Gestoor as {name} (tekeningsjablone word as .scdwgt gestoor)" },
   "ar": {"drawing.template_saved_as_scdwgt": "حُفظ باسم {name} (تُحفظ قوالب الرسم بصيغة .scdwgt)"},
   "ca": {"drawing.template_saved_as_scdwgt": "Desat com a {name} (les plantilles de dibuix es desen com a .scdwgt)"},
   "cs": {"drawing.template_saved_as_scdwgt": "Uloženo jako {name} (šablony výkresů se ukládají jako .scdwgt)"},

@@ -1,11 +1,4 @@
 {
-  "af": {
-    "cmd.file.verify_export": "Verifieer Uitvoer",
-    "ui.drawing_export.stamp": "Herkomsstempel",
-    "ui.drawing_export.stamp_note": "'n Klein reël wat die ontwerp, die tekeninghersiening, sy ID en handtekening noem, wat later teen die ontwerp nagegaan kan word.",
-    "ui.drawing_export.stamp_off": "Af",
-    "ui.drawing_export.stamp_on": "Aan"
-  },
   "ar": {
     "cmd.file.verify_export": "التحقق من التصدير",
     "ui.drawing_export.stamp": "ختم المصدر",

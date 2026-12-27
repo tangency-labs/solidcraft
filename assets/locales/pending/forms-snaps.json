@@ -3,10 +3,6 @@
     "forms.point_snap.enabled": "Snap to points",
     "forms.point_snap.help": "While a drag in the view plane or on the gizmo's center moves the selection, a moving point that comes within a few pixels of another point lands exactly on it: another point of the Form, a corner, edge middle or center of a shown body, or a point of a shown sketch. Arrows, plane squares and Shift extrusion keep their step snapping. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
   },
-  "af": {
-    "forms.point_snap.enabled": "Vang vas aan punte",
-    "forms.point_snap.help": "Terwyl 'n sleep in die aansigvlak of op die sleepgreep se middel die seleksie skuif, land 'n bewegende punt wat binne 'n paar piksels van 'n ander punt kom presies daarop: 'n ander punt van die Vorm, 'n hoek, randmiddel of middel van 'n gewysde liggaam, of 'n punt van 'n gewysde skets. Pyle, vlakvierkante en Shift-ekstrusie hou hul stapvasvang. Ctrl/Cmd slaan vasvang oor; Alt slaan dit ook oor wanneer dit in die bestaande sleepgreepvoorkeur geaktiveer is."
-  },
   "en-GB": {
     "forms.point_snap.help": "While a drag in the view plane or on the gizmo's centre moves the selection, a moving point that comes within a few pixels of another point lands exactly on it: another point of the Form, a corner, edge middle or centre of a shown body, or a point of a shown sketch. Arrows, plane squares and Shift extrusion keep their step snapping. Ctrl/Cmd bypasses snapping; Alt also bypasses it when enabled in the existing manipulator preference."
   },

@@ -7,14 +7,6 @@
     "ui.drawing_revision_tag.text_hint": "Leave empty to show the revision.",
     "ui.drawing_revision_tag.lost": "Its revision row was deleted. It keeps showing {revision}."
   },
-  "af": {
-    "ui.drawing_panel.revision_tag": "Hersieningetiket",
-    "ui.drawing_revision_tag.lost": "Sy hersieningsry is uitgevee. Dit wys steeds {revision}.",
-    "ui.drawing_revision_tag.no_revision": "Hierdie tekening het nog geen hersiening nie. Voeg eers een by: {search}, dan {command}.",
-    "ui.drawing_revision_tag.place": "Klik die vel om 'n etiket vir hersiening {revision} te plaas.",
-    "ui.drawing_revision_tag.shows": "Wys hersiening {revision}",
-    "ui.drawing_revision_tag.text_hint": "Laat leeg om die hersiening te wys."
-  },
   "de": {
     "ui.drawing_panel.revision_tag": "Revisionszeichen",
     "ui.drawing_revision_tag.place": "Klicken Sie auf das Blatt, um ein Zeichen für Revision {revision} zu setzen.",

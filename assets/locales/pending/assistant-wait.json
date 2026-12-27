@@ -3,10 +3,6 @@
     "ui.agent_tool.assistant_reset": "Reset an Assistant conversation",
     "ui.agent_tool.assistant_wait": "Wait for an Assistant"
   },
-  "af": {
-    "ui.agent_tool.assistant_reset": "Herstel 'n Assistent-gesprek",
-    "ui.agent_tool.assistant_wait": "Wag vir 'n Assistent"
-  },
   "ar": {
     "ui.agent_tool.assistant_reset": "إعادة تعيين محادثة المساعد",
     "ui.agent_tool.assistant_wait": "انتظار المساعد"

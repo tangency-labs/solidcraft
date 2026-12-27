@@ -3,10 +3,6 @@
     "ui.extend_natural": "Natural",
     "ui.extend_natural_tip": "Natural: the surface itself, continued past the edge."
   },
-  "af": {
-    "ui.extend_natural": "Natuurlik",
-    "ui.extend_natural_tip": "Natuurlik: die oppervlak self, voortgesit verby die rand."
-  },
   "ar": {
     "ui.extend_natural": "طبيعي",
     "ui.extend_natural_tip": "طبيعي: السطح نفسه ممتدًا بعد الحافة."

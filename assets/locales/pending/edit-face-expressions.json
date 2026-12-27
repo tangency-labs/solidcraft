@@ -6,13 +6,6 @@
     "forms.edit_face.kept_moves": "Moves that follow parameters",
     "forms.edit_face.needs_unit": "Write a unit after each number, such as 1 mm."
   },
-  "af": {
-    "cmd.form.edit_face.move": "Skuif Punte volgens Uitdrukking",
-    "forms.edit_face.kept_help": "'n Afstand wat 'n parameter noem, word gehou: die vlak volg wanneer die parameter verander.",
-    "forms.edit_face.kept_move": "{points}: {offsets}",
-    "forms.edit_face.kept_moves": "Skuifte wat parameters volg",
-    "forms.edit_face.needs_unit": "Skryf 'n eenheid ná elke getal, soos 1 mm."
-  },
   "ar": {
     "cmd.form.edit_face.move": "تحريك النقاط بتعبير",
     "forms.edit_face.kept_help": "تُحفظ المسافة التي تذكر معاملًا: يتبع الوجه تغيّر المعامل.",

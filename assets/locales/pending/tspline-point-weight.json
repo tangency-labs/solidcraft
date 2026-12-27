@@ -8,15 +8,6 @@
     "ui.tspline.weight_locked": "This point follows the attached side, so its weight is fixed. Detach the side to change it.",
     "ui.tspline.weight_value": "Weight {weight}"
   },
-  "af": {
-    "cmd.surface.tspline.weight": "Weeg T-spline-Punte",
-    "cmd.surface.tspline.weight_range": "Lees T-spline-Gewigbereik",
-    "ui.tspline.weight_clamped": "Die gewigte kan nie verder hier gaan nie: die oppervlak langs sy rand of 'n sterpunt hou hulle.",
-    "ui.tspline.weight_hint": "Sleep uit om die oppervlak na hierdie punt te trek, in om dit los te maak. Dit vang by 1. Dubbelklik om na 1 te herstel.",
-    "ui.tspline.weight_limit": "Gewigte gaan van 1/8 tot 8.",
-    "ui.tspline.weight_locked": "Hierdie punt volg die aangehegte kant, so sy gewig is vas. Maak die kant los om dit te verander.",
-    "ui.tspline.weight_value": "Gewig {weight}"
-  },
   "ja": {
     "cmd.surface.tspline.weight": "Tスプラインの点の重み",
     "cmd.surface.tspline.weight_range": "Tスプラインの重みの範囲を読み取る",

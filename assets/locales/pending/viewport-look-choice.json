@@ -7,14 +7,6 @@
     "prefs.viewport_look_studio": "Clean studio",
     "ui.graphics_default": "Default"
   },
-  "af": {
-    "prefs.graphics_page.balanced": "Gebalanseerd",
-    "prefs.viewport_look": "3D-voorkoms",
-    "prefs.viewport_look_classic": "Klassiek",
-    "prefs.viewport_look_help": "Skoon ateljee: sagte lig, satynmetaal en ligte randlyne. Klassiek: die voorkoms daarvoor, met volle randlyne. Om een te kies, skakel ook Omgewingsokklusie aan (Skoon ateljee) of af (Klassiek)",
-    "prefs.viewport_look_studio": "Skoon ateljee",
-    "ui.graphics_default": "Verstek"
-  },
   "de": {
     "prefs.graphics_page.balanced": "Ausgewogen",
     "prefs.viewport_look": "3D-Darstellung",

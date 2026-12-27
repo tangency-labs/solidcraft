@@ -3,10 +3,6 @@
     "ui.send_separate_objects": "Each body as its own object",
     "ui.send_separate_objects_help": "The slicer gets each body as an object of its own, to arrange apart. Off: the bodies of one component stay one object, where they are to each other."
   },
-  "af": {
-    "ui.send_separate_objects": "Elke liggaam as sy eie voorwerp",
-    "ui.send_separate_objects_help": "Die snyer kry elke liggaam as 'n voorwerp op sy eie, om apart te rangskik. Af: die liggame van een komponent bly een voorwerp, waar hulle teenoor mekaar is."
-  },
   "de": {
     "ui.send_separate_objects": "Jeder Körper als eigenes Objekt",
     "ui.send_separate_objects_help": "Der Slicer erhält jeden Körper als eigenes Objekt, um sie einzeln anzuordnen. Aus: Die Körper einer Komponente bleiben ein Objekt, an ihrem Platz zueinander."

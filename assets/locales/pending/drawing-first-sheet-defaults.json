@@ -1,8 +1,4 @@
 {
-  "af": {
-    "ui.drawing_first.builtin_template_summary": "Standaardaansiguitleg · {paper} · {projection} · Modeleenhede",
-    "ui.drawing_first.file_template_summary": "Standaardaansiguitleg · {name} · {projection}"
-  },
   "ar": {
     "ui.drawing_first.builtin_template_summary": "تخطيط المساقط القياسية · {paper} · {projection} · وحدات النموذج",
     "ui.drawing_first.file_template_summary": "تخطيط المساقط القياسية · {name} · {projection}"

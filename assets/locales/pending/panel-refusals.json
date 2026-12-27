@@ -4,11 +4,6 @@
     "ui.panel_host.refusal": "{subject}: {reason}",
     "ui.panel_host.restore_pending": "{subject}: The saved layout could not be restored. Choose {reset} to use the default layout."
   },
-  "af": {
-    "ui.panel_host.placement_failed": "{subject}: Hierdie paneel kan nie soontoe skuif nie. Kies {reset} om die verstekuitleg te herstel.",
-    "ui.panel_host.refusal": "{subject}: {reason}",
-    "ui.panel_host.restore_pending": "{subject}: Die gestoorde uitleg kon nie herstel word nie. Kies {reset} om die verstekuitleg te gebruik."
-  },
   "ar": {
     "ui.panel_host.placement_failed": "{subject}: لا يمكن نقل هذه اللوحة إلى ذلك الموضع. اختر «{reset}» لاستعادة التخطيط الافتراضي.",
     "ui.panel_host.refusal": "{subject}: {reason}",

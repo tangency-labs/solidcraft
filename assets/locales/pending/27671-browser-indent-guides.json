@@ -5,12 +5,6 @@
     "prefs.browser_indent_guides": "Show indent guide lines",
     "prefs.browser_indent_guides_note": "Draw faint vertical guide lines along nested Browser rows under each parent's fold arrow."
   },
-  "af": {
-    "prefs.browser_color_tabs": "Wys kleuroortjies",
-    "prefs.browser_color_tabs_note": "Teken 'n gekleurde vertikale oortjie langs elke Modelboom-item, gedeel deur elke komponent en sy geneste rye.",
-    "prefs.browser_indent_guides": "Wys inkeping-gidslyne",
-    "prefs.browser_indent_guides_note": "Teken dowwe vertikale gidslyne langs geneste Modelboom-rye onder elke ouer se vou-pyl."
-  },
   "en-GB": {
     "prefs.browser_color_tabs": "Show colour tabs",
     "prefs.browser_color_tabs_note": "Draw a coloured vertical tab beside each Browser item, shared by each component and its nested rows."

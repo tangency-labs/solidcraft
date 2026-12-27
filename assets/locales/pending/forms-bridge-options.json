@@ -6,13 +6,6 @@
     "forms.bridge.segments_range": "Segments must be a whole number from 1 to 64.",
     "forms.bridge.twist_range": "Twist must be a whole number from −256 to 256."
   },
-  "af": {
-    "forms.bridge.blend": "Meng",
-    "forms.bridge.blend_range": "Meng moet 'n getal van 0 tot 1 wees.",
-    "forms.bridge.help": "Segmente is die rye vlakke oor die gaping. Meng 1 volg die vlakke by albei openings, 0 loop reguit. Draai draai die paring met hele punte.",
-    "forms.bridge.segments_range": "Segmente moet 'n heelgetal van 1 tot 64 wees.",
-    "forms.bridge.twist_range": "Draai moet 'n heelgetal van −256 tot 256 wees."
-  },
   "de": {
     "forms.bridge.blend": "Angleichung",
     "forms.bridge.blend_range": "Die Angleichung muss eine Zahl von 0 bis 1 sein.",

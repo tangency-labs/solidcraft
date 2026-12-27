@@ -2,9 +2,6 @@
   "en": {
     "ui.named_selection_skipped": "{name}: saved items not selected, as they can no longer be found in the design: {count}."
   },
-  "af": {
-    "ui.named_selection_skipped": "{name}: gestoorde items nie gekies nie, omdat hulle nie meer in die ontwerp gevind kan word nie: {count}."
-  },
   "ar": {
     "ui.named_selection_skipped": "{name}: عناصر محفوظة لم تُحدَّد لأنه لم يعد بالإمكان العثور عليها في التصميم: {count}."
   },

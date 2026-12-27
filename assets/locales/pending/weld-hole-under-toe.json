@@ -2,9 +2,6 @@
   "en": {
     "ui.weld.notice.hole_under_toe": "A hole lies under the bead's toe on {part}; the bead is built over it."
   },
-  "af": {
-    "ui.weld.notice.hole_under_toe": "'n Gat lê onder die lasrups se toon op {part}; die lasrups word daaroor gebou."
-  },
   "ar": {
     "ui.weld.notice.hole_under_toe": "يقع ثقب تحت حافة الدرزة على {part}؛ أُنشئت الدرزة فوقه."
   },

@@ -1,6 +1,5 @@
 {
   "en": { "cmd.weld.size_up_to": "Size Up To" },
-  "af": { "cmd.weld.size_up_to": "Grootte Tot" },
   "ar": { "cmd.weld.size_up_to": "المقاس حتى" },
   "he": { "cmd.weld.size_up_to": "גודל עד" },
   "ja": { "cmd.weld.size_up_to": "指定位置までのサイズ" },

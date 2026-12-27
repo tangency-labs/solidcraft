@@ -2,9 +2,6 @@
   "en": {
     "plugin_error.last_log": "The last lines the plugin logged before it stopped:\n{lines}"
   },
-  "af": {
-    "plugin_error.last_log": "Die laaste reëls wat die inprop aangeteken het voordat dit gestop het:\n{lines}"
-  },
   "ar": {
     "plugin_error.last_log": "آخر الأسطر التي سجلتها الإضافة قبل أن تتوقف:\n{lines}"
   },

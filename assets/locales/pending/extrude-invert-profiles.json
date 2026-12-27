@@ -1,6 +1,5 @@
 {
   "en": {"dialog.invert_profiles": "Invert"},
-  "af": { "dialog.invert_profiles": "Keer om" },
   "de": {"dialog.invert_profiles": "Umkehren"},
   "ja": {"dialog.invert_profiles": "選択反転"},
   "zh": {"dialog.invert_profiles": "反选"},

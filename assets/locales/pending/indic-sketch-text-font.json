@@ -1,8 +1,4 @@
 {
-  "af": {
-    "sketch_text.fallback_font": "Ontbrekende gliewe gebruik {families}",
-    "sketch_text.missing_script_font": "Hierdie lettertipe het nie {scripts}-gliewe nie en geen terugvallettertipe is gevind nie; kies 'n lettertiplêer"
-  },
   "ar": {
     "sketch_text.fallback_font": "الأشكال المفقودة تستخدم {families}",
     "sketch_text.missing_script_font": "يفتقر هذا الخط إلى أشكال {scripts} ولم يُعثر على خط بديل؛ اختر ملف خط"

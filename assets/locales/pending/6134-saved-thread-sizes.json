@@ -19,26 +19,6 @@
     "thread.saved_sizes.title": "Saved sizes",
     "thread.saved_sizes.unsupported": "This size has values that this version can't use."
   },
-  "af": {
-    "thread.saved_sizes.confirm_delete": "Bevestig uitvee",
-    "thread.saved_sizes.delete": "Vee uit",
-    "thread.saved_sizes.delete_prompt": "Vee hierdie gestoorde grootte uit? Skroefdrade wat reeds in ontwerpe is, bly onveranderd.",
-    "thread.saved_sizes.full": "Die gestoorde groottes is reeds 64.",
-    "thread.saved_sizes.invalid_name": "Voer 'n kort naam in sonder reëlbreuke of beheerkarakters.",
-    "thread.saved_sizes.invalid_values": "Voltooi eers die rye Profiel, Deursnee en Steek: hulle moet 'n pasgemaakte skroefdraad maak wat die skroefdraaddiens lees.",
-    "thread.saved_sizes.missing": "Die gekose gestoorde grootte is nie meer beskikbaar nie.",
-    "thread.saved_sizes.name": "Groottenaam",
-    "thread.saved_sizes.name_exists": "'n Gestoorde grootte met hierdie naam bestaan reeds. Gebruik 'n ander naam.",
-    "thread.saved_sizes.name_hint": "'n Unieke naam",
-    "thread.saved_sizes.overwrite": "Stoor veranderinge aan die gekose grootte",
-    "thread.saved_sizes.rename": "Hernoem",
-    "thread.saved_sizes.save": "Stoor nuwe",
-    "thread.saved_sizes.scope": "Gestoor in jou profiel vir alle ontwerpe, as getalle.",
-    "thread.saved_sizes.select": "Kies 'n grootte",
-    "thread.saved_sizes.size": "Gestoorde grootte",
-    "thread.saved_sizes.title": "Gestoorde groottes",
-    "thread.saved_sizes.unsupported": "Hierdie grootte het waardes wat hierdie weergawe nie kan gebruik nie."
-  },
   "ar": {
     "thread.saved_sizes.confirm_delete": "تأكيد الحذف",
     "thread.saved_sizes.delete": "حذف",

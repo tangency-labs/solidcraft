@@ -2,9 +2,6 @@
   "en": {
     "thread.error.chamfer_requires_modeled": "To cut a chamfered tip, turn on Modeled (modeled: true)."
   },
-  "af": {
-    "thread.error.chamfer_requires_modeled": "Om 'n afgeskuinste punt te sny, skakel Gemodelleer aan (modeled: true)."
-  },
   "en-GB": {
     "thread.error.chamfer_requires_modeled": "To cut a chamfered tip, turn on Modelled (modeled: true)."
   },

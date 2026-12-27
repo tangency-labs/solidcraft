@@ -4,11 +4,6 @@
     "dialog.custom_axis_help_at": "Custom axis\nThe edge or face at {point}\nClick to select a replacement axis",
     "dialog.custom_axis_help_line": "Custom axis\nOrigin: {origin}\nDirection: {direction}\nClick to select a replacement axis"
   },
-  "af": {
-    "dialog.custom_axis_help": "Pasgemaakte as\nKlik om 'n vervangingsas te kies",
-    "dialog.custom_axis_help_at": "Pasgemaakte as\nDie rand of vlak by {point}\nKlik om 'n vervangingsas te kies",
-    "dialog.custom_axis_help_line": "Pasgemaakte as\nOorsprong: {origin}\nRigting: {direction}\nKlik om 'n vervangingsas te kies"
-  },
   "ar": {
     "dialog.custom_axis_help": "محور مخصص\nانقر لتحديد محور بديل",
     "dialog.custom_axis_help_at": "محور مخصص\nالحافة أو الوجه عند {point}\nانقر لتحديد محور بديل",

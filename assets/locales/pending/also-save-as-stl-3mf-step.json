@@ -6,13 +6,6 @@
     "ui.design_properties.also_save_tip": "For this design only: each time you save it to its file, also export the whole design in this format to the same folder with the same name (Bracket.sc also writes Bracket.stl, Bracket.3mf or Bracket.step). A file already there with that name is overwritten. Nothing is written while the design has no file, or by autosave.",
     "ui.also_save_failed": "Saved, but {format} was not written to {path}: {error}"
   },
-  "af": {
-    "ui.also_save_failed": "Gestoor, maar {format} is nie na {path} geskryf nie: {error}",
-    "ui.design_properties.also_save_3mf": "Stoor ook as 3MF",
-    "ui.design_properties.also_save_step": "Stoor ook as STEP",
-    "ui.design_properties.also_save_stl": "Stoor ook as STL",
-    "ui.design_properties.also_save_tip": "Slegs vir hierdie ontwerp: elke keer as jy dit na sy lêer stoor, voer ook die hele ontwerp in hierdie formaat uit na dieselfde gids met dieselfde naam (Bracket.sc skryf ook Bracket.stl, Bracket.3mf of Bracket.step). 'n Lêer wat reeds daar is met daardie naam, word oorskryf. Niks word geskryf terwyl die ontwerp geen lêer het nie, of deur outostoor."
-  },
   "ar": {
     "ui.design_properties.also_save_3mf": "الحفظ أيضًا بتنسيق 3MF",
     "ui.design_properties.also_save_step": "الحفظ أيضًا بتنسيق STEP",

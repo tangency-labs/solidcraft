@@ -5,12 +5,6 @@
     "file.picker_restart": "Quit and reopen SolidCraft, then try again.",
     "file.picker_save_first": "First save your changes with File > Save, which needs no dialog for a design that already has a file."
   },
-  "af": {
-    "file.picker_keep_open": "Moenie nog afsluit nie: 'n ontwerp sonder 'n lêer kan slegs deur die dialoog gestoor word, en geen kopie daarvan kon gehou word nie.",
-    "file.picker_kept_copy": "SolidCraft het 'n kopie gehou van elke ontwerp wat dit nie sonder die dialoog kan stoor nie: as jy gevra word wanneer jy afsluit, kan jy Moenie Stoor nie vir daardie kies, en SolidCraft bied aan om hulle te herwin wanneer dit weer oopmaak.",
-    "file.picker_restart": "Maak SolidCraft toe en open dit weer, en probeer dan weer.",
-    "file.picker_save_first": "Stoor eers jou veranderings met Lêer > Stoor, wat geen dialoog nodig het vir 'n ontwerp wat reeds 'n lêer het nie."
-  },
   "ar": {
     "file.picker_keep_open": "لا تُنهِ البرنامج الآن: التصميم الذي ليس له ملف لا يمكن حفظه إلا من خلال مربع الحوار، ولم يتسنَّ الاحتفاظ بنسخة منه.",
     "file.picker_kept_copy": "احتفظ SolidCraft بنسخة من كل تصميم لا يمكنه حفظه بدون مربع الحوار: إذا سُئلت عند الإنهاء، يمكنك اختيار «عدم الحفظ» لهذه التصاميم، وسيعرض SolidCraft استردادها عند فتحه من جديد.",

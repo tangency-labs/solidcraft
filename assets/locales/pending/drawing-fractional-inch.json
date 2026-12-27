@@ -7,14 +7,6 @@
     "ui.drawing_panel.length_fraction": "Fractional inches",
     "ui.drawing_settings.length_format_help": "Fractional inches apply to dimensions in inches. Dimensions in other units stay decimal."
   },
-  "af": {
-    "ui.drawing_panel.dimension_numbers": "Afmetingsgetalle",
-    "ui.drawing_panel.fraction_round": "Rond tot",
-    "ui.drawing_panel.length_decimal": "Desimaal",
-    "ui.drawing_panel.length_format": "Lengteformaat",
-    "ui.drawing_panel.length_fraction": "Breukduime",
-    "ui.drawing_settings.length_format_help": "Breukduime geld vir afmetings in duim. Afmetings in ander eenhede bly desimaal."
-  },
   "ar": {
     "ui.drawing_panel.dimension_numbers": "أرقام الأبعاد",
     "ui.drawing_panel.fraction_round": "التقريب إلى",

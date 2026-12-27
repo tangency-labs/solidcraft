@@ -11,18 +11,6 @@
     "diagnostic.edge_made_by": "edge made by {features}",
     "diagnostic.edge_picked": "a picked edge"
   },
-  "af": {
-    "diagnostic.edge_between_faces": "rand waar {first} {second} ontmoet",
-    "diagnostic.edge_deleted_source": "rand van 'n uitgeveegde bewerking",
-    "diagnostic.edge_face_base": "basisvlak van {feature}",
-    "diagnostic.edge_face_bottom": "ondervlak van {feature}",
-    "diagnostic.edge_face_end": "eindvlak van {feature}",
-    "diagnostic.edge_face_side": "syvlak van {feature}",
-    "diagnostic.edge_face_start": "beginvlak van {feature}",
-    "diagnostic.edge_face_top": "bovlak van {feature}",
-    "diagnostic.edge_made_by": "rand gemaak deur {features}",
-    "diagnostic.edge_picked": "'n gekose rand"
-  },
   "ar": {
     "diagnostic.edge_between_faces": "الحافة حيث يلتقي {first} مع {second}",
     "diagnostic.edge_deleted_source": "حافة من ميزة محذوفة",

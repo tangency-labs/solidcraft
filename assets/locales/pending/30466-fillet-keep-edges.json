@@ -1,6 +1,5 @@
 {
   "en": { "ui.fillet_keep_edges_tip": "A round bigger than a face beside its edge ends on that face's far edge, so the edge and the face beyond it stay where they are. Off: the round rolls past the edge and swallows it, as fillets made before this option did." },
-  "af": { "ui.fillet_keep_edges_tip": "'n Afronding groter as 'n vlak langs sy rand eindig op daardie vlak se ver rand, so die rand en die vlak daaragter bly waar hulle is. Af: die afronding rol verby die rand en sluk dit in, soos afrondings voor hierdie opsie gedoen het." },
   "de": { "ui.fillet_keep_edges_tip": "Eine Rundung, die größer ist als eine Fläche neben ihrer Kante, endet an der fernen Kante dieser Fläche, sodass die Kante und die Fläche dahinter bleiben, wo sie sind. Aus: Die Rundung läuft über die Kante hinaus und verschluckt sie, wie Verrundungen vor dieser Option." },
   "ko": { "ui.fillet_keep_edges_tip": "모서리 옆의 면보다 큰 라운드는 그 면의 먼 모서리에서 끝나므로, 그 모서리와 그 너머의 면이 그대로 남습니다. 끄면: 라운드가 모서리를 지나가며 모서리를 삼킵니다. 이 옵션 이전의 필렛과 같습니다." },
   "ar": { "ui.fillet_keep_edges_tip": "التقويس الأكبر من وجهٍ بجانب حافته ينتهي عند الحافة البعيدة لذلك الوجه، فتبقى الحافة والوجه الذي يليها في مكانهما. عند الإيقاف: يتجاوز التقويس الحافة ويبتلعها، كما كانت التقويسات قبل هذا الخيار." },

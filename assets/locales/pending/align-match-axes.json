@@ -1,17 +1,4 @@
 {
-  "af": {
-    "align.axes_tip": "U, V en W is die rooi, groen en blou asse van die beginraam. 'n Vierkant sluit skuif vas en 'n ring sluit draai vas.",
-    "align.enable_axis": "Laat minstens een skuif of draai toe.",
-    "align.frame_pick": "Kies 'n vlak, rand, punt, werkvlak, as of komponent.",
-    "align.from_u": "Van U",
-    "align.match": "Pas rame",
-    "align.match_tip": "Pas oorspronge en rigtings. Gebruik Keer om vir parallelle normale, of voeg 180° by om U om te keer.",
-    "align.same_part": "Kies die U-rigting op dieselfde komponent as sy raam.",
-    "align.to_u": "Na U",
-    "align.travel": "Skuif langs",
-    "align.turn": "Draai om",
-    "align.u_tip": "Opsioneel. Kies 'n rand of as oor 'n vlak, sirkel, werkvlak of as om sy U-rigting te stel."
-  },
   "ar": {
     "align.axes_tip": "تمثل U وV وW المحاور الأحمر والأخضر والأزرق لإطار البداية. يقفل المربع الحركة وتقفل الحلقة الدوران.",
     "align.enable_axis": "اسمح بحركة واحدة أو دوران واحد على الأقل.",

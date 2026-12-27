@@ -2,9 +2,6 @@
   "en": {
     "parting_draft.may_need_core": "{features} may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn."
   },
-  "af": {
-    "parting_draft.may_need_core": "{features} mag 'n kern nodig hê: gate en binneafrondings wat die deelvlak deur hul as sny, word soos geteken gelaat."
-  },
   "de": {
     "parting_draft.may_need_core": "Für {features} kann ein Kern nötig sein: Bohrungen und Innenrundungen, die die Trennebene durch ihre Achse schneidet, bleiben wie gezeichnet."
   },

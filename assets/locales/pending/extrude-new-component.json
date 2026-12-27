@@ -4,11 +4,6 @@
     "ui.component_name_hint": "Default name",
     "ui.new_component_one_extrude": "These picks make more than one Extrude, and New Component works with one. Pick fewer faces, or only profiles"
   },
-  "af": {
-    "ui.component_name": "Komponent",
-    "ui.component_name_hint": "Versteknaam",
-    "ui.new_component_one_extrude": "Hierdie keuses maak meer as een Ekstrudeer, en Nuwe Komponent werk met een. Kies minder vlakke, of net profiele"
-  },
   "ar": {
     "ui.component_name": "المكوّن",
     "ui.component_name_hint": "الاسم الافتراضي",

@@ -3,10 +3,6 @@
     "ui.weld.symbol_reset": "Reset position",
     "ui.weld.symbol_reset_tip": "Put the symbol on the model back where it starts"
   },
-  "af": {
-    "ui.weld.symbol_reset": "Herstel posisie",
-    "ui.weld.symbol_reset_tip": "Sit die simbool op die model terug waar dit begin"
-  },
   "ar": {
     "ui.weld.symbol_reset": "إعادة تعيين موضع رمز اللحام",
     "ui.weld.symbol_reset_tip": "إعادة الرمز على النموذج إلى موضعه الأصلي"

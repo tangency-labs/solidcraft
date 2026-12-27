@@ -4,11 +4,6 @@
     "ui.drawing_settings.sheet_scale_help": "Views with no scale of their own draw at this one. Empty: each view has its own.",
     "ui.drawing_settings.view_scale_help": "Empty follows the sheet's scale."
   },
-  "af": {
-    "ui.drawing_panel.scale_as_sheet": "Soos die vel ({scale})",
-    "ui.drawing_settings.sheet_scale_help": "Aansigte sonder 'n eie skaal teken teen hierdie een. Leeg: elke aansig het sy eie.",
-    "ui.drawing_settings.view_scale_help": "Leeg volg die vel se skaal."
-  },
   "ar": {
     "ui.drawing_panel.scale_as_sheet": "كما في الورقة ({scale})",
     "ui.drawing_settings.sheet_scale_help": "المساقط التي ليس لها مقياس خاص تُرسم بهذا المقياس. فارغ: لكل مسقط مقياسه.",

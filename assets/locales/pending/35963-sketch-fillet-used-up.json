@@ -4,11 +4,6 @@
     "sketch.fillet_used_up_one": "Fillet: the radius needs all of line {lines}, so the line was removed. A smaller radius later does not bring it back.",
     "sketch.fillet_used_up_released": "Constraints removed too: {names}."
   },
-  "af": {
-    "sketch.fillet_used_up": "Afronding: die radius het al die lyne {lines} nodig, so hulle is verwyder. 'n Kleiner radius later bring hulle nie terug nie.",
-    "sketch.fillet_used_up_one": "Afronding: die radius het die hele lyn {lines} nodig, so die lyn is verwyder. 'n Kleiner radius later bring dit nie terug nie.",
-    "sketch.fillet_used_up_released": "Beperkings ook verwyder: {names}."
-  },
   "ar": {
     "sketch.fillet_used_up": "تقويس: يحتاج نصف القطر إلى كامل الخطوط {lines}، لذلك أُزيلت. لن يعيدها نصف قطر أصغر لاحقًا.",
     "sketch.fillet_used_up_one": "تقويس: يحتاج نصف القطر إلى كامل الخط {lines}، لذلك أُزيل الخط. لن يعيده نصف قطر أصغر لاحقًا.",

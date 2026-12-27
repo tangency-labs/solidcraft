@@ -11,18 +11,6 @@
     "update.update_when_closed": "Update when they're closed",
     "update.others_running_close_yourself": "Still running from this installation: {what}. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows."
   },
-  "af": {
-    "update.close_others_and_update": "Maak hulle toe en dateer op",
-    "update.closing_others": "Maak tans die SolidCraft MCP-bedieners toe wat KI-toepassings van hierdie installasie aan die gang hou. KI-toepassings begin hulle weer wanneer hulle dit nodig het.",
-    "update.others_running": "Steeds aan die gang vanaf hierdie installasie: {what}. Die opdatering kan SolidCraft nie vervang terwyl hulle loop nie. Maak hulle toe en dateer op vra hulle om toe te maak; 'n SolidCraft-venster vra eers oor ongestoorde ontwerpe.",
-    "update.others_running_close_yourself": "Steeds aan die gang vanaf hierdie installasie: {what}. Die opdatering kan SolidCraft nie vervang terwyl hulle loop nie. Maak daardie SolidCraft-vensters self toe, sodat elkeen oor sy ongestoorde ontwerpe kan vra; Dateer op wanneer hulle toe is beëindig die MCP-bedieners en wag tot 'n minuut vir die vensters.",
-    "update.running_servers": "{count} MCP-bedieners",
-    "update.running_servers_one": "1 MCP-bediener",
-    "update.running_started_by": "{what} (begin deur {clients})",
-    "update.running_windows": "{count} SolidCraft-vensters",
-    "update.running_windows_one": "1 SolidCraft-venster",
-    "update.update_when_closed": "Dateer op wanneer hulle toe is"
-  },
   "uk": {
     "update.close_others_and_update": "Закрити їх і оновити",
     "update.closing_others": "Закриваються сервери MCP SolidCraft, які застосунки ШІ продовжують запускати з цього встановлення. Застосунки ШІ знову запустять їх, коли вони знадобляться.",

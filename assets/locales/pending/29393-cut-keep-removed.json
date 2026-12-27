@@ -3,10 +3,6 @@
     "ui.cut_keep_removed": "Keep Removed Material",
     "ui.cut_keep_removed_tip": "Keep the material the cut removes as a new body. Body Name names it."
   },
-  "af": {
-    "ui.cut_keep_removed": "Hou Verwyderde Materiaal",
-    "ui.cut_keep_removed_tip": "Hou die materiaal wat die sny verwyder as 'n nuwe liggaam. Liggaamnaam gee dit 'n naam."
-  },
   "ar": {
     "ui.cut_keep_removed": "الاحتفاظ بالمادة المزالة",
     "ui.cut_keep_removed_tip": "يحتفظ بالمادة التي يزيلها القطع كجسم جديد يأخذ اسمه من حقل «اسم الجسم»."

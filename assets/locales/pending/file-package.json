@@ -10,17 +10,6 @@
     "package.keep_history": "Keep history",
     "package.mesh": "Mesh"
   },
-  "af": {
-    "cmd.file.package": "Pakket",
-    "package.bodies_help": "Slegs liggame, sonder tydlyn: kies presiese B-rep of 'n maas vir elke liggaam. Gekoppelde ontwerpe kom in, en hul skakels word gesny.",
-    "package.brep": "B-rep",
-    "package.button": "Pakket…",
-    "package.done": "Verpak {path}",
-    "package.done_missing": "Verpak {path}; {count} gekoppelde ontwerp(e) het sonder geskiedenis ingekom: {first}",
-    "package.history_help": "Een ontwerplêer met alles daarin: elke gekoppelde ontwerp kom in as 'n komponent met sy eie geskiedenis, die skakels word gesny en die herboukas word uitgelaat. Hierdie ontwerp en sy lêers word nie verander nie.",
-    "package.keep_history": "Hou geskiedenis",
-    "package.mesh": "Maas"
-  },
   "ar": {
     "cmd.file.package": "حزمة",
     "package.bodies_help": "الأجسام فقط، دون خط زمني: اختر B-rep دقيقًا أو شبكة لكل جسم. تُضمَّن التصاميم المرتبطة وتُقطع روابطها.",

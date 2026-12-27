@@ -8,15 +8,6 @@
     "ui.agent_chat_save_notes": "Save notes",
     "ui.agent_chat_save_notes_tip": "Keep a note in the design each time the Assistant changes it: the time, your request, and the features and parameters it changed. Notes are saved in the design file and go with it when you share it."
   },
-  "af": {
-    "cmd.design_notes.clear": "Vee Gestoorde Notas uit",
-    "cmd.design_notes.list": "Lys Gestoorde Notas",
-    "cmd.design_notes.record": "Stoor Notas",
-    "ui.agent_chat_delete_notes": "Vee gestoorde notas uit ({count})",
-    "ui.agent_chat_notes_deleted": "Gestoorde notas is uitgevee. Stoor die ontwerp om hulle uit sy lêer te haal.",
-    "ui.agent_chat_save_notes": "Stoor notas",
-    "ui.agent_chat_save_notes_tip": "Hou 'n nota in die ontwerp elke keer as die Assistent dit verander: die tyd, jou versoek, en die bewerkings en parameters wat dit verander het. Notas word in die ontwerplêer gestoor en gaan saam wanneer jy dit deel."
-  },
   "ar": {
     "cmd.design_notes.clear": "حذف الملاحظات المحفوظة",
     "cmd.design_notes.list": "سرد الملاحظات المحفوظة",

@@ -5,12 +5,6 @@
     "ui.area_filter_faces": "Faces",
     "ui.area_filter_edges": "Edges"
   },
-  "af": {
-    "ui.area_filter_all": "Alles",
-    "ui.area_filter_bodies": "Liggame",
-    "ui.area_filter_edges": "Rande",
-    "ui.area_filter_faces": "Vlakke"
-  },
   "ar": {
     "ui.area_filter_all": "الكل",
     "ui.area_filter_bodies": "الأجسام",

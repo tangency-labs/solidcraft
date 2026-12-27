@@ -9,16 +9,6 @@
     "help.inspect.socket_reach": "Shows the space a socket needs around a fastener, from a circular edge along its axis, and the parts that block it. Use it to check that a socket wrench can reach a bolt or nut before the parts are made.",
     "dialog.socket_reach_incomplete": "Nothing found in the socket's way, but some bodies were not checked"
   },
-  "af": {
-    "Bodies to ignore": "Liggame om te ignoreer",
-    "Circular edge": "Ronde rand",
-    "dialog.socket_reach_blocks": "blokkeer vanaf {from}",
-    "dialog.socket_reach_clear": "Niks blokkeer die sok nie",
-    "dialog.socket_reach_incomplete": "Niks in die sok se pad gevind nie, maar sommige liggame is nie nagegaan nie",
-    "dialog.socket_reach_pick": "Kies 'n ronde rand: 'n gat se rand, of 'n boutkop of moer se bo-rand",
-    "dialog.socket_reach_sizes": "Gee die sok se deursnee en die lengte om na te gaan, albei bo nul",
-    "help.inspect.socket_reach": "Wys die ruimte wat 'n sok om 'n bevestiger nodig het, vanaf 'n ronde rand langs sy as, en die onderdele wat dit versper. Gebruik dit om na te gaan dat 'n soksleutel 'n bout of moer kan bereik voordat die onderdele gemaak word."
-  },
   "en-GB": {
     "Bodies to ignore": "Bodies to ignore",
     "Circular edge": "Circular edge",

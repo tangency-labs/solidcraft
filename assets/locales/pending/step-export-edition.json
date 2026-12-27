@@ -6,13 +6,6 @@
     "step_export.edition_4": "Edition 4 (2025)",
     "step_export.edition_help": "The edition of the STEP standard AP242 that the file declares. Choose 3 or 4 when the receiver asks for it. SolidCraft's writer then writes the same model and PMI."
   },
-  "af": {
-    "step_export.edition": "AP242-uitgawe",
-    "step_export.edition_1": "Uitgawe 1 (2014)",
-    "step_export.edition_3": "Uitgawe 3 (2022)",
-    "step_export.edition_4": "Uitgawe 4 (2025)",
-    "step_export.edition_help": "Die uitgawe van die STEP-standaard AP242 wat die lêer verklaar. Kies 3 of 4 wanneer die ontvanger dit vra. SolidCraft se skrywer skryf dan dieselfde model en PMI."
-  },
   "de": {
     "step_export.edition": "AP242-Edition",
     "step_export.edition_1": "Edition 1 (2014)",

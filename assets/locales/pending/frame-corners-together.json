@@ -1,6 +1,5 @@
 {
   "en": { "ui.frame_corners_together": "All {count} corners" },
-  "af": { "ui.frame_corners_together": "Al {count} hoeke" },
   "ar": { "ui.frame_corners_together": "كل الزوايا ({count})" },
   "de": { "ui.frame_corners_together": "Alle {count} Ecken" },
   "he": { "ui.frame_corners_together": "כל {count} הפינות" },

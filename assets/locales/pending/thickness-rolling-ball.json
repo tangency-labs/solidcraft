@@ -7,14 +7,6 @@
     "ui.details_thickness_method_ray": "Ray",
     "ui.details_thickness_sharp_edge_note": "Faces are colored by the largest inscribed ball. Set Edge margin to exclude sharp outer corners."
   },
-  "af": {
-    "ui.details_thickness_edge_margin": "Randmarge",
-    "ui.details_thickness_focus": "Fokuslimiete",
-    "ui.details_thickness_method": "Metode",
-    "ui.details_thickness_method_ball": "Rolbal",
-    "ui.details_thickness_method_ray": "Straal",
-    "ui.details_thickness_sharp_edge_note": "Vlakke word gekleur volgens die grootste ingeskrewe bal. Stel Randmarge om skerp buitehoeke uit te sluit."
-  },
   "en-GB": {
     "ui.details_thickness_sharp_edge_note": "Faces are coloured by the largest inscribed ball. Set Edge margin to exclude sharp outer corners."
   },

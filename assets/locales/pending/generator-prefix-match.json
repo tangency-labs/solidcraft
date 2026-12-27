@@ -1,8 +1,4 @@
 {
-  "af": {
-    "ui.generator.multiple_matches": "Meer as een generator pas by hierdie kode. Kies watter een om te gebruik.",
-    "ui.generator.no_match": "Geen geïnstalleerde generator maak bestelkode {code} nie."
-  },
   "ar": {
     "ui.generator.multiple_matches": "أكثر من مولّد يطابق هذا الرمز. اختر المولّد الذي تريد استخدامه.",
     "ui.generator.no_match": "لا يوجد مولّد مثبّت ينشئ رمز الطلب {code}."

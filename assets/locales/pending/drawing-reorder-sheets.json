@@ -1,10 +1,4 @@
 {
-  "af": {
-    "ui.drawing_sheets.at_end": "Dit is die laaste vel.",
-    "ui.drawing_sheets.at_start": "Dit is die eerste vel.",
-    "ui.drawing_sheets.move_down": "Skuif af",
-    "ui.drawing_sheets.move_up": "Skuif op"
-  },
   "ar": {
     "ui.drawing_sheets.at_end": "هذه هي الورقة الأخيرة.",
     "ui.drawing_sheets.at_start": "هذه هي الورقة الأولى.",

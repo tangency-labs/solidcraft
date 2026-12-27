@@ -2,9 +2,6 @@
   "en": {
     "ui.minimum_radius_unmeasured": "Minimum radius: this face could not be measured"
   },
-  "af": {
-    "ui.minimum_radius_unmeasured": "Minimum radius: hierdie vlak kon nie gemeet word nie"
-  },
   "ar": {
     "ui.minimum_radius_unmeasured": "أصغر نصف قطر: تعذّر قياس هذا الوجه"
   },

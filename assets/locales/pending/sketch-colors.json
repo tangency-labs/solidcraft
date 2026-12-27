@@ -3,10 +3,6 @@
     "cmd.sketch_set_color": "Sketch Color",
     "ui.sketch_clear_color": "Clear Color"
   },
-  "af": {
-    "cmd.sketch_set_color": "Sketskleur",
-    "ui.sketch_clear_color": "Maak Kleur Skoon"
-  },
   "en-GB": {
     "cmd.sketch_set_color": "Sketch Colour",
     "ui.sketch_clear_color": "Clear Colour"

@@ -5,12 +5,6 @@
     "prefs.layout_page.timeline": "History timeline",
     "prefs.layout_page.timeline_note": "Show the History timeline bar with the design's features."
   },
-  "af": {
-    "cmd.view_timeline": "Geskiedenis-tydlyn",
-    "help.view.timeline": "Wys of versteek die Tydlyn-balk met die ontwerp se bewerkings. Gebruik dit om die tydlyn terug te bring nadat jy dit uit sy eie kieslys toegemaak het.",
-    "prefs.layout_page.timeline": "Tydlyn",
-    "prefs.layout_page.timeline_note": "Wys die Tydlyn-balk met die ontwerp se bewerkings."
-  },
   "ar": {
     "cmd.view_timeline": "الخط الزمني للسجل",
     "help.view.timeline": "يعرض شريط الخط الزمني للسجل أو يخفيه، وفيه معالم التصميم. استخدمه لإرجاع الخط الزمني بعد إغلاقه من قائمته.",

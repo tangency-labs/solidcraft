@@ -9,16 +9,6 @@
     "forms.cage_check.star_points": "Star points: {count}",
     "forms.cage_check.t_points": "T-points: {count}"
   },
-  "af": {
-    "cmd.form.prototype.cage_check": "Kontroleer Vormkou",
-    "forms.cage_check.free_edges": "Vrye rande: {count}, oop rande: {rims}",
-    "forms.cage_check.help": "Merk waar die kou onreëlmatig is, wat is waar die oppervlak geneig is om te rimpel: sterpunte, waar anders as vier rande ontmoet (meer as drie op 'n oop rand); vlakke met anders as vier sye; op 'n verfynde Vorm, T-punte, waar 'n rand op die sy van 'n vlak eindig; en vrye rande, die oop rande. Die merke volg jou wysigings. Kies merk alles van een soort.",
-    "forms.cage_check.hide": "Versteek koukontrole",
-    "forms.cage_check.n_gons": "Vlakke met anders as vier sye: {count}",
-    "forms.cage_check.select": "Kies",
-    "forms.cage_check.star_points": "Sterpunte: {count}",
-    "forms.cage_check.t_points": "T-punte: {count}"
-  },
   "de": {
     "cmd.form.prototype.cage_check": "Formkäfig prüfen",
     "forms.cage_check.free_edges": "Freie Kanten: {count}, offene Ränder: {rims}",

@@ -5,12 +5,6 @@
     "inspect.comb_face_missing": "Face {pick} can no longer be found.",
     "inspect.comb_unavailable": "The comb for {pick} could not be calculated. {reason}"
   },
-  "af": {
-    "inspect.comb_curve_missing": "Sketskromme {pick} kan nie meer gevind word nie.",
-    "inspect.comb_edge_missing": "Rand {pick} kan nie meer gevind word nie.",
-    "inspect.comb_face_missing": "Vlak {pick} kan nie meer gevind word nie.",
-    "inspect.comb_unavailable": "Die kam vir {pick} kon nie bereken word nie. {reason}"
-  },
   "ar": {
     "inspect.comb_curve_missing": "لم يعد من الممكن العثور على منحنى الرسم {pick}.",
     "inspect.comb_edge_missing": "لم يعد من الممكن العثور على الحافة {pick}.",

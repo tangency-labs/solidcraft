@@ -1,8 +1,4 @@
 {
-  "af": {
-    "cmd.drawing_hardware_callout_add": "Voeg Hardeware-aanduiding by",
-    "ui.drawing_panel.press_in_hardware": "Indrukhardeware"
-  },
   "ar": {
     "ui.drawing_panel.press_in_hardware": "قطع التثبيت بالكبس",
     "cmd.drawing_hardware_callout_add": "إضافة وسم لقطع التثبيت"

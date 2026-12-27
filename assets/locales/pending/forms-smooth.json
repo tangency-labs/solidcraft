@@ -9,16 +9,6 @@
     "forms.smooth.smooth": "Smooth",
     "forms.smooth.strength_range": "Strength must be above 0 and at most 1."
   },
-  "af": {
-    "cmd.form.prototype.smooth": "Maak Vorm Glad",
-    "forms.smooth.controls": "Skuif kontrolepunte",
-    "forms.smooth.even_out": "Maak eweredig",
-    "forms.smooth.help": "Maak glad skuif elke punt na die gemiddelde van sy bure langs die kourande. Maak eweredig skuif dit slegs langs die kou, wat die spasiering eweredig maak en die vorm baie minder verander. 'n Punt op 'n oop rand of 'n vou skuif slegs langs dit. Hoeke, skerp punte en vou-ente bly.",
-    "forms.smooth.iterations_range": "Iterasies moet 'n heelgetal van 1 tot 100 wees.",
-    "forms.smooth.mode": "Modus",
-    "forms.smooth.smooth": "Maak glad",
-    "forms.smooth.strength_range": "Sterkte moet bo 0 en hoogstens 1 wees."
-  },
   "en-GB": {
     "forms.smooth.help": "Smooth moves each point toward the average of its neighbours along the cage edges. Even out moves it only along the cage, which evens the spacing and changes the shape far less. A point on an open rim or a crease moves only along it. Corners, sharp points and crease ends stay."
   },

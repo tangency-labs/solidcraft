@@ -2,9 +2,6 @@
   "en": {
     "ui.save_try_folder": "{error}. Try another folder, such as {folder}"
   },
-  "af": {
-    "ui.save_try_folder": "{error}. Probeer 'n ander gids, soos {folder}"
-  },
   "ar": {
     "ui.save_try_folder": "{error}. جرّب مجلدًا آخر، مثل {folder}"
   },

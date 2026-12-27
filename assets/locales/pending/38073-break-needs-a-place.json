@@ -3,10 +3,6 @@
     "sketch.error.break_needs_a_place": "Nothing crosses this curve and no point is on it. Draw a curve across it or put a point on it, then use Break.",
     "sketch.error.break_needs_two_places": "A closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then use Break."
   },
-  "af": {
-    "sketch.error.break_needs_a_place": "Niks kruis hierdie kromme nie en geen punt is daarop nie. Teken 'n kromme daaroor of sit 'n punt daarop, gebruik dan Breek.",
-    "sketch.error.break_needs_two_places": "'n Geslote kromme breek tussen twee plekke waar 'n ander kromme dit kruis of 'n punt daarop is. Voeg by wat ontbreek, gebruik dan Breek."
-  },
   "de": {
     "sketch.error.break_needs_a_place": "Keine andere Kurve kreuzt diese Kurve, und es liegt kein Punkt darauf. Zeichnen Sie eine Kurve darüber oder setzen Sie einen Punkt darauf, und trennen Sie sie dann auf.",
     "sketch.error.break_needs_two_places": "Eine geschlossene Kurve wird zwischen zwei Stellen aufgetrennt, an denen eine andere Kurve sie kreuzt oder ein Punkt auf ihr liegt. Ergänzen Sie, was fehlt, und trennen Sie sie dann auf."

@@ -3,10 +3,6 @@
     "cmd.assembly_propagate": "Propagate Changes",
     "cmd.inspect_where_used": "Where Used"
   },
-  "af": {
-    "cmd.assembly_propagate": "Versprei Veranderings",
-    "cmd.inspect_where_used": "Waar Gebruik"
-  },
   "ar": {
     "cmd.assembly_propagate": "نشر التغييرات",
     "cmd.inspect_where_used": "مواضع الاستخدام"

@@ -3,10 +3,6 @@
     "ui.drawing_ribbon.model_dimensions_added": "Model Dimensions: {added} added, {skipped} left out.",
     "ui.drawing_ribbon.select_view_first": "Select a view on the sheet first."
   },
-  "af": {
-    "ui.drawing_ribbon.model_dimensions_added": "Modelafmetings: {added} bygevoeg, {skipped} uitgelaat.",
-    "ui.drawing_ribbon.select_view_first": "Kies eers 'n aansig op die vel."
-  },
   "ar": {
     "ui.drawing_ribbon.model_dimensions_added": "أبعاد النموذج: أُضيف {added}، وتُرك {skipped}.",
     "ui.drawing_ribbon.select_view_first": "حدّد مسقطًا على الورقة أولًا."

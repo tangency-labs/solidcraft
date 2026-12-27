@@ -19,26 +19,6 @@
     "ui.loft_strength_readout": "Strength {value}",
     "ui.loft_strength_tip": "Strength: how far the loft keeps the direction it leaves this section in before it turns toward the next. Drag to change it. Right-click to reset."
   },
-  "af": {
-    "cmd.solid.loft.handles": "Loft-Handvatsels",
-    "cmd.surface.loft.handles": "Oppervlak-Loft-Handvatsels",
-    "ui.loft_add_connector": "Voeg Koppelaar By",
-    "ui.loft_angle_out_of_range": "Die hoek moet 'n aantal grade van {min} tot {max} wees.",
-    "ui.loft_angle_readout": "Hoek {value}°",
-    "ui.loft_angle_tip": "Hoek: draai die rigting waarin die Loft hierdie snit verlaat, uitwaarts of inwaarts. Sleep om dit te draai. Regsklik om te herstel.",
-    "ui.loft_connector_default_tip": "Deur die Loft gestel. Sleep om dit te stel.",
-    "ui.loft_connector_not_placed": "Geen koppelaar pas daar nie.",
-    "ui.loft_connector_stored_tip": "Deur jou gestel. Regsklik om te herstel.",
-    "ui.loft_connectors_unused": "Die koppelaars wat jy gestel het, pas nie by die snitte wat nou gekies is nie en word nie gebruik nie. Ontdoen die keuse om hulle terug te kry.",
-    "ui.loft_end_angle": "Eindhoek",
-    "ui.loft_end_strength": "Eindsterkte",
-    "ui.loft_remove_lost_connectors": "Verwyder koppelaars waarvan die kromme weg is",
-    "ui.loft_start_angle": "Beginhoek",
-    "ui.loft_start_strength": "Beginsterke",
-    "ui.loft_strength_out_of_range": "Die sterkte moet 'n getal van {min} tot {max} wees.",
-    "ui.loft_strength_readout": "Sterkte {value}",
-    "ui.loft_strength_tip": "Sterkte: hoe ver die Loft die rigting hou waarin dit hierdie snit verlaat voordat dit na die volgende draai. Sleep om dit te verander. Regsklik om te herstel."
-  },
   "en-GB": {
     "ui.loft_strength_tip": "Strength: how far the loft keeps the direction it leaves this section in before it turns towards the next. Drag to change it. Right-click to reset."
   },

@@ -14,21 +14,6 @@
     "ui.pmi_not_read": "GD&T not read in: {item}",
     "ui.pmi_not_written": "GD&T not written: {item}"
   },
-  "af": {
-    "Include GD&T and dimensions": "Sluit GD&T en afmetings in",
-    "import_options.pmi_help": "Bring die lêer se datums en geometriese toleransies in as annotasies op die model, gelees deur SolidCraft se eie leser. Afmetings kan nog nie gelees word nie: elkeen wat uitgelaat is, word in Boodskappe gelys.",
-    "import_options.pmi_split": "Nie beskikbaar saam met Stoor as aparte lêers nie.",
-    "step_export.pmi": "Sluit GD&T en afmetings in",
-    "step_export.pmi_components": "Hierdie ontwerp het komponente: die lêer sal al sy geplaasde liggame langs mekaar hou, sonder die komponentboom. GD&T op onderdele wat in 'n samestelling geplaas is, word uitgelaat en in Boodskappe gelys.",
-    "step_export.pmi_help": "Skryf die datums, geometriese toleransies en afmetings op die model as AP242-data op hul vlakke en rande, met SolidCraft se skrywer. Enigiets wat uitgelaat is, word in Boodskappe gelys.",
-    "step_export.pmi_none": "Hierdie ontwerp het geen GD&T of afmetings op die model nie.",
-    "ui.exported_pmi": "GD&T geskryf: datums {datums}, toleransies {tolerances}, afmetings {dimensions}.",
-    "ui.exported_without_pmi": "GD&T en afmetings uitgelaat: STEP-opsies… kan hulle insluit.",
-    "ui.imported_pmi": "GD&T ingelees: datums {datums}, toleransies {tolerances}.",
-    "ui.pmi_left_out": "Uitgelaat: {count}, gelys in Boodskappe.",
-    "ui.pmi_not_read": "GD&T nie ingelees nie: {item}",
-    "ui.pmi_not_written": "GD&T nie geskryf nie: {item}"
-  },
   "de": {
     "Include GD&T and dimensions": "Form- und Lagetoleranzen und Maße einschließen",
     "step_export.pmi": "Form- und Lagetoleranzen und Maße einschließen",

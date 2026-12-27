@@ -2,9 +2,6 @@
   "en": {
     "ui.line_arc_drag_hint": "Tangent arc: let go where the arc ends; Esc drops it"
   },
-  "af": {
-    "ui.line_arc_drag_hint": "Raakboog: laat los waar die boog eindig; Esc laat dit val"
-  },
   "ar": {
     "ui.line_arc_drag_hint": "قوس مماسي: أفلت حيث ينتهي القوس؛ Esc يلغيه"
   },

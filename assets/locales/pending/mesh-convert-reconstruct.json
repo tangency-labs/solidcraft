@@ -5,12 +5,6 @@
     "ui.mesh_convert.method.standard": "Standard",
     "ui.mesh_convert.method_tip": "Standard: planes and cylinders where they can be certified, else the mesh's facets. Reconstruct: the mesh is painted into faces, each fitted a plane, cylinder, cone, sphere or torus within the tolerance; faces no primitive holds stay facets."
   },
-  "af": {
-    "ui.mesh_convert.method": "Metode",
-    "ui.mesh_convert.method.reconstruct": "Rekonstrueer",
-    "ui.mesh_convert.method.standard": "Standaard",
-    "ui.mesh_convert.method_tip": "Standaard: platvlakke en silinders waar hulle gesertifiseer kan word, anders die maas se fasette. Rekonstrueer: die maas word in vlakke geverf, elkeen gepas as 'n platvlak, silinder, keël, sfeer of torus binne die toleransie; vlakke wat geen primitief hou nie, bly fasette."
-  },
   "ar": {
     "ui.mesh_convert.method": "الطريقة",
     "ui.mesh_convert.method.reconstruct": "إعادة البناء",

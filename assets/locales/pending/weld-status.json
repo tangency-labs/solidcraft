@@ -1,6 +1,5 @@
 {
   "en": { "cmd.weld.status": "Weld Status" },
-  "af": { "cmd.weld.status": "Sweisstatus" },
   "ar": { "cmd.weld.status": "حالة اللحام" },
   "he": { "cmd.weld.status": "מצב ריתוך" },
   "ja": { "cmd.weld.status": "溶接の状態" },

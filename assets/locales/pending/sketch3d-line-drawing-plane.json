@@ -3,10 +3,6 @@
     "sketch.hint.line3d_plane": "3D Line: plane {plane}. Click points at any angle in the plane; Tab changes the plane; right-click or Esc to finish",
     "sketch.hint.line3d_sketch_plane": "3D Line: sketch plane. Click points at any angle in the plane; Tab changes the plane to XY, YZ or ZX; right-click or Esc to finish"
   },
-  "af": {
-    "sketch.hint.line3d_plane": "3D-Lyn: werkvlak {plane}. Klik punte teen enige hoek in die werkvlak; Tab verander die werkvlak; regsklik of Esc om te voltooi",
-    "sketch.hint.line3d_sketch_plane": "3D-Lyn: sketsvlak. Klik punte teen enige hoek in die werkvlak; Tab verander die werkvlak na XY, YZ of ZX; regsklik of Esc om te voltooi"
-  },
   "ar": {
     "sketch.hint.line3d_plane": "خط ثلاثي الأبعاد: المستوى {plane}. انقر نقاطًا بأي زاوية في المستوى؛ اضغط Tab لتغيير المستوى؛ انقر بالزر الأيمن أو اضغط Esc للإنهاء",
     "sketch.hint.line3d_sketch_plane": "خط ثلاثي الأبعاد: مستوى الرسم. انقر نقاطًا بأي زاوية في المستوى؛ اضغط Tab لتغيير المستوى إلى XY أو YZ أو ZX؛ انقر بالزر الأيمن أو اضغط Esc للإنهاء"

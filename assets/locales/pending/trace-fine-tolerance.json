@@ -2,9 +2,6 @@
   "en": {
     "browser.trace_fine_wheel": "{modifier}+wheel: slow for 0.01% steps; faster for larger changes."
   },
-  "af": {
-    "browser.trace_fine_wheel": "{modifier}+wiel: stadig vir 0.01%-stappe; vinniger vir groter veranderings."
-  },
   "fr": {
     "browser.trace_fine_wheel": "{modifier}+molette : lentement pour 0,01 %, rapidement pour de grandes variations."
   },

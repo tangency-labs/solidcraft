@@ -1,8 +1,4 @@
 {
-  "af": {
-    "update.approved_up_to": "Jou organisasie het opdaterings tot {version} goedgekeur.",
-    "update.exceeds_approval": "Hierdie vrystelling is nuwer as jou organisasie se goedgekeurde weergawe. Niks is geïnstalleer nie."
-  },
   "ar": {
     "update.approved_up_to": "وافقت مؤسستك على التحديثات حتى الإصدار {version}.",
     "update.exceeds_approval": "هذا الإصدار أحدث من الإصدار الذي وافقت عليه مؤسستك. لم يُثبَّت شيء."

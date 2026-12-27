@@ -3,10 +3,6 @@
     "cmd.file_export_face_dxf": "Export Face as DXF",
     "ui.exportFaceDxf": "Export Face as DXF…"
   },
-  "af": {
-    "cmd.file_export_face_dxf": "Voer Vlak uit as DXF",
-    "ui.exportFaceDxf": "Voer Vlak as DXF Uit…"
-  },
   "ar": {
     "cmd.file_export_face_dxf": "تصدير الوجه بصيغة DXF",
     "ui.exportFaceDxf": "تصدير الوجه بصيغة DXF…"

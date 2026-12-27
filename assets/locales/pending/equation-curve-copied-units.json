@@ -2,9 +2,6 @@
   "en": {
     "ui.equation_copied_units": "This curve was copied from another design: its numbers without a unit are still in {unit}."
   },
-  "af": {
-    "ui.equation_copied_units": "Hierdie kromme is van 'n ander ontwerp gekopieer: sy getalle sonder 'n eenheid is steeds in {unit}."
-  },
   "de": {
     "ui.equation_copied_units": "Diese Kurve wurde aus einer anderen Konstruktion kopiert: Ihre Zahlen ohne Einheit gelten weiterhin in {unit}."
   },

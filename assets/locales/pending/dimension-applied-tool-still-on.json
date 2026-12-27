@@ -2,9 +2,6 @@
   "en": {
     "sketch.dimension_applied_next": "{applied}. Dimension is still on: pick the next one or two entities, or press Esc to leave it"
   },
-  "af": {
-    "sketch.dimension_applied_next": "{applied}. Afmeting is steeds aan: kies die volgende een of twee entiteite, of druk Esc om dit te verlaat"
-  },
   "ar": {
     "sketch.dimension_applied_next": "{applied}. أداة البُعد ما زالت قيد التشغيل: اختر العنصر أو العنصرين التاليين، أو اضغط Esc للخروج منها"
   },

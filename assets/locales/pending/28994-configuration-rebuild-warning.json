@@ -7,14 +7,6 @@
     "config.rebuilt_with_warnings": "Rebuilt with warnings: {features}",
     "config.sketches_not_solved": "Sketch not solved: {sketches}"
   },
-  "af": {
-    "cmd.config_rebuild_all": "Herbou Alle Konfigurasies",
-    "config.fails_to_rebuild": "Misluk om te herbou: {features}",
-    "config.rebuild_all": "Herbou Alles",
-    "config.rebuild_all_tip": "Herbou elke konfigurasie, sonder om die ontwerp te verander, en merk dié met bewerkings of sketse wat misluk of waarsku",
-    "config.rebuilt_with_warnings": "Herbou met waarskuwings: {features}",
-    "config.sketches_not_solved": "Skets nie opgelos nie: {sketches}"
-  },
   "ar": {
     "cmd.config_rebuild_all": "إعادة بناء كل التكوينات",
     "config.fails_to_rebuild": "تتعذّر إعادة البناء: {features}",

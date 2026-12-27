@@ -10,17 +10,6 @@
     "ui.agent_hole_review_through": "Through all",
     "ui.agent_hole_review_title": "Review the proposed hole"
   },
-  "af": {
-    "ui.agent_hole_review_busy": "Voltooi die oop gereedskap om hierdie voorskou te sien.",
-    "ui.agent_hole_review_checking": "Bereken tans die snyvoorskou…",
-    "ui.agent_hole_review_invalid": "Voer koördinate en 'n positiewe deursnee in. Diepte kan leeg of positief wees.",
-    "ui.agent_hole_review_model_view": "Maak 'n Modelaansig oop om hierdie voorskou te sien.",
-    "ui.agent_hole_review_no_cut": "Hierdie voorstel sny nie die teikenliggaam nie.",
-    "ui.agent_hole_review_position": "Posisie en grootte in mm",
-    "ui.agent_hole_review_target": "Teikenliggaam: {name}",
-    "ui.agent_hole_review_through": "Deur alles",
-    "ui.agent_hole_review_title": "Hersien die voorgestelde gat"
-  },
   "ar": {
     "ui.agent_hole_review_busy": "أنه استخدام الأداة المفتوحة لعرض هذه المعاينة.",
     "ui.agent_hole_review_checking": "جارٍ حساب معاينة القطع…",

@@ -1,6 +1,5 @@
 {
   "en": { "cmd.motion_load_case": "Part Load Case" },
-  "af": { "cmd.motion_load_case": "Onderdeel-Lasgeval" },
   "ar": { "cmd.motion_load_case": "حالة حمل الجزء" },
   "he": { "cmd.motion_load_case": "מקרה עומס לחלק" },
   "ja": { "cmd.motion_load_case": "部品の荷重ケース" },

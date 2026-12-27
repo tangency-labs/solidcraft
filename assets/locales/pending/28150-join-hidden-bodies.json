@@ -2,9 +2,6 @@
   "en": {
     "dialog.targets_hidden_joined": "Also joins hidden bodies: {bodies}"
   },
-  "af": {
-    "dialog.targets_hidden_joined": "Voeg ook versteekte liggame by: {bodies}"
-  },
   "ar": {
     "dialog.targets_hidden_joined": "يدمج أيضًا أجسامًا مخفية: {bodies}"
   },

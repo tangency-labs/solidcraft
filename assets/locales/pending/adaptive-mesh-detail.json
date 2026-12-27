@@ -3,10 +3,6 @@
     "prefs.graphics_page.adaptive_mesh_detail": "Adaptive mesh detail",
     "prefs.graphics_page.adaptive_mesh_detail_help": "Use simpler meshes while moving the camera. Restore the selected detail when the view stops moving."
   },
-  "af": {
-    "prefs.graphics_page.adaptive_mesh_detail": "Aanpasbare maasdetail",
-    "prefs.graphics_page.adaptive_mesh_detail_help": "Gebruik eenvoudiger mase terwyl die kamera beweeg. Herstel die gekose detail wanneer die aansig ophou beweeg."
-  },
   "ar": {
     "prefs.graphics_page.adaptive_mesh_detail": "تفاصيل الشبكة التكيفية",
     "prefs.graphics_page.adaptive_mesh_detail_help": "استخدم شبكات أبسط أثناء تحريك الكاميرا واستعد مستوى التفاصيل المحدد عند توقف الحركة."

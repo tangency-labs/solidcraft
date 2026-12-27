@@ -2,9 +2,6 @@
   "en": {
     "dialog.cone_face_tip": "The face or vertex of the model the cone stands on: click here, then click it in the view. Left empty, X, Y and Z place it."
   },
-  "af": {
-    "dialog.cone_face_tip": "Die vlak of hoekpunt van die model waarop die keël staan: klik hier, en klik dit dan in die aansig. As dit leeg gelaat word, plaas X, Y en Z dit."
-  },
   "ar": {
     "dialog.cone_face_tip": "وجه النموذج أو رأسه الذي يقوم عليه المخروط: انقر هنا ثم انقر عليه في العرض. إذا تُرك فارغًا، تحدد X وY وZ موضعه."
   },

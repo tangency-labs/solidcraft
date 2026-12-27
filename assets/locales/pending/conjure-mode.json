@@ -5,12 +5,6 @@
     "ui.agent_tool.cross_section": "Inspect a cross-section view",
     "ui.agent_tool.finalize_part": "Validate and export a finished part"
   },
-  "af": {
-    "ui.agent_tool.capture_views": "Vang verskeie standaardaansigte vas",
-    "ui.agent_tool.conjure_mode": "Skakel oor na Conjure-modus",
-    "ui.agent_tool.cross_section": "Inspekteer 'n deursnitaansig",
-    "ui.agent_tool.finalize_part": "Bekragtig en voer 'n voltooide onderdeel uit"
-  },
   "ar": {
     "ui.agent_tool.capture_views": "التقاط عدة عروض قياسية",
     "ui.agent_tool.conjure_mode": "التبديل إلى وضع Conjure",

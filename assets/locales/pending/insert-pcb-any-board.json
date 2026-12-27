@@ -6,13 +6,6 @@
     "ui.insert_pcb.web_project": "Insert PCB on the web takes the board's own file (.kicad_pcb): a project file stands for a board beside it, which the browser cannot read",
     "ui.insert_pcb.design_gone": "The design that asked for this board is no longer shown: insert the board again"
   },
-  "af": {
-    "ui.insert_pcb.design_gone": "Die ontwerp wat hierdie bord gevra het, word nie meer gewys nie: voeg die bord weer in",
-    "ui.insert_pcb.filter_any": "Alle ondersteunde PCB-lêers",
-    "ui.insert_pcb.filter_fabrication": "Gerber-vervaardigingslêers",
-    "ui.insert_pcb.filter_kicad": "KiCad-bord",
-    "ui.insert_pcb.web_project": "Voeg PCB in op die web neem die bord se eie lêer (.kicad_pcb): 'n projeklêer staan vir 'n bord langsaan, wat die blaaier nie kan lees nie"
-  },
   "de": {
     "ui.insert_pcb.filter_any": "Alle unterstützten PCB-Dateien",
     "ui.insert_pcb.filter_fabrication": "Gerber-Fertigungsdateien",

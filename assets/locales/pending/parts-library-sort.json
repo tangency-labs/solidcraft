@@ -6,13 +6,6 @@
     "parts_library.sort_modified_descending": "Date modified, newest first",
     "parts_library.sort_modified_ascending": "Date modified, oldest first"
   },
-  "af": {
-    "parts_library.sort": "Sorteer volgens",
-    "parts_library.sort_modified_ascending": "Datum gewysig, oudste eerste",
-    "parts_library.sort_modified_descending": "Datum gewysig, nuutste eerste",
-    "parts_library.sort_name_ascending": "Naam A–Z",
-    "parts_library.sort_name_descending": "Naam Z–A"
-  },
   "de": {
     "parts_library.sort": "Sortieren nach",
     "parts_library.sort_name_ascending": "Name A–Z",

@@ -2,9 +2,6 @@
   "en": {
     "motion.no_moving_joint": "This design has no joint that can move. Create a joint first."
   },
-  "af": {
-    "motion.no_moving_joint": "Hierdie ontwerp het geen las wat kan beweeg nie. Skep eers 'n las."
-  },
   "ar": {
     "motion.no_moving_joint": "لا يحتوي هذا التصميم على مفصل يمكنه التحرك. أنشئ مفصلًا أولًا."
   },

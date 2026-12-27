@@ -3,10 +3,6 @@
     "prefs.fade_other_component_sketches": "Fade sketches of other components",
     "prefs.fade_other_component_sketches_help": "With a component active, draw the sketches of other components faded, as their bodies are"
   },
-  "af": {
-    "prefs.fade_other_component_sketches": "Vervaag sketse van ander komponente",
-    "prefs.fade_other_component_sketches_help": "Met 'n komponent aktief, teken die sketse van ander komponente vervaag, soos hul liggame"
-  },
   "de": {
     "prefs.fade_other_component_sketches": "Skizzen anderer Komponenten abblenden",
     "prefs.fade_other_component_sketches_help": "Bei aktiver Komponente die Skizzen anderer Komponenten abgeblendet zeichnen, wie ihre Körper"

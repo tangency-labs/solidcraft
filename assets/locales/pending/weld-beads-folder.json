@@ -6,13 +6,6 @@
     "ui.weld.pick_in_view": "Click the faces, edges or vertices in the view; they show here in the order clicked",
     "ui.welds": "Welds"
   },
-  "af": {
-    "ui.weld.edit": "Redigeer Sweislas",
-    "ui.weld.pick.edge": "{body} · rand {index}",
-    "ui.weld.pick.face": "{body} · vlak {index}",
-    "ui.weld.pick_in_view": "Klik die vlakke, rande of hoekpunte in die aansig; hulle wys hier in die volgorde waarin hulle geklik is",
-    "ui.welds": "Sweislasse"
-  },
   "ar": {
     "ui.weld.edit": "تحرير اللحام",
     "ui.weld.pick.edge": "{body} · الحافة {index}",

@@ -1,13 +1,4 @@
 {
-  "af": {
-    "ui.edit_in_place_banner_configuration": "Besig om te wysig in {name}, konfigurasie {configuration}",
-    "ui.edit_in_place_configuration_activate_failed": "Kon {name} nie na konfigurasie {configuration} oorskakel nie: {error}",
-    "ui.edit_in_place_configuration_dirty_open": "Stoor of skakel {name} oor voordat jy 'n ander konfigurasie in plek wysig",
-    "ui.edit_in_place_configuration_missing": "Die gekoppelde konfigurasie is nie meer in {name} nie; kies weer 'n konfigurasie",
-    "ui.edit_in_place_configuration_replaced": "Die gekoppelde konfigurasie in {name} is vervang; kies weer 'n konfigurasie",
-    "ui.edit_in_place_configuration_restore_failed": "Kon konfigurasie {configuration} in {name} nie herstel nie: {error}",
-    "ui.edit_in_place_configuration_unmatched": "{name} het pasgemaakte gestoorde waardes wat nie by 'n konfigurasiery pas nie. Maak {name} direk oop of aktiveer 'n konfigurasiery voordat jy dit in plek wysig."
-  },
   "ar": {
     "ui.edit_in_place_banner_configuration": "تحرير في {name}، التكوين {configuration}",
     "ui.edit_in_place_configuration_activate_failed": "تعذر تبديل {name} إلى التكوين {configuration}: {error}",

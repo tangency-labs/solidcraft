@@ -3,10 +3,6 @@
     "file_load.elapsed": "{time} so far",
     "file_load.plugin_step": "{plugin}: {step}"
   },
-  "af": {
-    "file_load.elapsed": "{time} tot dusver",
-    "file_load.plugin_step": "{plugin}: {step}"
-  },
   "ar": {
     "file_load.elapsed": "{time} حتى الآن",
     "file_load.plugin_step": "{plugin}: {step}"

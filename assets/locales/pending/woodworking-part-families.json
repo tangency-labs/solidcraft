@@ -7,14 +7,6 @@
     "parts.family.tee_nut": "Tee nut (prongs not modeled)",
     "parts.family.wood_screw": "Countersunk wood screw"
   },
-  "af": {
-    "parts.dimension.barrel_diameter": "Vatdeursnee",
-    "parts.dimension.flange_diameter": "Flensdeursnee",
-    "parts.dimension.flange_thickness": "Flensdikte",
-    "parts.dimension.lengths": "Lengtes",
-    "parts.family.tee_nut": "T-moer (tande nie gemodelleer nie)",
-    "parts.family.wood_screw": "Versinkte houtskroef"
-  },
   "ar": {
     "parts.dimension.barrel_diameter": "قطر الأسطوانة",
     "parts.dimension.flange_diameter": "قطر الشفة",

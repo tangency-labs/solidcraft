@@ -4,11 +4,6 @@
     "ui.surface_fillet_second": "Second surface",
     "ui.surface_fillet_trim_first": "First only"
   },
-  "af": {
-    "ui.surface_fillet_first": "Eerste oppervlak",
-    "ui.surface_fillet_second": "Tweede oppervlak",
-    "ui.surface_fillet_trim_first": "Net eerste"
-  },
   "ar": {
     "ui.surface_fillet_first": "السطح الأول",
     "ui.surface_fillet_second": "السطح الثاني",

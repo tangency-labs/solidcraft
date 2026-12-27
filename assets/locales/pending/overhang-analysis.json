@@ -1,15 +1,4 @@
 {
-  "af": {
-    "cmd.inspect_overhang": "Oorhang-Analise",
-    "cmd.inspect_overhang_report": "Meet Oorhange",
-    "help.inspect.overhang": "Verlig oorhange wat die hoeklimiet vir die gekose bourigting oorskry. Gebruik dit om 'n onderdeel na te gaan voor 3D-druk.",
-    "ui.details_build_direction": "Bourigting",
-    "ui.details_overhang_caption": "Hoeke word vanaf vertikaal gemeet. Oppervlakstreke op die bouplaat word uitgesluit.",
-    "ui.details_overhang_limit": "Hoeklimiet",
-    "ui.overhang_legend_direction": "Bourigting {direction}",
-    "ui.overhang_legend_limit": "Oor {angle}°",
-    "ui.ribbon_overhang": "Oorhang"
-  },
   "ar": {
     "cmd.inspect_overhang": "تحليل البروزات المعلّقة",
     "cmd.inspect_overhang_report": "قياس البروزات المعلّقة",

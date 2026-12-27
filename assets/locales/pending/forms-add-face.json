@@ -5,12 +5,6 @@
     "forms.add_face.take_back": "Take back last point",
     "forms.prototype.add_face": "Add face"
   },
-  "af": {
-    "forms.add_face.help": "Klik 3 of 4 punte van die Vorm in volgorde om die nuwe vlak. Klik 'n gekose punt weer om dit te laat val; Backspace neem die laaste een terug. Die vlak loop soos die vlakke langsaan, en met simmetrie aan word sy kopieë ook bygevoeg.",
-    "forms.add_face.picked": "Punte gekies: {count}",
-    "forms.add_face.take_back": "Neem laaste punt terug",
-    "forms.prototype.add_face": "Voeg vlak by"
-  },
   "ar": {
     "forms.add_face.help": "انقر 3 أو 4 نقاط من الشكل بالترتيب حول الوجه الجديد. انقر نقطة مختارة مرة أخرى لإزالتها، ويتراجع مفتاح Backspace عن آخر نقطة. يتبع الوجه اتجاه الأوجه المجاورة له، ومع تشغيل التماثل تُضاف نسخه أيضًا.",
     "forms.add_face.picked": "النقاط المختارة: {count}",

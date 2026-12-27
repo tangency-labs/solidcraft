@@ -7,14 +7,6 @@
     "ui.boundary_strength_out_of_range": "{curve}: the tangent strength must be a number from {min} to {max}",
     "ui.boundary_strength_tip": "Tangent strength: how far the surface follows the face beside this curve before it turns. 1 is the usual. Less turns sooner, more follows the face further. From {min} to {max}."
   },
-  "af": {
-    "ui.boundary_curve_continuity": "{curve}-kontinuïteit",
-    "ui.boundary_curve_edges_one": "{body}, {count} rand",
-    "ui.boundary_curve_edges_other": "{body}, {count} rande",
-    "ui.boundary_curve_strength": "{curve}-raaksterkte",
-    "ui.boundary_strength_out_of_range": "{curve}: die raaksterkte moet 'n getal van {min} tot {max} wees",
-    "ui.boundary_strength_tip": "Raaksterkte: hoe ver die oppervlak die vlak langs hierdie kromme volg voordat dit draai. 1 is die gewone. Minder draai gouer, meer volg die vlak verder. Van {min} tot {max}."
-  },
   "ar": {
     "ui.boundary_curve_continuity": "استمرارية {curve}",
     "ui.boundary_curve_edges_one": "{body}، {count} حافة",

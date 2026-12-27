@@ -1,8 +1,4 @@
 {
-  "af": {
-    "cmd.frame.joint_plate": "Lasplaat",
-    "cmd.frame.joint_plate.check": "Lasplaatkontroles"
-  },
   "ar": {
     "cmd.frame.joint_plate": "صفيحة وصلة",
     "cmd.frame.joint_plate.check": "فحوصات صفيحة الوصلة"

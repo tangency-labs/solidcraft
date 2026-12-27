@@ -3,10 +3,6 @@
     "sheet.library.number_without_unit": "These add a number without a unit, so their size changes with the design's unit: {values}. Write the unit after the number, such as Thickness + 0.02 in.",
     "sheet.personal_rules.number_without_unit": "Write the unit after each number in a length, such as max(Thickness, 1 mm): a personal rule is used in designs of any unit."
   },
-  "af": {
-    "sheet.library.number_without_unit": "Hierdie voeg 'n getal sonder 'n eenheid by, so hul grootte verander met die ontwerp se eenheid: {values}. Skryf die eenheid ná die getal, soos Dikte + 0.02 in.",
-    "sheet.personal_rules.number_without_unit": "Skryf die eenheid ná elke getal in 'n lengte, soos max(Dikte, 1 mm): 'n persoonlike reël word in ontwerpe van enige eenheid gebruik."
-  },
   "ar": {
     "sheet.library.number_without_unit": "تضيف هذه القيم رقمًا بلا وحدة، فيتغير مقاسها بتغير وحدة التصميم: {values}. اكتب الوحدة بعد الرقم، مثل Thickness + 0.02 in.",
     "sheet.personal_rules.number_without_unit": "اكتب الوحدة بعد كل رقم في الطول، مثل max(Thickness, 1 mm): تُستخدم القاعدة الشخصية في تصاميم بأي وحدة."

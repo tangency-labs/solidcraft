@@ -11,18 +11,6 @@
     "ui.drawing_settings.projection": "Projection",
     "ui.drawing_settings.updates": "Updates"
   },
-  "af": {
-    "ui.drawing_settings.deferred": "Uitgestel",
-    "ui.drawing_settings.deferred_help": "Uitgestelde aansigte hou hul laaste lyne totdat die tekening bygewerk word.",
-    "ui.drawing_settings.drawing_immediate": "Tekeningveranderinge geld dadelik. Elke wysiging is een tekening-ontdoenstap.",
-    "ui.drawing_settings.font": "Lettertipe",
-    "ui.drawing_settings.language": "Taal",
-    "ui.drawing_settings.language_help": "Die taal van die tekening se teks. Dit kies die lettertipes vir skrifte wat die tekening se lettertipe nie het nie.",
-    "ui.drawing_settings.line_group": "Lyngroep",
-    "ui.drawing_settings.line_group_help": "ISO 128-lynbreedtes, genoem volgens die wye lyn. 'n Vel of 'n aansig mag sy eie kies.",
-    "ui.drawing_settings.projection": "Projeksie",
-    "ui.drawing_settings.updates": "Bywerkings"
-  },
   "ar": {
     "ui.drawing_settings.deferred": "مؤجل",
     "ui.drawing_settings.deferred_help": "تحتفظ المساقط المؤجلة بخطوطها الأخيرة حتى تحديث اللوحة.",

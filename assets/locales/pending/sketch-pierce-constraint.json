@@ -1,8 +1,4 @@
 {
-  "af": {
-    "cmd.sketch_constraint_pierce": "Deursteek",
-    "help.sketch.constraint.pierce": "Hou 'n punt waar 'n kromme van 'n vroeëre skets hierdie skets se werkvlak kruis. Die punt volg die kromme wanneer daardie skets verander."
-  },
   "ar": {
     "cmd.sketch_constraint_pierce": "نقطة اختراق",
     "help.sketch.constraint.pierce": "يثبت نقطة حيث يعبر منحنى من رسم سابق مستوى هذا الرسم. تتبع النقطة المنحنى عندما يتغير ذلك الرسم."

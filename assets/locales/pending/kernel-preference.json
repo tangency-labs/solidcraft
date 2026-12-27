@@ -4,11 +4,6 @@
     "prefs.kernel_build_on": "Build designs on",
     "prefs.kernel_note": "Choosing another kernel rebuilds the open designs on it. What it does not make still runs on solidcore."
   },
-  "af": {
-    "prefs.kernel": "Kern",
-    "prefs.kernel_build_on": "Bou ontwerpe op",
-    "prefs.kernel_note": "Om 'n ander kern te kies, herbou die oop ontwerpe daarop. Wat dit nie maak nie, loop steeds op solidcore."
-  },
   "ar": {
     "prefs.kernel": "النواة",
     "prefs.kernel_build_on": "بناء التصاميم على",

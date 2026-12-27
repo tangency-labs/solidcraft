@@ -4,11 +4,6 @@
     "prefs.appearance.weld_lines_shown": "Show sections",
     "prefs.appearance.weld_lines_hidden": "Outline only"
   },
-  "af": {
-    "prefs.appearance.weld_lines": "Lyne op sweislasse",
-    "prefs.appearance.weld_lines_hidden": "Slegs buitelyn",
-    "prefs.appearance.weld_lines_shown": "Wys deursnitte"
-  },
   "ar": {
     "prefs.appearance.weld_lines": "الخطوط على اللحامات",
     "prefs.appearance.weld_lines_shown": "إظهار المقاطع",

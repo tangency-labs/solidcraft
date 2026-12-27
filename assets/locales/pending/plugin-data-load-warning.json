@@ -1,7 +1,4 @@
 {
-  "af": {
-    "plugin_data.not_loaded": "{count} inproplêers is nie gelaai nie (eerste: {file}: {reason}). Gebruik Stoor As om jou veranderinge te hou; die oorspronklike lêer sal nie oorskryf word nie."
-  },
   "ar": {
     "plugin_data.not_loaded": "لم يتم تحميل {count} من ملفات الإضافات (الأول: {file}: {reason}). استخدم «حفظ باسم» للاحتفاظ بتغييراتك؛ لن يتم استبدال الملف الأصلي."
   },
