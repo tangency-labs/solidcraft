@@ -994,11 +994,19 @@ pub fn shell_brep_with_walls(
             }
         }
         Err(e) => e,
-        Ok(made) => return Ok((made, Vec::new())),
+        Ok(made) => {
+            // (solidcraft#42125) one with a boss over an edge left solid
+            let whole = if inward {
+                shell_hollowing_bosses(k, b, options, open, Some(&made))?
+            } else {
+                None
+            };
+            return Ok((whole.unwrap_or(made), Vec::new()));
+        }
     };
     // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
     if inward && !refused.is_unported_or_cancelled() {
-        if let Some(made) = shell_hollowing_bosses(k, b, options, open)? {
+        if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
             return Ok((made, Vec::new()));
         }
     }

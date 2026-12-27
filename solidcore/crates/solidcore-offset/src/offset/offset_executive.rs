@@ -14,7 +14,7 @@ mod breakthrough;
 mod brick;
 pub mod by_shell;
 mod cancel;
-mod cavity;
+pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;

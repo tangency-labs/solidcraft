@@ -7,7 +7,8 @@
 //! wall, it meets neither plane's offset: it is a void of its own. The faces of the boss then
 //! have offsets that close among themselves (the lower cap's offset is a whole disc, though
 //! the cap itself is cut off at `B`), but the offset keeps each face's own loops, so their
-//! pieces stay open. The merge drops them, and the shell is refused as not hollow there.
+//! pieces stay open. The merge drops them, and the shell is refused as not hollow there, or
+//! made with the boss left solid.
 //!
 //! [`shell_hollowing_bosses`] takes each such boss off, `A` and `B` run on to their common
 //! edge, shells what is left, joins the bosses back on, solid, and cuts their hollows out. A
@@ -29,6 +30,7 @@
 
 use std::collections::BTreeSet;
 
+use super::offset_executive::cavity::material_at;
 use super::offset_executive::clip::{face_hull, projection};
 use super::offset_executive::consumed::{plane, Plane};
 use super::offset_executive::p2::{shell_brep_simple, ShellOptions};
@@ -37,9 +39,11 @@ use crate::blend::feature_executive::{defeature_and_rebuild, RebuildBrepType};
 use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_DEG};
 use crate::primitive::api_primitives::create_cylinder_on;
+use crate::query::brep::BrepClassifier;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::face::p2 as face2;
 use crate::topology::topology_traverser::face_edges;
@@ -53,7 +57,9 @@ const CLEAR: f64 = 10.0;
 struct Boss {
     /// Its side and its two caps.
     faces: Vec<FaceId>,
-    /// The two planes it stands on, facing out of the body.
+    /// The two faces it stands on.
+    beside: [FaceId; 2],
+    /// Their planes, facing out of the body.
     on: [Plane; 2],
     /// The middle of its lower cap's circle.
     base: Point3,
@@ -74,6 +80,15 @@ impl Boss {
         let across = (p.normal - self.axis * along).length();
         let at_base = -p.normal.dot(base - p.origin);
         at_base.max(at_base - along * height) + across * radius
+    }
+
+    /// Whether it and `other` stand side by side, their axes parallel and farther apart than
+    /// their radii together.
+    fn apart_from(&self, other: &Self, tolerance: f64) -> bool {
+        let between = other.base - self.base;
+        let across = between - self.axis * self.axis.dot(between);
+        self.axis.is_parallel_to(other.axis, EFF_ZERO_DEG)
+            && across.length() >= self.radius + other.radius + CLEAR * tolerance
     }
 
     /// Its hollow for `wall`; the outer `None` where that reaches the offset of one of the
@@ -128,64 +143,112 @@ fn rim_planes(b: &Brep, faces: &[FaceId]) -> Result<Option<[FaceId; 2]>> {
     })
 }
 
-/// The boss whose side is face `f` of `b`, if it is one that stands over an edge. `probe` is a
-/// measurement copy of `b`.
-fn boss(k: &Kernel, b: &Brep, probe: &mut Brep, f: FaceId) -> Result<Option<Boss>> {
+/// The boss whose side may be face `f` of `b`, read off the four planes beside it: two caps
+/// square to its axis, the outermost of those that face away along it, and the two it stands
+/// on. [`stands_over_an_edge`] tells whether it is one.
+fn candidate(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Boss>> {
+    let mut beside: BTreeSet<FaceId> = BTreeSet::new();
+    for e in face_edges(b, f)? {
+        beside.extend(edge::faces(b, e, None)?);
+    }
+    beside.remove(&f);
+    if beside.len() != 4 {
+        return Ok(None);
+    }
     let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
         return Ok(None);
     };
-    let Some(reached) = feature_from(k, probe, f)? else {
-        return Ok(None);
-    };
-    let faces = reached.faces;
-    if reached.tangent_rim || faces.len() != 3 {
-        return Ok(None);
-    }
-    // the caps, square to the axis, and how far along it each lies
-    let (mut lower, mut upper) = (None, None);
-    for &g in faces.iter().filter(|&&g| g != f) {
+    let mut planes = Vec::new();
+    for g in beside {
         let Some(p) = plane(b, g)? else {
             return Ok(None);
         };
-        if !p.normal.is_parallel_to(axis, EFF_ZERO_DEG)
-            || face2::loops(b, g, false, None)?.len() != 1
-        {
-            return Ok(None);
+        planes.push((g, p));
+    }
+    // each cap's place in `planes`, and how far along the axis it lies
+    let mut caps: [Option<(usize, f64)>; 2] = [None; 2];
+    for (i, (_, p)) in planes.iter().enumerate() {
+        if !p.normal.is_parallel_to(axis, EFF_ZERO_DEG) {
+            continue;
         }
         let at = axis.dot(p.origin - origin);
+        let [lower, upper] = &mut caps;
         if p.normal.dot(axis) > 0.0 {
-            upper = Some(at);
-        } else {
-            lower = Some(at);
+            if upper.is_none_or(|(_, far)| at > far) {
+                *upper = Some((i, at));
+            }
+        } else if lower.is_none_or(|(_, far)| at < far) {
+            *lower = Some((i, at));
         }
     }
-    let (Some(lower), Some(upper)) = (lower, upper) else {
+    let [Some((lower, from)), Some((upper, to))] = caps else {
         return Ok(None);
     };
-    let Some([one, two]) = rim_planes(b, &faces)? else {
+    let mut faces = vec![f];
+    let mut on = Vec::new();
+    for (i, &(g, p)) in planes.iter().enumerate() {
+        if i == lower || i == upper {
+            faces.push(g);
+        } else {
+            on.push((g, p));
+        }
+    }
+    let (&[(one, p), (two, q)], true) = (on.as_slice(), to - from > b.tolerance()) else {
         return Ok(None);
     };
-    let (Some(p), Some(q)) = (plane(b, one)?, plane(b, two)?) else {
-        return Ok(None);
-    };
-    let boss = Boss {
+    faces.sort_unstable();
+    Ok(Some(Boss {
         faces,
+        beside: [one, two],
         on: [p, q],
-        base: origin + axis * lower,
+        base: origin + axis * from,
         axis,
         radius,
-        height: upper - lower,
-    };
-    if boss.height.partial_cmp(&b.tolerance()) != Some(core::cmp::Ordering::Greater) {
-        return Ok(None);
+        height: to - from,
+    }))
+}
+
+/// Whether `boss` of `b` stands over an edge (module docs): its faces meet each other at convex
+/// edges and the two planes at concave ones, each cap has one loop, the edges on the planes
+/// close up, and every other face stays out of its cylinder. `probe` is a measurement copy of
+/// `b`; `all` are its bosses.
+fn stands_over_an_edge(
+    k: &Kernel,
+    b: &Brep,
+    probe: &mut Brep,
+    boss: &Boss,
+    all: &[Boss],
+) -> Result<bool> {
+    for &f in &boss.faces {
+        let reached = match feature_from(k, probe, f)? {
+            Some(reached) if !reached.tangent_rim => reached.faces,
+            _ => return Ok(false),
+        };
+        if reached != boss.faces {
+            return Ok(false);
+        }
+        if plane(b, f)?.is_some() && face2::loops(b, f, false, None)?.len() != 1 {
+            return Ok(false);
+        }
+    }
+    let mut on = boss.beside;
+    on.sort_unstable();
+    if rim_planes(b, &boss.faces)? != Some(on) {
+        return Ok(false);
     }
     for g in b.faces().ids() {
         k.check_cancelled("offset::boss_over_edge")?;
-        if !boss.faces.contains(&g) && g != one && g != two && !outside(k, b, g, &boss)? {
-            return Ok(None);
+        if boss.faces.contains(&g) || boss.beside.contains(&g) {
+            continue;
+        }
+        let of_another = all.iter().find(|other| other.faces.contains(&g));
+        if !of_another.is_some_and(|other| boss.apart_from(other, b.tolerance()))
+            && !outside(k, b, g, boss)?
+        {
+            return Ok(false);
         }
     }
-    Ok(Some(boss))
+    Ok(true)
 }
 
 /// Whether face `g` of `b` is shown to stay out of the boss's cylinder: a plane parts the two,
@@ -256,9 +319,55 @@ fn take_off(k: &mut Kernel, b: &Brep, boss: &Boss) -> Result<Option<(Brep, Brep)
     Ok((is_manifold_solid(&base)? && is_manifold_solid(&feature)?).then_some((base, feature)))
 }
 
+/// The bosses of `b` that stand over an edge and have no part in the opening `open`, each with
+/// its hollow for `wall`, but those whose hollow runs into the body's: that is the offset's own
+/// to build.
+fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss, Hollow)>> {
+    let mut all = Vec::new();
+    for f in b.faces().ids() {
+        all.extend(candidate(k, b, f)?);
+    }
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut probe = b.clone_standing_for_self()?;
+    let mut stands = Vec::new();
+    for boss in &all {
+        stands.push(match boss.hollow(wall, b.tolerance()) {
+            Some(hollow)
+                if clear_of(b, &boss.faces, open)?
+                    && stands_over_an_edge(k, b, &mut probe, boss, &all)? =>
+            {
+                Some(hollow)
+            }
+            _ => None,
+        });
+    }
+    let pairs = all.into_iter().zip(stands);
+    Ok(pairs.filter_map(|(boss, h)| Some((boss, h?))).collect())
+}
+
+/// Whether the shell `made` left one of the hollows of `found` solid, read at its middle.
+fn left_solid(k: &Kernel, made: &Brep, found: &[(Boss, Hollow)]) -> Result<bool> {
+    let mut read = made.clone_standing_for_self()?;
+    let zone = brep_zone_tol_3d(k, &read, SmallTopoType::NormalSize);
+    read.refresh_cached_topology();
+    let mut classifier = BrepClassifier::of_brep(&read);
+    for (boss, hollow) in found {
+        if let Some((at, _, height)) = *hollow {
+            let middle = at + boss.axis * (0.5 * height);
+            if material_at(k, &mut classifier, zone, middle)? == Some(true) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The inward shell of `b` (`options`, `open` left open) with each boss that stands over an
-/// edge hollowed on its own (module docs). For a shell the offset refused; `None` where `b` has
-/// no such boss, or one of the steps declines.
+/// edge hollowed on its own (module docs). For a shell the offset refused, or one it `made` with
+/// the hollow of such a boss missing; `None` where `b` has no such boss, `made` has all their
+/// hollows, or one of the steps declines.
 ///
 /// # Errors
 ///
@@ -268,8 +377,9 @@ pub(super) fn shell_hollowing_bosses(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
+    made: Option<&Brep>,
 ) -> Result<Option<Brep>> {
-    match hollowing(k, b, options, open) {
+    match hollowing(k, b, options, open, made) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -282,25 +392,20 @@ fn hollowing(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
+    made: Option<&Brep>,
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
-    if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid && is_manifold_solid(b)?) {
+    if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid) {
         return Ok(None);
     }
-    let mut probe = b.clone_standing_for_self()?;
-    let mut found = Vec::new();
-    for f in b.faces().ids().collect::<Vec<_>>() {
-        if let Some(boss) = boss(k, b, &mut probe, f)? {
-            // one whose hollow runs into the body's is the offset's own to build
-            if let Some(hollow) = boss.hollow(wall, b.tolerance()) {
-                if clear_of(b, &boss.faces, open)? {
-                    found.push((boss, hollow));
-                }
-            }
+    let found = bosses(k, b, open, wall)?;
+    if found.is_empty() || found.len() > MAX_FEATURES || !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    if let Some(made) = made {
+        if !left_solid(k, made, &found)? {
+            return Ok(None);
         }
-    }
-    if found.is_empty() || found.len() > MAX_FEATURES {
-        return Ok(None);
     }
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
     let mut features = Vec::new();
