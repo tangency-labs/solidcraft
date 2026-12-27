@@ -1,7 +1,7 @@
 //! An axis (a line through a point along a direction) and what is seen about it: whether a
 //! direction is square to it, the way it runs in a plane, how far a run of points turns round it
-//! and reaches along it, whether a direction at a point points to it, and how wide a cone about
-//! it is within a box.
+//! and reaches along it, whether a direction at a point points to it, how wide a cone about it is
+//! within a box or level with a point, and how far the shadow of a round about it reaches in a plane.
 //!
 //! Each function writes its formula out operation for operation, so a caller that had the same
 //! formula inline gets the same bits.
@@ -106,6 +106,94 @@ pub fn cone_radius_within(
     };
     let [_, far] = span_along(min, max, apex, way);
     far.max(0.0) * half_angle.det_tan()
+}
+
+/// The radius, level with the point `at`, of the cone about the unit `axis` that is `radius` wide
+/// level with `on_axis` and opens along `axis` at `half_angle` (radians; negative: it narrows). Past
+/// the apex, the radius of the cone's other half.
+#[must_use]
+pub fn cone_radius_level_with(
+    on_axis: Vec3,
+    axis: Vec3,
+    radius: f64,
+    half_angle: f64,
+    at: Vec3,
+) -> f64 {
+    (radius + (at - on_axis).dot(axis) * half_angle.det_tan()).abs()
+}
+
+/// Below this squared sine of the angle between a round's axis and the plane it is seen in, its
+/// discs are seen edge-on.
+const DISC_EDGE_ON: f64 = 1e-12;
+
+/// Points just inside the far edge, toward `way`, of the shadow a round throws square onto `plane`:
+/// the solid cylinder or cone from `ends[0]` to `ends[1]`, `radii` wide there. Its axis is square to
+/// `way`, a direction in the plane. The points are level with the round's two ends and with each
+/// point of `abreast` it reaches, `inset` to both sides of each and `inset` in from the edge.
+///
+/// So where a stepped line runs square to `way`, with its corners in `abreast`, the side of it
+/// toward `way` holds some of the round (more than about `inset`) exactly when it holds one of these
+/// points: between two corners the shadow reaches farthest level with an end or a corner, since it
+/// is convex. Empty for a round with no length, or a `way` with no direction.
+#[must_use]
+pub fn shadow_far_edge(
+    plane: &Plane,
+    ends: [Vec3; 2],
+    radii: [f64; 2],
+    way: Vec2,
+    abreast: &[Vec2],
+    inset: f64,
+) -> Vec<Vec2> {
+    let [start, end] = ends;
+    let [radius, end_radius] = radii;
+    let length = (end - start).len();
+    let Some(way) = way.normalized() else {
+        return Vec::new();
+    };
+    if !length.is_finite() || length <= 0.0 {
+        return Vec::new();
+    }
+    let across = way.perp();
+    let from = crate::plane_geom::PlaneGeom::to_local(plane, start);
+    let to = crate::plane_geom::PlaneGeom::to_local(plane, end);
+    let (first, last, level) = (from.dot(across), to.dot(across), from.dot(way));
+    // The round's disc `t` along the axis is `radius + taper t` wide, its shadow's centre at
+    // `first + lean t` across; the shadow is an ellipse as high as the disc is wide, narrowed
+    // across by the root of `tilt`.
+    let lean = (last - first) / length;
+    let tilt = 1.0 - lean * lean;
+    let taper = (end_radius - radius) / length;
+    let height = |at: f64| -> Option<f64> {
+        let s = at - first;
+        // The squared height of the shadow of the disc at `t`, level with `at`, is
+        // `(radius + taper t)² - (s - lean t)² / tilt`: a quadratic in `t`, greatest at an end or
+        // where its slope is zero.
+        let crest = (taper * radius * tilt + lean * s) / (lean * lean - taper * taper * tilt);
+        [0.0, length, crest.clamp(0.0, length)]
+            .into_iter()
+            .filter_map(|t| {
+                let (wide, aside) = (radius + taper * t, s - lean * t);
+                let squared = if tilt > DISC_EDGE_ON {
+                    wide * wide - aside * aside / tilt
+                } else if aside.abs() < inset * 0.5 {
+                    wide * wide
+                } else {
+                    return None;
+                };
+                (squared > 0.0).then(|| squared.sqrt())
+            })
+            .reduce(f64::max)
+    };
+    abreast
+        .iter()
+        .map(|p| p.dot(across))
+        .chain([first, last])
+        .flat_map(|at| [at - inset, at + inset])
+        .filter_map(|at| {
+            let up = height(at)? - inset;
+            (up > 0.0).then(|| across * at + way * (level + up))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -256,6 +344,99 @@ mod tests {
             let width = cone_radius_within(apex, axis, 0.3, on, min, max);
             assert_eq!(width.to_bits(), (far * 0.3_f64.det_tan()).to_bits());
         }
+    }
+
+    /// A cone 2 wide at z = 0 that opens by 1 in 2 is 7 wide at z = 10, and 1 wide at z = -6, past
+    /// its apex at z = -4; closing instead, it is 1 wide at z = 2.
+    #[test]
+    fn a_cone_is_as_wide_as_its_level() {
+        let (on, axis) = (Vec3::new(3.0, 4.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let half = 0.5_f64.det_atan();
+        for (half, z, want) in [(half, 10.0, 7.0), (half, -6.0, 1.0), (-half, 2.0, 1.0)] {
+            let got = cone_radius_level_with(on, axis, 2.0, half, Vec3::new(9.0, 9.0, z));
+            assert!((got - want).abs() < 1e-12, "{z}: {got}");
+        }
+    }
+
+    /// The highest far-edge point toward +y of a round at x = `abreast`, `None` where it has none.
+    fn top(plane: &Plane, ends: [Vec3; 2], radii: [f64; 2], abreast: f64) -> Option<f64> {
+        shadow_far_edge(
+            plane,
+            ends,
+            radii,
+            Vec2::new(0.0, 2.0),
+            &[Vec2::new(abreast, -50.0)],
+            1e-6,
+        )
+        .into_iter()
+        .filter(|p| (p.x - abreast).abs() < 2e-6)
+        .map(|p| p.y)
+        .reduce(f64::max)
+    }
+
+    /// Seen square to its axis, a cylinder's shadow is a rectangle and a cone's a trapezium, and
+    /// neither reaches past its ends; seen along it, a cylinder's is a disc.
+    #[test]
+    fn a_rounds_shadow_reaches_its_far_edge() {
+        let front = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|y| (y - want).abs() < 1e-5);
+        let ends = [Vec3::new(10.0, 7.0, 4.0), Vec3::new(30.0, 7.0, 4.0)];
+        for x in [10.0, 18.0, 30.0] {
+            assert!(near(top(&front, ends, [3.0, 3.0], x), 10.0), "{x}");
+        }
+        // 1 wide at x = 10 and 5 wide at x = 30: 2 wide at x = 15.
+        assert!(near(top(&front, ends, [1.0, 5.0], 15.0), 9.0));
+        assert!(near(top(&front, ends, [1.0, 5.0], 30.0), 12.0));
+        for x in [9.99, 30.01] {
+            assert_eq!(top(&front, ends, [3.0, 3.0], x), None, "{x}");
+        }
+        // Along z, a disc of radius 5 about (10, 7): 4 high at 3 aside, nothing at 6 aside.
+        let along = [Vec3::new(10.0, 7.0, 0.0), Vec3::new(10.0, 7.0, 20.0)];
+        assert!(near(top(&front, along, [5.0, 5.0], 10.0), 12.0));
+        assert!(near(top(&front, along, [5.0, 5.0], 13.0), 11.0));
+        assert_eq!(top(&front, along, [5.0, 5.0], 16.0), None);
+    }
+
+    /// The axis (3, 0, 4) long leans 0.6 across, so a disc of radius 5 throws an ellipse 4 wide to
+    /// each side: past the end at x = 3, level with x = 5, it is 5 √(1 - (2/4)²) high. The slanted
+    /// cone's far edge is the highest of all its discs', here taken one by one.
+    #[test]
+    fn a_slanted_rounds_shadow_goes_past_its_ends() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let ends = [Vec3::ZERO, Vec3::new(3.0, 0.0, 4.0)];
+        let past = top(&plane, ends, [5.0, 5.0], 5.0).unwrap();
+        assert!((past - 5.0 * 0.75_f64.sqrt()).abs() < 1e-5, "{past}");
+        assert_eq!(top(&plane, ends, [5.0, 5.0], 7.1), None);
+        for x in [-0.5, 1.0, 3.5] {
+            let discs = (0..=20_000).map(|k| f64::from(k) / 20_000.0).map(|f| {
+                let (r, aside) = (1.0 + 2.0 * f, (x - 3.0 * f) / 0.8);
+                (r * r - aside * aside).max(0.0).sqrt()
+            });
+            let want = discs.fold(0.0, f64::max);
+            let got = top(&plane, ends, [1.0, 3.0], x).unwrap();
+            assert!((got - want).abs() < 1e-5, "{x}: {got} {want}");
+        }
+    }
+
+    /// A round with no length, a direction of none and numbers that are not finite have no edge.
+    #[test]
+    fn a_hostile_round_has_no_far_edge() {
+        let plane = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let ends = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)];
+        let edge = |ends, radii, way| shadow_far_edge(&plane, ends, radii, way, &[], 1e-6);
+        assert!(edge([Vec3::ZERO; 2], [1.0; 2], Vec2::new(0.0, 1.0)).is_empty());
+        assert!(edge(ends, [1.0; 2], Vec2::ZERO).is_empty());
+        assert!(edge(ends, [f64::NAN; 2], Vec2::new(0.0, 1.0)).is_empty());
+        let far = Vec3::new(f64::INFINITY, 0.0, 0.0);
+        assert!(edge([Vec3::ZERO, far], [1.0; 2], Vec2::new(0.0, 1.0)).is_empty());
     }
 
     /// The box (0, 0, 0)..(2, 3, 6), diagonal 7, spans 10..16 along +z from z = -10, so the

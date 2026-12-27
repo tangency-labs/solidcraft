@@ -110,6 +110,23 @@ fn coaxial_faces_share_one_axis() {
     assert_eq!(side_on_axes(&apart, FRONT).unwrap().len(), 2);
 }
 
+/// Each face of a feature has its own stretch of the axis and its own radii, a cone's level with
+/// each of its ends: 6 wide at x = 80, it opens by 1 in 2 over 10 to 11.
+#[test]
+fn each_face_has_its_own_reach_and_radii() {
+    let mut b = round(TAU);
+    add_round(&mut b, L, L + 10.0, 6.0, TAU);
+    if let Some(f) = b.faces.get_mut(1) {
+        f.surface = Surface::Cone { frame: frame([L, 0.0, 0.0]), radius_at_origin: 6.0, half_angle: 0.5_f64.det_atan() };
+    }
+    let found = side_on_axes(&b, FRONT).unwrap();
+    assert_eq!((found.len(), found[0].parts.len()), (1, 2), "{found:?}");
+    for (part, ends, radii) in [(found[0].parts[0], [0.0, L], [R, R]), (found[0].parts[1], [L, L + 10.0], [6.0, 11.0])] {
+        let at = |k: usize| near(part.ends[k], Vec3::new(ends[k], 0.0, 0.0)) && (part.radii[k] - radii[k]).abs() < 1e-9;
+        assert!(at(0) && at(1), "{part:?}");
+    }
+}
+
 /// A rim held on its NURBS form is read by its control points, which lie inside its arc.
 #[test]
 fn a_rim_on_its_nurbs_form_is_read_by_its_control_points() {
