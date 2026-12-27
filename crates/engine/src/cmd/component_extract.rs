@@ -64,8 +64,10 @@ impl Shape {
         })
     }
 
-    /// Whether two solids are the same, within what a STEP round trip changes in the measure
-    /// of a curved face (a cylinder's volume by about 1e-5).
+    /// Whether two solids measure the same, within what a STEP round trip changes in the measure
+    /// of a curved face (a cylinder's volume by about 1e-5). Different solids can: a beam with its
+    /// two holes nearer the middle, a plate and its mirror image (#42417). So it only spares
+    /// [`Solid::same`] most of the comparisons of faces.
     fn matches(&self, other: &Shape) -> bool {
         let same_box = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| {
             let tolerance = 1e-4 * (1.0 + (a.max - a.min).len());
@@ -85,9 +87,36 @@ impl Shape {
     }
 }
 
-/// Whether two solids measure the same (see [`Shape::matches`]).
+/// A solid and its measure.
+struct Solid {
+    shape: Shape,
+    body: solidcraft_kernel::Body,
+}
+
+impl Solid {
+    fn of(b: &solidcraft_kernel::Body) -> Result<Solid> {
+        Ok(Solid { shape: Shape::of(b)?, body: b.clone() })
+    }
+
+    /// Whether two solids are the same: they measure the same, and then their corners, edges and
+    /// faces lie in the same places, compared as an opened design's rebuild is with its saved model
+    /// ([`difference`](crate::cmd::open_saved_model::difference)). The order of the faces and how
+    /// they are divided don't matter there. A mesh, and a solid the kernel cannot measure, is
+    /// compared by [`Shape::matches`] alone.
+    fn same(&self, other: &Solid) -> bool {
+        let by_measure = |s: &Solid| s.body.is_mesh() || matches!(s.shape, Shape::Unmeasured { .. });
+        let model = |s: &Solid| ModelBody::new(String::new(), s.body.clone(), 0);
+        self.shape.matches(&other.shape)
+            && (by_measure(self)
+                || by_measure(other)
+                || same_record(&self.body, &other.body)
+                || crate::cmd::open_saved_model::difference(&model(self), Some(&model(other))).is_none())
+    }
+}
+
+/// Whether two solids are the same (see [`Solid::same`]).
 fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
-    Ok(Shape::of(a)?.matches(&Shape::of(b)?))
+    Ok(Solid::of(a)?.same(&Solid::of(b)?))
 }
 
 /// Whether two B-rep bodies have the same content ([`solidcraft_kernel::Body::same_content`]): a
@@ -118,9 +147,9 @@ fn on_all_cores<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> std::result::Re
         .collect()
 }
 
-/// The measure of each piece of each body of `bodies`, measured on all cores.
-fn pieces_of(bodies: &[&ModelBody]) -> Vec<Result<Vec<Shape>>> {
-    on_all_cores(bodies, |b| b.body.lumps().map_err(|e| e.to_string())?.iter().map(|lump| Shape::of(lump).map_err(|e| e.to_string())).collect())
+/// Each piece of each body of `bodies`, measured on all cores.
+fn pieces_of(bodies: &[&ModelBody]) -> Vec<Result<Vec<Solid>>> {
+    on_all_cores(bodies, |b| b.body.lumps().map_err(|e| e.to_string())?.iter().map(|lump| Solid::of(lump).map_err(|e| e.to_string())).collect())
 }
 
 /// Whether `a` and `b` are the same solids, whatever they are called.
@@ -130,10 +159,10 @@ fn same_solids(a: &[&ModelBody], b: &[&ModelBody]) -> Result<bool> {
 
 /// The first body of `a` that `b` has no same solids for, or what `b` has more of, whatever they
 /// are called. A body rebuilt under the same name is compared with that body first, by its record
-/// and then by its measure: a change early in the timeline rebuilds every later body, and
-/// measuring them all against each other cost a large assembly minutes. The others are compared
+/// and then as a solid ([`Solid::same`]): a change early in the timeline rebuilds every later body,
+/// and measuring them all against each other cost a large assembly minutes. The others are compared
 /// piece by piece: a link brings a body made of separate pieces back as one body per piece. Each
-/// piece is measured once.
+/// piece is measured once, and its faces are compared only with a piece that measures the same.
 fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
     let mut left: Vec<&ModelBody> = b.to_vec();
     let mut rest = Vec::new();
@@ -173,14 +202,14 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
         }
     }
     let mut pieces = Vec::new();
-    for shapes in pieces_of(&left) {
-        pieces.extend(shapes?);
+    for solids in pieces_of(&left) {
+        pieces.extend(solids?);
     }
     // The changed bodies a few at a time: the first one with no same pieces ends the comparison
     for chunk in changed.chunks(64) {
-        for (x, shapes) in chunk.iter().zip(pieces_of(chunk)) {
-            for shape in shapes? {
-                match pieces.iter().position(|y| shape.matches(y)) {
+        for (x, solids) in chunk.iter().zip(pieces_of(chunk)) {
+            for solid in solids? {
+                match pieces.iter().position(|y| solid.same(y)) {
                     Some(i) => drop(pieces.swap_remove(i)),
                     None => return Ok(Some(format!("body {}", x.name))),
                 }
@@ -5081,6 +5110,122 @@ mod tests {
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&moved)));
         assert!(!unmeasured(&bodies[0].body).matches(&unmeasured(&bodies[1].body)));
         assert!(!unmeasured(&bodies[0].body).matches(&Shape::of(&again[0].body).unwrap()));
+    }
+
+    /// A component of one `size` plate from the origin with holes of radius `r` through it along Z,
+    /// at each of `holes` and drilled in that order.
+    fn drilled(s: &mut Session, name: &str, size: [f64; 3], holes: &[[f64; 2]], r: f64) -> u64 {
+        let made = run(s, "component.create", json!({"name": name, "grounded": false}));
+        drilled_plate(s, &format!("{name}Body"), size, holes, r);
+        run(s, "component.activate", json!({"component": 0}));
+        made["component"].as_u64().unwrap()
+    }
+
+    fn drilled_plate(s: &mut Session, body: &str, [length, width, height]: [f64; 3], holes: &[[f64; 2]], r: f64) {
+        run(s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": [0, 0, 0], "body_name": body}));
+        for [x, y] in holes {
+            let cut = json!({"radius": r, "height": height + 10.0, "base": [x, y, -5], "axis": "Z", "operation": "cut", "targets": [body]});
+            run(s, "solid.cylinder", cut);
+        }
+    }
+
+    /// The names of the components `component.copies` finds for `linked`.
+    fn copy_names(s: &mut Session, linked: u64) -> Vec<String> {
+        let found = run(s, "component.copies", json!({"component": linked}));
+        found["copies"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// `component.replace_with_link` refuses `name` for `linked`, and the design keeps its history.
+    #[track_caller]
+    fn refuses_to_replace(s: &mut Session, name: &str, linked: u64) {
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let err = s.execute("component.replace_with_link", &json!({"component": name, "with": linked})).unwrap_err().to_string();
+        assert!(err.contains(&format!("{name} is not the same as")), "{err}");
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+    }
+
+    /// The beams of #42417: 3000 x 100 x 200 mm, two 20 mm holes each. B's holes lie evenly nearer
+    /// the middle, so everything measured of it is as A's; one of D's is 100 mm off, which moves the
+    /// centre by a tenth of a millimetre. Only C is A again.
+    #[test]
+    fn a_beam_with_its_holes_elsewhere_is_no_copy() {
+        let dir = folder("beams");
+        let mut s = Session::default();
+        let mut beam = |name: &str, x: [f64; 2]| drilled(&mut s, name, [3000.0, 100.0, 200.0], &x.map(|x| [x, 50.0]), 10.0);
+        let a = beam("A", [400.0, 2600.0]);
+        beam("B", [900.0, 2100.0]);
+        let c = beam("C", [400.0, 2600.0]);
+        beam("D", [400.0, 2500.0]);
+        let out = run(&mut s, "component.extract", json!({"component": "A", "path": dir.join("a.sc")}));
+        assert_eq!(out["copies"], json!([{"component": c, "name": "C"}]), "{out}");
+        assert_eq!(copy_names(&mut s, a), ["C"]);
+        refuses_to_replace(&mut s, "B", a);
+        refuses_to_replace(&mut s, "D", a);
+        let replaced = run(&mut s, "component.replace_with_link", json!({"component": "C", "with": a}));
+        assert_eq!(replaced["replaced"], json!(["C"]), "{replaced}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A component of two plates, one over the other: the hole of the upper one 2 mm off makes it
+    /// another part, whatever the bodies are called.
+    #[test]
+    fn every_solid_of_a_component_has_to_be_the_same_in_a_copy() {
+        let dir = folder("two-plates");
+        let mut s = Session::default();
+        let mut pair = |name: &str, x: f64| {
+            let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+            for (part, z, x) in [("Lower", 0.0, 30.0), ("Upper", 20.0, x)] {
+                let body = format!("{part}{name}");
+                run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, z], "body_name": body}));
+                let cut = json!({"radius": 3, "height": 9, "base": [x, 30, z - 2.0], "axis": "Z", "operation": "cut", "targets": [body]});
+                run(&mut s, "solid.cylinder", cut);
+            }
+            run(&mut s, "component.activate", json!({"component": 0}));
+            made["component"].as_u64().unwrap()
+        };
+        let first = pair("First", 30.0);
+        pair("Again", 30.0);
+        pair("Off", 32.0);
+        run(&mut s, "component.extract", json!({"component": "First", "path": dir.join("first.sc")}));
+        assert_eq!(copy_names(&mut s, first), ["Again"]);
+        refuses_to_replace(&mut s, "Off", first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Solids that measure the same are told apart by where their faces lie: a hole moved by 2 mm,
+    /// both holes moved evenly, the mirror image. One drilled in another order, one with a side
+    /// divided in two and one written to STEP and read again are the same solid.
+    #[test]
+    fn solids_that_measure_the_same_are_compared_by_their_faces() {
+        let plate = |holes: [[f64; 2]; 2]| {
+            let mut s = Session::default();
+            drilled_plate(&mut s, "Plate", [100.0, 60.0, 5.0], &holes, 3.0);
+            s
+        };
+        let body = |s: &Session| s.model.state().bodies[0].body.clone();
+        let whole = body(&plate([[20.0, 15.0], [80.0, 45.0]]));
+        let same = |other: &solidcraft_kernel::Body| (same_solid(&whole, other).unwrap(), same_solid(other, &whole).unwrap());
+        for (what, holes) in [
+            ("one hole moved by 2 mm", [[22.0, 15.0], [80.0, 45.0]]),
+            ("both moved evenly", [[30.0, 15.0], [70.0, 45.0]]),
+            ("the mirror image", [[80.0, 15.0], [20.0, 45.0]]),
+        ] {
+            let other = body(&plate(holes));
+            assert!(Shape::of(&whole).unwrap().matches(&Shape::of(&other).unwrap()), "{what}: measures the same");
+            assert_eq!(same(&other), (false, false), "{what}");
+        }
+
+        let reordered = body(&plate([[80.0, 45.0], [20.0, 15.0]]));
+        assert_eq!(same(&reordered), (true, true), "drilled in another order");
+        let mut divided = plate([[20.0, 15.0], [80.0, 45.0]]);
+        let split = json!({"faces": [[50, 30, 5]], "body": "Plate", "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}});
+        run(&mut divided, "solid.split_face", split);
+        let divided = body(&divided);
+        assert!(divided.face_count() > whole.face_count());
+        assert_eq!(same(&divided), (true, true), "a side divided in two");
+        let step = solidcraft_kernel::step_export_with_face_ids(&[&whole], "SolidCraft").unwrap().text;
+        let read = solidcraft_kernel::step_import_shared(&step).unwrap();
+        assert_eq!(same(&read.bodies[0].body), (true, true), "through STEP");
     }
 
     /// Two parts, A grounded and B on a slider joint picked on their faces, in one Unified design.
