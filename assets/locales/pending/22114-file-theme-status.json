@@ -28,7 +28,7 @@
   "de": {
     "file.downloaded": "{name} heruntergeladen",
     "file.download_failed": "Design herunterladen: {error}",
-    "file.revert_missing": "{path}: Zurücksetzen ist nicht möglich, die Datei ist nicht mehr da",
+    "file.revert_missing": "{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr",
     "recovery.failed": "{path} konnte nicht wiederhergestellt werden: {error}. „Verwerfen“ oder „Später“ wählen",
     "recovery.autosave_off": "Automatisches Speichern ist aus: {error}",
     "recovery.save_first": "Vor dem Wiederherstellen eines anderen Designs die Änderungen am offenen Design speichern oder verwerfen",

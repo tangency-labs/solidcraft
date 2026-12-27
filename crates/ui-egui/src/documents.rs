@@ -10223,7 +10223,7 @@ mod tests {
         h.app.session.path = Some(path.clone());
         revert(&mut h.app);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei ist nicht mehr da"));
+        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr"));
         assert!(!said.contains(&stitch), "{said}");
     }
 
