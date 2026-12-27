@@ -4865,7 +4865,8 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
+        // Measure measures the picks as its window is built: not only to ask whether it has one (#40486).
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface" | "inspect.measure")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }

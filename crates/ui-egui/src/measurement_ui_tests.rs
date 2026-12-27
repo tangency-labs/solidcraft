@@ -801,6 +801,8 @@ fn a_long_measurement_leaves_the_window_free_and_then_shows() {
     let pair = vec![vertex([0., 0., 0.]), vertex([30., 40., 12.])];
     let expected = h.app.session.measure_items(&pair);
     // The worker waits at the gate, so the measurement is certainly still running.
+    // It is let go once: opening the panel starts one measurement, not another only to ask whether
+    // the command has a panel.
     let (finish, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
     h.app.apply_off_thread = Some(std::time::Duration::ZERO);
