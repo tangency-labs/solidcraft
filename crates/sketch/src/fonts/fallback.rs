@@ -131,6 +131,16 @@ pub const HANGUL: Candidates = &[
     ("AppleGothic", &["/System/Library/Fonts/Supplemental/AppleGothic.ttf"]),
     // Linux
     ("NanumGothic", &["/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/nanum/NanumGothic.ttf"]),
+    (
+        "Noto Sans CJK KR",
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKkr-Regular.otf",
+        ],
+    ),
 ];
 
 /// Thai: without one it shows as empty boxes in the interface (#1902).
@@ -1033,9 +1043,12 @@ fn located(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
     dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
-/// The first face in the folders, in sorted order, with outlines and each query's character.
-fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> {
+/// The first face in the folders, in sorted order, with outlines and each query's character; one in
+/// the style asked for goes before an earlier one in another (`Sans-Bold.ttf` sorts before
+/// `Sans.ttf`), and one in another style answers when there is none.
+fn last_resort(dirs: &[PathBuf], left: Vec<&Query>) -> Vec<(Query, Answer)> {
     let mut out = Vec::with_capacity(left.len());
+    let mut left: Vec<(&Query, Answer)> = left.into_iter().map(|query| (query, None)).collect();
     for path in font_files(dirs) {
         if left.is_empty() {
             break;
@@ -1044,16 +1057,22 @@ fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> 
             continue;
         }
         for face in face_tables(&path, b"cmap", MAX_CMAP) {
-            left.retain(|query| {
-                let has = sets(&face, query.ch);
-                if has {
-                    out.push(((*query).clone(), Some((path.clone(), face.index))));
+            left.retain_mut(|(query, other)| {
+                if !sets(&face, query.ch) {
+                    return true;
                 }
-                !has
+                let found = (path.clone(), face.index);
+                if face_names(&path).iter().any(|names| names.index == face.index && names.bold == query.bold && names.italic == query.italic) {
+                    out.push(((*query).clone(), Some(found)));
+                    false
+                } else {
+                    other.get_or_insert(found);
+                    true
+                }
             });
         }
     }
-    out.extend(left.into_iter().map(|query| (query.clone(), None)));
+    out.extend(left.into_iter().map(|(query, other)| (query.clone(), other)));
     out
 }
 
