@@ -1,0 +1,1 @@
+offset: Offset Face and Move Face beside a slot remake the wide round at a rib's foot so that it rests on the slot's near edge, where it ran on over it (#42356)
