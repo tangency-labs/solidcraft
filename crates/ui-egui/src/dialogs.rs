@@ -480,12 +480,16 @@ crate::dialog_descriptor::dialog_descriptors! {
                 method: usize,
                 /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
                 repair: bool,
+                /// The solid takes the mesh body's place.
+                replace_source: bool,
             },
-            /// A separate reduced copy of a mesh.
+            /// A reduced copy of a mesh, or the reduced mesh in the source's place.
             MeshReduce {
                 mode: usize,
                 count: String,
                 percentage: String,
+                /// The reduced mesh takes the source body's place.
+                replace_source: bool,
             },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
@@ -1889,11 +1893,11 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false, replace_source: true },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
-                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into() },
+                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.section_stack" => Dialog::new(
@@ -9029,8 +9033,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
         let actions_width = ctx.data(|data| data.get_temp::<f32>(crate::ui_kit::Panel::actions_width_key(grow_key))).unwrap_or(0.0);
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
+        // Its dropdowns widen it too, a little, so their longest choice shows in full (#9083).
+        // Thread's standards have the longest names, beside a long label.
+        let most = if matches!(d.kind, Kind::Thread { .. }) { 2.0 * (t.space_24 + t.space_16) } else { t.space_24 + t.space_12 };
         let base_width = card_width(&d);
-        panel.width((base_width + label_grow).max(actions_width).min(max_width)).grow_label(grow_key, base_width)
+        let room = vp.width() - t.space_24 - base_width - label_grow;
+        let choice_grow = crate::plugin_menu::card_choice_growth(ctx, grow_key, base_width + label_grow, room.min(most));
+        let width = (base_width + label_grow + choice_grow).max(actions_width).min(max_width);
+        crate::plugin_menu::note_card_grown(ctx, grow_key, width - base_width);
+        panel.width(width).grow_label(grow_key, base_width)
     };
     let x = panel.bounded_anchor(ctx).x;
     let width = panel.width.min(drag_bounds.width().max(0.0));
@@ -9361,6 +9372,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Err(error) => d.refuse(app, error),
         }
     }
+    crate::plugin_menu::settle_docked_card(ctx, grow_key, grow_key);
     cancel |= !keep;
     // A Mirror whose preview has not set its operation yet sets it now (#17377). When that
     // changes what the Operation row showed, the window stays open showing it, with a note, and
@@ -12891,7 +12903,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.offset", p)
         }
-        Kind::MeshConvert { tolerance, method, repair } => {
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
@@ -12903,27 +12915,36 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *repair {
                 params["repair"] = json!(true);
             }
+            // Likewise `replace_source` only when unticked.
+            if !*replace_source {
+                params["replace_source"] = json!(false);
+            }
             ("mesh.convert", params)
         }
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to reduce".into()),
             };
-            if *mode == 0 {
+            let mut params = if *mode == 0 {
                 let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
-                ("mesh.reduce", json!({"body": body, "percentage": value}))
+                json!({"body": body, "percentage": value})
             } else {
                 let value = count.trim().parse::<usize>().map_err(|_| "enter a positive triangle count")?;
                 if value == 0 {
                     return Err("enter a positive triangle count".into());
                 }
-                ("mesh.reduce", json!({"body": body, "triangle_count": value}))
+                json!({"body": body, "triangle_count": value})
+            };
+            // `replace_source` only when ticked: off is the command's default, so the call is as before.
+            if *replace_source {
+                params["replace_source"] = json!(true);
             }
+            ("mesh.reduce", params)
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => {
             need(0, "the mesh body")?;
