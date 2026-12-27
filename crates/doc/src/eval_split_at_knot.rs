@@ -41,7 +41,7 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState) -> Result<()> {
     let fi = crate::appearance::one_face_at(&mb, face.0)
         .map_err(|held| DocError::Invalid(format!("Split at Knot: {}", crate::appearance::one_face_problem(body, face.0, &held))))?;
     let net = kernel::nets::face_net(&mb.body, fi, usize::MAX).map_err(|why| refused(ParameterSplitRefused::Net(why)))?;
-    let along = along_now(*direction, made_on, &NetMadeOn::from(&net))?;
+    let along = along_now(*direction, made_on, &NetMadeOn::of(&mb, fi, face.0, &net))?;
     let split = kernel::nets::split_at_parameter(&mb.body, fi, along, *value).map_err(refused)?;
     let sides = split.past.iter().map(|past| past.map(|past| if past { "+" } else { "-" }.to_string())).collect();
     let made = Traced::step(split.body, &[&mb.traced()]).with_pieces(sides);
@@ -54,24 +54,29 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NetCounts, NetKnots};
+    use crate::{NetCounts, NetDirections, NetKnots};
 
-    /// A split along u of a 1 x 3 net goes along v where the net is handed on swapped, and is
-    /// refused where a square net was turned over.
+    /// A split along u of a 1 x 3 net goes along v where the face is handed on with u and v swapped,
+    /// and along u where a Rebuild traded the degrees of the same face; it is refused where the
+    /// face's directions are not known to have been swapped.
     #[test]
     fn the_direction_follows_a_swapped_net() {
         let knots = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
-        let net = |p: u32, q: u32, sense: bool| NetMadeOn {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let net = |p: u32, q: u32, sense: bool, [u, v]: [Vec3; 2]| NetMadeOn {
             degree: NetCounts { u: p, v: q },
             count: NetCounts { u: p + 1, v: q + 1 },
             same_sense: Some(sense),
             knots: NetKnots { u: knots(p as usize), v: knots(q as usize) },
+            runs: Some(NetDirections { u, v }),
         };
-        let made_on = net(1, 3, true);
-        assert_eq!(along_now(KnotDirection::U, &made_on, &net(1, 3, true)), Ok(NetDirection::U));
-        assert_eq!(along_now(KnotDirection::U, &made_on, &net(3, 1, false)), Ok(NetDirection::V));
-        assert_eq!(along_now(KnotDirection::V, &made_on, &net(3, 1, false)), Ok(NetDirection::U));
-        assert!(along_now(KnotDirection::U, &net(3, 3, true), &net(3, 3, false)).is_err());
+        let made_on = net(1, 3, true, [x, y]);
+        assert_eq!(along_now(KnotDirection::U, &made_on, &net(1, 3, true, [x, y])), Ok(NetDirection::U));
+        assert_eq!(along_now(KnotDirection::U, &made_on, &net(3, 1, false, [y, x])), Ok(NetDirection::V));
+        assert_eq!(along_now(KnotDirection::V, &made_on, &net(3, 1, false, [y, x])), Ok(NetDirection::U));
+        assert_eq!(along_now(KnotDirection::U, &made_on, &net(3, 1, true, [x, y])), Ok(NetDirection::U));
+        let unread = NetMadeOn { runs: None, ..net(3, 1, false, [y, x]) };
+        assert!(along_now(KnotDirection::U, &made_on, &unread).is_err());
     }
 
     /// Stopped work is the kernel's stop; a refusal is the design's input with its code.

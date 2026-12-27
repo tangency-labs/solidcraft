@@ -748,8 +748,8 @@ impl NetSheetRefused {
 pub struct OwnSurfaces {
     /// The faces put on a surface of their own.
     pub made: Vec<usize>,
-    /// The trimmed B-spline faces left on their whole surface: an edge does not follow a
-    /// parameter line of it, or the face has a hole.
+    /// The trimmed B-spline faces left on their whole surface: the face has a hole, or an edge
+    /// that is not proved to follow a parameter line of it within its tolerance.
     pub left: Vec<usize>,
 }
 
@@ -937,20 +937,22 @@ pub trait ControlNets: Backend {
         Err(NetEditRefused::Unsupported)
     }
 
-    /// `body` with every trimmed B-spline face that no body of `before` has, and whose edges all
+    /// `body` with each of its faces `cut` that is a trimmed B-spline face, and whose edges all
     /// follow parameter lines of its surface round one box of it, on the surface over that box:
     /// the same points at the same parameters, a control net of the face's own that the net edits
     /// take. The same faces, edges, vertices and loops in the same order, every edge on its curve;
-    /// nothing moves. `None` for the body when no face was put on such a surface. Every
-    /// other trimmed B-spline face that no body of `before` has, on the same surface with the same
-    /// loops, stays a trim and is listed in [`OwnSurfaces::left`].
+    /// nothing moves. `None` for the body when no face was put on such a surface. Every other
+    /// trimmed B-spline face of `cut` stays a trim and is listed in [`OwnSurfaces::left`]; a face
+    /// not in `cut` stays as it is. Which faces an operation cut is in its history
+    /// ([`crate::history::History`]), not to be read off their geometry.
     ///
     /// A kernel without net edits refuses ([`NetEditRefused::Unsupported`]).
     ///
     /// # Errors
-    /// [`NetEditRefused`]: a net the kernel cannot cut, or a result it does not take.
-    fn own_surfaces(&self, body: &Self::Form, before: &[&Self::Form]) -> Result<(Option<Self::Form>, OwnSurfaces), NetEditRefused> {
-        let _ = (body, before);
+    /// [`NetEditRefused`]: a face the body does not have, a net the kernel cannot cut, or a result
+    /// it does not take.
+    fn own_surfaces(&self, body: &Self::Form, cut: &[usize]) -> Result<(Option<Self::Form>, OwnSurfaces), NetEditRefused> {
+        let _ = (body, cut);
         Err(NetEditRefused::Unsupported)
     }
 

@@ -2571,7 +2571,7 @@ fn both_pieces_of_a_split_wall_get_nets_that_can_be_edited() {
         assert!(face_net(&split, f).is_err(), "a trim of the whole wall");
     }
     let whole = wavy_wall();
-    let (own, done) = own_surfaces(&split, &[&whole]).unwrap();
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
     assert_eq!(done.made, pieces);
     assert_eq!(done.left, Vec::<usize>::new());
     assert_eq!(own.edges, split.edges);
@@ -2595,7 +2595,7 @@ fn both_pieces_of_a_split_wall_get_nets_that_can_be_edited() {
     };
     assert!((volume(&own) - volume(&whole)).abs() < 1e-6);
     // done once: nothing is left to do
-    let (again, done) = own_surfaces(&own, &[]).unwrap();
+    let (again, done) = own_surfaces(&own, &pieces).unwrap();
     assert_eq!(done, OwnSurfaces::default());
     assert_eq!(again, own);
 }
@@ -2605,7 +2605,7 @@ fn both_pieces_of_a_split_wall_get_nets_that_can_be_edited() {
 #[test]
 fn the_pieces_of_a_slanted_split_stay_trims() {
     let (split, pieces) = split_wall([0.5, 0.8, 1.1, 1.4]);
-    let (own, done) = own_surfaces(&split, &[&wavy_wall()]).unwrap();
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
     assert_eq!(done.made, Vec::<usize>::new());
     assert_eq!(done.left, pieces);
     assert_eq!(own, split);
@@ -2622,7 +2622,7 @@ fn a_cut_piece_that_reaches_as_far_as_the_wall_is_said() {
         [0.0, 2.0 * third, 4.0 * third, 2.0],
     ] {
         let (split, pieces) = split_wall(z);
-        let (own, done) = own_surfaces(&split, &[&wavy_wall()]).unwrap();
+        let (own, done) = own_surfaces(&split, &pieces).unwrap();
         assert_eq!(done.made, Vec::<usize>::new());
         assert_eq!(done.left, pieces);
         assert_eq!(own, split);
@@ -2646,10 +2646,10 @@ fn used_backward(r: &Brep) -> Brep {
 }
 
 /// A sheet its body uses backward comes back from the kernel with every face turned over, u and v
-/// exchanged. Two trims of a wall, neither cut: turned over they are still the faces they were, and
-/// stay as they are, whether they are boxes of the wall or not. With no body before, each counts.
+/// exchanged. A wall's two pieces turned over are put on surfaces of their own all the same, where
+/// they are boxes of the wall.
 #[test]
-fn a_trim_that_comes_back_turned_over_is_left_alone() {
+fn a_piece_that_comes_back_turned_over_gets_its_own_surface() {
     let wave = Curve3::Nurbs {
         degree: 3,
         points: vec![
@@ -2671,21 +2671,135 @@ fn a_trim_that_comes_back_turned_over_is_left_alone() {
         for (was, is) in before.faces.iter().zip(&after.faces) {
             assert_eq!(is.domain, [was.domain[1], was.domain[0]], "turned over");
         }
-        let (own, done) = own_surfaces(&after, &[&before]).unwrap();
-        assert_eq!(done, OwnSurfaces::default());
-        assert_eq!(own, after);
-        let (_, done) = own_surfaces(&after, &[]).unwrap();
+        let (_, done) = own_surfaces(&after, &[0, 1]).unwrap();
         assert_eq!((done.made.len(), done.left.len()), (boxes, 2 - boxes));
     }
 }
 
-/// A face that was a trim before the step is not cut by it: it keeps its whole surface.
+/// Only the faces named are put on surfaces of their own, however alike the others are: the two
+/// pieces of a wall split level, one named. A face named twice is one, and one the body has not is
+/// refused.
 #[test]
-fn a_face_that_was_a_trim_before_is_left_alone() {
-    let (split, _) = split_wall([0.5; 4]);
-    let (own, done) = own_surfaces(&split, &[&split]).unwrap();
-    assert_eq!(done, OwnSurfaces::default());
-    assert_eq!(own, split);
+fn only_the_faces_named_change() {
+    let (split, pieces) = split_wall([0.5; 4]);
+    let (own, done) = own_surfaces(&split, &[]).unwrap();
+    assert_eq!((own, done), (split.clone(), OwnSurfaces::default()));
+    let (own, done) = own_surfaces(&split, &[pieces[1], pieces[1]]).unwrap();
+    assert_eq!((done.made, done.left), (vec![pieces[1]], vec![]));
+    for (n, (was, is)) in split.faces.iter().zip(&own.faces).enumerate() {
+        assert_eq!(was == is, n != pieces[1], "face {n}");
+    }
+    let past = own_surfaces(&split, &[split.faces.len()]);
+    assert!(matches!(past, Err(Error::Argument)), "{past:?}");
+}
+
+/// A cancelled call has no answer, also where nothing it does would ask: a slanted split, whose
+/// pieces no net is cut for, and no face named at all.
+#[test]
+fn own_surfaces_stops_when_cancelled() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    let token = CancelToken::new();
+    token.cancel();
+    for z in [[0.5; 4], [0.5, 0.8, 1.1, 1.4]] {
+        let (split, pieces) = split_wall(z);
+        for named in [pieces.as_slice(), &[]] {
+            let stopped = within(&token, || own_surfaces(&split, named));
+            assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+            assert!(own_surfaces(&split, named).is_ok());
+        }
+    }
+}
+
+/// A flat sheet on S(u, v) = (1000 u, v, 0) with a knot at u = 1/4, trimmed at u = 0.250000001,
+/// 1e-6 mm past the knot. Its edge there stands at x = `edge`, with a tolerance of 4e-6 mm.
+fn trimmed_beside_a_knot(edge: f64) -> Brep {
+    use solidcore_record::brep::{Face, OrientedEdge, OrientedFace, Region, Vertex};
+    let trim = 0.250_000_001;
+    let corners = [
+        ([0.0, 0.0], [0.0, 0.0, 0.0]),
+        ([trim, 0.0], [edge, 0.0, 0.0]),
+        ([trim, 1.0], [edge, 1.0, 0.0]),
+        ([0.0, 1.0], [0.0, 1.0, 0.0]),
+    ];
+    let sides = || corners.iter().zip(corners.iter().cycle().skip(1));
+    let tolerance = 4e-6;
+    let loose = Brep {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-6,
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: vec![],
+        }],
+        faces: vec![Face {
+            surface: Surface::Spline {
+                u_knots: vec![0.0, 0.0, 0.25, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: [0.0, 250.0, 1000.0]
+                    .iter()
+                    .map(|&x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+                    .collect(),
+            },
+            nurbs: None,
+            domain: [[0.0, trim], [0.0, 1.0]],
+            loops: vec![Loop::Edges {
+                edges: sides()
+                    .zip(0..)
+                    .map(|((a, b), edge)| OrientedEdge {
+                        edge,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![a.0, b.0],
+                        },
+                    })
+                    .collect(),
+            }],
+        }],
+        edges: sides()
+            .zip([[0, 1], [1, 2], [2, 3], [3, 0]])
+            .map(|((a, b), vertices)| Edge {
+                curve: Curve::Line {
+                    start: a.1,
+                    end: b.1,
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices,
+                tolerance,
+                uses: vec![],
+            })
+            .collect(),
+        vertices: corners
+            .iter()
+            .map(|&(_, point)| Vertex { point, tolerance })
+            .collect(),
+    };
+    loose.canonical().unwrap().brep
+}
+
+/// Putting the side on the knot moves the surface under it by 1e-6 mm, which half its edge's 4e-6
+/// allows. An edge that was 2.6e-6 off already, the other way, is then 3.6e-6 off and the face gets
+/// its own surface; one that was 3.6e-6 off would be 4.6e-6 off, past its tolerance, and its face
+/// stays the trim it was.
+#[test]
+fn a_side_is_moved_only_as_far_as_its_edge_still_lies_on_it() {
+    let trim = 250.000_001;
+    let near = trimmed_beside_a_knot(trim + 2.6e-6);
+    let (own, done) = own_surfaces(&near, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![0], vec![]));
+    assert_eq!(own.faces[0].domain, [[0.0, 0.25], [0.0, 1.0]]);
+    assert_eq!(own.edges, near.edges);
+    let far = trimmed_beside_a_knot(trim + 3.6e-6);
+    let (own, done) = own_surfaces(&far, &[0]).unwrap();
+    assert_eq!((done.made, done.left), (vec![], vec![0]));
+    assert_eq!(own, far);
 }
 
 /// [`wavy_wall`]'s spline wall split along its own parameter line a quarter of the way up its 2:
@@ -2717,11 +2831,11 @@ fn a_wall_is_split_along_a_line_of_its_own_net() {
     let (split, regions) = split_face_along_line(&body, &order, wall, &line, 1e-6).unwrap();
     let split = record(&split);
     let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
-    let past = past_parameter_line(&whole, wall, &split, &pieces, along, value).unwrap();
+    let past = past_parameter_line(&split, &pieces, &line).unwrap();
     for (region, past) in regions.iter().zip(past) {
         assert_eq!(past, Some((region.inside[2] > 0.5) == rising));
     }
-    let (own, done) = own_surfaces(&split, &[&whole]).unwrap();
+    let (own, done) = own_surfaces(&split, &pieces).unwrap();
     assert_eq!(done.made, pieces);
     for &f in &pieces {
         assert_eq!(face_net(&own, f).unwrap().points.len(), 8);
@@ -2764,8 +2878,8 @@ fn the_pieces_of_a_sheet_used_backward_are_told_apart() {
                 let same = split.faces[f].surface == whole.faces[0].surface;
                 assert_eq!(same, !turned);
             }
-            let past = past_parameter_line(&whole, 0, &split, &pieces, along, 0.37).unwrap();
-            let (own, done) = own_surfaces(&split, &[&whole]).unwrap();
+            let past = past_parameter_line(&split, &pieces, &line).unwrap();
+            let (own, done) = own_surfaces(&split, &pieces).unwrap();
             assert_eq!(done.made, pieces);
             // the whole net's corners along the line's far side, and along its near side
             let far = [net.points[last], net.points[[12, 3][axis]]];
@@ -2839,7 +2953,7 @@ fn both_pieces_of_a_panel_cubic_both_ways_end_on_the_line() {
             });
             assert_eq!(held.count(), 1, "{edges:?}");
         }
-        let (own, done) = own_surfaces(&split, &[&whole]).unwrap();
+        let (own, done) = own_surfaces(&split, &pieces).unwrap();
         assert_eq!((done.made, done.left), (pieces.clone(), vec![]));
         for &f in &pieces {
             let net = face_net(&own, f).unwrap();

@@ -379,89 +379,28 @@ fn what_is_no_spline_or_does_not_fit() {
     assert_eq!(owned(&wall(), &wild), None);
 }
 
-/// A loop's pcurves, each with its direction.
-type Outline = Vec<(Curve2, bool)>;
-
-fn all_uses<'a>(loops: &[&'a Outline]) -> Vec<Vec<LoopUse<'a>>> {
-    loops.iter().map(|l| uses(l)).collect()
-}
-
-/// A face is the one it was from another start, with a vertex more on an edge, and with its edges
-/// on other knots; and it is another one after every cut: across (it reaches less far), a corner
-/// cut off (it reaches as far), corner to corner, or its hole filled, moved or cut into.
+/// The bound on what a side moved by holds the rounding of computing it. A flat patch 1 mm high over
+/// v in [0, 3] moves by 1/3 mm per unit of v, which rounds down; a side that strays by 2⁻⁴⁰ is put
+/// in the middle, 2⁻⁴¹ from both, so it moves by 2⁻⁴¹ / 3 exactly, and the bound is not less.
 #[test]
-fn a_cut_face_is_not_the_face_it_was() {
-    let whole = box_loop([[0.0, 1.0], [0.0, 20.0]]);
-    let hole = |x: f64| outline(&[[x, 5.0], [x + 0.2, 5.0], [x + 0.1, 8.0]]);
-    let same = |a: &[&Outline], b: &[&Outline]| {
-        the_same_loops(&wall(), &all_uses(a), &all_uses(b)).unwrap()
-    };
-    let mut turned = whole.clone();
-    turned.rotate_left(1);
-    assert!(same(&[&whole], &[&turned]));
-    let more = outline(&[[0.0, 0.0], [0.3, 0.0], [1.0, 0.0], [1.0, 20.0], [0.0, 20.0]]);
-    assert!(same(&[&more], &[&whole]));
-    assert!(same(&[&whole, &hole(0.4)], &[&hole(0.4), &turned]));
-
-    let across = box_loop([[0.0, 1.0], [0.0, 15.0]]);
-    let corner = outline(&[[0.0, 0.0], [1.0, 0.0], [1.0, 8.0], [0.5, 20.0], [0.0, 20.0]]);
-    let half = outline(&[[0.0, 0.0], [1.0, 0.0], [1.0, 20.0]]);
-    for cut in [&across, &corner, &half, &Vec::new()] {
-        assert!(!same(&[cut], &[&whole]));
-        assert!(!same(&[cut, &hole(0.4)], &[&whole, &hole(0.4)]));
-    }
-    assert!(!same(&[&whole], &[&whole, &hole(0.4)]));
-    assert!(!same(&[&whole, &hole(0.4)], &[&whole, &hole(0.5)]));
-}
-
-/// A surface with u and v exchanged has the same points at (v, u), a pcurve on it the same points at
-/// the same parameters, and exchanged twice each is itself, a rational one with its weights.
-#[test]
-fn an_exchanged_surface_has_the_same_points() {
-    for (surface, [u1, v1]) in [(wall(), [1.0, 20.0]), (quarter(), [1.0, 10.0])] {
-        let turned = exchanged(&surface).unwrap();
-        assert_ne!(turned, surface);
-        assert_eq!(exchanged(&turned).as_ref(), Some(&surface));
-        let slanted = line(&[[0.2 * u1, 0.1 * v1], [0.7 * u1, 0.9 * v1]]);
-        let on_turned = exchanged_pcurve(&slanted);
-        assert_eq!(exchanged_pcurve(&on_turned), slanted);
-        let (was, is) = (
-            SurfaceEval::new(&surface).unwrap(),
-            SurfaceEval::new(&turned).unwrap(),
-        );
-        let (a, b) = (slanted.evaluator().unwrap(), on_turned.evaluator().unwrap());
-        for t in [0.0, 0.3, 0.8, 1.0] {
-            let p = was.point(a.eval(t).unwrap()).unwrap();
-            let q = is.point(b.eval(t).unwrap()).unwrap();
-            near([p.x, p.y, p.z], [q.x, q.y, q.z]);
-        }
-    }
-    let ragged = Surface::Spline {
+fn the_bound_on_a_moved_side_includes_its_rounding() {
+    let flat = Surface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
-        v_knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![vec![[0.0; 3]; 2], vec![[0.0; 3]; 3]],
+        v_knots: vec![0.0, 0.0, 3.0, 3.0],
+        points: vec![
+            vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+        ],
     };
-    assert_eq!(exchanged(&ragged), None);
-}
-
-/// A slanted edge with a vertex put on it is still the same edge, on the part's own knots; one bent
-/// a little is not.
-#[test]
-fn a_part_of_a_slanted_edge_lies_on_it() {
-    let spline = |knots: [f64; 2], points: &[[f64; 2]]| {
-        let [a, b] = knots;
-        let pcurve = Curve2::Spline {
-            knots: vec![a, a, a, b, b, b],
-            points: points.to_vec(),
-        };
-        vec![(pcurve, true)]
-    };
-    // u = t, v = 15 + 4 t (1 - t): its half to t = 1/2 has the controls (0, 15), (1/4, 16), (1/2, 16)
-    let whole = spline([0.0, 1.0], &[[0.0, 15.0], [0.5, 17.0], [1.0, 15.0]]);
-    let half = spline([0.0, 0.5], &[[0.0, 15.0], [0.25, 16.0], [0.5, 16.0]]);
-    let bent = spline([0.0, 0.5], &[[0.0, 15.0], [0.25, 16.01], [0.5, 16.0]]);
-    let on = |a: &[(Curve2, bool)]| lies_on(&uses(a)[0], &uses(&whole)[0], [1e-7, 1e-6]);
-    assert!(on(&whole) && on(&half) && !on(&bent));
+    let mut of = box_loop([[0.0, 1.0], [0.0, 1.5]]);
+    let strayed = 1.5 + 2.0_f64.powi(-40);
+    of[2] = (line(&[[1.0, 1.5], [0.5, strayed], [0.0, 1.5]]), true);
+    let made = owned(&flat, &of).unwrap();
+    let moved = 2.0_f64.powi(-41);
+    assert_eq!(made.domain, [[0.0, 1.0], [0.0, 1.5 + moved]]);
+    // 3 × the bound less the true 2⁻⁴¹, rounded once
+    assert!(made.moved.mul_add(3.0, -moved) >= 0.0, "{}", made.moved);
+    assert!(made.moved < moved / 3.0 * (1.0 + 1e-14));
 }
 
 /// The line that holds u = 1/2 of the wall is the ruling over the middle of its cubic, by de
@@ -519,10 +458,70 @@ fn a_parameter_line_stays_inside_its_face() {
         parameter_line(&plane, &uses(&part), Held::U, 0.5).unwrap(),
         Err(NoLine::NotSpline)
     );
-    let low = box_loop([[0.0, 1.0], [0.0, 5.0]]);
-    let high = box_loop([[0.0, 1.0], [5.0, 15.0]]);
-    assert_eq!(past_line(&uses(&low), Held::V, 5.0), Some(false));
-    assert_eq!(past_line(&uses(&high), Held::V, 5.0), Some(true));
+}
+
+/// A piece is on the side of the line its own edge along it says, whichever parameter the line
+/// holds and whichever way the edge runs. A piece bounded by the cubic of control points (0.1, 1),
+/// (0.95, 2/3), (0.1, 1/3), (0.1, 0) and the line u = 0.1 bulges to u = 0.1 + 0.85 · 4/9 =
+/// 0.4778 at most (3 t (1 − t)², t = 1/3); its control points reach 0.95, whose middle with 0.1
+/// is past the line u = 1/2. No edge of it is on that line, so it is on neither side of it, and it
+/// is past the line u = 0.1, its own.
+#[test]
+fn a_piece_is_on_the_side_its_edge_on_the_line_says() {
+    let pieces = [
+        (box_loop([[0.0, 1.0], [0.0, 5.0]]), Some(false)),
+        (box_loop([[0.0, 1.0], [5.0, 15.0]]), Some(true)),
+        (box_loop([[0.0, 1.0], [6.0, 15.0]]), None),
+    ];
+    let across = [[0.0, 5.0], [1.0, 5.0]];
+    let exchanged = across.map(|[u, v]| [v, u]);
+    for (piece, side) in &pieces {
+        assert_eq!(past_line(&uses(piece), across), *side);
+        assert_eq!(past_line(&uses(piece), [across[1], across[0]]), *side);
+        // every edge given from its other end
+        let back: Vec<(Curve2, bool)> = piece
+            .iter()
+            .map(|(pcurve, forward)| {
+                let Curve2::Spline { knots, points } = pcurve else {
+                    panic!("a spline");
+                };
+                let points = points.iter().rev().copied().collect();
+                let knots = knots.clone();
+                (Curve2::Spline { knots, points }, !forward)
+            })
+            .collect();
+        assert_eq!(past_line(&uses(&back), across), *side);
+        // u and v exchanged: a loop runs the other way round then
+        let turned: Vec<(Curve2, bool)> = piece
+            .iter()
+            .rev()
+            .map(|(pcurve, forward)| {
+                let Curve2::Spline { knots, points } = pcurve else {
+                    panic!("a spline");
+                };
+                let points = points.iter().map(|&[u, v]| [v, u]).collect();
+                let knots = knots.clone();
+                (Curve2::Spline { knots, points }, !forward)
+            })
+            .collect();
+        assert_eq!(past_line(&uses(&turned), exchanged), *side);
+    }
+    assert_eq!(
+        past_line(&uses(&pieces[0].0), [[0.0, 5.0], [1.0, 6.0]]),
+        None
+    );
+
+    let bulge = Curve2::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: vec![[0.1, 1.0], [0.95, 2.0 / 3.0], [0.1, 1.0 / 3.0], [0.1, 0.0]],
+    };
+    // up the bulge, counter-clockwise, and back down u = 0.1
+    let piece = [(bulge, false), (line(&[[0.1, 1.0], [0.1, 0.0]]), true)];
+    assert_eq!(past_line(&uses(&piece), [[0.5, 0.0], [0.5, 1.0]]), None);
+    assert_eq!(
+        past_line(&uses(&piece), [[0.1, 0.0], [0.1, 1.0]]),
+        Some(true)
+    );
 }
 
 /// The rational quarter turn's line at its middle: the arc's weights are the net's, so its points

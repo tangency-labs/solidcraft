@@ -10,7 +10,8 @@
 //! hull): every use holds one parameter within `SIDE_BAND`, the held values are one low and one
 //! high value each way, the uses go once round the box, and putting them exactly on its sides moves
 //! no point of the surface under them by more than `SIDE_GAP` or half their edge's tolerance. A
-//! loop without that proof keeps its trim.
+//! loop without that proof keeps its trim. How far each edge then lies from the new surface is the
+//! caller's to prove: an edge may have been off the old one already.
 //!
 //! [`parameter_line`] is the same cut's other half: the line a face is split along to make two such
 //! faces, as the row of the net it is.
@@ -18,6 +19,7 @@ use super::pcurve::{segment_guide, Error, SIDE_BAND, SIDE_GAP};
 use super::vec::VecExt;
 use super::{Curve2, Surface};
 use crate::math::Vec3;
+use crate::nurbs::math::gamma;
 
 /// How close to a knot of the surface a side is taken to be on it, as a share of 1 + the
 /// surface's range: a cut there would leave a span of rounding only.
@@ -43,7 +45,8 @@ pub struct OwnSurface {
     pub domain: [[f64; 2]; 2],
     /// The loop's pcurves, in its order, each exactly on its side of the box.
     pub pcurves: Vec<Curve2>,
-    /// The most the surface under a pcurve moved when it was put on its side (mm), a bound.
+    /// The most the surface under a pcurve moved when it was put on its side (mm), a bound that
+    /// includes the rounding of computing it.
     pub moved: f64,
 }
 
@@ -172,9 +175,14 @@ impl<'a> Grid<'a> {
     /// `p (w₁ (P₁ − S) − w₀ (P₀ − S)) / (k₁ − k₀)` combined the same way and divided by the
     /// weight, and no net point is farther from the surface than the net is across. Infinite
     /// where a knot repeats past the degree (the surface may break there).
+    ///
+    /// Rounded up: a net point's quotients `x / w` are each off by at most γ₁ of the largest
+    /// coordinate, so the net is at most `2 √3 γ₁` of it farther across than computed; what is left
+    /// is a chain of fewer than 16 operations on values of one sign, or on one difference of two
+    /// given numbers.
     fn speed(&self, axis: usize) -> f64 {
         let place = |&[x, y, z, w]: &[f64; 4]| Vec3::new(x / w, y / w, z / w);
-        let (mut across, mut least) = (0.0_f64, f64::INFINITY);
+        let (mut across, mut least, mut largest) = (0.0_f64, f64::INFINITY, 0.0_f64);
         if self.rational {
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
@@ -184,9 +192,11 @@ impl<'a> Grid<'a> {
                 for ((lo, hi), x) in lo.iter_mut().zip(&mut hi).zip([p.x, p.y, p.z]) {
                     *lo = lo.min(x);
                     *hi = hi.max(x);
+                    largest = largest.max(x.abs());
                 }
             }
-            across = Vec3::new(lo[0], lo[1], lo[2]).dist(Vec3::new(hi[0], hi[1], hi[2]));
+            across = Vec3::new(lo[0], lo[1], lo[2]).dist(Vec3::new(hi[0], hi[1], hi[2]))
+                + 4.0 * gamma(2) * largest;
         }
         let (p, knots) = (at(self.degree, axis), at(self.knots, axis));
         let order = p as f64;
@@ -212,7 +222,7 @@ impl<'a> Grid<'a> {
                 }
             }
         }
-        most
+        most * (1.0 + gamma(16))
     }
 
     /// Whether the net's boundary line on `side` is one point within `gap` (mm).
@@ -470,7 +480,8 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
         let shift: f64 = off
             .into_iter()
             .filter(|&(by, _)| by > 0.0)
-            .map(|(by, speed)| by * speed)
+            // (a difference, a product and a sum; the least normal number for one that underflows)
+            .map(|(by, speed)| by * speed * (1.0 + gamma(8)) + f64::MIN_POSITIVE)
             .sum();
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
         if !(shift <= allowed) {
@@ -519,159 +530,6 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
         pcurves,
         moved,
     }))
-}
-
-/// `surface` with u and v exchanged: the same points, each at `(v, u)`, the net transposed value
-/// for value. A sheet's face that its shell uses backward comes back from the kernel turned over
-/// so (`SmFace::SwapUV`). `None` for one that is no spline, or whose rows are not of one length.
-#[must_use]
-pub fn exchanged(surface: &Surface) -> Option<Surface> {
-    match surface {
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => Some(Surface::Spline {
-            u_knots: v_knots.clone(),
-            v_knots: u_knots.clone(),
-            points: transposed(points)?,
-        }),
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => Some(Surface::RationalSpline {
-            u_knots: v_knots.clone(),
-            v_knots: u_knots.clone(),
-            homogeneous: transposed(homogeneous)?,
-        }),
-        _ => None,
-    }
-}
-
-/// `pcurve` on the surface [`exchanged`] makes: the same points of it, at the same parameters.
-#[must_use]
-pub fn exchanged_pcurve(pcurve: &Curve2) -> Curve2 {
-    match pcurve {
-        Curve2::Spline { knots, points } => Curve2::Spline {
-            knots: knots.clone(),
-            points: points.iter().map(|&[u, v]| [v, u]).collect(),
-        },
-        Curve2::RationalSpline { knots, homogeneous } => Curve2::RationalSpline {
-            knots: knots.clone(),
-            homogeneous: homogeneous.iter().map(|&[u, v, w]| [v, u, w]).collect(),
-        },
-    }
-}
-
-fn transposed<T: Copy>(rows: &[Vec<T>]) -> Option<Vec<Vec<T>>> {
-    let count = rows.first()?.len();
-    if rows.iter().any(|row| row.len() != count) {
-        return None;
-    }
-    (0..count)
-        .map(|j| rows.iter().map(|row| row.get(j).copied()).collect())
-        .collect()
-}
-
-/// Whether a face with the loops `now` on `surface` is the face with the loops `then` on it, not
-/// cut since: as many loops, each lying on one of the others, within `SIDE_BAND`.
-///
-/// A face's loop is a simple closed curve of the parameters, and one that lies on another is the
-/// whole of it: so the two sets are the same, whatever edge each starts at, and where a vertex was
-/// put on an edge since. A cut's own edge lies on none of the face's old ones, however far the
-/// face still reaches. A use lies on an old one by [`lies_on`]; one whose curve does not show it
-/// (a rational one that is not the same) makes the answer `false`.
-///
-/// # Errors
-/// [`Error::Invalid`] for a surface whose knots and net do not fit.
-pub fn the_same_loops(
-    surface: &Surface,
-    now: &[Vec<LoopUse<'_>>],
-    then: &[Vec<LoopUse<'_>>],
-) -> Result<bool, Error> {
-    let Some(grid) = Grid::of(surface)? else {
-        return Ok(false);
-    };
-    let (Some(u), Some(v)) = (grid.range(0), grid.range(1)) else {
-        return Ok(false);
-    };
-    let band = [u, v].map(|(lo, hi)| SIDE_BAND * (1.0 + (hi - lo)));
-    Ok(now.len() == then.len()
-        && now.iter().all(|now| {
-            !now.is_empty()
-                && then
-                    .iter()
-                    .any(|then| now.iter().all(|a| then.iter().any(|b| lies_on(a, b, band))))
-        }))
-}
-
-/// Whether the curve of `now` lies on the curve of `then`, within `band`. It does where the two are
-/// one curve, or a part of it on the same knots: the part's control points, by knot insertion,
-/// within the band of `now`'s (the difference of the two is a convex combination of theirs). Two
-/// that hold the same parameter are on one line of the parameters, whatever their knots, and there
-/// the one lies on the other where it reaches no further.
-fn lies_on(now: &LoopUse<'_>, then: &LoopUse<'_>, band: [f64; 2]) -> bool {
-    if now.pcurve == then.pcurve {
-        return true;
-    }
-    if let (Some(a), Some(b)) = (Run::of(now), Run::of(then)) {
-        if let (Some(axis), Some(other)) = (a.held(band), b.held(band)) {
-            let along = 1 - axis;
-            let (near, slack) = (at(band, axis), at(band, along));
-            return axis == other
-                && (at(a.lo, axis) - at(b.lo, axis)).abs() <= near
-                && (at(a.hi, axis) - at(b.hi, axis)).abs() <= near
-                && at(a.lo, along) >= at(b.lo, along) - slack
-                && at(a.hi, along) <= at(b.hi, along) + slack;
-        }
-    }
-    part_of(now.pcurve, then.pcurve, band)
-}
-
-/// Whether `now` is `then` over a part of its own knots' range, each control point within `band`.
-fn part_of(now: &Curve2, then: &Curve2, band: [f64; 2]) -> bool {
-    let (
-        Curve2::Spline { knots, points },
-        Curve2::Spline {
-            knots: whole,
-            points: net,
-        },
-    ) = (now, then)
-    else {
-        return false;
-    };
-    let degree = |knots: &[f64], count: usize| knots.len().checked_sub(count + 1);
-    let Some(p) = degree(knots, points.len()).filter(|&p| p > 0) else {
-        return false;
-    };
-    if degree(whole, net.len()) != Some(p) {
-        return false;
-    }
-    let (Some(&a), Some(&b)) = (knots.get(p), knots.get(points.len())) else {
-        return false;
-    };
-    let (Some(&lo), Some(&hi)) = (whole.get(p), whole.get(net.len())) else {
-        return false;
-    };
-    let near = ON_KNOT * (hi - lo);
-    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
-    if !(a >= lo - near && b <= hi + near && b - a > near) {
-        return false;
-    }
-    let net: Vec<[f64; 4]> = net.iter().map(|&[u, v]| [u, v, 0.0, 1.0]).collect();
-    // a range the kernel does not cut there is not shown to be the same
-    let Ok((cut, part)) = segment_guide(p, whole, &net, a.max(lo), b.min(hi)) else {
-        return false;
-    };
-    let [du, dv] = band;
-    cut.len() == knots.len()
-        && part.len() == points.len()
-        && cut.iter().zip(knots).all(|(x, y)| (x - y).abs() <= near)
-        && part
-            .iter()
-            .zip(points)
-            .all(|(a, b)| (a[0] - b[0]).abs() <= du && (a[1] - b[1]).abs() <= dv)
 }
 
 /// How far a loop reaches in its surface's parameters, `[[u0, u1], [v0, v1]]`, by its pcurves'
@@ -813,13 +671,37 @@ pub fn parameter_line(
     }))
 }
 
-/// Whether a piece of a face cut along the line that holds `held` at `value`, its loops'
-/// uses `uses`, lies past the line (its parameter there the larger); `None` where its pcurves do not
-/// give its reach.
+/// Whether a piece of a face cut along a parameter line lies past the line, at the larger values of
+/// the parameter it holds. `line` is the line's two ends in the piece's surface's parameters, and
+/// `uses` the uses of the piece's loops.
+///
+/// The side is that of the cut's own edges. A loop runs with its face on its left in the surface's
+/// parameters ([`super::agreement`]: the outer loop counter-clockwise, a hole clockwise), so a use
+/// up a line of constant u has the face at smaller u, one up a line of constant v at larger v, and
+/// one the other way on the other side. How far the piece's other edges reach is not asked: the
+/// control points of a curve reach farther than it does. `None` for a `line` that holds neither
+/// parameter, or where no use runs along it, or two that do say different sides.
 #[must_use]
-pub fn past_line(uses: &[LoopUse<'_>], held: Held, value: f64) -> Option<bool> {
-    let [lo, hi] = at(reach(uses)?, held.axis());
-    Some((lo + hi) / 2.0 > value)
+pub fn past_line(uses: &[LoopUse<'_>], line: [[f64; 2]; 2]) -> Option<bool> {
+    let [[u0, v0], [u1, v1]] = line;
+    let (axis, value) = match (u0 == u1, v0 == v1) {
+        (true, false) => (0, u0),
+        (false, true) => (1, v0),
+        _ => return None,
+    };
+    // The cut holds the value itself; a part of it on other knots is rounded convex combinations.
+    let near = gamma(16) * (1.0 + value.abs());
+    let along = 1 - axis;
+    let mut sides = uses.iter().filter_map(|used| {
+        let run = Run::of(used)?;
+        let on_line = [run.lo, run.hi]
+            .iter()
+            .all(|&end| (at(end, axis) - value).abs() <= near);
+        let up = at(run.to, along) - at(run.from, along);
+        (on_line && up != 0.0).then_some((up > 0.0) == (axis == 1))
+    });
+    let first = sides.next()?;
+    sides.all(|side| side == first).then_some(first)
 }
 
 /// `pcurve` with the parameter it holds exactly that of its side of `domain`, the other kept

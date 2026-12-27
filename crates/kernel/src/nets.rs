@@ -96,21 +96,22 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
     }
 }
 
-/// `body` with each face that was cut along parameter lines of its B-spline surface on the surface
-/// over the face alone ([`ControlNets::own_surfaces`]), `None` when there is none; `before` the
-/// bodies as they were, whose faces are left as they are. The result counts in the Offset family,
-/// as the other changes of a face's net in place do.
+/// `body` with each of its faces `cut` that parameter lines of its B-spline surface bound on the
+/// surface over the face alone ([`ControlNets::own_surfaces`]), `None` when there is none; its other
+/// faces are left as they are. The result counts in the Offset family, as the other changes of a
+/// face's net in place do.
 ///
 /// # Errors
-/// [`NetEditRefused`]: a net the kernel cannot cut, or a result it does not take.
-pub fn own_surfaces(body: &crate::Body, before: &[&crate::Body]) -> Result<(Option<crate::Body>, OwnSurfaces), NetEditRefused> {
+/// [`NetEditRefused`]: a face the body does not have, a net the kernel cannot cut, or a result it
+/// does not take.
+pub fn own_surfaces(body: &crate::Body, cut: &[usize]) -> Result<(Option<crate::Body>, OwnSurfaces), NetEditRefused> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.own_surfaces(body, before),
+        Which::Solidcore => Solidcore.own_surfaces(body, cut),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
-            let _ = (body, before);
+            let _ = (body, cut);
             Err(NetEditRefused::Unsupported)
         }
     }

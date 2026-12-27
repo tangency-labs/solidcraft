@@ -4,19 +4,23 @@
 //! trimmed. Where the loop runs along parameter lines, the kernel cuts the net itself
 //! ([`solidcore::eval::own_surface`]: the same surface at every parameter) and the face is then
 //! the whole of its surface. Only the face's own surface, box and pcurves change: every edge with
-//! its curve, every vertex, the other faces and the topology are the record's. Ops picks the faces
-//! and puts the kernel's answer in the record.
+//! its curve, every vertex, the other faces and the topology are the record's. Ops picks the faces,
+//! has the kernel prove every moved pcurve on its edge ([`GapFace`]) and puts the answer in the
+//! record. Which faces a cut made is the caller's to say, from its history: two faces with the same
+//! numbers may be two faces all the same, and one moved and moved back may have others.
+
+use std::collections::BTreeSet;
 
 use solidcore::eval::own_surface::{
-    exchanged, exchanged_pcurve, own_surface, parameter_line as line_of, past_line, the_same_loops,
-    Held, LoopUse, NoLine,
+    own_surface, parameter_line as line_of, past_line, Held, LoopUse, NoLine,
 };
 use solidcore::eval::Curve2 as KernelCurve2;
 use solidcore_convert::{curve2, record_curve2, record_surface, surface};
 use solidcore_record::brep::{Brep, Face, Loop};
 
 use super::{solid_verdict, stays_solid, untrimmed_face, Direction, Surface};
-use crate::body::Body;
+use crate::body::{backward_sheet_faces, Body};
+use crate::curve_gap::{GapFace, STATED_GAP_FLOOR};
 use crate::sweep::Curve;
 use crate::trim::LineOnFace;
 use crate::{Error, Result};
@@ -26,8 +30,8 @@ use crate::{Error, Result};
 pub struct OwnSurfaces {
     /// The faces put on a surface of their own.
     pub made: Vec<usize>,
-    /// The trimmed spline faces left on their whole surface: a side does not follow a parameter
-    /// line, or the face has a hole.
+    /// The trimmed spline faces left on their whole surface: the face has a hole, or an edge that
+    /// is not proved to follow a parameter line within its tolerance.
     pub left: Vec<usize>,
 }
 
@@ -76,10 +80,6 @@ fn loop_uses(uses: &[Use]) -> Vec<LoopUse<'_>> {
         .collect()
 }
 
-fn all_uses(loops: &[Vec<Use>]) -> Vec<Vec<LoopUse<'_>>> {
-    loops.iter().map(|l| loop_uses(l)).collect()
-}
-
 /// Whether `face` lies on a spline surface it is not the whole of.
 fn trimmed_spline(face: &Face) -> bool {
     face.nurbs.is_none()
@@ -90,43 +90,32 @@ fn trimmed_spline(face: &Face) -> bool {
         && untrimmed_face(face).is_err()
 }
 
-/// `body` with every trimmed spline face that `before` does not have, and whose loop runs once
+/// `body` with each of its faces `cut` that is a trimmed spline face, and whose loop runs once
 /// round a box of its surface's parameters, on the surface over that box: the same points at the
 /// same parameters, a net of the face's own. Faces, edges, vertices and loops keep their places,
-/// and every edge its curve. A face `before` has, on the same surface with the same loops, was not
-/// cut since and is left as it is, as is any face on another surface. Every other trimmed spline
-/// face is in the answer, made or left.
+/// and every edge its curve and tolerance: a face with a pcurve that would lie off its edge on the
+/// new surface keeps its trim. A face of `cut` on any other surface, or the whole of its own, is
+/// left as it is; every other one is in the answer, made or left. No other face changes.
 ///
 /// # Errors
-/// [`Error::Record`] for a record the kernel refuses or a net it cannot cut; [`Error::Argument`]
-/// for a record whose loops name no edge of it.
-pub fn own_surfaces(body: &Brep, before: &[&Brep]) -> Result<(Brep, OwnSurfaces)> {
+/// [`Error::Argument`] for a face the record has not, or a record whose loops name no edge of it;
+/// [`Error::Record`] for a record the kernel refuses or a net it cannot cut; [`Error::Cancelled`]
+/// while the call's token is cancelled ([`crate::cancel`]).
+pub fn own_surfaces(body: &Brep, cut: &[usize]) -> Result<(Brep, OwnSurfaces)> {
     let mut out = body.clone();
     let mut done = OwnSurfaces::default();
-    for (n, (face, slot)) in body.faces.iter().zip(&mut out.faces).enumerate() {
+    for n in cut.iter().copied().collect::<BTreeSet<_>>() {
+        not_cancelled()?;
+        let face = body.faces.get(n).ok_or(Error::Argument)?;
         if !trimmed_spline(face) {
             continue;
         }
-        let on = surface(&face.surface).map_err(|_| Error::Argument)?;
-        let loops = loops_of(body, face)?;
-        if had(before, face, &on, loops.as_deref())? {
-            continue;
-        }
-        let own = match loops.as_deref() {
-            Some([uses]) => own_surface(&on, &loop_uses(uses)).map_err(unmade)?,
-            // a hole, or no loop of edges: no box of the surface
-            _ => None,
-        };
-        let Some(own) = own else {
+        let Some(own) = on_its_own(body, face)? else {
             done.left.push(n);
             continue;
         };
-        slot.surface = record_surface(own.surface).map_err(|_| Error::Argument)?;
-        slot.domain = own.domain;
-        if let [Loop::Edges { edges }] = slot.loops.as_mut_slice() {
-            for (used, pcurve) in edges.iter_mut().zip(own.pcurves) {
-                used.pcurve = record_curve2(pcurve);
-            }
+        if let Some(slot) = out.faces.get_mut(n) {
+            *slot = own;
         }
         done.made.push(n);
     }
@@ -134,44 +123,72 @@ pub fn own_surfaces(body: &Brep, before: &[&Brep]) -> Result<(Brep, OwnSurfaces)
         let was_solid = solid_verdict(&Body::from_record(body, true)?.0)?;
         stays_solid(was_solid, &Body::from_record(&out, true)?.0)?;
     }
+    not_cancelled()?;
     Ok((out, done))
 }
 
-/// Whether a body of `before` has `face`, whose loops for the kernel are `loops`: a face on the same
-/// surface with the same loops ([`the_same_loops`]; the record's own where one is no run of edges).
-/// A sheet's face that its body uses backward comes back from any operation turned over, its
-/// surface's u and v exchanged ([`crate::Body::turn_over_listed`]): that face is the same one too.
-fn had(
-    before: &[&Brep],
-    face: &Face,
-    on: &solidcore::eval::Surface,
-    loops: Option<&[Vec<Use>]>,
-) -> Result<bool> {
-    let turned = exchanged(on).and_then(|s| record_surface(s).ok());
-    for body in before {
-        for old in &body.faces {
-            let as_it_was = old.surface == face.surface;
-            if !as_it_was && turned.as_ref() != Some(&old.surface) {
+/// Asks for a cancel where the kernel's part in a call may be too short to.
+///
+/// # Errors
+/// [`Error::Cancelled`] while the call's token is cancelled.
+fn not_cancelled() -> Result<()> {
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+/// `face` of `body` on the surface over its own box; `None` where its loop is no such box (it has a
+/// hole, or no loop of edges), or a pcurve put on its side is not proved to stay on its edge.
+///
+/// # Errors
+/// Those of [`own_surfaces`].
+fn on_its_own(body: &Brep, face: &Face) -> Result<Option<Face>> {
+    let loops = loops_of(body, face)?;
+    let Some([uses]) = loops.as_deref() else {
+        return Ok(None);
+    };
+    let on = surface(&face.surface).map_err(|_| Error::Argument)?;
+    let Some(own) = own_surface(&on, &loop_uses(uses)).map_err(unmade)? else {
+        return Ok(None);
+    };
+    let mut made = face.clone();
+    made.surface = record_surface(own.surface).map_err(|_| Error::Argument)?;
+    made.domain = own.domain;
+    // The kernel bounds how far the move takes a pcurve's image, and not how far that was from its
+    // edge: the two add up, and the edge's tolerance holds their sum or the face stays a trim.
+    let mut on_new = None;
+    if let [Loop::Edges { edges }] = made.loops.as_mut_slice() {
+        for (used, pcurve) in edges.iter_mut().zip(own.pcurves) {
+            let pcurve = record_curve2(pcurve);
+            if pcurve == used.pcurve {
                 continue;
             }
-            let same = match (loops, loops_of(body, old)?) {
-                (Some(now), Some(mut then)) => {
-                    if !as_it_was {
-                        for (pcurve, ..) in then.iter_mut().flatten() {
-                            *pcurve = exchanged_pcurve(pcurve);
-                        }
-                    }
-                    the_same_loops(on, &all_uses(now), &all_uses(&then)).map_err(unmade)?
-                }
-                (None, None) => as_it_was && old.loops == face.loops,
-                _ => false,
-            };
-            if same {
-                return Ok(true);
+            let edge = usize::try_from(used.edge)
+                .ok()
+                .and_then(|e| body.edges.get(e))
+                .ok_or(Error::Argument)?;
+            if on_new.is_none() {
+                on_new = GapFace::new(&made.surface, made.domain)?;
             }
+            let Some(on_new) = &on_new else {
+                return Ok(None);
+            };
+            let gap = on_new.same_parameter_gap(
+                edge.parameters(),
+                edge.interval,
+                &pcurve,
+                STATED_GAP_FLOOR * edge.tolerance,
+                [edge.tolerance; 2],
+            )?;
+            let on_its_edge = gap.is_some_and(|gap| gap <= edge.tolerance);
+            if !on_its_edge {
+                return Ok(None);
+            }
+            used.pcurve = pcurve;
         }
     }
-    Ok(false)
+    Ok(Some(made))
 }
 
 /// Why [`parameter_line`] has no line for a face.
@@ -207,17 +224,22 @@ fn uses_of(body: &Brep, face: &Face) -> Result<Vec<Use>> {
 
 /// The line on face `face` of `body` where its parameter `along` is `value`: a row of the
 /// surface's own net ([`solidcore::eval::own_surface::parameter_line`]), as far as the face
-/// reaches, for [`crate::trim::split_face_along_line`] to split the face along.
+/// reaches, for [`crate::trim::split_face_along_line`] to split the face along. A sheet's face that
+/// `body` uses backward is held turned over by the body made from it, u and v exchanged
+/// ([`backward_sheet_faces`]), and the line's `uv` is given on that surface.
 ///
 /// # Errors
 /// [`Error::Argument`] for a face the body has not, loops that name no edge of it or both ways at
-/// once; [`Error::Record`] for a net the kernel cannot read or cut.
+/// once; [`Error::Record`] for a net the kernel cannot read or cut; [`Error::Cancelled`] while the
+/// call's token is cancelled.
 pub fn parameter_line(
     body: &Brep,
     face: usize,
     along: Direction,
     value: f64,
 ) -> Result<std::result::Result<LineOnFace, LineRefusal>> {
+    not_cancelled()?;
+    let turned = u32::try_from(face).is_ok_and(|f| backward_sheet_faces(body).contains(&f));
     let face = body.faces.get(face).ok_or(Error::Argument)?;
     if face.nurbs.is_some() {
         return Ok(Err(LineRefusal::NotSpline));
@@ -233,7 +255,11 @@ pub fn parameter_line(
                     points: line.points,
                     knots: line.knots,
                 },
-                uv: line.uv,
+                uv: if turned {
+                    line.uv.map(|[u, v]| [v, u])
+                } else {
+                    line.uv
+                },
             }),
             Err(NoLine::NotSpline) => Err(LineRefusal::NotSpline),
             Err(NoLine::Outside(ends)) => Err(LineRefusal::Outside(ends)),
@@ -241,43 +267,23 @@ pub fn parameter_line(
     )
 }
 
-/// Which of the faces `pieces` of `split`, the pieces of face `face` of `whole` split along
-/// [`parameter_line`], lie past the line (the larger parameter), by place. The parameter is the one
-/// `whole`'s surface has: a sheet's face used backward comes back turned over, its pieces' surface
-/// with u and v exchanged, and is read so. `None` where a piece's loops do not tell, or its surface
-/// is the face's neither way.
+/// Which of the faces `pieces` of `split`, the pieces a face was split into along `line`
+/// ([`parameter_line`], [`crate::trim::split_face_along_line`]), lie past the line, at the larger
+/// values of the parameter it holds, by place: each by the side of its edges on the line
+/// ([`past_line`]). `None` where they do not tell.
 ///
 /// # Errors
-/// [`Error::Argument`] for a face the bodies have not, loops that name no edge of them or both ways
-/// at once.
+/// [`Error::Argument`] for a face the body has not, or loops that name no edge of it.
 pub fn past_parameter_line(
-    whole: &Brep,
-    face: usize,
     split: &Brep,
     pieces: &[usize],
-    along: Direction,
-    value: f64,
+    line: &LineOnFace,
 ) -> Result<Vec<Option<bool>>> {
-    let held = held(along)?;
-    let was = &whole.faces.get(face).ok_or(Error::Argument)?.surface;
-    let turned =
-        exchanged(&surface(was).map_err(|_| Error::Argument)?).and_then(|s| record_surface(s).ok());
     pieces
         .iter()
         .map(|&f| {
             let piece = split.faces.get(f).ok_or(Error::Argument)?;
-            let held = if piece.surface == *was {
-                held
-            } else if turned.as_ref() == Some(&piece.surface) {
-                match held {
-                    Held::U => Held::V,
-                    Held::V => Held::U,
-                }
-            } else {
-                return Ok(None);
-            };
-            let uses = uses_of(split, piece)?;
-            Ok(past_line(&loop_uses(&uses), held, value))
+            Ok(past_line(&loop_uses(&uses_of(split, piece)?), line.uv))
         })
         .collect()
 }

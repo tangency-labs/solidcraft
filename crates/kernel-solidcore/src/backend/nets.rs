@@ -239,12 +239,11 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
 /// solidcore makes taken back as a body, its history the identity with those faces modified. The
 /// faces keep their places, so what the body says of itself by face, and the lines it was split
 /// along, stay; a face on a new surface no longer has the source its old one was made from.
-fn own_surfaces(body: &Body, before: &[&Body]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+fn own_surfaces(body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
     if body.is_mesh() {
         return Ok((None, OwnSurfaces::default()));
     }
-    let records: Vec<_> = before.iter().filter(|b| !b.is_mesh()).map(|b| b.record()).collect();
-    let made = crate::guard("own surfaces", || Ok(crate::watch::under_stop(|| ops_own_surfaces(body.record(), &records)))).map_err(|e| match e {
+    let made = crate::guard("own surfaces", || Ok(crate::watch::under_stop(|| ops_own_surfaces(body.record(), cut)))).map_err(|e| match e {
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     })?;
@@ -293,7 +292,7 @@ fn split_at_parameter(body: &Body, face: usize, along: NetDirection, value: f64)
     let made = crate::guard(NAME, || crate::splitface::split_face_along(NAME, body, face, &line, LINE_TOLERANCE)).map_err(failed)?;
     let Some((split, from)) = made else { return Err(ParameterSplitRefused::NoCut) };
     let pieces: Vec<usize> = from.iter().enumerate().filter(|(_, f)| **f == face).map(|(i, _)| i).collect();
-    let sides = past_parameter_line(body.record(), face, split.record(), &pieces, along, value).map_err(ops_failed)?;
+    let sides = past_parameter_line(split.record(), &pieces, &line).map_err(ops_failed)?;
     let mut past = vec![None; from.len()];
     for (piece, side) in pieces.into_iter().zip(sides) {
         if let Some(slot) = past.get_mut(piece) {
@@ -510,8 +509,8 @@ impl ControlNets for Solidcore {
         split_at_parameter(body, face, along, value)
     }
 
-    fn own_surfaces(&self, body: &Body, before: &[&Body]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
-        own_surfaces(body, before)
+    fn own_surfaces(&self, body: &Body, cut: &[usize]) -> Result<(Option<Body>, OwnSurfaces), NetEditRefused> {
+        own_surfaces(body, cut)
     }
 
     fn soft_points(

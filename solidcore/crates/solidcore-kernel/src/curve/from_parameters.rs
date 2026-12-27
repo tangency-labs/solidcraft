@@ -47,6 +47,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::drop_empty_basis;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_near;
 #[cfg(test)]
 use crate::surface::implicit::curve_on_quadrics;
 use crate::surface::implicit::{conic_turn, curve_on_quadrics_with_constants, QuadricEquation};
@@ -350,17 +351,15 @@ pub fn uv_trim_on_edge(
     Ok(Curve::from(spline(&mapped, &rows, 2, rational, OP_TRIM)?))
 }
 
-/// The pcurve of `line` on `surface`: the straight run of the record surface's parameters from
-/// `ends[0]` to `ends[1]`, over `line`'s own interval and in even step with it, as a parameter line
-/// of the surface runs. Its points hold the ends' values exactly. A sheet's face that is turned over
-/// holds its surface with u and v exchanged; the pcurve then has them exchanged too. Which it is,
-/// is read off the surface: the ends and three points between lie on `line` within `within` one way
-/// round only, as a surface that does not fold onto itself has each point at one place. `None`
-/// where they lie on it neither way: `line` is not that run of `surface`.
+/// The pcurve of `line` on `surface`: the straight run of the surface's parameters from `ends[0]` to
+/// `ends[1]`, over `line`'s own interval and in even step with it, as a parameter line of the
+/// surface runs. Its points hold the ends' values exactly. `None` unless the whole of `line` is
+/// proved to lie within `within` of the surface there, each point at its own parameter
+/// ([`trim_same_parameter_gap_bound_near`]), or where an end is off the surface's box.
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a line of no length; those of the evaluations.
+/// `InvalidInput` for a line of no length; the kernel's unported and cancelled statuses.
 pub fn uv_line_on(
     k: &Kernel,
     surface: &Surface,
@@ -368,36 +367,24 @@ pub fn uv_line_on(
     ends: [[f64; 2]; 2],
     within: f64,
 ) -> Result<Option<Curve>> {
-    let interval = line.natural_interval();
-    let (lo, hi) = (interval.min(), interval.max());
     let domain = surface.natural_uv_domain_if_built();
-    let runs = |[a, b]: [[f64; 2]; 2]| -> Result<bool> {
-        for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let uv = Point2::new(a[0] + share * (b[0] - a[0]), a[1] + share * (b[1] - a[1]));
-            if !domain.contains_point(uv, EFF_ZERO) {
-                return Ok(false);
-            }
-            let on = surface.evaluate_point(k, uv)?;
-            let off = on.distance(line.evaluate_point(k, lo + share * (hi - lo))?);
-            if !(off <= within) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let exchanged = ends.map(|[u, v]| [v, u]);
-    let ends = if runs(ends)? {
-        ends
-    } else if runs(exchanged)? {
-        exchanged
-    } else {
+    // the box is convex, so a straight run between two points of it stays in it
+    if !ends
+        .iter()
+        .all(|&[u, v]| domain.contains_point(Point2::new(u, v), EFF_ZERO))
+    {
         return Ok(None);
-    };
+    }
+    let interval = line.natural_interval();
     let straight = Record2::Spline {
         knots: vec![0.0, 0.0, 1.0, 1.0],
         points: ends.to_vec(),
     };
-    uv_trim(&straight, &interval, [1.0, 1.0]).map(Some)
+    let uv = uv_trim(&straight, &interval, [1.0, 1.0])?;
+    let range = [interval.min(), interval.max()];
+    let near = 0.01 * within; // the proof need not be tighter than this
+    let gap = trim_same_parameter_gap_bound_near(k, surface, line, &uv, range, near, [within; 2])?;
+    Ok(gap.is_some_and(|gap| gap <= within).then_some(uv))
 }
 
 /// The intersection tolerance of an entity whose zone tolerance is `zone`: twice it, the

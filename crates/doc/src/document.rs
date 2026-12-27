@@ -5464,10 +5464,10 @@ pub struct EditFaceBase {
 }
 
 /// The net of the face an edit that names u and v was made on: what an [`EditFaceBase`] says of
-/// it, under the same names, and its knots. A later evaluation tells from it whether the face it
-/// finds has the same u and v, them swapped, or a net on which that can't be told
-/// (`eval_net_edit::net_runs`): the sense alone does not say, since Reverse Normal turns it and
-/// keeps u and v.
+/// it, under the same names, its knots, and which way u and v ran at the point picked. A later
+/// evaluation tells from it whether the face it finds has the same u and v, them swapped, or a net
+/// on which that can't be told (`eval_net_edit::net_runs`): neither the sense nor the net says it
+/// alone, since Reverse Normal turns the one and a Rebuild can make the other look swapped.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetMadeOn {
     pub degree: NetCounts,
@@ -5475,6 +5475,17 @@ pub struct NetMadeOn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_sense: Option<bool>,
     pub knots: NetKnots,
+    /// How the surface moves with u and with v at the point the face was picked at, in the body's
+    /// frame: a vector each. `None` where they were not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<NetDirections>,
+}
+
+/// The directions u and v of a face run in, at a point of it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetDirections {
+    pub u: Vec3,
+    pub v: Vec3,
 }
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.

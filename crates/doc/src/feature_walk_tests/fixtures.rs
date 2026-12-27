@@ -445,7 +445,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_split_at_knot",
             json!({"type": "surface_split_at_knot", "body": "B", "face": o, "direction": "u", "value": 0.5,
                 "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
-                    "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}}}),
+                    "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "runs": {"u": [1.0, 0.0, 0.0], "v": [0.0, 1.0, 0.0]}}}),
         ),
         (
             "surface_from_net",

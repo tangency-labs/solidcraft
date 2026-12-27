@@ -332,8 +332,10 @@ pub fn split_face_by_curves(
 pub struct LineOnFace {
     /// The line in space.
     pub curve: Curve,
-    /// Its ends in the parameters of the record's surface: it runs straight between them, in even
-    /// step with its own parameter.
+    /// Its ends in the parameters of the surface the body holds the face on: it runs straight
+    /// between them, in even step with its own parameter. The body made from a record that uses a
+    /// sheet's face backward holds it turned over, u and v exchanged
+    /// ([`crate::backward_sheet_faces`]).
     pub uv: [[f64; 2]; 2],
 }
 
@@ -342,8 +344,8 @@ pub struct LineOnFace {
 /// space alone gets fitted ones.
 ///
 /// # Errors
-/// Those of [`split_face_by_curves`]; [`Error::Argument`] for a line whose `uv` is not on the
-/// face's surface along its curve within `tolerance`.
+/// Those of [`split_face_by_curves`]; [`Error::Argument`] for a line that is not proved
+/// within `tolerance` of the face's surface along its `uv`, the whole of it.
 pub fn split_face_along_line(
     body: &Body,
     order: &Order,

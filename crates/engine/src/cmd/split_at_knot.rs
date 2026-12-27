@@ -32,7 +32,8 @@ pub static COMMANDS: &[CommandSpec] =
             feature_common_doc!(),
             ". Splits one B-spline face along that line, which is exact: a row of the face's own net with the knot inserted (no \
      fit). The two pieces share it as one edge and each gets a surface of its own, the same points at the same parameters, so \
-     surface.edit_face, surface.rebuild and surface.match take them. The body's shape, volume and other faces stay. Splitting \
+     surface.edit_face and surface.rebuild take one. surface.match works on a whole body, not on one piece: it refuses a solid, \
+     and of a sheet it leaves the matched face alone. The body's shape, volume and other faces stay. Splitting \
      at a crease (a knot repeated degree times) leaves a smooth net on each side. A trimmed face is split too; a piece with an \
      edge that follows no parameter line keeps the whole surface under it, with a warning. Refused: not_spline \
      (surface.edit_face's freeform or an import makes a net; a plane or cylinder has none), knot_outside (with the ends), no_cut. → the \
@@ -57,7 +58,7 @@ fn split_at_knot(s: &mut Session, p: &Value) -> Result<Value> {
             SplitAlong::V => KnotDirection::V,
         },
         value,
-        made_on: NetMadeOn::from(&net),
+        made_on: NetMadeOn::of(&mb, fi, at, &net),
     };
     let mut out = add_feature(s, p, kind)?;
     let after = s.model.state();
