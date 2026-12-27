@@ -1,0 +1,1 @@
+exchange: a written STEP file states the accuracy of its body, or a hundredth of its loosest edge or vertex tolerance where that is more, not the loosest tolerance itself (#42543)
