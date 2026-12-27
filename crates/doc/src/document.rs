@@ -1284,6 +1284,16 @@ impl EmbossFace {
     }
 }
 
+/// What a design says of a body's mass with `body.mass`; by default it weighs what its material
+/// says.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MassChoice {
+    /// It adds nothing to the mass ([`Document::massless_bodies`]).
+    pub left_out: bool,
+    /// The mass it is given (kg, [`Document::body_masses`]).
+    pub given: Option<f64>,
+}
+
 impl Document {
     /// The world frame of one exact placement, without expanding every occurrence: the frame
     /// every origin datum of the placement resolves in ([`crate::construct::resolve_datum`]).
@@ -10277,27 +10287,73 @@ impl Document {
     /// are preserved, along with any downstream copies that inherit from them. Returns the
     /// copy body names whose `appearances.bodies` entry changed.
     pub fn propagate_copy_appearances(&mut self, changed: &[(&str, Option<crate::appearance::Look>)]) -> Vec<String> {
+        self.propagate_to_copies(
+            changed,
+            |doc, body| doc.appearances.bodies.get(body).cloned(),
+            |doc, body, look| {
+                match look {
+                    Some(look) => doc.appearances.bodies.insert(body.to_string(), look),
+                    None => doc.appearances.bodies.remove(body),
+                };
+            },
+            |looks| {
+                let first = looks.first()?.as_ref()?;
+                looks.iter().all(|look| look.as_ref() == Some(first)).then(|| first.clone())
+            },
+        )
+    }
+
+    /// What `body.mass` says of `body`: left out of the mass, or given one.
+    pub fn mass_choice(&self, body: &str) -> MassChoice {
+        MassChoice { left_out: !self.adds_mass(body), given: self.body_masses.get(body).copied() }
+    }
+
+    /// Set what [`Self::mass_choice`] reads.
+    pub fn set_mass_choice(&mut self, body: &str, choice: MassChoice) {
+        if choice.left_out {
+            self.massless_bodies.insert(body.to_string());
+        } else {
+            self.massless_bodies.remove(body);
+        }
+        match choice.given {
+            Some(kg) => self.body_masses.insert(body.to_string(), kg),
+            None => self.body_masses.remove(body),
+        };
+    }
+
+    /// [`Self::propagate_copy_appearances`] for the mass (`(body_name, previous_choice)`): a copy
+    /// that still has what its seed had before follows it, one set otherwise stays. A body joined
+    /// from several seeds takes no seed's mass.
+    pub fn propagate_copy_masses(&mut self, changed: &[(&str, MassChoice)]) -> Vec<String> {
+        self.propagate_to_copies(changed, Self::mass_choice, Self::set_mass_choice, |_| MassChoice::default())
+    }
+
+    /// Passes a changed property of the bodies `changed` (with its previous value) on to their
+    /// copies, and the copies of those. `get` and `set` read and write a body's own value;
+    /// `joined` gives the value a body joined from several seeds takes from theirs.
+    fn propagate_to_copies<T: Clone + PartialEq>(
+        &mut self,
+        changed: &[(&str, T)],
+        get: impl Fn(&Self, &str) -> T,
+        set: impl Fn(&mut Self, &str, T),
+        joined: impl Fn(&[T]) -> T,
+    ) -> Vec<String> {
         enum OwnedCopySources {
             Single(String),
             Unanimous(Vec<String>),
-        }
-
-        fn unanimous_look<'a>(mut looks: impl Iterator<Item = Option<&'a crate::appearance::Look>>) -> Option<crate::appearance::Look> {
-            let first = looks.next()??;
-            looks.all(|look| look == Some(first)).then(|| first.clone())
         }
 
         if changed.is_empty() {
             return Vec::new();
         }
         let mut explicit: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(changed.len());
-        let mut initial_looks: std::collections::HashMap<String, Option<crate::appearance::Look>> = std::collections::HashMap::new();
+        let mut initial: std::collections::HashMap<String, T> = std::collections::HashMap::new();
         for (name, old) in changed {
             explicit.insert((*name).to_string());
-            initial_looks.entry((*name).to_string()).or_insert_with(|| old.clone());
+            initial.entry((*name).to_string()).or_insert_with(|| old.clone());
         }
-        initial_looks.retain(|name, old| self.appearances.bodies.get(name.as_str()) != old.as_ref());
-        if initial_looks.is_empty() {
+        initial.retain(|name, old| get(self, name) != *old);
+        if initial.is_empty() {
             return Vec::new();
         }
         let has_copy_feature = self.lineage_features().iter().any(|f| {
@@ -10369,43 +10425,34 @@ impl Document {
                 }
                 let (expected_old, desired_new) = match sources {
                     OwnedCopySources::Single(seed) => {
-                        let Some(seed_initial) = initial_looks.get(seed.as_str()) else {
+                        let Some(seed_before) = initial.get(seed.as_str()) else {
                             continue;
                         };
-                        let seed_current = self.appearances.bodies.get(seed.as_str()).cloned();
-                        if *seed_initial == seed_current {
+                        let seed_current = get(self, seed);
+                        if *seed_before == seed_current {
                             continue;
                         }
-                        (seed_initial.clone(), seed_current)
+                        (seed_before.clone(), seed_current)
                     }
                     OwnedCopySources::Unanimous(seeds) => {
-                        if !seeds.iter().any(|s| initial_looks.contains_key(s.as_str())) {
+                        if !seeds.iter().any(|s| initial.contains_key(s.as_str())) {
                             continue;
                         }
-                        let old_u =
-                            unanimous_look(seeds.iter().map(|s| {
-                                initial_looks.get(s.as_str()).map(Option::as_ref).unwrap_or_else(|| self.appearances.bodies.get(s.as_str()))
-                            }));
-                        let new_u = unanimous_look(seeds.iter().map(|s| self.appearances.bodies.get(s.as_str())));
+                        let before: Vec<T> = seeds.iter().map(|s| initial.get(s.as_str()).cloned().unwrap_or_else(|| get(self, s))).collect();
+                        let now: Vec<T> = seeds.iter().map(|s| get(self, s)).collect();
+                        let (old_u, new_u) = (joined(&before), joined(&now));
                         if old_u == new_u {
                             continue;
                         }
                         (old_u, new_u)
                     }
                 };
-                let copy_initial = initial_looks.get(copy.as_str()).cloned().unwrap_or_else(|| self.appearances.bodies.get(copy.as_str()).cloned());
-                if copy_initial != expected_old || self.appearances.bodies.get(copy.as_str()) == desired_new.as_ref() {
+                let copy_before = initial.get(copy.as_str()).cloned().unwrap_or_else(|| get(self, copy));
+                if copy_before != expected_old || get(self, copy) == desired_new {
                     continue;
                 }
-                initial_looks.entry(copy.clone()).or_insert(copy_initial);
-                match desired_new {
-                    Some(look) => {
-                        self.appearances.bodies.insert(copy.clone(), look);
-                    }
-                    None => {
-                        self.appearances.bodies.remove(copy.as_str());
-                    }
-                }
+                initial.entry(copy.clone()).or_insert(copy_before);
+                set(self, copy, desired_new);
                 if updated_set.insert(copy.clone()) {
                     updated.push(copy.clone());
                 }

@@ -7312,3 +7312,54 @@ fn update_links_follows_a_body_between_a_given_mass_and_left_out() {
     assert!((mass_g(&mut s, c) - 100.0).abs() < 1e-6, "weighs what the assembly gave it");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The copies of a linked body follow its design's mass as the body does, copies of copies too;
+/// one that was given another mass, or left out, in the assembly keeps that.
+#[test]
+fn update_links_passes_a_given_mass_on_to_the_copies() {
+    let dir = folder("given-mass-copies");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_given_a_mass(&file);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 30}));
+    let copies = made(&s, &pattern);
+    let [first, second, own, left_out] = &copies[..] else { panic!("{copies:?}") };
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": [first], "plane": "XZ"}));
+    let mirrored = made(&s, &mirror);
+    let [of_copy] = &mirrored[..] else { panic!("{mirrored:?}") };
+    let following: [&str; 4] = ["Cube", first, second, of_copy];
+    for name in following {
+        assert_eq!(s.doc.body_mass(name), Some(0.25), "{name} as made");
+    }
+    run(&mut s, "body.mass", json!({"body": own, "mass": 2.0}));
+    run(&mut s, "body.mass", json!({"body": left_out, "include": false}));
+
+    let choices = [
+        (json!({"body": "Cube", "mass": 0.5}), Some(0.5), true),
+        (json!({"body": "Cube", "mass": null}), None, true),
+        (json!({"body": "Cube", "mass": 0.75}), Some(0.75), true),
+        (json!({"body": "Cube", "include": false}), None, false),
+        (json!({"body": "Cube", "mass": 0.25}), Some(0.25), true),
+    ];
+    for (choice, mass, counted) in choices {
+        run(&mut part, "body.mass", choice.clone());
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        for name in following {
+            assert_eq!((s.doc.body_mass(name), s.doc.adds_mass(name)), (mass, counted), "{name} after {choice}");
+        }
+        assert_eq!(s.doc.body_mass(own), Some(2.0), "its own mass stays after {choice}");
+        // Once the part leaves its body out too, this copy says the same and follows from there.
+        if mass != Some(0.25) {
+            assert!(!s.doc.adds_mass(left_out), "left out stays after {choice}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The names of the bodies the feature of `reply` made.
+fn made(s: &Session, reply: &Value) -> Vec<String> {
+    let id = reply["feature"].as_u64().unwrap();
+    s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
+}

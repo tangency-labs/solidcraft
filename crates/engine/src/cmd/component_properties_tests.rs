@@ -1301,6 +1301,27 @@ fn a_body_given_a_mass_weighs_it() {
     close(&run(&mut s, "component.properties", json!({"component": component}))["total"]["mass_g"], m0);
 }
 
+/// The mirror image of a body weighs what the body is given, or nothing when it is left out.
+#[test]
+fn a_mirrored_copy_takes_the_mass_of_its_body() {
+    let mut s = Session::default();
+    let (_, _, body) = box_at(&mut s, "Link", 20.0);
+    let mut mirrored_g = |choice: Value| {
+        run(&mut s, "body.mass", choice);
+        let reply = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ"}));
+        let id = reply["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        let copy = state.bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        assert_ne!(copy, body);
+        (run(&mut s, "inspect.measure", json!({"bodies": [copy]}))["bodies"][0]["mass_g"].clone(), s.doc.adds_mass(&copy))
+    };
+    let (mass, counted) = mirrored_g(json!({"body": body, "mass": 2.93}));
+    close(&mass, 2930.0);
+    assert!(counted);
+    let (_, counted) = mirrored_g(json!({"body": body, "include": false}));
+    assert!(!counted, "left out as its body is");
+}
+
 /// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
 /// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
 /// one undo step.

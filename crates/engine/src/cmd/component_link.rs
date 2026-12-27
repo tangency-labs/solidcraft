@@ -4350,8 +4350,7 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
 /// unless `body.mass` set it in this design, and records in `next` what the source says. Whether the
 /// body changed.
 fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
-    let left_out_here = !s.doc.adds_mass(name);
-    let given_here = s.doc.body_masses.get(name).copied();
+    let solidcraft_doc::MassChoice { left_out: left_out_here, given: given_here } = s.doc.mass_choice(name);
     // An earlier version kept no record of a choice made here: a body that differs from what the
     // link last took was set by hand, whatever the source says now.
     next.mass_set_here |= left_out_here != next.massless.unwrap_or(false) || given_here != next.given_mass.and_then(|mass| mass.kg);
@@ -4360,16 +4359,7 @@ fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &m
     if next.mass_set_here || (left_out_here == source.massless && given_here == source.mass) {
         return false;
     }
-    let doc = s.doc_mut();
-    if source.massless {
-        doc.massless_bodies.insert(name.to_string());
-    } else {
-        doc.massless_bodies.remove(name);
-    }
-    match source.mass {
-        Some(kg) => doc.body_masses.insert(name.to_string(), kg),
-        None => doc.body_masses.remove(name),
-    };
+    s.doc_mut().set_mass_choice(name, solidcraft_doc::MassChoice { left_out: source.massless, given: source.mass });
     true
 }
 
@@ -4621,6 +4611,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         changed = true;
     }
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
+    let mut mass_changes: Vec<(&str, solidcraft_doc::MassChoice)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -4675,7 +4666,10 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         next.faces = Some(faces);
         changed |= face_changed;
         if take_mass {
-            changed |= inherit_mass(s, name, source, &mut next);
+            let previous = s.doc.mass_choice(name);
+            if inherit_mass(s, name, source, &mut next) {
+                mass_changes.push((name.as_str(), previous));
+            }
         }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
@@ -4691,6 +4685,10 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
             appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();
         s.doc_mut().propagate_copy_appearances(&refs);
+    }
+    if !mass_changes.is_empty() {
+        changed = true;
+        s.doc_mut().propagate_copy_masses(&mass_changes);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
