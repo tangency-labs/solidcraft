@@ -25176,6 +25176,8 @@ fn a_round_larger_than_the_tip_builds_on_a_hollow_wall() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
     all_fixes();
+    let (sz, cz) = 40.0_f64.to_radians().sin_cos();
+    let (sx, cx) = 25.0_f64.to_radians().sin_cos();
     let motions = [
         [
             [1.0, 0.0, 0.0, 0.0],
@@ -25194,6 +25196,13 @@ fn a_round_larger_than_the_tip_builds_on_a_hollow_wall() {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [31.0, -4.0, 8.0, 1.0],
+        ],
+        // 40 degrees about z, then 25 degrees about x: no entry of the turn is exact.
+        [
+            [cz, sz * cx, sz * sx, 0.0],
+            [-sz, cz * cx, cz * sx, 0.0],
+            [0.0, -sx, cx, 0.0],
+            [7.3, -2.1, 11.9, 1.0],
         ],
     ];
     for (tip_r, round_r, expected, upper) in [
