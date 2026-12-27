@@ -2631,6 +2631,62 @@ mod tests {
         assert!(rel(z[0], a[1]) < 1e-9 && rel(z[1], a[0]) < 1e-9, "{a:?} then {z:?}");
     }
 
+    /// #41906: a flat face of a scaled body reaches as far as its plane, whatever the scale. A wall
+    /// drawn so that `map` brings it to x = 5, over y 4…6 and z −0.2…0.2, halves the square 0…10 ×
+    /// 0…10 (50 and 50) and the block over it, z −5…5 (500 and 500), as the wall drawn there does.
+    /// Its plane's axes are as long as the map makes them: short, long, of two lengths, mirrored,
+    /// or no longer square to each other.
+    #[test]
+    fn a_flat_face_of_a_scaled_sheet_splits_as_far_as_its_plane() {
+        let square = square_sheet([0.0, 0.0], [10.0, 10.0], vec![]);
+        let block = box_solid(Vec3::new(0.0, 0.0, -5.0), Vec3::new(10.0, 10.0, 5.0)).unwrap();
+        // the factors along x, y and z, and how much y moves along with z
+        for (map, what) in [
+            ([1.0, 1.0, 1.0, 0.0], "drawn there"),
+            ([0.1, 0.1, 0.1, 0.0], "a tenth"),
+            ([0.01, 0.01, 0.01, 0.0], "a hundredth"),
+            ([100.0, 100.0, 100.0, 0.0], "a hundred times"),
+            ([0.1, 3.0, 0.02, 0.0], "stretched"),
+            ([-0.1, 0.1, 0.1, 0.0], "mirrored"),
+            ([0.1, 0.1, 0.1, 0.05], "sheared"),
+        ] {
+            let [x, y, z, shear] = map;
+            let line = vec![Seg2::Line { a: Vec2::new(5.0 / x, 4.0 / y), b: Vec2::new(5.0 / x, 6.0 / y) }];
+            let drawn = crate::extrude_sheet(&Plane::XY, &[line], -0.2 / z, 0.2 / z).unwrap();
+            let wall = crate::transform_matrix(&drawn, [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, shear, z, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+            let tool = SplitTool::Face { body: &wall, face: 0 };
+            let halves = split_faces(&square, &[0], &tool).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let areas: Vec<f64> = halves.faces(0.01).unwrap().iter().map(|f| f.area).collect();
+            assert!(areas.len() == 2 && areas.iter().all(|a| rel(*a, 50.0) < 1e-9), "{what}: {areas:?}");
+            let v = volumes(&split_body(&block, &tool).unwrap_or_else(|e| panic!("{what}: {e}")));
+            assert!(v.len() == 2 && v.iter().all(|v| rel(*v, 500.0) < 1e-9), "{what}: {v:?}");
+        }
+    }
+
+    /// #41906 the other way round: the curved faces of a scaled body were never short. A cylinder of
+    /// radius 3 and a cone through the same circle at z = 0, each only 0.4 high, drawn 1/`size` as
+    /// large and scaled, cut the disc 9π out of the square as those drawn there do.
+    #[test]
+    fn a_curved_face_of_a_scaled_sheet_splits_as_the_one_drawn_there() {
+        let square = square_sheet([-5.0, -5.0], [5.0, 5.0], vec![]);
+        for size in [1.0, 0.1, 0.01, 100.0] {
+            for lean in [0.0, 0.5] {
+                let at = |z: f64| Vec2::new((3.0 + lean * z) / size, z / size);
+                let side = vec![Seg2::Line { a: at(-0.2), b: at(0.2) }];
+                let upright = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+                let drawn = crate::revolve_sheet(&upright, &[side], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, 360.0).unwrap();
+                let wall =
+                    crate::transform_matrix(&drawn, [[size, 0.0, 0.0, 0.0], [0.0, size, 0.0, 0.0], [0.0, 0.0, size, 0.0], [0.0, 0.0, 0.0, 1.0]])
+                        .unwrap();
+                let cut = split_faces(&square, &[0], &SplitTool::Face { body: &wall, face: 0 }).unwrap_or_else(|e| panic!("{size} {lean}: {e}"));
+                let mut areas: Vec<f64> = (0..cut.face_count()).map(|f| cut.face_area(f).unwrap().unwrap()).collect();
+                areas.sort_by(f64::total_cmp);
+                let disc = 9.0 * std::f64::consts::PI;
+                assert!(areas.len() == 2 && rel(areas[0], disc) < 1e-6 && rel(areas[1], 100.0 - disc) < 1e-6, "{size} {lean}: {areas:?}");
+            }
+        }
+    }
+
     /// #20389: a bar run along the travel up to a quarter of a cylinder (axis z through (30, 20),
     /// radius 10, the quarter toward +x +y) is cut where it crosses the cylinder the way it does at
     /// the pick, not where it first meets the cylinder extended. The bar covers y 22…28 and z 0…4,

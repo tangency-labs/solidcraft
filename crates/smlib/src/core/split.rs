@@ -25,9 +25,10 @@ fn in_axis_lengths(range: [f64; 2], [x, y, z]: [f64; 3]) -> [f64; 2] {
 /// `spec` as solidcore-ops' split tool: the record surface its numbers describe and the box of
 /// its parameters (radians for angles), which the kernel's `from_parameters` makes into the
 /// surface `smlib_ssi.cpp`'s constructors make ([`super::ssi::surface`]); a revolution's frame made unit and
-/// square from the given axes. A plane keeps its axes as given; its ranges are lengths along them made
-/// unit, and the record's parameters count each axis as long as it is (a body scaled down has short
-/// ones), so they are divided by the kernel's scale of the axis (1 for a unit one). [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
+/// square from the given axes. A plane keeps its axes as given: its ranges are lengths along them
+/// made unit, but the record's parameters count each axis as long as it is (a face of a body scaled
+/// down has short ones), so a range is divided by the kernel's scale of its axis (1 for a unit one).
+/// [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
 /// NURBS net's is its knot range, rows of `nv` points, weighted as homogeneous points.
 fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     use solidcore_record::brep::{Frame, Surface as R};

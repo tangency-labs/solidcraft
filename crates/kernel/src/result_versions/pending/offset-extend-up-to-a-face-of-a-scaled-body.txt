@@ -1,0 +1,1 @@
+offset: Surface Extend up to a flat face of a scaled body reads its whole plane, so one that cuts the surface itself is refused or left out as at full size (#41906)
