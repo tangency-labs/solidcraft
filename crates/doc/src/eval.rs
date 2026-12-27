@@ -8900,6 +8900,17 @@ impl Feature {
                 | crate::AxisRef::Line { .. } => Some(()),
             }
         };
+        let thin_curve_reads = |thin: Option<&crate::ThinWall>, read: &mut Reads| -> Option<()> {
+            if let Some(thin) = thin {
+                for id in &thin.curve_features {
+                    if !doc.feature(id.0).is_some_and(|x| x.component == self.component) {
+                        return None;
+                    }
+                    read.sketches.push(id.0);
+                }
+            }
+            Some(())
+        };
         match &self.kind {
             // A cylinder placed by reference edges reads the faces they lie on.
             k if numeric_tool(k) && hole_references(self).is_empty() => bodies(operated(self, feature_op(self))?),
@@ -8931,7 +8942,7 @@ impl Feature {
                             }
                             read.bodies.extend(operated(&scope, (op, targets))?);
                         }
-                        FeatureKind::Extrude { sketch: s, extent, targets: src_targets, .. }
+                        FeatureKind::Extrude { sketch: s, extent, targets: src_targets, thin, .. }
                             if src.component == self.component
                                 && by_name(src)
                                 && extent.to.is_none()
@@ -8948,6 +8959,7 @@ impl Feature {
                                 read.bodies.extend(through_all_bodies(src_targets)?);
                             }
                             read.sketches.push(s.0);
+                            thin_curve_reads(thin.as_ref(), &mut read)?;
                         }
                         FeatureKind::Revolve { sketch: s, axis, to: None, .. }
                             if src.component == self.component && by_name(src) && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
@@ -9101,7 +9113,7 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Extrude { sketch: s, extent, targets, .. }
+            FeatureKind::Extrude { sketch: s, extent, targets, thin, .. }
                 // To Next reads every body in its way, which the bodies it operates on don't say.
                 if extent.to.is_none()
                     && extent.from.is_none()
@@ -9121,7 +9133,11 @@ impl Feature {
                         read_bodies.dedup();
                     }
                 }
-                Some(Reads { bodies: read_bodies, ..sketch(s)? })
+                let mut read = Reads { bodies: read_bodies, ..sketch(s)? };
+                thin_curve_reads(thin.as_ref(), &mut read)?;
+                read.sketches.sort_unstable();
+                read.sketches.dedup();
+                Some(read)
             }
             // A pipe along curves of a sketch of its component reads that sketch and the bodies it
             // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is

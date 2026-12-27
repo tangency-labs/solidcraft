@@ -8585,6 +8585,58 @@ fn feature_curve_selection_rib_web_and_thin_extrude() {
         assert_eq!(pasted_curve_ids.len(), 2);
         assert!(pasted_curve_ids.iter().all(|id| dst2.doc.feature(id.0).is_some()));
     }
+
+    // 7. Joined thin extrude & pattern cache invalidation when the secondary sketch changes.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, -5], "body_name": "Base"})).unwrap();
+        let sk_a = s.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 5], [10, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk_b = s.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points": [[40, 5], [40, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"thin": true, "curve_features": [sk_a, sk_b], "thickness": 2, "distance": 10, "operation": "join"}))
+            .unwrap();
+        let vol = |s: &solidcraft_engine::Session| solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol(&s) - 32_000.0).abs() < 1e-1, "initial joined thin extrude volume: {}", vol(&s));
+
+        // Suppress B -> 31,000 mm³.
+        s.execute("timeline.suppress", &json!({"feature": sk_b, "suppressed": true})).unwrap();
+        assert!((vol(&s) - 31_000.0).abs() < 1e-1, "after suppressing B: {}", vol(&s));
+
+        // Unsuppress B -> back to 32,000 mm³.
+        s.execute("timeline.suppress", &json!({"feature": sk_b, "suppressed": false})).unwrap();
+        assert!((vol(&s) - 32_000.0).abs() < 1e-1, "after unsuppressing B: {}", vol(&s));
+
+        // Add a line to B -> 33,000 mm³.
+        s.execute("sketch.edit", &json!({"sketch": sk_b})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[70, 5], [70, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        assert!((vol(&s) - 33_000.0).abs() < 1e-1, "after adding line to B: {}", vol(&s));
+
+        // Pattern of a joined thin extrude also updates when the secondary sketch changes.
+        let mut sp = crate::session();
+        sp.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, -5], "body_name": "Base"})).unwrap();
+        let sk_a = sp.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap()["sketch"].as_u64().unwrap();
+        sp.execute("sketch.line", &json!({"points": [[10, 5], [10, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        let sk_b = sp.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap()["sketch"].as_u64().unwrap();
+        sp.execute("sketch.line", &json!({"points": [[40, 5], [40, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        sp.execute(
+            "solid.extrude",
+            &json!({"thin": true, "curve_features": [sk_a, sk_b], "thickness": 2, "distance": 10, "operation": "join", "name": "ThinExt"}),
+        )
+        .unwrap();
+        sp.execute("solid.pattern.rectangular", &json!({"features": ["ThinExt"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10})).unwrap();
+        let v_before = vol(&sp);
+        sp.execute("sketch.edit", &json!({"sketch": sk_b})).unwrap();
+        sp.execute("sketch.line", &json!({"points": [[70, 5], [70, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        let v_after = vol(&sp);
+        assert!(v_after > v_before + 1500.0, "expected pattern of thin extrude to follow B edit: before={v_before}, after={v_after}");
+    }
 }
 
 /// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
