@@ -2088,7 +2088,9 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// as near it as [`CLOSING`] says, is too long, and the search goes on between the longest that missed
 /// and it. Nor is a cut that keeps part of the far edge taken at any length: the plane through a
 /// point is never narrower than the extension, so there the extension never ends at it. Where some of the
-/// extension meets the target and no length ends at it all along, that is said ([`never_all_along`]).
+/// extension meets the target and no length ends at it all along, up to the longest or till the extension
+/// closes round on the sheet, that is said ([`never_all_along`]). One that can go no farther for another
+/// reason (a pole, an apex, a length that can't be measured) might have got there: the kernel's reason is given.
 fn up_to(
     body: &Body,
     at: &[Vec3],
@@ -2108,8 +2110,9 @@ fn up_to(
     let mut shortened = false;
     // the length at which the extension closes on the sheet itself, once the kernel names it
     let mut closes: Option<f64> = None;
-    // what the lengths that did not end at the target did, and whether one failed otherwise
-    let (mut across, mut partly, mut other) = (None, false, false);
+    // what the lengths that did not end at the target did; whether one failed otherwise; and whether
+    // the shortest one too long (the last refused so, the search only shortens) goes past a full turn
+    let (mut across, mut partly, mut other, mut turned) = (None, false, false, false);
     let mut attempt = |length: f64| -> Attempted<Option<(Body, BTreeSet<usize>)>> {
         if closes.is_some_and(|turn| turn - length <= CLOSING * turn.max(2.0 * body.size())) {
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
@@ -2146,15 +2149,20 @@ fn up_to(
         }
         Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
     };
-    let found = searched(first, longest, "target", |length| attempt(length).inspect_err(|r| other |= !too_long(r)));
-    if crossed == Crossed::Kept && !other && !matches!(found, Ok(Reach::Cut(_))) {
-        if partly && (closes.is_some() || across.is_none()) {
+    let found = searched(first, longest, "target", |length| {
+        attempt(length).inspect_err(|r| {
+            other |= !too_long(r);
+            turned = matches!(r, Refusal::TooFar { why: ExtendRefusal::OverATurn, .. });
+        })
+    });
+    if crossed == Crossed::Kept && !other {
+        // stopped short of the longest for another reason than a turn, `found` says why
+        let missed_all = matches!(found, Ok(Reach::Missed));
+        let turned = turned && !matches!(found, Ok(Reach::Cut(_)));
+        if partly && (turned || (missed_all && across.is_none())) {
             return Err(never_all_along(tool));
         }
-        // where it closes round on the sheet first, that is the reason, and `found` says it
-        if closes.is_none()
-            && let Some(across) = across
-        {
+        if missed_all && let Some(across) = across {
             return Err(across);
         }
     }
