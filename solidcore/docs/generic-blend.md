@@ -1215,8 +1215,15 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
-straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
-`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
+each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner too
+(#41649). Tests: `tangent_rollover.rs`
+`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
+`a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
+the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
+beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
+`a_foot_round_as_wide_as_its_floor_is_cut_off_by_the_front_along_the_wall_s_arcs`.
 Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
 ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
 `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
@@ -1388,6 +1395,19 @@ Each cause is decided from its own geometry, before the construction that it wou
   same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
   a law refused has its balls apart, and one whose radii differ by less than the tolerance is
   traced as any other. This refusal names no size: what builds is a law whose two ends agree.
+- **A closed edge's law turning where the edge closes.** A law of one radius but two slopes at a
+  closed edge's vertex (1 to 2 and back to 1) gives the round two ends there that are two circles
+  of one ball, a corner that the closed Join, in one section, does not build. The vertex is only
+  where the wall's seam ends, so on a circular rim whose wall is a surface of revolution the seam
+  is turned until the vertex lies where the law is smooth, the law is read on from there, the
+  corner is built as any inside the edge, and the seam goes back to its ruling
+  (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
+  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
+  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
+  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
+  closed edge keep the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
