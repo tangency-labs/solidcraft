@@ -4924,7 +4924,7 @@ fn a_tangent_chain_round_rolls_over_a_narrow_face_onto_the_smooth_face_beyond() 
 /// of its radius tangent to both sides, as a sketch's corner fillet makes it: the arc's ends lie
 /// `r / tan(a / 2)` from the corner along each side (`a` the angle between the sides), its
 /// centre `r / sin(a / 2)` from the corner on the bisector.
-fn rounded_outline(corners: &[[f64; 2]], rounds: &[(usize, f64)]) -> Loop2 {
+fn rounded_outline(corners: &[[f64; 2]], rounds: &[(usize, f64)]) -> solidcore_record::Loop2 {
     use solidcore_record::{Loop2, Seg2, Vec2};
     let n = corners.len();
     let at = |i: usize| {
