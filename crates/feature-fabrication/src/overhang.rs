@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, affine, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
 
@@ -113,7 +113,7 @@ impl Cut {
 /// chamfer's) the same rounding turns it further, by the rims' size over the wall's width.
 fn cone_roundoff(body: &Body, face: usize, axis: Vec3, half_angle: f64) -> f64 {
     let Ok(Some([low, high])) = body.face_boundary_ends(&[face], axis) else { return ANGLE_ROUNDOFF };
-    let width = (high - low).dot(axis).abs() / half_angle.det_cos();
+    let width = affine::distance_along(low.into(), axis.into(), high.into()).abs() / half_angle.det_cos();
     let size = low.len().max(high.len());
     if width > 0.0 && size.is_finite() { (ANGLE_ROUNDOFF * (1.0 + size / width)).min(MAX_CONE_ROUNDOFF) } else { ANGLE_ROUNDOFF }
 }
