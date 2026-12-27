@@ -2511,7 +2511,7 @@ fn chamfer_in_one_go(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body>
 /// edges refused together in turn as it builds those; where that does not apply, scx's error.
 ///
 /// The first distance stays along the face scx gives it on the body itself
-/// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
+/// ([`directions_by_up`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
@@ -2590,6 +2590,7 @@ const LEANS_APART: f64 = scx_blend::SIDES_LEAN_APART;
 /// how far each leans along the chooser's direction: the second only where it leans more, so the
 /// first where they lean alike. `None` where the leans differ by less than [`LEANS_APART`]:
 /// rounding decides there, and a copy of the body need not round as the copy asked here.
+#[cfg(test)]
 fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
     (l0 == l1 || (l1 - l0).abs() > LEANS_APART).then_some(l1 > l0)
 }
@@ -2601,6 +2602,7 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// between two faces, leans that rounding decides), and where the two faces do not lean clearly
 /// apart along that normal ([`LEANS_APART`]), so that it would not single the face out. Where
 /// `first` names a direction or a surface, the face is [`first_directions`]'s.
+#[cfg(test)]
 fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Option<Vec3> {
     let first = first.into();
     if of_its_own(first) {

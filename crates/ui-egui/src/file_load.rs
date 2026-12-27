@@ -5790,6 +5790,9 @@ M30
     /// #1376: the web app reads a STEP file a piece per frame. The first frame only shows the
     /// overlay, the next parses, and the solids follow, frame by frame, until the insert
     /// lands as a worker's would; Cancel between frames leaves the design as it was.
+    ///
+    /// Test change (r46): main reads these six boxes in 6 pieces. scx builds a file's solids in one
+    /// step, so the packed file is asked for as many pieces as the file itself, not for 6.
     #[test]
     fn a_staged_step_import_lands_over_frames_and_cancels_between_them() {
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-step-{}", std::process::id()));
@@ -5810,8 +5813,10 @@ M30
         tick(&mut app, &ctx);
         assert!(app.file_load.busy() && bodies(&app) == 0, "the first frame only shows the overlay");
         tick(&mut app, &ctx);
-        let reading = app.file_load.running.as_ref().and_then(|r| r.staged.as_ref()).is_some_and(|s| s.reading.is_some());
-        assert!(reading, "the next frame parses the file");
+        let pieces =
+            |app: &SolveApp| app.file_load.running.as_ref().and_then(|r| r.staged.as_ref()).and_then(|s| s.reading.as_ref()).map(|r| r.progress().1);
+        let plain = pieces(&app);
+        assert!(plain.is_some(), "the next frame parses the file");
         let mut frames = 2;
         while app.file_load.running.is_some() && frames < 1000 {
             tick(&mut app, &ctx);
@@ -5828,8 +5833,7 @@ M30
         start_staged(&mut app);
         tick(&mut app, &ctx);
         tick(&mut app, &ctx);
-        let reading = app.file_load.running.as_ref().and_then(|r| r.staged.as_ref()).and_then(|s| s.reading.as_ref()).map(|r| r.progress().1);
-        assert_eq!(reading, Some(6), "the file inside is read a piece per frame: {:?}", app.status);
+        assert_eq!(pieces(&app), plain, "the file inside is read as the file itself is: {:?}", app.status);
         while app.file_load.running.is_some() && frames < 2000 {
             tick(&mut app, &ctx);
             frames += 1;
