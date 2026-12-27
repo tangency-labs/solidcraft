@@ -2948,6 +2948,29 @@ fn three_d_sketch_curves() {
     assert!((c["start_at"][0].as_f64().unwrap().abs() - 6.0).abs() < 1e-3, "{c}");
 }
 
+#[test]
+fn spun_profile_of_an_offset_sphere_is_its_outer_half_circle() {
+    use solidcraft_sketch::{LinkGeom, LinkKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [20, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Ball", "axis": "Z"}));
+    let st = s.model.state();
+    let sketch = st.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let profile = solidcraft_doc::project::resolve(&s.doc, &Default::default(), &st, &sketch.plane, LinkKind::Project, &link.source).unwrap();
+    let [LinkGeom::Arc { c, a, b }] = profile.geom.as_slice() else { panic!("one semicircle: {:?}", profile.geom) };
+
+    // At height z, the slice of the sphere is a circle of radius sqrt(100 - z^2),
+    // with its centre 20 mm from the axis. The farthest point has radius 20 + sqrt(100 - z^2).
+    let tol = 1e-6;
+    assert!((c.x.abs() - 20.).abs() < tol && c.y.abs() < tol, "centre: {c:?}");
+    assert!((a.dist(*c) - 10.).abs() < tol, "radius: {}", a.dist(*c));
+    assert!((a.x - c.x).abs() < tol && (b.x - c.x).abs() < tol, "poles: {a:?}, {b:?}");
+    assert!((a.y.min(b.y) + 10.).abs() < tol && (a.y.max(b.y) - 10.).abs() < tol, "heights: {a:?}, {b:?}");
+}
+
 /// #9009: picked faces intersect as the viewport picks them, the whole surface patch, not just the
 /// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
 #[test]
