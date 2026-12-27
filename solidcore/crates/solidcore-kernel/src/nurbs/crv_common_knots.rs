@@ -25,16 +25,17 @@
 //! the surface moves no farther anywhere than its rows move: a knot it removes within the
 //! tolerance is one every row lets go of within it, and the rows stay on one knot vector.
 //! Each row is then certified against its own curve
-//! ([`crate::nurbs::crv_deviation::certified_distance`]): the result is taken only when every
+//! ([`crate::nurbs::crv_deviation::certified_distance_close`]): the result is taken only when every
 //! bound is within the tolerance.
 //!
-//! **The certificate.** The removal's running bound is of the distance between the curves, the
-//! certificate of that between the control points of their Bezier pieces, which hold the curves in
-//! their hull and can be farther apart than the curves are (up to five times for a cubic: the
-//! Bezier points of the Chebyshev polynomial of degree 3 are 1, -5, 5 and -1). So a removal that
-//! spends nearly all of the tolerance can keep to it and still not be proved. The
-//! removal is then made again with less to spend ([`within_the_certificate`]) instead of the exact
-//! union kept with every knot it has.
+//! **The certificate.** The removal's running bound is of the distance between the curves. The
+//! distance between the control points of their Bezier pieces, which hold the curves in their
+//! hull, can be larger (up to five times for a cubic, [`certified_distance_close`]), so a removal
+//! that spends nearly all of the tolerance would keep to it and not be proved. So the result
+//! is certified by [`certified_distance_close`], whose bound is past the curves' own distance by
+//! no more than [`CLOSE`] of it and rounding, and the removal is given twice that share less to
+//! spend: what it makes is then proved, but for curves so large that their rounding takes the
+//! rest (they keep the exact union).
 //!
 //! A knot still as full as the degree is only `C0` by its knots: moving a point beside it, by
 //! however little, turns the tangent there, and a face built on the curves would be cut at it
@@ -89,7 +90,9 @@ use crate::error::{Result, SolidError};
 use crate::kernel::CancelToken;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
 use crate::nurbs::crv_basic::Curve;
-use crate::nurbs::crv_deviation::{certified_distance, largest_coordinate};
+use crate::nurbs::crv_deviation::{
+    certified_distance, certified_distance_close, largest_coordinate, CLOSE,
+};
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
 use crate::nurbs::geom::{dist_cpt_cpt, Interval};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -128,8 +131,8 @@ pub struct CommonKnots {
 /// crease or a jump of speed inside (a knot as full as its degree that cannot be thinned, the
 /// curves on their own knots too), a union with no knot that can go, two knots left closer than
 /// a surface keeps apart (or than [`KNOT_SHIFT`], the curves on their own knots), a certified
-/// bound that stays past `tol` (module docs, "The certificate"), or a curve whose first two or last
-/// two points the removal moved. The caller then keeps the exact union.
+/// bound past `tol`, or a curve whose first two or last two points the removal moved. The caller
+/// then keeps the exact union.
 ///
 /// # Errors
 ///
@@ -185,8 +188,9 @@ pub fn common_knots_within(
     let Some((mut union, moved)) = on_simple else {
         return Ok(None);
     };
-    // (what these steps took of the tolerance is not left for the removal below)
-    let left = tol - moved - spent;
+    // (what these steps took of the tolerance is not left for the removal below, nor what the
+    // certificate may count past the curves' own distance, and its rounding: module docs)
+    let left = (1.0 - 2.0 * CLOSE) * (tol - spent) - moved;
     if left.is_nan() || left <= 0.0 {
         return Ok(None);
     }
@@ -229,72 +233,35 @@ pub fn common_knots_within(
     }
     u.push(at - 1.0);
     let net = Surface::new(rows, 1, q, u, v)?;
-    within_the_certificate(left, tol, |left| {
-        let reduced =
-            remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
-        if reduced.m() >= full || knots_fixup_would_move(reduced.v_knots(), least).is_some() {
-            return Ok(Reduction::Nothing);
-        }
-        let mut made = Vec::new();
-        let mut bound = 0.0_f64;
-        for ((row, before), c) in reduced.rows().zip(&union).zip(&own) {
-            poll(cancel)?;
-            let after = Curve::new(row.to_vec(), reduced.q(), reduced.v_knots().to_vec())?;
-            if !ends_kept(before.cpts(), after.cpts()) {
-                return Ok(Reduction::Nothing);
-            }
-            let d = certified_distance(c, &after)? + spent;
-            // (a NaN bound proves nothing)
-            if d.is_nan() {
-                return Ok(Reduction::Nothing);
-            }
-            bound = bound.max(d);
-            made.push(after);
-        }
-        if made.len() != curves.len() {
-            return Ok(Reduction::Nothing);
-        }
-        Ok(Reduction::Made(CommonKnots {
-            curves: made,
-            bound,
-        }))
-    })
-}
-
-/// What one removal along the union came to ([`within_the_certificate`]).
-enum Reduction {
-    /// Rows with their certified bound, within the tolerance or past it.
-    Made(CommonKnots),
-    /// Rows that are no result, whatever their bound.
-    Nothing,
-}
-
-/// The rows `reduce` makes on the error it is given to spend, `spend` at first, certified within
-/// `tol`: where their bound is past it, made again on less, by the share the bound was past it and
-/// [`SPEND_LESS`], [`REDUCTIONS`] times in all (module docs, "The certificate"). `None` where
-/// `reduce` has none or no bound came within `tol`.
-fn within_the_certificate(
-    mut spend: f64,
-    tol: f64,
-    mut reduce: impl FnMut(f64) -> Result<Reduction>,
-) -> Result<Option<CommonKnots>> {
-    for _ in 0..REDUCTIONS {
-        match reduce(spend)? {
-            Reduction::Nothing => return Ok(None),
-            Reduction::Made(made) if made.bound <= tol => return Ok(Some(made)),
-            Reduction::Made(made) => spend *= SPEND_LESS * (tol / made.bound),
-        }
+    let reduced =
+        remove_knots_constrained_polled(&net, None, Some(&keep), left, Direction::V, cancel)?;
+    if reduced.m() >= full || knots_fixup_would_move(reduced.v_knots(), least).is_some() {
+        return Ok(None);
     }
-    Ok(None)
+    let mut made = Vec::new();
+    let mut bound = 0.0_f64;
+    for ((row, before), c) in reduced.rows().zip(&union).zip(&own) {
+        poll(cancel)?;
+        let after = Curve::new(row.to_vec(), reduced.q(), reduced.v_knots().to_vec())?;
+        if !ends_kept(before.cpts(), after.cpts()) {
+            return Ok(None);
+        }
+        let d = certified_distance_close(c, &after)? + spent;
+        // (a NaN bound proves nothing)
+        if d.is_nan() || d > tol {
+            return Ok(None);
+        }
+        bound = bound.max(d);
+        made.push(after);
+    }
+    if made.len() != curves.len() {
+        return Ok(None);
+    }
+    Ok(Some(CommonKnots {
+        curves: made,
+        bound,
+    }))
 }
-
-/// How often the removal is made at the most where its certificate stays past the tolerance
-/// ([`within_the_certificate`]).
-const REDUCTIONS: usize = 4;
-
-/// The share of what would bring a certificate past the tolerance onto it, the knots removed
-/// staying the same, that the next removal may spend ([`within_the_certificate`]).
-const SPEND_LESS: f64 = 0.9;
 
 /// The share of the tolerance one step of [`on_its_smoothness`] may move a curve by.
 const SMOOTH_SHARE: f64 = 0.01;

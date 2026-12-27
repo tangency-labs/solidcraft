@@ -7,6 +7,7 @@
 //! | Rust                           | Upstream |
 //! |--------------------------------|----------|
 //! | [`certified_distance`]         | none     |
+//! | [`certified_distance_close`]   | none     |
 //! | [`certified_distance_by_span`] | none     |
 //! | [`certified_distance_floor`]   | none     |
 //! | [`SpanDistance`]               | none     |
@@ -47,6 +48,9 @@
 //! `M`, `q` the degree reached. The norm of each difference is rounded up by `γ_8`, and a
 //! coordinate error `e` moves a point by at most `2 e` (`√3 e`).
 //!
+//! [`certified_distance_close`] looks closer where that hull is wider than the curves are apart:
+//! it halves the pieces of the differences until the hull is within [`CLOSE`] of them (its docs).
+//!
 //! [`interpolation_bound`] bounds how far a curve misses points it was fitted through at
 //! their parameters: each point of the curve is evaluated (the basis functions of The NURBS
 //! Book's A2.3 at order 0, the general basis whatever the knots, and their sum with the
@@ -73,6 +77,7 @@ use crate::nurbs::knots::{Side, MAX_DEGREE};
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 
 const OP: &str = "nurbs::crv_deviation::certified_distance";
+const OP_CLOSE: &str = "nurbs::crv_deviation::certified_distance_close";
 const OP_BY_SPAN: &str = "nurbs::crv_deviation::certified_distance_by_span";
 const OP_FLOOR: &str = "nurbs::crv_deviation::certified_distance_floor";
 const OP_HAUSDORFF: &str = "nurbs::crv_deviation::certified_hausdorff";
@@ -160,6 +165,144 @@ pub fn certified_distance(a: &Curve, b: &Curve) -> Result<f64> {
         .ok_or_else(|| SolidError::query(OP, QueryFailure::Defect { why: "the Bézier extraction refuses a curve without a span of non-zero length, so it gives at least one piece" }))
 }
 
+/// How far past the curves' largest distance [`certified_distance_close`] may be, as a share of it,
+/// before rounding.
+pub const CLOSE: f64 = 0.01;
+
+/// [`certified_distance`] by a closer hull: a bound `d` with `|a(t) - b(t)| <= d` at every
+/// parameter `t` of the curves' common domain, every rounding of computing it included, that is
+/// past the largest of those distances by no more than [`CLOSE`] of it and the rounding terms.
+///
+/// The control points of a Bezier piece can lie much farther out than the piece: those of the
+/// Chebyshev polynomial of degree 3, which stays within 1, are 1, -5, 5 and -1. So each piece of
+/// the differences whose control points reach past the distances already found is halved (de
+/// Casteljau at the middle; the curve is in the hull of either half's points), and its halves
+/// again, [`halvings`] times at the most. The ends of a piece are points of it, so their
+/// distances are attained. The bound is the largest of the distances attained and those of the
+/// control points of the last halves, and never above [`certified_distance`].
+///
+/// How far out the control points of a last half are: [`halvings`].
+///
+/// Rounding: each average is one addition, so after `n` of them, one inside the other, a
+/// coordinate of a difference is off by `γ_(n+1)` of the largest difference at the most, the
+/// subtraction included, and by a smallest subnormal for each.
+///
+/// # Errors
+///
+/// Those of [`certified_distance`].
+pub fn certified_distance_close(a: &Curve, b: &Curve) -> Result<f64> {
+    let pairs = paired(a, b, OP_CLOSE)?;
+    let hull = |piece: &[[f64; 3]]| -> Result<f64> {
+        piece.iter().try_fold(0.0_f64, |m, &[x, y, z]| {
+            norm_up(x, y, z)
+                .map(|d| m.max(d))
+                .ok_or_else(|| SolidError::query(OP_CLOSE, QueryFailure::BoundOverflows))
+        })
+    };
+    let most = pairs.gaps.iter().fold(0.0_f64, |m, &gap| m.max(gap));
+    let times = halvings(pairs.degree);
+    let apart: Vec<Vec<[f64; 3]>> = pairs
+        .a
+        .iter()
+        .zip(&pairs.b)
+        .map(|(x, y)| {
+            let both = x.cpts().iter().zip(y.cpts());
+            both.map(|(p, r)| [p.x - r.x, p.y - r.y, p.z - r.z])
+                .collect()
+        })
+        .collect();
+    let mut largest = 0.0_f64;
+    for piece in &apart {
+        for end in piece.first().into_iter().chain(piece.last()) {
+            largest = largest.max(hull(&[*end])?);
+        }
+    }
+    let mut left: Vec<(Vec<[f64; 3]>, usize)> = apart.into_iter().map(|p| (p, times)).collect();
+    while let Some((piece, times)) = left.pop() {
+        let out = hull(&piece)?;
+        if out <= largest {
+            continue;
+        }
+        let Some(times) = times.checked_sub(1) else {
+            largest = out;
+            continue;
+        };
+        let (before, after) = halves(piece);
+        if let Some(middle) = after.first() {
+            largest = largest.max(hull(&[*middle])?);
+        }
+        left.push((before, times));
+        left.push((after, times));
+    }
+    let averages = times.saturating_mul(pairs.degree);
+    // (a coordinate error moves a point by under twice it; there are under 512 averages)
+    let rounding = 2.0 * gamma(averages.saturating_add(1)) * most + 1024.0 * f64::from_bits(1);
+    let gap = ((largest + rounding) * (1.0 + gamma(3))).min(most);
+    let bound = (gap + pairs.err) * (1.0 + gamma(2));
+    if !bound.is_finite() {
+        return Err(SolidError::query(OP_CLOSE, QueryFailure::BoundOverflows));
+    }
+    Ok(bound)
+}
+
+/// How often a Bezier piece of degree `q` is halved until its control points are farther out than
+/// the piece by no more than [`CLOSE`] of its largest distance `m` ([`certified_distance_close`]).
+///
+/// The control point `i` of a piece whose control points' second differences are at most `s` long
+/// is within `⌊q/2⌋ ⌈q/2⌉ / (2 q) · s <= q/8 · s` of the piece's point at `i / q` (Nairn, Peters and
+/// Lutterkort, *Sharp, quantitative bounds on the distance between a polynomial piece and its
+/// Bézier control polygon*, 1999). Halving a piece divides `s` by 4 at the least. No control point
+/// of a piece within `m` is farther out than `m` times the same one of the Chebyshev polynomial,
+/// `C(2q, 2i) / C(q, i)`: 1, then each `(2q - 2i - 1) / (2i + 1)` times
+/// the one before. (The control point is a sum `Σ λ_j d(x_j)` over that polynomial's `q + 1` extrema
+/// `x_j`, and the `λ_j` alternate in sign, since the control points of a polynomial with all its
+/// roots in `[0, 1]` do: so the sum is the largest where the `d(x_j)` alternate too.)
+/// So `s` starts at most at `m` times the largest `c_i + 2 c_(i+1) + c_(i+2)` of
+/// these: 16 for a cubic, whose points are then within `6 m`, and within `6 m / 4^5` after five
+/// halvings.
+fn halvings(q: usize) -> usize {
+    if q < 2 {
+        return 0;
+    }
+    let n = f64::from(u8::try_from(q.min(MAX_DEGREE)).unwrap_or(u8::MAX));
+    let (mut before, mut point, mut i, mut second) = (0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64);
+    while i < n {
+        let next = point * (2.0 * n - 2.0 * i - 1.0) / (2.0 * i + 1.0);
+        second = second.max(before + 2.0 * point + next);
+        (before, point) = (point, next);
+        i += 1.0;
+    }
+    let (mut out, mut times) = (n / 8.0 * second, 0_usize);
+    while out > CLOSE {
+        out /= 4.0;
+        times = times.saturating_add(1);
+    }
+    times
+}
+
+/// The two halves of the Bezier piece on the control points `piece` (de Casteljau's algorithm at
+/// the middle).
+fn halves(mut piece: Vec<[f64; 3]>) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    while let (Some(&first), Some(&last)) = (piece.first(), piece.last()) {
+        before.push(first);
+        after.push(last);
+        piece = piece
+            .windows(2)
+            .filter_map(|two| match two {
+                &[[ax, ay, az], [bx, by, bz]] => Some([
+                    0.5 * ax + 0.5 * bx,
+                    0.5 * ay + 0.5 * by,
+                    0.5 * az + 0.5 * bz,
+                ]),
+                _ => None,
+            })
+            .collect();
+    }
+    after.reverse();
+    (before, after)
+}
+
 /// One common span of two curves and how far apart they are over it
 /// ([`certified_distance_by_span`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,11 +369,21 @@ pub fn certified_distance_floor(a: &Curve) -> Result<f64> {
     Ok(2.0 * (least + least) * (1.0 + gamma(2)))
 }
 
-/// The common spans of `a` and `b` with their bounds, the refusals named by `op`: the one
-/// implementation behind [`certified_distance`] and [`certified_distance_by_span`]. Every
-/// difference is computed before any bound, so the refusals come in the order they always
-/// came.
-fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> {
+/// Two curves as [`paired`] cuts them.
+struct Paired {
+    /// Each curve's Bezier pieces of degree `degree`, span by span.
+    a: Vec<Curve>,
+    b: Vec<Curve>,
+    /// The largest distance between the control points of each pair of pieces ([`span_gaps`]).
+    gaps: Vec<f64>,
+    /// What the coordinates' errors add to a distance.
+    err: f64,
+    degree: usize,
+}
+
+/// `a` and `b` in one frame, cut into Bezier pieces of one degree over their common spans, the
+/// refusals named by `op`.
+fn paired(a: &Curve, b: &Curve, op: &'static str) -> Result<Paired> {
     check(a, op)?;
     check(b, op)?;
     if a.knots().first() != b.knots().first() || a.knots().last() != b.knots().last() {
@@ -248,8 +401,24 @@ fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> 
     let (pb, eb) = pieces(b, a, &[], q, size, op)?;
     let (ea, eb) = (ea + moved, eb + moved);
     let gaps = span_gaps(&pa, &pb, op)?;
+    Ok(Paired {
+        a: pa,
+        b: pb,
+        gaps,
+        err: 2.0 * (ea + eb),
+        degree: q,
+    })
+}
+
+/// The common spans of `a` and `b` with their bounds, the refusals named by `op`: the one
+/// implementation behind [`certified_distance`] and [`certified_distance_by_span`]. Every
+/// difference is computed before any bound, so the refusals come in the order they always
+/// came.
+fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> {
     // one rounding term and one factor for every span, each formed as the whole curves'
-    let err = 2.0 * (ea + eb);
+    let Paired {
+        a: pa, gaps, err, ..
+    } = paired(a, b, op)?;
     let grow = 1.0 + gamma(2);
     let mut spans = Vec::new();
     for (piece, gap) in pa.iter().zip(gaps) {
@@ -1567,6 +1736,56 @@ mod tests {
             }
         }
         (largest + 2.0 * (ea + eb)) * (1.0 + gamma(2))
+    }
+
+    /// Two straight lines, their pieces raised to degree 3 and moved apart by `gap` times the
+    /// Chebyshev polynomial of degree 3 along z: 1, -5, 5 and -1 times `gap` between the control
+    /// points, `gap` between the curves at the most (at the ends, and at t = 1/4 and 3/4). The
+    /// control points prove 5 `gap`; halved, `gap` within 1%.
+    #[test]
+    fn the_close_bound_is_within_a_hundredth_of_the_distance() {
+        let gap = 1e-6;
+        let line = |z: [f64; 4]| {
+            let points: Vec<[f64; 3]> = z
+                .iter()
+                .zip([0.0, 1.0, 2.0, 3.0])
+                .map(|(&z, x)| [x, 0.0, z])
+                .collect();
+            spline(&points, 3)
+        };
+        let (a, b) = (line([0.0; 4]), line([-gap, 5.0 * gap, -5.0 * gap, gap]));
+        let (far, close) = (
+            certified_distance(&a, &b).unwrap(),
+            certified_distance_close(&a, &b).unwrap(),
+        );
+        assert!(far >= 5.0 * gap && far < 5.001 * gap, "{far:e}");
+        assert!(close >= gap && close < 1.011 * gap, "{close:e}");
+        assert_eq!([1, 2, 3].map(halvings), [0, 4, 5]);
+    }
+
+    /// The close bound holds the distance at every one of 2000 parameters, and is never
+    /// above the control points' own, for each pair of curves of these tests.
+    #[test]
+    fn the_close_bound_holds_the_gaps_and_is_not_above_the_other() {
+        for (a, b) in pairs() {
+            let (far, close) = (
+                certified_distance(&a, &b).unwrap(),
+                certified_distance_close(&a, &b).unwrap(),
+            );
+            assert!(close <= far, "{close:e} {far:e}");
+            let (Some(&lo), Some(&hi)) = (a.knots().first(), a.knots().last()) else {
+                panic!("knots");
+            };
+            for i in 0..=2000 {
+                let t = lo + (hi - lo) * f64::from(i) / 2000.0;
+                let at = |c: &Curve| c.derivs(t, Side::Left, 0).unwrap()[0];
+                let (p, q) = (at(&a), at(&b));
+                let apart = norm_up(p.x - q.x, p.y - q.y, p.z - q.z).unwrap();
+                // (the evaluation's own rounding)
+                let slack = 1e-13 * (1.0 + largest_coordinate(&a).max(largest_coordinate(&b)));
+                assert!(apart <= close + slack, "{t}: {apart:e} {close:e}");
+            }
+        }
     }
 
     /// The largest span bound is the whole curves' bound to the bit, by both routes: the one
