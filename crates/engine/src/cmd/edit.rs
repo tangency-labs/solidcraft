@@ -7409,17 +7409,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.model.result(id).and_then(|r| r.warning.clone())
     };
-    // What the edit itself dropped, before what the feature says of its build, and what became of a
-    // value that reads two ways in a moved component.
+    // What the feature says of its build, and what became of a value that reads two ways in a moved
+    // component.
     let vectors = kept_vectors.as_ref().and_then(|k| k.get("warning")).and_then(Value::as_str).map(str::to_string);
-    let warning = [offset_dropped, warning, vectors].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    let warning = [warning, vectors].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
     let resized = resized.then(|| saved_radii_dropped_note(&name));
     let moved = moved_onto_its_rails(s, id, on_its_rails);
-    let note = [unbuilt, resized, moved].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    // a distance of its own the edit dropped: what the edit did, which the window's status line says
+    let dropped = offset_dropped.map(|dropped| format!("{name}: {dropped}"));
+    let note = [unbuilt, resized, moved, dropped].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,

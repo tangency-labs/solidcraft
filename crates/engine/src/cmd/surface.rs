@@ -10459,8 +10459,8 @@ mod tests {
                 assert!((got - 400.0).abs() < 1e-6 && (b.min.y + 2.0).abs() < 1e-6 && (b.max.y - high).abs() < 1e-6, "{active}, {x}: {got}, {b:?}");
                 let FeatureKind::SurfaceOffset { face_distances, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
                 assert_eq!(face_distances.len(), own, "{active}, {x}");
-                let warning = reply["warning"].as_str().unwrap_or_default();
-                assert_eq!(warning.contains("its own distance, 6 mm, is dropped for 2 mm"), own == 0, "{active}, {x}: {reply}");
+                let note = reply["note"].as_str().unwrap_or_default();
+                assert_eq!(note.contains("its own distance, 6 mm, is dropped for 2 mm"), own == 0, "{active}, {x}: {reply}");
             }
         }
     }
@@ -10501,14 +10501,14 @@ mod tests {
     /// - face 2 picked twice, 460; one of the two taken away, 460 still;
     /// - face 2 picked at a new point beside its old one: a new pick takes the box's 2, and a face
     ///   can't have both, so the edit is refused by name and the offset stays as it was;
-    /// - face 2 picked at a new point instead of its old one: the box's 2, 440, with a warning
+    /// - face 2 picked at a new point instead of its old one: the box's 2, 440, with a note
     ///   that says the face's 4 is dropped. Face 3 picked instead of face 2 says nothing: the user
     ///   took face 2 away. Faces 1 and 3 at 2, 10 · (20 + 20) = 400.
     /// - face 2 alone keeps its 4, which the box then shows: 20 × 10 = 200. Picked at another point it
     ///   goes by the box's 4, so nothing is dropped and nothing is said.
     #[cfg(feature = "solidcore")]
     #[test]
-    fn offset_surface_edit_warns_when_a_face_picked_again_loses_its_distance() {
+    fn offset_surface_edit_says_when_a_face_picked_again_loses_its_distance() {
         let (mut s, frame) = quarter_turned_part(three_faces, "Part");
         let at = |p: [f64; 3]| shown_at(&frame, p);
         let [one, two, near_two, three] = [[10.0, 0.0, 5.0], [20.0, 10.0, 5.0], [20.0, 10.5, 5.0], [10.0, 20.0, 5.0]].map(at);
@@ -10523,19 +10523,20 @@ mod tests {
         };
         is(&s, 460.0);
         let reply = edit(&mut s, json!([one, near_two])).unwrap();
-        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(reply.get("note").is_none(), "{reply}");
         is(&s, 460.0);
         let err = edit(&mut s, json!([one, near_two, two])).unwrap_err().to_string();
         assert!(err.contains("is given two distances, 4 mm and 2 mm"), "{err}");
         is(&s, 460.0);
         let reply = edit(&mut s, json!([one, three])).unwrap();
-        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(reply.get("note").is_none(), "{reply}");
         is(&s, 400.0);
         run(&mut s, "edit.undo", json!({}));
         is(&s, 460.0);
         let reply = edit(&mut s, json!([one, two])).unwrap();
-        let warning = reply["warning"].as_str().unwrap_or_default();
-        assert!(warning.contains("its own distance, 4 mm, is dropped for 2 mm"), "{reply}");
+        let note = reply["note"].as_str().unwrap_or_default();
+        assert!(note.starts_with("Off: ") && note.contains("its own distance, 4 mm, is dropped for 2 mm"), "{reply}");
+        assert!(reply.get("warning").is_none(), "{reply}");
         is(&s, 440.0);
         run(&mut s, "edit.undo", json!({}));
         let reply = edit(&mut s, json!([near_two])).unwrap();
@@ -10658,9 +10659,9 @@ mod tests {
             let params = json!({"body": "W", "faces": [[20, 0, 20], middle, [100, 0, 20]], "distance": "2", "body_name": "O"});
             let reply = run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
             assert!((area(&s, "O") - want).abs() < 1e-6, "{middle:?}: {}", area(&s, "O"));
-            let warning = reply["warning"].as_str().unwrap_or_default();
-            assert_eq!(warning.contains("its own distance, 2 mm to 4 mm, is dropped for 2 mm"), dropped, "{middle:?}: {reply}");
-            assert_eq!(warning.contains("another point"), dropped, "{middle:?}: {reply}");
+            let note = reply["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("its own distance, 2 mm to 4 mm, is dropped for 2 mm"), dropped, "{middle:?}: {reply}");
+            assert_eq!(note.contains("another point"), dropped, "{middle:?}: {reply}");
         }
     }
 
@@ -10797,7 +10798,7 @@ mod tests {
         // the leaning face is the only one left; picked at another point of it, it takes the box's
         // distance, as a pick of three does, and that is said
         let other = at(70.0, 10.0);
-        let says = |reply: &Value| reply["warning"].as_str().unwrap_or_default().contains("its own distance, 3 mm to 1.5 mm, is dropped for 3 mm");
+        let says = |reply: &Value| reply["note"].as_str().unwrap_or_default().contains("its own distance, 3 mm to 1.5 mm, is dropped for 3 mm");
         let reply = edit(&mut s, json!([other]), json!("3"));
         is(&s, 1600.0, "the middle face picked at another point");
         assert!(says(&reply), "{reply}");
@@ -10878,8 +10879,8 @@ mod tests {
             let on_part = |s: &Session, what: &str| made_on_part(s, &format!("{count} picked, {what}"), "O", want, [0.0, -2.0, 0.0], [x, y, 40.0]);
             let reply = edit(&mut s);
             on_part(&s, "edited");
-            let warning = reply["warning"].as_str().unwrap_or_default();
-            assert_eq!(warning.contains("its own distance, 4 mm, is dropped for 2 mm"), count == 2, "{reply}");
+            let note = reply["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("its own distance, 4 mm, is dropped for 2 mm"), count == 2, "{reply}");
             move_part(&mut s, [3.0, 9.0, -2.0], true);
             on_part(&s, "moved again");
             on_part(&reopened(&s), "opened again");
@@ -13463,6 +13464,47 @@ mod tests {
 
     fn reopened(s: &Session) -> Session {
         Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    }
+
+    /// A distance per face (#34044) stays with its face when the part moves again after the offset was
+    /// made in the root (#41126). `three_faces` in a part moved and turned, another body in the root:
+    /// faces 1 and 3 by 2 and 6, 20 × 10 each, on y = -2 and y = 20 + 6. Moved and turned again,
+    /// opened again, and edited with the same picks where they are shown by then, it is the same and
+    /// nothing is said. Both faces picked at other points take the box's 2, y = 20 + 2, and the edit
+    /// says that face 3's 6 is dropped, whether it names the sheet or not.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_distance_per_face_stays_with_its_face_when_the_part_moves_again() {
+        for named in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 500, 0], "body_name": "Box"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            three_faces(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            move_part(&mut s, [37.0, -12.0, 5.0], true);
+            let faces = |s: &Session, x: f64| json!([shown_at(&part_frame(s), [x, 0.0, 5.0]), shown_at(&part_frame(s), [x, 20.0, 5.0])]);
+            let params = json!({"faces": faces(&s, 10.0), "distance": [2, 6], "body_name": "O", "name": "Off"});
+            run(&mut s, "surface.offset", params);
+            let is =
+                |s: &Session, what: &str, y: f64| made_on_part(s, &format!("named {named}, {what}"), "O", 400.0, [0.0, -2.0, 0.0], [20.0, y, 10.0]);
+            is(&s, "made", 26.0);
+            let edit = |s: &mut Session, x: f64| {
+                let mut params = json!({"faces": faces(s, x), "distance": "2", "body_name": "O"});
+                if named {
+                    params["body"] = json!("U");
+                }
+                run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}))
+            };
+            move_part(&mut s, [3.0, 9.0, -2.0], true);
+            is(&s, "moved again", 26.0);
+            is(&reopened(&s), "opened again", 26.0);
+            let reply = edit(&mut s, 10.0);
+            is(&s, "edited", 26.0);
+            assert!(reply.get("note").is_none(), "{reply}");
+            let reply = edit(&mut s, 5.0);
+            is(&s, "picked at other points", 22.0);
+            assert!(reply["note"].as_str().unwrap_or_default().contains("its own distance, 6 mm, is dropped for 2 mm"), "{reply}");
+        }
     }
 
     /// #41126: an Offset Surface, Ruled or Untrim made in the root from a sheet of a moved part stays

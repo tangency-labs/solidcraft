@@ -3136,11 +3136,25 @@ fn surface_offset_editor_keeps_each_faces_distance_on_a_placed_component() {
         h.app.edit_feature(id);
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {e}"));
         crate::dialogs::roll_marker(&mut h.app, None).unwrap();
-        for (name, sent) in commands {
-            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {name} {sent}: {e:?}"));
+        for (name, sent) in &commands {
+            h.app.run(name, sent.clone()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {name} {sent}: {e:?}"));
         }
         let after = area(&mut h);
         assert!((after - 1980.0).abs() < 1e-6, "in the root {made_in_the_root}: OK without a change gives {after}");
+        // the side picked at another point: it goes by the box's 2, 42 x 30 + 30 x 22, and the
+        // status line says so
+        let other = solidcraft_engine::doc::apply_point(&frame, Vec3::new(40.0, 10.0, 8.0));
+        for (name, sent) in &commands {
+            let mut sent = sent.clone();
+            if name == "timeline.redefine" {
+                sent["params"]["faces"][1] = json!([other.x, other.y, other.z]);
+            }
+            h.app.run(name, sent.clone()).unwrap_or_else(|e| panic!("in the root {made_in_the_root}: {name} {sent}: {e:?}"));
+        }
+        let again = area(&mut h);
+        assert!((again - 1920.0).abs() < 1e-6, "in the root {made_in_the_root}: the side picked again gives {again}");
+        let status = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+        assert!(status.contains("its own distance, 4 mm, is dropped for 2 mm"), "in the root {made_in_the_root}: {status}");
     }
 }
 
