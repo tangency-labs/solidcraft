@@ -2919,6 +2919,7 @@ mod shell_round_past_corner_saved;
 mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
+mod shelled_hole_wall_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
