@@ -4203,8 +4203,72 @@ pub fn curve_surface_gap_bound_within(
     curve: &BSplineCurve,
     range: [f64; 2],
     floor: f64,
+    within: [f64; 2],
+    exact_offset: bool,
+) -> Result<Option<f64>> {
+    surface_gap_bound(
+        k,
+        surface,
+        domain,
+        curve,
+        range,
+        floor,
+        within,
+        exact_offset,
+        false,
+    )
+}
+
+/// [`curve_surface_gap_bound_within`] for a curve that may cross the seam of a surface closed on
+/// itself: it is cut there first ([`cut_at_the_seam`]). A piece across the seam has its ends'
+/// nearest points at either end of the closed parameter, and the other bound, which maps it
+/// straight between them, comes out infinite. That one is left as it is: the tolerances of trims and
+/// the choices of blends, offsets and healing in saved results rest on it.
+///
+/// # Errors
+///
+/// Those of [`curve_surface_gap_bound_within`].
+#[allow(clippy::too_many_arguments)]
+pub fn curve_surface_gap_bound_over_seams(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+    within: [f64; 2],
+    exact_offset: bool,
+) -> Result<Option<f64>> {
+    surface_gap_bound(
+        k,
+        surface,
+        domain,
+        curve,
+        range,
+        floor,
+        within,
+        exact_offset,
+        true,
+    )
+}
+
+/// [`curve_surface_gap_bound_within`], or with `over_seams`
+/// [`curve_surface_gap_bound_over_seams`].
+///
+/// # Errors
+///
+/// Those of [`curve_surface_gap_bound_within`].
+#[allow(clippy::too_many_arguments)]
+fn surface_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
     [enough, over]: [f64; 2],
     exact_offset: bool,
+    over_seams: bool,
 ) -> Result<Option<f64>> {
     let [lo, hi] = range;
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
@@ -4240,6 +4304,7 @@ pub fn curve_surface_gap_bound_within(
         &pieces,
         exact_offset,
         true,
+        over_seams,
     )
 }
 
@@ -6431,6 +6496,7 @@ fn bisected_face_gap_bound(
         pieces,
         false,
         false,
+        false,
     )
 }
 
@@ -6438,7 +6504,9 @@ fn bisected_face_gap_bound(
 /// with its nearest points dropped in `domain`; with `exact_offset`, through
 /// [`NetSurface::of_exact`] where [`NetSurface::of`] gives no net. With `stopped_unenclosed`, a
 /// piece the depth or piece budget stops open with its bound past `over` (no end value past it)
-/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]).
+/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]). With `over_seams`, a piece
+/// across the seam of a surface closed on itself is cut there
+/// ([`curve_surface_gap_bound_over_seams`]).
 ///
 /// # Errors
 ///
@@ -6455,6 +6523,7 @@ fn bisected_surface_gap_bound(
     pieces: &Cell<usize>,
     exact_offset: bool,
     stopped_unenclosed: bool,
+    over_seams: bool,
 ) -> Result<Option<f64>> {
     use crate::error::ignored;
     use crate::surface::surface::p4::NoObject;
@@ -6551,19 +6620,16 @@ fn bisected_surface_gap_bound(
     let Some(net) = net else {
         return Ok(None);
     };
-    // the first pieces with their ends' nearest points, one that crosses the seam of a surface
-    // closed on itself cut there: between a nearest point at either end of the closed parameter
-    // the straight map runs back round the whole surface, and the piece never closes
+    // the first pieces with their ends' nearest points, over seams one across a seam cut there
     let mut starts: Vec<(f64, f64, [Point2; 2])> = Vec::new();
     for (ts, ws) in cuts.windows(2).zip(feet.windows(2)) {
         if let (&[a, b], &[wa, wb]) = (ts, ws) {
-            starts.extend(cut_at_the_seam(
-                k,
-                surface,
-                domain,
-                (a, b, [wa, wb]),
-                &drop_at,
-            )?);
+            let piece = (a, b, [wa, wb]);
+            if over_seams {
+                starts.extend(cut_at_the_seam(k, surface, domain, piece, &drop_at)?);
+            } else {
+                starts.push(piece);
+            }
         }
     }
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
@@ -6645,7 +6711,11 @@ fn bisected_surface_gap_bound(
             let [wa, wb] = ends;
             let straight = Point2::new(0.5 * (wa.x + wb.x), 0.5 * (wa.y + wb.y));
             let wm = drop_at(mid, Some(straight))?.unwrap_or(straight);
-            let wm = on_the_side_of(k, surface, domain, wm, straight)?;
+            let wm = if over_seams {
+                on_the_side_of(k, surface, domain, wm, straight)?
+            } else {
+                wm
+            };
             uv_box_add(&mut used_box, wm);
             made += 2;
             stack.push((mid, b, [wm, wb], depth + 1, slack));
@@ -10347,6 +10417,12 @@ fn bound_trim_pair(
                 budget_stopped.set(false);
             }
         }
+        // A same-parameter pair far from the origin is enclosed centred from the first pass: its
+        // caller asks for the gap itself, often past `enough`, and uncentred the pieces' second
+        // terms stop at the coordinates' rounding, not at the gap, so the passes run to
+        // [`MAX_PIECES`] before `recentred_retry` bounds the pair moved. A fitted pair keeps its
+        // uncentred passes, and with them its raised tolerances.
+        let centre = !fitted && (net.far_from_origin || curve_is_far_from_origin(cn));
         let mut first = run(
             psi,
             cn,
@@ -10355,7 +10431,7 @@ fn bound_trim_pair(
             over,
             &[],
             collapse_unproved,
-            false,
+            centre,
             false,
             &mut endpoints,
         )?;
@@ -10384,7 +10460,7 @@ fn bound_trim_pair(
                     over,
                     &cuts,
                     collapse_unproved,
-                    false,
+                    centre,
                     false,
                     &mut endpoints,
                 )? {
@@ -17538,6 +17614,7 @@ mod tests {
                 &pieces,
                 false,
                 false,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -17583,6 +17660,72 @@ mod tests {
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
+
+    /// A same-parameter gap costs as many pieces at site coordinates as at the origin: a
+    /// cylinder's circle against a trim of 48 chords that leaves it by more than `enough`, so
+    /// the bisection has to bound the gap itself. Uncentred, the pieces of the far pair stop
+    /// closing with their length and the bisection runs to [`MAX_PIECES`].
+    #[test]
+    fn a_same_parameter_gap_far_from_the_origin_takes_the_pieces_it_takes_beside_it() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let measure = |centre: Point3| -> (f64, f64, u64) {
+            let k = Kernel::default();
+            let place = Axis2Placement::new(centre, Vec3::X, Vec3::Y);
+            let sphere = Sphere::create_canonical(&k, &place, 0.1).unwrap();
+            let curve = sphere
+                .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+                .unwrap()
+                .curve;
+            let surface = Surface::from(sphere);
+            let n = 49_usize;
+            let points: Vec<CPoint> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / (n - 1) as f64;
+                    let off = if i % 2 == 0 { 0.0 } else { 5e-6 };
+                    CPoint::new(t, 0.5 + off, 0.0, 1.0)
+                })
+                .collect();
+            let mut knots = vec![0.0];
+            knots.extend((0..n).map(|i| i as f64 / (n - 1) as f64));
+            knots.push(1.0);
+            let trim = NurbCurve::new(points, 1, knots).unwrap();
+            let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
+            let range = [0.0, 1.0];
+            let bound = trim_same_parameter_gap_bound_near(
+                &k,
+                &surface,
+                &curve,
+                &trim,
+                range,
+                1e-8,
+                [5e-7, 5e-4],
+            )
+            .unwrap()
+            .unwrap();
+            let sampled = sampled_same_parameter_gap(&k, &surface, &curve, &trim, range);
+            (bound, sampled, k.work_counters.trim_bisection_pieces())
+        };
+        let (near, near_sampled, near_pieces) = measure(Point3::new(0.0, 0.0, 0.0));
+        let (far, far_sampled, far_pieces) = measure(Point3::new(540_010.0, 6_580_005.0, 10.0));
+        assert!(
+            near_sampled > 5e-7,
+            "the gap is past `enough`: {near_sampled:e}"
+        );
+        assert!(near_pieces > 0, "bisected");
+        assert!(
+            far_pieces <= 2 * near_pieces,
+            "{far_pieces} pieces far from the origin, {near_pieces} beside it",
+        );
+        assert!(near >= near_sampled, "{near:e} under {near_sampled:e}");
+        // (the samples round at the coordinates' own spacing, about 1e-9)
+        assert!(far >= far_sampled - 4e-9, "{far:e} under {far_sampled:e}");
+        assert!((far - near).abs() <= 5e-8, "{far:e} far, {near:e} near");
+    }
+
     /// [`trim_image_gap_within`] answers as the bound does, whatever the tolerance: a trim that
     /// leaves a sphere's parallel by `4e-4` in its middle, asked about within `1e-8` to `1e-2`.
     /// Where it lies past the tolerance it bisects nothing.
@@ -18066,7 +18209,7 @@ mod tests {
     /// A curve on a cylinder of radius 10 that crosses its seam at a slant, from 30° before it to 30°
     /// past it: the piece across the seam is cut there and the whole shown within 1e-6, whichever
     /// way it runs and wherever in a piece the seam falls. Uncut, the straight map between its ends'
-    /// nearest points runs back round the cylinder, and the bound was infinite. The same curve 2e-5
+    /// nearest points runs back round the cylinder, and the bound is infinite. The same curve 2e-5
     /// off the cylinder is still past it.
     #[test]
     fn a_curve_across_a_cylinders_seam_is_bounded_by_its_distance() {
@@ -18107,7 +18250,7 @@ mod tests {
             )
             .unwrap();
             let within = [1e-6, 1e-6];
-            curve_surface_gap_bound_within(
+            curve_surface_gap_bound_over_seams(
                 &k,
                 &round,
                 &domain,
@@ -18566,6 +18709,7 @@ mod tests {
                 &Cell::new(0),
                 true,
                 unenclosed,
+                false,
             )
             .unwrap()
         };

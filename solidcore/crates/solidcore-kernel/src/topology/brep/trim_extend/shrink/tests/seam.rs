@@ -161,6 +161,11 @@ fn a_whole_cone_s_rims_are_pulled_back_along_its_rulings() {
 /// The curve on the cylinder of radius 10 about z, from (10, 0) round to it again, whose heights at
 /// the nine points of the circle's rational quadratic net (its four quarters) are `z`.
 pub(super) fn round_at(z: [f64; 9]) -> Curve {
+    round_scaled(z, 1.0)
+}
+
+/// [`round_at`], `s` times its size.
+pub(super) fn round_scaled(z: [f64; 9], s: f64) -> Curve {
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let xy = [
         (10.0, 0.0),
@@ -180,9 +185,9 @@ pub(super) fn round_at(z: [f64; 9]) -> Curve {
         .map(|(i, (&(x, y), z))| {
             let w = if i % 2 == 0 { 1.0 } else { w };
             CPoint {
-                x: x * w,
-                y: y * w,
-                z: z * w,
+                x: x * w * s,
+                y: y * w * s,
+                z: z * w * s,
                 w,
             }
         })
@@ -194,20 +199,25 @@ pub(super) fn round_at(z: [f64; 9]) -> Curve {
 /// The circle of radius 10 sheared up to z = 14 + 0.3 y: its net mapped by it, which maps the curve
 /// with it.
 pub(super) fn slanted_rim() -> Curve {
-    round_at([14.0, 17.0, 17.0, 17.0, 14.0, 11.0, 11.0, 11.0, 14.0])
+    round_at(SLANTED)
 }
 
-/// The whole cylinder of radius 10 up to `rim`, which starts and ends at (10, 0, `z`).
-fn up_to_rim(k: &mut Kernel, rim: Curve, z: f64) -> (Brep, FaceId) {
-    let surface = round_surface(k, 10.0, 10.0, 20.0);
+/// [`slanted_rim`]'s heights.
+const SLANTED: [f64; 9] = [14.0, 17.0, 17.0, 17.0, 14.0, 11.0, 11.0, 11.0, 14.0];
+
+/// The whole cylinder of radius 10 up to `rim`, which starts and ends at (10, 0, `z`), all `s`
+/// times its size (`rim` as it is).
+fn up_to_rim(k: &mut Kernel, rim: Curve, z: f64, s: f64) -> (Brep, FaceId) {
+    let (r, z) = (10.0 * s, z * s);
+    let surface = round_surface(k, r, r, 20.0 * s);
     face_on(
         k,
         surface,
         vec![
-            (circle(0.0, 10.0), OrientType::Same),
-            (line([10.0, 0.0, 0.0], [10.0, 0.0, z]), OrientType::Same),
+            (circle(0.0, r), OrientType::Same),
+            (line([r, 0.0, 0.0], [r, 0.0, z]), OrientType::Same),
             (rim, OrientType::Opposite),
-            (line([10.0, 0.0, z], [10.0, 0.0, 0.0]), OrientType::Same),
+            (line([r, 0.0, z], [r, 0.0, 0.0]), OrientType::Same),
         ],
     )
 }
@@ -219,7 +229,7 @@ fn up_to_rim(k: &mut Kernel, rim: Curve, z: f64) -> (Brep, FaceId) {
 fn a_closed_rim_with_a_corner_on_the_seam_is_refused() {
     let mut k = Kernel::default();
     let rim = round_at([14.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 14.0]);
-    let cut = up_to_rim(&mut k, rim, 14.0);
+    let cut = up_to_rim(&mut k, rim, 14.0, 1.0);
     let e = edge_at(&k, &cut.0, [-10.0, 0.0, 15.0]);
     match shrink_trim(&mut k, &cut.0, cut.1, &[e], 1.0) {
         Err(SolidError::Unsupported { reason, .. }) => {
@@ -237,13 +247,11 @@ fn a_closed_rim_with_a_corner_on_the_seam_is_refused() {
 /// `d`, and what is left is 2 pi 10 14 less it. The rim is the ellipse of semiaxes 10 and
 /// sqrt(109): its length the integral of sqrt(100 + 9 cos^2 t) over a turn, the mean of the
 /// integrand at 64 even steps to rounding (it is periodic).
-/// At `d` = 11.5 the moved rim's lowest point, straight below the rim's (z = 11), is past the
-/// bottom: refused, the longest 11.
+/// The same at 1/100 and 100 times its size. At `d` = 11.5 the moved rim's lowest point, straight
+/// below the rim's (z = 11), is past the bottom: refused, the longest 11.
 #[test]
 fn a_slanted_rim_crosses_the_seam_away_from_its_own_end() {
     let mut k = Kernel::default();
-    let cut = up_to_rim(&mut k, slanted_rim(), 14.0);
-    let rim = edge_at(&k, &cut.0, [0.0, 10.0, 17.0]);
     let round: f64 = (0..64)
         .map(|i| {
             let c = det::cos(f64::from(i) * PI / 32.0);
@@ -251,25 +259,32 @@ fn a_slanted_rim_crosses_the_seam_away_from_its_own_end() {
         })
         .sum::<f64>()
         * (PI / 32.0);
-    for d in [1.0, 4.0] {
-        let (out, a) = left(&mut k, &cut, &[rim], d);
-        let want = 280.0 * PI - round * d;
-        assert!((a - want).abs() < 1e-5 * want, "{d}: {a} against {want}");
+    for (s, d) in [(1.0, 1.0), (1.0, 4.0), (0.01, 4.0), (100.0, 4.0)] {
+        let cut = up_to_rim(&mut k, round_scaled(SLANTED, s), 14.0, s);
+        let rim = edge_at(&k, &cut.0, [0.0, 10.0 * s, 17.0 * s]);
+        let (out, a) = left(&mut k, &cut, &[rim], d * s);
+        let want = (280.0 * PI - round * d) * s * s;
+        assert!(
+            (a - want).abs() < 1e-5 * want,
+            "{s} {d}: {a} against {want}"
+        );
         // its highest and lowest points move straight down the cylinder
-        edge_at(&k, &out, [0.0, 10.0, 17.0 - d]);
-        edge_at(&k, &out, [0.0, -10.0, 11.0 - d]);
+        edge_at(&k, &out, [0.0, 10.0 * s, (17.0 - d) * s]);
+        edge_at(&k, &out, [0.0, -10.0 * s, (11.0 - d) * s]);
         // the seam is cut on itself, not where the rim's own end went: below the line straight
         // across the slope there, d sqrt(1 + 0.3^2) down, less than a tenth of d off it
         let corner = out
             .vertex_list()
             .iter()
             .map(|&v| out.vertex(v).unwrap().point)
-            .find(|p| p.z > 1.0)
+            .find(|p| p.z > s)
             .expect("the moved rim's corner");
         assert!(corner.y.abs() < 10.0 * TOL && corner.x > 0.0, "{corner:?}");
-        let down = 14.0 - corner.z;
-        assert!((down - d * 1.09_f64.sqrt()).abs() < 0.1 * d, "{down}");
+        let down = 14.0 - corner.z / s;
+        assert!((down - d * 1.09_f64.sqrt()).abs() < 0.1 * d, "{s}: {down}");
     }
+    let cut = up_to_rim(&mut k, slanted_rim(), 14.0, 1.0);
+    let rim = edge_at(&k, &cut.0, [0.0, 10.0, 17.0]);
     let l = longest(&mut k, &cut, &[rim], 11.5);
     assert!((11.0 - l).abs() < 1e-3, "{l}");
 }
@@ -328,11 +343,19 @@ fn a_whole_cylinder_s_hole_is_kept_or_refuses_the_rim() {
 
 /// The whole cylinder of radius 10, 15 high, with a notch in its top down to z = 14 at the seam, 10
 /// degrees to either side. The rest of the rim pulled back 5 passes both sides of the notch and
-/// meets the seam from both, carried on to it: a whole rim at z = 10, 200 pi.
+/// meets the seam from both, carried on to it: a whole rim at z = 10, 200 pi. The same at 1/100 and
+/// 100 times its size.
 #[test]
 fn a_rim_notched_at_the_seam_is_carried_on_to_it() {
+    for s in [1.0, 0.01, 100.0] {
+        notched_rim(s);
+    }
+}
+
+/// [`a_rim_notched_at_the_seam_is_carried_on_to_it`] `s` times its size.
+fn notched_rim(s: f64) {
     let mut k = Kernel::default();
-    let surface = round_surface(&k, 10.0, 10.0, 20.0);
+    let surface = round_surface(&k, 10.0 * s, 10.0 * s, 20.0 * s);
     // z falling from 15 to 14 over the turn `from` to `to` (degrees): the unrolled straight line,
     // as the quadratic arc's net with its heights even along it
     let slope = |from: f64, to: f64, za: f64, zb: f64| {
@@ -341,9 +364,9 @@ fn a_rim_notched_at_the_seam_is_carried_on_to_it() {
         let at = |deg: f64, r: f64, z: f64, wt: f64| {
             let t = deg * PI / 180.0;
             CPoint {
-                x: r * det::cos(t) * wt,
-                y: r * det::sin(t) * wt,
-                z: z * wt,
+                x: r * det::cos(t) * wt * s,
+                y: r * det::sin(t) * wt * s,
+                z: z * wt * s,
                 w: wt,
             }
         };
@@ -355,24 +378,32 @@ fn a_rim_notched_at_the_seam_is_carried_on_to_it() {
         let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         Curve::from(BSplineCurve::from_data(3, 2, 5, 2, &net, &knots).unwrap())
     };
-    let rim = Curve::from(create_arc(Point3::new(0.0, 0.0, 15.0), 10.0, 10.0, 350.0).unwrap());
+    let rim =
+        Curve::from(create_arc(Point3::new(0.0, 0.0, 15.0 * s), 10.0 * s, 10.0, 350.0).unwrap());
     let (b, f) = face_on(
         &mut k,
         surface,
         vec![
-            (circle(0.0, 10.0), OrientType::Same),
-            (line([10.0, 0.0, 0.0], [10.0, 0.0, 14.0]), OrientType::Same),
+            (circle(0.0, 10.0 * s), OrientType::Same),
+            (
+                line([10.0 * s, 0.0, 0.0], [10.0 * s, 0.0, 14.0 * s]),
+                OrientType::Same,
+            ),
             (slope(350.0, 360.0, 15.0, 14.0), OrientType::Opposite),
             (rim, OrientType::Opposite),
             (slope(0.0, 10.0, 14.0, 15.0), OrientType::Opposite),
-            (line([10.0, 0.0, 14.0], [10.0, 0.0, 0.0]), OrientType::Same),
+            (
+                line([10.0 * s, 0.0, 14.0 * s], [10.0 * s, 0.0, 0.0]),
+                OrientType::Same,
+            ),
         ],
     );
-    let e = edge_at(&k, &b, [0.0, 10.0, 15.0]);
-    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0 * s, 15.0 * s]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0 * s).unwrap();
     let a = area(&k, &mut out.brep, out.face);
-    assert!((a - 200.0 * PI).abs() < 1e-5 * 200.0 * PI, "{a}");
-    edge_at(&k, &out.brep, [0.0, 10.0, 10.0]);
+    let want = 200.0 * PI * s * s;
+    assert!((a - want).abs() < 1e-5 * want, "{s}: {a} against {want}");
+    edge_at(&k, &out.brep, [0.0, 10.0 * s, 10.0 * s]);
 }
 
 /// A whole cylinder whose top has steps: z = 12 from 180 degrees on round to the seam, 6 from 90

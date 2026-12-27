@@ -43,8 +43,8 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError,
-    GeodesicOffset, Overrun, Side,
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
+    Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -57,7 +57,7 @@ use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
-use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+use crate::query::curve_surface_gap::curve_surface_gap_bound_over_seams;
 use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
@@ -97,7 +97,7 @@ pub const GROWTH: f64 = 1.0 + REACH;
 const SAMPLES: u32 = 32;
 
 /// A proved bound on how far `piece` (a moved edge's piece, [`offset_by_pieces`]) strays from `s`
-/// over `dom` ([`curve_surface_gap_bound_within`], held to `tol`: past it, infinite), or `None`
+/// over `dom` ([`curve_surface_gap_bound_over_seams`], held to `tol`: past it, infinite), or `None`
 /// where it is not enclosed: a kernel that skips its proofs ("Certify geometry" off), a
 /// procedural blend (its net, which the bound reads, only approximates the definition it
 /// evaluates by), a surface with no net the bound takes, or a piece the bisection cannot
@@ -117,7 +117,7 @@ fn moved_edge_gap(
         None
     } else {
         let span = piece.natural_interval();
-        curve_surface_gap_bound_within(
+        curve_surface_gap_bound_over_seams(
             k,
             s,
             dom,
@@ -780,21 +780,12 @@ pub(super) fn offset_by_pieces(
         let mut part = curve.copy(k)?;
         let mut span = Extent1d::from_raw(*a, *z);
         part.trim(k, &mut span, TrimMode::Silent)?;
+        let off =
+            geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let made = |fine: f64| -> Result<(GeodesicOffset, f64)> {
-            let off =
-                geodesic_offset(k, s, dom, &part, &span, distance, side, fine).map_err(overran)?;
-            let between =
-                geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, fine)
-                    .map_err(overran)?;
-            Ok((off, between))
-        };
-        let (mut off, mut between) = made(0.1 * tol)?;
-        // within it at the middles, where the stations stop doubling, and past it at a quarter
-        // point: made again finer, its stations doubled on and its geodesics settled closer
-        if off.worst <= 0.1 * tol && between > 0.1 * tol {
-            (off, between) = made(0.01 * tol)?;
-        }
+        let between =
+            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
+                .map_err(overran)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance

@@ -44,7 +44,7 @@ use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{det, Point2, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
@@ -70,9 +70,9 @@ const NEWTON_CUTS: usize = 3;
 /// A knot line this small a fraction of a step from either end is not cut at.
 const CUT_MARGIN: f64 = 1e-9;
 
-/// The most times [`geodesic_from`] runs a geodesic that stopped at a side short of half its
-/// length again, twice as far as it got: each run at most halves the length, and 2^64 is past any
-/// ratio of finite lengths a tolerance resolves.
+/// The most lengths [`geodesic_from`] asks a geodesic that stops at a side for: each at most half
+/// the one before, or at least twice the longest it has run whole, and 2^64 is past any ratio of
+/// finite lengths a tolerance resolves.
 const EXIT_HALVINGS: usize = 64;
 
 /// The reason of an offset whose geodesics run out of the surface's parameter box ([`leaves`]).
@@ -382,7 +382,7 @@ pub fn geodesic_end(
 /// Where it meets the box: the box's sides are among the knot lines a step is cut at, so the
 /// geodesic is integrated up to the side and stops there, moving out across it; the length it
 /// ran is settled as its end is (the step count doubled until two successive lengths lie within
-/// a tenth of `tolerance`).
+/// a tenth of `tolerance`), over a length it runs at least half of, whatever `length` is.
 ///
 /// # Errors
 /// `InvalidInput` for a length or a tolerance not finite and positive, a point with no foot, a
@@ -418,8 +418,11 @@ pub fn geodesic_from(
     let (a, b) = Shoot::parameter_direction(&d, along)?;
     let start = [uv.x, uv.y, a, b];
     // the point the geodesic reaches `s` along, settled; and the length it ran where it
-    // stopped at a side of the box
-    let at = |s: f64| -> Result<(Point3, Option<f64>)> {
+    // stopped at a side of the box. One that stops short of half of `s` at two step counts in
+    // turn is given as it is at the second, not settled: its steps are longer than the part it
+    // runs is worth, and doubling them need not settle it. (Not where it stops short of
+    // `clear`, which it is known to run: its steps are too long to tell.)
+    let at = |s: f64, clear: f64| -> Result<(Point3, Option<f64>)> {
         if s <= 0.0 {
             return Ok((d.p, None));
         }
@@ -438,6 +441,11 @@ pub fn geodesic_from(
             if next.0.distance(last.0) <= shoot.settle && same_stop {
                 return Ok(next);
             }
+            if let (Some(x), Some(y)) = (next.1, last.1) {
+                if x.max(y) < 0.5 * s && x.min(y) > clear {
+                    return Ok(next);
+                }
+            }
             last = next;
         }
         Err(GeodesicError::Kernel(SolidError::NotConverged {
@@ -448,18 +456,36 @@ pub fn geodesic_from(
     // the length on the surface: all of it, or up to the side it meets. A geodesic stopping
     // short of half its length was integrated in steps longer than the part it ran (the last
     // one cut at the side in a single step): it is run again only twice as far as it got, until
-    // it runs at least half the length asked (each run halves the length at least)
+    // it runs at least half the length asked. One that then runs all of that is run on, twice
+    // as far at a time, up to `length` or the side; or no farther, where a longer one stops short
+    // of what it has run (it drifts out across a side, within the settling so far)
     let mut ask = length;
-    let mut stopped = at(ask)?.1;
-    let mut run = stopped.unwrap_or(ask);
+    let mut clear = 0.0_f64;
+    let mut found = None;
     for _ in 0..EXIT_HALVINGS {
-        if !(stopped.is_some() && run < 0.5 * ask) {
-            break;
-        }
-        ask = 2.0 * run;
-        stopped = at(ask)?.1;
-        run = stopped.unwrap_or(ask);
+        let stopped = at(ask, clear)?.1;
+        ask = match stopped {
+            Some(ran) if ran <= clear && clear > 0.0 => {
+                found = Some((clear, None));
+                break;
+            }
+            Some(ran) if ran > 0.0 && ran < 0.5 * ask => 2.0 * ran,
+            None if ask < length => {
+                clear = ask;
+                (2.0 * ask).min(length)
+            }
+            _ => {
+                found = Some((stopped.unwrap_or(ask), stopped));
+                break;
+            }
+        };
     }
+    let Some((run, stopped)) = found else {
+        return Err(GeodesicError::Kernel(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(EXIT_HALVINGS).unwrap_or(u32::MAX),
+        }));
+    };
     // stopped at a side within the settling of its start (a geodesic that ran all its length,
     // however short, did not leave)
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
@@ -470,7 +496,7 @@ pub fn geodesic_from(
     }
     // a station short of the side by no more than the settling is on the geodesic to it
     let on = |s: f64| -> Result<Point3> {
-        let (p, stopped) = at(s)?;
+        let (p, stopped) = at(s, s)?;
         if stopped.is_some_and(|ran| s - ran > shoot.settle) {
             return Err(leaves());
         }
@@ -795,14 +821,27 @@ impl<'a> Shoot<'a> {
 }
 
 impl Shoot<'_> {
-    /// `uv` taken into the parameter box, across a periodic surface's seam where it runs over
-    /// one; `None` where it lies outside the box (by more than `EFF_ZERO_DEG`, the tolerance
-    /// [`Extent2d::contains_periodic_point`] reads a zero as).
+    /// `uv` taken into the parameter box: across a periodic surface's seam by whole periods
+    /// wherever it runs over one, however little (left past the box it would be read on the seam
+    /// itself, so far off as it lies past it, at every step count); `None` where it lies outside
+    /// the box across a side that is not a seam, by more than `EFF_ZERO_DEG` (nearer, the surface
+    /// is read on the side).
     fn inside(&self, uv: Point2) -> Option<Point2> {
-        let (inside, at) =
-            self.domain
-                .contains_periodic_point(uv, self.periods.0, self.periods.1, 0.0);
-        inside.then_some(at)
+        let within = |x: f64, side: Extent1d, period: f64| {
+            if period > 0.0 {
+                let (lo, hi) = (side.min(), side.max());
+                if lo <= x && x <= hi {
+                    return Some(x);
+                }
+                let turned = x - ((x - lo) / period).floor() * period;
+                return (turned <= hi + EFF_ZERO_DEG).then(|| turned.clamp(lo, hi));
+            }
+            side.contains_value(x, EFF_ZERO_DEG).then_some(x)
+        };
+        Some(Point2::new(
+            within(uv.x, self.domain.u_interval(), self.periods.0)?,
+            within(uv.y, self.domain.v_interval(), self.periods.1)?,
+        ))
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
