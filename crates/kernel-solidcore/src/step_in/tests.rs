@@ -15322,8 +15322,9 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
 }
 
 /// Writes the CLOSED_SHELL of a prism to `s`, its entities numbered on from `next`: `corners` is its
-/// outline at the bottom, counter-clockwise from above, then at the top, each side a PLANE.
-fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]]) -> u64 {
+/// outline at the bottom, counter-clockwise from above, then at the top, each side a PLANE, but the one
+/// from corner `round.0` a quarter round about the point `round.1`.
+fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]], round: Option<(usize, [f64; 2])>) -> u64 {
     let n = corners.len() / 2;
     let mut add = |line: String| {
         *next += 1;
@@ -15349,6 +15350,14 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]]) -> u64 {
             let z = cycle[(k + 1) % cycle.len()];
             let (lo, hi) = (a.min(z), a.max(z));
             let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                if let Some((_, [x, y])) = round.filter(|r| lo % n == r.0 && hi == lo + 1) {
+                    let r = (corners[lo][0] - x).hypot(corners[lo][1] - y);
+                    let point = add(format!("CARTESIAN_POINT('',{})", xyz([x, y, corners[lo][2]])));
+                    let axis = add(format!("DIRECTION('',{})", xyz([0.0, 0.0, 1.0])));
+                    let axes = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{axis},$)"));
+                    let circle = add(format!("CIRCLE('',#{axes},{r:.17E})"));
+                    return add(format!("EDGE_CURVE('',#{},#{},#{circle},.T.)", vertices[lo], vertices[hi]));
+                }
                 let point = add(format!("CARTESIAN_POINT('',{})", xyz(corners[lo])));
                 let way = add(format!("DIRECTION('',{})", xyz(minus(corners[hi], corners[lo]))));
                 let vector = add(format!("VECTOR('',#{way},1.)"));
@@ -15366,7 +15375,16 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]]) -> u64 {
         let origin = add(format!("CARTESIAN_POINT('',{})", xyz(corners[cycle[0]])));
         let (z, x) = (add(format!("DIRECTION('',{})", xyz(normal))), add(format!("DIRECTION('',{})", xyz(x))));
         let axes = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"));
-        let plane = add(format!("PLANE('',#{axes})"));
+        let plane = match round.filter(|r| f == r.0 + 2) {
+            Some((k, [x, y])) => {
+                let r = (corners[k][0] - x).hypot(corners[k][1] - y);
+                let point = add(format!("CARTESIAN_POINT('',{})", xyz([x, y, 0.0])));
+                let axis = add(format!("DIRECTION('',{})", xyz([0.0, 0.0, 1.0])));
+                let axes = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{axis},$)"));
+                add(format!("CYLINDRICAL_SURFACE('',#{axes},{r:.17E})"))
+            }
+            None => add(format!("PLANE('',#{axes})")),
+        };
         let ring = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
         let bound = add(format!("FACE_OUTER_BOUND('',#{ring},.T.)"));
         faces.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
@@ -15378,7 +15396,8 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]]) -> u64 {
 /// each `(corner, leg, off)`: the corner counted from (0, 0) counter-clockwise, the side `leg` * sqrt(2)
 /// wide, its two top corners `off` above the top PLANE. With `wall`, the block has a 1 mm high hollow at
 /// half its height, whose upright corner line runs `wall` mm inside both faces at the corner (20, 0).
-fn block_with_narrow_sides(sides: &[(usize, f64, f64)], wall: Option<f64>, accuracy: f64) -> String {
+/// With `round`, the last side is a quarter round of radius `leg` instead of flat.
+fn block_with_narrow_sides(sides: &[(usize, f64, f64)], round: bool, wall: Option<f64>, accuracy: f64) -> String {
     let mut outline = Vec::new();
     // each corner with the way its outline comes in and the way it goes on
     let corners = [
@@ -15399,12 +15418,14 @@ fn block_with_narrow_sides(sides: &[(usize, f64, f64)], wall: Option<f64>, accur
     let mut corners: Vec<[f64; 3]> = outline.iter().map(|&([x, y], _)| [x, y, 0.0]).collect();
     corners.extend(outline.iter().map(|&([x, y], off)| [x, y, 5.0 + off]));
     let (mut s, mut next) = (String::from(HEAD), 200);
-    let shell = prism_shell(&mut s, &mut next, &corners);
+    // (only used at the corner (0, 10), whose side is the outline's last)
+    let round = sides.last().filter(|_| round).map(|&(_, leg, _)| (outline.len() - 2, [leg, 10.0 - leg]));
+    let shell = prism_shell(&mut s, &mut next, &corners, round);
     let solid = if let Some(wall) = wall {
         let (x, y) = ([18.0, 20.0 - wall], [wall, 2.0]);
         let corners: Vec<[f64; 3]> =
             [2.0, 3.0].into_iter().flat_map(|z| [[x[0], y[0], z], [x[1], y[0], z], [x[1], y[1], z], [x[0], y[1], z]]).collect();
-        let hollow = prism_shell(&mut s, &mut next, &corners);
+        let hollow = prism_shell(&mut s, &mut next, &corners, None);
         s += &format!("#{}=ORIENTED_CLOSED_SHELL('',*,#{hollow},.F.);\n", next + 1);
         s += &format!("#{}=BREP_WITH_VOIDS('Block',#{shell},(#{}));\n", next + 2, next + 1);
         next + 2
@@ -15421,7 +15442,7 @@ fn block_with_narrow_sides(sides: &[(usize, f64, f64)], wall: Option<f64>, accur
 
 /// [`block_with_narrow_sides`] with one side and no hollow.
 fn block_with_a_narrow_side_off_its_top(leg: f64, off: f64, accuracy: f64) -> String {
-    block_with_narrow_sides(&[(1, leg, off)], None, accuracy)
+    block_with_narrow_sides(&[(1, leg, off)], false, None, accuracy)
 }
 
 /// The bodies of `text`'s import as its check left them (healed where they are), and what it says.
@@ -15512,7 +15533,7 @@ fn a_sound_narrow_side_stays() {
 #[test]
 fn a_sound_narrow_side_stays_beside_one_that_is_healed() {
     for (corner, faces) in [(3, 7), (2, 8)] {
-        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (corner, 1.2e-2, 8e-3)], None, 1e-3));
+        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (corner, 1.2e-2, 8e-3)], false, None, 1e-3));
         let healed = issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("a side at most 4.24e-3 mm wide"));
         assert_eq!((bodies[0].body.face_count(), healed), (faces, faces == 7), "{corner}: {issues:?}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), !healed, "{corner}: {issues:?}");
@@ -15528,9 +15549,32 @@ fn a_sound_narrow_side_stays_beside_one_that_is_healed() {
 #[test]
 fn a_narrow_side_stays_where_a_widened_edge_would_reach_a_wall() {
     for (wall, faces) in [(0.5, 12), (3.5e-3, 13)] {
-        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2)], Some(wall), 1e-3));
+        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2)], false, Some(wall), 1e-3));
         let healed = issues.iter().any(|i| i.detail.contains("made one edge"));
         assert_eq!((bodies[0].body.face_count(), healed), (faces, faces == 12), "{wall}: {issues:?}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), !healed, "{wall}: {issues:?}");
+    }
+}
+
+/// A sound quarter round across from the narrow side that is healed stays: its arc is 0.0168 mm long,
+/// over twice its 0.008 mm gap, so the check passes it, though its ends are only 0.0151 mm apart.
+#[test]
+fn a_sound_narrow_round_stays_beside_a_side_that_is_healed() {
+    let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (3, 1.07e-2, 8e-3)], true, None, 1e-3));
+    assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("a side at most 4.24e-3 mm wide")), "{issues:?}");
+    assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{issues:?}");
+    let faces = &bodies[0].body.record().faces;
+    assert_eq!((faces.len(), faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. })).count()), (7, 1));
+}
+
+/// Two narrow sides that fail the check both go. Where the gap at the second is too wide for a
+/// tolerance, the first still goes, and the import says what is left.
+#[test]
+fn each_narrow_side_goes_whatever_else_the_part_fails() {
+    for (off, faces) in [(1e-2, 6), (3e-2, 7)] {
+        let (bodies, issues) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (3, 3e-3, off)], false, None, 1e-3));
+        assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made one edge")), "{off}: {issues:?}");
+        assert_eq!(bodies[0].body.face_count(), faces, "{off}");
+        assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
     }
 }
