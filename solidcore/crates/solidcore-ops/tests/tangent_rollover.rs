@@ -6716,6 +6716,83 @@ fn edge_contact_section(r: f64, h: f64) -> f64 {
     r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
 }
 
+/// The report's block, closed slot and rib. Mirroring x changes the edge-use orientations.
+fn rib_beside_closed_slot(side: f64, slot_top: f64) -> Body {
+    let block = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+    let slot_x = if side > 0.0 { 4.0 } else { -8.0 };
+    let slot = make_box([slot_x, -5.0, -1.0], [4.0, 6.0, slot_top + 1.0]).unwrap();
+    let slotted = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let rib = make_box([-3.0, -1.0, 0.0], [6.0, 7.0, 10.0]).unwrap();
+    boolean(slotted, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The 40*20*20 block loses 4*5*12 to the slot and gains 6*6*10 for the rib:
+/// 16120 mm^3 before rounding. In the XY section put the joint at (0,0), the rim at (1,0).
+/// The Rr ball tangent to the wall has centre (r,s), s = sqrt(2r-1). The fill is
+/// integral from x=0 to 1 of s-sqrt(r^2-(x-r)^2), i.e. `edge_contact_section(r,1)`.
+/// It is swept 10 mm in z. At R5, s=3 and the fill is 10*(9-12.5*asin(0.6)) =
+/// 9.5623614008 mm^3. A contact at x=3+r landing at/past the slot's far rim x=8 does
+/// not erase the first boundary x=4 crossed by the band.
+#[test]
+fn a_rib_foot_round_crossing_a_closed_slot_rolls_on_its_near_rim() {
+    fixes();
+    for side in [-1.0, 1.0] {
+        for (r, reported_fill) in [(4.9, 9.4458), (5.0, 9.5624), (5.1, 9.6775), (6.0, 10.6585)] {
+            let b = rib_beside_closed_slot(side, 12.0);
+            let before = b.volume(1e-9).unwrap();
+            assert!((before - 16120.0).abs() < 1e-6, "unrounded volume {before}");
+            let e = edge_at(&b, [side * 3.0, 0.0, 5.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "side {side}, R{r}: {report}");
+            let fill = 10.0 * edge_contact_section(r, 1.0);
+            assert!(
+                (fill - reported_fill).abs() < 0.00005,
+                "report's R{r}: {fill}"
+            );
+            let after = b.volume(1e-9).unwrap();
+            assert!(
+                (after - before - fill).abs() < 1e-6,
+                "side {side}, R{r}: added {}, expected {fill}",
+                after - before
+            );
+        }
+    }
+}
+
+/// A slot ending just above the joint must give the same edge contact; a round that fits
+/// the 1 mm strip keeps the ordinary quarter-circle spandrel, with no edge rollover.
+/// The open-top slot (top at 20) already rolls on its near rim and must keep that result.
+#[test]
+fn a_closed_slot_near_a_rib_keeps_small_rounds_and_short_roofs_correct() {
+    fixes();
+    for (r, slot_top) in [
+        (0.5, 12.0),
+        (1.0, 12.0),
+        (4.9, 10.1),
+        (5.0, 10.1),
+        (5.0, 20.0),
+    ] {
+        let b = rib_beside_closed_slot(1.0, slot_top);
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [3.0, 0.0, 5.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R{r}, slot top {slot_top}: {report}");
+        let fill = if r <= 1.0 {
+            10.0 * r * r * (1.0 - PI / 4.0)
+        } else {
+            10.0 * edge_contact_section(r, 1.0)
+        };
+        let after = b.volume(1e-9).unwrap();
+        assert!(
+            (after - before - fill).abs() < 1e-6,
+            "R{r}, slot top {slot_top}: added {}, expected {fill}",
+            after - before
+        );
+    }
+}
+
 fn rib_on_plate(h: f64) -> Body {
     let p = make_box([-10.0, -10.0, -2.0], [20.0, 20.0, 2.0]).unwrap();
     let w = make_box([-1.0, -10.0, 0.0], [2.0, 20.0, h]).unwrap();

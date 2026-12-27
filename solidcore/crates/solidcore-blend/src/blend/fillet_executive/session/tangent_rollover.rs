@@ -1933,6 +1933,27 @@ fn sides_wholly_off(
     if candidates.iter().all(Vec::is_empty) {
         return Ok(None);
     }
+    // Face membership of the contact alone misses a closed opening: the band may cross its
+    // near rim and land back on the same face. In the planar prismatic case decide from the
+    // first boundary of the whole band, and keep only that rim's existing pipe candidate.
+    let mut crossed_rims = [None, None];
+    for (rail, (crossed, found)) in crossed_rims.iter_mut().zip(&mut candidates).enumerate() {
+        if !found.iter().any(|r| r.onto_edge) {
+            continue;
+        }
+        let rim = crate::blend::fillet_tangent_rollover::planar_band_first_edge(
+            k,
+            target,
+            inputs.edge,
+            inputs.faces,
+            inputs.offsets,
+            rail,
+        )?;
+        if let Some(rim) = rim.filter(|&rim| found.iter().any(|r| r.onto_edge && r.edge == rim)) {
+            found.retain(|r| r.onto_edge && r.edge == rim);
+            *crossed = Some(rim);
+        }
+    }
     let tolerance = target.tolerance();
     // a side rolling onto an edge is classified on the copy, and the sections too where no side
     // rolls over a smooth edge: the classifications build edge uses' UV trims
@@ -2022,6 +2043,9 @@ fn sides_wholly_off(
             super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
         };
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
+            if crossed_rims.get(rail).is_some_and(Option::is_some) {
+                continue; // the entire trimmed band crosses this rim, irrespective of its contact
+            }
             if *off_face {
                 let on: &mut Brep = if onto.get(rail) == Some(&true) {
                     copy_of(&mut copy, target)?
@@ -2064,6 +2088,7 @@ fn sides_wholly_off(
         &curve,
         ivl,
         onto,
+        crossed_rims,
         over_smooth,
         tolerance,
         first_section.as_ref(),
@@ -2089,6 +2114,8 @@ fn sides_wholly_off(
 /// its own face past an end vertex along the edge's line continuation (e.g. a concave fillet
 /// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
 /// Smooth-edge rollovers (`!onto[rail]`) are never touched.
+/// Nor are `crossed_rims`: their whole trimmed band is proved to cross the rim between square
+/// ends. A contact beyond those ends belongs to another part of the face, not to this rail.
 ///
 /// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
 /// the side edges' actual backward excursion without overshooting into unrelated parts of a
@@ -2105,6 +2132,7 @@ fn clear_rails_entering_face_past_ends(
     curve: &Curve,
     ivl: crate::geom::extent1d::Extent1d,
     onto: [bool; 2],
+    crossed_rims: [Option<EdgeId>; 2],
     over_smooth: bool,
     tolerance: f64,
     first_section: Option<&TsectPnt>,
@@ -2112,7 +2140,12 @@ fn clear_rails_entering_face_past_ends(
     wholly_off: &mut [bool; 2],
 ) -> Result<()> {
     const EXT_SAMPLES: u32 = SAMPLES * 2;
-    let has_onto_off = |wo: &[bool; 2]| onto.iter().zip(wo.iter()).any(|(&o, &w)| o && w);
+    let has_onto_off = |wo: &[bool; 2]| {
+        onto.iter()
+            .zip(wo)
+            .zip(&crossed_rims)
+            .any(|((&o, &w), rim)| o && w && rim.is_none())
+    };
     if !has_onto_off(wholly_off) {
         return Ok(());
     }
@@ -2171,7 +2204,10 @@ fn clear_rails_entering_face_past_ends(
                 break;
             }
             for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
-                if *off_face && onto.get(rail) == Some(&true) {
+                if *off_face
+                    && onto.get(rail) == Some(&true)
+                    && crossed_rims.get(rail) == Some(&None)
+                {
                     let on = copy_of(copy, target)?;
                     let cl = classify(k, on, face, section.uv_pos(side_of(rail)), tolerance)?;
                     if !off(cl) {

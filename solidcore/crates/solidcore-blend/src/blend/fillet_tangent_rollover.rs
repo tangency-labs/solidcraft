@@ -32,6 +32,7 @@
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `planar_band_first_edge` (crate) | none (solidcore-native) |
 //! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
@@ -39,7 +40,7 @@
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::extent1d::Extent1d;
@@ -238,6 +239,111 @@ impl PlanarSection {
         let c = (self.centre.0 - na * offset, self.centre.1 - nb * offset);
         Some(self.m + self.x * c.0 + self.y * c.1)
     }
+}
+
+/// The first boundary crossed by a planar round's band, even when its contact lands back on
+/// the same face beyond an opening. Only a straight-sided band between square planar ends is
+/// decided here: its section is constant over the entire trimmed rail. Other ends keep the
+/// section probe's decision. The caller still checks that the boundary is a sharp convex rim
+/// and that its pipe carries the ball.
+///
+/// # Errors
+/// Those of the topology queries, the planar section and the band containment proof.
+pub(crate) fn planar_band_first_edge(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+    rail: usize,
+) -> Result<Option<EdgeId>> {
+    let Some(&face) = faces.get(rail) else {
+        return Ok(None);
+    };
+    // These are exact lines and planes, rather than sampled recognitions of curved geometry.
+    if !edge::curve(target, filleted)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_))) {
+        return Ok(None);
+    }
+    for &f in &faces {
+        if !crate::topology::face::p2::surface(target, f)?
+            .is_some_and(|s| matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Plane(_)))
+        {
+            return Ok(None);
+        }
+    }
+    let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
+        return Ok(None);
+    };
+    // An oblique or curved end can extend the actual rail past the joint's endpoint. Do not
+    // use the joint's span as a proof of that rail's span in that case.
+    let (Some(start), Some(end)) = edge::start_end_vertices(target, filleted)? else {
+        return Ok(None);
+    };
+    for v in [start, end] {
+        let mut has_end = false;
+        for f in crate::topology::vertex::faces(target, v)? {
+            k.check_cancelled(OP)?;
+            if faces.contains(&f) {
+                continue;
+            }
+            let Some(surface) = crate::topology::face::p2::surface(target, f)? else {
+                return Ok(None);
+            };
+            let crate::surface::surface::p2::SurfaceKind::Plane(plane) = surface.kind() else {
+                return Ok(None);
+            };
+            let skew = plane.position().z_axis().cross(section.d).length();
+            if !skew.is_finite() || skew > DIR_TOL {
+                return Ok(None);
+            }
+            has_end = true;
+        }
+        if !has_end {
+            return Ok(None);
+        }
+    }
+    for e in face_p4::edges(target, face, None, false, None)? {
+        k.check_cancelled(OP)?;
+        if !edge::curve(target, e)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_))) {
+            return Ok(None);
+        }
+    }
+    let (Some(&normal), Some(&offset)) = (section.n2.get(rail), offsets.get(rail)) else {
+        return Ok(None);
+    };
+    let profile = Profile::Line { n: normal, h: 0.0 };
+    let Some(contact) = profile.contact(offset, section.centre) else {
+        return Ok(None);
+    };
+    let tol = target.tolerance();
+    let Some(reach) = profile.travel(contact, contact, tol) else {
+        return Ok(None);
+    };
+    let frame = FarEdgeSection {
+        filleted,
+        d: section.d,
+        ends: section.ends,
+        m: section.m,
+        x: section.x,
+        y: section.y,
+        tol,
+    };
+    let Some(rim) = nearest_far_edge(k, target, &frame, face, profile, contact)? else {
+        return Ok(None);
+    };
+    if !reach.is_finite() || reach <= rim.along + tol {
+        return Ok(None);
+    }
+    // No other boundary may cut the strip from the joint to this rim. In particular a
+    // shorter opening in front of a full-span rim must not be skipped over.
+    let band = RolledBand {
+        far_edge: filleted,
+        far_point: (0.0, 0.0),
+        into: (contact.0 / reach, contact.1 / reach),
+        reach: rim.along,
+        margin: 0.0,
+    };
+    Ok(band_within_plane_face(k, target, &frame, face, &band)?.then_some(rim.edge))
 }
 
 /// The section of the constant round of signed offsets `offsets` on `faces` across the middle

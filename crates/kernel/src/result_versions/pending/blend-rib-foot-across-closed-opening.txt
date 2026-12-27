@@ -1,0 +1,1 @@
+blend: a planar concave round whose band crosses a closed opening rolls on the near rim even when its contact returns to the same face (#42577)
