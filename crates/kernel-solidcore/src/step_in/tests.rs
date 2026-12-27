@@ -15320,3 +15320,94 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
+
+/// A 5 mm high prism over `outline` (counter-clockwise from above), its top corner over the
+/// outline's corner `loose` written `off` above the top PLANE, in a file stating `accuracy`.
+fn prism_with_a_loose_corner(outline: &[[f64; 2]], loose: usize, off: f64, accuracy: f64) -> String {
+    let n = outline.len();
+    let at = |i: usize| -> [f64; 3] {
+        let [x, y] = outline[i % n];
+        [
+            x,
+            y,
+            if i < n {
+                0.0
+            } else if i == n + loose {
+                5.0 + off
+            } else {
+                5.0
+            },
+        ]
+    };
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let mut w = Entities::default();
+    let vertices: Vec<usize> = (0..2 * n).map(|i| w.vertex(at(i))).collect();
+    let mut edges = std::collections::HashMap::new();
+    let mut cycles: Vec<Vec<usize>> = vec![(0..n).rev().collect(), (n..2 * n).collect()];
+    cycles.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+    let mut faces = Vec::new();
+    for (f, cycle) in cycles.iter().enumerate() {
+        let mut uses = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                let (p, d) = (at(lo), minus(at(hi), at(lo)));
+                let point = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]));
+                let way = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+                let vector = w.add(format!("VECTOR('',#{way},1.)"));
+                let line = w.add(format!("LINE('',#{point},#{vector})"));
+                w.add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[lo], vertices[hi]))
+            });
+            uses.push((edge, a == lo));
+        }
+        let along = minus(at(cycle[1]), at(cycle[0]));
+        let axis = match f {
+            0 => w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            1 => w.axis([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            _ => w.axis(at(cycle[0]), [along[1], -along[0], 0.0], along),
+        };
+        let plane = w.add(format!("PLANE('',#{axis})"));
+        faces.push(step_face_with_bounds(&mut w, &[&uses], plane, true));
+    }
+    w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", &format!("LENGTH_MEASURE({accuracy:?})"))
+}
+
+/// #42543: one loose corner made our export state its tolerance as the whole body's accuracy, and
+/// a slot, rib, step or chamfer smaller than that was gone when the file was opened again. The
+/// details stay now, through two exports, and no part needs repair that did not before.
+#[test]
+fn a_loose_corner_does_not_cost_a_parts_details_in_our_own_export() {
+    let w = 0.05;
+    let details: [(&str, Vec<[f64; 2]>, usize, f64); 4] = [
+        (
+            "slot",
+            vec![[0.0, 0.0], [8.0, 0.0], [8.0, 2.0], [8.0 + w, 2.0], [8.0 + w, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
+            6,
+            200.0 - 2.0 * w,
+        ),
+        (
+            "rib",
+            vec![[0.0, 0.0], [8.0, 0.0], [8.0, -2.0], [8.0 + w, -2.0], [8.0 + w, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
+            6,
+            200.0 + 2.0 * w,
+        ),
+        ("step", vec![[0.0, 0.0], [8.0, 0.0], [8.0, w], [20.0, w], [20.0, 10.0], [0.0, 10.0]], 4, 200.0 - 12.0 * w),
+        ("chamfer", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [w, 10.0], [0.0, 10.0 - w]], 1, 200.0 - 0.5 * w * w),
+    ];
+    for (name, outline, loose, area) in details {
+        let mut text = prism_with_a_loose_corner(&outline, loose, 0.1, 0.01);
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            let issues = imp.report.checks.wait().expect("ended");
+            assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{name}, trip {trip}: {issues:?}");
+            assert!(imp.bodies[0].closed, "{name}, trip {trip}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(body.face_count(), outline.len() + 2, "{name}, trip {trip}");
+            // The loose corner's own gap is up to 0.1 mm of height at one corner of the top.
+            let volume = measure(body).unwrap().volume;
+            assert!((volume - 5.0 * area).abs() < 1e-3, "{name}, trip {trip}: {volume} for {}", 5.0 * area);
+            text = step_export(&[body], "part").unwrap();
+        }
+    }
+}

@@ -619,15 +619,22 @@ fn head(header: &Header) -> String {
     text
 }
 
-/// A body's accuracy: the loosest tolerance of its record, edges and vertices, at least
-/// [`MIN_UNCERTAINTY`]. STEP keeps no tolerance per edge, so an edge that lies off its faces (an
-/// intersection curve fitted within its tolerance) is only as good as its context says (#11997).
+/// How many times looser than the accuracy a body states its loosest edge or vertex may be. The
+/// kernel's check refuses one from 1000 times the body's tolerance (`SmBrep::Test #59`, #82), and
+/// a reader may double a gap to cover it; a hundredth leaves room for both.
+const LOOSEST_OVER_ACCURACY: f64 = 100.0;
+
+/// The accuracy a body is written with: its record's tolerance, or a hundredth
+/// ([`LOOSEST_OVER_ACCURACY`]) of its loosest edge's or vertex's where that is more, at least
+/// [`MIN_UNCERTAINTY`].
+///
+/// STEP keeps no tolerance per edge, and a reader takes the one accuracy for every face of the
+/// body. The loosest tolerance itself merged every detail smaller than one loose corner's gap
+/// (#42543). The record's alone may be so much finer than a loose edge that a reader refuses the
+/// body (#11997): it measures the edge's gap itself, but holds it to a multiple of the accuracy.
 fn accuracy(r: &Brep) -> f64 {
-    std::iter::once(r.tolerance)
-        .chain(r.edges.iter().map(|e| e.tolerance))
-        .chain(r.vertices.iter().map(|v| v.tolerance))
-        .filter(|t| t.is_finite())
-        .fold(MIN_UNCERTAINTY, f64::max)
+    let loosest = r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).filter(|t| t.is_finite()).fold(0.0, f64::max);
+    [r.tolerance, loosest / LOOSEST_OVER_ACCURACY].into_iter().filter(|t| t.is_finite()).fold(MIN_UNCERTAINTY, f64::max)
 }
 
 /// A geometric representation context `Context #number` in millimetres, radians and steradians
@@ -1276,7 +1283,8 @@ mod tests {
     /// Each body is written in a context that states its own accuracy, not the loosest of the
     /// bodies beside it: a box beside a box with an edge 0.3 mm off its faces was written as good
     /// to 0.3 mm, and a reader took both as only that good (an Insert Design of the two read the
-    /// first back at 0.3 mm). The file's context still states the loosest, runs of bodies as
+    /// first back at 0.3 mm). The loose box is good to a hundredth of its loose edge's tolerance
+    /// (#42543). The file's context still states the loosest, runs of bodies as
     /// accurate share a context, and a file whose bodies are all as accurate has the one context
     /// it had.
     #[test]
@@ -1292,13 +1300,13 @@ mod tests {
         let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(
             solids_by_context(&text),
-            vec![(Some(own), strings(&["Twin", "Third"])), (Some(0.3), strings(&["Loose"])), (Some(own), strings(&["Tight"]))],
+            vec![(Some(own), strings(&["Twin", "Third"])), (Some(0.3 / 100.0), strings(&["Loose"])), (Some(own), strings(&["Tight"]))],
             "{text}"
         );
         assert_eq!(text.matches("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(").count(), 2, "{text}");
         let ex = p21::parse(&text).unwrap();
         let shape = ex.entities.values().find(|e| e.name() == "SHAPE_REPRESENTATION").unwrap();
-        assert_eq!(crate::units::context(&ex, shape.params()[2].as_ref_id().unwrap()).uncertainty, Some(0.3));
+        assert_eq!(crate::units::context(&ex, shape.params()[2].as_ref_id().unwrap()).uncertainty, Some(0.3 / 100.0));
         // All as accurate: one context, as before.
         let text = bodies(vec![body("Tight", &tight), body("Twin", &tight)], &Header::default()).unwrap();
         assert_eq!(solids_by_context(&text), vec![(Some(own), strings(&["Tight", "Twin"]))]);
