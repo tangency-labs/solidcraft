@@ -26710,6 +26710,64 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
     }
 }
 
+/// solidcraft#35892's review: a ring (a torus) with its top cut flat and a notch 0.1 to 0.3
+/// degrees wide across the flat, on the ring's seam or a little past it, the flat's outer edge
+/// rounded. The seam goes into the notch, the only gap the edge leaves it, and the round builds
+/// as on main. On an earlier state of #35892 a gap that narrow was none, the seam stayed beside
+/// the notch, and the round was refused.
+///
+/// What the round takes off is the integral over z of the area between the ball's circle and the
+/// ring's, from the height they touch at to the flat, less the notch's strip between the two.
+#[test]
+fn a_notched_ring_s_rim_rounds_with_the_ring_s_seam_beside_the_notch() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    // the ring's radii and the flat's height; the notch's width and depth; the round, and what
+    // it takes off
+    let large = ([29.936, 7.123, 2.306], [0.064, 2.146], 1.965, 128.220_258);
+    let small = (
+        [17.543, 4.704, 3.142_272],
+        [0.091_854_828, 0.754],
+        1.34,
+        9.129_255,
+    );
+    for (([major, minor, flat], [width, depth], r, taken), at) in [
+        (large, 0.0525_f64),
+        (large, 100.0),
+        (small, 0.15),
+        (small, 0.3),
+        (small, 100.0),
+    ] {
+        let case = format!("ring {major}, the notch at {at} degrees");
+        let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        let above = make_box([-60.0, -60.0, flat], [120.0, 120.0, 20.0]).unwrap();
+        let ring = solidcore_ops::make_torus([0.0; 3], major, minor).unwrap();
+        let low = [major - 1.4 * minor, -0.5 * width, flat - depth];
+        let notch = make_box(low, [2.8 * minor, width, 20.0]).unwrap();
+        let turn = at.to_radians();
+        let spin = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        notch.transform(&spin).unwrap();
+        let b = cut(cut(ring, above), notch);
+        // the edge's two pieces: from the seam to the notch, and on from there round to the seam
+        let rim = major + (minor * minor - flat * flat).sqrt();
+        let short = turn - (0.5 * width / rim).asin();
+        let edges = [0.5 * short, turn + PI]
+            .map(|t| nearest_edge(&b, [rim * t.cos(), rim * t.sin(), flat]));
+        assert_ne!(edges[0], edges[1], "{case}: the edge's pieces");
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: the rim is refused: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let got = before - b.volume(1e-10).unwrap();
+        assert!(
+            (got - taken).abs() < 1e-5,
+            "{case}: took {got}, not {taken}"
+        );
+    }
+}
+
 /// #23833's plate with its floor loop chamfered 1 along the walls and 0.5 along the floor
 /// (`chamfer_sides`, the first distance along each edge's wall, the face whose outward normal
 /// points least up; for the boss's two pieces, the two faces its seam splits). With the seam at

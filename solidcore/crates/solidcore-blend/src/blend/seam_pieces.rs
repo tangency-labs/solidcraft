@@ -352,12 +352,13 @@ pub fn chain_off_short_seam_pieces(
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
             // where such seams are left, the gone piece is read too: the turn fails, and with it
             // all of them, and the caller blends the body as it is
-            let read = if present.len() == live.len() || turns_seam() {
-                &present
-            } else {
+            let joined = present.len() < live.len();
+            let read = if joined && !turns_seam() {
                 &live
+            } else {
+                &present
             };
-            turned_about_axis(k, b, f, read)?
+            turned_about_axis(k, b, f, read, joined)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
             ball_turned_mid_chain(k, b, f, &present)?
         } else {
@@ -2485,9 +2486,15 @@ fn ball_turned_mid_chain(
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
 /// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap,
-/// or the gap they leave is no wider than twice the kernel's angle tolerance (no seam in it is
-/// off the arcs): the seam stays where it is.
-fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
+/// or, with pieces of the chain `joined` by a turn before, a gap no wider than twice the kernel's
+/// angle tolerance (no seam in it is off the arcs): the seam stays where it is.
+fn turned_about_axis(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    joined: bool,
+) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
         if edge::faces(b, e, None)?.contains(&f) && !edge::is_closed(b, e)? {
@@ -2500,8 +2507,9 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if let Some((turned, _, width)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
         // arcs that go all the way round and meet end to end leave a gap of no width at a
         // vertex they meet at (the rounding of their windows): a seam turned into it would
-        // run through that vertex, within the angle tolerance of the arcs on both sides
-        if width <= 2.0 * k.tolerances.ang_tol_deg {
+        // run through that vertex, within the angle tolerance of the arcs on both sides. (With
+        // no pieces joined any gap is taken: a notch 0.1 degrees wide in a ring's rim is one)
+        if joined && width <= 2.0 * k.tolerances.ang_tol_deg {
             return Ok(None);
         }
         return Ok(Some(turned));
