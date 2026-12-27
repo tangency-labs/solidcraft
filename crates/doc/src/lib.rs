@@ -186,6 +186,7 @@ mod sheet_surface_sides;
 mod sheet_surface_split;
 mod sheet_surface_tab;
 mod sheet_surface_through;
+mod shell_outward;
 pub mod sketch_equation;
 pub mod sketch_pmi;
 pub use sheet_plain_threads::plain_threaded_holes;

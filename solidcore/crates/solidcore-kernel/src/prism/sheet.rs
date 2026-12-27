@@ -10,13 +10,13 @@
 use cad_geom::sort::SliceSort as _;
 use std::collections::HashMap;
 
-use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
+use super::profile::{height, simple_loops_with_data, to_local, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, short_line, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::math::Point2;
+use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::primitive_creation::Boolean2d;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
@@ -615,6 +615,53 @@ pub fn planar_face_regions(
         regions: out.regions.into_iter().map(|r| r.region).collect(),
         touching: out.touching,
     })
+}
+
+/// Whether the boundary of the planar face `face` of `b` lies in `frame`'s plane: every vertex
+/// within `tol` of it, and every edge at its quarter points too (within the edge's own tolerance
+/// where that is wider). The vertices alone do not tell: a cone's or a cylinder's end disc has
+/// one, on the seam, and a half disc two, so a plane through them that crosses the disc holds
+/// every vertex of it.
+///
+/// # Errors
+///
+/// Those of the topology walk and of evaluating an edge's curve.
+pub fn boundary_in_plane(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    frame: &Frame,
+    tol: f64,
+) -> Result<bool> {
+    let off = |p: Point3, tol: f64| {
+        let level = height(frame, p);
+        level.is_nan() || level.abs() > tol
+    };
+    let loops = face_get_boundary_loops(b, face)?;
+    for &e in &loops.edges {
+        for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+            .into_iter()
+            .flatten()
+        {
+            if off(b.vertex(v)?.point, tol) {
+                return Ok(false);
+            }
+        }
+    }
+    for &e in &loops.edges {
+        let ed = b.edge(e)?;
+        let Some(curve) = ed.curve.as_ref() else {
+            continue;
+        };
+        let wide = tol.max(edge::tolerance(b, e)?);
+        let (from, to) = (ed.interval.min(), ed.interval.max());
+        for part in [0.25, 0.5, 0.75] {
+            if off(curve.evaluate_point(k, from + (to - from) * part)?, wide) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Reads the same sheet, carrying data from each actual live edge through loop
