@@ -377,13 +377,16 @@ fn lacks_blend_of<O: CarryOnOps>(
 
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
 #[derive(Debug)]
-pub enum OverHoles<B> {
+pub enum OverHoles<B, E> {
     /// It does not apply, the blend fails without the holes too, or it fills a hole in a boss beside
     /// the edge ([`CarryOnOps::keeps_features`]).
     No,
     /// The blend builds without the holes, but they can't be cut out of it here: whatever else
     /// builds on the body with its holes is not that blend.
     Refused,
+    /// The step that failed, where something covers a part of a hole that leans: whatever else builds
+    /// on the body with its holes is not that blend if it is [`open_over_feet`].
+    Beside(StepFailure<E>),
     /// The body with the blend and its holes.
     Built(Carried<B>),
 }
@@ -411,7 +414,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     found: &[CarriedFace],
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
-) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+) -> Result<OverHoles<O::Body, O::Error>, StepFailure<O::Error>> {
     let faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
@@ -427,15 +430,85 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .collect();
     match over_holes(ops, body, &faces, size, &blend) {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
-        // over a hole that leans, past what covers it in part: made with the hole open, the blend is
-        // open over all of the hole
-        Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => Err(e),
+        Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => Ok(OverHoles::Beside(e)),
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
         out => match carry_on(ops, body, &whole, size, &blend) {
             Ok(Some(built)) => Ok(OverHoles::Built(built)),
             _ => out,
         },
     }
+}
+
+/// What covers the leaning holes in the face of `plane` in part, as far as `room` goes: whole pins,
+/// bored or not, since a bore in one is not the hole's.
+fn aside_feet<O: CarryOnOps>(
+    ops: &O,
+    plane: &Plane,
+    raised: &Raised,
+    room: &solidcore::blend::carried_face::KeepRoom,
+) -> Result<Vec<O::Body>, O::Error> {
+    if raised.aside_feet.is_empty() {
+        return Ok(Vec::new());
+    }
+    let whole: Vec<Region2> = raised
+        .aside_feet
+        .iter()
+        .map(|foot| Region2 {
+            outer: foot.outer.clone(),
+            holes: Vec::new(),
+        })
+        .collect();
+    ops.extrude(plane, &whole, room.below, room.room)
+}
+
+/// Whether what `made` adds to `body` stands over something that covers a part of a leaning hole in
+/// one of the faces `found`, but not over that part: the blend is open over all of the hole there
+/// ([`OverHoles::Beside`]). `true` too where a step fails: then the blend isn't known to be whole.
+pub fn open_over_feet<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    found: &[CarriedFace],
+    size: f64,
+    made: &O::Body,
+) -> bool {
+    let open = || -> Result<bool, O::Error> {
+        let Some(added) = ops.boolean(made, body, CarryOnBool::Cut)? else {
+            return Ok(true);
+        };
+        let bounds = ops.exact_bounds(&added)?;
+        let room = solidcore::blend::carried_face::keep_room(
+            [bounds.min.x, bounds.min.y, bounds.min.z],
+            [bounds.max.x, bounds.max.y, bounds.max.z],
+            size,
+        );
+        for c in found {
+            let raised = ops.raised(c)?;
+            let plane = Plane {
+                origin: v(c.origin),
+                x: v(c.along),
+                y: v(c.across),
+            };
+            for foot in &aside_feet(ops, &plane, &raised, &room)? {
+                let Some(over) = ops.boolean(&added, foot, CarryOnBool::Intersect)? else {
+                    continue;
+                };
+                for (plane, outline) in &raised.open_aside {
+                    let one = std::slice::from_ref(outline);
+                    for column in &ops.extrude(plane, one, room.below, room.room)? {
+                        if ops.boolean(column, foot, CarryOnBool::Intersect)?.is_some()
+                            && ops
+                                .boolean(&over, column, CarryOnBool::Intersect)?
+                                .is_none()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    };
+    open().unwrap_or(true)
 }
 
 /// The steps of [`blend_over_holes`] on `faces`, each with what [`CarryOnOps::raised`] says of it.
@@ -445,7 +518,7 @@ fn over_holes<O: CarryOnOps>(
     faces: &[(&CarriedFace, Raised)],
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
-) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+) -> Result<OverHoles<O::Body, O::Error>, StepFailure<O::Error>> {
     let plane = |c: &CarriedFace| Plane {
         origin: v(c.origin),
         x: v(c.along),
@@ -477,7 +550,7 @@ fn over_holes<O: CarryOnOps>(
     let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
     let rounded = match blend(&closed) {
         Ok(rounded) => rounded,
-        // final in `blend_over_holes`
+        // not left to a blend made with the hole open, which may be open over all of the hole
         Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => {
             return Err(failed("blending the body with its holes closed")(e));
         }
@@ -507,21 +580,7 @@ fn over_holes<O: CarryOnOps>(
             let square = ops.extrude(&plane(c), &raised.open, room.below, room.room);
             columns = square.map_err(failed(what))?;
         }
-        // whole pins, bored or not: a bore in one is not the hole's
-        let feet = if raised.aside_feet.is_empty() {
-            Vec::new()
-        } else {
-            let whole: Vec<Region2> = raised
-                .aside_feet
-                .iter()
-                .map(|foot| Region2 {
-                    outer: foot.outer.clone(),
-                    holes: Vec::new(),
-                })
-                .collect();
-            let feet = ops.extrude(&plane(c), &whole, room.below, room.room);
-            feet.map_err(failed(what))?
-        };
+        let feet = aside_feet(ops, &plane(c), raised, &room).map_err(failed(what))?;
         for (plane, outline) in &raised.open_aside {
             let one = std::slice::from_ref(outline);
             let leaning = ops.extrude(plane, one, room.below, room.room);
