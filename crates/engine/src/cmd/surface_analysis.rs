@@ -3755,22 +3755,28 @@ mod tests {
     }
 
     /// The same for faces a ray nearly runs along, and for bodies with a round, whose rays go to the
-    /// kernel's general ray fire (#41970): the plate is 5 mm thick in each. A hole that widens by 0.044
-    /// or 0.01 mm over the plate, a rounded corner of the plate, and a hole with a rounded rim beside a
-    /// plain one, which came out 2.725 mm upright as well.
+    /// kernel's general ray fire (#41970). The plate is 5 mm thick with a hole that widens by 0.044 or
+    /// 0.01 mm over it, and with a rounded corner. With a 1 mm round on the rim of a second hole it is
+    /// 4 mm thick there: at that hole's wall the round begins 1 mm under the top. It came out 2.725 mm,
+    /// upright as well. A ray up that wall only touches the round, so rounding may let a turned one
+    /// pass it; the plate's 5 mm is then the thinnest found.
     #[test]
     fn a_plate_with_tapered_or_rounded_edges_is_as_thick_at_every_angle() {
         let hole = |x: i32| ("solid.hole", json!({"position": [x, 10, 5], "diameter": 6}));
         let taper = |radius: f64| ("solid.cone", json!({"radius": radius, "top_radius": 3, "height": 5, "base": [10, 10, 0], "operation": "cut"}));
         let round = |edge: [f64; 3], radius: i32| ("solid.fillet", json!({"edges": [edge], "radius": radius}));
-        for (what, steps) in [
-            ("a taper of 0.044", vec![taper(3.044)]),
-            ("a taper of 0.01", vec![taper(3.01)]),
-            ("a rounded corner", vec![hole(10), round([40.0, 0.0, 2.5], 2)]),
-            ("a rounded rim", vec![hole(10), hole(30), round([33.0, 10.0, 5.0], 1)]),
+        for (what, steps, wall) in [
+            ("a taper of 0.044", vec![taper(3.044)], 5.0),
+            ("a taper of 0.01", vec![taper(3.01)], 5.0),
+            ("a rounded corner", vec![hole(10), round([40.0, 0.0, 2.5], 2)], 5.0),
+            ("a rounded rim", vec![hole(10), hole(30), round([33.0, 10.0, 5.0], 1)], 4.0),
         ] {
             for (at, measured, below, thinnest) in turned_thicknesses(&steps, &[[1, 0, 0], [0, 1, 0]], [9, 21, 30, 39, 45, 62, 78].into_iter()) {
-                assert!(measured > 0 && below == 0 && (thinnest - 5.0).abs() < 1e-6, "{what}, {at}: {measured}, {below}, {thinnest}");
+                let most = if at == "upright" { wall } else { 5.0 };
+                assert!(
+                    measured > 0 && below == 0 && thinnest > wall - 1e-6 && thinnest < most + 1e-6,
+                    "{what}, {at}: {measured}, {below}, {thinnest}, wanted {wall}"
+                );
             }
         }
     }
