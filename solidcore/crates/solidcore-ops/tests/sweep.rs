@@ -6310,10 +6310,13 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
 /// way about its normal and given from the corner a quarter turn on (the match's connector
 /// there). The skin of matched sections joins each corner to the corner given in the same
 /// place, by an edge; it does not move the second start to the corner nearest the first, as
-/// the skin of unmatched sections does. Tilted 30 degrees above the first square, and tilted
-/// 40 degrees beside it (the step between the centroids, (0, 40, 6), leaves the first plane
-/// upwards and the second below its normal, where the skin of unmatched sections turns the
-/// second loop round).
+/// the skin of unmatched sections does. Tilted 30 degrees above the first square.
+///
+/// Tilted 40 degrees beside it, by (0, 40, 6), the loft is refused: two of its walls that lie
+/// opposite each other pass through each other. The line from (10, -10, 0) to its corner lies on
+/// one of them and goes through the inside of the other at (4.561, 20.916, 3.367), worked out from
+/// the corners alone. How the skin pairs such sections is
+/// `a_matched_skin_keeps_a_start_the_unmatched_one_turns_round` in `src/sweep.rs`.
 #[test]
 fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
     for (degrees, offset) in [(30.0f64, [0.0, 0.0, 20.0]), (40.0, [0.0, 40.0, 6.0])] {
@@ -6337,8 +6340,13 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
             true,
             [LoftLeave::default(); 2],
             false,
-        )
-        .unwrap();
+        );
+        if degrees > 30.0 {
+            let said = b.map(|_| ()).unwrap_err().to_string();
+            assert!(said.contains("walls cross"), "tilted {degrees}: {said}");
+            continue;
+        }
+        let b = b.unwrap();
         assert!(
             b.check(CheckLevel::All).unwrap().is_valid(),
             "tilted {degrees}: not a valid body"

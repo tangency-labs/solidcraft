@@ -1,0 +1,1 @@
+make: refuse a loft round a bend whose walls pass through each other by 0.01 mm or more between two sections (#40787)

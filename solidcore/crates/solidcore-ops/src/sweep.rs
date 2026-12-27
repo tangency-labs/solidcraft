@@ -5304,6 +5304,62 @@ mod tests {
         assert!(loft(&valid, 2, true).is_ok());
     }
 
+    /// The skin of matched sections joins each corner to the one given in the same place, also
+    /// where the step between the sections, (0, 40, 6), leaves the first plane upwards and comes
+    /// to the second, tilted 40 degrees, from below its normal. The skin of unmatched sections
+    /// turns the second loop round there. (A loft of these sections is refused, as its walls
+    /// cross; the skin is not.)
+    #[test]
+    fn a_matched_skin_keeps_a_start_the_unmatched_one_turns_round() {
+        // the cosine and the sine of 40 degrees
+        let (c, s) = (0.766_044_443_118_978, 0.642_787_609_686_539_3);
+        let tilted = |x: f64, y: f64| [x, y * c + 40.0, y * s + 6.0];
+        let corners = [
+            [10.0, -10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+            [-10.0, -10.0, 0.0],
+        ];
+        let given = [
+            tilted(8.0, 8.0),
+            tilted(-8.0, 8.0),
+            tilted(-8.0, -8.0),
+            tilted(8.0, -8.0),
+        ];
+        let all: Vec<Curve> = [corners, given]
+            .iter()
+            .flat_map(|loop_| (0..4).map(|i| (loop_[i], loop_[(i + 1) % 4])))
+            .map(|(start, end)| Curve::Line { start, end })
+            .collect();
+        let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6);
+        // how many of the four corners an edge joins to their partner
+        let joined = |starts: SkinStarts| {
+            let skin = making("loft", |k| {
+                let made = parsed!(parse(k, &all));
+                let free = [SkinEnd::Free; 2];
+                let refs = made.refs();
+                match create_skin_primitive_with_ends(k, &[4, 4], &refs, 1, true, free, starts) {
+                    Ok(r) => finish_closed(k, r.brep, Expect::SOLID),
+                    Err(e) => Ok(Err(status(e))),
+                }
+            })
+            .expect("the skin builds");
+            let (record, _) = skin.to_record().unwrap();
+            let pairs = corners.into_iter().zip(given);
+            pairs
+                .filter(|&(from, to)| {
+                    record.edges.iter().any(|e| {
+                        let [a, b] = e.vertices.map(|j| record.vertices[j as usize].point);
+                        (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
+                    })
+                })
+                .count()
+        };
+        assert_eq!(joined(matched(false)), 4);
+        // a loop of four that runs the other way round meets two of its partners at most
+        assert_eq!(joined(SkinStarts::default()), 2);
+    }
+
     /// The closed outline through `corners` at `x`.
     fn outline(x: f64, corners: &[[f64; 2]]) -> Vec<Curve> {
         let next = corners.iter().cycle().skip(1);
@@ -5533,6 +5589,71 @@ mod tests {
             let got = volume(&step(degrees));
             assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
         }
+    }
+
+    /// The block 40 by 20 with a groove 10 deep, its floor as wide as `widths` say at the sections
+    /// at 0, 45 and 90 degrees round an axis 60 from its middle, and its mouth wider by `spread` on
+    /// either side.
+    fn grooved_round_a_bend(widths: [f64; 3], spread: f64) -> Vec<Vec<Curve>> {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        [[1.0, 0.0], [half, half], [0.0, 1.0]]
+            .into_iter()
+            .zip(widths)
+            .map(|([cos, sin], w)| {
+                let corners = [
+                    [40.0, 0.0],
+                    [80.0, 0.0],
+                    [80.0, 20.0],
+                    [60.0 + w / 2.0 + spread, 20.0],
+                    [60.0 + w / 2.0, 10.0],
+                    [60.0 - w / 2.0, 10.0],
+                    [60.0 - w / 2.0 - spread, 20.0],
+                    [40.0, 20.0],
+                ]
+                .map(|[out, up]| [out * cos, out * sin, up]);
+                let next = corners.into_iter().cycle().skip(1);
+                corners
+                    .into_iter()
+                    .zip(next)
+                    .map(|(start, end)| Curve::Line { start, end })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Round a bend the groove's sides cross at different places along the loft, so no station
+    /// shows it (tangency-labs/solidcraft#40787): with a groove 30, 1 and 1 wide each goes through
+    /// the other by up to 0.55 mm. With 30, 2 and 1 they stay apart, though in a straight line they
+    /// would not. The volumes of the open ones are those of the bodies between the curves through
+    /// the corners (each the quadratic through its three points), summed by hand: 67 711.4 and
+    /// 70 086.7 mm³ to within a hundred-thousandth.
+    #[test]
+    fn a_groove_whose_sides_cross_round_a_bend_is_refused_and_an_open_one_builds() {
+        let message = loft(&grooved_round_a_bend([30.0, 1.0, 1.0], 0.0), 2, true)
+            .expect_err("the groove's sides cross")
+            .to_string();
+        assert!(message.contains("walls cross"), "{message}");
+        for (widths, volume) in [([30.0, 2.0, 1.0], 67_711.4), ([10.0, 2.0, 8.0], 70_086.7)] {
+            let body =
+                loft(&grooved_round_a_bend(widths, 0.0), 2, true).expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - volume).abs() < 1.0, "{widths:?}: {got} for {volume}");
+        }
+    }
+
+    /// The sides of a V-groove spread from its floor, so round a bend they can cross only close to
+    /// it: with a floor 20, 1 and 1 wide by 0.035 mm. With 20, 2 and 1 they stay apart, and the
+    /// volume is 64 881.4 mm³, summed by hand as above.
+    #[test]
+    fn a_v_groove_whose_sides_cross_beside_its_floor_round_a_bend_is_refused() {
+        let message = loft(&grooved_round_a_bend([20.0, 1.0, 1.0], 5.0), 2, true)
+            .expect_err("the groove's sides cross")
+            .to_string();
+        assert!(message.contains("walls cross"), "{message}");
+        let open = loft(&grooved_round_a_bend([20.0, 2.0, 1.0], 5.0), 2, true)
+            .expect("the sides stay apart");
+        let got = open.volume(1.0e-3).expect("volume");
+        assert!((got - 64_881.4).abs() < 1.0, "{got}");
     }
 
     /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
