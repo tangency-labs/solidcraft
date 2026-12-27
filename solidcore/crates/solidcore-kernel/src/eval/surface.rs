@@ -381,6 +381,16 @@ impl SurfaceEval {
         }
     }
 
+    /// The partials of a spline on the side of a knot a face keeps, where the face's boundary runs
+    /// along it ([`EvalSurface::partials_kept`]). `None` elsewhere and on every other surface.
+    #[must_use]
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        match self {
+            SurfaceEval::Eval(e, _) => e.partials_kept(uv, run, along),
+            _ => None,
+        }
+    }
+
     /// Whether the line through (u, v) square to `along` in the tangent plane is a straight line
     /// of the surface by its form, not by a reading of its bending: every line of a plane; a
     /// ruling of a cylinder or a cone (`S_v`), or the parameter line of a spline that is one

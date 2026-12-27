@@ -1032,7 +1032,7 @@ impl Brep {
             surface_owner_cleared: Stamped::new((*self.surface_owner_cleared).clone(), &origin),
             naming: Stamped::new(*self.naming, &origin),
             locked_bounding_box: Stamped::new(*self.locked_bounding_box, &origin),
-            notify_identity: Stamped::new((*self.notify_identity).clone(), &origin),
+            notify_identity: Stamped::new(self.notify_identity.of_a_copy(), &origin),
             progress_tag: Stamped::new((*self.progress_tag).clone(), &origin),
             removals: Stamped::new((*self.removals).clone(), &origin),
             geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
@@ -1084,6 +1084,12 @@ impl FaceTopologyStamps {
             && b.vertexuses.writes() == self.vertexuses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
+    }
+
+    /// Whether the snapshot is of `b` itself, as it was then or as it is.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
     }
 
     /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
