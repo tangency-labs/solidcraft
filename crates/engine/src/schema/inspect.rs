@@ -1689,6 +1689,15 @@ pub struct MeasuredItems {
     /// Two items: the farthest distance (mm).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
+    /// A point and a whole solid or surface body: `false` when the farthest distance is approximate,
+    /// measured on the display mesh because the kernel's exact search gave no answer (`max_note`
+    /// says why). Absent where it is exact, for mesh bodies, and for other pairs, whose farthest
+    /// points are always the display mesh's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_exact: Option<bool>,
+    /// Why the farthest distance is approximate (`max_exact` false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_from: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]

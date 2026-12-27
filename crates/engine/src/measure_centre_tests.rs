@@ -1733,3 +1733,31 @@ fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
         }
     }
 }
+
+/// scx has no exact farthest point of a body yet (PF10448), so a point's farthest distance from a ball
+/// is its display mesh's, and the reply says so. The point (20, 10, 20) is 30 from the centre of a ball
+/// of radius 10, so 40 from its far side, and no vertex of the mesh lies farther. Once the kernel answers,
+/// the distance is exact and nothing is said. A corner of a block is a vertex of its mesh.
+#[test]
+fn a_farthest_distance_read_from_the_display_mesh_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    let corner = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let ball = json!({"type": "body", "name": "Ball"});
+    for items in [vec![corner.clone(), ball.clone()], vec![ball, corner.clone()]] {
+        let r = measure(&mut s, items);
+        let max = r["max"].as_f64().unwrap();
+        if r.get("max_exact").is_some() {
+            assert_eq!(r["max_exact"], json!(false));
+            assert!(r["max_note"].as_str().is_some_and(|n| n.starts_with("approximate, from the display mesh")), "{r}");
+            assert!((39.9..=40.0 + 1e-9).contains(&max), "{r}");
+        } else {
+            assert!(r.get("max_note").is_none() && close(&r["max"], 40.0, 1e-9), "{r}");
+        }
+        assert!(close(&r["distance_mm"], 20.0, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+    }
+    // Two vertices: nothing to say.
+    let r = measure(&mut s, vec![corner, json!({"type": "vertex", "body": "Block", "point": [21, 11, 21]})]);
+    assert!(r.get("max_exact").is_none() && r.get("max_note").is_none(), "{r}");
+}

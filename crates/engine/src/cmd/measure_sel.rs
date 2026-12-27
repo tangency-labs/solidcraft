@@ -1073,21 +1073,26 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
 
 /// The farthest point of a whole B-rep body from a vertex, a construction point or a point cloud's
 /// point, on the body's exact edges and faces (#34560), from the first item to the second. `None`
-/// for any other pair, for a mesh body, whose triangles are its geometry, and where the kernel's
-/// search can't answer: the display mesh's farthest point stands then.
-fn exact_farthest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> Option<solidcraft_kernel::BodyDistance> {
+/// for any other pair and for a mesh body, whose triangles are its geometry.
+///
+/// # Errors
+///
+/// Where the kernel's search can't answer: the display mesh's farthest point stands then, and is
+/// said to be approximate.
+fn exact_farthest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     let from = |p: Vec3, body: &str| {
-        solidcraft_kernel::point_farthest(p, &st.body(body)?.body).unwrap_or_else(|e| {
+        let Some(on) = st.body(body) else { return Ok(None) };
+        solidcraft_kernel::point_farthest(p, &on.body).map_err(|e| {
             log::warn!("measure: the farthest point of '{body}' is read from its display mesh: {e}");
-            None
+            e.to_string()
         })
     };
     match (&a.exact, &b.exact) {
         (Some(Exact::Point(p)), Some(Exact::Body { body })) => from(*p, body),
         (Some(Exact::Body { body }), Some(Exact::Point(p))) => {
-            from(*p, body).map(|d| solidcraft_kernel::BodyDistance { from: d.to, to: d.from, ..d })
+            from(*p, body).map(|d| d.map(|d| solidcraft_kernel::BodyDistance { from: d.to, to: d.from, ..d }))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1466,8 +1471,13 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             // A point is farthest from a B-rep body where the body's exact edges and faces are,
             // not the vertices of its display mesh (#34560).
             None => match exact_farthest(&world, a, b) {
-                Some(e) => (Some((e.from, e.to)), Some(e.distance)),
-                None => (far, max),
+                Ok(Some(e)) => (Some((e.from, e.to)), Some(e.distance)),
+                Ok(None) => (far, max),
+                Err(why) => {
+                    out.max_exact = Some(false);
+                    out.max_note = Some(format!("approximate, from the display mesh: {why}"));
+                    (far, max)
+                }
             },
         };
         if let (Some((p, q)), Some(d)) = (far, max) {
