@@ -30,7 +30,7 @@ use solidcraft_feature_holes::hole_stacks_api::HoleStacksRefused;
 use solidcraft_feature_holes::hole_stacks_data::{Options, Stacks};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Vec3, brep::Surface};
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 
 use super::CommandSpec;
@@ -400,16 +400,14 @@ fn threaded_bores(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)]
     found
 }
 
-/// The wide end of the trimmed cone, using the same axial extent as a plain
-/// bore. On a rod the outer boundary is a space curve. A circular edge here
-/// can be the thread root well inside the seat.
+/// The wide end of the trimmed cone, queried through the kernel API.
+/// On a rod the outer boundary is a space curve, so a circular edge can be
+/// the inner thread root well inside the seat.
 fn cone_end(body: &Body, face: usize, out: Vec3) -> Option<Vec3> {
-    let f = body.try_record().ok()?.faces.get(face)?;
-    let Surface::Cone { frame, .. } = &f.surface else { return None };
-    let (origin, axis) = hole_stacks::frame_axis(frame)?;
-    let [lo, hi] = hole_stacks::frame_extent(f)?;
-    let height = if cosine(axis, out) > 0.0 { hi } else { lo };
-    Some(Vec3::from(solidcraft_feature_holes::entry_rise::offset_point(arr(origin), arr(axis), height)))
+    let (cone, _) = solidcraft_kernel::cone_face(body, face)?;
+    let axis = cone.axis.vec();
+    let dist = if cosine(axis, out) > 0.0 { cone.end } else { cone.start };
+    Some(cone.axis_point + axis * dist)
 }
 
 /// The smaller cylinders beside the flank carry the crests. Their circular rim arcs give
