@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/closed-projection-stored-again-0.74.0.sc` | SolidCraft | made for the test, not from anyone's model: a closed spline projected into a sketch, then reversed, and that sketch edited after that, saved with SolidCraft 0.74.0 | MIT OR Apache-2.0 |

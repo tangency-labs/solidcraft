@@ -19,8 +19,7 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SourcePoints, SurfaceDirection,
-    WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -2093,313 +2092,53 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
     }
 }
 
-/// Every sketch of `doc` that can take curves from another one, by id: its sketches and those of its
-/// annotation planes.
-fn readers(doc: &Document) -> impl Iterator<Item = (u64, &Sketch)> {
-    let drawn = doc.features.iter().filter_map(|f| match &f.kind {
-        crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, sketch)),
-        _ => None,
-    });
-    drawn.chain(doc.annotations.planes.iter().map(|plane| (plane.id, &plane.sketch)))
-}
-
-/// The links of `doc` that follow curve `curve` of sketch `sketch` (projected, included, put on a face
-/// or offset from it there), each with the sketch it is in.
-fn links_to(doc: &Document, sketch: u64, curve: &str) -> Vec<(u64, String)> {
-    let is_source = |source: &LinkSource| match source {
-        LinkSource::SketchCurve { sketch: from, curve: of } | LinkSource::OnSurface { sketch: from, curve: of, .. } => *from == sketch && of == curve,
-        LinkSource::FaceOffset { from, .. } => {
-            matches!(from.as_ref(), LinkSource::SketchCurve { sketch: from, curve: of } if *from == sketch && of == curve)
-        }
-        _ => false,
-    };
-    readers(doc).flat_map(|(id, reader)| reader.links.iter().filter(|l| is_source(&l.source)).map(move |l| (id, l.id.clone()))).collect()
-}
-
-/// Curve `curve` of sketch `sketch` now runs the other way along the same path: what is taken from
-/// it keeps its place. `doc` has it turned already. A curve of another sketch that follows this one
-/// (projected, included or offset from it) turns round with it, and so do the ones that follow that.
-///
-/// - An offset curve on a face keeps to a side, left or right along the curve, so that is swapped,
-///   whatever it is taken from.
-/// - A copy in the plane of its sketch is turned in place when it is read next, by what it says it was
-///   made from ([`Sketch::made_from`]). As it is stored it stays as it is, and that is what the
-///   design shows once the curve can't be read any more: what goes by the way the copy runs is where
-///   it was then. Only a copy that something keeps a side or a share along is turned as it is stored
-///   too ([`copies_to_turn`]), since those are kept along the curve as it runs now. A loft connector's
-///   point on such a copy gets the share from its other end ([`Document::turn_loft_connectors`]).
-/// - A frozen one that says what it was made from is left as it is, with what is taken from it. Once it
-///   is resumed, that record tells that it turned ([`turn_followers_since`]).
-/// - A 3D copy is read start to start, and stays stored as it is until its sketch is edited. So does
-///   any other copy that can't be turned in place, and a copy of one of these.
-pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
-    let links = links_to(doc, sketch, curve);
-    let turn = copies_to_turn(doc, &links);
-    let mut as_stored = turn_links(doc, links, &turn);
-    as_stored.insert((sketch, curve.to_string()));
-    doc.turn_loft_connectors(&as_stored);
-}
-
-/// Links `links` of sketch `id` were frozen, resumed, read again or given another source since
-/// `before`. What is kept along their curves goes by the way those run once they are read, and along a
-/// frozen one by the way that is stored ([`way_kept`]). Where that changed, it keeps its place:
-///
-/// - Where the copy was read and turned with it, as [`turn_followers`] does it.
-/// - A copy whose source can't be read now stays as it was, though that was reversed before. Frozen,
-///   only the sides are swapped. Live again, it is treated as if the source was reversed now.
-pub fn turn_followers_since(doc: &mut Document, before: &Document, id: u64, links: &[String]) {
-    for link in links {
-        let Some((frozen, curves)) = doc.sketch(id).ok().and_then(|sk| Some((sk.link(link)?.frozen, curves_of(sk, link)))) else { continue };
-        let way = |was: Option<SourcePoints>, now: Option<SourcePoints>| was?.turned_to(&now?);
-        let curves: Vec<String> = curves.into_iter().filter(|c| way(way_kept(before, id, c, 0), way_kept(doc, id, c, 0)) == Some(true)).collect();
-        let stored = |doc: &Document, curve: &str| doc.sketch(id).ok()?.source_points(curve);
-        if curves.iter().any(|c| way(stored(before, c), stored(doc, c)) == Some(true)) {
-            for curve in &curves {
-                turn_followers(doc, id, curve);
-            }
-        } else if frozen {
-            for curve in &curves {
-                turn_sides(doc, id, curve);
-            }
-        } else if !curves.is_empty() {
-            let links = vec![(id, link.clone())];
-            // A copy of one that is itself left behind can't be turned before that.
-            let turn = if source_as_kept(doc, id, link) { copies_to_turn(doc, &links) } else { Default::default() };
-            let as_stored = turn_links(doc, links, &turn);
-            doc.turn_loft_connectors(&as_stored);
-        }
-    }
-}
-
-/// The sketches `gone` are about to be deleted. A copy of a curve of one of them shows as it is stored
-/// from then on, whatever happens, so what is kept to a side of it goes by that.
-pub(crate) fn sources_deleted(doc: &mut Document, gone: &[u64]) {
-    let of_them = |l: &&Link| !l.frozen && crate::projected_ids::followed_curve(&l.source).is_some_and(|(from, _)| gone.contains(&from));
-    let copies = readers(doc).filter(|(id, _)| !gone.contains(id));
-    let curves: Vec<(u64, String)> = copies
-        .flat_map(|(id, reader)| reader.links.iter().filter(of_them).flat_map(move |l| curves_of(reader, &l.id)).map(move |c| (id, c)))
-        .collect();
-    let behind = |(id, curve): &(u64, String)| {
-        let stored = doc.sketch(*id).ok()?.source_points(curve)?;
-        stored.turned_to(&way_kept(doc, *id, curve, 0)?)
-    };
-    let curves: Vec<_> = curves.into_iter().filter(|curve| behind(curve) == Some(true)).collect();
-    for (id, curve) in curves {
-        turn_sides(doc, id, &curve);
-    }
-}
-
-/// Curve `curve` of sketch `sketch` runs the other way than what is kept to a side of it, or of a live
-/// copy of it, goes by: swap those sides, and nothing else.
-fn turn_sides(doc: &mut Document, sketch: u64, curve: &str) {
-    let links = links_to(doc, sketch, curve);
-    turn_links(doc, links, &Default::default());
-}
-
-/// The sources of `links`, each a sketch and a link of it, run the other way now in place: swap the
-/// sides that are kept along what they hold and what follows that, and turn the copies `turn` as they
-/// are stored. The curves of those.
-fn turn_links(
-    doc: &mut Document,
-    links: Vec<(u64, String)>,
-    turn: &std::collections::BTreeSet<(u64, String)>,
-) -> std::collections::BTreeSet<(u64, String)> {
-    let (mut seen, mut as_stored) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-    // Each with whether its source turned in place.
-    let mut pending: Vec<_> = links.into_iter().map(|link| (true, link)).collect();
-    while let Some((in_place, (id, link))) = pending.pop() {
-        if in_place && doc.sketch(id).is_ok_and(|sk| sk.link(&link).is_some_and(|l| l.frozen) && sk.made_from(&link).is_some()) {
-            continue;
-        }
-        let turns = in_place && turns_in_place(doc, id, &link);
-        let stored = turns && turn.contains(&(id, link.clone()));
-        let left_behind = stored && runs_as_stored(doc, id, &link) != Some(true);
-        let Ok(reader) = doc.sketch_mut(id) else { continue };
-        if left_behind {
-            reader.turn_link_curves(&link);
-        }
-        swap_offset_side(reader, &link);
-        let wires = reader.link_wires(&link).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| w.id.clone());
-        let made: Vec<String> = curves_of(reader, &link).into_iter().chain(wires).collect();
-        for curve in made {
-            if stored {
-                as_stored.insert((id, curve.clone()));
-            }
-            if seen.insert((id, curve.clone())) {
-                pending.extend(links_to(doc, id, &curve).into_iter().map(|link| (turns, link)));
-            }
-        }
-    }
-    as_stored
-}
-
-/// The ids of the curves in the plane that link `link` of `sk` holds.
-fn curves_of(sk: &Sketch, link: &str) -> Vec<String> {
-    sk.link_curves(link).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| c.id.clone()).collect()
-}
-
-/// Whether link `link` of sketch `id` is a live copy in the plane, which turns in place when its source
-/// runs the other way.
-fn turns_in_place(doc: &Document, id: u64, link: &str) -> bool {
-    doc.sketch(id).is_ok_and(|sk| sk.link(link).is_some_and(|l| !l.frozen) && sk.can_turn_link(link))
-}
-
-/// The points of curve `curve` of sketch `sketch` in the order that a side of it, or a share of its
-/// length, goes by: as the curve runs once its source is read, whichever way the copy is stored, and as
-/// it is stored for a drawn curve and a frozen copy. `depth`: how many copies it was asked through.
-fn way_kept(doc: &Document, sketch: u64, curve: &str, depth: usize) -> Option<SourcePoints> {
-    let reader = doc.sketch(sketch).ok()?;
-    let stored = reader.source_points(curve)?;
-    let turned = || {
-        let link = reader.link(reader.curves.get(reader.curve_index(curve)?)?.link.as_deref()?).filter(|l| !l.frozen && depth < 64)?;
-        let (from, of) = crate::projected_ids::followed_curve(&link.source)?;
-        reader.made_from(&link.id)?.source.turned_to(&way_kept(doc, from, of, depth + 1)?)
-    };
-    Some(if turned() == Some(true) { stored.reversed() } else { stored })
-}
-
-/// Whether the source of link `link` of sketch `id` is stored the way it runs once it is read.
-fn source_as_kept(doc: &Document, id: u64, link: &str) -> bool {
-    let turned = || {
-        let (from, curve) = crate::projected_ids::followed_curve(&doc.sketch(id).ok()?.link(link)?.source)?;
-        doc.sketch(from).ok()?.source_points(curve)?.turned_to(&way_kept(doc, from, curve, 0)?)
-    };
-    turned() == Some(false)
-}
-
-/// Of the copies in the plane that `links` hold, whose sources are reversed, and the copies of those,
-/// the links that are turned as they are stored. A copy and the copies of it are turned together or not
-/// at all, as each is read from the one before. They are where
-///
-/// - something is kept along one of them, by the way it runs once its source is read: the side of an
-///   offset on a face, or the share of a solid loft's connector. While the source can't be read, that
-///   fits only a stored copy that runs so too. Or one of them doesn't say what it was made from, so
-///   that only its shape would tell the next time it is read;
-/// - and nothing else goes by the way one of them runs ([`taken_otherwise`]). That has been in place
-///   while the source can't be read, and turned it would go to the other end.
-fn copies_to_turn(doc: &Document, links: &[(u64, String)]) -> std::collections::BTreeSet<(u64, String)> {
-    let mut turn = std::collections::BTreeSet::new();
-    for first in links {
-        let (mut links, mut curves) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-        let mut pending = vec![first.clone()];
-        while let Some((id, link)) = pending.pop() {
-            if !turns_in_place(doc, id, &link) || !links.insert((id, link.clone())) {
-                continue;
-            }
-            for curve in doc.sketch(id).map(|sk| curves_of(sk, &link)).unwrap_or_default() {
-                if curves.insert((id, curve.clone())) {
-                    pending.extend(links_to(doc, id, &curve));
+/// Curve `curve` of sketch `sketch` now runs the other way along the same path: the offset curves
+/// taken from it keep their place. The side they keep is left or right along the curve, so it is
+/// swapped. A curve that follows this one (projected, included or offset from it) turns round with
+/// it, and so do the ones that follow that.
+pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
+    let mut turned = std::collections::BTreeSet::from([(sketch, curve.to_string())]);
+    let mut pending = vec![(sketch, curve.to_string())];
+    let mut swapped = Vec::new();
+    while let Some(source) = pending.pop() {
+        let is_source = |sketch: u64, curve: &str| sketch == source.0 && curve == source.1;
+        for feature in &doc.features {
+            let crate::FeatureKind::Sketch { sketch: reader, .. } = &feature.kind else { continue };
+            for link in &reader.links {
+                let follows = match &link.source {
+                    LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } => is_source(*sketch, curve),
+                    LinkSource::FaceOffset { from, .. } => {
+                        let from_it = matches!(from.as_ref(), LinkSource::SketchCurve { sketch, curve } if is_source(*sketch, curve));
+                        if from_it {
+                            swapped.push((feature.id, link.id.clone()));
+                        }
+                        from_it
+                    }
+                    _ => false,
+                };
+                if !follows {
+                    continue;
+                }
+                let curves = reader.link_curves(&link.id).into_iter().filter_map(|c| reader.curves.get(c)).map(|c| &c.id);
+                let wires = reader.link_wires(&link.id).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| &w.id);
+                for id in curves.chain(wires) {
+                    let made = (feature.id, id.clone());
+                    if turned.insert(made.clone()) {
+                        pending.push(made);
+                    }
                 }
             }
         }
-        let unknown = links.iter().any(|(id, link)| doc.sketch(*id).is_ok_and(|sk| sk.made_from(link).is_none()));
-        if (unknown || kept_along(doc, &curves)) && !taken_otherwise(doc, &links, &curves) {
-            turn.extend(links);
+    }
+    for (id, link) in swapped {
+        let Ok(reader) = doc.sketch_mut(id) else { continue };
+        if let Some(LinkSource::FaceOffset { side: Some(kept), .. }) = reader.links.iter_mut().find(|l| l.id == link).map(|l| &mut l.source) {
+            kept.side = match kept.side {
+                FaceOffsetSide::Left => FaceOffsetSide::Right,
+                FaceOffsetSide::Right => FaceOffsetSide::Left,
+            };
         }
     }
-    turn
-}
-
-/// Whether an offset on a face keeps to a side of one of `curves`, or a loft's connector is on one.
-fn kept_along(doc: &Document, curves: &std::collections::BTreeSet<(u64, String)>) -> bool {
-    let keeps_side = |source: &LinkSource| matches!(source, LinkSource::FaceOffset { side: Some(_), .. }) && follows_one_of(source, curves);
-    readers(doc).any(|(_, reader)| reader.links.iter().any(|l| keeps_side(&l.source)))
-        || doc.features.iter().filter_map(|f| crate::eval::loft_shape::connector_sections(&f.kind)).any(|(connectors, sections)| {
-            let mut points = connectors.iter().flat_map(|c| c.points.iter().zip(&sections));
-            points.any(|(point, sketch)| sketch.is_some_and(|sketch| curves.contains(&(sketch, point.curve.clone()))))
-        })
-}
-
-fn follows_one_of(source: &LinkSource, curves: &std::collections::BTreeSet<(u64, String)>) -> bool {
-    crate::projected_ids::followed_curve(source).is_some_and(|(sketch, curve)| curves.contains(&(sketch, curve.to_string())))
-}
-
-/// Whether a feature is made from one of `sketches`, by the references that say which sketch they name
-/// ([`crate::FeatureKind::input_sketches`]). A place on a sketch curve, as a plane along it has, isn't
-/// among those ([`crate::projected_ids::takes_one_of`]).
-fn kind_takes(kind: &crate::FeatureKind, sketches: &std::collections::BTreeSet<u64>) -> bool {
-    kind.input_sketches().iter().any(|id| sketches.contains(id))
-}
-
-/// Whether anything in `doc` can go by the way one of `curves` runs, the copies that `links` hold, other
-/// than by a side or a share that [`turn_followers`] turns with it: a 3D copy or one on a face, which
-/// starts where the curve does, a path, a plane along it, the side of a sheet made from it. Whatever
-/// takes a sketch with such a copy counts, but for what is known not to:
-///
-/// - `links` themselves, frozen copies, which aren't read, and offsets on a face from one of `curves`;
-/// - points of the sketch, which stay in place;
-/// - a solid loft with the sketch as a section: its shape, its faces and its edges are the same
-///   whichever way a section's curve runs. The normal of a surface loft goes by it.
-///
-/// In the sketch itself a text can run along the copy, a 3D curve can start on it, and an offset of it
-/// can have a connector on it.
-fn taken_otherwise(doc: &Document, links: &std::collections::BTreeSet<(u64, String)>, curves: &std::collections::BTreeSet<(u64, String)>) -> bool {
-    let sketches: std::collections::BTreeSet<u64> = links.iter().map(|(id, _)| *id).collect();
-    let read = |id: u64, reader: &Sketch| {
-        reader.links.iter().any(|l| {
-            let neutral = l.frozen
-                || links.contains(&(id, l.id.clone()))
-                || matches!(l.source, LinkSource::FaceOffset { .. }) && follows_one_of(&l.source, curves);
-            !neutral && crate::projected_ids::followed_curve(&l.source).is_some_and(|(from, _)| sketches.contains(&from))
-        })
-    };
-    let within = |reader: &Sketch| {
-        !reader.wires.is_empty() || reader.links.iter().any(|l| matches!(&l.source, LinkSource::Text { style, .. } if style.path.is_some()))
-    };
-    let has_offsets = |sk: &Sketch| !(sk.offsets.is_empty() && sk.freeform_offsets.is_empty() && sk.freeform_chain_offsets.is_empty());
-    let by_feature = doc.features.iter().any(|f| match &f.kind {
-        crate::FeatureKind::Sketch { sketch, plane, .. } => {
-            read(f.id, sketch) || crate::projected_ids::takes_one_of(plane, &sketches) || kind_takes(&f.kind, &sketches)
-        }
-        crate::FeatureKind::Loft { sections, connectors, .. } => {
-            let mut points = connectors.iter().flat_map(|c| c.points.iter().zip(sections));
-            let on_an_offset = points.any(|(point, section)| {
-                let on = section.sketch.0;
-                sketches.contains(&on) && !curves.contains(&(on, point.curve.clone())) && doc.sketch(on).is_ok_and(has_offsets)
-            });
-            let mut rest = f.kind.clone();
-            if let crate::FeatureKind::Loft { sections, connectors, .. } = &mut rest {
-                sections.clear();
-                connectors.clear();
-            }
-            on_an_offset || kind_takes(&rest, &sketches) || crate::projected_ids::takes_one_of(&rest, &sketches)
-        }
-        // An import takes nothing, and its file can be large.
-        crate::FeatureKind::Import { .. } | crate::FeatureKind::MeshImport { .. } => false,
-        kind => kind_takes(kind, &sketches) || crate::projected_ids::takes_one_of(kind, &sketches),
-    });
-    by_feature
-        || doc.annotations.planes.iter().any(|plane| read(plane.id, &plane.sketch))
-        || sketches.iter().any(|id| doc.sketch(*id).is_ok_and(within))
-        || crate::projected_ids::named_beside_features(doc, &sketches)
-}
-
-/// Put the offset curve on a face that link `link` of `sk` is, if it is one, on the other side of the
-/// curve it is taken from.
-fn swap_offset_side(sk: &mut Sketch, link: &str) {
-    if let Some(LinkSource::FaceOffset { side: Some(kept), .. }) = sk.links.iter_mut().find(|l| l.id == link).map(|l| &mut l.source) {
-        kept.side = match kept.side {
-            FaceOffsetSide::Left => FaceOffsetSide::Right,
-            FaceOffsetSide::Right => FaceOffsetSide::Left,
-        };
-    }
-}
-
-/// Whether the copy that link `link` of sketch `id` stores runs the way its source is stored: also one
-/// pasted after a reversal can be left behind, and is right again after the next one. `None` where the
-/// points of the source don't tell.
-fn runs_as_stored(doc: &Document, id: u64, link: &str) -> Option<bool> {
-    let reader = doc.sketch(id).ok()?;
-    let (from, curve) = crate::projected_ids::followed_curve(&reader.link(link)?.source)?;
-    let now = doc.sketch(from).ok()?.source_points(curve)?;
-    reader.made_from(link)?.source.turned_to(&now).map(|turned| !turned)
-}
-
-/// The points that the spline of another sketch which `source` follows has in `st`, as the link to it
-/// keeps them ([`Sketch::source_now`]). `None` for any other source.
-pub fn source_points(st: &ModelState, source: &LinkSource) -> Option<SourcePoints> {
-    let (sketch, curve) = crate::projected_ids::followed_curve(source)?;
-    st.sketch(sketch)?.sketch.source_points(curve)
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
@@ -4691,8 +4430,6 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
-                    // Match a face by its saved model-edge names while retaining the occurrence
-                    // motion and the exact list of constraints a rebuild removed.
                     // A spline with other points than before may be named by a new id elsewhere.
                     if matches!(l.source, LinkSource::SketchCurve { .. })
                         && let Some(id) = sketch_id
@@ -4700,7 +4437,8 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
                     }
-                    sk.source_now.0 = source_points(st, &l.source);
+                    // Match a face by its saved model-edge names while retaining the occurrence
+                    // motion and the exact list of constraints a rebuild removed.
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
@@ -4756,19 +4494,16 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
-                            sk.move_link_points(&l.id, |p| m.point(p));
+                            for i in sk.link_points(&l.id) {
+                                if let Some(p) = sk.points.get_mut(i) {
+                                    p.pos = m.point(p.pos);
+                                }
+                            }
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()
                         {
                             placement.seen = Some(now);
-                        }
-                        if update.direction_guessed {
-                            warn.push(format!(
-                                "projected {}: the curve was reversed, mirrored, turned round or replaced since this sketch was last edited, and the design \
-                                 doesn't say which; it is taken as reversed, so what is on its ends stayed in place: check it",
-                                l.source.describe_with(&|id| doc.feature_label(id))
-                            ));
                         }
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(

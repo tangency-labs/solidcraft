@@ -694,7 +694,6 @@ pub fn read(s: &str) -> Result<Document> {
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
-        crate::projected_ids::note_sources(&mut d);
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -712,7 +711,6 @@ pub fn read(s: &str) -> Result<Document> {
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
-    crate::projected_ids::note_sources(&mut d);
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }

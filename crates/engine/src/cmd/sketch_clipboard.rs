@@ -708,11 +708,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         }
         *sk = fresh;
         // With `keep_ids` the new contents take the source's curve and point ids instead (#21550):
-        // the caller asked for a reference to `l1` to find the new `l1`. A point `p1` is another one
-        // than it was, though, which says nothing of the way a projection of its curve runs.
-        if keep_ids {
-            sk.replaced = sk.replaced.wrapping_add(1);
-        }
+        // the caller asked for a reference to `l1` to find the new `l1`.
         paste_clip(sk, doc, &clip, Vec2::ZERO, false, keep_ids)
     })?;
     if s.active_sketch == Some(target) {

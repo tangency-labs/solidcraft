@@ -1094,11 +1094,6 @@ pub struct SketchView {
     pub color: Option<[u8; 3]>,
 }
 
-/// For a count that isn't saved while it is 0.
-pub(crate) fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1111,7 +1106,7 @@ impl PartialEq for SketchFrame {
 }
 
 /// The ids that the rest of a design names in a sketch and the sketch doesn't have
-/// ([`Sketch::named_outside`]). A projection that builds up to 0.74.0 made anew had such ids
+/// ([`Sketch::named_outside`]). A projection that releases up to 0.74.0 made anew had such ids
 /// ([`Sketch::update_link`]). Read from the design, not a part of the sketch, so two sketches
 /// compare equal whatever they are.
 #[derive(Clone, Debug, Default)]
@@ -1256,20 +1251,10 @@ pub struct Sketch {
     #[serde(skip)]
     pub frame: SketchFrame,
     /// The ids of splines and points that this sketch doesn't have but that the rest of the design
-    /// names in it, for the next [`Sketch::update_link`] or [`Sketch::relink`], which takes them.
+    /// names in it, for the next [`Sketch::update_link`], which takes them.
     /// Not saved: whoever updates a link of a design's sketch reads them from the design then.
     #[serde(skip)]
     pub named_outside: NamedOutside,
-    /// The points that the source of a link has now, for the next [`Sketch::add_link`] of it, or
-    /// [`Sketch::update_link`] or [`Sketch::relink`], which takes them. Not saved, as
-    /// [`Sketch::named_outside`].
-    #[serde(skip)]
-    pub source_now: crate::link::SourceNow,
-    /// How many times the whole sketch was replaced by another one that kept its ids: an id is then
-    /// another point than it was, which a copy of it in another sketch has to know
-    /// ([`crate::link::MadeFrom`]).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub replaced: u32,
     /// Curves drawn from formulas (#8352): the fit point splines they place, with their formulas.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::equation::saved_equations")]
     pub equations: Vec<crate::equation::EquationCurve>,
@@ -1302,8 +1287,6 @@ impl Sketch {
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
             named_outside: _,     // Taken when a link is updated, before the solve.
-            source_now: _,        // The same.
-            replaced: _,          // Read by the sketches that project this one.
             equations,
             counters: _,
             view: _,
@@ -1362,8 +1345,6 @@ impl Sketch {
             plane_translation: None,
             frame: SketchFrame(None),
             named_outside: NamedOutside::default(),
-            source_now: Default::default(),
-            replaced: 0,
             equations: Vec::new(),
             counters: Default::default(),
             view: SketchView::default(),

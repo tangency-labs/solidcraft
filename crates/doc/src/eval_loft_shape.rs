@@ -45,34 +45,6 @@ impl Document {
             .any(|f| connector_sections(&f.kind).is_some_and(|(connectors, sections)| !connectors.is_empty() && sections.contains(&Some(sketch))))
     }
 
-    /// Each of `curves`, a sketch and a curve of it, runs the other way now, in place: a loft
-    /// connector's point on one stays where it was.
-    pub(crate) fn turn_loft_connectors(&mut self, curves: &std::collections::BTreeSet<(u64, String)>) {
-        let turned = |sketch: Option<u64>, point: &LoftConnectorPoint| -> Option<f64> {
-            let on = (sketch?, point.curve.clone());
-            let sketch = self.sketch(on.0).ok().filter(|_| curves.contains(&on))?;
-            let at = sketch.start_parameter_from_the_other_end(sketch.curve_index(&on.1)?) - point.at;
-            Some(if at < 0.0 { at + 1.0 } else { at })
-        };
-        let mut changes = Vec::new();
-        for f in &self.features {
-            let Some((connectors, sections)) = connector_sections(&f.kind) else { continue };
-            for (c, connector) in connectors.iter().enumerate() {
-                for (s, (point, sketch)) in connector.points.iter().zip(&sections).enumerate() {
-                    changes.extend(turned(*sketch, point).map(|at| (f.id, c, s, at)));
-                }
-            }
-        }
-        for (id, c, s, at) in changes {
-            if let Some(f) = self.feature_mut(id)
-                && let FeatureKind::Loft { connectors, .. } | FeatureKind::SurfaceLoft { connectors, .. } = &mut f.kind
-                && let Some(point) = connectors.get_mut(c).and_then(|x| x.points.get_mut(s))
-            {
-                point.at = at;
-            }
-        }
-    }
-
     /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
     /// holds is left as it is. A section of such a Surface Loft that lists its curves takes the
