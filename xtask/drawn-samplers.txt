@@ -41,6 +41,8 @@ crates/doc/src/midsurface.rs:FREE_TOLERANCE_SHARE tolerance
 crates/doc/src/name_lookup.rs:SAVED_POINT_TOL tolerance
 crates/doc/src/profile_refs.rs:SIDE_TOL tolerance
 crates/doc/src/project.rs:merge_split_circles::TOL tolerance
+# main's round names (c35): how far another version's fit of the same round may lie; nothing is drawn.
+crates/doc/src/round_names.rs:REFIT_TOL tolerance
 crates/doc/src/sheet.rs:SEGMENT_JOIN_EPS tolerance
 crates/doc/src/sheet.rs:loop_lies_on::TOL tolerance
 crates/doc/src/sheet_surface_convert.rs:HELIX_TOL tolerance
@@ -187,6 +189,8 @@ crates/geom/src/bspline.rs:NurbsSurface::widest_gap_along sampling
 crates/geom/src/drawing_break/geometry.rs:DIRECTION_TOLERANCE tolerance
 crates/geom/src/fill_general.rs:CORNER_ANGLE_TOL tolerance
 crates/geom/src/fill_iso.rs:BREAK_TOL tolerance
+# main's fill (c35): the most a knot may move, as a share of its piece; nothing is drawn.
+crates/geom/src/fill_iso.rs:MOST_CUT_TOL tolerance
 crates/geom/src/fill_iso.rs:Quilt::ring sampling
 crates/geom/src/fill_iso.rs:WEIGHT_TOL tolerance
 crates/geom/src/fill_iso.rs:linkage sampling

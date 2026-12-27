@@ -28,6 +28,7 @@ crates/kernel/src/cage_profile.rs:turn the angle between two directions of any l
 crates/math/src/affine.rs:distance_along hands main's argument order to vector::distance_along (main, c33): no maths of its own
 crates/math/src/analytic.rs:unit a normal's unit vector, z where the point is on the axis or centre (main, c33); scx-surface extend uniform unit encloses a vector over its length in intervals and is private: different maths
 crates/math/src/arc_bands.rs:ArcBand::holds whether a point lies between a band's two arcs (main, c33); scx-surface seeded Cell::holds is a private search cell's: different maths
+crates/math/src/close_points.rs:cell the grid cell of a point for grouping points by distance (main #40472, c35); scx-interchange's boundary.rs cell is the same one-line formula, private there
 crates/math/src/label_place.rs:segments_meet whether two drawn label lines cross or touch (main's cad-geom label_place, c28), parallel lines apart told by their ends; scx-planar cell_grid segments_meet is private and counts collinear segments apart as meeting: no public scx item to call (row to ask)
 crates/math/src/narrow_bump.rs:FlatSide::off a point's signed distance off a flat side's plane (main #36536, c30); scx-surface rail ValleyLune::off is a ball's miss of a fold line: different maths
 crates/math/src/plane_geom.rs:FlatOutline::centre name-only: a flat outline's box centre; scx-forms-model Cell::centre is a subdivision cell's limit point (scx coordinator ruling 2026-12-19: different maths, no row needed)

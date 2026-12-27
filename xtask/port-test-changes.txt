@@ -328,7 +328,6 @@ crates/engine/tests/unit/schema/surface_tests.rs::solid_loft_contract_describes_
 crates/engine/tests/unit/schema/surface_tests.rs::surface_loft_contract_and_reply D159 the schema lists the new `angle_along_end` parameter
 crates/engine/tests/unit/split_face_tests.rs::a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once unknown the test counted solidcore's polar boxes (a cache with no scx analogue, dropped) and pinned the pieces'...
 crates/engine/tests/unit/split_face_tests.rs::a_split_face_on_a_moved_part_saved_by_0_62_0_opens_as_rebuilt D97 the split line runs elsewhere across a flat top: the same solid, opened as rebuilt
-crates/engine/tests/unit/split_face_tests.rs::a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span unknown a wall per span was solidcore's way past its own check; one straight wall along the cut is sound, 6 faces
 crates/exchange/tests/contract.rs::the_record_comes_when_asked_numbered_as_the_body D69 the record was scx's text record, read back as a body and compared corner by corner
 crates/exchange/tests/topology.rs::free_form_faces_are_nurbs_patches_their_mesh_lies_on unknown the two outlines are B-splines in the record
 crates/feature-contact/src/curves/tests.rs::a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_in_a_set_amount_of_work unknown scx cuts the wall's own curve, seven segments, not many short traced ones
