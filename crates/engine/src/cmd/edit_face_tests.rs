@@ -314,8 +314,11 @@ fn a_hidden_occurrence_does_not_take_a_pick_that_names_no_body() {
     for (hidden, own) in [(first, 15.0), (copy, 5.0)] {
         let mut s = placed(&[hidden]);
         run(&mut s, "form.edit_face", json!({"face": [0, 0, 5]}));
-        let face = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap().face;
-        assert!(near(face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {face:?}");
+        let source = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap();
+        assert!(near(source.face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {:?}", source.face);
+        // The cage is placed where the shown one is.
+        let at = source.frame.origin;
+        assert!(near([at.x, at.y, at.z], [0.0, 0.0, 5.0 - own]), "Form mode, {hidden} hidden: the cage at {at:?}");
         run(&mut s, "form.prototype.close", json!({}));
         run(&mut s, "surface.edit_face", edit.clone());
         let pick = s.doc.features.iter().find_map(|f| match &f.kind {
