@@ -3406,6 +3406,8 @@ fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.assembly.joints.len() + 2 > 10_000 {
         return Err(EngineError::Other("too many joints".into()));
     }
+    // Where every part stood before the pair, for the capture of the move it makes.
+    let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
     // The halves carry the pair name with a (1/2)/(2/2) suffix, so a base is free only when
     // neither half name is taken: without this, every unnamed pair would be "Symmetric Joint1".
     let base = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
@@ -3469,7 +3471,20 @@ fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().assembly.links.push(MotionLink { a: ida, ia: 3, b: idb, ib: 3, ratio, offset: 0.0, offset_expr: None, coupling: None, lift: Vec::new(), carried_cam: false });
     let link = s.doc.assembly.links.len() - 1;
     let sol = resolve(s);
-    reply(cmd, SymmetricJointsResult { solved: solve_report(&sol, p), a: ida, b: idb, link, warnings, param_warnings: Vec::new() })
+    // A pair that moved parts captures the move at once and both halves hold from that point of
+    // the timeline, as joint.create does (#26617).
+    let moved: Vec<(u64, solidcraft_doc::Mat)> = before
+        .into_iter()
+        .filter(|(occ, was)| {
+            s.doc
+                .occurrences
+                .iter()
+                .any(|o| o.id == *occ && o.transform.iter().flatten().zip(was.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9))
+        })
+        .collect();
+    let marker =
+        if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[ida, idb], &[ida, idb])? } else { None };
+    reply(cmd, SymmetricJointsResult { solved: solve_report(&sol, p), a: ida, b: idb, link, warnings, marker, param_warnings: Vec::new() })
 }
 
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and

@@ -1358,9 +1358,13 @@ pub struct CreateSymmetricParams {
     #[schemars(with = "JointOriginArg")]
     pub plane: Option<JointOriginArg>,
     /// The pair's name; the halves are named "<name> (1/2)" and "<name> (2/2)".
-    /// Default: "Symmetric Joint<n>", the first number no joint has.
+    /// Default: "Symmetric Joint<n>", the first number no half name has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Capture the move the pair makes where it is made, as `joint.create`'s `capture`: the
+    /// parts keep their timeline start and a Capture Position marker records the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<bool>,
 }
 
 fn symmetric_required(schema: &mut Schema) {
@@ -1384,6 +1388,10 @@ pub struct SymmetricJointsResult {
     /// What joining the two halves warns about, as `joint.create` reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The Capture Position marker that recorded the move the pair made, which both halves hold
+    /// from. Left out when nothing moved or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

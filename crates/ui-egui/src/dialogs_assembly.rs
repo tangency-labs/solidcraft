@@ -4355,6 +4355,9 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 if !custom_name.is_empty() {
                     p["name"] = json!(custom_name);
                 }
+                if f.capture_position {
+                    p["capture"] = json!(true);
+                }
                 return Ok(cmd("joint.symmetric", p));
             }
             let (x, y) = (eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?);
