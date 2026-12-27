@@ -105,6 +105,11 @@ sysinfo = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 trash = { workspace = true }
 
+# How many names a backup has before it is written in place (src/safe_write.rs), safe API; already
+# in the tree through same-file.
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }
+
 [dev-dependencies]
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }
