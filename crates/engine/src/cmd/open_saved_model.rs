@@ -3077,6 +3077,12 @@ mod tests {
     ///
     /// Test change (scx port, decision 97): main also asks that its finer second comparison is taken,
     /// and for its words; the one comparison here has neither, and must tell the same.
+    ///
+    /// Test change (r45): scx reads a file's tolerance as an accuracy of half of it, so that two things
+    /// that far off meet within the whole (scx-import-sc `a_tolerance_past_the_zone_is_a_stated_accuracy_of_half_of_it`).
+    /// The 0.678 mm in the file is 0.339 mm here, and is held to main's 0.5 mm as the file states it.
+    /// The build here has the plate first, as the saved body does, so the faces come in another order
+    /// from the design with its two sheets stitched the other way round; both must be the same shape.
     #[test]
     fn a_loose_tolerance_hides_no_changed_face_and_makes_none_up() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-crown-in-plate-faces-reordered-loose.sc");
@@ -3086,28 +3092,49 @@ mod tests {
         let said = s.settle_recheck(true);
         assert!(said.is_empty(), "{said:?}");
         let rebuilt = s.model.state();
-        let mut doc = (*s.doc).clone();
-        for feature in doc.features.iter().map(|f| f.id).collect::<Vec<_>>() {
-            if let Some(solidcraft_doc::FeatureKind::SurfaceBoundary { crown, .. }) = doc.feature_mut(feature).map(|f| &mut f.kind) {
+        // The design with one of its features changed.
+        let with = |change: &dyn Fn(&mut solidcraft_doc::FeatureKind)| {
+            let mut doc = (*s.doc).clone();
+            for feature in doc.features.iter().map(|f| f.id).collect::<Vec<_>>() {
+                change(&mut doc.feature_mut(feature).unwrap().kind);
+            }
+            let mut made = Session::new(doc);
+            made.refresh();
+            made.model.state()
+        };
+        let other_order = with(&|kind| {
+            if let solidcraft_doc::FeatureKind::Stitch { bodies, .. } = kind {
+                bodies.reverse();
+            }
+        });
+        let lowered = with(&|kind| {
+            if let solidcraft_doc::FeatureKind::SurfaceBoundary { crown, .. } = kind {
                 *crown = 0.008;
             }
-        }
-        s.set_doc(doc);
-        s.refresh();
-        let lowered = s.model.state();
+        });
 
-        let [was, turned, lower] = [&saved, &rebuilt, &lowered].map(|state| state.body("B").unwrap());
+        let [was, again, turned, lower] = [&saved, &rebuilt, &other_order, &lowered].map(|state| {
+            assert_eq!(state.bodies.len(), 1);
+            &state.bodies[0]
+        });
         let loose = super::body_tolerance(&was.body);
-        assert!(loose > 0.5, "a loose tolerance: {loose}");
+        assert!(2.0 * loose > 0.5, "a loose tolerance: {loose}");
         assert!(flat(&was.body) && !flat(&turned.body), "the faces in another order");
         let height = |b: &solidcraft_doc::ModelBody| solidcraft_kernel::measure(&b.body).unwrap().bbox.max.z;
         let lost = height(was) - height(lower);
         assert!((lost - 0.12).abs() < 0.01, "lower by {lost}");
-        assert_eq!(difference(was, Some(turned)), None, "the same shape");
-        assert_eq!(difference(turned, Some(was)), None, "the same shape");
+        let same = [(was, again), (again, was), (was, turned), (turned, was)].map(|(x, y)| difference(x, Some(y)));
+        assert_eq!(same, [const { None }; 4], "the same shape");
         for (x, y) in [(was, lower), (lower, was)] {
             let why = difference(x, Some(y));
             assert!(matches!(why, Some(Differs::Changed(_))), "a dome of another height: {why:?}");
+        }
+        // The dome lies a little off the saved one, and is still seen to face the other way when it does.
+        let inside: Vec<_> = (0..turned.body.face_count()).map(|f| turned.body.point_inside_face(f).unwrap()).collect();
+        let over = solidcraft_kernel::reverse_faces(&turned.body, &inside).unwrap();
+        for (now, count) in [(&turned.body, 0), (&over, 2)] {
+            let facings = solidcraft_kernel::sheet_facings(&was.body, now);
+            assert_eq!((facings.turned.len(), facings.unavailable.len()), (count, 0), "{facings:?}");
         }
     }
 
