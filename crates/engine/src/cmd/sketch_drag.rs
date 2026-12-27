@@ -693,6 +693,9 @@ impl LineGrab {
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
+    /// Closed-group text/pattern metadata synced by `solve_inner`: captured only when groups carry
+    /// texts or patterns so a rejected drag step restores them without leaving stale mutations.
+    group_sync: Option<(Vec<solidcraft_sketch::SketchPattern>, Vec<solidcraft_sketch::Constraint>, Vec<solidcraft_sketch::Link>)>,
 }
 
 impl Geometry {
@@ -701,6 +704,11 @@ impl Geometry {
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        if sk.groups.iter().any(|b| !b.is_open() && (!b.texts.is_empty() || !b.patterns.is_empty())) {
+            self.group_sync = Some((sk.patterns.clone(), sk.constraints.clone(), sk.links.clone()));
+        } else {
+            self.group_sync = None;
+        }
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
@@ -710,6 +718,11 @@ impl Geometry {
         for (c, (kind, reversed)) in sk.curves.iter_mut().zip(&self.curves) {
             c.kind = kind.clone();
             c.reversed = *reversed;
+        }
+        if let Some((patterns, constraints, links)) = &self.group_sync {
+            sk.patterns.clone_from(patterns);
+            sk.constraints.clone_from(constraints);
+            sk.links.clone_from(links);
         }
     }
 

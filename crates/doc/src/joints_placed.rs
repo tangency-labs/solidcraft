@@ -1018,6 +1018,11 @@ fn moving<K: Ord + Clone>(sides: &[[Option<K>; 2]]) -> BTreeSet<K> {
     reached.into_iter().cloned().collect()
 }
 
+/// Whether `doc` has flexible occurrences of linked subassemblies, whose parts have places of their own.
+pub(crate) fn has_flexible(doc: &Document) -> bool {
+    Copies::of(doc, false).is_some()
+}
+
 /// The design as the solver takes it: every copy of an inner occurrence that a flexible
 /// occurrence's joints move has a place of its own, and each joint side on an occurrence inside
 /// a linked subassembly is a frame on such a copy, or on the subassembly's occurrence itself
