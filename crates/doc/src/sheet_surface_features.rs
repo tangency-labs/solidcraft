@@ -913,7 +913,7 @@ impl SurfaceSheet {
                 continue;
             }
             let at = Vec2::new(q.x, q.y);
-            let off = (q.z.clamp(0.0, t) - q.z).abs();
+            let off = cad_geom::plane_geom::off_layer(q, t);
             // Whether the line from `a` to `b` is the copied edge's: both ends of that edge's run from
             // the pick lie on it, and level with the sheet.
             let on_line = |a: Vec2, b: Vec2| {
