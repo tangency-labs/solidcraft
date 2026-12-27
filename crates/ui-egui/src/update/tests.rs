@@ -2645,6 +2645,27 @@ fn a_quit_with_nothing_at_work_or_without_prompts_asks_nothing() {
     assert!(at_quit::settled(&app));
 }
 
+/// A lost graphics device or a system stop closes the app while the question waits, or while the
+/// look for it still runs: nobody can answer, and the programs at work are left running.
+#[test]
+fn a_forced_close_ends_a_quit_that_waits_for_an_answer() {
+    for asked in [true, false] {
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+        app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+        app.docs.quit_chosen = true;
+        app.quit_requested = true;
+        if asked {
+            at_quit::decide(&mut app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 12)] }));
+        }
+        assert_eq!(at_quit::asking(&app), asked);
+        assert!(!at_quit::settled(&app), "the chosen quit waits");
+        app.force_close();
+        assert!(!at_quit::asking(&app) && at_quit::settled(&app), "the forced close does not");
+        assert!(at_quit::take_ending(&mut app).is_none(), "nothing is ended");
+    }
+}
+
 /// The question shows in a clean view too: the quit waits for its answer.
 #[test]
 fn the_quit_question_shows_in_a_clean_view() {
@@ -2711,6 +2732,107 @@ fn end_them_and_quit_signals_only_what_the_question_named() {
     assert!(log.contains(&"stop 10".into()), "{log:?}");
     assert!(!log.iter().any(|l| l == "ask 10" || l == "end 10"), "never signalled: {log:?}");
     assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "the named ones are ended: {log:?}");
+}
+
+/// After a chosen quit the app closes without asking about unsaved changes again. So it takes no
+/// edit while it looks for the programs at work, nor while it asks about them: it would be lost.
+#[test]
+fn a_window_looking_for_programs_at_work_takes_no_edit() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.file_operations_wait = false;
+    h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+    crate::view_memory::wait_for_pending().unwrap();
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+    crate::documents::request_quit(&mut h.app);
+    assert!(h.app.quit_requested, "a saved design has nothing to ask about");
+    let edits = |app: &mut crate::SolveApp| {
+        for (id, params) in [("solid.box", json!({"length": 1, "width": 1, "height": 1})), ("edit.undo", json!({}))] {
+            assert!(app.run(id, params).is_err(), "{id} would be lost");
+        }
+        assert!(!app.session.is_dirty(), "nothing changed");
+    };
+    assert!(!at_quit::settled(&h.app) && !at_quit::asking(&h.app), "the look is still to come");
+    edits(&mut h.app);
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 13)] }));
+    assert!(at_quit::asking(&h.app));
+    edits(&mut h.app);
+    // An agent's edit is refused, and one that was waiting for its turn never runs.
+    let a_box =
+        || crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let ((sent, refused), (waiting, unanswered)) = (a_box(), a_box());
+    tx.send(sent).unwrap();
+    h.app.control_held.push_back(waiting);
+    // The answer still counts, and the window closes.
+    h.frames(2);
+    assert_eq!(refused.try_recv().unwrap()["ok"], false);
+    let at = h.widget("Leave them running").unwrap();
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    crate::view_memory::wait_for_pending().unwrap();
+    assert!(h.app.ready_to_quit());
+    // Nor does either run in the frames until the host has closed the window.
+    h.frames(3);
+    assert!(unanswered.try_recv().is_err() && !h.app.session.is_dirty());
+    assert!(h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err());
+}
+
+/// Nor does a design in another tab change after a chosen quit: not by a change that was being
+/// computed for it, nor by one waiting in its own queue, where its assistant puts them.
+#[test]
+fn a_quit_takes_no_change_for_a_design_in_another_tab() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.file_operations_wait = false;
+    h.app.preferences.agent_off_thread = true;
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    h.app.run("file.save_as", json!({"path": h.dir.join("behind.sc").to_string_lossy()})).unwrap();
+    crate::view_memory::wait_for_pending().unwrap();
+    h.app.session.settle_feature_checks(true);
+    let (tab, document) = (h.app.docs.current_tab(), h.app.session.document_id.clone());
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(2);
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let request = |command: &str, params: serde_json::Value| {
+        crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params, "document": document}))
+    };
+    let a_box = || request("solid.box", json!({"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let (computed, computed_reply) = a_box();
+    tx.send(computed).unwrap();
+    let ctx = h.ctx.clone();
+    h.app.drain_control(&ctx);
+    let (queued, queued_reply) = a_box();
+    let (restore, restore_reply) = request("edit.restore_checkpoint", json!({"name": "before"}));
+    let (read, read_reply) = request("inspect.measure", json!({}));
+    let jobs = &mut h.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs;
+    assert!(jobs.job.is_some(), "the change is computed beside the window");
+    jobs.held.extend([queued, restore, read]);
+    crate::documents::request_quit(&mut h.app);
+    assert!(h.app.quit_under_way(), "both designs are saved: there is nothing to ask");
+    let mut answer = |reply: &std::sync::mpsc::Receiver<serde_json::Value>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            h.frames(1);
+            if let Ok(got) = reply.try_recv() {
+                break got;
+            }
+            assert!(std::time::Instant::now() < deadline, "answered");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    for reply in [&computed_reply, &queued_reply, &restore_reply] {
+        let got = answer(reply);
+        assert!(got["ok"] == false && got["error"].as_str().unwrap().contains("is closing"), "{got}");
+    }
+    assert_eq!(answer(&read_reply)["ok"], true, "a question about the design is still answered");
+    let behind = &h.app.docs.slot_for_tab_mut(tab).unwrap().session;
+    assert!(behind.doc.features.len() == 1 && !behind.is_dirty(), "the design behind is as it was saved");
 }
 
 /// With no update waiting, a quit looks for nothing except where there are Quick Look
