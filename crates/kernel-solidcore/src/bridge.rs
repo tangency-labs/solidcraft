@@ -435,12 +435,14 @@ impl ChainLine {
 
 /// How a side of a bridge leaves its chain at each station.
 #[derive(Clone, Copy, Debug)]
-enum Leave {
+enum Leave<'a> {
     /// Along the direction, projected into the tangent plane.
     Along(Vec3),
     /// Square to the chain in the tangent plane, on the side the direction points to: the face
     /// carried on past its edge.
     Across(Vec3),
+    /// Along each station's own direction, projected as [`Leave::Along`]'s.
+    Each(&'a [Vec3]),
 }
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
@@ -460,11 +462,16 @@ pub fn frames(body: &Body, face: usize, chain: &Chain, leave: Vec3, count: usize
 /// A station on the vertex where two of those faces meet sits at a corner of one face's
 /// parameters, where the shape may not be readable along the leave direction; it is then read on
 /// the other face, which holds the same point.
-fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave) -> Result<Vec<Frame>> {
-    let (Leave::Along(direction) | Leave::Across(direction)) = leave;
-    let direction =
-        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
-    let projected = |n: Vec3| -> Result<Vec3> {
+fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, leave: Leave<'_>) -> Result<Vec<Frame>> {
+    let unit = |direction: Vec3| {
+        direction.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))
+    };
+    let directions = match leave {
+        Leave::Along(direction) | Leave::Across(direction) => vec![unit(direction)?; stations.len()],
+        Leave::Each(directions) if directions.len() == stations.len() => directions.iter().copied().map(unit).collect::<Result<_>>()?,
+        Leave::Each(_) => return Err(KernelError::Failed("bridge: a station has no leave direction".into())),
+    };
+    let projected = |direction: Vec3, n: Vec3| -> Result<Vec3> {
         (direction - n * direction.dot(n))
             .normalized()
             .ok_or_else(|| KernelError::Invalid("the leave direction is normal to the support surface: it has no tangent plane there".to_string()))
@@ -474,14 +481,14 @@ fn frames_on(r: &Brep, faces: &[usize], stations: &[Station], line: &ChainLine, 
     // another surface).
     let mut supports: Vec<(usize, Support, Walk)> = Vec::new();
     let mut out = Vec::with_capacity(stations.len());
-    'stations: for station in stations {
+    'stations: for (station, &direction) in stations.iter().zip(&directions) {
         let Station { p, edge, .. } = station;
         let tangent = match leave {
-            Leave::Along(_) => None,
+            Leave::Along(_) | Leave::Each(_) => None,
             Leave::Across(_) => Some(line.tangent(station)?),
         };
         let along = |n: Vec3| -> Result<Vec3> {
-            let towards = projected(n)?;
+            let towards = projected(direction, n)?;
             let Some(t) = tangent else { return Ok(towards) };
             let across = n
                 .cross(t)
@@ -588,16 +595,19 @@ pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count:
             break;
         }
     }
-    let read = |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Option<Vec<Frame>> {
-        let faces = vec![face; chain.len()];
-        let one = |(p, q): (&Station, &Station)| {
-            let towards = q.p - p.p;
-            let frame = frames_on(body.record(), &faces, std::slice::from_ref(p), line, Leave::Along(towards)).ok()?.pop()?;
-            (!cad_geom::axis_geom::is_square_to(towards, frame.leave, SQUARE * p.p.dist(q.p))).then_some(frame)
+    let read =
+        |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Result<Option<Vec<Frame>>> {
+            let towards: Vec<Vec3> = stations.iter().zip(partners).map(|(p, q)| q.p - p.p).collect();
+            let frames = match frames_on(body.record(), &vec![face; chain.len()], stations, line, Leave::Each(&towards)) {
+                Err(e) if crate::surface_extend::halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+                Err(_) => return Ok(None),
+                Ok(frames) => frames,
+            };
+            let square = towards.iter().zip(&frames).any(|(&t, f)| cad_geom::axis_geom::is_square_to(t, f.leave, SQUARE * t.len()));
+            Ok((!square).then_some(frames))
         };
-        stations.iter().zip(partners).map(one).collect()
-    };
-    Ok(read(a, &line_a, &stations_a, &stations_b).zip(read(b, &line_b, &stations_b, &stations_a)).map(|(a, b)| [a, b]))
+    let Some(from_a) = read(a, &line_a, &stations_a, &stations_b)? else { return Ok(None) };
+    Ok(read(b, &line_b, &stations_b, &stations_a)?.map(|from_b| [from_a, from_b]))
 }
 
 /// A support surface read at stations: the surface, where its parameters run (a periodic

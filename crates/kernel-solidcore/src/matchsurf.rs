@@ -134,7 +134,11 @@ pub fn match_surface_with_warning(
     // one face of the target holds that direction, the kept side's middle decides, as it did for
     // every rim.
     let found = if bridge::chain_closes(target, &chain) {
-        match continued(nearest_on(&original, far, mid_near)?) {
+        let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
+            Err(e) if stops(&e) => return Err(e),
+            found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
+        };
+        match continued(nearest_kept) {
             Err(e) if stops(&e) => return Err(e),
             Ok(found) if holds(&found) => found,
             first => match continued(mid_far) {
@@ -1011,19 +1015,6 @@ fn chain_distance(poly: &[Vec3], p: Vec3) -> f64 {
         best = best.min(p.dist(*a + (*b - *a) * t));
     }
     best
-}
-
-/// The point of side `side` of `patch` nearest `p`, of [`GRID`] samples a station.
-fn nearest_on(patch: &Patch, side: Side, p: Vec3) -> Result<Vec3> {
-    let samples = STATIONS * GRID;
-    let mut best = patch.at(side, 0.0)?;
-    for k in 1..=samples {
-        let q = patch.at(side, k as f64 / samples as f64)?;
-        if q.dist(p) < best.dist(p) {
-            best = q;
-        }
-    }
-    Ok(best)
 }
 
 /// The side of the face's own parameter rectangle the picked chain (as a polyline) sits nearest
