@@ -6117,7 +6117,8 @@ mod tests {
             }
             let what = format!("{compression:?}, newer: {newer}");
             let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
-            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}});
+            let inputs = json!({"units": "mm", "names": [doc.features[1].param_names[1]]});
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
             assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
             for thickness in ["1", "2"] {
                 let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
