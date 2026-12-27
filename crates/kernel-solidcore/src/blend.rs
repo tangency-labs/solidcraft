@@ -3097,6 +3097,12 @@ fn blend_finds_smooth(body: &Body, e: usize) -> Result<bool> {
     }
 }
 
+/// [`blend_finds_smooth`] of each of `edges`: quick, and it answers where [`smooth_joins`], which
+/// proves its answer, leaves an edge undecided; it proves nothing itself.
+pub(crate) fn found_smooth(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    edges.iter().map(|&e| blend_finds_smooth(body, e)).collect()
+}
+
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
 /// nearest edge of `body` to it), then a point on every other edge that continues one of them
 /// tangentially (within 2°, [`solidcraft_geom::TANGENT_CHAIN`], at a shared vertex), until no more do. Each pick takes its edge as a
