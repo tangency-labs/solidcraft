@@ -74,6 +74,12 @@
 //!   same lug lies across the wall's seam, its footprint then in the wall's outer loop and no
 //!   feature of this step's. A footprint found on a rail is refused only where some of it lies
 //!   past the rail, on the side of the blended edge (`clear_of_bands`).
+//! - **A boss on a curved face whose foot the ball rolls over onto.** Where a round reaches the
+//!   footprint of a boss with a rounded foot, its ball rolls on across the smooth rim onto that
+//!   foot (`FilletGeomType::TangentRollover`), and the sheet has a rail there too: nothing is to
+//!   be continued. The faces of such a round are not judged against the walls it rolls over
+//!   onto, nor against the footprint's edges on those (`rolled_over`); the footprint's other
+//!   edges and the boss's other walls are judged as before.
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -422,6 +428,8 @@ struct Feature {
     ground: FaceId,
     /// Copies of the footprint's edges.
     rim_curves: Vec<Curve>,
+    /// Per edge of the footprint, the wall beyond it.
+    rim_walls: Vec<FaceId>,
     /// Its walls are continued from its footprint to the round: a boss's down to a round that
     /// takes material off, a cut's up to one that adds it (`fills`). Otherwise its own walls
     /// meet the round.
@@ -1307,6 +1315,9 @@ impl FilletSession<'_> {
                 .key
             });
         let mut rounds: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+        // not the fork's: per sheet face of a solver whose ball rolls over a smooth edge, the
+        // faces it rolls over onto
+        let mut rolled_over: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
         // not the fork's: whether each solver makes a chamfer
         let mut chamfers: Vec<bool> = Vec::new();
         for &solver in &solvers {
@@ -1317,9 +1328,12 @@ impl FilletSession<'_> {
             tol = smos_max(tol, base.approx_tol_3d);
             ang_tol = smos_max(ang_tol, base.ang_tol_rad);
             let eu = base.edgeuse(0)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
-            blended_edges
-                .push(eu1::edge(self.objects.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?);
+            let blended =
+                eu1::edge(self.objects.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
+            blended_edges.push(blended);
+            let beside = edge::faces(self.objects.target, blended, None)?;
             let (mut own, mut rolls_on) = (Vec::new(), Vec::new());
+            let mut rolls_over = Vec::new();
             for &g in &base.fillet_geoms {
                 let geom = self.objects.pseudo.geom(g)?;
                 if let Some(FilletSurfaceStorage::ManagedFace { body, face }) = geom.fillet_surface
@@ -1328,7 +1342,8 @@ impl FilletSession<'_> {
                         own.push(face);
                     }
                 }
-                if geom.fillet_geom_type() != FilletGeomType::Default {
+                let over = geom.fillet_geom_type() == FilletGeomType::TangentRollover;
+                if !over && geom.fillet_geom_type() != FilletGeomType::Default {
                     continue;
                 }
                 for ii in 0..2 {
@@ -1336,6 +1351,13 @@ impl FilletSession<'_> {
                     let Some(f) = self.objects.pseudo.fillet_edge(rail)?.original_face() else {
                         continue;
                     };
+                    if over {
+                        // (the other rail stays on its own face)
+                        if !beside.contains(&f) && !rolls_over.contains(&f) {
+                            rolls_over.push(f);
+                        }
+                        continue;
+                    }
                     if !supports.contains(&f) {
                         supports.push(f);
                     }
@@ -1343,6 +1365,9 @@ impl FilletSession<'_> {
                         rolls_on.push(f);
                     }
                 }
+            }
+            if !rolls_over.is_empty() {
+                rolled_over.extend(own.iter().map(|&f| (f, rolls_over.clone())));
             }
             rounds.push((own, rolls_on));
             chamfers.push(
@@ -1395,6 +1420,7 @@ impl FilletSession<'_> {
                 &mut sheet,
                 &supports,
                 &reach,
+                &rolled_over,
                 &filling,
                 &blends,
                 &blended_edges,
@@ -1422,6 +1448,7 @@ impl FilletSession<'_> {
         sheet: &mut Brep,
         supports: &[FaceId],
         reach: &BTreeMap<FaceId, Vec<FaceId>>,
+        over: &BTreeMap<FaceId, Vec<FaceId>>,
         filling: &BTreeSet<FaceId>,
         blends: &BTreeMap<FaceId, EdgeId>,
         blended_edges: &[EdgeId],
@@ -1544,6 +1571,7 @@ impl FilletSession<'_> {
             } = site;
             let mut concave = 0usize;
             let mut walls: Vec<FaceId> = Vec::new();
+            let mut rim_walls: Vec<FaceId> = Vec::new();
             let mut manifold = true;
             for &e in &rim {
                 if is_concave_edge(k, self.objects.target, e)? {
@@ -1555,6 +1583,7 @@ impl FilletSession<'_> {
                     break;
                 };
                 let wall = if a == support { b } else { a };
+                rim_walls.push(wall);
                 if !walls.contains(&wall) {
                     walls.push(wall);
                 }
@@ -1644,6 +1673,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: false,
@@ -1673,6 +1703,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: true,
@@ -1734,6 +1765,7 @@ impl FilletSession<'_> {
                 support,
                 ground,
                 rim_curves,
+                rim_walls,
                 continued,
                 fills,
                 on_curved_face: false,
@@ -1804,11 +1836,20 @@ impl FilletSession<'_> {
                     {
                         continue;
                     }
+                    // the edges the round does not roll over, with their nine points each
+                    let (mut curves, mut points) = (Vec::new(), Vec::new());
+                    let edges = feature.rim_curves.iter().zip(&feature.rim_walls);
+                    for ((curve, &wall), at) in edges.zip(rim_points.chunks(9)) {
+                        if !rolls_on(over, f, wall) {
+                            curves.push(curve.clone());
+                            points.extend_from_slice(at);
+                        }
+                    }
                     let footprint = Footprint {
                         target: &*self.objects.target,
                         support: feature.support,
-                        rim_curves: &feature.rim_curves,
-                        rim_points: &rim_points,
+                        rim_curves: &curves,
+                        rim_points: &points,
                     };
                     if footprint.reached_by(k, sheet, f, on_tol)? {
                         // (a corner's face blends no one edge: which side its band is on is
@@ -1940,6 +1981,7 @@ impl FilletSession<'_> {
                             || filling.contains(&sheet_face) != feature.fills
                             || !reaches(reach, sheet_face, feature.ground)
                             || rolls_on(reach, sheet_face, wall)
+                            || rolls_on(over, sheet_face, wall)
                         {
                             continue;
                         }

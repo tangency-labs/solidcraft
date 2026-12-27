@@ -2228,6 +2228,38 @@ impl FilletSolver {
             angle_span = 360.0;
         }
 
+        // Not upstream: whether a rail end where the round was split partway stands beside the
+        // edge itself, by its turn about the axis from the edge's start. Behind the plane through
+        // an end of an arc of more than a quarter turn lies some of the arc too, so the tests
+        // below took a rail end there for one past that end, and the piece was turned on past its
+        // own end. Only the round's first piece starts at the edge's start and only its last ends
+        // at the edge's end: there a rail end past a long arc's end may stand beside its other
+        // end, and the plane decides
+        // (a solver that lists no pieces has this one alone)
+        let is_first = s.fillet_geoms.first().is_none_or(|&g| g == fillet_geom_id);
+        let is_last = s.fillet_geoms.last().is_none_or(|&g| g == fillet_geom_id);
+        let edge_start = curve_pv(k, &curve, ivl.min())?;
+        let edge_end = curve_pv(k, &curve, ivl.max())?.0;
+        let beside_edge = |p: Point3| {
+            let from = off_axis(edge_start.0);
+            let across = unit_axis.cross(from);
+            let onward = if across.dot(edge_start.1) < 0.0 {
+                -across
+            } else {
+                across
+            };
+            let turn = |p: Point3| {
+                let v = off_axis(p);
+                let a = det::atan2(v.dot(onward), v.dot(from));
+                if a < 0.0 {
+                    a + 2.0 * PI
+                } else {
+                    a
+                }
+            };
+            off_axis(p).length() > center_tol && turn(p) < turn(edge_end)
+        };
+
         // Determine if we need to extend the span even when 'm_bExtendBefore' is FALSE
         if !closed_edge && !s.extend_after {
             // for both filletSector->edgeuses
@@ -2269,7 +2301,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) < -center_tol {
+                        if vector.dot(tangent) < -center_tol && (is_first || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
@@ -2304,7 +2336,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) > center_tol {
+                        if vector.dot(tangent) > center_tol && (is_last || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
