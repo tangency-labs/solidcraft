@@ -100,7 +100,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
-use crate::kernel::Kernel;
+use crate::kernel::{GapClosing, Kernel};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -6777,6 +6777,8 @@ fn shell_cutting_necks(
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
 /// ([`LoopGaps::PastTolerance`]). `mated` is set where a parted tangent edge was mated.
 /// Where no run makes a solid, the first refusal stands.
+/// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
+/// them come first, as each run is a whole offset.
 ///
 /// # Errors
 ///
@@ -6790,21 +6792,34 @@ fn run_shell_offset(
     splits: OpenSplits,
     mated: &mut bool,
 ) -> Result<Brep> {
+    let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps, mated: &mut bool| {
+        run_shell_offset_closing(
+            kernel,
+            original,
+            options,
+            faces,
+            notifications,
+            splits,
+            gaps,
+            mated,
+        )
+    };
+    let sharp_inward = options.offset.distance < 0.0 && options.offset.extend_convex_edges;
+    let closing = kernel.narrow_gaps.closing();
     // Whether an attempt mated a parted edge is told of the one that is kept only (#40645 review).
     let mut own = false;
-    let refused = match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::default(),
-        &mut own,
-    ) {
+    if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
+        let made = run(kernel, original, LoopGaps::PastTolerance, &mut own)?;
+        if brep_is_manifold_solid(&made)? {
+            *mated = own;
+            return Ok(made);
+        }
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+    }
+    let refused = match run(kernel, original, LoopGaps::default(), &mut own) {
         Err(e)
-            if options.offset.distance < 0.0
-                && options.offset.extend_convex_edges
+            if sharp_inward
                 && matches!(
                     e.boolean_failure(),
                     Some(BooleanFailure::MergedVertexReaches { .. })
@@ -6818,17 +6833,12 @@ fn run_shell_offset(
             return made;
         }
     };
+    if closing == GapClosing::Never {
+        kernel.narrow_gaps.note();
+        return Err(refused);
+    }
     own = false;
-    match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::PastTolerance,
-        &mut own,
-    ) {
+    match run(kernel, original, LoopGaps::PastTolerance, &mut own) {
         Ok(made) if brep_is_manifold_solid(&made)? => {
             *mated = own;
             return Ok(made);
