@@ -2775,6 +2775,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "tagged bodies and seat"));
         }
+        if let Some(seat) = seat {
+            super::amalgam::seat_on_component(s, seat, nf.component, cmd)?;
+        }
         let st = s.model.state_before(id);
         solidcraft_doc::amalgam::check_tag(&s.doc, &st, remove, add, new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
     }

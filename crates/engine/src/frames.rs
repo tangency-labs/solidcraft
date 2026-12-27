@@ -154,6 +154,8 @@ const FACE_PICKS_ONLY: [&str; 2] = ["solid.pattern.rectangular", "solid.pattern.
 /// The keys whose values name bodies, wherever they are in a command's params: a body name given
 /// with spaces around it is looked up without them. Every `Body` key of `table` is here.
 pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "add",
+    "add_to",
     "against",
     "as_mesh",
     "bodies",
@@ -163,9 +165,12 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "new",
     "part",
     "participants",
     "path_body",
+    "remove",
+    "remove_from",
     "slot_plate",
     "slot_plates",
     "source_body",

@@ -213,49 +213,22 @@ impl DependencyGraph {
                         prereqs.insert(sk.0);
                     }
                 }
-                FeatureKind::AmalgamTag { remove, add, new, seat } => {
+                // The seat brings its faces, sketch, construction plane, and axis.
+                FeatureKind::AmalgamTag { remove, add, new, .. } => {
                     for body in remove.iter().chain(add).chain(new) {
                         if let Some(&creator) = body_producers.get(body.as_ref()) {
                             prereqs.insert(creator);
                         }
                     }
-                    if let Some(solidcraft_engine::doc::AlignFrame::Origin { origin }) = seat {
-                        for name in origin.snap.face_names() {
-                            if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
-                                prereqs.insert(creator);
-                            }
-                        }
-                        let mut snap = &origin.snap;
-                        while let solidcraft_engine::doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } = snap {
-                            snap = inner;
-                        }
-                        if let solidcraft_engine::doc::joints::Snap::SketchPoint { sketch, .. } = snap {
-                            prereqs.insert(*sketch);
-                        }
-                    }
+                    prereqs.extend(f.kind.referenced_features());
                 }
-                FeatureKind::Amalgamate { seeds, remove_from, add_to, .. } => {
+                FeatureKind::Amalgamate { remove_from, add_to, .. } => {
                     for body in remove_from.iter().chain(add_to) {
                         if let Some(&creator) = body_producers.get(body.as_ref()) {
                             prereqs.insert(creator);
                         }
                     }
-                    for seed in seeds {
-                        if let Ok(solidcraft_engine::doc::AlignFrame::Origin { origin }) = seed.frame(doc) {
-                            for name in origin.snap.face_names() {
-                                if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
-                                    prereqs.insert(creator);
-                                }
-                            }
-                            let mut snap = &origin.snap;
-                            while let solidcraft_engine::doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } = snap {
-                                snap = inner;
-                            }
-                            if let solidcraft_engine::doc::joints::Snap::SketchPoint { sketch, .. } = snap {
-                                prereqs.insert(*sketch);
-                            }
-                        }
-                    }
+                    prereqs.extend(doc.feature_references(&f.kind));
                 }
                 FeatureKind::Combine { target, tools, .. } => {
                     if let Some(&creator) = body_producers.get(target.as_ref())
@@ -1076,6 +1049,23 @@ mod tests {
 
         assert!(graph.is_prerequisite(edge_point_id, box_id));
         assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// A tag comes after its bodies and after the construction plane its seat lies on.
+    #[test]
+    fn an_amalgam_tag_keeps_after_the_plane_of_its_seat() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "Pocket"})).expect("solid.box");
+        s.execute("construct.plane.offset", &serde_json::json!({"base": "XY", "offset": 15, "name": "SeatPlane"})).expect("construct.plane.offset");
+        s.execute("solid.amalgam_tag", &serde_json::json!({"remove": "Pocket", "seat": {"plane": "SeatPlane"}, "name": "Tool"}))
+            .expect("solid.amalgam_tag");
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        let plane = s.doc.find_feature("SeatPlane").expect("SeatPlane").id;
+        let tag = s.doc.find_feature("Tool").expect("Tool").id;
+        assert!(graph.is_prerequisite(tag, s.doc.features[0].id), "the tagged body");
+        assert!(graph.is_prerequisite(tag, plane), "the seat's plane");
+        assert!(graph.corridor_for(tag).expect("tag corridor").min_slot > graph.id_to_index[&plane]);
     }
 
     /// Features referencing upstream features via `tool_features`, `body_features`, or

@@ -157,6 +157,36 @@ fn a_tag_edit_checks_roles_and_seat_before_it_changes_the_timeline() {
     assert!((volume(&s, "Boss") - 1200.0).abs() < 1e-6);
 }
 
+/// A seat on another component is refused in an edit as it is in a new tag, for a sketch point
+/// and for a joint origin.
+#[test]
+fn a_tag_edit_refuses_a_seat_on_another_component() {
+    let mut s = tool();
+    run(&mut s, "component.create", json!({"name": "Other"}));
+    let occurrence = s.doc.occurrences.last().unwrap().id;
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Away"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.point", json!({"point": [10, 10], "id": "o"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
+    let snap = solidcraft_doc::joints::Snap::Point { point: cad_values::Vec3::ZERO, z: None, x: None };
+    let origin = Box::new(solidcraft_doc::joints::JointOrigin::new(occurrence, snap));
+    for seat in [AlignFrame::SketchPoint { sketch: solidcraft_doc::SketchId(sketch), point: "o".into() }, AlignFrame::Origin { origin }] {
+        let before = s.doc.to_json();
+        let error = s.execute("timeline.edit", &json!({"feature": id, "set": {"seat": seat}})).unwrap_err().to_string();
+        assert!(error.contains("another component"), "{error}");
+        assert_eq!(s.doc.to_json(), before, "a refused edit changes nothing");
+    }
+}
+
+/// A body name with spaces around it is found, as in every command that names bodies.
+#[test]
+fn a_tag_finds_a_body_named_with_spaces_around_it() {
+    let mut s = tool();
+    let id = run(&mut s, "solid.amalgam_tag", json!({"remove": " Pocket", "add": ["Boss "], "new": " Insert "}))["feature"].as_u64().unwrap();
+    assert_eq!(tag_of(&s, id), (names(&["Pocket"]), names(&["Boss"]), names(&["Insert"])));
+}
+
 /// A file whose tagged body has gone still loads, and its tag names the missing body when
 /// rebuilt. Loading a broken reference never silently tags another body.
 #[test]
