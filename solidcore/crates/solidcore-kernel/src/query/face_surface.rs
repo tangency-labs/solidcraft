@@ -294,8 +294,6 @@ fn nearest_on(
 pub struct SurfaceHeight {
     /// The point's distance from the tangent plane at the surface's nearest point.
     pub height: f64,
-    /// Its distance from that nearest point.
-    pub distance: f64,
     /// The unit normal of the surface there.
     pub normal: Vec3,
 }
@@ -328,11 +326,7 @@ pub fn face_surface_heights(
         let (origin, normal) = (placement.origin(), placement.z_axis());
         let over = |p: &Point3| {
             let height = (*p - origin).dot(normal).abs();
-            Some(SurfaceHeight {
-                height,
-                distance: height,
-                normal,
-            })
+            Some(SurfaceHeight { height, normal })
         };
         return Ok(points.iter().map(over).collect());
     }
@@ -345,7 +339,6 @@ pub fn face_surface_heights(
             let nearest = nearest_on(k, &surface, &domain, tolerance, p)?;
             Ok(nearest.map(|(foot, normal)| SurfaceHeight {
                 height: (p - foot.point).dot(normal).abs(),
-                distance: foot.distance,
                 normal,
             }))
         })
