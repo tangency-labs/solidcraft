@@ -3833,6 +3833,8 @@ fn step_export_of_chosen_bodies_can_omit_the_instance_suffix() {
 /// with a note by the name it has where it is placed, one for each placement chosen. A component
 /// `Holder` holds a mesh and is placed twice; with a box of another component chosen beside both
 /// placements of the mesh, the reply names each placement's mesh, not the mesh's own name once.
+/// With a sketch's curves to write (#40200) a mesh chosen alone is noted the same way, and the
+/// curves are in its component at that placement.
 #[test]
 fn step_export_of_chosen_bodies_notes_each_placed_mesh_by_its_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -3861,6 +3863,22 @@ fn step_export_of_chosen_bodies_notes_each_placed_mesh_by_its_name() {
     }
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(written.matches("MANIFOLD_SOLID_BREP").count(), 1, "{written}");
+
+    // The mesh is in a component of its own, `Scan`, in `Holder`.
+    let copy = meshes.iter().find(|name| name.contains("Holder:2")).unwrap();
+    run(&mut s, "component.activate", json!({"component": "Scan"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Rim line"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[1, 2, 3], [11, 22, 23]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "bodies": [copy], "sketch_curves": true}));
+    let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(matches!(warnings[..], [note] if note.starts_with(&format!("{copy}: skipped"))), "{warnings:?}");
+    let written = std::fs::read_to_string(&path).unwrap();
+    let count = |entity: &str| written.matches(entity).count();
+    let link = |name: &str| count(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}"));
+    assert_eq!([link("Holder:2"), link("Scan:1"), link("")], [1, 1, 2], "{written}");
+    assert_eq!([count("GEOMETRIC_CURVE_SET('Rim line'"), count("MANIFOLD_SOLID_BREP")], [1, 0], "{written}");
 }
 
 /// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
@@ -3963,4 +3981,177 @@ fn step_export_of_a_chosen_closed_surface_body_stays_a_surface() {
         let world = back.world_state().unwrap();
         assert_eq!(world.bodies.iter().map(|b| b.is_surface()).collect::<Vec<_>>(), [true], "{file}: read back");
     }
+}
+
+fn gzipped(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+    solidcraft_io::safe_zip::write(files).unwrap()
+}
+
+/// `text` packed in each way a file may hold it, under names that fit its contents and names that
+/// do not. Each is `part` without its endings.
+fn packed_files(dir: &std::path::Path, text: &[u8]) -> Vec<String> {
+    let zip = zipped(&[("part.step", text)]);
+    let files = [
+        ("part.stpZ", zip.clone()),
+        ("part.STPZ", gzipped(text)),
+        ("part.stepZ", zipped(&[("notes/", b""), ("notes/readme.txt", b"about the part"), ("part.p21", text)])),
+        ("part.step.gz", gzipped(text)),
+        ("part.stp.gz", zip.clone()),
+        ("part.stp", zip),
+        ("part.stpz", text.to_vec()),
+    ];
+    let write = |(at, (name, bytes)): (usize, (&str, Vec<u8>))| {
+        // Two of the names are one on a disk that ignores case.
+        let folder = dir.join(at.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), bytes).unwrap();
+        folder.join(name).to_string_lossy().to_string()
+    };
+    files.into_iter().enumerate().map(write).collect()
+}
+
+/// What an import made: the design without its own identity, and each body's volume and colour.
+fn made(s: &Session) -> (Value, Vec<(String, i64, Value)>) {
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    for own in ["id", "links"] {
+        doc.as_object_mut().unwrap().remove(own);
+    }
+    // An import keeps the name its file has unpacked: `part.stp` for `part.stpZ`.
+    for file in doc["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.get_mut("file")) {
+        let name = file.as_str().unwrap().to_ascii_lowercase();
+        assert!(["part.step", "part.stp"].contains(&name.as_str()), "{name}");
+        *file = json!("part");
+    }
+    let world = s.world_state().unwrap();
+    let bodies = world.bodies.iter().map(|b| {
+        let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
+        (b.name.clone(), (volume * 1e6).round() as i64, json!(s.doc.body_color(b)))
+    });
+    (doc, bodies.collect())
+}
+
+/// A packed STEP file comes in as the file inside it does, opened or inserted, by either reader:
+/// the same bodies, volumes, names, colours, part numbers and assembly. Its ending does not have to
+/// say how it is packed. It is a copy, with no link, and the design is a new one that has no file:
+/// saving it never writes the packed file.
+#[test]
+fn a_packed_step_file_imports_as_the_file_inside_it() {
+    let dir = temp_dir("packed");
+    let plate = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 5.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let part = |name: &str, number: &str, body, color| ExportProduct {
+        part_number: number.into(),
+        revision: "B".into(),
+        name: name.into(),
+        bodies: vec![ExportBody { name: name.into(), body, color: Some(color) }],
+        children: Vec::new(),
+    };
+    let products = [
+        ExportProduct {
+            part_number: "A-1".into(),
+            revision: "A".into(),
+            name: "Rig".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), (2, at(4.0, 4.0, 5.0), "Pin-1".into()), (2, at(24.0, 4.0, 5.0), "Pin-2".into())],
+        },
+        part("Plate", "P-17", &plate, [0.8, 0.1, 0.1]),
+        part("Größe 4", "P-18", &pin, [0.1, 0.2, 0.9]),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let plain = dir.join("part.step").to_string_lossy().to_string();
+    std::fs::write(&plain, &text).unwrap();
+    let import = |command: &str, path: &str, reader: &str| {
+        let mut s = Session::default();
+        let reply = run(&mut s, command, json!({"path": path, "reader": reader}));
+        assert_eq!(reply["component_name"], "part", "{path}: {reply}");
+        (s, reply)
+    };
+    for command in ["doc.open", "file.insert_step"] {
+        for reader in ["solidcraft", "cadmpeg"] {
+            let (s, reply) = import(command, &plain, reader);
+            let (doc, bodies) = made(&s);
+            assert_eq!(bodies.len(), 3, "{command} {reader}: {bodies:?}");
+            assert_eq!(bodies.iter().map(|b| b.1).sum::<i64>(), 3_080_000_000, "{command} {reader}: {bodies:?}");
+            for path in packed_files(&dir, text.as_bytes()) {
+                let before = std::fs::read(&path).unwrap();
+                let (mut packed, packed_reply) = import(command, &path, reader);
+                let (packed_doc, packed_bodies) = made(&packed);
+                assert_eq!(packed_bodies, bodies, "{command} {reader} {path}");
+                assert_eq!(packed_doc, doc, "{command} {reader} {path}");
+                assert_eq!(packed_reply["bodies"], reply["bodies"], "{command} {reader} {path}");
+                assert!(packed.doc.links.is_empty(), "{path}: a copy, not a link");
+                assert!(packed.path.is_none(), "{path}: the design has no file of its own");
+                assert!(packed.execute("file.save", &json!({})).is_err(), "{path}");
+                assert!(packed.execute("file.save_as", &json!({"path": path})).is_err(), "{path}");
+                run(&mut packed, "file.save_as", json!({"path": dir.join("saved.sc").to_string_lossy()}));
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{path}: the packed file stays as it was");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The PMI of a packed file comes in as it does from the file inside it.
+#[test]
+fn a_packed_step_file_brings_its_pmi() {
+    let dir = temp_dir("packed-pmi");
+    let text = include_bytes!("../../../../docs/formats/samples/pmi-block.step");
+    let plain = dir.join("part.step").to_string_lossy().to_string();
+    std::fs::write(&plain, text).unwrap();
+    for command in ["doc.open", "file.insert_step"] {
+        let import = |path: &str| {
+            let mut s = Session::default();
+            let reply = run(&mut s, command, json!({"path": path, "pmi": true}));
+            (made(&s), reply["pmi"].clone())
+        };
+        let expected = import(&plain);
+        assert_eq!((expected.1["datums"].as_u64(), expected.1["tolerances"].as_u64()), (Some(2), Some(3)), "{}", expected.1);
+        for path in packed_files(&dir, text) {
+            assert!(import(&path) == expected, "{command} {path}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packed file that is not one whole STEP file is refused with the reason, opened or inserted,
+/// and the open design stays as it is. So is a kind of STEP package SolidCraft does not read.
+#[test]
+fn a_packed_file_without_one_whole_step_file_is_refused() {
+    let dir = temp_dir("packed-refused");
+    let text = std::fs::read(part_file(&dir, "box")).unwrap();
+    let mut locked = zipped(&[("part.stp", &text)]);
+    let directory = locked.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    for flags in [6, directory + 8] {
+        locked[flags] |= 1;
+    }
+    let short = gzipped(&text);
+    for (name, bytes, reason) in [
+        ("two.stpZ", zipped(&[("left.stp", &text), ("right.step", &text)]), "2 STEP files (left.stp, right.step)"),
+        ("empty.stpZ", zipped(&[]), "the archive is empty"),
+        ("other.stpZ", zipped(&[("part.stpx", b"<xml/>")]), "no STEP file (.step or .stp), only part.stpx"),
+        ("up.stpZ", zipped(&[("../part.stp", &text)]), "unsafe entry `../part.stp`"),
+        ("locked.stpZ", locked, "encrypted (`part.stp` needs a password)"),
+        ("short.step.gz", short[..short.len() / 2].to_vec(), "damaged or cut short"),
+        ("package.stpA", zipped(&[("part.stp", &text)]), ".stpA archive holds several STEP files"),
+        ("part.stpx", b"<xml/>".to_vec(), "holds STEP data as XML"),
+    ] {
+        let path = dir.join(name).to_string_lossy().to_string();
+        std::fs::write(&path, bytes).unwrap();
+        for command in ["doc.open", "file.insert_step"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+            let before = s.doc.clone();
+            let said = s.execute(command, &json!({"path": path})).unwrap_err().to_string();
+            assert!(said.contains(reason) && said.contains(name), "{command} {name}: {said}");
+            assert_eq!(s.doc, before, "{command} {name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
