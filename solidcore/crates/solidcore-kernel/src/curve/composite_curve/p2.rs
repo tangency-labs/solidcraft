@@ -308,7 +308,13 @@ fn take_cache(
 ) -> Option<CurveCache<PieceHandle>> {
     let slot = handle.map_or(2 * index, |h| h.tag() as usize);
     let (built_for, cache) = caches.get_mut(slot)?.take()?;
-    (Some(built_for) == handle).then_some(cache)
+    let matches = match (built_for, handle) {
+        (PieceHandle::CurveTag(t1, i1), Some(PieceHandle::CurveTag(t2, i2))) => {
+            t1 == t2 && i1 == i2
+        }
+        _ => Some(built_for) == handle,
+    };
+    matches.then_some(cache)
 }
 
 /// Puts the cache of offset `index`, built for `handle`, back into `caches`.
@@ -1431,9 +1437,11 @@ impl CompositeCurve {
                             }
                             // may snap the interval by tol to existing knots (status ignored)
                             if let Some(c) = offsets.get_mut(ii) {
-                                // the curve changes: its cache is rebuilt
-                                if let Some(slot) = caches.get_mut(ii) {
-                                    *slot = None;
+                                // the curve changes: invalidate both raw and analytic cache slots
+                                for slot in [2 * ii, 2 * ii + 1] {
+                                    if let Some(entry) = caches.get_mut(slot) {
+                                        *entry = None;
+                                    }
                                 }
                                 let _ = ignored(c.curve.trim(k, &mut trim_ivl, TrimMode::Notify))?;
                             }

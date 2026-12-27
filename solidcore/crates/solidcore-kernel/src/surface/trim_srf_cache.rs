@@ -1417,8 +1417,14 @@ trait TrimImplantOps {
         k: &Kernel,
         index: usize,
         do_subdivision: bool,
+    ) -> Result<EdgeuseImplantPrep>;
+    fn edgeuse_curve_cache(
+        &self,
+        k: &Kernel,
+        index: usize,
+        off_axis_tolerance: f64,
         memo: Option<&TrimCurveMemo>,
-    ) -> Result<(EdgeuseImplantPrep, Option<Arc<CurveCache<()>>>)>;
+    ) -> Result<Arc<CurveCache<()>>>;
     fn find_uv_nodes_op(&mut self, k: &Kernel, uv_box: &Extent2d) -> Result<Vec<NodeId>>;
     fn leaf_uv_domain(&self, node: NodeId) -> Result<Option<Extent2d>>;
     fn attach_edgeuse(&mut self, node: NodeId, index: usize) -> Result<()>;
@@ -1436,31 +1442,33 @@ impl<O: Copy + PartialEq> TrimImplantOps for TrimSrfCache<O> {
         k: &Kernel,
         index: usize,
         do_subdivision: bool,
-        memo: Option<&TrimCurveMemo>,
-    ) -> Result<(EdgeuseImplantPrep, Option<Arc<CurveCache<()>>>)> {
+    ) -> Result<EdgeuseImplantPrep> {
         let (_, geometry) = self
             .edgeuse_curves
             .get(index)
             .ok_or_else(|| invalid(OP_EU, "edge use has no retained geometry"))?;
-        let prep = prepare_edgeuse_implant(
+        prepare_edgeuse_implant(
             k,
             self.base.surface(),
             self.base.uv_domain(),
             self.base.trim_subdivision_factor,
             geometry,
             do_subdivision,
-        )?;
-        let curve_cache = if prep.line.is_none() {
-            Some(trim_curve_cache(
-                k,
-                geometry,
-                prep.off_axis_tolerance,
-                memo,
-            )?)
-        } else {
-            None
-        };
-        Ok((prep, curve_cache))
+        )
+    }
+
+    fn edgeuse_curve_cache(
+        &self,
+        k: &Kernel,
+        index: usize,
+        off_axis_tolerance: f64,
+        memo: Option<&TrimCurveMemo>,
+    ) -> Result<Arc<CurveCache<()>>> {
+        let (_, geometry) = self
+            .edgeuse_curves
+            .get(index)
+            .ok_or_else(|| invalid(OP_EU, "edge use has no retained geometry"))?;
+        trim_curve_cache(k, geometry, off_axis_tolerance, memo)
     }
 
     fn find_uv_nodes_op(&mut self, k: &Kernel, uv_box: &Extent2d) -> Result<Vec<NodeId>> {
@@ -1509,7 +1517,7 @@ fn implant_retained_edgeuse_inner(
     opt_tree_node: Option<NodeId>,
     memo: Option<&TrimCurveMemo>,
 ) -> Result<()> {
-    let (prep, curve_cache) = ops.prepare_edgeuse(k, index, do_subdivision, memo)?;
+    let prep = ops.prepare_edgeuse(k, index, do_subdivision)?;
 
     // find all tree nodes that intersect sCurveBBox - use pOptTreeNode if given
     let nodes = match opt_tree_node {
@@ -1520,6 +1528,12 @@ fn implant_retained_edgeuse_inner(
     if nodes.is_empty() {
         return Ok(());
     }
+
+    let curve_cache = if prep.line.is_none() {
+        Some(ops.edgeuse_curve_cache(k, index, prep.off_axis_tolerance, memo)?)
+    } else {
+        None
+    };
 
     let mut stack: Vec<NodeId> = Vec::new();
     for &start in &nodes {

@@ -1987,72 +1987,83 @@ impl Surface {
             point_test_off,
             output,
             &mut |fast| {
-                if let Some(test) = face_test.as_mut() {
-                    if let Some(classify) = test.as_deref_mut() {
-                        let mut i = 0;
-                        while i < fast.len() {
-                            let point = fast.get_at(i)?;
-                            let uv = Point2::new(point.start.param(0)?, point.start.param(1)?);
-                            if classify(k, uv, src_zone_tol_3d)? {
-                                i += 1;
-                            } else {
-                                fast.remove_at(i, 1);
-                            }
-                        }
-                    }
-                } else if let Some(context) = context.as_deref_mut() {
-                    let state = if let Some(cache) = cache {
-                        cache.state()?
-                    } else {
-                        context.surface_cache_without_get_tree(k, self, surface)?
-                    };
-                    if state.is_trimmed() && state.point_test_enabled && !state.face_was_modified {
-                        let face = state.face()?.ok_or_else(|| {
-                            SolidError::surface(
-                                "surface::surface::p4::global_point_solve",
-                                SurfaceFailure::TrimmedCacheHasNoFace,
-                            )
-                        })?;
-                        let queries = context.face_queries().ok_or_else(|| {
-                            SolidError::unported(
-                                "prepared face classifier for fast drop",
-                                "query.face_p2",
-                            )
-                        })?;
-                        if queries.face_has_loopuses(face)? {
+                let res: Result<()> = (|| {
+                    if let Some(test) = face_test.as_mut() {
+                        if let Some(classify) = test.as_deref_mut() {
                             let mut i = 0;
                             while i < fast.len() {
                                 let point = fast.get_at(i)?;
                                 let uv = Point2::new(point.start.param(0)?, point.start.param(1)?);
-                                let good = super::p1::ignore_native_classification(
-                                    queries.face_point_classify_fast_drop(
-                                        k,
-                                        face,
-                                        uv,
-                                        src_zone_tol_3d,
-                                    ),
-                                )?
-                                .is_some_and(|(class, _)| matches!(class, 102..=104));
-                                if good {
+                                if classify(k, uv, src_zone_tol_3d)? {
                                     i += 1;
                                 } else {
                                     fast.remove_at(i, 1);
                                 }
                             }
                         }
+                    } else if let Some(context) = context.as_deref_mut() {
+                        let state = if let Some(cache) = cache {
+                            cache.state()?
+                        } else {
+                            context.surface_cache_without_get_tree(k, self, surface)?
+                        };
+                        if state.is_trimmed()
+                            && state.point_test_enabled
+                            && !state.face_was_modified
+                        {
+                            let face = state.face()?.ok_or_else(|| {
+                                SolidError::surface(
+                                    "surface::surface::p4::global_point_solve",
+                                    SurfaceFailure::TrimmedCacheHasNoFace,
+                                )
+                            })?;
+                            let queries = context.face_queries().ok_or_else(|| {
+                                SolidError::unported(
+                                    "prepared face classifier for fast drop",
+                                    "query.face_p2",
+                                )
+                            })?;
+                            if queries.face_has_loopuses(face)? {
+                                let mut i = 0;
+                                while i < fast.len() {
+                                    let point = fast.get_at(i)?;
+                                    let uv =
+                                        Point2::new(point.start.param(0)?, point.start.param(1)?);
+                                    let good = super::p1::ignore_native_classification(
+                                        queries.face_point_classify_fast_drop(
+                                            k,
+                                            face,
+                                            uv,
+                                            src_zone_tol_3d,
+                                        ),
+                                    )?
+                                    .is_some_and(|(class, _)| matches!(class, 102..=104));
+                                    if good {
+                                        i += 1;
+                                    } else {
+                                        fast.remove_at(i, 1);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let cache = get_surface_cache(k, self, None::<NoObject>)?;
+                        if cache.is_trimmed()
+                            && cache.point_test_enabled
+                            && !cache.face_was_modified
+                            && cache.face()?.is_some()
+                        {
+                            return Err(SolidError::unported(
+                                "SmFace::PointClassify",
+                                "query.face_p2",
+                            ));
+                        }
                     }
-                } else {
-                    let cache = get_surface_cache(k, self, None::<NoObject>)?;
-                    if cache.is_trimmed()
-                        && cache.point_test_enabled
-                        && !cache.face_was_modified
-                        && cache.face()?.is_some()
-                    {
-                        return Err(SolidError::unported(
-                            "SmFace::PointClassify",
-                            "query.face_p2",
-                        ));
-                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    *solutions = std::mem::take(fast).without_objects();
+                    return Err(err);
                 }
                 Ok(())
             },
