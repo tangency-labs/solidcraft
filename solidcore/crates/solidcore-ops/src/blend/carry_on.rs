@@ -9,7 +9,7 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
@@ -412,7 +412,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
-    let mut faces = found
+    let faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
@@ -425,23 +425,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    let blended = Cell::new(false);
-    let blend_seen = |b: &O::Body| {
-        let made = blend(b);
-        blended.set(made.is_ok());
-        made
-    };
-    let mut made = over_holes(ops, body, &faces, size, blend_seen);
-    // the blend is there, but not what it adds less the holes: once more with other lids
-    if made.is_err() && blended.get() && faces.iter().any(|(_, r)| !r.lids_again.is_empty()) {
-        for (_, r) in &mut faces {
-            if !r.lids_again.is_empty() {
-                r.lids = std::mem::take(&mut r.lids_again);
-            }
-        }
-        made = over_holes(ops, body, &faces, size, &blend).or(made);
-    }
-    match made {
+    match over_holes(ops, body, &faces, size, &blend) {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         // over a hole that leans, past what covers it in part: made with the hole open, the blend is
         // open over all of the hole
@@ -504,9 +488,17 @@ fn over_holes<O: CarryOnOps>(
     }
     let what = "taking the material the blend adds without the holes";
     let added = || {
-        ops.boolean(&rounded, &closed, CarryOnBool::Cut)
-            .map_err(failed(what))?
-            .ok_or_else(nothing(what))
+        let whole = ops.boolean(&rounded, &closed, CarryOnBool::Cut);
+        // beside what covers a leaning hole, once more without what lies far under the face, where a
+        // bore may cross the hole
+        let beside = |(_, r): &&(&CarriedFace, Raised)| !r.aside_feet.is_empty();
+        let taken = match (whole, faces.iter().find(beside)) {
+            (Err(first), Some((c, r))) => {
+                over_face(ops, &rounded, &closed, c, r, size).or(Err(first))
+            }
+            (whole, _) => whole,
+        };
+        taken.map_err(failed(what))?.ok_or_else(nothing(what))
     };
     let open = |apart: bool| opened(ops, body, faces, size, added()?, apart);
     match open(false) {
@@ -516,6 +508,34 @@ fn over_holes<O: CarryOnOps>(
         }
         out => out,
     }
+}
+
+/// `rounded` less `closed` over the flat face `c` and as far under it as its lids go.
+fn over_face<O: CarryOnOps>(
+    ops: &O,
+    rounded: &O::Body,
+    closed: &O::Body,
+    c: &CarriedFace,
+    raised: &Raised,
+    size: f64,
+) -> Result<Option<O::Body>, O::Error> {
+    let plane = Plane {
+        origin: v(c.origin),
+        x: v(c.along),
+        y: v(c.across),
+    };
+    let region = Region2 {
+        outer: polygon(&solidcore::blend::carried_face::all_round(c.reach, size)),
+        holes: Vec::new(),
+    };
+    let [under, _] = raised.lid_depth;
+    let mut made = None;
+    for space in &ops.extrude(&plane, &[region], under, size)? {
+        if let Some(near) = ops.boolean(rounded, space, CarryOnBool::Intersect)? {
+            made = ops.boolean(&near, closed, CarryOnBool::Cut)?;
+        }
+    }
+    Ok(made)
 }
 
 /// The last steps of [`over_holes`]: `added`, what the blend adds to `body` with the holes in `faces`
