@@ -8799,6 +8799,25 @@ mod tests {
             }
         }
     }
+
+    /// A round too large for the chain at a corner of a box rounded before, with no wall standing
+    /// on its faces: no refusal on the way is counted as one an open run of square walls answers
+    /// ([`solidcore_ops::square_wall_refusals`]), so the whole fillet is not run a second time. The
+    /// count is the process's, and a test on another thread can add to it: unchanged once is enough.
+    #[test]
+    fn a_refused_corner_round_with_no_wall_is_not_tried_again() {
+        let part = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let part = fillet(&part, &[Vec3::new(30.0, 40.0, 20.0)], 5.0).unwrap();
+        let part = fillet(&part, &[Vec3::new(60.0, 20.0, 20.0)], 3.0).unwrap();
+        let picks = tangent_chain(&part, &[Vec3::new(60.0, 40.0, 8.0)]).unwrap();
+        assert!(picks.len() > 1, "the corner's edge runs on");
+        let unchanged = (0..3).any(|_| {
+            let counted = solidcore_ops::square_wall_refusals();
+            assert!(matches!(fillet_removing(&part, &picks, 7.0, FilletTurn::Mitre), Err(KernelError::TooLarge(_))));
+            solidcore_ops::square_wall_refusals() == counted
+        });
+        assert!(unchanged, "a refusal is counted");
+    }
 }
 
 #[cfg(test)]
