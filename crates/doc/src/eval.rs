@@ -18,6 +18,7 @@ mod plane_trim;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -6769,6 +6770,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        sheet_by_order: _,
         old_cap_names,
         participants,
         participant_features,
@@ -6864,14 +6866,17 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Requests record the user's naming intent; only the evaluated pins affect evaluation.
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
+    // How an older feature finds its sheet is left out too: the result a design was saved with
+    // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && !f.sheet_by_order {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
+            feature.sheet_by_order = false;
             feature
         };
         &definition
@@ -16181,33 +16186,42 @@ pub fn emboss_box(regions: &[Region2], shift: Vec2, angle: f64) -> Result<Vec<Ve
 }
 
 pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region2>> {
+    let region = |p: Cow<'_, solidcraft_sketch::Profile>| match p {
+        Cow::Borrowed(p) => p.region.clone(),
+        Cow::Owned(p) => p.region,
+    };
+    Ok(selected_profiles(ss, sel)?.into_iter().map(region).collect())
+}
+
+/// The profiles [`select_profiles`] takes the regions of, which also name the curves round them.
+pub(crate) fn selected_profiles<'a>(ss: &'a SolvedSketch, sel: &ProfileSel) -> Result<Vec<Cow<'a, solidcraft_sketch::Profile>>> {
     let ps = &ss.profiles;
     if ps.is_empty() {
         return Err(no_closed_profiles(ss));
     }
-    let out: Vec<Region2> = match sel {
+    let out: Vec<Cow<'a, solidcraft_sketch::Profile>> = match sel {
         // "All" means what was drawn: projected reference geometry (a face's auto-projected
         // edges) only counts when the drawn curves alone make no profile. Text is drawn, and
         // its letters keep their counters as holes (the counters are not filled in).
         ProfileSel::All => {
             let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
             let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
-            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(|p| p.region).collect()
+            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(Cow::Owned).collect()
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
         ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match crate::profile_refs::drawn_pick(ss, sel) {
-            crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
+            crate::profile_refs::DrawnPick::Every => return selected_profiles(ss, &ProfileSel::All),
             // The drawn material as it is: projected references neither add to it nor cut it, and
             // its holes stay open whether or not curve ids name its pieces.
-            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(|p| p.region).collect(),
+            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(Cow::Owned).collect(),
         },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();
             let mut v = Vec::new();
             for i in indices.iter().filter(|i| seen.insert(**i)) {
-                v.push(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?.region.clone());
+                v.push(Cow::Borrowed(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?));
             }
             v
         }
@@ -16222,9 +16236,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
-            .map(|index| {
-                ps.get(index).map(|profile| profile.region.clone()).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into()))
-            })
+            .map(|index| ps.get(index).map(Cow::Borrowed).ok_or_else(|| DocError::Invalid("profile index changed during resolution".into())))
             .collect::<Result<Vec<_>>>()?,
         ProfileSel::Points { points } => {
             let mut v = Vec::new();
@@ -16237,7 +16249,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
                 // Points a change of the regions brought into one region (the halves of a lens a
                 // line no longer cuts) take it once (#22390).
                 if index.is_some_and(|i| taken.insert(i)) {
-                    v.push(found.region.clone());
+                    v.push(Cow::Borrowed(found));
                 }
             }
             v
@@ -37027,6 +37039,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
+pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
