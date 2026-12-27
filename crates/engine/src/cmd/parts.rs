@@ -129,7 +129,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
     ("parallel_pin_unhardened", "Parallel pin, unhardened", "ISO 2338"),
-    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68 series)"),
+    ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68/69 series)"),
     // The woodworking families stand with the metric ones, before the GOST block (which the tests keep last).
     ("wood_screw", "Countersunk wood screw", "DIN 7997"),
     ("tee_nut", "Tee nut (prongs not modeled)", "DIN 1624"),
@@ -682,6 +682,11 @@ const BEARING_RECESS: f64 = 0.2;
 /// ISO 15's wider dimension series of the same bore and outside diameter (table 2 again), 38 up
 /// to 685ZZ and 28 from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
 /// envelope.
+///
+/// The 69 series, a little thicker than the 68 at the same bore, comes last. Its sizes are ISO 15's
+/// dimension series 19 (its table 3, diameter series 9), with the chamfer and the land taken as for
+/// the 68 series. Only 692ZZ and 693ZZ are sold wider than the open bearing, at the width of
+/// dimension series 39.
 const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("625", 5.0, 16.0, 5.0, 0.3, 0.3, 1.39),
     ("626", 6.0, 19.0, 6.0, 0.3, 0.3, 1.25),
@@ -724,6 +729,28 @@ const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("687ZZ", 7.0, 14.0, 5.0, 0.15, 0.15, 0.77),
     ("688ZZ", 8.0, 16.0, 5.0, 0.2, 0.2, 0.88),
     ("689ZZ", 9.0, 17.0, 5.0, 0.2, 0.2, 0.88),
+    ("691", 1.0, 4.0, 1.6, 0.1, 0.1, 0.33),
+    ("692", 2.0, 6.0, 2.3, 0.15, 0.15, 0.44),
+    ("693", 3.0, 8.0, 3.0, 0.15, 0.15, 0.55),
+    ("694", 4.0, 11.0, 4.0, 0.15, 0.15, 0.77),
+    ("695", 5.0, 13.0, 4.0, 0.2, 0.2, 0.88),
+    ("696", 6.0, 15.0, 5.0, 0.2, 0.2, 0.99),
+    ("697", 7.0, 17.0, 5.0, 0.3, 0.3, 1.1),
+    ("698", 8.0, 19.0, 6.0, 0.3, 0.3, 1.21),
+    ("699", 9.0, 20.0, 6.0, 0.3, 0.3, 1.21),
+    ("6900", 10.0, 22.0, 6.0, 0.3, 0.3, 1.32),
+    ("6901", 12.0, 24.0, 6.0, 0.3, 0.3, 1.32),
+    ("6902", 15.0, 28.0, 7.0, 0.3, 0.3, 1.43),
+    ("6903", 17.0, 30.0, 7.0, 0.3, 0.3, 1.43),
+    ("6904", 20.0, 37.0, 9.0, 0.3, 0.3, 1.87),
+    ("6905", 25.0, 42.0, 9.0, 0.3, 0.3, 1.87),
+    ("6906", 30.0, 47.0, 9.0, 0.3, 0.3, 1.87),
+    ("6907", 35.0, 55.0, 10.0, 0.6, 0.6, 2.2),
+    ("6908", 40.0, 62.0, 12.0, 0.6, 0.6, 2.42),
+    ("6909", 45.0, 68.0, 12.0, 0.6, 0.6, 2.53),
+    ("6910", 50.0, 72.0, 12.0, 0.6, 0.6, 2.42),
+    ("692ZZ", 2.0, 6.0, 3.0, 0.15, 0.15, 0.44),
+    ("693ZZ", 3.0, 8.0, 4.0, 0.15, 0.15, 0.55),
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
@@ -5572,6 +5599,54 @@ mod tests {
             assert_eq!(part_number(&s, &out).as_deref(), name.strip_prefix("Bearing "));
             let (lo, hi) = bbox(&s, name);
             assert!((hi.x - lo.x - 7.0).abs() < 1e-6 && (hi.z - lo.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
+        }
+    }
+
+    /// The thin-section 69 series bearings, 691 to 6910, and the two shielded ones wider than the
+    /// open bearing. The sizes are ISO 15's table for diameter series 9 (bore, outside diameter,
+    /// width, smallest chamfer), and the volumes the profile turned about its axis (Pappus), as for
+    /// the 68 series above.
+    #[test]
+    fn the_69_series_bearings_have_iso_15s_sizes() {
+        for (size, bore, outer, width, chamfer) in [
+            ("691", 1.0, 4.0, 1.6, 0.1),
+            ("692", 2.0, 6.0, 2.3, 0.15),
+            ("693", 3.0, 8.0, 3.0, 0.15),
+            ("694", 4.0, 11.0, 4.0, 0.15),
+            ("695", 5.0, 13.0, 4.0, 0.2),
+            ("696", 6.0, 15.0, 5.0, 0.2),
+            ("697", 7.0, 17.0, 5.0, 0.3),
+            ("698", 8.0, 19.0, 6.0, 0.3),
+            ("699", 9.0, 20.0, 6.0, 0.3),
+            ("6900", 10.0, 22.0, 6.0, 0.3),
+            ("6901", 12.0, 24.0, 6.0, 0.3),
+            ("6902", 15.0, 28.0, 7.0, 0.3),
+            ("6903", 17.0, 30.0, 7.0, 0.3),
+            ("6904", 20.0, 37.0, 9.0, 0.3),
+            ("6905", 25.0, 42.0, 9.0, 0.3),
+            ("6906", 30.0, 47.0, 9.0, 0.3),
+            ("6907", 35.0, 55.0, 10.0, 0.6),
+            ("6908", 40.0, 62.0, 12.0, 0.6),
+            ("6909", 45.0, 68.0, 12.0, 0.6),
+            ("6910", 50.0, 72.0, 12.0, 0.6),
+            ("692ZZ", 2.0, 6.0, 3.0, 0.15),
+            ("693ZZ", 3.0, 8.0, 4.0, 0.15),
+        ] {
+            let row = super::BEARINGS.iter().find(|r| r.0 == size).copied();
+            assert!(row.is_some_and(|r| (r.1, r.2, r.3, r.4, r.5) == (bore, outer, width, chamfer, chamfer)), "{size}: {row:?}");
+        }
+        for (size, name, across, width, expected) in [
+            ("693", "Bearing 693", 8.0, 3.0, 119.1370),
+            ("693zz", "Bearing 693ZZ", 8.0, 4.0, 162.3339),
+            ("6905", "Bearing 6905", 42.0, 9.0, 7831.7894),
+        ] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            assert_eq!(out["name"], name);
+            let (lo, hi) = bbox(&s, name);
+            assert!((hi.x - lo.x - across).abs() < 1e-6 && (hi.z - lo.z - width).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
             let got = volume(&mut s);
             assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
         }
