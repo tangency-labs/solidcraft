@@ -1000,3 +1000,87 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
     }
 }
+
+/// The opening ends in an inside corner, on the step's flat: the wall on that flat runs right up
+/// to the opening. It ended 5 mm short of it, with no warning, where the open face was pushed out
+/// before the cut. In section (xz) the solid is 40 × 10 + 20 × 10 = 600 mm², 30 mm long.
+///
+/// - Outside, 2 mm: the outer shape is 44 × 14 + 22 × 10 = 836 mm² in section, 34 mm long.
+/// - Both sides, 2 mm: the outer shape is 42 × 12 + 21 × 10 = 714 mm², 32 mm long, and the hollow
+///   38 × 8 + 19 × 10 = 494 mm², 28 mm long.
+#[test]
+fn a_shell_grown_outward_keeps_the_wall_beside_an_opening_in_an_inside_corner() {
+    for (direction, want) in [("outside", 836.0 * 34.0 - 600.0 * 30.0), ("both", 714.0 * 32.0 - 494.0 * 28.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 15, 15]], "thickness": 2, "direction": direction}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+    }
+}
+
+/// #42475, a turned step: a cylinder of radius 10 on one of radius 20, each 10 mm high, open at the
+/// upper one's side. The hollow used to be pushed out through that side and took the wall on the
+/// flat all round it, 785 mm³. The upper cylinder's top comes out as a loose disc, as its side is
+/// open: it is counted in.
+#[test]
+fn a_turned_step_shelled_outward_keeps_the_wall_beside_its_opening() {
+    use std::f64::consts::PI;
+    let (out, body) = (22.0 * 22.0 * 14.0 + 10.0 * 10.0 * 10.0, 20.0 * 20.0 * 10.0 + 10.0 * 10.0 * 10.0);
+    let both = (21.0 * 21.0 * 12.0 + 10.0 * 10.0 * 10.0) - (19.0 * 19.0 * 8.0 + 10.0 * 10.0 * 10.0);
+    for (direction, want) in [("outside", PI * (out - body)), ("both", PI * both)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 10], "radius": 10, "height": 10, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[10, 0, 15]], "thickness": 2, "direction": direction}));
+        let got: f64 = s.execute("inspect.measure", &json!({})).unwrap()["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+    }
+}
+
+/// #42475: a picked face that runs smoothly into its neighbours moves out with them, so a hollow
+/// cut flush ends a wall short of it and the shell would come out closed, with nothing said. It has
+/// to be open. A block with one rounded end (a half cylinder of radius `r`, the block's sides its
+/// tangents) and a slot with two, at three sizes, open at the rounded end, and at the rounded end
+/// and the flat top at once.
+///
+/// By hand, in the plan, with the wall `o` outside the surface and `i` inside it (`c = r - i` is the
+/// hollow's half width): the hollow's straight sides run on to the outer arc of radius `r + o`, so the
+/// opening takes the half disc of radius `r + o` within `|y| < c`, less the hollow's own half disc.
+#[test]
+fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
+    use std::f64::consts::PI;
+    for size in [40.0, 100.0, 400.0] {
+        let (l, r, h, t) = (0.9 * size, 0.27 * size, 0.3 * size, 0.05 * size);
+        for (direction, o, i) in [("outside", t, 0.0), ("both", t / 2.0, t / 2.0)] {
+            for (two_ends, top) in [(false, false), (true, false), (false, true)] {
+                let mut s = crate::session();
+                run(&mut s, "solid.box", json!({"corner": [0, -r, 0], "length": l, "width": 2.0 * r, "height": h}));
+                run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "radius": r, "height": h, "operation": "join"}));
+                if two_ends {
+                    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": r, "height": h, "operation": "join"}));
+                }
+                let mut faces = vec![json!([l + r * 0.6, r * 0.8, h / 2.0])];
+                if top {
+                    faces.push(json!([l / 2.0, 0, h]));
+                }
+                run(&mut s, "solid.shell", json!({"faces": faces, "thickness": t, "direction": direction}));
+                sound(&s);
+                // the plan of the body with its walls `d` outside it (inside where negative)
+                let plan = |d: f64| {
+                    let ends = if two_ends { PI } else { PI / 2.0 } * (r + d) * (r + d);
+                    let straight = if two_ends { l } else { l + d };
+                    straight * 2.0 * (r + d) + ends
+                };
+                let (big, c) = (r + o, r - i);
+                let through = c * (big * big - c * c).sqrt() + big * big * (c / big).asin() - PI / 2.0 * c * c;
+                let (outer_height, hollow_height) = if top { (h + o, h - i) } else { (h + 2.0 * o, h - 2.0 * i) };
+                let want = plan(o) * outer_height - (plan(-i) + through) * hollow_height;
+                let got = volume(&s);
+                assert!((got - want).abs() < 1e-6 * want, "{size} mm {direction}, two ends {two_ends}, top {top}: volume {got}, want {want}");
+            }
+        }
+    }
+}
