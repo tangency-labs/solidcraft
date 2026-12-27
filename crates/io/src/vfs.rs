@@ -416,6 +416,10 @@ pub struct Stamped {
 pub struct PathScope {
     roots: Vec<std::path::PathBuf>,
     design_roots: Vec<std::path::PathBuf>,
+    /// Folders on a network share that two scopes met in as a design folder does, though the user named
+    /// a folder on that share in both ([`PathScope::intersect`]). They open the share (#28204), which
+    /// a folder that joined with a design never does.
+    share_roots: Vec<std::path::PathBuf>,
     /// Folders named on purpose that could not be resolved (#16662), kept to explain a refusal.
     rejected: Vec<RejectedRoot>,
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
@@ -672,10 +676,11 @@ impl PathScope {
             .roots
             .capacity()
             .checked_add(self.design_roots.capacity())
+            .and_then(|n| n.checked_add(self.share_roots.capacity()))
             .and_then(|n| n.checked_add(self.read_only.capacity()))
             .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots).chain(&self.read_only) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.share_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -783,7 +788,8 @@ impl PathScope {
     }
 
     /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
-    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
+    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach. A network
+    /// share stays open only where the user named a folder on it in both.
     pub fn intersect(&self, other: &PathScope) -> PathScope {
         let mut out = PathScope { assistant: self.assistant || other.assistant, ..PathScope::default() };
         // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
@@ -797,6 +803,10 @@ impl PathScope {
             let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
             if !roots.contains(root) {
                 roots.push(root.clone());
+            }
+            let on_share = || root.to_str().and_then(share_of).is_some_and(|(s, h, _)| self.opens_share(&s, &h) && other.opens_share(&s, &h));
+            if !explicit && !out.share_roots.contains(root) && on_share() {
+                out.share_roots.push(root.clone());
             }
             // Writable only where both scopes may write.
             if !(self.writes_reach(root) && other.writes_reach(root)) && !out.read_only.contains(root) {
@@ -999,9 +1009,15 @@ impl PathScope {
     fn text_refusal(&self, path: &str) -> Option<&'static str> {
         let why = windows_refusal(path)?;
         let Some((server, share, rest)) = share_of(path) else { return Some(why) };
-        let same = |(s, h, _): (String, String, String)| s.eq_ignore_ascii_case(&server) && h.eq_ignore_ascii_case(&share);
-        let named = self.roots.iter().filter_map(|r| share_of(r.to_str()?)).any(same);
-        if named { names_refusal(&rest) } else { Some(OTHER_SHARE) }
+        if self.opens_share(&server, &share) { names_refusal(&rest) } else { Some(OTHER_SHARE) }
+    }
+
+    /// Whether the user named a folder on this network share, in any case of its letters (the ones
+    /// [`one_share_spelling`] folds).
+    fn opens_share(&self, server: &str, share: &str) -> bool {
+        let key = |server: &str, share: &str| (server.to_lowercase(), share.to_lowercase());
+        let asked = key(server, share);
+        self.roots.iter().chain(&self.share_roots).filter_map(|r| share_of(r.to_str()?)).any(|(s, h, _)| key(&s, &h) == asked)
     }
 
     /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
@@ -1519,7 +1535,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
         let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
         if reachable(a, b)
             && reachable(b, a)
-            && let (Ok(a), Ok(b)) = (one_spelling(a.as_ref()), one_spelling(b.as_ref()))
+            && let (Ok(a), Ok(b)) = (canonicalize(a).map(one_share_spelling), canonicalize(b).map(one_share_spelling))
         {
             return a == b;
         }
@@ -2322,6 +2338,33 @@ mod tests {
         // A folder of a design joins on its own and opens no share.
         let design = super::PathScope { design_roots: vec![r"\\?\UNC\nas\cad\jobs".into()], ..Default::default() };
         assert!(design.text_refusal(r"\\nas\cad\jobs\x.sc").is_some());
+        // Letters outside ASCII are folded as the spelling of a resolved share folds them.
+        let accents = super::PathScope { roots: vec![super::one_share_spelling(r"\\nas\CADÉ\jobs".into())], ..Default::default() };
+        assert_eq!(accents.text_refusal(r"\\NAS\CADÉ\jobs\x.sc"), None);
+        assert!(accents.text_refusal(r"\\nas\CADE\jobs\x.sc").is_some());
+    }
+
+    /// A plugin's granted folder keeps hidden names out, so where it meets the caller's scope it is
+    /// kept as a design folder is. The user named the share in both, so it stays open, also when
+    /// that scope is confined once more. Named in one of them only, it does not. Windows only, as a path's
+    /// folders are told apart by the system's own rules.
+    #[cfg(windows)]
+    #[test]
+    fn a_share_named_in_both_scopes_stays_open_where_they_meet() {
+        let on = |root: &str| super::PathScope { roots: vec![root.into()], ..Default::default() };
+        let (jobs, file) = (r"\\?\UNC\nas\cad\jobs", r"\\nas\cad\jobs\a.sc");
+        let met = on(jobs).without_hidden().intersect(&on(r"\\?\UNC\nas\cad\"));
+        assert!(met.roots().is_empty() && met.design_roots() == [std::path::PathBuf::from(jobs)], "{met:?}");
+        for scope in [met.intersect(&on(jobs)), met] {
+            assert_eq!(scope.text_refusal(file), None, "{scope:?}");
+            assert!(scope.text_refusal(r"\\nas\private\a.sc").is_some());
+            assert!(scope.contains(std::path::Path::new(r"\\?\UNC\nas\cad\jobs\a.sc")));
+            assert!(!scope.contains(std::path::Path::new(r"\\?\UNC\nas\cad\jobs\.git\a.sc")));
+        }
+        let joined = super::PathScope { design_roots: vec![jobs.into()], ..Default::default() };
+        for met in [on(jobs).without_hidden().intersect(&joined), joined.intersect(&on(jobs))] {
+            assert!(!met.design_roots().is_empty() && met.text_refusal(file).is_some(), "{met:?}");
+        }
     }
 
     /// #28204 on a real share, this computer's own: a folder named in the scope is read and written
@@ -3031,6 +3074,7 @@ mod tests {
         let scope = super::PathScope {
             roots,
             design_roots,
+            share_roots: Vec::new(),
             rejected: Vec::new(),
             roots_skip_hidden: false,
             follow_open_design: false,

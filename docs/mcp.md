@@ -332,14 +332,16 @@ start-up and says when the `--in` design's folder was left out; `--allow-path` a
 A folder on a network share counts when you name it, by its share (`--allow-path \\nas\cad\jobs`) or
 by its mapped drive (`--allow-path Z:\jobs`). The agent then reaches that folder by the same server
 name or through a drive mapped to it. Windows signs in to a server as soon as a path on it is
-opened, so a path on any other share, or by another name of the same server, is refused before
-anything connects. A folder the server itself links elsewhere (a junction on the NAS) can't be told
+opened, so a network path to any other share, or by another name of the same server, is refused
+before anything connects. A path on a mapped drive names no server: the drive is resolved first, which can
+make Windows connect to its server, and the path is refused after that when it leads outside your
+folders. A folder the server itself links elsewhere (a junction on the NAS) can't be told
 from an ordinary one, so name only folders whose contents you trust.
 
 Paths are resolved before they are compared, so `..` and symlinks that lead out are refused
 (saving through a link writes the file it points to, so the link's target is what counts), and
 a new file must go into a folder that exists (a missing folder inside an allowed one is reported as missing; it is not created and does not call for a wider `--allow-path`). On Windows a path must be on a local drive
-(`C:\…` or `\\?\C:\…`) or on a network share that holds a folder you named, as below: other UNC, device and NT paths in any spelling (`\\server\share`,
+(`C:\…` or `\\?\C:\…`) or on a network share that holds a folder you named, as above: other UNC, device and NT paths in any spelling (`\\server\share`,
 `//server/share`, `\\?\UNC\…`, `\??\…`, `\\.\…`), drive-relative paths (`C:file`), a `:` in a
 file name (alternate data streams), reserved device names with any extension (`NUL`, `CON`,
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
