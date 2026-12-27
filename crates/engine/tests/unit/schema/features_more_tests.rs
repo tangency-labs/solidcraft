@@ -30,6 +30,20 @@ fn bracket(level: ParamCheck) -> Session {
     )
 }
 
+/// A straight path clear of its support. The diagonal on the L bracket
+/// starts against the wall, so a tilted cap can start inside the part.
+fn above_plate(level: ParamCheck) -> Session {
+    session(
+        level,
+        &[
+            ("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})),
+            ("sketch.create", json!({"plane":"XY","offset":10,"name":"RibSketch"})),
+            ("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
 /// Two 20 mm cubes, `A` and `B`, overlapping where 10 ≤ x ≤ 20.
 fn boxes(level: ParamCheck) -> Session {
     session(
@@ -100,7 +114,9 @@ fn schemas_and_the_key_check_agree() {
             "end_mode",
             "end_offset",
             "extend",
+            "fillet",
             "flip",
+            "growth",
             "name",
             "operation",
             "participants",
@@ -435,6 +451,25 @@ fn rib_path_end_contract_checks_both_modes_and_lengths() {
     }
 }
 
+#[test]
+fn rib_root_fillet_accepts_blank_lengths_in_strict_mode() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!(""), json!(" \t\u{2003}"), json!(null), json!(0)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            bracket(ParamCheck::Strict).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        for value in [json!(true), json!([]), json!(1e10)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            let error = bracket(ParamCheck::Strict).execute(id, &p).unwrap_err();
+            assert!(error.to_string().contains("`fillet`"), "{id} {p}: {error}");
+        }
+    }
+}
+
 /// Calls Emboss refuses today get the same message in strict; a `mode` that isn't text, which
 /// the handler ignores, is refused by the contract, and so is a misspelt key.
 #[test]
@@ -492,6 +527,21 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "sketch", json!([1])),
         ],
     );
+    let custom = with(&rib(), "direction", json!("custom"));
+    // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
+    let down = with(&custom, "flip", json!(true));
+    for command in ["solid.rib", "solid.web"] {
+        agree(
+            above_plate,
+            command,
+            input_schema_for::<RibParams>(),
+            &[
+                with(&custom, "growth", json!([0, 3, -4])),
+                with(&down, "growth", json!({"axis":"Z"})),
+                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+            ],
+        );
+    }
     agree(
         boxes,
         "solid.boundary_fill",
