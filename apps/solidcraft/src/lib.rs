@@ -601,6 +601,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // The quit is under way: a crash from here on (a driver tearing down) starts nothing again.
         watchdog::leaving();
+        // Before the picture captures close below: a recent design whose build then finds no renderer is one cut off,
+        // not one without a picture. The mark it leaves has until `start_next` to go.
+        self.solve.stop_home_pictures(std::time::Duration::ZERO);
         // Closed from the start page before the 3D view was ready: as a close from the starting
         // page, a close the user asked for is no failed start (#1210), nor is an OOM loss (#23651).
         if let Some(dir) = self.starting.take() {
@@ -693,6 +696,7 @@ impl App {
 
     /// The next start, after a lost device or into an update or a graphics restart, if one is due.
     fn start_next(&mut self) {
+        self.solve.stop_home_pictures(std::time::Duration::from_millis(500));
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
@@ -1968,9 +1972,11 @@ pub use solidcraft_cli::register_kernel;
 pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
-    // crates, so a new commit rebuilds only the programs.
+    // The commit, build date and evaluation source, stamped in the CLI crate (its build_stamp.rs
+    // and evaluation_source.rs), not in the library crates, so a new commit or modelling edit
+    // rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.

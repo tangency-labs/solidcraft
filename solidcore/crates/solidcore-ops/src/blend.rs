@@ -138,6 +138,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod flared_mouths;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -154,6 +155,7 @@ pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
     Lids, OverHoles, StepCause, StepFailure,
 };
+pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
@@ -4267,6 +4269,7 @@ fn blend_impl_tried(
             Ok(None)
         }
     };
+    let turns = TurnsNoted::from_here();
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
@@ -4307,6 +4310,7 @@ fn blend_impl_tried(
         }
         made => made,
     };
+    let made = turns.or_refused_as_its_turns(made);
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -5131,6 +5135,142 @@ fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended
     }
 }
 
+/// A turn of [`in_turns`] that was refused: its refusal, whether turns were built before it, and
+/// the failure the session held for it then ([`crate::session::note`],
+/// [`crate::session::failed_so_far`]).
+struct TurnRefused {
+    refusal: Error,
+    later: bool,
+    note: crate::session::Note,
+    failed: crate::session::Failed,
+}
+
+/// How the turns of [`turned_over_in_turns`] and [`sides_turned_over_in_turns`] ended, over
+/// every try of one chamfer that did not build in them.
+enum TurnsEnded {
+    /// Each time a turn was refused for want of room: the first such refusal.
+    ForWantOfRoom(Box<TurnRefused>),
+    /// Some other way, at least once: a turn refused for another reason, an edge not found.
+    Otherwise,
+}
+
+thread_local! {
+    /// How the turns of this thread's chamfer ended ([`note_turns_ended`]), for
+    /// [`TurnsNoted`]. Nothing while no chamfer's turns have ended unbuilt.
+    static TURNS_ENDED: std::cell::Cell<Option<TurnsEnded>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes in [`TURNS_ENDED`] that the turns of a chamfer ended unbuilt, `refused` the turn that was
+/// refused, if one was.
+///
+/// A refusal for want of room is kept as the chamfer's. From the first turn it is that of some of
+/// the asked edges on the body as given, so its size bounds the size that fits, not shown to
+/// build. From a later turn it names no size and no limiting face: its fit is of that turn's
+/// edges beside the earlier turns' chamfers at the size asked, not of the chamfers at one size
+/// together, and its limiting face is one an earlier turn made.
+fn note_turns_ended(refused: Option<TurnRefused>) {
+    let ended = match refused {
+        Some(TurnRefused {
+            refusal:
+                Error::TooLarge {
+                    size,
+                    kind,
+                    at,
+                    face,
+                    why,
+                    below,
+                    ..
+                },
+            later,
+            note,
+            failed,
+        }) => TurnsEnded::ForWantOfRoom(Box::new(TurnRefused {
+            refusal: Error::TooLarge {
+                size: if later { 0.0 } else { size },
+                kind,
+                at,
+                face: if later { None } else { face },
+                why,
+                builds: false,
+                below: if later { None } else { below },
+            },
+            later,
+            note,
+            failed,
+        })),
+        Some(
+            turn @ TurnRefused {
+                refusal: Error::NoRoom,
+                ..
+            },
+        ) => TurnsEnded::ForWantOfRoom(Box::new(turn)),
+        _ => TurnsEnded::Otherwise,
+    };
+    TURNS_ENDED.with(|c| {
+        let all = match (c.take(), ended) {
+            (None, ended) => ended,
+            (Some(first @ TurnsEnded::ForWantOfRoom(_)), TurnsEnded::ForWantOfRoom(_)) => first,
+            _ => TurnsEnded::Otherwise,
+        };
+        c.set(Some(all));
+    });
+}
+
+/// (tangency-labs/solidcore#3794) What the turns of one chamfer note ([`note_turns_ended`]),
+/// from where this is made to where it is read or dropped; what an enclosing chamfer noted is
+/// put back then.
+struct TurnsNoted {
+    /// What was noted before.
+    before: Option<TurnsEnded>,
+    /// Whether it is still to be put back.
+    open: bool,
+}
+
+impl TurnsNoted {
+    /// Nothing noted yet for the chamfer that starts here.
+    fn from_here() -> Self {
+        Self {
+            before: TURNS_ENDED.with(|c| c.replace(None)),
+            open: true,
+        }
+    }
+
+    /// What the chamfer's turns noted, the note before it put back.
+    fn ended(&mut self) -> Option<TurnsEnded> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        let before = self.before.take();
+        // (a thread being torn down keeps nothing)
+        TURNS_ENDED.try_with(|c| c.replace(before)).ok().flatten()
+    }
+
+    /// `made`, what everything the chamfer tries made. Chamfers whose edges turn over are built
+    /// in turns, and where the turns do not build them they are built together. Where that
+    /// fails because the chamfers miss each other at a corner ([`apart_at_a_corner`]: no
+    /// reason), though in every try a turn was refused for want of room, what refused the turn
+    /// is why the chamfers are not built: that refusal, with the failure code and words the
+    /// session held for it. Whatever builds stands, and so does any refusal that says why.
+    fn or_refused_as_its_turns<T>(mut self, made: Result<T>) -> Result<T> {
+        match (made, self.ended()) {
+            (Err(e), Some(TurnsEnded::ForWantOfRoom(turn))) if apart_at_a_corner(&e) => {
+                let turn = *turn;
+                crate::session::note_back(turn.note);
+                crate::session::failure_back(turn.failed);
+                Err(turn.refusal)
+            }
+            (made, _) => made,
+        }
+    }
+}
+
+impl Drop for TurnsNoted {
+    fn drop(&mut self) {
+        let _ = self.ended();
+    }
+}
+
 thread_local! {
     /// How many fillet sessions of this thread left a ride out ([`edge_rides_left`]).
     static RIDES_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -5824,16 +5964,17 @@ fn blend_routes(
         }
         // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
         // a taller wall, the contact line still under the wall past the edge that touches it,
-        // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
+        // an event of the geometry ([`wall_carried_down::blend_ending_under_a_wall`]: the
         // kernel's plan). The executives refuse every such round, where the next edge's contact
         // line runs into the wall's material, so there the round is kept at its radius and
         // trimmed by the wall carried down, the touch points built with their tangent ends on
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
-            wall_carried_down::round_ending_under_a_wall(
+            wall_carried_down::blend_ending_under_a_wall(
                 body,
                 asked,
+                Blend::Round,
                 options,
                 wall_carried_down::When::First,
             )
@@ -6219,9 +6360,10 @@ fn blend_routes(
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.round_off_its_face_at_a_wall", || {
-                wall_carried_down::round_ending_under_a_wall(
+                wall_carried_down::blend_ending_under_a_wall(
                     body,
                     asked,
+                    Blend::Round,
                     options,
                     wall_carried_down::When::BlendRefused,
                 )
@@ -7085,6 +7227,61 @@ fn blend_routes(
                 Ok(Some(made)) => Ok(made),
                 Err(e) => Err(e),
                 Ok(None) => Err(refused),
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, #15082) an equal chamfer whose edges run tangentially into the foot of
+        // a taller wall, the contact line still under the wall past the edge that touches it:
+        // the rounds' construction for that event
+        // ([`wall_carried_down::blend_ending_under_a_wall`]). Tried after every route above,
+        // so whatever one of them builds keeps its result; where it does not build either, the
+        // refusal stands
+        Err(refused)
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && (refused.is_generic_kernel_failure()
+                    || matches!(
+                        refused,
+                        Error::NoRoom
+                            | Error::TooLarge { .. }
+                            | Error::BlendFailed { .. }
+                            | Error::FaceClosesToPoint { .. }
+                            | Error::BlendNotCertified { .. }
+                    )) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.chamfer_ending_under_a_wall", || {
+                wall_carried_down::blend_ending_under_a_wall(
+                    body,
+                    asked,
+                    kind,
+                    options,
+                    wall_carried_down::When::First,
+                )
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
             }
         }
         other => other,
@@ -8264,7 +8461,10 @@ const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
 ///
 /// `None`, `body` untouched, where no asked edge turns over, an asked edge is not found again
 /// or a turn is refused (the chamfers are then built together, as before), or where the
-/// measures that decide it are refused (a pcurve the kernel cannot build).
+/// measures that decide it are refused (a pcurve the kernel cannot build). How the turns ended
+/// is noted ([`note_turns_ended`]): a turn's refusal for want of room is the chamfer's, where
+/// building the chamfers together then fails in their corner
+/// ([`TurnsNoted::or_refused_as_its_turns`]).
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel.
@@ -8307,7 +8507,8 @@ fn turned_over_in_turns(
         alone: false,
         later_contact: LaterContact::Allow,
     };
-    match in_turns(body, turned, &[0, 1]) {
+    let mut refused = None;
+    match in_turns_noting(body, turned, &[0, 1], &mut refused) {
         Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
@@ -8317,7 +8518,10 @@ fn turned_over_in_turns(
             }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Ok(None) | Err(_) => Ok(None),
+        Ok(None) | Err(_) => {
+            note_turns_ended(refused);
+            Ok(None)
+        }
     }
 }
 
@@ -8368,7 +8572,8 @@ fn turned_over_second(
 ///
 /// `false`, `body`'s B-rep untouched, where no asked edge turns over, an asked edge or its first face
 /// is not found again or a turn is refused (the chamfers are then built together, as before),
-/// or where the measures that decide it are refused.
+/// or where the measures that decide it are refused. How the turns ended is noted, as
+/// [`turned_over_in_turns`] notes it.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel.
@@ -8428,13 +8633,17 @@ fn sides_turned_over_in_turns(
         alone: false,
         later_contact: LaterContact::Allow,
     };
-    match in_turns(body, turned, &[0, 1]) {
+    let mut refused = None;
+    match in_turns_noting(body, turned, &[0, 1], &mut refused) {
         Ok(Some((out, ..))) => {
             body.take_from(&out);
             Ok(true)
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Ok(None) | Err(_) => Ok(false),
+        Ok(None) | Err(_) => {
+            note_turns_ended(refused);
+            Ok(false)
+        }
     }
 }
 
@@ -8618,6 +8827,19 @@ fn in_turns(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
+    in_turns_noting(body, turned, sequence, &mut None)
+}
+
+/// [`in_turns`]; where a turn is refused, `refused` takes that turn ([`TurnRefused`]).
+///
+/// # Errors
+/// As [`in_turns`].
+fn in_turns_noting(
+    body: &Body,
+    turned: Turned<'_>,
+    sequence: &[usize],
+    refused: &mut Option<TurnRefused>,
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
         places,
@@ -8837,7 +9059,15 @@ fn in_turns(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
             }
-            Err(_) => return Ok(None),
+            Err(refusal) => {
+                *refused = Some(TurnRefused {
+                    refusal,
+                    later,
+                    note: crate::session::note(),
+                    failed: crate::session::failed_so_far(),
+                });
+                return Ok(None);
+            }
         };
         if let Some(want) = bars {
             if !solidcore::blend::run_out::same_volume(out.volume(1e-12)?, want) {
@@ -11405,6 +11635,30 @@ pub struct Raised {
     pub ledge: bool,
 }
 
+/// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
+/// itself needs.
+fn kernel_carried_face(
+    c: &CarriedFace,
+    face: FaceId,
+) -> solidcore::blend::carried_face::CarriedFace {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    solidcore::blend::carried_face::CarriedFace {
+        face,
+        origin: v(c.origin),
+        along: v(c.along),
+        across: v(c.across),
+        outline: c.outline,
+        length: c.length,
+        ends: c.ends,
+        depth: c.depth,
+        reach: c.reach,
+        contact: c.contact,
+        other_side: c.other_side,
+        other: None,
+        other_turns: None,
+    }
+}
+
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
 /// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
 ///
@@ -11422,22 +11676,7 @@ pub fn raised_ordered(
         let (Some(&face), Some(&e)) = (mapped.faces.get(c.face), mapped.edges.get(picked)) else {
             return Ok(Err(Error::Argument));
         };
-        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-        let carried = solidcore::blend::carried_face::CarriedFace {
-            face,
-            origin: v(c.origin),
-            along: v(c.along),
-            across: v(c.across),
-            outline: c.outline,
-            length: c.length,
-            ends: c.ends,
-            depth: c.depth,
-            reach: c.reach,
-            contact: c.contact,
-            other_side: c.other_side,
-            other: None,
-            other_turns: None,
-        };
+        let carried = kernel_carried_face(c, face);
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         let faces: Option<Vec<usize>> = raised
             .faces
@@ -13811,11 +14050,13 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
+    let turns = TurnsNoted::from_here();
+    let made = or_with_trace_ends_closed(|| {
         chamfer_sides_tried(
             body, order, edges, along, distance, second, contract, in_turn,
         )
-    })
+    });
+    turns.or_refused_as_its_turns(made)
 }
 
 /// [`chamfer_sides_impl`], in the try its traces end by.
