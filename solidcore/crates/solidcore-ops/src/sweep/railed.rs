@@ -14,7 +14,7 @@ use solidcore::sweep::stations::RailFit as KernelRailFit;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::Vec3;
 
-use super::{making, parse, Curve};
+use super::{making, parse, Curve, LoftEnd};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
@@ -67,6 +67,11 @@ pub struct RailLoft {
     pub max_wires: usize,
     /// Whether the loft is capped into a solid (the sections closed).
     pub cap: bool,
+    /// How the loft leaves its first section and arrives at its last, as
+    /// [`super::loft_with_ends`] takes them: both [`LoftEnd::Free`], the railed loft as it
+    /// runs; square or drafted to a planar section, conditioned on the skin through the
+    /// sections and the stations, the guided edges still certified within `tolerance`.
+    pub ends: [LoftEnd; 2],
     /// Whether stations warped along three or more rails lean, as in lofts made before that was
     /// mended ([`RailLoftOptions::leaning_warp`]).
     pub leaning_warp: bool,
@@ -85,6 +90,7 @@ impl RailLoft {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
+            ends: [LoftEnd::Free; 2],
             leaning_warp: false,
             homogeneous_spacing: false,
         }
@@ -98,6 +104,16 @@ impl RailLoft {
             ..Self::new(0.0)
         }
     }
+}
+
+/// A railed loft's ends as the kernel takes them: both free as they are, else as
+/// [`super::loft_with_ends`] checks them ([`Error::Argument`] for a weight, order or draft
+/// refused).
+fn rail_ends(ends: [LoftEnd; 2]) -> Result<[solidcore::sweep::skin_ends::SkinEnd; 2]> {
+    if ends == [LoftEnd::Free; 2] {
+        return Ok([solidcore::sweep::skin_ends::SkinEnd::Free; 2]);
+    }
+    super::square_ends(ends)
 }
 
 /// The loft through `sections` guided by one to sixteen `rails`, skinned cubic, each guided edge
@@ -153,6 +169,10 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            ends: match rail_ends(how.ends) {
+                Ok(ends) => ends,
+                Err(e) => return Ok(Err(e)),
+            },
             leaning_warp: how.leaning_warp,
             homogeneous_spacing: how.homogeneous_spacing,
         };
@@ -225,6 +245,10 @@ pub fn loft_rails_space(
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            ends: match rail_ends(how.ends) {
+                Ok(ends) => ends,
+                Err(e) => return Ok(Err(e)),
+            },
             leaning_warp: how.leaning_warp,
             homogeneous_spacing: how.homogeneous_spacing,
         };

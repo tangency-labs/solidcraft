@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -587,6 +587,15 @@ const SAVE_MESH_CONTRACT: crate::schema::TypedContract<crate::schema::save_mesh:
 
 fn path_arg<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
     str_(p, "path").filter(|x| usable_path(x)).ok_or_else(|| bad(cmd, "`path` is required"))
+}
+
+/// Refuses a STEP export to a `.stpx` path: that ending names STEP's XML encoding (ISO 10303-28),
+/// and SolidCraft writes the text one (Part 21), which the name would misdescribe (#37706).
+fn refuse_step_xml_path(path: &str, cmd: &str) -> Result<()> {
+    if std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("stpx")) {
+        return Err(bad(cmd, "`.stpx` is for STEP written as XML, which SolidCraft does not write yet: name the file `.step` or `.stp`"));
+    }
+    Ok(())
 }
 
 /// Whether `path` is one a command takes: not blank, under 4096 bytes.
@@ -3631,6 +3640,43 @@ fn write(
     {
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
+    // Worked out once, for every part of the save.
+    let own_file = s.saves_own_file(path);
+    s.own_file_save = Some(own_file);
+    let save = OwnFileSave(&mut *s);
+    let saved = write_design(save.0, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    drop(save);
+    if saved.is_ok() {
+        s.saved_to_another_file = !own_file;
+    }
+    saved
+}
+
+/// A running save's hold on [`Session::own_file_save`]: let go of however the save ends, also by a
+/// panic, after which the session is used on.
+pub(super) struct OwnFileSave<'a>(pub(super) &'a mut Session);
+
+impl Drop for OwnFileSave<'_> {
+    fn drop(&mut self) {
+        self.0.own_file_save = None;
+    }
+}
+
+/// [`write`] once the path and the folder are fine and [`Session::own_file_save`] is set.
+#[allow(clippy::too_many_arguments)]
+fn write_design(
+    s: &mut Session,
+    path: &str,
+    format: &str,
+    compression: &str,
+    cache_level: Option<u8>,
+    preview: bool,
+    cache: bool,
+    linked_bodies: Option<bool>,
+    overwrite: bool,
+    sign: bool,
+    signing_key: Option<&str>,
+) -> Result<Value> {
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -4373,9 +4419,11 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
-        // fall back to full validation when the document statically needs either, or when the
-        // adopted final state reveals unpinned/unreserved body names.
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results, and
+        // so does noting which bodies a Move with Copy copied (#41327); fall back to full validation
+        // when the document statically needs any of them, or when the adopted final state reveals
+        // unpinned/unreserved body names.
+        let final_only = final_only && !Self::doc_copies_by_feature(&doc);
         let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
             let mut session = Self::opened_validating_final_only(doc, saved, validation);
             if session.model.has_unkept() {
@@ -4441,6 +4489,8 @@ impl Session {
         // 5,484-feature design). The pinned names are the ones the file's bodies have, so
         // opening is no change: the pinned design is the saved one.
         let unpinned = session.doc.reserved_body_names.is_empty() && session.doc.features.iter().all(|f| f.body_names.is_empty());
+        // Before `before`: read from the results, it is nothing opening changed.
+        session.note_copied_bodies();
         let before = session.doc.clone();
         session.pin_body_names();
         // Links whose design dropped a guessed name as it opened keep the name of what they were
@@ -4719,8 +4769,8 @@ impl Session {
                 self.refresh();
             }
         }
-        // Saved to another file: the drawing files stay the original's, as in the save itself.
-        if done.path.as_deref().is_some_and(|path| !self.writes_drawing_files(path)) {
+        // Saved to another file: the drawing files stay the original's, as the save itself had it.
+        if done.saved_to_another_file {
             self.drawing_files.clear();
         }
         self.path.clone_from(&done.path);
@@ -5113,7 +5163,7 @@ fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) 
     if formats.is_empty() {
         return reply;
     }
-    let written = super::also_export::export_beside(s, path, formats, None);
+    let written = super::also_export::export_beside(s, path, formats, None, None);
     if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
         fields.insert("also_exported".into(), list);
     }
@@ -6065,6 +6115,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         format => format?,
     };
+    if format == Format::STEP {
+        refuse_step_xml_path(path, cmd)?;
+    }
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
     if format == Format::USD
@@ -6249,6 +6302,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
+    refuse_step_xml_path(path, cmd)?;
     let bodies = export_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
@@ -6320,8 +6374,19 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+        let sketches = s.doc.sketch_pmi(&s.model);
+        let (bytes, warnings, mut report) = solidcraft_io::export_step_with_pmi(
+            &state,
+            &bodies,
+            Some(&names),
+            persistent,
+            &name,
+            &s.doc.metadata,
+            edition,
+            &now,
+            &sketches,
+            &s.doc.units,
+        )?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
