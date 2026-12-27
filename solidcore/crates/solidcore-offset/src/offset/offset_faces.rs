@@ -183,6 +183,8 @@ use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
+use crate::surface::procedural_blend::chamfer::ChamferSize;
+use crate::surface::procedural_blend::ProceduralBlend;
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -692,6 +694,9 @@ pub struct Followed {
     /// (not in the fork, tangency-labs/solidcraft#41009) An equal chamfer round a boss's foot
     /// ([`foot_chamfer`]): put back with a straight section, `size` its chord.
     pub chamfer: bool,
+    /// (not in the fork) A chamfer with equal setbacks held all along it ([`held_chamfer`]): put
+    /// back so, `size` its setback.
+    pub held: bool,
     /// (not in the fork, tangency-labs/solidcraft#41009) Whether the faces it rolls on meet at a
     /// right angle or wider: a corner's round, no lug's tip.
     pub at_corner: bool,
@@ -829,8 +834,141 @@ fn foot_chamfer(
         corner_on: None,
         at: None,
         chamfer: true,
+        held: false,
         at_corner: false,
     }))
+}
+
+/// (not in the fork) The setback of the chamfer on the face `f`, where it holds the same setback on
+/// both its supports all along (`ChamferDefinition::constant_setback`), and the surface with that
+/// definition; `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn held_setback(b: &Brep, f: FaceId) -> Result<Option<(f64, &ProceduralBlend)>> {
+    Ok(
+        match crate::topology::face::p2::surface(b, f)?.map(Surface::kind) {
+            Some(SurfaceKind::ProceduralBlend(blend)) => blend
+                .chamfer()
+                .and_then(|c| c.constant_setback())
+                .map(|setback| (setback, blend.as_ref())),
+            _ => None,
+        },
+    )
+}
+
+/// (not in the fork) The chamfer `f` whose setbacks are held along an edge where the angle between
+/// its faces changes (the rim of a hole in a slope), as a blend to take off and put back. Its size
+/// is read from its definition, and its rails are the edges on the definition's supports, each a
+/// plane, a cylinder, a cone, a sphere or a torus. `None` for any other face, and for a chamfer with
+/// a rail in pieces that are no one line ([`one_line_rail`]).
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+fn held_chamfer(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Followed>> {
+    let Some((setback, blend)) = held_setback(b, f)? else {
+        return Ok(None);
+    };
+    let [Some(first), Some(second)] =
+        [0, 1].map(|i| blend.support(i).and_then(AnalyticSupport::of))
+    else {
+        return Ok(None);
+    };
+    let supports = [first.implicit(), second.implicit()];
+    // (the net lies within its bound of the definition, whose feet lie on the supports)
+    let near = tol + blend.def.bound;
+    let mut rails = [Vec::new(), Vec::new()];
+    for e in face_edges(b, f)? {
+        if face_across(b, e, f)?.is_none() {
+            return Ok(None);
+        }
+        let middle = Stretch::of(b, e)?.middle(k)?;
+        match supports.each_ref().map(|s| s.distance(middle) <= near) {
+            [true, true] => return Ok(None),
+            [true, false] => rails[0].push(e),
+            [false, true] => rails[1].push(e),
+            [false, false] => {}
+        }
+    }
+    let (Some(rail0), Some(rail1)) = (
+        one_line_rail(b, f, &rails[0])?,
+        one_line_rail(b, f, &rails[1])?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Followed {
+        blend: Some(f),
+        rails: [Some(rail0), Some(rail1)],
+        rail_pieces: rails
+            .into_iter()
+            .flatten()
+            .filter(|&e| e != rail0 && e != rail1)
+            .collect(),
+        solver: FilletSolverType::ConstDist,
+        size: setback,
+        face_attrs: Vec::new(),
+        rail_attrs: [Vec::new(), Vec::new()],
+        seam_attrs: Vec::new(),
+        end_attrs: Vec::new(),
+        end_across: Vec::new(),
+        taken_off: false,
+        corner_on: None,
+        at: None,
+        chamfer: true,
+        held: true,
+        at_corner: false,
+    }))
+}
+
+/// (not in the fork) The chamfers of [`held_chamfer`] that end on a flat face of `moved`, and whether
+/// moving by `distance` takes one of those faces away from one of them. That one would have to be
+/// carried on past its end, and its surface, a net fitted between its two ends, leaves the size it
+/// was made to there. A face that moves towards a chamfer trims it.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+fn chamfers_ending_on(
+    k: &Kernel,
+    b: &Brep,
+    moved: &[FaceId],
+    distance: f64,
+    tol: f64,
+) -> Result<(Vec<Followed>, bool)> {
+    let mut found: Vec<Followed> = Vec::new();
+    let mut left_short = false;
+    for &flat in moved {
+        if consumed::plane(b, flat)?.is_none() {
+            continue;
+        }
+        let Some((at, normal)) = outward_normal(k, b, flat)? else {
+            continue;
+        };
+        for e in face_edges(b, flat)? {
+            let Some(across) = face_across(b, e, flat)? else {
+                continue;
+            };
+            if moved.contains(&across) {
+                continue;
+            }
+            let Some(chamfer) = held_chamfer(k, b, across, tol)? else {
+                continue;
+            };
+            let is_rail = chamfer.rails.contains(&Some(e)) || chamfer.rail_pieces.contains(&e);
+            let middle = edges_middle(k, b, across)?;
+            let middle = crate::math::Vec3::new(middle.x, middle.y, middle.z);
+            if is_rail {
+                continue;
+            }
+            left_short |= normal.dot(middle - at) * distance < 0.0;
+            if !found.iter().any(|x| x.blend == Some(across)) {
+                found.push(chamfer);
+            }
+        }
+    }
+    Ok((found, left_short))
 }
 
 /// Whether the face `f` can be a foot's round (`false`: a torus, or a round of a circle class kept
@@ -1567,6 +1705,7 @@ impl OffsetFacesExecutive {
                     corner_on: Some(m),
                     at: None,
                     chamfer: false,
+                    held: false,
                     at_corner: false,
                 });
             }
@@ -1750,6 +1889,7 @@ impl OffsetFacesExecutive {
                 corner_on: None,
                 at: None,
                 chamfer: false,
+                held: false,
                 at_corner,
             }),
             bulge,
@@ -5171,6 +5311,9 @@ impl OffsetFacesExecutive {
         which: core::ops::Range<usize>,
     ) -> Result<()> {
         let closed = crate::topology::brep::p2::is_closed_manifold(b)?;
+        // (not in the fork) chamfers that hold their setbacks go back alone, held again
+        // ([`Self::follow_or_carry_on`] gives no others beside them)
+        let held = blends.iter().any(|x| x.held);
         let mut edges = Vec::new();
         let mut sections = Vec::new();
         let mut solvers = Vec::new();
@@ -5267,13 +5410,20 @@ impl OffsetFacesExecutive {
             // far edge, can close here without the moved face: such a move is refused
             session.withhold_rolls_past_walls();
             session.set_end_rim_trim(end_rims.get());
-            let status = session
-                .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| {
-                    session.set_keep_features_in_fills(keep);
-                    session.set_run_on_past_gaps(past_gaps);
-                    session.do_fillet(k)
-                });
+            let prepared = if held {
+                let setbacks: Vec<ChamferSize> = sizes
+                    .iter()
+                    .map(|&d| ChamferSize::Distances([d, d]))
+                    .collect();
+                session.prepare_chamfers(k, &edges, &setbacks)
+            } else {
+                session.prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
+            };
+            let status = prepared.and_then(|()| {
+                session.set_keep_features_in_fills(keep);
+                session.set_run_on_past_gaps(past_gaps);
+                session.do_fillet(k)
+            });
             let info = session.error_info();
             let (code, comment) = (info.code, info.comment.clone());
             let crossed_gap = session.crossed_gap();
@@ -5430,6 +5580,27 @@ impl OffsetFacesExecutive {
                 "putting back the blends that follow the moved faces left no closed solid",
                 None,
             ));
+        }
+        if held {
+            // each at the setback it had: the session gives a chamfer it can't hold one offset, as
+            // wide as asked only in one place
+            for f in crate::topology::brep::p1::faces(b, None)? {
+                if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_BEFORE) {
+                    continue;
+                }
+                let made = held_setback(b, f)?.map(|(setback, _)| setback);
+                if !made.is_some_and(|d| {
+                    blends
+                        .iter()
+                        .any(|x| (x.size - d).abs() <= f64::EPSILON * d)
+                }) {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::NotPutBack,
+                        "a chamfer beside the moved face can't be put back at the size it had",
+                        None,
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -6031,6 +6202,16 @@ impl OffsetFacesExecutive {
             // edges where its two faces meet already, which it does not round (the other
             // stretch of a rim two notches cut), and its rails.
             let mut stood = Vec::new();
+            // (not in the fork) where the group's chamfers of held setbacks end
+            let mut ended = Vec::new();
+            for &i in &group {
+                let chamfer = blends.get(i).filter(|x| x.held).and_then(|x| x.blend);
+                for e in chamfer.map_or_else(|| Ok(Vec::new()), |f| face_edges(b, f))? {
+                    for v in end_vertices(b, e)? {
+                        ended.push(vertex::point(b, v)?);
+                    }
+                }
+            }
             {
                 let all = crate::topology::brep::p1::edges(b, None)?;
                 let mut group_edges = Vec::new();
@@ -6204,6 +6385,21 @@ impl OffsetFacesExecutive {
                     rb.rails = [None, None];
                     rb.rail_pieces.clear();
                     rb.taken_off = true;
+                }
+            }
+            // (not in the fork) so does an edge a chamfer of held setbacks ended on, where the
+            // chamfer's corner was: left there, that vertex is taken for the edge's end when the
+            // chamfer goes back on beside it
+            if !ended.is_empty() {
+                let tol: f64 = b.tolerance();
+                for v in b.vertex_list().to_vec() {
+                    let at = vertex::point(b, v)?;
+                    if vertex::edges(b, v, None)?.len() == 2
+                        && ended.iter().any(|was| was.distance(at) <= tol)
+                        && !run_on.contains(&v)
+                    {
+                        run_on.push(v);
+                    }
                 }
             }
             // (not in the fork, tangency-labs/solidcraft#38796) an edge that ran on over the
@@ -6969,11 +7165,12 @@ impl OffsetFacesExecutive {
         if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
-            let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(e) => e,
-            };
+            let first =
+                match self.follow_or_carry_on(k, b, blends, faces, Move::By { distance, tol }) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => e,
+                };
             let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
             crate::topology::brep::p10::remove_all_topology(k, b)?;
             b.refresh_cached_topology();
@@ -7023,7 +7220,7 @@ impl OffsetFacesExecutive {
         self.with_rounds_at_their_ends(k, b, &mut blends, first_picked, faces, tol, &[])?;
         self.followed = blends.len();
         if blends.is_empty() {
-            return self.follow(k, b, blends, how);
+            return self.follow_or_carry_on(k, b, blends, faces, how);
         }
         // (not in the fork) a move whose sharp edges cut into the rounds behind them (a bend's
         // outside round, the wall thinner than its inside round's corner reaches) is made
@@ -7075,6 +7272,56 @@ impl OffsetFacesExecutive {
         match second {
             Err(e) if !e.is_unported_or_cancelled() => {
                 self.stand_by(first, refusal, reason, followed)
+            }
+            r => r,
+        }
+    }
+
+    /// (not in the fork) [`Self::follow`], where no blend follows the moved `faces`, for chamfers
+    /// that end on them ([`chamfers_ending_on`]). Taken off and put back, each comes out as one made
+    /// on the moved body. A move that would leave one short is made so first; where that fails it is
+    /// made with them left on, their surfaces carried on, and what that gives stands. A move that
+    /// trims them all is made with them left on first; where that is refused they are taken off, and
+    /// that failing too, the first refusal stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::follow`] and [`chamfers_ending_on`].
+    fn follow_or_carry_on(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: Vec<Followed>,
+        faces: &[FaceId],
+        how: Move<'_>,
+    ) -> Result<()> {
+        let (chamfers, left_short) = match how {
+            Move::By { distance, tol } if blends.is_empty() => {
+                chamfers_ending_on(k, b, faces, distance, tol)?
+            }
+            _ => (Vec::new(), false),
+        };
+        if chamfers.is_empty() {
+            return self.follow(k, b, blends, how);
+        }
+        let own = self.followed;
+        let (first, second) = if left_short {
+            (chamfers, blends)
+        } else {
+            (blends, chamfers)
+        };
+        self.followed = own + first.len();
+        let refused = match b.with_rollback(|b| self.follow(k, b, first, how), Result::is_ok) {
+            Err(e) if !e.is_unported_or_cancelled() => e,
+            r => return r,
+        };
+        let (refusal, reason) = (self.refusal, self.reason.clone());
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = own + second.len();
+        match self.follow(k, b, second, how) {
+            Err(e) if !left_short && !e.is_unported_or_cancelled() => {
+                self.stand_by(refused, refusal, reason, own)
             }
             r => r,
         }
