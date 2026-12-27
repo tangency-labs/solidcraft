@@ -1139,6 +1139,57 @@ mod tests {
         }
     }
 
+    /// solidcraft#21873 (review): a face whose rectangle starts a hair before a knot of its net
+    /// is not taken as inside a cylinder its start lies outside of. The net is of degree 1 both
+    /// ways, its u knots 0, 0.5, 1, its rows at x = 100 000 002, 2 and 1 in the plane y = 0,
+    /// from z = 0 to z = 1: from u = 0.5 on it lies between x = 1 and x = 2, and before 0.5 it
+    /// runs off at 200 000 000 a unit of u. A block's face is given this net over u from
+    /// `0.5 - 5e-9`, where x is 3. Cutting that rectangle out of the net moves a bound onto a
+    /// knot within `1e-8` of it (`copy_sub_patch`), here onto 0.5, which leaves the strip from
+    /// x = 2 to x = 3 out of the patch. The face is not within 2.5 of the z axis. It is within
+    /// 12: a rectangle asked for `4e-8` further out, where x is 11, holds it. Starting on the
+    /// knot the face is within 2.5.
+    #[test]
+    fn a_face_that_starts_a_hair_before_a_knot_is_held_whole() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        use crate::surface::surface::Surface;
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let points: Vec<Point3> = [100_000_002.0, 2.0, 1.0]
+            .into_iter()
+            .flat_map(|x| [Point3::new(x, 0.0, 0.0), Point3::new(x, 0.0, 1.0)])
+            .collect();
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 1, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 0.5, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        let mut block = create_box(&mut k, Point3::new(1.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let f = bp1::faces(&block, None).unwrap()[0];
+        block.face_mut(f).unwrap().surface = Some(Surface::from(net));
+        let from = |block: &mut Brep, u: f64| {
+            face::set_uv_domain(block, f, &Extent2d::from_bounds(u, 0.0, 1.0, 1.0)).unwrap();
+        };
+        from(&mut block, 0.5 - 5e-9);
+        assert!(!within_cylinder(&k, &block, f, origin, axis, 2.5).unwrap());
+        assert!(within_cylinder(&k, &block, f, origin, axis, 12.0).unwrap());
+        from(&mut block, 0.5);
+        assert!(within_cylinder(&k, &block, f, origin, axis, 2.5).unwrap());
+    }
+
     /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across
     /// (y 4 to 6, z 2 to 4): a neck narrower than two walls of 1.5 both ways.
     fn heads_and_bar(k: &mut Kernel) -> Brep {
