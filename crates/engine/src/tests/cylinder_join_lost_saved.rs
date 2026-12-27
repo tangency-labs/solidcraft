@@ -7,7 +7,7 @@ use super::*;
 /// Opened, the one cylinder is shown as it was saved, and the rebuild brings back the cylinder
 /// that was lost: two solids that touch, each the whole `pi r^2 h`. That is said, the one is kept as
 /// saved, and Undo shows both. In the first design `A` itself is saved as this build makes it, and
-/// only `B` beside it is new; the other two saved its wall in two faces, so `A` came out differently.
+/// only the piece beside it is new; the other two saved its wall in two faces, so `A` came out differently.
 #[test]
 fn a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_opened() {
     for (name, r, h) in [
@@ -24,7 +24,7 @@ fn a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_opened() {
         let shown = each(&opened);
         assert!(shown.len() == 1 && (shown[0] - 1.0).abs() < 1e-7, "{name}: shown as 0.70.0 saved it: {shown:?}");
         let said = opened.settle_recheck(true).join(" ");
-        let word = if name == "450" { "This version also builds B" } else { "A came out differently" };
+        let word = if name == "450" { "This version also builds A (1)" } else { "A came out differently" };
         assert!(said.contains(word), "{name}: {said}");
         let kept = each(&opened);
         assert!(kept.len() == 1 && (kept[0] - 1.0).abs() < 1e-7, "{name}: kept as saved: {kept:?}");
