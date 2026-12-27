@@ -3016,13 +3016,16 @@ mod tests {
 
     /// The same leg with a wall from x = 2 to 8, which ends inside it at both ends, rising by 0.5: it is
     /// still continued both ways, over the left leg from y = 14 to 16 (15 in the mean) and over the right
-    /// one from y = 26 at x = 30 to 30 at x = 38. The legs lose 150 and 8 × 2 = 16; 834 stay.
+    /// one from y = 26 at x = 30 to 30 at x = 38. The legs lose 150 and 8 × 2 = 16; 834 stay. The two
+    /// pieces above it don't touch: a pick by region keeps the one it is in, by side both.
     #[test]
     fn a_spline_tool_face_ending_inside_is_still_continued() {
         let sheet = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
         let wall = s_wall(2.0, 8.0, 15.0);
         keeps(&sheet, &wall, [20.0, -5.0], true, 834.0, 1);
-        keeps(&sheet, &wall, [5.0, 28.0], true, 166.0, 2);
+        keeps(&sheet, &wall, [5.0, 28.0], false, 150.0, 1);
+        let both = trim(&sheet, &SplitTool::Face { body: &wall, face: 0 }, Vec3::new(5.0, 28.0, 0.0)).unwrap();
+        assert!(rel(area(&both), 166.0) < 1e-6 && both.face_count() == 2, "{} in {} faces", area(&both), both.face_count());
     }
 
     /// Sheets of several faces. The U in five tiles, the left leg one of them, keeps 850 as in one
