@@ -2867,7 +2867,7 @@ fn fitted_after_stitch(joined: &Brep, sewn: &Brep, h: Option<&History>, fitted: 
 /// once (#34218), though each component alone stitches. A component whose own stitch fails gives
 /// its own error. A stop or cancel, faces in one component, or faces that can't be grouped give
 /// `e`: main's refusal, as before.
-fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64, record: OffsetRecord) -> Result<Body> {
+pub(crate) fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64, record: OffsetRecord) -> Result<Body> {
     if matches!(e, KernelError::Stopped(_)) {
         return Err(e);
     }

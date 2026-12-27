@@ -391,15 +391,15 @@ fn a_kept_offset_is_edited_on_its_certified_net() {
     }
 }
 
-/// An edit of a face its sheet's shell uses backward, as a loft's can be, keeps the face's u, v,
-/// and sense (#36719), and the kept offset beside it keeps its definition and its mark (#32919). The
-/// two domes of [`a_kept_offset_is_edited_on_its_certified_net`], each moved 2, their shells' faces
-/// said backward: a lift by 1 of point (1, 2) of the first one's net moves that point, in its own
-/// place, and no other.
+/// An edit of a face its sheet's shell uses backward, as Reverse Normal leaves it, keeps the face's
+/// u, v, and sense (#36719), and the kept offset beside it keeps its definition and its mark
+/// (#32919). The two domes of [`a_kept_offset_is_edited_on_its_certified_net`], each moved 2, then
+/// turned over by [`crate::surfaces::reverse_faces`], which leaves their surfaces and marks as they
+/// were: a lift by 1 of point (1, 2) of the first one's net moves that point, in its own place, and
+/// no other.
 #[test]
 fn an_edit_of_a_backward_offset_keeps_its_directions_and_the_offset_beside_it() {
     use crate::backend::Solidcore;
-    use solidcore_record::brep::Shell;
     use solidcraft_kernel_api::ControlNets;
     use solidcraft_kernel_api::nets::{FieldLock, FieldLocks, MAX_NET_POINTS, PointMove};
     let base = dome();
@@ -408,13 +408,12 @@ fn an_edit_of_a_backward_offset_keeps_its_directions_and_the_offset_beside_it() 
     for rigor in [Rigor::Certified, Rigor::Fast] {
         with_rigor(rigor, || {
             let two = offset_surface(&domes, &[0, 1], 2.0, 0.01).unwrap();
-            let mut record = two.record().clone();
-            for shell in &mut record.shells {
-                let Shell::Faces { faces, .. } = shell else { panic!("a sheet's shell") };
-                faces.iter_mut().for_each(|f| f.forward = false);
+            let back = crate::surfaces::reverse_faces(&two, &[]).unwrap();
+            assert_eq!(solidcore_ops::backward_sheet_faces(back.record()), [0, 1], "{rigor:?}");
+            for f in 0..2 {
+                assert_eq!(back.record().faces[f].surface, two.record().faces[f].surface, "{rigor:?}: face {f} keeps its offset");
             }
-            assert_eq!(solidcore_ops::backward_sheet_faces(&record), [0, 1]);
-            let back = Body::from_record(record).unwrap().with_unchecked_faces(two.unchecked_faces());
+            assert_eq!(back.unchecked_faces(), two.unchecked_faces(), "{rigor:?}");
             let was = Solidcore.face_net(&back, 0, MAX_NET_POINTS).unwrap();
             assert_eq!((was.offset, was.same_sense), (true, Some(false)), "{rigor:?}");
             let g0 = FieldLocks { u_min: FieldLock::G0, u_max: FieldLock::G0, v_min: FieldLock::G0, v_max: FieldLock::G0 };
@@ -668,62 +667,82 @@ fn faces_stitched_again_in_groups_keep_their_marks() {
 
 /// A 100 × 60 × 4 block's top (z = 4, facing up) and bottom (z = 0, facing down) and a dome 200
 /// away, one body of three sheets, moved by -2: both planes land on z = 2, one exactly on the
-/// other, so the stitch of all the faces is refused and each sheet is offset on its own and put
-/// side by side (#34218). Each plane comes out whole, 100 · 60 = 6000 mm² round z = 2, and the
-/// dome's offset is what `record` asks for all the same: its definition (the dome's 4 × 4 net, 2
-/// off), unchecked exactly where Certify geometry is off, or the net fitted to it as before #32919,
-/// named so. Both corner modes give it.
+/// other. No two of the sheets share an edge, so they come out side by side unsewn: each plane
+/// whole, 100 · 60 = 6000 mm² round z = 2, and the dome's offset what `record` asks for, its
+/// definition (the dome's 4 × 4 net, 2 off), unchecked exactly where Certify geometry is off, or
+/// the net fitted to it as before #32919, named so. Both corner modes give it.
+///
+/// Two ways lead there. The stitch of the planes alone is refused, and the sheets are offset one
+/// by one (`components_apart`, #34218). With the dome beside them the stitch was refused too until
+/// #41128: the search for the outside region had nothing but edges with two faces on each other to
+/// aim at first, and now it also asks rays at the dome's edges. That stitch joins the planes along
+/// edges their sources do not share, so the sheets are put apart after it (`offsets_apart`,
+/// #33587). The first way is asked for here with the refusal given, so the marks are checked on
+/// both whichever the stitch takes.
 #[test]
-fn faces_offset_apart_after_a_refused_stitch_keep_their_definition() {
-    use crate::history::FaceOrigin;
+fn faces_offset_onto_each_other_keep_their_definition() {
+    use crate::KernelError;
     let block = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 4.0)).unwrap();
     let planes = crate::copy_faces(&block, &[Vec3::new(50.0, 30.0, 4.0), Vec3::new(50.0, 30.0, 0.0)]).unwrap();
     let far = crate::transform_matrix(&dome(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [200., 0., 0., 1.]]).unwrap();
     let base = crate::surfaces::stitch(&[&planes, &far], 0.01).unwrap();
     assert_eq!((base.face_count(), base.shell_count()), (3, 3));
     let domed = (0..3).find(|&f| face_debug(&base, f).unwrap().net.is_some_and(|n| n.points == [4, 4])).expect("the dome");
-    assert!(crate::surfaces::offset_faces_as_stitched(&base, &[0, 1, 2], -2.0, 0.01).is_err(), "one stitch of all refuses the planes");
+    let refused =
+        crate::surfaces::offset_faces_as_stitched(&planes, &[0, 1], -2.0, 0.01).expect_err("the stitch refuses the planes alone").to_string();
+    assert!(refused.contains("stitch"), "{refused}");
     for rigor in [Rigor::Certified, Rigor::Fast] {
-        for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
-            for record in [OffsetRecord::Definition, OffsetRecord::Net] {
+        for record in [OffsetRecord::Definition, OffsetRecord::Net] {
+            for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
                 let what = format!("{rigor:?} {corners:?} {record:?}");
                 let made = with_rigor(rigor, || offset_surface_with(&base, &[0, 1, 2], -2.0, 0.01, corners, record));
                 let (out, apart) = made.unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(apart.is_empty(), "{what}: {apart:?}");
-                assert_eq!((out.face_count(), out.shell_count()), (3, 3), "{what}");
-                let sources: Vec<usize> = out
-                    .history()
-                    .expect("a history")
-                    .faces
-                    .iter()
-                    .map(|f| match f.origins.as_slice() {
-                        [FaceOrigin::Offset { operand: 0, face }] => *face,
-                        o => panic!("{what}: not one offset face: {o:?}"),
-                    })
-                    .collect();
-                for (f, &source) in sources.iter().enumerate() {
-                    if source == domed {
-                        let info = face_debug(&out, f).unwrap();
-                        let kept = info.offset.map(|o| (o.distance.abs(), o.base.points));
-                        assert_eq!(kept, (record == OffsetRecord::Definition).then_some((2.0, [4, 4])), "{what}");
-                        if record == OffsetRecord::Definition {
-                            assert_eq!(out.unchecked_faces().contains(&f), rigor == Rigor::Fast, "{what}: {:?}", out.unchecked_faces());
-                        }
-                    } else {
-                        let (area, at) = out.face_centroid(f).unwrap().expect("a plane's area");
-                        assert!((area - 6000.0).abs() < 1e-6 && (at.z - 2.0).abs() < 1e-9, "{what}: {area} mm2 at {at:?}");
-                    }
-                }
-                // the plain net is fitted and says so, the mark on the dome's own face
-                let fitted: Vec<usize> = out.fitted_faces().into_iter().map(|(f, _)| f).collect();
-                let want: Vec<usize> = (0..3).filter(|&f| record == OffsetRecord::Net && sources[f] == domed).collect();
-                assert_eq!(fitted, want, "{what}");
-                let mut each = sources;
-                each.sort_unstable();
-                assert_eq!(each, [0, 1, 2], "{what}: every face once");
+                planes_and_dome_side_by_side(&out, domed, rigor, record, &what);
             }
+            let what = format!("{rigor:?} {record:?}, the stitch refused");
+            let e = KernelError::Failed("SMLib stitch: SMLib failed (status 1001)".into());
+            let made = with_rigor(rigor, || crate::surfaces::components_apart(e, &base, &[0, 1, 2], -2.0, 0.01, record));
+            planes_and_dome_side_by_side(&made.unwrap_or_else(|e| panic!("{what}: {e}")), domed, rigor, record, &what);
         }
     }
+}
+
+/// `out` is the three sheets of [`faces_offset_onto_each_other_keep_their_definition`] offset, each
+/// in a shell of its own, with the marks `rigor` and `record` give the offset of face `domed`.
+fn planes_and_dome_side_by_side(out: &Body, domed: usize, rigor: Rigor, record: OffsetRecord, what: &str) {
+    use crate::history::FaceOrigin;
+    assert_eq!((out.face_count(), out.shell_count()), (3, 3), "{what}");
+    let sources: Vec<usize> = out
+        .history()
+        .expect("a history")
+        .faces
+        .iter()
+        .map(|f| match f.origins.as_slice() {
+            [FaceOrigin::Offset { operand: 0, face }] => *face,
+            o => panic!("{what}: not one offset face: {o:?}"),
+        })
+        .collect();
+    for (f, &source) in sources.iter().enumerate() {
+        if source == domed {
+            let info = face_debug(out, f).unwrap();
+            let kept = info.offset.map(|o| (o.distance.abs(), o.base.points));
+            assert_eq!(kept, (record == OffsetRecord::Definition).then_some((2.0, [4, 4])), "{what}");
+            if record == OffsetRecord::Definition {
+                assert_eq!(out.unchecked_faces().contains(&f), rigor == Rigor::Fast, "{what}: {:?}", out.unchecked_faces());
+            }
+        } else {
+            let (area, at) = out.face_centroid(f).unwrap().expect("a plane's area");
+            assert!((area - 6000.0).abs() < 1e-6 && (at.z - 2.0).abs() < 1e-9, "{what}: {area} mm2 at {at:?}");
+        }
+    }
+    // the plain net is fitted and says so, the mark on the dome's own face
+    let fitted: Vec<usize> = out.fitted_faces().into_iter().map(|(f, _)| f).collect();
+    let want: Vec<usize> = (0..3).filter(|&f| record == OffsetRecord::Net && sources[f] == domed).collect();
+    assert_eq!(fitted, want, "{what}");
+    let mut each = sources;
+    each.sort_unstable();
+    assert_eq!(each, [0, 1, 2], "{what}: every face once");
 }
 
 /// A moved body still names its fitted face, and its bound is a length that moves with it (#32919):
