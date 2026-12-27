@@ -194,14 +194,15 @@ been on the point since you chose Arc, the preview changes with the side the poi
 click draws the arc it shows. Click where the arc ends.
 
 The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
-arc is always tangent to it. Undo takes back one arc and stays on arcs. Esc, a right-click or a
-click on the chain's first point ends the chain, and the next chain starts with lines. To switch
-without the palette, give **Switch Line and Arc** a key in File › Keyboard Shortcuts: a function
-key, or a combination with Ctrl/Cmd or Alt/Option. A single character is typed into the value box
-beside the pointer instead.
+arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
+and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
+next chain starts with lines. To switch without the palette, give **Switch Line and Arc** a key in
+File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
+character is typed into the value box beside the pointer instead.
 
-For a single arc, press on the chain's last point and drag: the arc ends where you let go, and the
-tool is back on lines. With the option on, the way you drag off the point chooses its start too.
+For a single arc, press on the chain's last point and drag: the arc ends where you let go, and a
+tool that was drawing lines is back on lines. With the option on, the way you drag off the point
+chooses its start too.
 
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a

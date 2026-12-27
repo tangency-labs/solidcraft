@@ -55,6 +55,9 @@ pub struct LineChain {
     leaving: Leaving,
     /// The pointer and the view when `leaving` was last worked out.
     seen: Option<Seen>,
+    /// The arcs were asked for by the Draw row or its command: they stay until that says lines, or
+    /// the option that shows the row is turned off.
+    asked: bool,
 }
 
 /// Where the pointer was (screen points), and in which view of the sketch.
@@ -119,7 +122,7 @@ impl LineChain {
     pub fn placed(&mut self, id: &str, start: (Vec2, Option<String>)) {
         let mut back = std::mem::take(&mut self.back);
         back.push((start, self.curve.take()));
-        *self = LineChain { curve: Some(id.to_string()), back, ..LineChain::default() };
+        *self = LineChain { curve: Some(id.to_string()), back, asked: self.asked, ..LineChain::default() };
     }
 }
 
@@ -160,8 +163,8 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
     t.pts = pts;
     t.lined.clear();
     crate::sketch_dims::reset(t);
-    let drag = t.chain.drag;
-    t.chain = LineChain { curve, back, drag, ..LineChain::default() };
+    let (drag, asked) = (t.chain.drag, t.chain.asked);
+    t.chain = LineChain { curve, back, drag, asked, ..LineChain::default() };
 }
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
@@ -232,6 +235,7 @@ fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
     switch(app);
     if let Some(t) = app.tool.as_mut() {
         t.chain.back_to_lines = false;
+        t.chain.asked = !arcs;
     }
     true
 }
@@ -276,8 +280,16 @@ fn start_toward(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<ArcStart> {
 }
 
 /// Per frame, with `pointer` free over the view (nothing held, no camera move): notes where it has
-/// been against the chain's last point, and switches after a rest there.
+/// been against the chain's last point, and switches after a rest there. Arcs asked for by the Draw
+/// row take no notice of a rest, and end when the option that shows the row is turned off, which
+/// would leave nothing to go back to lines with.
 pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pointer: Option<Pos2>) {
+    if app.tool.as_ref().is_some_and(|t| in_arc_mode(t) && t.chain.asked) {
+        if !app.preferences.line_arc_by_direction && !dragging(app) {
+            switch(app);
+        }
+        return;
+    }
     if !app.preferences.line_hover_tangent_arc || !app.tool.as_ref().is_some_and(can_switch) {
         return;
     }

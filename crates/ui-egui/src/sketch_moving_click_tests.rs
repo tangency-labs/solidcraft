@@ -1208,6 +1208,43 @@ fn esc_or_a_right_click_ends_the_chain_and_the_next_starts_with_lines() {
     }
 }
 
+/// The Draw row goes away with the option, so arcs it asked for end with it, whichever way the
+/// option is turned off. Arcs from a rest on the point are not the row's, and stay.
+#[test]
+fn turning_the_option_off_goes_back_to_lines() {
+    for undo in [false, true] {
+        let mut h = chain_by_direction();
+        switch_kind(&mut h);
+        click_at(&mut h, [20.0, 10.0]);
+        if undo {
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        h.app.preferences.line_arc_by_direction = false;
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "undo: {undo}");
+    }
+    let mut h = chain_with_a_line(true);
+    h.app.preferences.line_arc_by_direction = true;
+    leave_and_rest(&mut h, [0.0, 0.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    h.app.preferences.line_arc_by_direction = false;
+    h.frames(2);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
+/// With a rest on the point switching too, arcs asked for by the Draw row stay through a pause on
+/// the point: coming back there chooses the start again, not lines.
+#[test]
+fn a_pause_on_the_point_keeps_the_arcs_the_draw_row_asked_for() {
+    let mut h = chain_with_a_line(true);
+    h.app.preferences.line_arc_by_direction = true;
+    switch_kind(&mut h);
+    leave_and_rest(&mut h, [0.0, 0.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
 /// The reply says whether anything switched.
 #[test]
 fn the_segment_kind_reply_says_whether_it_switched() {
