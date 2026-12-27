@@ -8165,38 +8165,6 @@ mod tests {
         }
     }
 
-    /// #31154: the even light is worked out from the camera alone. A tile's perspective view is moved to
-    /// its place in the picture by the matrix, and the same face looked at straight on is then as bright
-    /// in the middle of the picture as far off it. Skipped without a GPU.
-    #[test]
-    fn the_even_light_is_the_same_wherever_the_view_stands_in_the_picture() {
-        use super::*;
-        let scene = || {
-            let mut b = BlockBuilder::default();
-            b.triangle([[-90.0, -90.0, 0.0], [90.0, -90.0, 0.0], [0.0, 90.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
-            GpuScene {
-                palette: Arc::new(Palette::with_stable(vec![[120, 120, 120, 255]])),
-                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
-                ..GpuScene::default()
-            }
-        };
-        // 90 degrees wide, from 10 mm above the face; `x`, `y`: how far off the middle it is drawn.
-        let seen = |x: f32, y: f32| {
-            let view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-x, -y, -0.5, -1.0], [10.0 * x, 10.0 * y, 5.0, 10.0]];
-            let lit = (view, [0.0, 0.0, 10.0, 1.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * 100u16)]);
-            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
-        };
-        let Some(middle) = seen(0.0, 0.0) else {
-            eprintln!("skipped: no GPU");
-            return;
-        };
-        assert!((60..200).contains(&middle[1]), "the face is drawn, not the white behind it: {middle:?}");
-        for (x, y) in [(1.0, 0.0), (-1.0, 0.5), (0.0, -1.5)] {
-            let off = seen(x, y).unwrap();
-            assert!(off.iter().zip(&middle).all(|(a, b)| a.abs_diff(*b) <= 1), "drawn {x}, {y} off the middle: {off:?}, not {middle:?}");
-        }
-    }
-
     #[test]
     fn render_lights_preview_shader_uniform_and_frame_cache_include_light_state() {
         let source = format!("{}\n{}", super::SHADER, crate::pbr::SOURCE);
@@ -9540,6 +9508,37 @@ mod glass_tests {
             clip,
             (straight_down, [0.0, 0.0, 100.0, 0.0], [0.0; 4]),
         )
+    }
+
+    /// #31154: the even light is worked out from the camera alone. A tile's perspective view is moved to
+    /// its place in the picture by the matrix, and the same face looked at straight on is then as bright
+    /// in the middle of the picture as far off it. Skipped without a GPU.
+    #[test]
+    fn the_even_light_is_the_same_wherever_the_view_stands_in_the_picture() {
+        let scene = || {
+            let mut b = BlockBuilder::default();
+            b.triangle([[-90.0, -90.0, 0.0], [90.0, -90.0, 0.0], [0.0, 90.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[120, 120, 120, 255]])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                ..GpuScene::default()
+            }
+        };
+        // 90 degrees wide, from 10 mm above the face; `x`, `y`: how far off the middle it is drawn.
+        let seen = |x: f32, y: f32| {
+            let view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-x, -y, -0.5, -1.0], [10.0 * x, 10.0 * y, 5.0, 10.0]];
+            let lit = (view, [0.0, 0.0, 10.0, 1.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * 100u16)]);
+            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
+        };
+        let Some(middle) = seen(0.0, 0.0) else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        assert!((60..200).contains(&middle[1]), "the face is drawn, not the white behind it: {middle:?}");
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.5), (0.0, -1.5)] {
+            let off = seen(x, y).unwrap();
+            assert!(off.iter().zip(&middle).all(|(a, b)| a.abs_diff(*b) <= 1), "drawn {x}, {y} off the middle: {off:?}, not {middle:?}");
+        }
     }
 
     /// [`middle_pixel_with_layers`] in a view of its own: its matrix, its eye and its sky.
