@@ -81,7 +81,9 @@ fn near(got: &[f64], want: [f64; 2], what: &str) {
 /// by hand, but 0.73.0 filled the first box, 512 more. The second is 10 x 10 x 10 with another of
 /// that size beside it, 3 to the side and 3 up, its walls outside: 12 x 12 x 12 twice, less the
 /// 2 x 9 x 9 they share and the two boxes, is 1294, and 0.73.0 left 63 of it out (#41893). Opened, both are
-/// shown as saved and said to come out differently; undo shows the rebuild.
+/// shown as saved. Once rebuilt, each is said to come out differently, with both volumes, and shown
+/// as rebuilt: an inserted STEP file is a linked component, whose body is never kept as saved
+/// (`open_saved_model::linked_component`), so that it follows its file.
 #[test]
 fn shells_of_touching_boxes_0_73_0_got_wrong_say_so_when_opened() {
     let (saved, by_hand) = ([2408.0, 1231.0], [1896.0, 1294.0]);
@@ -89,10 +91,16 @@ fn shells_of_touching_boxes_0_73_0_got_wrong_say_so_when_opened() {
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     near(&volumes(&mut s), saved, "as saved");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    near(&volumes(&mut s), saved, "kept");
-    run(&mut s, "edit.undo", json!({}));
+    let said = s.settle_recheck(true);
+    assert_eq!(said.len(), 2, "{said:?}");
+    let two = [("Import", "one", "2408.000 mm³ saved, 1896.000"), ("Import (2)", "two", "1231.000 mm³ saved, 1294.000")];
+    for (line, (body, component, both)) in said.iter().zip(two) {
+        let start = format!("{body} came out differently when this version of SolidCraft rebuilt the design (");
+        let end = format!(
+            "; volume {both} mm³ rebuilt): it is shown as rebuilt, not kept as saved, so the linked component {component} still follows its file"
+        );
+        assert!(line.starts_with(&start) && line.ends_with(&end), "{line}");
+    }
     near(&volumes(&mut s), by_hand, "rebuilt");
 
     // the second one's walls half inside: 11 x 11 x 11 twice less the 1 x 8 x 8 they share, less
