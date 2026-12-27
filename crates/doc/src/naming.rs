@@ -132,7 +132,7 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     if !matches!(origin.feature.kind, FeatureKind::Thicken { symmetric: true, .. }) {
         return None;
     }
-    crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
+    crate::history_names::retired_skin_names(b, origin, b.names.lineage()?)
 }
 
 /// The lazily computed names of a body, shared by its clones.
@@ -144,6 +144,9 @@ pub struct NameCell {
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
+    /// The same of a body several features made in one operation, worked out when read; `lineage`
+    /// is then empty.
+    step: Option<Arc<crate::lineage_steps::Step>>,
     names: Arc<OnceLock<Arc<Names>>>,
     /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
     edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
@@ -168,6 +171,7 @@ impl NameCell {
             origin,
             cached_construction: None,
             lineage,
+            step: None,
             names: Arc::new(OnceLock::new()),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -175,6 +179,12 @@ impl NameCell {
             saved_depth: None,
             saved: false,
         }
+    }
+    /// Names of a body `origin`'s feature made in one operation with others (`step`).
+    pub(crate) fn of_step(origin: Arc<NamingOrigin>, step: Arc<crate::lineage_steps::Step>) -> Self {
+        let mut cell = Self::traced(Some(origin), None);
+        cell.step = Some(step);
+        cell
     }
     /// Names already known, taken as they are.
     pub fn known(names: Arc<Vec<String>>) -> Self {
@@ -207,7 +217,7 @@ impl NameCell {
     }
     /// What the body's faces came from, where the feature that made it said so.
     pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
-        self.lineage.as_ref()
+        self.lineage.as_ref().or_else(|| self.step.as_ref()?.lineage())
     }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
@@ -231,10 +241,12 @@ impl NameCell {
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
+            cell.step = self.step.clone();
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
+        cell.step = self.step.clone();
         cell.saved_depth = self.saved_depth;
         cell
     }
@@ -245,6 +257,7 @@ impl NameCell {
             origin: None,
             cached_construction: None,
             lineage: None,
+            step: None,
             names: Arc::new(cell),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -292,6 +305,9 @@ impl NameCell {
     fn detach_ancestors(&mut self, pending: &mut Vec<NamingAncestor>) {
         if let Some(origin) = self.origin.take().and_then(Arc::into_inner) {
             pending.push(NamingAncestor::State(origin.before));
+        }
+        if let Some(steps) = self.step.take().and_then(Arc::into_inner).and_then(|step| Arc::into_inner(step.steps)) {
+            pending.push(NamingAncestor::State(steps.before));
         }
         if let Some(source) = self.copy_of.take() {
             pending.push(NamingAncestor::Copy(source));
@@ -804,6 +820,9 @@ fn predecessor(b: &ModelBody) -> Option<&ModelBody> {
         return Some(source);
     }
     let o = b.names.origin.as_ref().filter(|o| o.depth < MAX_DEPTH)?;
+    if let Some(step) = &b.names.step {
+        return step.source();
+    }
     o.before.body(&b.name)
 }
 
@@ -820,7 +839,7 @@ pub(crate) fn rigid_predecessor(b: &ModelBody) -> Option<&ModelBody> {
     if !bodies.iter().any(|name| *name == b.name) && !body_features.iter().any(|id| origin.before.feature_has_body(id.0, &b.name)) {
         return None;
     }
-    let lineage = b.names.lineage.as_ref()?;
+    let lineage = b.names.lineage()?;
     let [operand] = lineage.operands.as_slice() else { return None };
     let crate::lineage::Operand::Body(name) = operand.as_ref() else { return None };
     let source = origin.before.body(name)?;
@@ -879,7 +898,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::SurfaceNetwork { operation: Operation::Join, .. } => {}
         _ => return None,
     }
-    let mut lineage = b.names.lineage.as_deref()?;
+    let mut lineage = &**b.names.lineage()?;
     let mut edge = edge;
     for _ in 0..MAX_DEPTH {
         let [EdgeOrigin::Edge { operand, edge: source_edge }] = lineage.history.edges.get(edge)?.origins.as_slice() else { return None };
@@ -937,6 +956,10 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         return Some(known);
     }
     let o = b.names.origin.as_ref()?;
+    // (a body not made yet is not made for its names)
+    if !b.body.is_made() {
+        return None;
+    }
     if o.depth >= MAX_DEPTH {
         if b.body.is_mesh() {
             return None;
@@ -945,8 +968,10 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         let _ = b.names.names.set(fallback.clone());
         return Some(fallback);
     }
-    let lineage = b.names.lineage.as_ref()?;
-    let derived = Arc::new(crate::history_names::derive_exact_no_mesh(b, o, lineage)?);
+    let derived = Arc::new(match &b.names.step {
+        Some(step) => step.with_names(o, |o, l| crate::history_names::derive_exact_no_mesh(b, o, l))?,
+        None => crate::history_names::derive_exact_no_mesh(b, o, b.names.lineage()?)?,
+    });
     let _ = b.names.names.set(derived.clone());
     Some(derived)
 }
@@ -984,6 +1009,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         origin: None,
         cached_construction,
         lineage: None,
+        step: None,
         names: b.names.names.clone(),
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
@@ -1015,7 +1041,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
         .get_or_init(|| {
             // Exact history needs no mesh; geometry does (its face count is the mesh's).
             let names = match b.names.origin.as_ref() {
-                Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
+                Some(o) if o.depth < MAX_DEPTH => derived(b, o).unwrap_or_else(|| {
                     let centres = || face_centres(b).unwrap_or_default();
                     Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
                 }),
@@ -1024,6 +1050,14 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             Arc::new(names)
         })
         .clone()
+}
+
+/// `b`'s face names from the history of what `o`'s feature did, where that is known.
+fn derived(b: &ModelBody, o: &NamingOrigin) -> Option<Names> {
+    match &b.names.step {
+        Some(step) => step.with_names(o, |o, l| crate::history_names::derive(b, o, l)),
+        None => crate::history_names::derive(b, o, b.names.lineage()?),
+    }
 }
 
 /// Pairs of faces of a body that share an edge (from its exact B-rep edges).

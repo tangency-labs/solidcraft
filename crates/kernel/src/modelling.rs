@@ -302,6 +302,21 @@ pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
     solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
 }
 
+/// The body each of `steps`, a cut or a join of a tool, leaves of `base`, all of them made in one
+/// operation and only the last at once ([`solidcraft_kernel_solidcore::steps_ahead`]). `None`
+/// where they are to be made in turn: also where another kernel is asked for booleans.
+///
+/// # Errors
+/// The run was cancelled.
+pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<solidcraft_kernel_solidcore::StepsAhead>> {
+    if solidcraft_kernel_api::asked::active_for(OpKind::Boolean.name()).is_some() || cfg!(feature = "backend-occt") {
+        return Ok(None);
+    }
+    match which(OpKind::Boolean) {
+        Which::Solidcore => solidcraft_kernel_solidcore::steps_ahead(base, steps),
+    }
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's

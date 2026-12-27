@@ -6,7 +6,9 @@
 
 use solidcore_record::brep::{Brep, Loop, Region, Shell};
 use solidcraft_geom::Aabb3;
+use std::sync::{Arc, OnceLock};
 
+use crate::body::RecordCell;
 use crate::history::{EdgeOrigin, FaceOrigin, History, history_failed};
 use crate::{Body, BoolOp, Result};
 
@@ -44,6 +46,180 @@ pub fn steps_together(base: &Body, steps: &[(&Body, BoolOp)]) -> Result<Option<B
             Ok(None)
         }
     }
+}
+
+/// Steps made together ([`steps_together`]), with the body each of them left. Only the last is
+/// made at once; one before it is made, as `steps_together` of the steps up to it, when something
+/// first reads it.
+#[derive(Clone, Debug)]
+pub struct StepsAhead {
+    run: Arc<Run>,
+    /// What each step left, in order: the last as made, the ones before it lazily.
+    bodies: Vec<Body>,
+}
+
+/// The base and the steps of a [`StepsAhead`].
+#[derive(Debug)]
+struct Run {
+    base: Body,
+    steps: Vec<(Body, BoolOp)>,
+    rigor: crate::rigor::Rigor,
+}
+
+/// The record some of a run's steps leave, made when first read.
+#[derive(Debug)]
+pub(crate) struct LazyStep {
+    run: Arc<Run>,
+    /// How many of the steps.
+    count: usize,
+    made: OnceLock<(Arc<Brep>, Option<Arc<History>>)>,
+}
+
+impl LazyStep {
+    /// The record, where it was made already.
+    pub(crate) fn made(&self) -> Option<&Arc<Brep>> {
+        self.made.get().map(|(record, _)| record)
+    }
+
+    pub(crate) fn record(&self) -> &Arc<Brep> {
+        &self.get().0
+    }
+
+    fn get(&self) -> &(Arc<Brep>, Option<Arc<History>>) {
+        self.made.get_or_init(|| {
+            let body = apart_from_the_caller(|| self.run.work(|| self.run.after(self.count)));
+            (body.record.arc().clone(), body.history)
+        })
+    }
+}
+
+/// Runs `f` where nothing the caller's work is under reaches it: what it makes is kept, so a
+/// cancellation of the work that happened to ask first may not stop it.
+#[cfg(not(target_arch = "wasm32"))]
+fn apart_from_the_caller<R: Send>(f: impl Fn() -> R + Sync) -> R {
+    let made =
+        std::thread::scope(|scope| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, &f).ok().and_then(|thread| thread.join().ok()));
+    made.unwrap_or_else(f)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apart_from_the_caller<R: Send>(f: impl Fn() -> R + Sync) -> R {
+    crate::watch::scoped(None, f)
+}
+
+impl Run {
+    /// Runs `f` at the rigor the steps were made with. They were checked when they were made, so
+    /// what they leave is not checked again.
+    fn work<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::with_rigor(self.rigor, || crate::validating(crate::Validation::Off, f).0)
+    }
+
+    /// The body after the first `count` steps. They were all made together, and any of them are
+    /// too; should that fail after all, they are made in turn, and one that fails there leaves the
+    /// body as it was (logged).
+    fn after(&self, count: usize) -> Body {
+        let steps: Vec<(&Body, BoolOp)> = self.steps.iter().take(count).map(|(tool, op)| (tool, *op)).collect();
+        if let Ok(Some(body)) = steps_together(&self.base, &steps) {
+            return body;
+        }
+        let mut body = self.base.clone();
+        let mut history = None;
+        for (k, (tool, op)) in steps.iter().enumerate() {
+            match crate::boolean(&body, tool, *op) {
+                Ok(Some(next)) => {
+                    history = composed(history, &next, k);
+                    body = next;
+                }
+                _ => log::error!("a step made together with others could not be made on its own"),
+            }
+        }
+        body.history = history.filter(|h: &History| h.operands == count + 1).map(Arc::new);
+        body
+    }
+}
+
+/// The history over `[base, tools…]` of `next`, step `k`'s result on a body whose own is `before`.
+fn composed(before: Option<History>, next: &Body, k: usize) -> Option<History> {
+    let mut step = next.history()?.clone();
+    if k > 0 {
+        step.substitute(0, &before?).ok()?;
+    }
+    Some(step)
+}
+
+impl StepsAhead {
+    /// What each step left, in order.
+    pub fn bodies(&self) -> &[Body] {
+        &self.bodies
+    }
+
+    /// The exact history of what the first `count` steps left over `[base, tools…]`, those steps'
+    /// tools in order. It makes that body.
+    pub fn history(&self, count: usize) -> Option<Arc<History>> {
+        let body = self.bodies.get(count.checked_sub(1)?)?;
+        match &body.record {
+            RecordCell::Step(step) => step.get().1.clone(),
+            _ => body.history.clone(),
+        }
+    }
+
+    /// The history of step `k` (from 0) alone, over the body it found and its tool, as the step
+    /// made on its own gives it: it is made for that.
+    pub fn step_history(&self, k: usize) -> Option<Arc<History>> {
+        let (tool, op) = self.run.steps.get(k)?;
+        let before = match k.checked_sub(1) {
+            Some(before) => self.bodies.get(before)?,
+            None => &self.run.base,
+        };
+        let made = apart_from_the_caller(|| self.run.work(|| crate::boolean(before, tool, *op)));
+        made.ok()??.history
+    }
+}
+
+/// [`steps_together`] with the body each step left ([`StepsAhead`]).
+///
+/// # Errors
+/// As [`steps_together`].
+pub fn steps_ahead(base: &Body, steps: Vec<(Body, BoolOp)>) -> Result<Option<StepsAhead>> {
+    let by_ref: Vec<(&Body, BoolOp)> = steps.iter().map(|(tool, op)| (tool, *op)).collect();
+    let Some(last) = steps_together(base, &by_ref)? else { return Ok(None) };
+    let (Some(history), RecordCell::Ready(record)) = (last.history.clone(), &last.record) else { return Ok(None) };
+    if last.regularization_protected || !last.unchecked_faces().is_empty() || !base.unchecked_faces().is_empty() {
+        return Ok(None);
+    }
+    // Faces and edges of the last body that a step before it had: those that come from no later step.
+    let Some(of) = (0..record.faces.len()).map(|f| operand_of(&history, f)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let mut reach = vec![Aabb3::EMPTY; steps.len() + 1];
+    for edge in &record.edges {
+        let step = edge.uses.iter().filter_map(|u| of.get(u.face as usize)).max().copied().unwrap_or(0);
+        if let Some(slot) = reach.get_mut(step) {
+            crate::body::add_edge(slot, edge);
+            for v in edge.vertices {
+                if let Some(v) = record.vertices.get(v as usize) {
+                    slot.add(crate::body::v3(v.point));
+                }
+            }
+        }
+    }
+    let run = Arc::new(Run { base: base.clone(), steps, rigor: crate::rigor::rigor() });
+    let mut bodies = Vec::new();
+    let mut bounds = Aabb3::EMPTY;
+    for (count, of_step) in reach.iter().enumerate().take(run.steps.len()) {
+        if !of_step.is_empty() {
+            bounds.add(of_step.min);
+            bounds.add(of_step.max);
+        }
+        if count == 0 {
+            continue;
+        }
+        let mut body = Body::bare(crate::body::empty_record(), None);
+        body.record = RecordCell::Step(Arc::new(LazyStep { run: run.clone(), count, made: OnceLock::new() }));
+        body.size = crate::body::span_across(&bounds);
+        body.face_sources = last.face_sources().map(|s| Arc::new(s.iter().zip(&of).filter(|(_, o)| **o <= count).map(|(s, _)| s.clone()).collect()));
+        bodies.push(body);
+    }
+    bodies.push(last);
+    Ok(Some(StepsAhead { run, bodies }))
 }
 
 /// The steps by number in groups that are each made in one operation: cuts apart from joins, and
@@ -143,7 +319,7 @@ fn made(base: &Body, steps: &[(&Body, BoolOp)], groups: &[Vec<usize>]) -> Result
         std::iter::once(base).chain(steps.iter().map(|(tool, _)| *tool)).map(|b| (b.face_count(), b.edge_count())).collect();
     let mut whole = Body::from_record(record)?.with_history_counts(history, &counts)?;
     if let Some(sources) = sources {
-        whole = whole.with_face_sources(Some(std::sync::Arc::new(sources)));
+        whole = whole.with_face_sources(Some(Arc::new(sources)));
     }
     Ok(Some(whole.inherit_regularization_protection(&body)))
 }
@@ -401,6 +577,45 @@ mod tests {
         let disc = rod(0.0, 0.0, 0.0, 30.0, 4.0);
         let around = [rod(10.0, 0.0, 0.0, 1.0, 4.0), rod(-10.0, 3.0, 0.0, 1.0, 4.0), rod(0.0, 12.0, 1.0, 2.0, 3.0)];
         same_as_in_turn(&disc, &around.each_ref().map(|t| (t, cut)));
+    }
+
+    #[test]
+    fn a_step_made_together_with_others_is_read_as_if_made_in_turn() {
+        let plate = block(v(0.0, 0.0, 0.0), v(60.0, 40.0, 5.0));
+        let tools = [
+            (rod(5.0, 5.0, 0.0, 2.0, 5.0), BoolOp::Cut),
+            (rod(20.0, 5.0, 5.0, 1.5, 9.0), BoolOp::Union),
+            (block(v(30.0, 3.0, 3.0), v(5.0, 2.0, 4.0)), BoolOp::Cut),
+            (rod(45.0, 5.0, 5.0, 1.5, 3.0), BoolOp::Union),
+        ];
+        let ahead = steps_ahead(&plate, tools.to_vec()).unwrap().expect("made together");
+        let left = ahead.bodies();
+        assert_eq!(left.len(), tools.len());
+        let unread = |b: &Body| matches!(&b.record, RecordCell::Step(s) if s.made().is_none());
+        assert!(left.iter().rev().skip(1).all(unread));
+        let mut body = plate.clone();
+        for (k, (tool, op)) in tools.iter().enumerate() {
+            let next = crate::boolean(&body, tool, *op).unwrap().unwrap();
+            assert_eq!(left[k].size().to_bits(), next.size().to_bits(), "step {k}");
+            assert_eq!(left[k].face_sources(), next.face_sources());
+            assert!(left[k].retained_bytes() > 0 && (k + 1 == tools.len() || unread(&left[k])), "nothing above reads it");
+            assert!(ahead.step_history(k).as_deref() == next.history(), "step {k}");
+            assert!(left[k].record() == next.record(), "step {k}");
+            assert_eq!(ahead.history(k + 1).unwrap().operands, k + 2);
+            body = next;
+        }
+        // a stopped caller still gets the step
+        let again = steps_ahead(&plate, tools.to_vec()).unwrap().unwrap();
+        #[derive(Debug)]
+        struct Stopped;
+        impl crate::watch::Watch for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+        }
+        crate::watch::watching(Arc::new(Stopped), || assert!(again.bodies()[1].record() == left[1].record()));
+        // the same step read twice is one body; another step is another
+        assert!(left[0].same_shape(&left[0].clone()) && !left[0].same_shape(&left[1]) && !left[0].same_shape(&again.bodies()[0]));
     }
 
     #[test]

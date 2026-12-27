@@ -275,6 +275,12 @@ impl Body {
         Ok(())
     }
 
+    /// Whether its geometry is there: always, for a body another kernel holds.
+    #[must_use]
+    pub fn is_made(&self) -> bool {
+        true
+    }
+
     /// Whether it is a mesh body: a body another kernel holds is that kernel's B-rep, never one.
     #[must_use]
     pub fn is_mesh(&self) -> bool {
@@ -2241,6 +2247,38 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
 /// Always, in the stub build.
 pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
     refused("cuts")
+}
+
+/// The bodies some cuts and joins made in one operation left: none, in the stub build.
+#[derive(Clone, Debug)]
+pub enum StepsAhead {}
+
+impl StepsAhead {
+    /// What each step left, in order.
+    #[must_use]
+    pub fn bodies(&self) -> &[Body] {
+        match *self {}
+    }
+
+    /// The history of what the first `count` steps left.
+    #[must_use]
+    pub fn history(&self, _count: usize) -> Option<std::sync::Arc<crate::history::History>> {
+        match *self {}
+    }
+
+    /// The history of step `k` alone.
+    #[must_use]
+    pub fn step_history(&self, _k: usize) -> Option<std::sync::Arc<crate::history::History>> {
+        match *self {}
+    }
+}
+
+/// The body each of `steps` leaves of `base`, made in one operation.
+///
+/// # Errors
+/// Never: the stub build makes none.
+pub fn steps_ahead(_base: &Body, _steps: Vec<(Body, BoolOp)>) -> Result<Option<StepsAhead>> {
+    Ok(None)
 }
 
 /// The union of `bodies`.

@@ -1,0 +1,230 @@
+//! Features that cut or join bodies which do not touch each other, evaluated in one kernel
+//! operation (#17793).
+//!
+//! A boolean reads, writes and checks its whole body, so a part drilled by a thousand features
+//! paid for the whole part a thousand times. Where features one after the other each cut one body
+//! or join to it a box or a cylinder that stays inside its faces, the kernel makes all of them at
+//! once ([`kernel::steps_ahead`]) and the last body is checked once. Each feature still has its
+//! own result, the one it has evaluated on its own: the same names, keys and order of faces. Only
+//! the body it left is made when something first reads it.
+//!
+//! Where the kernel does not show that the result is the same, and where the check refuses it, the
+//! features are evaluated one by one, which says which of them fails and why.
+
+use super::*;
+use crate::lineage::{Made, Operand};
+use crate::lineage_steps::{Step, Steps};
+
+/// The fewest features made together, and the most: one that is changed or undone later has at
+/// most this many made again.
+const LEAST: usize = 8;
+const MOST: usize = 256;
+
+/// Features made together, whose results the timeline takes one by one.
+pub(super) struct Together {
+    steps: Arc<Steps>,
+    first: usize,
+    used: kernel::result_versions::Used,
+    /// The time each took, an equal share of the whole.
+    ms: f64,
+}
+
+/// Where the timeline makes features together.
+#[derive(Default)]
+pub(super) struct Runs {
+    now: Option<Together>,
+    /// The first feature that may start a run: past those the last try was refused for.
+    from: usize,
+    /// How many tries were refused in a row.
+    refused: u32,
+}
+
+/// A feature's place among those made together.
+pub(super) struct Taken {
+    steps: Arc<Steps>,
+    at: usize,
+    used: kernel::result_versions::Used,
+    pub ms: f64,
+}
+
+impl Runs {
+    /// The features made together that feature `i` is one of, its model before being `state`:
+    /// those made already, else as many as `plan` finds and the kernel makes. `None` where it is
+    /// evaluated on its own.
+    pub(super) fn take(&mut self, i: usize, state: &Arc<ModelState>, plan: impl FnOnce() -> Option<Plan>) -> Option<Taken> {
+        if let Some(taken) = self.now.as_ref().and_then(|t| t.at(i, state)) {
+            return Some(taken);
+        }
+        self.now = None;
+        if i < self.from {
+            return None;
+        }
+        let mut plan = plan()?;
+        while plan.tools.len() >= LEAST {
+            if let Some(made) = plan.make(i, state) {
+                self.refused = 0;
+                self.now = Some(made);
+                return self.now.as_ref().and_then(|t| t.at(i, state));
+            }
+            if kernel::watch::cancelled() || crate::progress::cancelled() {
+                return None;
+            }
+            // one of them is not to be made with the others: fewer of them may be without it
+            plan.tools.truncate(plan.tools.len() / 4);
+        }
+        // Each refused try costs a few features' time, so they come further and further apart.
+        self.refused = self.refused.saturating_add(1).min(8);
+        self.from = i.saturating_add(LEAST << self.refused);
+        None
+    }
+
+    /// Starts over from another feature.
+    pub(super) fn clear(&mut self) {
+        *self = Runs::default();
+    }
+}
+
+impl Together {
+    fn at(&self, i: usize, state: &ModelState) -> Option<Taken> {
+        let at = i.checked_sub(self.first)?;
+        let found = match at.checked_sub(1) {
+            Some(k) => self.steps.ahead.bodies().get(k)?,
+            None => &self.steps.before.body(&self.steps.body)?.body,
+        };
+        let is_next = at < self.steps.tools.len() && state.body(&self.steps.body).is_some_and(|b| b.body.same(found));
+        is_next.then(|| Taken { steps: self.steps.clone(), at, used: self.used, ms: self.ms })
+    }
+}
+
+impl Taken {
+    /// Leaves in `next`, the model feature `f` starts from, what it does.
+    pub(super) fn apply(self, next: &mut ModelState, f: &Feature) {
+        kernel::result_versions::mark_used(self.used);
+        let steps = &self.steps;
+        let (Some(body), Some((tool, _))) = (steps.ahead.bodies().get(self.at), steps.tools.get(self.at)) else { return };
+        let Some(slot) = next.bodies.iter_mut().find(|b| b.name == steps.body) else { return };
+        let from = slot.body.clone();
+        *slot = slot.remade(Traced { body: body.clone(), lineage: None, recipe: None });
+        slot.made = Made::Step(Arc::new(Step::new(steps.clone(), self.at)));
+        if feature_operation(f) == Some(Operation::Join) {
+            record_grown(next, &steps.body, from, std::slice::from_ref(tool));
+        }
+    }
+}
+
+/// Features that may be made together.
+pub(super) struct Plan {
+    /// The body they change, by name.
+    body: String,
+    tools: Vec<(Traced, u64, BoolOp)>,
+    validation: kernel::Validation,
+    rigor: kernel::rigor::Rigor,
+}
+
+impl Plan {
+    /// The features from `i` on that each cut the same one body of `state`, or join to it, a box
+    /// or a cylinder clear of the others', up to the first that does anything else, or that
+    /// `stops` says is not evaluated now.
+    pub(super) fn from(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        perr: &BTreeMap<String, String>,
+        i: usize,
+        state: &ModelState,
+        validation: kernel::Validation,
+        stops: impl Fn(usize, &Feature) -> bool,
+    ) -> Option<Plan> {
+        let features = || doc.features.iter().enumerate().skip(i).take(MOST);
+        // (a cheap look first: most features are none of these)
+        if features().take(LEAST).filter(|(j, f)| operation(f).is_some() && !stops(*j, f)).count() < LEAST {
+            return None;
+        }
+        let mut target = None;
+        let mut tools = Vec::new();
+        let mut boxes: Vec<solidcraft_geom::Aabb3> = Vec::new();
+        for (j, f) in features() {
+            let Some(op) = operation(f).filter(|_| !stops(j, f)) else { break };
+            if param_names(f).iter().any(|n| perr.contains_key(n)) || target_of(doc, state, f).is_none_or(|t| *target.get_or_insert(t) != t) {
+                break;
+            }
+            let Ok(Ok(tool)) = kernel::guard(&f.name, || Ok(block_or_rod(doc, vals, f, state))) else { break };
+            let named = |l: &crate::lineage::Lineage| {
+                l.operands.iter().all(|o| matches!(o.as_ref(), Operand::Made(roles) if roles.iter().all(|r| !r.is_empty())))
+            };
+            let Ok(around) = tool.body.exact_bounds() else { break };
+            let around = around.inflated(2.0 * tool.body.tolerance());
+            if !tool.lineage.as_ref().is_some_and(named) || boxes.iter().any(|b| b.meets(&around)) {
+                break;
+            }
+            boxes.push(around);
+            tools.push((tool, f.id, op));
+        }
+        let body = state.bodies.get(target?)?;
+        // Another body split from this one has a say in what a join leaves in it.
+        if tools.len() < LEAST || body.is_surface() || state.bodies.iter().any(|b| b.split_from.as_deref() == Some(&body.name)) {
+            return None;
+        }
+        let rigor = feature_rigor(doc, doc.features.get(i)?);
+        Some(Plan { body: body.name.clone(), tools, validation, rigor })
+    }
+
+    /// These features' bodies, the last of them made and checked; `None` where the kernel or its
+    /// check refuses.
+    fn make(&self, first: usize, state: &Arc<ModelState>) -> Option<Together> {
+        let base = &state.body(&self.body)?.body;
+        let t0 = now();
+        let _ = kernel::result_versions::take_used();
+        let steps = self.tools.iter().map(|(tool, _, op)| (tool.body.clone(), *op)).collect();
+        let made = kernel::with_rigor(self.rigor, || {
+            kernel::guard("features made together", || {
+                let (made, _) = kernel::validating(self.validation, || kernel::steps_ahead(base, steps));
+                let Some(ahead) = made? else { return Ok(None) };
+                match ahead.bodies().last() {
+                    Some(last) => check_feature_body(last).map(|()| Some(ahead)),
+                    None => Ok(None),
+                }
+            })
+        });
+        kernel::failure::clear();
+        let used = kernel::result_versions::take_used();
+        let ahead = match made {
+            Ok(ahead) => ahead?,
+            Err(e) => {
+                log::debug!("features not made together: {e}");
+                return None;
+            }
+        };
+        let tools: Vec<(Traced, u64)> = self.tools.iter().map(|(tool, id, _)| (tool.clone(), *id)).collect();
+        let ms = ms_since(t0) / tools.len().max(1) as f64;
+        Some(Together { steps: Arc::new(Steps { ahead, before: state.clone(), body: self.body.clone(), tools }), first, used, ms })
+    }
+}
+
+/// Whether feature `f` cuts or joins a box or a cylinder and does nothing besides.
+fn operation(f: &Feature) -> Option<BoolOp> {
+    let operation = match &f.kind {
+        FeatureKind::Box { operation, .. } => operation,
+        FeatureKind::Cylinder { operation, references, .. } if references.is_empty() => operation,
+        _ => return None,
+    };
+    let plain = !f.suppressed && !f.keep_removed && f.participant_features.is_empty() && f.face_names.iter().all(String::is_empty);
+    match operation {
+        Operation::Cut if plain => Some(BoolOp::Cut),
+        Operation::Join if plain => Some(BoolOp::Union),
+        _ => None,
+    }
+}
+
+/// The one body of `state` feature `f` cuts or joins to: a plain solid that lies in the frame the
+/// feature's tool is drawn in.
+fn target_of(doc: &Document, state: &ModelState, f: &Feature) -> Option<usize> {
+    if !state.surface_sheets.is_empty() || refuse_ambiguous_targets(doc, state, f, &f.participants).is_err() {
+        return None;
+    }
+    let targets = boolean_targets(doc, state, f, &f.participants, true).ok()?;
+    let [target] = targets.as_slice() else { return None };
+    let body = state.bodies.get(*target)?;
+    let _frames = ToolFrames::install(doc, f, state);
+    let one = state.bodies.iter().filter(|b| b.name == body.name).count() == 1;
+    (one && !body.body.is_mesh() && tool_frame(&body.name).is_none()).then_some(*target)
+}

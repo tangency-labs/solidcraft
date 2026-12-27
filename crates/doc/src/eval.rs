@@ -14,6 +14,8 @@ mod placed_mesh;
 mod placement_reuse;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
+#[path = "eval_together.rs"]
+mod together;
 
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
@@ -2910,13 +2912,17 @@ impl ModelState {
                     // ([`Model::adopt`]), was stamped with this key when it was made: it keeps the
                     // names it was saved with, as the whole state taken back does, since its record
                     // holds no lineage to trace them from again.
-                    let saved = b.key == stamped && b.lineage().is_none() && b.names.is_saved();
+                    let step = b.step_made().cloned();
+                    let saved = b.key == stamped && step.is_none() && b.lineage().is_none() && b.names.is_saved();
                     b.key = stamped;
                     if saved {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = match step {
+                            Some(step) => crate::naming::NameCell::of_step(origin.clone(), step),
+                            None => crate::naming::NameCell::traced(Some(origin.clone()), b.lineage()),
+                        };
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -9656,7 +9662,8 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
     if matches!(f.kind, FeatureKind::Move { .. }) || independent_solid(f) {
         return true;
     }
-    b.lineage().map_or(b.names.is_saved(), |l| exact(&l))
+    // (made with others: every face of it comes from the body or from a tool with named faces)
+    b.step_made().is_some() || b.lineage().map_or(b.names.is_saved(), |l| exact(&l))
 }
 
 /// Whether `f`'s geometric face-naming fallback (`crate::naming::geometric_names`) reads only
@@ -13381,8 +13388,11 @@ impl Model {
         let mut let_go: Vec<(usize, kernel::KernelForms)> = Vec::new();
         // The last step's values with driven dimensions, taken again while its tables hold.
         let mut driven_step: Option<DrivenStep> = None;
+        // Cuts and joins that do not touch each other, made in one operation (#17793).
+        let mut runs = together::Runs::default();
         'pass: loop {
             if let Some(refused) = back.take() {
+                runs.clear();
                 let s = refused.saved;
                 start = refused.index;
                 state = s.state;
@@ -13932,6 +13942,25 @@ impl Model {
                 if prefetched_use.is_some() {
                     hit_relative = true;
                 }
+                let as_one = if reused.is_some()
+                    || prefetched_use.is_some()
+                    || validation != kernel::Validation::EachFeature
+                    || self.preview != PreviewRigor::Off
+                    || stepper.is_some()
+                    || has_driven
+                    || !moved.is_empty()
+                {
+                    None
+                } else {
+                    // Up to a feature a check refused, and to one whose own result still stands.
+                    let stops = |j: usize, g: &Feature| {
+                        j >= marker
+                            || checks.refused_at(j).is_some()
+                            || carried.as_ref().is_some_and(|c| c.id == g.id)
+                            || (reuse && self.results.get(j).is_some_and(|r| r.id == g.id && !r.unkept))
+                    };
+                    runs.take(i, &state, || together::Plan::from(eval_doc, vals, perr, i, &state, validation, stops))
+                };
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
@@ -14017,6 +14046,7 @@ impl Model {
                     matches!(&f.kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty()).then(|| warning.clone());
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
+                    None if as_one.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
                     None if was_refused && !retry_refused => {
                         let refused = refused.clone().map(|x| (x.error, x.warning, x.import_report, x.repair));
@@ -14242,7 +14272,13 @@ impl Model {
                 // bodies that check runs on: the bodies as its steps left them.
                 let check_warning = split_input_warning.clone().unwrap_or_else(|| warning.clone());
                 let checked_bodies: Option<Vec<Body>> = records.then(|| next.bodies.iter().map(|b| b.body.clone()).collect());
-                if r.is_ok() && cached.is_none() {
+                let shared_ms = as_one.as_ref().map(|t| t.ms);
+                if let Some(taken) = as_one.filter(|_| r.is_ok()) {
+                    taken.apply(&mut next, f);
+                }
+                // (one made with others leaves the one body one piece without a cavity, so there is
+                // nothing to say of it, and reading it would make it)
+                if r.is_ok() && cached.is_none() && shared_ms.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
                     let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
@@ -14274,7 +14310,7 @@ impl Model {
                     (Some(c), _) => c.ms,
                     (None, Some(x)) if retry_refused => x.ms + ms_since(t0),
                     (None, Some(x)) => x.ms,
-                    (None, None) => ms_since(t0),
+                    (None, None) => shared_ms.unwrap_or(0.0) + ms_since(t0),
                 };
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
@@ -14395,7 +14431,12 @@ impl Model {
                             }
                         }
                         // A window opening the design can show what is built so far.
+                        // (not a body made with others, which showing it would make)
+                        let shown = state.bodies.iter().all(|b| b.body.is_made());
                         watched.offer_with(i + 1, || {
+                            if !shown {
+                                return None;
+                            }
                             if let Some(s) = stepper.as_mut() {
                                 s.flush(&state);
                             }
@@ -22808,6 +22849,29 @@ fn hole_placement_length_in_design_unit(f: &Feature) -> bool {
 /// when it was placed by its centre (#14487).
 fn box_low_corner(at: Vec3, size: Vec3, centred: bool) -> Vec3 {
     if centred { at - size * 0.5 } else { at }
+}
+
+/// The body a Box or a Cylinder feature draws, before it is joined to or cut from anything.
+fn block_or_rod(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Traced> {
+    let certified = |op: &Operation| matches!(op, Operation::NewBody | Operation::Join);
+    let tool = match &f.kind {
+        FeatureKind::Box { corner, length, width, height, operation, centred, turn } => {
+            let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
+            let pivot = point(vals, corner)?;
+            let corner = box_low_corner(pivot, s, *centred);
+            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
+            crate::lineage::box_tool(if certified(operation) { b.with_box_certificate(f.id)? } else { b })
+        }
+        FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
+            let axis = direction(vals, axis, "axis")?;
+            let base = cylinder_base(vals, st, f, base, axis)?;
+            let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
+            let b = kernel::cylinder(base, axis, radius, height)?;
+            crate::lineage::cylinder_tool(if certified(operation) { b.with_cylinder_certificate(f.id)? } else { b })
+        }
+        _ => return Err(DocError::Invalid(format!("{} is no box or cylinder", f.name))),
+    };
+    Ok(tool.with_recipe(tool_recipe_in(doc, f, vals, st)))
 }
 
 /// A box turned by `turn` about `pivot` (its stored point), as a moved or pasted box keeps its
@@ -41661,22 +41725,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Box { corner, length, width, height, operation, centred, turn } => {
-            let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let pivot = point(vals, corner)?;
-            let corner = box_low_corner(pivot, s, *centred);
-            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
-            let tool = crate::lineage::box_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
-        }
-        FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
-            let axis = direction(vals, axis, "axis")?;
-            let base = cylinder_base(vals, st, f, base, axis)?;
-            let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let b = kernel::cylinder(base, axis, radius, height)?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
-            let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
+        FeatureKind::Box { operation, .. } | FeatureKind::Cylinder { operation, .. } => {
+            let tool = block_or_rod(doc, vals, f, st)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Sphere { center, radius, operation } => {
