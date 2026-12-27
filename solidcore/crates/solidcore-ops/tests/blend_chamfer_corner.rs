@@ -4188,3 +4188,64 @@ fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     assert!(made.is_err(), "{made:?}");
     assert_eq!(body.to_record().unwrap().0, before);
 }
+
+/// The front and rear blends of one side, of their own sizes and rounds too, run on past the narrow
+/// face between them (tangency-labs/solidcore#3497). While they stay apart, each takes what it
+/// takes alone. Once they reach each other they are refused: built, what both take would be
+/// taken off twice, in a body the full check passes. The left and right blends never meet.
+///
+/// Each volume of a pair of chamfers is integrated as in
+/// [`separate_chamfers_run_past_narrow_end_faces_together`].
+#[test]
+fn blends_that_reach_each_other_past_narrow_end_faces_are_refused() {
+    all_fixes();
+    let blended = |kind: Blend, picked: &[usize], sizes: &[f64]| {
+        let (body, picks) = sloped_edges_with_narrow_ends();
+        let (before, _) = body.to_record().unwrap();
+        let edges: Vec<usize> = picked.iter().map(|&i| edge_at(&body, picks[i])).collect();
+        if blend(&body, kind, &edges, sizes, &[], Corners::Filled).is_err() {
+            assert_eq!(body.to_record().unwrap().0, before, "{picked:?} {sizes:?}");
+            return None;
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {picked:?} {sizes:?}: {report}");
+        Some(body.volume(1e-12).unwrap())
+    };
+    for (picked, sizes, want) in [
+        ([0, 1], &[0.5957][..], 101.147_288_378),
+        ([0, 1], &[0.3, 0.8], 101.062_153_664),
+        ([0, 1], &[0.55, 0.62], 101.198_382_857),
+        ([0, 2], &[0.6], 101.123_834_967),
+        ([0, 2], &[1.0], 98.037_859_166),
+    ] {
+        let got = blended(Blend::Chamfer, &picked, sizes);
+        assert!(
+            got.is_some_and(|v| (v - want).abs() < 1e-8),
+            "{picked:?} {sizes:?}: {got:?} vs {want}"
+        );
+    }
+    for sizes in [
+        &[0.596][..],
+        &[0.6],
+        &[0.7],
+        &[0.8],
+        &[1.0],
+        &[0.3, 1.0],
+        &[1.5, 0.05],
+    ] {
+        let got = blended(Blend::Chamfer, &[0, 1], sizes);
+        assert!(got.is_none(), "{sizes:?}: {got:?}");
+    }
+    let whole = sloped_edges_with_narrow_ends().0.volume(1e-12).unwrap();
+    let one = blended(Blend::Round, &[0], &[1.0]).unwrap();
+    let two = blended(Blend::Round, &[0, 1], &[1.0]).unwrap();
+    assert!(
+        (whole - two - 2.0 * (whole - one)).abs() < 1e-8,
+        "{whole} {one} {two}"
+    );
+    for r in [1.2, 1.5, 1.8] {
+        assert!(blended(Blend::Round, &[0], &[r]).is_some(), "{r}");
+        let got = blended(Blend::Round, &[0, 1], &[r]);
+        assert!(got.is_none(), "{r}: {got:?}");
+    }
+}
