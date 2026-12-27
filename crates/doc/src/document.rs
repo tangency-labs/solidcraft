@@ -11707,8 +11707,17 @@ impl Document {
         use solidcraft_sketch::SketchPatternKind;
         self.apply_pattern_quantities(vals, sk)?;
         let pattern_ids: Vec<String> = sk.patterns.iter().map(|p| p.id.clone()).collect();
-        for pat_id in pattern_ids {
-            let Some(index) = sk.patterns.iter().position(|p| p.id == pat_id) else { continue };
+        // Updating a pattern keeps its index unless it prunes dependent patterns.
+        // Only build an index for the remaining IDs when that happens.
+        let mut remapped: Option<std::collections::HashMap<String, usize>> = None;
+        for (original, pat_id) in pattern_ids.into_iter().enumerate() {
+            let index = match &remapped {
+                Some(indices) => {
+                    let Some(&index) = indices.get(&pat_id) else { continue };
+                    index
+                }
+                None => original,
+            };
             let Some(pattern) = sk.patterns.get(index) else { continue };
             if sk.is_closed_group_pattern(&pattern.id) || sk.pattern_has_open_seed_group(pattern) {
                 continue;
@@ -11740,7 +11749,11 @@ impl Document {
             crate::eval::resolve_sketch_pattern_rows(vals, &mut kind, &pattern.expressions)
                 .map_err(|e| DocError::Invalid(format!("pattern {}: {e}", pattern.id)))?;
             if kind != pattern.kind {
+                let before = sk.patterns.len();
                 sk.update_pattern(index, kind)?;
+                if sk.patterns.len() != before {
+                    remapped = Some(sk.patterns.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect());
+                }
             }
         }
         Ok(())

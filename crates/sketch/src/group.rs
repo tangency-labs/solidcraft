@@ -1039,6 +1039,9 @@ impl Sketch {
             if check_group(&next).is_ok() {
                 let has_copies = !self.patterns_of_seed_group(&group_id).is_empty();
                 let backup = has_copies.then(|| self.clone());
+                if self.group_was_rescaled(&b) {
+                    self.drop_rescaled_spacings(&b.patterns);
+                }
                 self.rescale_held(index);
                 if let Some(slot) = self.groups.get_mut(index) {
                     *slot = next;
@@ -1788,6 +1791,37 @@ impl Sketch {
         b.scale == GroupScale::Free && self.axis_length(b).is_none_or(|l| (l - b.length).abs() > 1e-6 * b.length.max(1.0))
     }
 
+    /// Recapturing a resized group resets its reference length. Discard incompatible
+    /// spacing bindings now so a later release cannot mistake them for deferred edits.
+    fn drop_rescaled_spacings(&mut self, carried: &[GroupPattern]) -> Vec<String> {
+        if carried.is_empty() {
+            return Vec::new();
+        }
+        let ids: HashSet<_> = carried.iter().map(|p| p.pattern.as_str()).collect();
+        let spacings: HashMap<_, _> = self
+            .patterns
+            .iter()
+            .filter_map(|p| {
+                let crate::pattern::SketchPatternKind::Rectangular { spacing, spacing2, .. } = p.kind else { return None };
+                ids.contains(p.id.as_str()).then_some((p.id.as_str(), [spacing, spacing2]))
+            })
+            .collect();
+        let mut dropped = Vec::new();
+        self.constraints.retain(|c| {
+            if !c.driven
+                && c.param.is_some()
+                && let ConstraintKind::PatternSpacing { pattern, second, value } = &c.kind
+                && let Some(rows) = spacings.get(pattern.as_str())
+                && (value - rows[usize::from(*second)]).abs() > crate::solver::CONSISTENT
+            {
+                dropped.push(c.id.clone());
+                return false;
+            }
+            true
+        });
+        dropped
+    }
+
     /// Release carried sketch patterns `patterns` when a group ungroups, opens, or removes them:
     /// a pattern whose relations no longer hold where the geometry sits now (for example a
     /// circular pattern whose outside centre stayed behind) is retired cleanly with its relations
@@ -2042,12 +2076,14 @@ impl Sketch {
         self.capture(&mut group, &members, &loose)?;
         check_group(&group)?;
         let gone: Vec<String> = old_held.into_iter().filter(|h| !group.held.contains(h)).collect();
+        let dropped = if was_rescaled { self.drop_rescaled_spacings(&old_patterns) } else { Vec::new() };
         let gone_patterns: Vec<GroupPattern> =
             old_patterns.into_iter().filter(|gp| !group.patterns.iter().any(|now| now.pattern == gp.pattern)).collect();
         if let Some(slot) = self.groups.get_mut(index) {
             *slot = group.clone();
         }
         let mut released = self.release(&gone);
+        released.dropped.extend(dropped);
         let pat_released = self.release_patterns(&gone_patterns, was_rescaled);
         released.restored.extend(pat_released.restored);
         released.dropped.extend(pat_released.dropped);

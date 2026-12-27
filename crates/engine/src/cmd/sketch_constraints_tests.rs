@@ -4533,6 +4533,54 @@ fn text_on_a_circle_in_a_turned_group_saved_by_0_72_0_opens_as_saved_and_says_it
     crate::wait_for_kept_designs();
 }
 
+#[test]
+fn renamed_free_group_keeps_scaled_pattern_on_release() {
+    for release in ["sketch.group.ungroup", "sketch.group.open"] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "30 mm"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["seed"]}));
+        let pat = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": 2, "spacing": "gap"}));
+        let copy = format!("{}.start", ids(&pat["curves"])[0]);
+        let made = run(&mut s, "sketch.group.make", json!({"curves": ["seed"], "scale": "free"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["seed"], "value": 20}));
+        let scaled = at(&s, &copy);
+        assert!((scaled.x - 36.67).abs() < 0.005, "{scaled:?}");
+        let renamed = run(&mut s, "sketch.group.properties", json!({"group": made["group"], "name": "Renamed"}));
+        assert_eq!(renamed["dropped"], pat["dimensions"]);
+        assert!(at(&s, &copy).dist(scaled) < 1e-6);
+        run(&mut s, release, json!({"group": made["group"]}));
+        let after = at(&s, &copy);
+        assert!(after.dist(scaled) < 1e-6, "{release} moved the copy from {scaled:?} to {after:?}");
+        assert!((after.x - at(&s, "seed.start").x - 60.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn held_pattern_count_can_change_when_a_motion_study_reads_it() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "label", "expression": "Base", "unit": "text"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 10], "radius": 3}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": "n", "spacing": 15}));
+    run(&mut s, "sketch.group.make", json!({"curves": ["c1"], "name": "Grid"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Move", "steps": 4, "params": [
+            {"step": 2, "name": "n", "value": "3"}, {"step": 2, "name": "label", "value": "n"}
+        ]}),
+    );
+    let before = s.doc.to_json();
+    assert!(refused(&mut s, "parameters.change", json!({"name": "n", "expression": "3"})).contains("group Grid"));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "motion.study", json!({"study": "Move", "steps": 4, "params": [{"step": 2, "name": "gap", "value": "n * 10 mm"}]}));
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+    run(&mut s, "motion.study", json!({"study": "Move", "steps": 4, "params": [{"step": 2, "name": "label", "value": "'N=' + number(n, 0)"}]}));
+    run(&mut s, "parameters.change", json!({"changes": {"n": "4"}}));
+}
+
 /// Sketch groups can carry sketch patterns (#38115): making a group from copy curves pulls in the
 /// whole pattern with 3 degrees of freedom and no redundancy, refuses direct edits while closed,
 /// moves, turns, scales, drags, saves/reopens and undoes/redoes cleanly, opens to edit the
@@ -4648,6 +4696,7 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
             let gid = run(&mut def, "sketch.group.make", json!({"curves": ["gl1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
             run(&mut def, "parameters.change", json!({"name": "gap", "expression": "45 mm"}));
             assert!((at(&def, &format!("{copy_l}.start")).x - 30.0).abs() < 1e-4, "closed group holds copies at 30 while closed");
+            run(&mut def, "sketch.group.properties", json!({"group": &gid, "name": "Unscaled"}));
             run(&mut def, release_cmd, json!({"group": &gid}));
             let sk = sketch(&def);
             let spacing_c = sk.constraints.iter().find(|c| c.id == sp_cid).expect("PatternSpacing dimension must survive release");

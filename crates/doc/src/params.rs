@@ -2419,6 +2419,16 @@ impl Document {
     /// Everything that uses a parameter: other parameters (and feature inputs) whose
     /// expressions refer to it, and the sketch dimensions it drives.
     pub fn param_users(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, true)
+    }
+
+    /// Uses that read the value, excluding configuration columns and motion study keys
+    /// that only assign it. Those targets still count for rename and deletion checks.
+    pub fn param_readers(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, false)
+    }
+
+    fn collect_param_users(&self, name: &str, include_targets: bool) -> Vec<ParamUser> {
         let mut out = Vec::new();
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
@@ -2428,7 +2438,7 @@ impl Document {
         for (index, column) in self.configs.columns.iter().enumerate() {
             if let crate::config::Column::Param(target) = column {
                 let key = self.config_key(column);
-                if target == name {
+                if include_targets && target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
                 // A text column's cell names parameters only when it is built from them.
@@ -2552,7 +2562,7 @@ impl Document {
                     Some(_) => Vec::new(),
                     None => expr::references(&pk.value),
                 };
-                if pk.name == name || references.iter().any(|r| r == name) {
+                if (include_targets && pk.name == name) || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }

@@ -576,7 +576,7 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
         }
         // A sheet dimension or any non-sketch document user (other parameters, non-sketch
         // features, sketch plane placements, rules, joints, canvases, mirrors, welds, BOM
-        // quantities, part numbers, occurrences, or configuration rules/cells) is a free reader.
+        // quantities, part numbers, occurrences, configuration expressions or motion studies) is a free reader.
         let on_a_sheet = doc
             .drawings
             .iter()
@@ -584,10 +584,9 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
             .any(|r| r.sketch.constraints.iter().any(|c| c.param.as_deref().is_some_and(names_param) && !r.sketch.is_held(&c.id)));
         let sketch_ids: std::collections::HashSet<u64> =
             doc.features.iter().filter_map(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { .. }).then_some(f.id)).collect();
-        let used_outside_sketch = doc.param_users(name).into_iter().any(|u| match u {
+        let used_outside_sketch = doc.param_readers(name).into_iter().any(|u| match u {
             solidcraft_doc::ParamUser::Dimension { .. } => false,
             solidcraft_doc::ParamUser::Feature { feature, input, .. } => !sketch_ids.contains(&feature) || input == "Position" || input == "Axis",
-            solidcraft_doc::ParamUser::Configuration { row, column } => row.is_some() || column.starts_with("rule "),
             _ => true,
         });
         let named_elsewhere = on_a_sheet || used_outside_sketch;
