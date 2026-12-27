@@ -97,12 +97,39 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     {
         return Err(gone(name));
     }
+    // Nor onto a body that used up the face's own: a Combine built with this part where the joint
+    // holds it would place the part in turn (#41925).
+    if !was_in_component(doc, st, component, body, name) {
+        return Err(gone(name));
+    }
     let Some(offset) = doc.model_body_offset(body).copied() else {
         return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
     };
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// Whether `body`, in another component now, is a body of `component` with its face `name`, and not
+/// one that took the face over from a body it used up (a Combine without Keep Tools).
+///
+/// A Body Transfer says where it took a body from, and a design from before those the component of the
+/// feature that made it. Move Features to Component leaves neither: there the body is one that the
+/// feature the face is named after made or changed, under its name of now or the one it was made with.
+/// Where that feature has several bodies and one of them is used up, it can't be told which had the face.
+fn was_in_component(doc: &Document, st: &ModelState, component: u64, body: &ModelBody, name: &str) -> bool {
+    let given_away = |f: &crate::Feature| match &f.kind {
+        crate::FeatureKind::BodyTransfer { bodies, from, .. } => !f.suppressed && *from == component && bodies.iter().any(|b| b.0 == body.name),
+        _ => false,
+    };
+    if doc.legacy_body_component(&body.name, body.feature) == component || doc.features.iter().any(given_away) {
+        return true;
+    }
+    let Some(maker) = crate::persistent_name::made_by(name) else { return true };
+    let worked_on = st.bodies_worked_on(maker);
+    let made_as = st.bodies_worked_on(body.feature);
+    (worked_on.contains(&body.name.as_str()) || worked_on.iter().any(|b| made_as.contains(b)))
+        && (worked_on.len() < 2 || worked_on.iter().all(|b| st.body(b).is_some()))
 }
 
 /// Capture a between-faces pick on the exact trimmed geometry of this component's bodies.

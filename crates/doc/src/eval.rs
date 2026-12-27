@@ -2720,6 +2720,15 @@ impl ModelState {
         out
     }
 
+    /// The bodies feature `feature` made or changed, by name, those used up since too
+    /// ([`ModelState::feature_body_names`] has only the live ones).
+    pub(crate) fn bodies_worked_on(&self, feature: u64) -> Vec<&str> {
+        match self.feature_bodies.get(&feature) {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => self.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect(),
+        }
+    }
+
     /// The feature that made the first live body a Scale of `bodies` and `body_features` works
     /// on. That body's frame is the Scale's: a `body_features` entry can name a feature that only
     /// changed the body, which lies elsewhere.
