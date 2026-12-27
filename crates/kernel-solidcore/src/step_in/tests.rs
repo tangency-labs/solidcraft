@@ -3368,6 +3368,31 @@ fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
     assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
 }
 
+/// The note on a loose edge from a file stands where a step chooses among results
+/// (`crate::validation::Candidate`), however often one is judged, and where the part is an open sheet.
+#[test]
+fn a_loose_edge_is_named_when_a_choice_is_refused_and_on_an_imported_sheet() {
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let note = "the edge at (10.000, 0.000, 10.000) meets its faces only to within ";
+    let made = crate::validation::Candidate::of(|| fillet(&part, &edge, 1.0)).unwrap();
+    for _ in 0..2 {
+        let said = made.passes().unwrap_err().to_string();
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+    // The block without its floor, its faces still the file's: that fillet does not build.
+    let rec = part.record();
+    let low = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|&v| rec.vertices[v as usize].point[2] < 1.0);
+    let floor = (0..rec.faces.len()).find(|&f| rec.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == f)).all(low)).unwrap();
+    let mut sources = part.face_sources().unwrap().to_vec();
+    sources.remove(floor);
+    let sheet = crate::remove_faces(&part, &[floor]).unwrap().with_face_sources(Some(std::sync::Arc::new(sources)));
+    assert!(sheet.is_surface());
+    let said = fillet(&sheet, &edge, 1.0).unwrap_err().to_string();
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+}
+
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
 /// (tests/step-regressions/net_steps_back_within_tolerance.step): the steps are taken out when it
 /// is read, so SMLib's check takes the part. As written the check failed it on "Bad NonMonotonic

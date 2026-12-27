@@ -1147,6 +1147,30 @@ fn a_refined_blend_between_two_slots_reports_its_gap_and_sews_within_it() {
 }
 
 #[test]
+fn a_blend_sewn_to_open_imported_sheets_keeps_edges_that_part_within_its_gap() {
+    // The blend's spline edges part from the slots' rims by its gap, under 0.002 mm. The slots are
+    // open tubes from a file, so a refusal for a loose edge would name one of theirs (#39712):
+    // there is none, neither from the choice of a fit nor at the feature's end.
+    let flat_at = |body: &Body, z: f64| {
+        let rec = body.record();
+        let on = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|&v| (rec.vertices[v as usize].point[2] - z).abs() < 1e-9);
+        (0..rec.faces.len()).find(|&f| rec.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == f)).all(on)).unwrap()
+    };
+    let from_a_file = |body: &Body, ends: [f64; 2]| {
+        let sheet = crate::remove_faces(body, &ends.map(|z| flat_at(body, z))).unwrap();
+        let source = |face| Some(crate::FaceSource::Imported { item: 0, face, payload_sha256: None, producer: None });
+        let sources = (0..sheet.face_count() as u64).map(source).collect();
+        sheet.with_face_sources(Some(std::sync::Arc::new(sources)))
+    };
+    let ((low, rim_low), (high, rim_high)) = (slot(8.23, 18.13, true, 0.0, 10.0), slot(15.66, 7.79, false, 37.64, 37.64));
+    let (low, high) = (from_a_file(&low, [0.0, 10.0]), from_a_file(&high, [37.64, 47.64]));
+    let (made, gap) = blend_between(&low, &rim_low, &high, &rim_high, [Continuity::G1; 2], [0.0; 2], None, None, 41, true).unwrap();
+    assert!(gap > 1e-6 && gap < 2e-3, "a gap of {gap}");
+    assert!(made.is_surface() && made.shell_count() == 1, "one open sheet, of {} shells", made.shell_count());
+    crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
 fn a_blend_that_cuts_across_the_ends_of_two_narrow_slots_is_left_apart_not_refused() {
     // Slots 80 x 2 and 80 x 3: 41 stations, 4 apart, cut across their ends, and no fit lies on the
     // rims. The plain one is kept, 0.834 off at its peak and 0.771 at the largest of 257 even
