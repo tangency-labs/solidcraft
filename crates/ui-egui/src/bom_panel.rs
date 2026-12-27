@@ -627,6 +627,40 @@ mod tests {
         assert!(h.widget("Source version").is_some());
     }
 
+    /// The Source and license box works in every view: with all levels listed, a nested part's row says
+    /// where it came from, and the columns go when the box is cleared.
+    #[test]
+    fn all_levels_say_where_a_nested_part_came_from() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Outer", "activate": true})).unwrap();
+        let bolt = h.app.run("component.create", json!({"name": "Bolt", "parent": "Outer", "activate": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let origin = solidcraft_engine::doc::part_origin::PartOrigin {
+            library: "maker.fasteners".into(),
+            name: None,
+            version: "1.2.0".into(),
+            author: None,
+            license: Some("CC-BY-4.0".into()),
+            repository: None,
+            tag: None,
+            file: "bolt.sc".into(),
+            sha256: "a".repeat(64),
+        };
+        h.app.session.doc_mut().set_part_origin(bolt["component"].as_u64().unwrap(), Some(origin)).unwrap();
+        open_report(&mut h);
+        h.app.bom.as_mut().unwrap().view = super::View::AllLevels;
+        h.frames(2);
+        assert!(h.widget("1.1").is_some() && h.widget("CC-BY-4.0").is_none(), "off until asked for");
+        for shown in [true, false] {
+            h.step(&json!({"click": {"handle": "bom:sources"}})).unwrap();
+            h.frames(2);
+            for text in ["maker.fasteners", "1.2.0", "CC-BY-4.0"] {
+                assert_eq!(h.widget(text).is_some(), shown, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn a_refused_apply_keeps_its_message_until_the_row_or_its_fields_change() {
         let mut h = Harness::new();
