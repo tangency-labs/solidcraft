@@ -3686,6 +3686,49 @@ fn looking_bodies_up_once_keeps_every_placement_digest() {
     }
 }
 
+/// #37159: with a body moved on its own, an extension's digest reads the sheets beside the extended
+/// one, and the timeline is searched for none of the model's bodies: as often for 12 solids as for 2.
+/// It reads the sheet beside it: with that one moved away the digest is another.
+#[test]
+fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
+    let searches = |blocks: usize| {
+        let mut doc = Document::new("sheets beside");
+        blocks_with_cuts(&mut doc, 0, blocks, 0);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut st = (*model.state()).clone();
+        let made_by = doc.features.last().unwrap().id;
+        let line = |to: Vec2| vec![vec![cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: to }]];
+        for (name, to) in [("Wall", Vec2::new(30.0, 0.0)), ("Floor", Vec2::new(0.0, 30.0))] {
+            let sheet = kernel::extrude_sheet(&Plane::XY, &line(to), 0.0, 10.0).unwrap();
+            st.bodies.push(ModelBody::new(name.into(), sheet, made_by));
+        }
+        let solid = st.bodies.first().unwrap().name.clone();
+        let away = rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+        doc.body_offsets.insert(solid, away);
+        let kind = FeatureKind::SurfaceExtend {
+            body: BodyName("Wall".into()),
+            edges: Vec::new(),
+            distance: "10".into(),
+            mode: ExtendMode::default(),
+            angle: None,
+            up_to: None,
+            neighbours: true,
+            stays_surface: true,
+            extend_target: false,
+            picks_on_bodies: true,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
+        let mut beside = 0;
+        let work = counted(|| beside = digest(&doc));
+        doc.body_offsets.insert("Floor".into(), away);
+        assert_ne!(digest(&doc), beside, "the floor is read");
+        work.feature_searches
+    };
+    assert_eq!(searches(2), searches(12));
+}
+
 /// #19451: a mirror of a cut that names a further placement's body (`Plate (Part:2)`, not in the
 /// model) reads every placement, as the cut does (#20040): moving that placement evaluates both
 /// again.
@@ -4060,6 +4103,47 @@ fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
     }
     // 40 x 20 x 10 less four slots of 3 x 5 through the 10 mm.
     assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
+}
+
+/// A slot whose walls lie in the planes of earlier slots, and a stud whose faces lie in the planes
+/// of earlier studs, are known to change the plate without measuring its volume before and after
+/// (#35894): one of the new walls lies where the plate had none.
+#[test]
+fn slots_and_studs_in_line_with_others_are_told_without_measuring() {
+    let brick = |doc: &mut Document, corner: Vec3, height: &str, operation: Operation| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: "3".into(),
+            width: "5".into(),
+            height: height.into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Brick")).unwrap()
+    };
+    // The tool from its lower corner, what one takes or adds, and the words of a tool that does
+    // neither: through slots, blind pockets on one floor, and studs of one height.
+    let rows = [(-1.0, "12", Operation::Cut, -150.0), (6.0, "4", Operation::Cut, -60.0), (10.0, "4", Operation::Join, 60.0)];
+    for (z, height, operation, change) in rows {
+        let mut doc = Document::new("in line");
+        block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+        let mut last = 0;
+        for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0)] {
+            last = brick(&mut doc, Vec3::new(x, y, z), height, operation);
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(last).unwrap().error.is_none());
+        // Its walls lie on the x planes of the second and the y planes of the third.
+        let fourth = brick(&mut doc, Vec3::new(20.0, 12.0, z), height, operation);
+        let work = counted(|| model.evaluate(&doc));
+        let result = model.result(fourth).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{operation:?} at {z}: {:?} {:?}", result.error, result.warning);
+        assert_eq!(work.measures, 0, "{operation:?} at {z}: {work:?}");
+        let expected = 8000.0 + 4.0 * change;
+        assert!((volume(&model, "A") - expected).abs() < 1e-6, "{operation:?} at {z}: {}", volume(&model, "A"));
+    }
 }
 
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
@@ -8712,10 +8796,11 @@ fn a_pattern_knows_its_copies_took_material_from_the_cut() {
 }
 
 /// A pattern's copies the cut's history cannot place are probed with the kernel's point
-/// classifications (#11257), the points of a line in one call, not one call a point: the kernel
-/// makes the body's copy and its search structures once for all the points of a call.
+/// classifications (#11257), the points of a line in one call, and those of all the copies in one
+/// call of the body (#27942): the kernel makes the body's copy and its search structures once for
+/// all the points of a call.
 #[test]
-fn a_pattern_probes_the_copies_the_cut_does_not_place_with_one_classification_a_line() {
+fn a_pattern_probes_the_copies_the_cut_does_not_place_together_a_line_at_a_time() {
     let mut doc = Document::new("in the bore");
     let cylinder = |base: Vec3, radius: &str, height: &str, operation: Operation| FeatureKind::Cylinder {
         base: point_expr(base),
@@ -8737,9 +8822,52 @@ fn a_pattern_probes_the_copies_the_cut_does_not_place_with_one_classification_a_
     assert!(result.error.is_none(), "{result:?}");
     assert!(result.warning.as_deref().is_some_and(|w| w.starts_with("15 of 15 cut copies remove no material")), "{result:?}");
     // Each of the 15 copies is probed along 4 lines (its round side's axis and the three lines
-    // through the middle of its box), each line with one call for the peg's points and one for
-    // the ring's points among them (none in the ring): 15 x 4 x 2.
-    assert_eq!(work.classifications, 120, "{work:?}");
+    // through the middle of its box), each line with one call for the peg's points: 15 x 4. The
+    // ring is asked once a line for the points of all the copies (none in the ring), and once
+    // before that for the middle point of each copy's first line: 4 + 1.
+    assert_eq!(work.classifications, 65, "{work:?}");
+}
+
+/// The copies of a pattern that do take material ask the body for one point each, all in one call
+/// (#27942: a second pattern of 484 pockets built the plate's search structures 484 times). The
+/// pockets below stand under those on top, so their walls lie on surfaces the plate has already
+/// and the cut's history places none of them.
+#[test]
+fn a_second_pattern_of_pockets_asks_the_plate_once_for_all_its_copies() {
+    let block = |corner: Vec3, size: [f64; 3], operation: Operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size[0].to_string().into(),
+        width: size[1].to_string().into(),
+        height: size[2].to_string().into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("pockets");
+    doc.add_feature(block(Vec3::ZERO, [30.0, 30.0, 20.0], Operation::NewBody), Some("Plate")).unwrap();
+    let mut pockets = |name: &str, z: f64| {
+        let pocket = doc.add_feature(block(Vec3::new(3.0, 3.0, z), [4.0, 4.0, 5.0], Operation::Cut), Some(name)).unwrap();
+        let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "pattern", "features": [pocket],
+            "pattern": {
+                "type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "10",
+                "dir2": [0, 1, 0], "count2": "3", "spacing2": "10",
+            },
+        }))
+        .unwrap();
+        doc.add_feature(pattern, None).unwrap()
+    };
+    pockets("Top", 15.0);
+    let pattern = pockets("Below", 0.0);
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(pattern).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+    let v: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    // The plate less eighteen pockets of 4 x 4 x 5.
+    assert!((v - (30.0 * 30.0 * 20.0 - 18.0 * 80.0)).abs() < 1e-6, "{v}");
+    // One call for the points of each of the 8 copies' tools, and one of the plate for them all.
+    assert_eq!((work.classifications, work.miss_intersects), (9, 0), "{work:?}");
 }
 
 /// A body of two pieces can lose a whole piece to a copy that leaves none of its faces: that copy
@@ -15416,6 +15544,48 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
 }
 
+/// A body moved to another component without turning it stays there when a design is opened and
+/// then edited. The saved model's transfer looked like it had changed nothing (the same solid
+/// under the same key), so the first edit after opening put the body back into the component it
+/// came from, and built again what came after it.
+#[test]
+fn a_body_moved_to_a_component_stays_there_after_opening_and_an_edit() {
+    let mut doc = Document::new("transfer, opened and edited");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    make_box(&mut doc, 30.0, "Moved");
+    let transfer = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY };
+    let transfer = doc.add_feature(transfer, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let mut opened = Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    let owner = |model: &Model| model.state().body("Moved").map(|b| (b.component, b.transferred));
+    assert_eq!(owner(&opened), Some((part, true)), "as saved");
+
+    let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+    *length = "14".into();
+    opened.evaluate(&doc);
+    assert_eq!(owner(&opened), Some((part, true)), "the moved body went back to the component it came from");
+    assert_as_fresh(&opened, &doc, "an edit after opening");
+}
+
 /// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
 /// and counts every thread and sheet of the design against a budget. So a transfer whose body has
 /// a thread, or one past that budget, says it reads everything (`None`) and is built again as
@@ -17143,6 +17313,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         bodies: Arc::from(kept),
         sketch: None,
         body_counter: CARRIED + 1,
+        merged_mirror_pieces: Vec::new(),
         blend: None,
         fitted: None,
         tapered: None,
@@ -19014,6 +19185,48 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
             "copy {k}'s round (of {round}) at {at:?}, not at its rim: {names:?}"
         );
     }
+}
+
+/// Copies of a chamfer that meet cannot be chamfered together. The pattern then chamfers them one
+/// by one, without first searching for the largest size that would have fitted together: that
+/// search built up to 22 more chamfers of every copy for a refusal nobody reads. A ring of radius
+/// 12, 8 round pockets of radius 2 on a circle of radius 7: neighbours are 14 sin(22.5°) = 5.358
+/// apart, more than their diameter 4 and less than 6, where 1 mm chamfers of both would only
+/// touch. The body is the one the copy-by-copy chamfers of an older pattern give.
+#[test]
+fn copies_of_a_chamfer_that_meet_are_chamfered_one_by_one_without_a_search_for_a_size_that_fits() {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let made = |together: bool| {
+        let mut doc = Document::new("ring of pockets");
+        doc.add_feature(json(serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "12", "height": "6"})), None)
+            .unwrap();
+        let pocket = serde_json::json!({"type": "hole", "position": [7, 0, 6], "direction": [0, 0, -1], "diameter": "4", "depth": "4"});
+        let pocket = doc.add_feature(json(pocket), Some("Pocket")).unwrap();
+        let mouth = serde_json::json!({"type": "chamfer", "edges": [[5, 0, 6]], "distance": "1"});
+        let mouth = doc.add_feature(json(mouth), Some("Mouth")).unwrap();
+        let ring = serde_json::json!({
+            "type": "pattern", "features": [pocket, mouth],
+            "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "8", "angle": "360 deg"},
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(ring), Some("Pockets")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        super::CHAMFER_FIT_SEARCHES.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let b = &m.state().bodies[0];
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (b.body.face_count(), kernel::measure(&b.body).unwrap().volume, tried, super::CHAMFER_FIT_SEARCHES.with(Cell::get))
+    };
+    let (faces_one, volume_one, tried_one, _) = made(false);
+    let (faces, volume, tried, searches) = made(true);
+    assert_eq!(tried_one, (0, 0), "an older pattern goes one by one from the start");
+    assert_eq!(tried, (0, 1), "the copies were tried together, which failed, then made one by one");
+    assert_eq!(searches, 0, "the failed try looks for no size that fits");
+    assert_eq!(faces, faces_one);
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "{volume} mm³ together, {volume_one} mm³ one by one");
 }
 
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes

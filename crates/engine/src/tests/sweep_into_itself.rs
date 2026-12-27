@@ -64,6 +64,30 @@ fn a_sweep_into_itself_saved_by_0_67_1_is_kept_and_its_refusal_said_when_opened(
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], json!(0), "the rebuild makes no tube");
 }
 
+/// #32362: `sweep-touching-round-centre-0.69.0.sc`, saved with its model by the unmodified 0.69.0
+/// CLI (`run --in groove.sc --allow-errors --save`): a 100 x 100 x 20 block with one upright edge
+/// rounded 2, and a 2 x 2 square swept as a cut along the top edges round it, reaching exactly to
+/// the round's axis. 0.69.0 refused that sweep ("a profile curve runs along the path") and saved
+/// the block uncut, `200000 - 20 (4 - π)`. This version makes the cut: less two straight 98 mm
+/// prisms of 2² and a quarter cylinder of radius 2 and height 2, `199136 + 18 π`.
+#[test]
+fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-touching-round-centre-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let old = 200_000.0 - 20.0 * (4.0 - std::f64::consts::PI);
+    let want = 199_136.0 + 18.0 * std::f64::consts::PI;
+    assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
+    assert!((volume(&mut opened) - old).abs() < 1e-5, "the uncut block");
+    assert!(error_of(&opened, "Groove").is_some_and(|e| e.contains("a profile curve runs along the path")), "{:?}", error_of(&opened, "Groove"));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base") && said.contains("came out differently"), "{said}");
+    assert_eq!(error_of(&opened, "Groove"), None, "the rebuilt sweep succeeds");
+    assert!((volume(&mut opened) - old).abs() < 1e-5, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "Undo shows the rebuilt cut");
+}
+
 /// `sweep-self-crossing-profile-0.69.0.sc` was saved by the released SolidCraft 0.69.0: a cubic
 /// with control points (0,0), (12,12), (-4,12), (8,0), closed by the line y = 0 and swept 30 along
 /// a straight path. The wall takes the whole cubic, which crosses itself at t = (1 ± √(3/7)) / 2,
