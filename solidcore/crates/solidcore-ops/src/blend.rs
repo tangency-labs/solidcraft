@@ -2219,11 +2219,18 @@ fn pass_on(
         ToleranceTry::First(ShortPiece::LeftOut) => {
             return Ok(Err(Refused::Error(LEFT_OUT)));
         }
-        ToleranceTry::First(_)
-            if told_apart(k, b, p.edges, &p.section.sizes(p.edges))?.is_some() =>
-        {
+        ToleranceTry::First(_) => {
+            // a part that can't be measured so is left to the pass, which says what it makes of it
+            let met = told_apart(k, b, p.edges, &p.section.sizes(p.edges))
+                .and_then(|piece| piece.map(|_| loosest_vertex(k, b)).transpose());
+            let before = match met {
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(Some(before)) => before,
+                Ok(None) | Err(_) => {
+                    return pass_at_its_tolerance(k, b, p, stopped, turned, names);
+                }
+            };
             note_short_piece(ShortPiece::Met);
-            let before = loosest_vertex(k, b)?;
             let made = pass_at_its_tolerance(k, b, p, stopped, turned, names)?;
             if made.is_ok() && loosest_vertex(k, b)? > before.max(no_piece(k, b)) {
                 note_short_piece(ShortPiece::LeftOut);

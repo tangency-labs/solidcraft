@@ -92,12 +92,16 @@ enum Size {
 }
 
 impl Blended {
-    /// Edge `e` blended by `size`; `None` for an edge that is not between two faces.
+    /// Edge `e` blended by `size`; `None` for an edge that is not between two faces, or
+    /// that no blend is made on (two faces that meet smoothly).
     fn of(k: &Kernel, b: &mut Brep, e: EdgeId, size: BlendSize) -> Result<Option<Self>> {
         let faces = edge::faces(b, e, None)?;
         let &[f, g] = faces.as_slice() else {
             return Ok(None);
         };
+        if edge::blend_edgeuse(k, b, e)?.is_none() {
+            return Ok(None);
+        }
         let wedge = wedge_at_middle(k, b, e)?;
         let size = match size {
             BlendSize::Ball(r) => Size::Ball(r),
