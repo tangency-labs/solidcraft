@@ -3075,6 +3075,27 @@ fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     }
 }
 
+#[test]
+fn spun_profile_saved_by_0_74_0_rebuilds_to_the_exact_half_circle() {
+    use solidcraft_sketch::Shape;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spun-offset-sphere-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let id = s.doc.find_feature("Ball profile").unwrap().id;
+    let st = s.model.state();
+    let sk = &st.sketch(id).unwrap().sketch;
+    let [link] = sk.links.as_slice() else { panic!("one profile link") };
+    assert!(!link.lost, "the saved link resolves when the sketch rebuilds");
+    let curves = sk.link_curves(&link.id);
+    let [curve] = curves.as_slice() else { panic!("one linked curve") };
+    let Some(arc @ Shape::Round { r, sweep, .. }) = sk.shape(*curve) else { panic!("an arc") };
+    assert!((r - 10.).abs() < 1e-6, "radius: {r}");
+    assert!((sweep - std::f64::consts::PI).abs() < 1e-6, "half circle: {sweep}");
+    let equator = arc.point(sweep / 2.);
+    assert!((equator.x.abs() - 30.).abs() < 1e-6 && equator.y.abs() < 1e-6, "equator: {equator:?}");
+}
+
 /// #9009: picked faces intersect as the viewport picks them, the whole surface patch, not just the
 /// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
 #[test]
