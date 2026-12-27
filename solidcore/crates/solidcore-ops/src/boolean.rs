@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use solidcore::boolean::apart::{union_if_apart, Apart};
+use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
@@ -29,6 +29,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
@@ -389,20 +390,37 @@ fn has_ball_or_ring(b: &Brep) -> KernelResult<bool> {
     Ok(false)
 }
 
-/// Whether `a` and `b` have as many faces on each kind of surface as the other.
-fn on_the_same_kinds(a: &Brep, b: &Brep) -> KernelResult<bool> {
-    let mut kinds = [Vec::new(), Vec::new()];
-    for (body, kinds) in [a, b].into_iter().zip(&mut kinds) {
-        for &f in body.face_list() {
-            let surface = body.face(f)?.surface.as_ref();
-            kinds.push(surface.map(|s| std::mem::discriminant(s.kind())));
-        }
+/// Whether `b` may be `other`, such as an operand given back whole: as many faces on each kind of
+/// surface, and the same volume, or one that can't be told. The kinds alone don't say it: a hollow ring cut down to a
+/// sliver has a face on a ring and one on a ball too, as it had before.
+fn may_be(k: &Kernel, b: &Brep, other: &Brep) -> KernelResult<bool> {
+    let kinds = |body: &Brep| -> KernelResult<Vec<_>> {
+        let of = |f: &_| {
+            let surface = body.face(*f)?.surface.as_ref();
+            Ok(surface.map(|s| std::mem::discriminant(s.kind())))
+        };
+        body.face_list().iter().map(of).collect()
+    };
+    let (mine, theirs) = (kinds(b)?, kinds(other)?);
+    let count = |of: &[_], kind| of.iter().filter(|k| *k == kind).count();
+    if mine.len() != theirs.len()
+        || mine
+            .iter()
+            .any(|kind| count(&mine, kind) != count(&theirs, kind))
+    {
+        return Ok(false);
     }
-    let [a, b] = &kinds;
-    Ok(a.len() == b.len()
-        && a.iter().all(|kind| {
-            a.iter().filter(|k| *k == kind).count() == b.iter().filter(|k| *k == kind).count()
-        }))
+    let volume = |body: &Brep| -> KernelResult<Option<f64>> {
+        let mut copy = body.clone_standing_for_self_keeping_definitions()?;
+        match brep_volume_default(k, &mut copy, 1e-8) {
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            volume => Ok(volume.ok().map(f64::abs)),
+        }
+    };
+    Ok(match (volume(b)?, volume(other)?) {
+        (Some(mine), Some(theirs)) => same_volume(mine, theirs),
+        _ => true,
+    })
 }
 
 /// The boolean of two operands whose tolerances are matched.
@@ -455,13 +473,13 @@ fn one_try(
 /// into as they were traced (#39711). The loop they make may be open, which can lose the crossing
 /// without an error, so `first` is in doubt where it
 /// - was refused, or is a body that is not valid ([`validity_failure`]);
-/// - is empty, or has its faces on the same kinds of surface as an operand it could be, given back
-///   whole.
+/// - is empty, or may be an operand given back whole ([`may_be`]).
 ///
 /// Then the `operands` are taken again with those pieces joined, and that body is the result where it
-/// is valid. Where that fails, a `first` that may be a whole operand is refused, as one whose
+/// is valid, but for one that is what a valid `first` was already. Where that fails, a `first` that may be a whole operand is refused, as one whose
 /// intersection could not be imprinted: a join tries other ways round after most other errors, and
-/// would give that operand back. Every other `first` stands.
+/// would give that operand back. Every other `first` stands, and a refusal never becomes a whole
+/// operand.
 fn with_pieces_joined(
     k: &mut Kernel,
     first: KernelResult<Done>,
@@ -477,26 +495,38 @@ fn with_pieces_joined(
             checked => Ok(matches!(checked, Ok(None))),
         }
     };
-    let may_be_whole = match &first {
+    let is_whole = |k: &Kernel, b: &Brep| -> KernelResult<bool> {
+        // (a difference is never the second operand)
+        Ok(may_be(k, b, &ca)? || op != BooleanOp::Subtract && may_be(k, b, &cb)?)
+    };
+    let whole = match &first {
         Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => return first,
         Err(_) | Ok(Done::Refused(_)) => false,
         Ok(Done::Empty) => true,
         Ok(Done::Body(b, _)) => {
-            // (a difference is never the second operand)
-            let whole = on_the_same_kinds(b, &ca)?
-                || op != BooleanOp::Subtract && on_the_same_kinds(b, &cb)?;
+            let whole = is_whole(k, b)?;
             if !whole && is_valid(k, b)? {
                 return first;
             }
             whole
         }
     };
-    let (second, _) = k.with_side_pieces(true, |k| one_try(k, ca, cb, op, expect, contract));
+    let again_a = ca.clone_standing_for_self_keeping_definitions()?;
+    let again_b = cb.clone_standing_for_self_keeping_definitions()?;
+    let (second, _) =
+        k.with_side_pieces(true, |k| one_try(k, again_a, again_b, op, expect, contract));
+    if let (Ok(Done::Body(b, _)), Ok(Done::Body(again, _))) = (&first, &second) {
+        if may_be(k, again, b)? && is_valid(k, b)? {
+            return first;
+        }
+    }
     match second {
         Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => second,
-        Ok(Done::Body(b, outward)) if is_valid(k, &b)? => Ok(Done::Body(b, outward)),
+        Ok(Done::Body(b, outward)) if is_valid(k, &b)? && (whole || !is_whole(k, &b)?) => {
+            Ok(Done::Body(b, outward))
+        }
         Ok(Done::Empty) if matches!(first, Ok(Done::Empty)) => first,
-        _ if may_be_whole => Err(SolidError::boolean(
+        _ if whole => Err(SolidError::boolean(
             "boolean::api_brep::boolean",
             BooleanFailure::IntersectionNotImprinted,
         )),

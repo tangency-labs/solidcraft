@@ -383,15 +383,17 @@ other surface, so both arcs end at the same points (`adv_surface_intersector/sid
 A trace that starts where a boundary crosses the other surface can be such an arc too. At its far tip it
 runs on through the band the surfaces lie within the tolerance in, and two of them ended 0.001 mm apart
 (#39711). A boolean leaves them so at first, and what it gives then is its result where that keeps the
-crossing: a valid body that is neither empty nor an operand given back whole. Else it runs again with the
-pieces joined (`Kernel::with_side_pieces`, `with_pieces_joined`). There the arc takes its place where it
+crossing: a valid body that is neither empty nor an operand given back whole (as many faces of each kind,
+and the same volume). Else it runs again with the pieces joined (`Kernel::with_side_pieces`,
+`with_pieces_joined`); every other caller leaves them as they are. There the arc takes its place where it
 is proved and has the same ends. An arc too low to be proved, cut off the tip of a loop that is clear
 elsewhere, keeps its trace, with its ends moved to the tips (`side_arcs::end_at_the_tips`). Where its
 last span would then cross the seam by more than the tolerance, which the crossing never does, the
-intersection is refused. An end that is an exact root on a boundary stays: the next curve ends in it too.
+crossing is lost. An end that is an exact root on a boundary stays: the next curve ends in it too.
 Where a trace from inside proves a crossing and no curve follows it, as round a tip that turns in under
-twenty tolerances, the intersection is refused too: a body cut without that curve is wrong and nothing
-would say so. Two losses are still silent: a sliver under twenty tolerances high proves nothing, and a
+twenty tolerances, it is lost too. Two faces that both hold a point of a lost crossing are refused: a
+body cut without that curve is wrong and nothing would say so. One that runs where either face is cut away
+refuses nothing. Two losses are still silent: a sliver under twenty tolerances high proves nothing, and a
 trace from a boundary that runs on past such a tip keeps its end there, which leaves the loop open.
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:

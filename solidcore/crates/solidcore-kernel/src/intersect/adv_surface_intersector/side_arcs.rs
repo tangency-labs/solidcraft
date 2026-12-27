@@ -81,6 +81,9 @@ struct Side<'a, 's> {
     point: (f64, f64),
     /// The other surface's parameters under the point last asked for.
     foot: Cell<Point2>,
+    /// Whether the arc is followed for a boolean's second try ([`Kernel::with_side_pieces`]): up to
+    /// a seam of the other surface, and from a tip to an end that is none, too.
+    joined: bool,
 }
 
 /// A point of the arc: its parameter along the side, and the point on both surfaces.
@@ -112,7 +115,11 @@ fn exact(s: &Surface) -> bool {
 /// # Errors
 ///
 /// Those of the evaluations and of the drops onto the other surface.
-fn prove<'a, 's>(k: &Kernel, si: &'a SurfaceIntersector<'s>) -> Result<Option<Side<'a, 's>>> {
+fn prove<'a, 's>(
+    k: &Kernel,
+    si: &'a SurfaceIntersector<'s>,
+    joined: bool,
+) -> Result<Option<Side<'a, 's>>> {
     if si.doing_self_intersection
         || !exact(si.surface(SrfIndex::First))
         || !exact(si.surface(SrfIndex::Second))
@@ -130,7 +137,7 @@ fn prove<'a, 's>(k: &Kernel, si: &'a SurfaceIntersector<'s>) -> Result<Option<Si
             point.uv_pos(SrfIndex::First),
             point.uv_pos(SrfIndex::Second),
         ];
-        if let Some((side, depth)) = deepest(k, si, uvs)? {
+        if let Some((side, depth)) = deepest(k, si, uvs, joined)? {
             if found.as_ref().is_none_or(|(_, most)| depth > *most) {
                 found = Some((side, depth));
             }
@@ -145,6 +152,7 @@ fn deepest<'a, 's>(
     k: &Kernel,
     si: &'a SurfaceIntersector<'s>,
     uvs: [Point2; 2],
+    joined: bool,
 ) -> Result<Option<(Side<'a, 's>, f64)>> {
     let clear = CLEAR_TOLERANCES * si.this_approx_tol_3d;
     let (mut most, mut found) = (clear, None);
@@ -167,6 +175,7 @@ fn deepest<'a, 's>(
                 value,
                 point: if along_u { (uv.x, uv.y) } else { (uv.y, uv.x) },
                 foot: Cell::new(foot),
+                joined,
             };
             if let Some(depth) = side.crossing_depth(k, clear)? {
                 if depth > most {
@@ -224,7 +233,7 @@ impl Side<'_, '_> {
             return Ok(None);
         }
         let foot = Point2::new(u, v);
-        if self.is_across_a_seam(foot) {
+        if self.joined && self.is_across_a_seam(foot) {
             return Ok(None);
         }
         let normal = surface_evaluate_normal(k, surface, foot)?;
@@ -303,7 +312,7 @@ impl Side<'_, '_> {
             self.height(k, w, a)
         };
         let narrow = 1e-15 * self.value.abs().max(1.0);
-        first_root(height, sign, reach, growth, narrow)
+        first_root(height, sign, reach, growth, narrow, self.joined)
     }
 
     /// The arc's end along the side from the point found towards `limit`: a tip, where the side
@@ -324,7 +333,7 @@ impl Side<'_, '_> {
         }
         // (where the first point past the end is off the other surface's domain too, as beside its
         // seam, the tip can still lie before the domain's side)
-        if let Some(mut bad) = bad {
+        if let (Some(mut bad), true) = (bad, tip || self.joined) {
             loop {
                 let mid = 0.5 * (good + bad);
                 if mid == good || mid == bad {
@@ -332,7 +341,12 @@ impl Side<'_, '_> {
                 }
                 match self.height(k, mid, self.value)? {
                     Some(h) if h * sign > 0.0 => good = mid,
-                    h => (bad, tip) = (mid, h.is_some()),
+                    h => {
+                        (bad, tip) = (mid, h.is_some());
+                        if !tip && !self.joined {
+                            break;
+                        }
+                    }
                 }
             }
             if tip {
@@ -449,15 +463,19 @@ impl Side<'_, '_> {
         let (w0, tip0) = self.end(k, lo, sign, near)?;
         let (w1, tip1) = self.end(k, hi, sign, near)?;
         let run = w1 - w0;
-        // a smooth parameter at each tip, over 0..1: the angle on a half circle between two tips, on a
-        // quarter of one about the end that is none, and a line between two such ends
+        // a smooth parameter at each tip, over 0..1. Where the arc is `round` it is the angle on a half
+        // circle between two tips, and on a quarter of one about the end that is none
         let (centre, half, from, turn) = match (tip0, tip1) {
             (true, true) => (0.5 * (w0 + w1), 0.5 * run, 0.0, PI),
             (true, false) => (w1, run, 0.0, 0.5 * PI),
             (false, true) => (w0, run, 0.5 * PI, 0.5 * PI),
             (false, false) => (w0, run, 0.0, 0.0),
         };
-        let round = tip0 || tip1;
+        let round = if self.joined {
+            tip0 || tip1
+        } else {
+            tip0 && tip1
+        };
         let w_of = |t: f64| {
             if t <= 0.0 {
                 w0
@@ -465,6 +483,10 @@ impl Side<'_, '_> {
                 w1
             } else if round {
                 centre - half * det::cos(from + turn * t)
+            } else if tip0 {
+                w0 + run * (t * t)
+            } else if tip1 {
+                w0 + run * (1.0 - (1.0 - t) * (1.0 - t))
             } else {
                 w0 + run * t
             }
@@ -664,9 +686,22 @@ impl Side<'_, '_> {
         Ok((w, side.distance(p.crv_pos())))
     }
 
-    /// The place half way along `arc`, or where the crossing was found if there is none. (Not the
-    /// arc's widest: that can be its end, where a second side cuts it, and the next arc starts there.)
-    fn middle(&self, k: &Kernel, arc: &[TsectPnt]) -> Result<Place> {
+    /// The place `arc` is known by: half way along it, or where the crossing was found if there is
+    /// none. (Not the arc's widest, which the first try takes: that can be its end, where a second
+    /// side cuts it, and the next arc starts there.)
+    fn place_of(&self, k: &Kernel, arc: &[TsectPnt]) -> Result<Place> {
+        if !self.joined {
+            let mut widest: Option<Place> = None;
+            for p in arc {
+                let (_, across) = self.across_at(k, p)?;
+                if widest.is_none_or(|Place(_, most)| across > most) {
+                    widest = Some(Place(p.crv_pos(), across));
+                }
+            }
+            if let Some(widest) = widest {
+                return Ok(widest);
+            }
+        }
         let half = 0.5 * arc.last().map_or(0.0, |p| p.curve_parameter);
         if let Some(p) = arc.iter().find(|p| p.curve_parameter >= half) {
             return Ok(Place(p.crv_pos(), self.across_at(k, p)?.1));
@@ -725,7 +760,9 @@ pub(super) enum Found {
     Lost(Place),
 }
 
-/// What the curve just traced shows, beside the `curves` found already.
+/// What the curve just traced shows, beside the `curves` found already, followed as the kernel's
+/// mode has it ([`Kernel::with_side_pieces`]). Where the other mode would show another thing, that is
+/// noted.
 ///
 /// # Errors
 ///
@@ -736,8 +773,35 @@ pub(super) fn find(
     curves: &[Curve],
     caches: &mut DropPointCaches,
 ) -> Result<Found> {
+    let pieces = &k.caches.side_pieces;
+    let found = find_as(k, si, curves, caches, pieces.are_joined())?;
+    if pieces.wanted() && !pieces.are_joined() {
+        let joined = find_as(k, si, curves, &mut DropPointCaches::default(), true)?;
+        pieces.join(match (&found, &joined) {
+            (Found::Arc(a, _), Found::Arc(b, _)) => {
+                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.crv_pos() != b.crv_pos())
+            }
+            (Found::Nothing | Found::Lost(_), Found::Nothing) => false,
+            _ => true,
+        });
+    }
+    Ok(found)
+}
+
+/// [`find`], followed `joined` or not.
+///
+/// # Errors
+///
+/// A cancellation; every other failure proves nothing.
+fn find_as(
+    k: &Kernel,
+    si: &SurfaceIntersector<'_>,
+    curves: &[Curve],
+    caches: &mut DropPointCaches,
+    joined: bool,
+) -> Result<Found> {
     let mut look = || -> Result<Found> {
-        let Some(side) = prove(k, si)? else {
+        let Some(side) = prove(k, si, joined)? else {
             return Ok(Found::Nothing);
         };
         if si.is_point_on_curve_cached(k, side.found_at(k)?, curves, None, caches)? {
@@ -745,10 +809,10 @@ pub(super) fn find(
         }
         let arc = match side.arc(k) {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) | Ok(None) => return Ok(Found::Lost(side.middle(k, &[])?)),
+            Err(_) | Ok(None) => return Ok(Found::Lost(side.place_of(k, &[])?)),
             Ok(Some(arc)) => arc,
         };
-        let place = side.middle(k, &arc)?;
+        let place = side.place_of(k, &arc)?;
         Ok(if place.is_on(k, curves, caches)? {
             Found::Nothing
         } else {
@@ -764,13 +828,14 @@ pub(super) fn find(
 /// The root of `height` from `0` outward, between `0`, where it has to have the sign `sign`, and a
 /// point where it does not. `reach` is about where the root lies, and `growth` how much farther each
 /// try for the point beyond goes; a bracket as `narrow` as that is the root. `None` where no point beyond
-/// is found, or none that `height` has a value at.
+/// is found, or, unless the tries go back `from_edges`, at the first where `height` has no value.
 fn first_root(
     height: impl Fn(f64) -> Result<Option<f64>>,
     sign: f64,
     mut reach: f64,
     growth: f64,
     narrow: f64,
+    from_edges: bool,
 ) -> Result<Option<f64>> {
     let (mut inside, mut h_in) = match height(0.0)? {
         Some(h) if h * sign > 0.0 => (0.0, h),
@@ -787,6 +852,7 @@ fn first_root(
                 outside = Some((reach, h));
                 break;
             }
+            None if !from_edges => return Ok(None),
             // the try went past the edge of the other surface's domain: the root can lie before it
             None => {
                 edge = Some(reach);
@@ -872,26 +938,39 @@ fn is_shared(si: &SurfaceIntersector<'_>, end: &TsectPnt, shared: &[Point3]) -> 
 
 /// [`end_at_the_tips`] where the pieces a side cuts a crossing into are joined
 /// ([`Kernel::with_side_pieces`]). Else the trace stays as it is, and where it would not it is noted.
+/// A failure but a cancellation leaves it as it is too.
 ///
 /// # Errors
 ///
-/// Those of [`end_at_the_tips`].
+/// A cancellation, and a trace that names a point that is none.
 pub(crate) fn join_at_the_tips(
     k: &Kernel,
     si: &mut SurfaceIntersector<'_>,
     shared: &[Point3],
-) -> Result<bool> {
+) -> Result<()> {
     let pieces = &k.caches.side_pieces;
     if !pieces.wanted() {
-        return Ok(true);
+        return Ok(());
     }
     let traced = si.curve_points().to_vec();
-    let ended = end_at_the_tips(k, si, shared);
-    if pieces.join(ended == Ok(false) || si.curve_points() != traced) {
-        return ended;
+    let kept = match end_at_the_tips(k, si, shared) {
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(kept) => kept,
+        Err(_) => true,
+    };
+    if !pieces.join(!kept || si.curve_points() != traced) {
+        si.curve_points = traced;
+    } else if !kept {
+        pieces.lose(samples(si)?);
     }
-    si.curve_points = traced;
-    ended.map(|_| true)
+    Ok(())
+}
+
+/// Points along the curve just traced, by which a face tells whether it runs in it.
+pub(super) fn samples(si: &SurfaceIntersector<'_>) -> Result<Vec<Point3>> {
+    let pnts = si.curve_points();
+    let ids = (1..8).filter_map(|eighths| pnts.get(pnts.len() * eighths / 8));
+    ids.map(|id| Ok(si.point(*id)?.crv_pos())).collect()
 }
 
 /// Puts the arc over a domain side in the place of the curve just traced from a boundary, where it
@@ -942,7 +1021,9 @@ fn end_at_the_tips(k: &Kernel, si: &mut SurfaceIntersector<'_>, shared: &[Point3
 }
 
 /// The domain sides that the trace `ids` runs beside and comes back to at its first point, or its
-/// `last`: each as a [`Side`] at the trace's points a quarter, half and three quarters along.
+/// `last`: each as a [`Side`] at the trace's points a quarter, half and three quarters along. It comes
+/// back where its end lies as near the side, against such a point, as one tolerance is to the
+/// [`CLEAR_TOLERANCES`] that a crossing worth joining leaves the side by.
 fn sides_at_end<'a, 's>(
     si: &'a SurfaceIntersector<'s>,
     ids: &[TsectId],
@@ -975,7 +1056,9 @@ fn sides_at_end<'a, 's>(
                 };
                 let p = si.point(id)?;
                 let at = split(p.uv_pos(on));
-                if at.1 != value && (end_off - value).abs() <= 0.05 * (at.1 - value).abs() {
+                if at.1 != value
+                    && CLEAR_TOLERANCES * (end_off - value).abs() <= (at.1 - value).abs()
+                {
                     found.push(Side {
                         si,
                         on,
@@ -983,6 +1066,7 @@ fn sides_at_end<'a, 's>(
                         value,
                         point: at,
                         foot: Cell::new(p.uv_pos(other(on))),
+                        joined: true,
                     });
                 }
             }
@@ -991,8 +1075,11 @@ fn sides_at_end<'a, 's>(
     Ok(found)
 }
 
-/// How far from a tip a trace may end that keeps within the tolerance of both surfaces: they part
-/// by their angle there along the side. Never more than a small part of the trace's `length`.
+/// How far from a tip a trace may end that keeps within the tolerance of both surfaces. Two surfaces
+/// that meet at a small angle `a` both have such points up to `2 tol / a` from where they cross (the
+/// corner of the two bands, `tol / sin(a / 2)`), and twice that where the angle at the trace's end is
+/// half the tip's. Never more than a quarter of the trace's `length`: the points by which
+/// [`sides_at_end`] reads it, a quarter of it in from its ends, are not to be cut off.
 fn reach_at_tip(si: &SurfaceIntersector<'_>, tip: &TsectPnt, length: f64) -> f64 {
     min2(
         4.0 * si.this_approx_tol_3d / tip.tangent_plane_angle_rad.max(EFF_ZERO),
@@ -1210,7 +1297,7 @@ mod tests {
         for (reach, growth) in [(1.0, 2.0), (0.5, 2.0), (3.0, 2.0), (-1.0, 2.0), (0.7, 1.2)] {
             let root = if reach < 0.0 { -1.0 } else { 1.0 };
             let height = |x: f64| Ok(Some(0.01 * (1.0 - x * root)));
-            let found = first_root(height, 1.0, reach, growth, 1e-15)
+            let found = first_root(height, 1.0, reach, growth, 1e-15, true)
                 .unwrap()
                 .unwrap();
             assert!(
@@ -1225,12 +1312,15 @@ mod tests {
     fn a_root_beside_the_edge_of_the_domain_is_found() {
         for (reach, growth) in [(1.4, 2.0), (0.7, 2.0), (90.0, 2.0), (0.9, 1.2)] {
             let height = |x: f64| Ok((x < 1.001).then_some(1.0 - x));
-            let found = first_root(height, 1.0, reach, growth, 1e-15)
+            let found = first_root(height, 1.0, reach, growth, 1e-15, true)
                 .unwrap()
                 .unwrap();
             assert!((found - 1.0).abs() < 1e-14, "{found} from {reach}");
         }
         let short = |x: f64| Ok((x < 0.9).then_some(1.0 - x));
-        assert!(first_root(short, 1.0, 0.5, 2.0, 1e-15).unwrap().is_none());
+        for from_edges in [false, true] {
+            let found = first_root(short, 1.0, 0.5, 2.0, 1e-15, from_edges);
+            assert!(found.unwrap().is_none());
+        }
     }
 }

@@ -1,1 +1,0 @@
-blend: a crossing of two nearly touching surfaces beside a seam is followed round its tips in more places, and refused where it is proved and cannot be followed (#39711)

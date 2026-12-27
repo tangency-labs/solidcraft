@@ -151,8 +151,6 @@ const OP_SING: &str =
 const OP_SET_CACHES: &str =
     "intersect::adv_surface_intersector::AdvSurfaceIntersector::set_surface_caches";
 const OP_LOCAL: &str = "intersect::adv_surface_intersector::AdvSurfaceIntersector::local_solve";
-const OP_INTERIOR: &str =
-    "intersect::adv_surface_intersector::AdvSurfaceIntersector::find_interior_curves";
 const OP_SOLVE: &str = "intersect::adv_surface_intersector::AdvSurfaceIntersector::solve_branch";
 const OP_GAUSS: &str =
     "intersect::adv_surface_intersector::AdvSurfaceIntersector::branch_is_gauss_separate";
@@ -709,8 +707,9 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         // then rejected (and those start points), with their drop caches; later
         // low-angle start points on them are not traced again.
         let mut rejected_curves: Vec<Curve> = Vec::new();
-        // where a crossing is proved to run, but could not be followed
-        let mut lost: Vec<side_arcs::Place> = Vec::new();
+        // (a boolean's second try) where a crossing is proved to run, but could not be followed: the
+        // place it is known by, and points along its trace
+        let mut lost: Vec<(side_arcs::Place, Vec<Point3>)> = Vec::new();
         let mut rejected_caches = DropPointCaches::default();
         // The smallest normal angle worth tracing from: on a transversal loop of radius
         // r between surfaces of relative curvature radius R the normals differ by about
@@ -848,10 +847,14 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             } else {
                 match side_arcs::find(k, &self.base, &out.curves_3d, &mut drop_caches)? {
                     side_arcs::Found::Nothing => {}
-                    side_arcs::Found::Lost(place) => lost.push(place),
+                    // (dropped, as a trace that is not proved)
+                    side_arcs::Found::Lost(_) if !k.caches.side_pieces.are_joined() => {}
+                    side_arcs::Found::Lost(place) => {
+                        lost.push((place, side_arcs::samples(&self.base)?));
+                    }
                     side_arcs::Found::Arc(arc, place) => {
                         side_arcs::take_as_trace(&mut self.base, arc);
-                        proved_crossing = Some(place);
+                        proved_crossing = Some((place, side_arcs::samples(&self.base)?));
                     }
                 }
                 proved_crossing.is_some()
@@ -870,13 +873,13 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
 
             // the surfaces change sides across a proved crossing, whatever the angle at its
             // first point says
-            if let Some(place) = proved_crossing {
+            if let Some(crossing) = proved_crossing {
                 if keep_curve && out.curves_3d.len() > num_curves {
                     if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
                         *t = TsectCurveType::NearTangent;
                     }
-                } else {
-                    lost.push(place);
+                } else if k.caches.side_pieces.join(true) {
+                    lost.push(crossing);
                 }
             }
 
@@ -919,13 +922,9 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             }
         }
 
-        // a body cut without a curve the surfaces are known to cross in is wrong
-        for place in lost {
+        for (place, trace) in lost {
             if !place.is_on(k, &out.curves_3d, &mut drop_caches)? {
-                return Err(SolidError::intersect(
-                    OP_INTERIOR,
-                    IntersectFailure::Inconsistent("a crossing beside a seam cannot be followed"),
-                ));
+                k.caches.side_pieces.lose(trace);
             }
         }
 

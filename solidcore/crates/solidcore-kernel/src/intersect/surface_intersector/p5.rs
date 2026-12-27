@@ -1069,19 +1069,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 // boundary cluster
                 self.base.remove_end_tangent_clusters(k)?;
 
-                match side_arcs::join_at_the_tips(k, &mut self.base, &shared_ends) {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Ok(false) => {
-                        return Err(SolidError::intersect(
-                            OP_DI,
-                            IntersectFailure::Inconsistent(
-                                "a crossing beside a seam cannot be followed",
-                            ),
-                        ));
-                    }
-                    // no better ends: the trace stays as it is
-                    Ok(true) | Err(_) => {}
-                }
+                side_arcs::join_at_the_tips(k, &mut self.base, &shared_ends)?;
                 // create the curves from the points in m_vCurvePoints
                 self.base.flush_curve(k, &mut out)?;
                 self.base.drop_found_knot_line_starts(k, &out.curves_3d)?;

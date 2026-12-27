@@ -299,6 +299,27 @@ pub(crate) fn point_3d_classify(
     Ok(pc.point_class())
 }
 
+/// Whether `point` lies on both `faces`, the second of `other_brep` where that is not the first's,
+/// each within its tolerance.
+fn lies_on_both(
+    k: &Kernel,
+    this_brep: &mut Brep,
+    other_brep: Option<&mut Brep>,
+    faces: [FaceId; 2],
+    point: Point3,
+    tols: [f64; 2],
+) -> Result<bool> {
+    let ([f, other], [this_tol, other_tol]) = (faces, tols);
+    let this = point_3d_classify(k, this_brep, f, point, this_tol)?;
+    let that = point_3d_classify(k, other_brep.unwrap_or(this_brep), other, point, other_tol)?;
+    Ok([this, that].iter().all(|class| {
+        matches!(
+            class,
+            PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+        )
+    }))
+}
+
 // ---- small accessors ----------------------------------------------------------------------
 
 /// Not upstream: how far across itself the intersection curve `curve` of the two faces'
@@ -3820,6 +3841,7 @@ pub fn face_intersect_breps_cached(
         let this_handle = SideObject(0, CacheObject::Surface(f));
         let other_handle = SideObject(other_index, CacheObject::Surface(other));
         let mut sided = SidedFaceServices(services);
+        k.caches.side_pieces.take_lost();
         let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
@@ -3907,10 +3929,17 @@ pub fn face_intersect_breps_cached(
             // (a cap that is proved stays one)
             if pieces.wanted() && !proved {
                 let mut kept = centres.clone();
-                keep_pieces_of_longer_loops(k, &curves_3d, &curve_types, &mut kept, zone_tol)?;
-                let mut both = kept.iter().zip(&centres);
-                if pieces.join(both.any(|(a, b)| a.is_some() != b.is_some())) {
-                    centres = kept;
+                match keep_pieces_of_longer_loops(k, &curves_3d, &curve_types, &mut kept, zone_tol)
+                {
+                    Err(e) if pieces.are_joined() || e.is_unported_or_cancelled() => return Err(e),
+                    // (nothing told, and only the second try asks)
+                    Err(_) => {}
+                    Ok(()) => {
+                        let mut both = kept.iter().zip(&centres);
+                        if pieces.join(both.any(|(a, b)| a.is_some() != b.is_some())) {
+                            centres = kept;
+                        }
+                    }
                 }
             }
             let mut caps: Vec<Point3> = Vec::new();
@@ -3997,6 +4026,20 @@ pub fn face_intersect_breps_cached(
             }
         }
         step?;
+        // (not upstream, #39711) a body cut without a curve its faces are known to cross in is
+        // wrong; one that runs where either face is cut away is none of theirs
+        for point in k.caches.side_pieces.take_lost() {
+            let ob = other_brep.as_deref_mut();
+            let tols = [this_zone_tol, other_zone_tol].map(|tol| smos_max(tol, approx_tol_3d));
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
+                return Err(SolidError::intersect(
+                    "FaceIntersect",
+                    crate::error::intersect::IntersectFailure::Inconsistent(
+                        "a crossing beside a seam cannot be followed",
+                    ),
+                ));
+            }
+        }
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types
@@ -4010,16 +4053,9 @@ pub fn face_intersect_breps_cached(
             // status ignored upstream, passed on by the fork
             let point = curve.evaluate_point(k, 0.5)?;
             // `Point3DClassify` on both faces, in place on their own B-reps
-            let pct1 = point_3d_classify(k, this_brep, f, point, this_zone_tol)?;
-            let ob = other_brep.as_deref_mut().unwrap_or(&mut *this_brep);
-            let pct2 = point_3d_classify(k, ob, other, point, other_zone_tol)?;
-            let on = |t: PointClassType| {
-                matches!(
-                    t,
-                    PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
-                )
-            };
-            if on(pct1) && on(pct2) {
+            let tols = [this_zone_tol, other_zone_tol];
+            let ob = other_brep.as_deref_mut();
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
                 points.push(point);
             }
             continue;

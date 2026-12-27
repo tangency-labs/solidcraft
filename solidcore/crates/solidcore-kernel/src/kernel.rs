@@ -339,12 +339,30 @@ pub(crate) struct SidePieces {
     joined: bool,
     /// Whether pieces were left as traced that would be joined; `None` where nobody asks.
     left: Option<Arc<AtomicBool>>,
+    /// Points along the crossings that the surfaces last intersected are proved to have, and that
+    /// could not be followed. Only the faces tell whether one runs in them.
+    lost: RefCell<Vec<crate::math::Point3>>,
 }
 
 impl SidePieces {
     /// Whether anything is to be looked for: they are joined, or somebody asks.
     pub(crate) fn wanted(&self) -> bool {
         self.joined || self.left.is_some()
+    }
+
+    /// Whether they are joined.
+    pub(crate) const fn are_joined(&self) -> bool {
+        self.joined
+    }
+
+    /// Notes points along a crossing that could not be followed.
+    pub(crate) fn lose(&self, points: Vec<crate::math::Point3>) {
+        self.lost.borrow_mut().extend(points);
+    }
+
+    /// The points noted since the last call.
+    pub(crate) fn take_lost(&self) -> Vec<crate::math::Point3> {
+        self.lost.take()
     }
 
     /// Whether pieces that `differ` once joined are joined. Notes them where they are not.
@@ -3825,6 +3843,8 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                // (and so do the pieces a seam cuts a crossing into)
+                side_pieces: k.caches.side_pieces.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -4158,6 +4178,7 @@ impl Kernel {
         let pieces = SidePieces {
             joined,
             left: Some(Arc::clone(&left)),
+            lost: RefCell::default(),
         };
         let held = std::mem::replace(&mut self.caches.side_pieces, pieces);
         let out = f(self);
