@@ -1567,21 +1567,33 @@ fn a_sheet_loft_between_sections_in_one_plane_that_are_not_nested_is_refused() {
 
 /// Nested sections whose pairing folds the sheet are refused too: circles of radius 5, 20 and 40
 /// with one connector from the first to points a third of a turn on. Joined so, the walls leave the
-/// first circle inwards: across it they go 20 cos 120° − 5 = −15. With the connector level all
-/// round, the same circles make the ring, 1575π.
+/// first circle inwards: across it they go 20 cos 120° − 5 = −15, and from the second to the third
+/// outwards, 40 − 20. So the sheet turns over in between, which the kernel's look at a loft of one
+/// wall finds (#33818). Of four walls it says nothing: squares 10, 40 and 80 wide, one connector from
+/// a corner to the opposite corners. The sides of each wall then run through the middle of the first
+/// square and cross there, yet the walls measure 4 · 1575 = 6300, the ring's own area: only their
+/// crossed outlines show the fold. With the connector level all round, the same circles make the
+/// ring, 1575π, and the squares theirs, 6400 − 100.
 #[test]
 fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
     use crate::{LoftPoint, LoftShape, loft_sheet_shaped};
-    let sections: Vec<(Plane, Vec<Seg2>)> = [5.0, 20.0, 40.0].iter().map(|r| (at(5.0), circle(*r).segs)).collect();
-    let ring = |turn: f64| {
-        let at = |fraction: f64| LoftPoint { piece: 0, fraction };
-        let shape = LoftShape { connectors: vec![vec![at(0.0), at(turn), at(turn)]], ..LoftShape::default() };
-        loft_sheet_shaped(&sections, &vec![vec![false]; 3], &[], RailFit::Scale, true, &shape)
-    };
-    let m = measure(&ring(0.0).unwrap()).unwrap();
-    assert!(close(m.area, 1575.0 * PI, 1e-6), "area {}", m.area);
-    let e = ring(1.0 / 3.0).unwrap_err().to_string();
-    assert!(e.contains("would lie over itself"), "{e}");
+    let round = [5.0, 20.0, 40.0].map(circle);
+    let four = [5.0, 20.0, 40.0].map(square);
+    let on = |piece: usize, fraction: f64| LoftPoint { piece, fraction };
+    for (what, loops, turned, area, why) in
+        [("circles", round, on(0, 1.0 / 3.0), 1575.0 * PI, "the loft's walls fold"), ("squares", four, on(2, 0.0), 6300.0, "would lie over itself")]
+    {
+        let sections: Vec<(Plane, Vec<Seg2>)> = loops.iter().map(|l| (at(5.0), l.segs.clone())).collect();
+        let joins: Vec<Vec<bool>> = loops.iter().map(|l| vec![false; l.segs.len()]).collect();
+        let ring = |to: LoftPoint| {
+            let shape = LoftShape { connectors: vec![vec![on(0, 0.0), to, to]], ..LoftShape::default() };
+            loft_sheet_shaped(&sections, &joins, &[], RailFit::Scale, true, &shape)
+        };
+        let m = measure(&ring(on(0, 0.0)).unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap();
+        assert!(close(m.area, area, 1e-6), "{what}: area {}", m.area);
+        let e = ring(turned).unwrap_err();
+        assert!(matches!(&e, KernelError::Invalid(m) if m.contains(why)), "{what}: {e:?}");
+    }
 }
 
 /// The issue's second case (#33031): quads 20 and 40 wide about one centre, their corners

@@ -6,8 +6,6 @@ use std::fmt::Write as _;
 
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
-use solidcore::kernel::Kernel;
-use solidcore::topology::brep::validation::crossing;
 use solidcore::topology::brep::validation::{
     check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
     CheckLevel as KernelCheckLevel,
@@ -214,7 +212,10 @@ impl Body {
     /// # Errors
     /// Those of the session's call on the body.
     pub fn first_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
-        self.crossing_by(order, crossing::first_crossing)
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing,
+        )
     }
 
     /// [`Body::first_crossing`] of every face, a sheet's too
@@ -224,14 +225,22 @@ impl Body {
     /// # Errors
     /// Those of the session's call on the body.
     pub fn first_sheet_crossing(&self, order: &Order) -> Result<Option<Crossing>> {
-        self.crossing_by(order, crossing::first_crossing_of_any_face)
+        self.crossing_by(
+            order,
+            solidcore::topology::brep::validation::crossing::first_crossing_of_any_face,
+        )
     }
 
     /// The crossing `find` finds first, in the indices of the record `order` is of.
     fn crossing_by(
         &self,
         order: &Order,
-        find: fn(&Kernel, &Brep) -> solidcore::Result<Option<crossing::Crossing>>,
+        find: fn(
+            &solidcore::Kernel,
+            &Brep,
+        ) -> solidcore::Result<
+            Option<solidcore::topology::brep::validation::crossing::Crossing>,
+        >,
     ) -> Result<Option<Crossing>> {
         read_body("crossing faces", self, |k, b| {
             let found = find(k, b)?;
@@ -535,7 +544,7 @@ const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {
 /// Nothing here can change the check: a sample that fails to be taken is left to the check,
 /// which takes it as before (and meets the same failure).
 fn take_blend_gaps_side_by_side(
-    k: &mut Kernel,
+    k: &mut solidcore::Kernel,
     b: &Brep,
     level: KernelCheckLevel,
     scope: ValidityScope,
