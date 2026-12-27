@@ -11149,8 +11149,8 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
 /// Delete Face with `rounds_up_to`: every round of `body` of that radius or less.
 fn delete_rounds(s: &mut Session, p: &Value, limit: Expr) -> Result<Value> {
     let cmd = "face.delete";
-    // An empty list is what a window or a saved feature with no picks gives.
-    if p.get("faces").is_some_and(|f| !f.is_null() && f.as_array().is_none_or(|a| !a.is_empty())) {
+    // Even an empty list: the contract refuses it too (`schema::face_edits`).
+    if p.get("faces").is_some() {
         return Err(bad(cmd, "give `faces` or `rounds_up_to`, not both"));
     }
     if bool_(p, "heal") == Some(false) {
@@ -11173,11 +11173,16 @@ fn delete_rounds(s: &mut Session, p: &Value, limit: Expr) -> Result<Value> {
     let body = BodyName(body.definition_name().to_owned());
     let kind = FeatureKind::DeleteFace { faces: Vec::new(), body: Some(body), heal: true, grow: false, rounds_up_to: Some(limit) };
     let mut out = add_feature(s, p, kind)?;
-    let note = out["feature"].as_u64().and_then(|id| s.model.state().rounds_report(id).map(solidcraft_doc::RoundsReport::notice));
-    if let Some(note) = note {
+    if let Some(note) = out["feature"].as_u64().and_then(|id| rounds_note(s, id)) {
         out["note"] = note.into();
     }
     Ok(out)
+}
+
+/// How many rounds Delete Face `feature` took off, for a reply; `None` for one that lists its faces
+/// or is not built, and for any other feature.
+pub(super) fn rounds_note(s: &Session, feature: u64) -> Option<String> {
+    s.model.state().rounds_report(feature).map(solidcraft_doc::RoundsReport::notice)
 }
 
 fn offset_face(s: &mut Session, p: &Value) -> Result<Value> {

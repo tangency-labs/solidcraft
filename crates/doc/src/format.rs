@@ -1624,10 +1624,24 @@ fn check_typed_numbers(d: &Document) -> Result<()> {
     crate::json_budget::check_typed_design_numbers(d)
 }
 
+/// A Delete Face lists faces or takes every round up to a radius, never both. A file has both where
+/// a release that doesn't know `rounds_up_to` was used to pick faces for such a feature: saving puts
+/// back the fields it doesn't know (`newer_file`). The picks are the later edit, so they stay.
+fn drop_replaced_rounds(d: &mut Document) {
+    for feature in &mut d.features {
+        if let crate::FeatureKind::DeleteFace { faces, rounds_up_to, .. } = &mut feature.kind
+            && !faces.is_empty()
+        {
+            *rounds_up_to = None;
+        }
+    }
+}
+
 /// Feature input names and component occurrences, which format 1 files may predate, and new
 /// names for the parameters an upgrade found named after what are now units (`unit_words`).
 fn normalise(d: &mut Document, unit_words: &[String]) -> Result<()> {
     d.normalise_component_color_indices()?;
+    drop_replaced_rounds(d);
     d.name_all_feature_inputs();
     d.place_unplaced_components()?;
     d.rename_unit_word_params(unit_words)

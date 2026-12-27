@@ -2514,6 +2514,7 @@ fn decide_to(
             if pair.points > MAX_POINTS {
                 let first = note(None, 0.0, 0.5 * (r0 + r1));
                 if end == End::Undecided {
+                    counts.points = counts.points.saturating_add(pair.points);
                     return Ok(Some(first));
                 }
                 break;
@@ -2709,6 +2710,7 @@ fn decide_to(
                         counts.not_enclosed += 1;
                         let first = note(bound, margin, mid);
                         if end == End::Undecided {
+                            counts.points = counts.points.saturating_add(pair.points);
                             return Ok(Some(first));
                         }
                     }
@@ -2763,6 +2765,7 @@ fn decide_to(
                     } else {
                         let first = note(bound, margin, mid);
                         if end == End::Undecided {
+                            counts.points = counts.points.saturating_add(pair.points);
                             return Ok(Some(first));
                         }
                     }

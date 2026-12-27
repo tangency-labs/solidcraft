@@ -958,15 +958,64 @@ fn every_round_up_to_a_radius_comes_off_and_is_found_again() {
     run(&mut s, "parameters.change", json!({"name": "side", "expression": "8 mm"}));
     near(&mut s, NO_RIM);
 
-    // An edit that gives no faces keeps the rule and its body.
-    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"name": "Sharp rim"}}));
-    near(&mut s, NO_RIM);
+    // An edit that gives no faces keeps the rule and its body, and says again how many came off.
+    let edit = |params: Value| json!({"feature": id, "command": "face.delete", "params": params});
+    for params in [json!({"name": "Sharp rim"}), json!({"faces": []}), json!({"faces": null})] {
+        let r = run(&mut s, "timeline.redefine", edit(params));
+        assert_eq!(r["note"], json!("Delete Face: took 8 rounds (8 faces) of 3 mm or less off P"), "{r}");
+        near(&mut s, NO_RIM);
+    }
+    // Faces given in no list are refused, not passed over for the rule.
+    for faces in [json!("F42"), json!({"x": 50, "y": 30, "z": 20}), json!(7)] {
+        let e = s.execute("timeline.redefine", &edit(json!({"faces": faces}))).unwrap_err().to_string();
+        assert!(e.contains("`faces` must be a list"), "{e}");
+        near(&mut s, NO_RIM);
+    }
     // The limit can be edited.
-    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"rounds_up_to": 8}}));
+    let r = run(&mut s, "timeline.redefine", edit(json!({"rounds_up_to": 8})));
+    assert_eq!(r["note"], json!("Delete Face: took 12 rounds (12 faces) of 8 mm or less off P"), "{r}");
+    near(&mut s, 120_000.0);
+    // Behind the timeline marker nothing came off: the note only says that it is not built.
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+    let r = run(&mut s, "timeline.redefine", edit(json!({"rounds_up_to": 8})));
+    let note = r["note"].as_str().unwrap_or_default();
+    assert!(note.contains("not built") && !note.contains("took"), "{r}");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
     near(&mut s, 120_000.0);
 
     let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     near(&mut reopened, 120_000.0);
+}
+
+/// `timeline.edit` gives a Delete Face its faces or its radius, and the one given replaces the other,
+/// now and in the saved design. A block with one upright edge rounded 3 and the opposite one 2: every
+/// round up to 2.5 goes, then instead the round of 3, then the rule again. Both at once are refused.
+#[test]
+fn an_edit_replaces_the_radius_with_faces_and_back() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 10]], "radius": 3}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[100, 60, 10]], "radius": 2}));
+    // the middle of the round of 3, and the volume with only a round of `r` left on
+    let upright = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let without = |r: f64| 120_000.0 - (1.0 - pi / 4.0) * r * r * 20.0;
+    let id = run(&mut s, "face.delete", json!({"body": "P", "rounds_up_to": 2.5}))["feature"].as_u64().unwrap();
+    let near = |s: &mut Session, want: f64| {
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for got in [volume(s, "P"), volume(&mut reopened, "P")] {
+            assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+        }
+    };
+    near(&mut s, without(3.0));
+    let faces = json!([[upright, upright, 10]]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": faces}}));
+    near(&mut s, without(2.0));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rounds_up_to": 2.5}}));
+    near(&mut s, without(3.0));
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"faces": faces, "rounds_up_to": 2.5}})).unwrap_err().to_string();
+    assert!(e.contains("not both"), "{e}");
+    near(&mut s, without(3.0));
 }
 
 /// No round up to the limit: the body stays as it is, and the warning says there was none.
@@ -1007,6 +1056,7 @@ fn rounds_up_to_refuses_what_it_cannot_mean() {
     let mut s = block_with_rounds();
     for (p, why) in [
         (json!({"rounds_up_to": 3, "faces": [[50, 30, 20]]}), "not both"),
+        (json!({"rounds_up_to": 3, "faces": []}), "not both"),
         (json!({"rounds_up_to": 3, "heal": false}), "heal"),
         (json!({"rounds_up_to": 0}), "more than 0"),
         (json!({"rounds_up_to": -1}), "more than 0"),
@@ -1127,8 +1177,9 @@ fn a_round_that_turns_one_degree_comes_off() {
 /// `delete-face-listed-rim-0.73.0.sc`, saved by the SolidCraft 0.73.0 release, is
 /// [`block_with_rounds`] with the eight faces of its rim listed in a Delete Face. Such a feature is
 /// still what it was: it rebuilds to the same block with nothing to say, is saved without
-/// `rounds_up_to`, and takes the listed faces only, also when the uprights become 3. Edited to
-/// take every round up to 3 it takes the uprights too.
+/// `rounds_up_to`, and takes the listed faces only, also when the uprights become 3 or the file has
+/// a radius beside them (faces picked in such a release for a feature that had one). Edited to take
+/// every round up to 3 it takes the uprights too.
 #[test]
 fn a_listed_rim_saved_by_0_73_0_is_what_it_was() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-listed-rim-0.73.0.sc");
@@ -1145,6 +1196,11 @@ fn a_listed_rim_saved_by_0_73_0_is_what_it_was() {
     near(&mut s, NO_RIM, "rebuilt");
     let saved = s.doc.to_json();
     assert!(saved.contains("Sharp rim") && !saved.contains("rounds_up_to"), "{saved}");
+    let mut both: Value = serde_json::from_str(&saved).unwrap();
+    let rim = both["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Sharp rim").unwrap();
+    rim["rounds_up_to"] = json!("8 mm");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&both.to_string()).unwrap());
+    near(&mut reopened, NO_RIM, "a radius beside the faces");
     run(&mut s, "parameters.change", json!({"name": "side", "expression": "3 mm"}));
     near(&mut s, (6000.0 - (4.0 - std::f64::consts::PI) * 9.0) * 20.0, "uprights of 3");
     run(&mut s, "timeline.redefine", json!({"feature": "Sharp rim", "command": "face.delete", "params": {"body": "P", "rounds_up_to": 3}}));

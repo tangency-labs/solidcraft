@@ -192,6 +192,35 @@ fn older_edits_keep_identification_on_the_same_output_without_a_finish() {
     }
 }
 
+/// A Delete Face of every round up to a radius, saved by a release that doesn't know the radius,
+/// comes back as it was. Where faces were picked for it there, they are the later edit: they stay,
+/// and the radius the save put back beside them is gone.
+#[test]
+fn faces_picked_in_an_older_release_replace_the_radius_rule() {
+    let rule = json!({"type": "delete_face", "faces": [], "body": "Pad", "rounds_up_to": "3 mm"});
+    let mut d = design();
+    let id = d.add_feature(serde_json::from_value(rule).unwrap(), Some("Sharp")).unwrap();
+    let file = saved(&d);
+    let mut known = file.clone();
+    known["features"][2].as_object_mut().unwrap().remove("rounds_up_to").unwrap();
+    let mut foreign = super::NewerFile::default();
+    foreign.compare(&file, &known, "newer_file_feature", &[]);
+    for picked in [false, true] {
+        let mut old = Document::from_json(&known.to_string()).unwrap();
+        if picked {
+            let picks = json!({"type": "delete_face", "faces": [[10.0, 0.0, 2.5]], "body": "Pad"});
+            old.feature_mut(id).unwrap().kind = serde_json::from_value(picks).unwrap();
+        }
+        let mut edited = saved(&old);
+        assert!(foreign.restore_into(&mut edited).is_empty());
+        assert_eq!(edited["features"][2]["rounds_up_to"], "3 mm", "put back beside the picks too");
+        let reopened = Document::from_json(&edited.to_string()).unwrap();
+        let FeatureKind::DeleteFace { faces, rounds_up_to, .. } = &reopened.feature(id).unwrap().kind else { panic!("no Delete Face") };
+        assert_eq!((faces.len(), rounds_up_to.is_some()), if picked { (1, false) } else { (0, true) });
+        assert_eq!(saved(&reopened)["features"][2].get("rounds_up_to").is_some(), !picked);
+    }
+}
+
 #[test]
 fn a_section_that_doesnt_read_is_left_out_named_and_kept() {
     let mut file = saved(&design());

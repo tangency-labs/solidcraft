@@ -129,6 +129,8 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"rounds_up_to": 3}),
             json!({"rounds_up_to": "3 mm", "body": "Plate", "heal": true}),
             json!({"rounds_up_to": 3, "faces": hole_wall()}),
+            json!({"rounds_up_to": 3, "faces": []}),
+            json!({"rounds_up_to": 3, "faces": null}),
             json!({"faces": [[12, 10]]}),
             json!({}),
         ],

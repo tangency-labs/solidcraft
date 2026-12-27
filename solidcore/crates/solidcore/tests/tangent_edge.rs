@@ -41,7 +41,7 @@ use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylin
 use solidcore::query::api_queries::{edge_closest_point, get_edges};
 use solidcore::query::edge::edge_faces;
 use solidcore::query::edge_turn::{convex_at, joint_turn, turn_at};
-use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
+use solidcore::query::tangent_edge::{decide, proved, tangent_all_along, Counts, Tangency};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::edgeuse::p1::{self as eu1, set_uv_trim_curve, UvTrimCurveArg};
@@ -403,6 +403,12 @@ fn walls_three_tenths_of_a_degree_apart() {
     };
     let t = edge::interval(&b, e).unwrap();
     assert!(t.min() < place && place < t.max(), "{place} not on {t:?}");
+    // asked only for a proof, it ends sooner, and the points it did evaluate are counted
+    let (mut all, mut asked) = (Counts::default(), Counts::default());
+    decide(&k, &mut b, e, a, &mut all).unwrap();
+    assert!(!proved(&k, &mut b, e, a, &mut asked).unwrap());
+    let (all, asked) = (all.points(), asked.points());
+    assert!(0 < asked && asked <= all, "{asked} of {all} points");
 }
 
 /// A procedural round whose definition is enclosed (the ball's circle of one radius between

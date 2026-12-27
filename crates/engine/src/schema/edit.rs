@@ -1941,7 +1941,8 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds.
+    /// kept at the radius an older version saved it with, gets the size this version builds, and how
+    /// many rounds a Delete Face with `rounds_up_to` took off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
