@@ -4258,8 +4258,8 @@ fn each_crease_between_the_lobes_takes_a_chamfer() {
         let out = crease(48.0).1.copysign(mx * dx + my * dy);
         let pick = json!([mx + out * dx, my + out * dy, 48.0]);
         s.execute("solid.chamfer", &json!({"body": "Body1", "edges": [pick], "distance": d})).unwrap_or_else(|e| panic!("lobe {lobe}, {d} mm: {e}"));
-        let body = &s.model.state().body("Body1").unwrap().body;
-        assert!(body.validity().is_empty(), "lobe {lobe}, {d} mm: {:?}", body.validity());
+        let validity = s.model.state().body("Body1").unwrap().body.validity();
+        assert!(validity.is_empty(), "lobe {lobe}, {d} mm: {validity:?}");
         let got = volume(&s, "Body1");
         s.execute("edit.undo", &json!({})).unwrap();
         got
