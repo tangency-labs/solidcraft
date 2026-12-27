@@ -900,6 +900,7 @@ impl Sketch {
         // Closed groups recapture the outline; open groups keep its replacement member IDs.
         let keep_groups = (!outside_groups.is_empty() || self.groups.iter().any(|b| b.texts.iter().any(|t| t.link == id)))
             .then(|| std::mem::take(&mut self.groups));
+        let keep_patterns = (keep_groups.is_some() && !self.patterns.is_empty()).then(|| std::mem::take(&mut self.patterns));
         let chain_offsets = self.freeform_chain_offsets.clone();
         self.remove_curves(curves);
         // A rebuild is not a user deletion. An unresolved source must still
@@ -917,6 +918,9 @@ impl Sketch {
         self.links = keep;
         if let Some(groups) = keep_groups {
             self.groups = groups;
+            if let Some(patterns) = keep_patterns {
+                self.patterns = patterns;
+            }
             let rebuilt: Vec<String> = self.link_curves(id).into_iter().filter_map(|i| self.curves.get(i).map(|c| c.id.clone())).collect();
             let rebuilt_points: Vec<String> = self.link_points(id).into_iter().filter_map(|i| self.points.get(i).map(|p| p.id.clone())).collect();
             let existing: BTreeSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
@@ -948,6 +952,7 @@ impl Sketch {
             if !self.try_recapture_group_text(id) {
                 return Err(crate::SketchError::Invalid("rebuilt text cannot be captured by its group".into()));
             }
+            self.prune_patterns();
         }
         Ok(())
     }
