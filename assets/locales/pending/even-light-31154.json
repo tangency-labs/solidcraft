@@ -4,14 +4,39 @@
     "prefs.viewport_even_light": "Brightness",
     "prefs.viewport_look_even_help": "Even light: light from three sides that turns with the view, so no face goes dark or white however the model is turned. Every face shows its plain colour, and Ambient occlusion is turned off"
   },
+  "ar": {
+    "prefs.viewport_look_even": "إضاءة متساوية",
+    "prefs.viewport_even_light": "السطوع",
+    "prefs.viewport_look_even_help": "إضاءة متساوية: ضوء من ثلاث جهات يدور مع العرض، فلا يصبح أي وجه داكناً أو أبيض مهما أُدير النموذج. يظهر كل وجه بلونه الخالص، ويُوقَف الإطباق المحيطي"
+  },
   "de": {
     "prefs.viewport_look_even": "Gleichmäßiges Licht",
     "prefs.viewport_even_light": "Helligkeit",
     "prefs.viewport_look_even_help": "Gleichmäßiges Licht: Licht von drei Seiten, das sich mit der Ansicht dreht, sodass keine Fläche dunkel oder weiß wird, egal wie das Modell gedreht ist. Jede Fläche zeigt ihre eigene Farbe, und die Umgebungsverdeckung wird ausgeschaltet"
   },
+  "he": {
+    "prefs.viewport_look_even": "תאורה אחידה",
+    "prefs.viewport_even_light": "בהירות",
+    "prefs.viewport_look_even_help": "תאורה אחידה: אור משלושה כיוונים שמסתובב עם התצוגה, כך שאף פאה אינה נעשית כהה או לבנה בכל סיבוב של המודל. כל פאה מוצגת בצבעה הרגיל, והצללת הסביבה כבויה"
+  },
+  "ja": {
+    "prefs.viewport_look_even": "均一な光",
+    "prefs.viewport_even_light": "明るさ",
+    "prefs.viewport_look_even_help": "均一な光: 三方向からの光がビューと一緒に回るため、モデルをどう回しても面が暗くなったり白く飛んだりしません。各面はそのままの色で表示され、アンビエント オクルージョンはオフになります"
+  },
   "pl": {
     "prefs.viewport_look_even": "Równe światło",
     "prefs.viewport_even_light": "Jasność",
     "prefs.viewport_look_even_help": "Równe światło: światło z trzech stron, które obraca się razem z widokiem, więc żadna ściana nie robi się ciemna ani biała, jakkolwiek obrócisz model. Każda ściana ma swój zwykły kolor, a okluzja otoczenia jest wyłączana"
+  },
+  "vi": {
+    "prefs.viewport_look_even": "Ánh sáng đều",
+    "prefs.viewport_even_light": "Độ sáng",
+    "prefs.viewport_look_even_help": "Ánh sáng đều: ánh sáng từ ba phía xoay theo khung nhìn, nên không mặt nào bị tối hay trắng dù xoay mô hình thế nào. Mỗi mặt hiện đúng màu của nó, và đổ bóng môi trường được tắt"
+  },
+  "zh": {
+    "prefs.viewport_look_even": "均匀光照",
+    "prefs.viewport_even_light": "亮度",
+    "prefs.viewport_look_even_help": "均匀光照：来自三个方向的光随视图转动，因此无论模型如何旋转，面都不会变暗或变白。每个面显示其本来的颜色，并关闭环境光遮蔽"
   }
 }
