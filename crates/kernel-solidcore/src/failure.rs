@@ -33,6 +33,24 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
+/// The code of a foot whose sides' rounds were not joined within the work that join may take
+/// ([`solidcore_ops::blend_by_part`]).
+pub(crate) fn foot_join_stopped() -> ErrorCode {
+    ErrorCode {
+        call: "SmApiBoolean".to_owned(),
+        kind: solidcore_ops::FailureCode::OUT_OF_FUEL,
+        operation: "blend_by_part".to_owned(),
+        class: solidcraft_kernel_api::ErrorClass::Unclassed.name().to_owned(),
+    }
+}
+
+/// A round of a boss's foot whose sides were not joined within the work that join may take, a count
+/// that comes out the same however the round is made.
+#[must_use]
+pub fn stopped_at_its_limit(code: &ErrorCode) -> bool {
+    *code == foot_join_stopped()
+}
+
 /// A round refused because it would remove a pin or fill a hole beside its edge
 /// ([`solidcore_ops::Error::BandFeatureLost`]), told by the refusal's name, never its words.
 #[must_use]

@@ -78,6 +78,11 @@ pub trait Runtime: Backend {
     fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
         false
     }
+    /// Whether `code` is a round of a boss's foot stopped at the limit on the work of joining its
+    /// sides.
+    fn stopped_at_its_limit(&self, _code: &crate::ErrorCode) -> bool {
+        false
+    }
 }
 
 /// A failed kernel call's stable code (the call, the kernel's number for the kind of failure, the

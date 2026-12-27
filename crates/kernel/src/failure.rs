@@ -75,6 +75,17 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     }
 }
 
+/// A round of a boss's foot stopped at the limit on the work of joining its sides, told by its code.
+#[must_use]
+pub fn stopped_at_its_limit(code: &ErrorCode) -> bool {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.stopped_at_its_limit(code),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
 /// `error` kept with `code` ([`code_for`] gives it for `error`), a code read before the error was
 /// reworded and before other kernel calls failed after it: the code of the failure `error` tells
 /// of, in the application's words. With no code, no error keeps one by association (its text may

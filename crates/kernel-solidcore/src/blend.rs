@@ -8,6 +8,7 @@
 //! into a face across an edge, an edge's tangent at its ends.
 
 use solidcraft_geom::prelude::*;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use cad_geom::opposite_rounds;
@@ -973,7 +974,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: None, stopped: Cell::new(false) };
     let mut whole = Vec::new();
     for c in found {
         if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.short {
@@ -1013,7 +1014,7 @@ fn carried_on_round(
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses, stopped: Cell::new(false) };
         match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
@@ -1041,7 +1042,7 @@ fn carried_on_found(
     let asked = Traced::asked(body);
     let lost = std::cell::Cell::new(None);
     let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses };
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses, stopped: Cell::new(false) };
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
     // whether a face was passed over because the round on it would remove a boss or a hole
@@ -1154,12 +1155,13 @@ fn carried_on_loop(
     let (ops, order) = &*form;
     let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
     let rec = Faces::of(body)?;
-    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None };
+    let steps = CarryOn { body, faces: Some((&rec, first)), beside: None, stopped: Cell::new(false) };
     let groups = part.and_then(|(turn, part)| {
         let groups = solidcore_ops::record_check::edges_by_touching_part(&rec.rec, &plan.faces, &picked)?;
         let asked = FootRound { edges: picked.clone(), radius: reach.to_bits(), turn, overflow: solidcraft_smlib::overflow() };
-        let tried = body.known.lock().is_ok_and(|known| known.unjoined.contains(&asked));
-        (!tried).then_some((part, groups, asked))
+        let before = body.known.lock().ok().and_then(|known| known.unjoined.iter().find(|(tried, _)| *tried == asked).map(|(_, stopped)| *stopped));
+        steps.stopped.set(before == Some(true));
+        before.is_none().then_some((part, groups, asked))
     });
     if let Some((part, groups, foot)) = groups {
         let asked = Traced::asked(body);
@@ -1179,13 +1181,14 @@ fn carried_on_loop(
         if rounded.get() == groups.len()
             && let Ok(mut known) = body.known.lock()
         {
-            known.unjoined.push(foot);
+            known.unjoined.push((foot, steps.stopped.get()));
         }
     }
     let blend = |carried: &Traced| carried.blended(picks, &at, &blend);
     match solidcore_ops::carry_on_loop(&steps, &Traced::asked(body), &plan, body.size(), blend) {
         Ok(Some(b)) => Ok(Some(over_body_alone(b.body, b.from, body, &picked))),
         Ok(None) => Ok(None),
+        Err(f) if steps.stopped.get() => Err(crate::failure::remember(carried_on_failure(failed_step(f)), Some(crate::failure::foot_join_stopped()))),
         Err(f) => Err(carried_on_failure(failed_step(f))),
     }
 }
@@ -1258,6 +1261,8 @@ struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
     beside: Option<BossesBeside<'a>>,
+    /// A join was stopped at its limit ([`solidcore_ops::CarryOnOps::within_evaluations`]).
+    stopped: Cell<bool>,
 }
 
 /// The picked edge, how far its round reaches, and the first hole or boss the result lost.
@@ -1327,6 +1332,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn within_evaluations(&self, most: u64, join: impl FnOnce() -> Result<Option<Traced>>) -> Option<Result<Option<Traced>>> {
         let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, join);
+        self.stopped.set(self.stopped.get() || spent);
         (!spent).then_some(made)
     }
 
@@ -1498,7 +1504,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
     let (ops, order) = &*form;
     let plan = solidcore_ops::fill_past_rim_ordered(ops, order, &picked, reach);
     let Ok(Some(plan)) = plan else { return Ok(None) };
-    let steps = CarryOn { body, faces: None, beside: None };
+    let steps = CarryOn { body, faces: None, beside: None, stopped: Cell::new(false) };
     let blend = |carried: &Traced| carried.blended(picks, &picked, &blend);
     solidcore_ops::fill_past_rim(&steps, &Traced::asked(body), &plan, blend)
         .map(|joined| joined.map(|b| over_body_alone(b.body, b.from, body, &picked)))
@@ -4394,9 +4400,9 @@ mod tests {
     /// The two sides of a foot as wide as its flat face meet in a pair of rounds that takes minutes
     /// to intersect on some parts (#42380, here the plate above ten times its size, rounded by 10).
     /// Their join is stopped at its limit, once, however often the fillet is run: the foot is
-    /// refused as too large, as before the sides were joined, and the body is what it was.
+    /// refused as before the sides were joined, and the body is what it was.
     #[test]
-    fn a_foot_whose_sides_take_too_long_to_join_is_refused_as_too_large() {
+    fn a_foot_whose_sides_take_too_long_to_join_is_refused_once() {
         let plate = crate::box_solid(Vec3::ZERO, Vec3::new(600.0, 800.0, 200.0)).unwrap();
         let plate = fillet(&plate, &[Vec3::new(600.0, 400.0, 200.0), Vec3::new(0.0, 400.0, 200.0)], 50.0).unwrap();
         let boss = crate::cylinder(Vec3::new(300.0, 400.0, 200.0), Vec3::Z, 250.0, 150.0).unwrap();
@@ -4407,10 +4413,12 @@ mod tests {
         let run = || {
             let tries = crate::smlib_boolean::tries();
             let refused = fillet_removing(&body, &foot, 10.0, FilletTurn::Mitre).map(|_| ());
-            assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
-            (refused.unwrap_err().to_string(), crate::smlib_boolean::tries() - tries)
+            let refused = refused.unwrap_err();
+            assert!(crate::failure::code_for(&refused).is_some_and(|c| crate::failure::stopped_at_its_limit(&c)), "{refused:?}");
+            (refused.to_string(), crate::smlib_boolean::tries() - tries)
         };
         let (first, again) = (run(), run());
+        assert!(first.0.contains("the flat face beside the edge ends at (50, 400, 200) mm, where the edge touches its rim"), "{}", first.0);
         assert_eq!(again.0, first.0);
         assert!(first.1 > 0 && again.1 < first.1, "{} booleans, then {}", first.1, again.1);
         assert_eq!(body.known.lock().unwrap().unjoined.len(), 1);

@@ -12321,6 +12321,9 @@ fn ms_since(start: web_time::Instant) -> f64 {
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal;
+/// - a round of a boss's foot stopped at the limit on the work of joining its sides
+///   ([`kernel::failure::stopped_at_its_limit`]): a certified run counts the same work and is
+///   stopped at the same place, ten seconds later (#42380);
 /// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
 ///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
 ///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
@@ -14317,7 +14320,8 @@ impl Model {
                                                 stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
                                                 kernel_error_code = feature_failure_code(&e);
                                                 settled = proofs_cannot_change(&f.kind, &e)
-                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
+                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed)
+                                                    || kernel_error_code.as_ref().is_some_and(kernel::failure::stopped_at_its_limit);
                                                 if let crate::DocError::LostProjections { links, .. } = &e {
                                                     lost_projections = Some(Arc::new(links.clone()));
                                                 }
