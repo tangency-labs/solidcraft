@@ -485,12 +485,22 @@ fn a_vertex_is_found_at_the_size_the_bodies_came_in() {
         context.replace("_CONTEXT((#5,", "_CONTEXT((#999003,"),
         context.replace("#9=", "#999009=")
     );
-    let brep = text.lines().find(|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(")).unwrap();
-    let in_mm = brep.replace(",#9);", ",#999009);");
-    assert!(in_mm != brep && in_inches.contains("((#999003,"));
-    let (length, two) = read(&changed(&[(context, &in_inches), (brep, &in_mm)]));
-    near(length, 40.0);
-    assert_eq!(two, mm);
+    assert!(in_inches.contains("((#999003,"));
+    // The bodies' representation written as one record, and as one of several.
+    for complex in [false, true] {
+        let of_bodies = |l: &str| match l.split_once("=ADVANCED_BREP_SHAPE_REPRESENTATION(") {
+            Some((id, values)) if complex => {
+                let values = values.replace(",#9);", ",#999009)");
+                format!("{id}=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION({}SHAPE_REPRESENTATION());", values.replace(");", ")"))
+            }
+            Some(_) => l.replace(",#9);", ",#999009);"),
+            None if l == context => in_inches.clone(),
+            None => l.to_owned(),
+        };
+        let (length, two) = read(&text.lines().map(of_bodies).collect::<Vec<_>>().join("\n"));
+        near(length, 40.0);
+        assert_eq!(two, mm, "{complex}");
+    }
 }
 
 /// #38934: a tolerance read without its condition is another requirement (a flatness for each
