@@ -1089,3 +1089,74 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it() {
     );
     assert!((made - right).abs() < 1e-2, "{made} against {right}");
 }
+
+/// The steps of a plate 20 x 24 x 3 under z 0 with a rib along x on it, 4 thick (y 10 to 14) and
+/// `height` high.
+fn rib(height: f64) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        ("solid.box", json!({"corner": [0, 0, -3], "length": 20, "width": 24, "height": 3, "operation": "new", "body_name": "B"})),
+        ("solid.box", json!({"corner": [0, 10, 0], "length": 20, "width": 4, "height": height, "operation": "join", "targets": ["B"]})),
+    ]
+}
+
+/// A hole of radius `r` along y, its axis at `x` and `z`, from `from` on for `length`.
+fn across_the_rib([x, z, r]: [f64; 3], from: f64, length: f64) -> (&'static str, serde_json::Value) {
+    ("solid.cylinder", json!({"radius": r, "height": length, "base": [x, from, z], "axis": [0, 1, 0], "operation": "cut", "targets": ["B"]}))
+}
+
+/// What a hole of radius `q`, its axis `z` up a wall `height` high, takes out of a round of radius `r`
+/// at the wall's foot: the round stands `c - sqrt(r^2 - (r - z)^2)` before the wall, `c` the distance
+/// of its axis (`r`, or for a lower wall what takes it through the wall's top edge). Summed over the
+/// hole's strips at even angles.
+fn column_in_a_foot_round([z, q]: [f64; 2], r: f64, height: f64) -> f64 {
+    let before = |z: f64| (r * r - (r - z) * (r - z)).sqrt();
+    let c = before(height.min(r));
+    let strips = 20_000_u32;
+    let step = PI / f64::from(strips);
+    (0..strips)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            (c - before(z - q * a.det_cos())) * 2.0 * (q * a.det_sin()).powi(2) * step
+        })
+        .sum()
+}
+
+/// Both sides of a rib rounded in one Fillet, with holes through the rib that both rounds cover: each
+/// hole stays open through both. The part is the rib rounded without them, less each hole through the
+/// rib and its column through the two rounds. The fillet used to fill such a hole from side to side,
+/// with no message.
+#[test]
+fn a_hole_through_a_rib_stays_open_with_both_sides_rounded_in_one_fillet() {
+    for (height, r, holes) in [
+        (9.0, 4.0, vec![[10.0, 1.5, 0.5]]),
+        (9.0, 4.0, vec![[10.0, 3.0, 0.9]]),
+        (9.0, 4.0, vec![[5.0, 1.5, 0.5], [12.0, 2.0, 1.0]]),
+        // the rib lower than the rounds
+        (3.0, 4.0, vec![[10.0, 1.5, 0.5]]),
+    ] {
+        let round = ("solid.fillet", json!({"edges": [[3, 10, 0], [3, 14, 0]], "radius": r}));
+        let drilled: Vec<_> = holes.iter().map(|&hole| across_the_rib(hole, 5.0, 14.0)).collect();
+        let bare = rib(height);
+        let whole = built(&[&bare[..], &[round.clone()]].concat()).unwrap();
+        let taken: f64 = holes.iter().map(|&[_, z, q]| PI * q * q * 4.0 + 2.0 * column_in_a_foot_round([z, q], r, height)).sum();
+        let made = built(&[&bare[..], &drilled, &[round]].concat()).unwrap();
+        assert!((made - (whole - taken)).abs() < 1e-4, "{height} {r} {holes:?}: {made} against {}", whole - taken);
+    }
+}
+
+/// `fillet-both-sides-filled-a-through-hole-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run
+/// --save`): the first part of the test above, whose one Fillet filled the hole. Opened, it is shown as
+/// saved and said to come out differently, and Undo shows the hole.
+#[test]
+fn a_through_hole_0_74_0_filled_with_two_rounds_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-both-sides-filled-a-through-hole-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 20.0 * 24.0 * 3.0 + 20.0 * 4.0 * 9.0 + 2.0 * 20.0 * (1.0 - PI / 4.0) * 16.0;
+    assert!((volume(&mut s) - filled).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let open = filled - PI * 0.25 * 4.0 - 2.0 * column_in_a_foot_round([1.5, 0.5], 4.0, 9.0);
+    assert!((volume(&mut s) - open).abs() < 1e-3, "{} against {open}", volume(&mut s));
+}

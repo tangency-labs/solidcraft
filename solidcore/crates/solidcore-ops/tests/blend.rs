@@ -37949,6 +37949,39 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
     );
 }
 
+/// A hole right through a rib 4 thick, both of whose feet are rounded in one call: each round covers
+/// one of its mouths, so it is no island in either side of the rib, and the rounds filled it from side
+/// to side. Refused, naming the hole; the application then makes the rounds one after the other, which
+/// keeps the hole, and its own tests check that.
+#[test]
+fn rounds_that_would_fill_a_hole_through_a_rib_between_them_are_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rib = boolean(
+        make_box([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]).unwrap(),
+        make_box([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let hole = make_box([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]).unwrap();
+    let b = boolean(rib, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let feet = [edge_at(&b, [3.0, 10.0, 0.0]), edge_at(&b, [3.0, 14.0, 0.0])];
+    let before = b.volume(1e-10).unwrap();
+    match blend(&b, Blend::Round, &feet, &[4.0], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost { kind, at }) => {
+            assert_eq!(kind, blend::BandFeatureKind::Hole);
+            assert!(
+                (at[0] - 10.0).abs() < 1e-6 && (at[2] - 1.5).abs() < 1e-6,
+                "{at:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
 /// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
 /// and 5 thick along x 0, its foot the edge x = z = 0.
 fn floor_and_wall() -> Body {
