@@ -397,6 +397,9 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
@@ -423,10 +426,6 @@ pub struct OffsetExecutive {
     /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
     /// of them runs on across the edge, its offset the whole of its closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
-    /// Not upstream (solidcraft#39608): the original's vertices where two concave and two convex
-    /// edges meet by turns and one pair are told to be creases, `true` the convex ones
-    /// (`OffsetGeometryCreation::first_cut_from_far_end`).
-    pub(super) creases_at: BTreeMap<VertexId, bool>,
     /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
     /// (`rebuild_around_open_lenses`).
     pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
@@ -649,6 +648,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
@@ -657,7 +657,6 @@ impl OffsetExecutive {
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
-            creases_at: BTreeMap::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
@@ -2542,7 +2541,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces
