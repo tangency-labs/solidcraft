@@ -1813,9 +1813,13 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
     let located = |edge_name: &str| locate_sheet_edge_hit(body, edge_name, near);
     let saved = (!name.is_empty()).then(|| located(name)).flatten();
     // Tab rims were saved by bend role (`far`, `past0`); they now follow the tab sketch (#40861).
-    let at_pick = sk.free_edge_at(near).ok().flatten().is_some().then(|| {
-        crate::naming::edge_names_at(body, &[near]).into_iter().next().filter(|n| !n.is_empty())
-    }).flatten();
+    let at_pick = sk
+        .free_edge_at(near)
+        .ok()
+        .flatten()
+        .is_some()
+        .then(|| crate::naming::edge_names_at(body, &[near]).into_iter().next().filter(|n| !n.is_empty()))
+        .flatten();
     let fresh = at_pick.as_ref().and_then(|n| located(n));
     let hit = match (saved, fresh) {
         (Some(s), Some(f)) if s.2 != f.2 => f,

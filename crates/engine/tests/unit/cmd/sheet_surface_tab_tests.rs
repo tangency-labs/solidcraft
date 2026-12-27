@@ -656,19 +656,18 @@ fn a_tab_tip_flange_saved_with_a_bend_role_name_opens_on_the_tab() {
     let want = volume(&mut s);
     let tip_z = top + 15.0 + 7.0;
     let mut doc = solidcraft_doc::Document::from_json(s.doc.to_json().as_str()).unwrap();
-    let flange = doc
-        .features
-        .iter()
-        .rev()
-        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFlange { .. }))
-        .map(|f| f.id)
-        .expect("tip flange");
+    let flange =
+        doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFlange { .. })).map(|f| f.id).expect("tip flange");
     let saved = doc.feature(flange).unwrap().edge_names[0].clone();
     let legacy = bend_role_instead_of_tab_sketch_edge_name(&saved);
     assert_ne!(legacy, saved, "the test needs a pre-#40861 edge name: {saved}");
     doc.feature_mut(flange).unwrap().edge_names[0] = legacy;
     let mut reopened = crate::session_new(doc);
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
+    assert!(
+        reopened.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        reopened.model.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>()
+    );
     assert!((volume(&mut reopened) - want).abs() < 0.1, "volume {}", volume(&mut reopened));
     assert!(contains(&reopened, [100.0, y0 + 1.0, tip_z]), "tip flange should stay on the tab");
 }
