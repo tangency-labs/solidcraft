@@ -162,10 +162,10 @@ use crate::nurbs::b_spline_curve::trim_image::{
 };
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::geom::dist_cpt_cpt;
-use crate::nurbs::nurbs_crv::to_euclid;
-use crate::surface::surface::assert_valid::{
+use crate::nurbs::net_monotonic::{
     grid_has_non_monotonic_points_to_rounding, step_within_rounding,
 };
+use crate::nurbs::nurbs_crv::to_euclid;
 use crate::surface::surface::Surface;
 
 /// `SmLine_TYPE` (`CURV_BASE_TYPE + 10`).

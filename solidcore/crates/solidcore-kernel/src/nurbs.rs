@@ -40,6 +40,7 @@ pub mod knots;
 pub mod math;
 pub mod n_sided;
 pub mod net_check;
+pub(crate) mod net_monotonic;
 pub mod network;
 pub mod nurbs_crv;
 pub mod nurbs_srf;
