@@ -10158,6 +10158,29 @@ mod tests {
         }
     }
 
+    /// `surface-offset-each-name-taken-0.74.0.sc`: the L of `offset_surface_takes_a_distance_per_face`
+    /// offset four times by 1 mm and b, 10 · (41 + b), and boxes with a 5 mm wide section. The 0.74.0
+    /// release CLI, which reads only the first distance, added `Taker`, 30 × 5 × 5 mm, and gave its 5 mm width
+    /// the free name d4, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (510 mm²) under another name; `Own`, 3 mm, is as it was (440).
+    /// - `Direct`, `d4 / 2`, and `Through`, a parameter that is `d4 / 2`, were 5 mm (460) and would be 2.5
+    ///   (435). They are dropped, with a warning each: both faces move by 1 mm as in that release, 420.
+    /// - `Box`, `d4 + 5 mm` long, was 15 mm and is 10 there and here (250 mm³), and a warning says so.
+    #[test]
+    fn distances_per_face_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let (s, opened) = opened_as_designed("surface-offset-each-name-taken-0.74.0.sc", false);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [("Named", 510.0, false), ("Direct", 420.0, true), ("Through", 420.0, true), ("Own", 440.0, false)] {
+            assert!((area(&s, name) - want).abs() < 1e-9, "{name}: {} for {want}", area(&s, name));
+            assert_eq!(said.contains(&format!("{name}: depends on `d4`, which was a size of Named ")), dropped, "{name}: {opened}");
+        }
+        assert!((volume(&s, "Box") - 250.0).abs() < 1e-9, "{}", volume(&s, "Box"));
+        assert!(said.contains("Named: an older SolidCraft gave `d4`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        let names = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().param_names.clone();
+        assert_eq!(names("Taker"), ["d3", "d4", "d6"]);
+        assert_eq!(names("Own"), ["d11", "d12", "d13"]);
+    }
+
     /// The model saved with a distance per face says so, also in its format, which an older build
     /// (one that moves every face by the first) then doesn't read: it would keep these sheets as
     /// bodies of its own. Without the mark it is such a build's, and is not adopted. One distance
