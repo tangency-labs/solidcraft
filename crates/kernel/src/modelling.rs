@@ -491,7 +491,14 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// As [`chamfer`].
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, first)) {
+    // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
+    if let Some(made) =
+        held_body(
+            body,
+            OpKind::Chamfer,
+            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
+        )
+    {
         return made;
     }
     match which(OpKind::Chamfer) {
@@ -656,6 +663,21 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
     match which(OpKind::OffsetFaces) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces(b, at, distance)),
+    }
+}
+
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch (#41893): where two of its faces lie on each other, a point names either. As
+/// with [`draft_faces`], a body another kernel holds is solidcore's here too. `None` where
+/// solidcore's order of the body's faces is not known.
+///
+/// # Errors
+/// A face number past the body's faces; the kernel's refusal (neighbours that cannot follow).
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    match which(OpKind::OffsetFaces) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_faces_numbered(b, faces, distance))
+        }
     }
 }
 
@@ -906,6 +928,24 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     match which(OpKind::Split) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
+        }
+    }
+}
+
+/// [`mutual_trim`] as the Mutual Trim tool runs it
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): also saying of `a` and of `b` whether a
+/// side of it that heads toward the other could not be extended to it and was left as it was. A
+/// held kernel says neither.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
+        return made.map(|(ta, tb)| (ta, tb, [false; 2]));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend))
         }
     }
 }

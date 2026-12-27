@@ -766,7 +766,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
+    // Not from the model another test of this process kept for the same file: its pieces are named.
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
     s.drop_recheck();
     let on = |s: &mut Session, on: bool| {
         for join in ["J", "Pat"] {

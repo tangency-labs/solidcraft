@@ -1624,7 +1624,8 @@ fn set_law_arc_length(
             .unwrap_or(false),
         FilletLawKind::Base => true,
     };
-    if let (false, Some(reverse)) = (constant, reverse) {
+    // (a law read off the edge is one of the edge's own parameter already)
+    if let (false, Some(reverse)) = (constant || law.measured, reverse) {
         if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
             *law = along;
         }
