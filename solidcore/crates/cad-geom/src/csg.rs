@@ -4,6 +4,7 @@
 //!
 //! Every function takes plain values and returns a value; none panics. No outside sources.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -74,6 +75,32 @@ impl Facets {
             low,
             high,
         }
+    }
+
+    /// The surface of a mesh's triangles, with one entry a corner however many faces meet there:
+    /// the corners are rounded to a millionth. A triangle left with two corners in one place has
+    /// gone.
+    #[must_use]
+    pub fn welded(positions: impl IntoIterator<Item = Vec3>, triangles: &[[u32; 3]]) -> Facets {
+        let mut index: BTreeMap<[u64; 3], u32> = BTreeMap::new();
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        let at: Vec<u32> = positions
+            .into_iter()
+            .map(|p| {
+                let q = [p.x, p.y, p.z].map(|v| (v * 1e6).round() / 1e6 + 0.0);
+                *index.entry(q.map(f64::to_bits)).or_insert_with(|| {
+                    points.push(q);
+                    points.len().saturating_sub(1) as u32
+                })
+            })
+            .collect();
+        let corner = |i: u32| at.get(i as usize).copied().unwrap_or(0);
+        let kept = triangles
+            .iter()
+            .map(|t| t.map(corner))
+            .filter(|[a, b, c]| a != b && b != c && c != a)
+            .collect();
+        Facets::new(points, kept)
     }
 
     /// The corners.
@@ -178,6 +205,50 @@ impl Solid {
             Solid::Intersection(parts) => !parts.is_empty() && parts.iter().all(|s| s.contains(p)),
         }
     }
+}
+
+/// The middle and the radius of the one whole circle that these arcs (middle, radius, turn) make up,
+/// if they do.
+#[must_use]
+pub fn whole_circle(arcs: impl IntoIterator<Item = (Vec2, f64, f64)>) -> Option<(Vec2, f64)> {
+    let mut found: Option<(Vec2, f64)> = None;
+    let mut turned = 0.0;
+    for (center, radius, sweep) in arcs {
+        let (c, r) = *found.get_or_insert((center, radius));
+        if (c.x - center.x).abs() + (c.y - center.y).abs() + (r - radius).abs() > 1e-7 {
+            return None;
+        }
+        turned += sweep;
+    }
+    found.filter(|_| (turned.abs() - TAU).abs() < 1e-6)
+}
+
+/// The low corner and the sides of a loop that is a rectangle along the axes.
+#[must_use]
+pub fn upright_rectangle(ring: &[Vec2]) -> Option<(Vec2, [f64; 2])> {
+    let [a, b, c, d] = <[Vec2; 4]>::try_from(ring).ok()?;
+    let level = |p: Vec2, q: Vec2| (p.y - q.y).abs() < 1e-9;
+    let upright = |p: Vec2, q: Vec2| (p.x - q.x).abs() < 1e-9;
+    let square = level(a, b) && upright(b, c) && level(c, d) && upright(d, a)
+        || upright(a, b) && level(b, c) && upright(c, d) && level(d, a);
+    square.then(|| {
+        (
+            Vec2::new(a.x.min(c.x), a.y.min(c.y)),
+            [(a.x - c.x).abs(), (a.y - c.y).abs()],
+        )
+    })
+}
+
+/// Whether two sets of outlines have the same corners in the same order.
+#[must_use]
+pub fn same_outlines(a: &[Vec<Vec2>], b: &[Vec<Vec2>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(p, q)| (p.x - q.x).abs() + (p.y - q.y).abs() < 1e-9)
+        })
 }
 
 /// The two points `by` off `p` along the unit vector `normal`, and against it.
@@ -464,5 +535,67 @@ mod tests {
         }
         let across = [vec![Vec2::new(-5.0, 0.0), Vec2::new(1.0, 0.0)]];
         assert!(turned_frame(&plane, line, plane.y, &across).is_none());
+    }
+
+    /// Two half turns about one middle are a circle; about two middles, or one of them alone, none.
+    #[test]
+    fn arcs_that_close_about_one_middle_are_a_circle() {
+        let (m, half) = (Vec2::new(3.0, -2.0), TAU / 2.0);
+        assert_eq!(
+            whole_circle([(m, 5.0, half), (m, 5.0, half)]),
+            Some((m, 5.0))
+        );
+        assert_eq!(whole_circle([(m, 5.0, half)]), None);
+        assert_eq!(
+            whole_circle([(m, 5.0, half), (Vec2::new(3.0, 2.0), 5.0, half)]),
+            None
+        );
+        assert_eq!(whole_circle([(m, 5.0, half), (m, 5.1, half)]), None);
+    }
+
+    /// A rectangle is found from either side it may start on; the same one turned, or with a corner
+    /// moved, is none.
+    #[test]
+    fn a_rectangle_along_the_axes_is_known_by_its_corners() {
+        let ring = |p: [(f64, f64); 4]| p.map(|(x, y)| Vec2::new(x, y));
+        let found = Some((Vec2::new(1.0, 2.0), [3.0, 5.0]));
+        let corners = [(1.0, 2.0), (4.0, 2.0), (4.0, 7.0), (1.0, 7.0)];
+        assert_eq!(upright_rectangle(&ring(corners)), found);
+        let [a, b, c, d] = corners;
+        assert_eq!(upright_rectangle(&ring([d, c, b, a])), found);
+        assert_eq!(upright_rectangle(&ring([b, c, d, a])), found);
+        assert_eq!(upright_rectangle(&ring([a, b, (4.0, 7.5), d])), None);
+        assert_eq!(
+            upright_rectangle(&ring([(0.0, 1.0), (1.0, 0.0), (2.0, 1.0), (1.0, 2.0)])),
+            None
+        );
+        assert!(same_outlines(
+            &[ring(corners).to_vec()],
+            &[ring(corners).to_vec()]
+        ));
+        assert!(!same_outlines(
+            &[ring(corners).to_vec()],
+            &[ring([d, c, b, a]).to_vec()]
+        ));
+        assert!(!same_outlines(&[ring(corners).to_vec()], &[]));
+    }
+
+    /// Faces that hold their corners each for itself share them after the weld, and a sliver whose
+    /// corners fall into one place is left out.
+    #[test]
+    fn a_meshs_corners_are_welded() {
+        let (a, b, c, d) = (
+            at(0.0, 0.0, 0.0),
+            at(1.0, 0.0, 0.0),
+            at(1.0, 1.0, 0.0),
+            at(0.0, 1.0, 0.0),
+        );
+        let near = at(1.0 + 1e-9, 0.0, -0.0);
+        let mesh = Facets::welded(
+            [a, b, c, a, c, d, b, near, c],
+            &[[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+        );
+        assert_eq!(mesh.points().len(), 4);
+        assert_eq!(mesh.triangles(), [[0, 1, 2], [0, 2, 3]]);
     }
 }

@@ -273,26 +273,11 @@ struct Outline {
 
 /// The middle and the radius of a loop that is one whole circle.
 fn whole_circle(l: &Loop2) -> Option<(Vec2, f64)> {
-    let mut found: Option<(Vec2, f64)> = None;
-    let mut turned = 0.0;
-    for s in &l.segs {
-        let Seg2::Arc { center, radius, sweep, .. } = *s else { return None };
-        let (c, r) = *found.get_or_insert((center, radius));
-        if (c.x - center.x).abs() + (c.y - center.y).abs() + (r - radius).abs() > 1e-7 {
-            return None;
-        }
-        turned += sweep;
-    }
-    found.filter(|_| (turned.abs() - TAU).abs() < 1e-6)
-}
-
-/// The low corner and the sides of a loop that is a rectangle along the axes.
-fn upright_rectangle(ring: &[Vec2]) -> Option<(Vec2, [f64; 2])> {
-    let [a, b, c, d] = <[Vec2; 4]>::try_from(ring).ok()?;
-    let level = |p: Vec2, q: Vec2| (p.y - q.y).abs() < 1e-9;
-    let upright = |p: Vec2, q: Vec2| (p.x - q.x).abs() < 1e-9;
-    let square = level(a, b) && upright(b, c) && level(c, d) && upright(d, a) || upright(a, b) && level(b, c) && upright(c, d) && level(d, a);
-    square.then(|| (Vec2::new(a.x.min(c.x), a.y.min(c.y)), [(a.x - c.x).abs(), (a.y - c.y).abs()]))
+    let arc = |s: &Seg2| match *s {
+        Seg2::Arc { center, radius, sweep, .. } => Some((center, radius, sweep)),
+        _ => None,
+    };
+    csg::whole_circle(l.segs.iter().map(arc).collect::<Option<Vec<_>>>()?)
 }
 
 impl Writer<'_> {
@@ -514,7 +499,7 @@ impl Writer<'_> {
             let at = if c.x == 0.0 && c.y == 0.0 { String::new() } else { format!("translate({}) ", numbers(&[c.x, c.y])) };
             return Outline { code: format!("{at}circle(r = {r});"), ring, circle: Some((c, r)) };
         }
-        let code = match upright_rectangle(&ring) {
+        let code = match csg::upright_rectangle(&ring) {
             Some((at, sides)) if at.x == 0.0 && at.y == 0.0 => format!("square({});", numbers(&sides)),
             Some((at, sides)) => format!("translate({}) square({});", numbers(&[at.x, at.y]), numbers(&sides)),
             None => {
@@ -628,7 +613,7 @@ impl Writer<'_> {
             let Some((frame, turned)) = csg::turned_frame(&ss.plane, (o, d), axis, &rings) else { return Ok(Vec::new()) };
             let points: Vec<Vec<Vec2>> = turned;
             // The outlines keep their own code where the sketch already lies the way they turn.
-            let as_drawn = points.iter().flatten().zip(rings.iter().flatten()).all(|(p, q)| (p.x - q.x).abs() + (p.y - q.y).abs() < 1e-9);
+            let as_drawn = csg::same_outlines(&points, &rings);
             let code = if as_drawn { code.clone() } else { polygons(&points) };
             let sweep = extent.sweep.abs().min(TAU);
             let says =
@@ -1002,25 +987,10 @@ impl Test {
 /// A body's facets as a `polyhedron`.
 fn facets(body: &Body) -> Result<(String, Arc<Solid>)> {
     let (mesh, _) = body.export_mesh(&kernel::MeshSpec::chord(ASIDE.min(body.size() * 1e-3) / 2.0))?;
-    // One entry a corner, however many faces meet there.
-    let mut index: BTreeMap<[u64; 3], u32> = BTreeMap::new();
-    let mut points: Vec<[f64; 3]> = Vec::new();
-    let at: Vec<u32> = mesh
-        .positions
-        .iter()
-        .map(|p| {
-            let q = [p.x, p.y, p.z].map(|v| (v * 1e6).round() / 1e6 + 0.0);
-            *index.entry(q.map(f64::to_bits)).or_insert_with(|| {
-                points.push(q);
-                (points.len() - 1) as u32
-            })
-        })
-        .collect();
-    let corner = |i: u32| at.get(i as usize).copied().unwrap_or(0);
-    let triangles: Vec<[u32; 3]> = mesh.triangles.iter().map(|t| t.map(corner)).filter(|[a, b, c]| a != b && b != c && c != a).collect();
-    let listed: Vec<String> = points.iter().map(|p| numbers(p)).collect();
+    let solid = Facets::welded(mesh.positions.iter().copied(), &mesh.triangles);
+    let listed: Vec<String> = solid.points().iter().map(|p| numbers(p)).collect();
     // OpenSCAD wants a face's corners clockwise seen from outside.
-    let faces: Vec<String> = triangles.iter().map(|[a, b, c]| format!("[{a}, {c}, {b}]")).collect();
+    let faces: Vec<String> = solid.triangles().iter().map(|[a, b, c]| format!("[{a}, {c}, {b}]")).collect();
     let code = format!("polyhedron(points = [\n{}\n], faces = [\n{}\n]);", wrapped(&listed), wrapped(&faces));
-    Ok((code, Arc::new(Solid::Facets(Arc::new(Facets::new(points, triangles))))))
+    Ok((code, Arc::new(Solid::Facets(Arc::new(solid)))))
 }
