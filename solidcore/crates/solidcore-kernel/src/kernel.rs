@@ -270,11 +270,13 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// An end was moved onto a near node ([`ContactReadings::leaving_near_ends`], #42249).
+    NearEndMoved = 1 << 21,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +298,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::NearEndMoved,
     ];
 }
 
@@ -380,6 +383,8 @@ pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
     short_lines: bool,
+    /// ([`Self::leaving_near_ends`])
+    near_ends_left: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -847,6 +852,47 @@ impl ContactReadings {
     #[must_use]
     pub fn had_short_line(&self) -> bool {
         self.has(Note::ShortLine)
+    }
+}
+
+/// Whether an end of a crossing curve that turns off just beside a node, a point where the two
+/// surfaces touch within the tolerance, is moved onto it (not upstream,
+/// tangency-labs/solidcraft#38458), and whether one was. The halves of a turned face share an edge
+/// only where it is. Beside a round that touches a plane along its whole rim the curve runs on into
+/// the next face's at the place it was traced to, some 1e-4 from the node, so there either can be
+/// the way that builds (tangency-labs/solidcraft#42249).
+impl ContactReadings {
+    /// These readings with such ends left where they were traced. They note into the same record.
+    #[must_use]
+    pub fn leaving_near_ends(&self) -> Self {
+        Self {
+            near_ends_left: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such ends are left where they were traced ([`Self::leaving_near_ends`]).
+    #[must_use]
+    pub const fn leaves_near_ends(&self) -> bool {
+        self.near_ends_left
+    }
+
+    /// Notes that such an end was moved onto its node.
+    pub fn note_near_end_moved(&self) {
+        self.keep(Note::NearEndMoved);
+    }
+
+    /// Forgets such ends, for the next operation that notes into the same record.
+    pub fn forget_near_ends(&self) {
+        self.given
+            .fetch_and(!(Note::NearEndMoved as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such an end was moved onto its node, so an operation that failed may succeed with
+    /// it left where it was traced.
+    #[must_use]
+    pub fn moved_a_near_end(&self) -> bool {
+        self.has(Note::NearEndMoved)
     }
 }
 

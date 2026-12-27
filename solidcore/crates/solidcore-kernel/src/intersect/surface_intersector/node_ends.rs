@@ -52,6 +52,8 @@
 //! time, so it can take the turn out but leaves the ends apart. Within the tolerance the surfaces
 //! do meet at that node, so ends beside it that are still apart after the above are made to end
 //! on it, by the same span from the last station clear of the turn ([`end_at_near_nodes`]).
+//! It is noted, so a caller whose operation is refused can leave them where they were traced
+//! ([`crate::kernel::ContactReadings::leaving_near_ends`]).
 //!
 //! Each half of a turned face is intersected by itself, and the halves share an edge only where
 //! both end their curves on that node. So the traces' accidents must not decide whether one does:
@@ -1436,6 +1438,9 @@ fn end_at_near_nodes(
     curve_types: &mut Vec<TsectCurveType>,
     deviations: &mut Vec<f64>,
 ) -> Result<()> {
+    if k.contact_readings().leaves_near_ends() {
+        return Ok(());
+    }
     let reach = node_reach(tol_3d, size);
     let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
     let clear = CLEAR_OF_NODE * reach;
@@ -1525,6 +1530,9 @@ fn end_at_near_nodes(
                 )?;
         }
         if all {
+            if !away.is_empty() {
+                k.contact_readings().note_near_end_moved();
+            }
             let moved: Vec<usize> = away.iter().map(|(end, _)| end.curve).collect();
             put(curves_3d, c, &moved);
             put(uv1_curves, u1, &moved);

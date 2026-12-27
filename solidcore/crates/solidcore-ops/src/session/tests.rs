@@ -1439,6 +1439,56 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(false, [false, true]), (1, 1));
 }
 
+/// solidcraft#42249: an operation that fails after an end was moved onto a node beside it runs
+/// again with such ends left as traced, and that answer is taken where it stands; one that stands,
+/// or fails without such an end, runs once, as does a later try of the operation. An end moved by
+/// the operation before does not count.
+#[test]
+fn an_operation_that_moved_a_near_end_is_tried_with_it_left() {
+    let run = |moved: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_near_ends(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.leaves_near_ends(), ran == 2);
+                    if moved && !c.leaves_near_ends() {
+                        c.note_near_end_moved();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+    assert_eq!(trying_again(|| run(true, [false, true])), (1, 1));
+
+    // stopped in the second try: that is the answer, not the first try's refusal
+    let mut ran = 0_usize;
+    let stopped = settling_near_ends(
+        || {
+            ran += 1;
+            if ran == 2 {
+                return Err(crate::Error::Cancelled);
+            }
+            CONTACTS.with(|c| c.borrow().note_near_end_moved());
+            Err(crate::Error::Refused {
+                operation: "join",
+                reason: "a leak",
+            })
+        },
+        |r: &crate::Result<()>| matches!(r, Ok(()) | Err(crate::Error::Cancelled)),
+    );
+    assert!(matches!(stopped, Err(crate::Error::Cancelled)));
+    assert_eq!(ran, 2);
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut

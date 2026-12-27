@@ -540,6 +540,30 @@ pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&
     first
 }
 
+/// Runs `attempt` with this thread's readings, and once more where its answer does not stand
+/// (`stands`) and an end of a crossing curve was moved onto a node beside it, then with such ends
+/// left where they were traced ([`ContactReadings::leaving_near_ends`],
+/// tangency-labs/solidcraft#42249). The second answer is returned where it stands, else the first,
+/// with its failure's words and code. In a later try of the operation ([`trying_again`]) `attempt`
+/// runs once.
+///
+/// `stands` is asked only where an end was moved so. It is to be `true` for stopped work, which
+/// is then passed on and not tried again.
+pub fn settling_near_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    // (an operation before this one may have noted into the same record)
+    readings.forget_near_ends();
+    let first = attempt();
+    if !readings.moved_a_near_end() || readings.leaves_near_ends() || later_try() {
+        return first;
+    }
+    settling_by(
+        first,
+        || reading_contacts(readings.leaving_near_ends(), &mut attempt),
+        stands,
+    )
+}
+
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
 /// the end of a curve in a way in doubt at a point where two surfaces touch. The first round
 /// ([`settled_node_ends`]) turns such ends as the releases up to 0.72.0 do
