@@ -4126,13 +4126,17 @@ pub(crate) fn cylinder_chart_with_side(b: &Body, q: &Query, f: usize, tol: f64) 
 
 /// Face `f` of `b`, a cylinder, as a region in the chart of cylinder face `host` (the same axis,
 /// the same angle origin and sense, `f`'s own radius): where two coaxial faces lie round the axis
-/// compared on one chart. `None` when either is not a cylinder or a loop cannot be read.
+/// compared on one chart. Of two faces a little off coaxial, each is read about its own axis, so
+/// that the two rounds of a bend between the same two walls cover the same angles. `None` when
+/// either is not a cylinder or a loop cannot be read.
 pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol: f64) -> Option<Region2> {
-    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { radius, .. }) =
+    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { origin: own, radius, .. }) =
         (Shape::of(b, q, host, false, tol).ok()?, Shape::of(b, q, f, false, tol).ok()?)
     else {
         return None;
     };
+    // The place on `f`'s own axis level with the host's origin.
+    let origin = own + axis * (origin - own).dot(axis);
     let shape = Shape::Cylinder { origin, axis, e1, e2, radius, inward };
     let sag = (b.size() * 1e-4).max(1e-4);
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)

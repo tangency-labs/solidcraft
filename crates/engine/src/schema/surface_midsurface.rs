@@ -103,7 +103,9 @@ pub struct MidsurfaceParams {
     /// own, 1% of its thickness and at most 0.05 mm. A shell element carries the wall's stiffness at
     /// its mid-surface: a sheet off it by 1% of the thickness changes the wall's bending stiffness by
     /// about 0.1%, and the cap keeps a thick wall's sheet within what an exchanged model's own
-    /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
+    /// tolerance can tell. A round wall whose two faces' axes lie a little apart (a bend's rounds) is
+    /// built when they are no further apart than this. Flat and drafted walls' sheets, and those of
+    /// round walls with one axis, are exact and do not read it.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -158,15 +160,18 @@ pub struct MidsurfacePair {
     /// `thickest` give its range over the same area.
     pub thickness: f64,
     /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness`
-    /// for a flat or round wall. Where that area has a curved edge it is read through points on
-    /// the edge at a sag s of 1e-4 × the body's size (its bounding-box diagonal, mm), never under
-    /// 1e-4 mm: on an arc within s × 2 tan(draft / 2), under a micrometre for most parts. The
-    /// points are a sample, not a bound: on a spline edge with an S-bend the value can be off by
-    /// more. The thickness limits take a pair when its thinnest and thickest both lie within
-    /// them (and the analysis's tolerance).
+    /// for a flat wall or a round one with one axis; for a round wall whose two faces' axes lie a
+    /// little apart, a bound (the radii's difference less how far apart they lie). Where that area
+    /// has a curved edge it is read through points on the edge at a sag s of 1e-4 × the body's size
+    /// (its bounding-box diagonal, mm), never under 1e-4 mm: on an arc within s × 2 tan(draft / 2),
+    /// under a micrometre for most parts. The points are a sample, not a bound: on a spline edge
+    /// with an S-bend the value can be off by more. The thickness limits take a pair when its
+    /// thinnest and thickest both lie within them (and the analysis's tolerance); a round wall whose
+    /// axes lie apart, when its `thickness` does.
     pub thinnest: f64,
     /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness`
-    /// for a flat or round wall. Read as `thinnest` is. `aspect` is read against it.
+    /// for a flat wall or a round one with one axis, and for one with its axes apart the bound on
+    /// the other side. Read as `thinnest` is. `aspect` is read against it.
     pub thickest: f64,
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
@@ -197,7 +202,7 @@ pub struct MidsurfacePair {
     pub aspect: f64,
     /// `high` (built by default) or `review` (needs a decision: see `notes`).
     pub confidence: String,
-    /// Whether the wall is round (two coaxial cylinders).
+    /// Whether the wall is round (two coaxial cylinders, or two a little off coaxial).
     pub round: bool,
     /// `flat`, `drafted`, `round`, or `freeform`: two faces of any kind (at least one neither a
     /// plane nor a cylinder), read through the balls that touch both. A freeform wall's
