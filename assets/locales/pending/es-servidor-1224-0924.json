@@ -7,7 +7,7 @@
     "forms.bridge.blend_range": "La mezcla debe ser un número de 0 a 1.",
     "forms.bridge.help": "Los segmentos son las filas de caras a través del hueco. Con mezcla 1 sigue las caras de ambas aberturas; con 0 va recto. El giro desplaza el emparejamiento en puntos enteros.",
     "forms.bridge.segments_range": "Los segmentos deben ser un número entero de 1 a 64.",
-    "forms.bridge.twist_range": "El giro debe ser un número entero de -256 a 256.",
+    "forms.bridge.twist_range": "El giro debe ser un número entero de −256 a 256.",
     "ui.agent_chat_delete_notes": "Eliminar notas guardadas ({count})",
     "ui.agent_chat_notes_deleted": "Notas guardadas eliminadas. Guarda el diseño para quitarlas de su archivo.",
     "ui.agent_chat_save_notes": "Guardar notas",
