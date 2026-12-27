@@ -11,7 +11,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
-use crate::model::{ConstraintKind, Result, Sketch};
+use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
@@ -166,7 +166,7 @@ fn arc_about_same_centre(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &
 }
 
 /// The one item of `items`, if there is exactly one.
-fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+pub(super) fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     match (items.next(), items.next()) {
         (Some(x), None) => Some(x),
         _ => None,
@@ -382,7 +382,7 @@ fn needs_whole_line(k: &ConstraintKind, c: usize) -> bool {
 
 /// Does `k` depend on where arc `c` ends, not only on the circle it lies on? It cannot move to
 /// that whole circle then.
-fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
+pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
         Midpoint { l, .. } => l == c,
@@ -808,11 +808,17 @@ impl Sketch {
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
+        let mut turned = Vec::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
                 curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
                 match dir {
+                    // A line read back from its other end keeps the way it ran: what turns about it
+                    // (a plane at an angle, #38476) or was offset from it stays on its side.
+                    Some(true) if matches!(new.kind, CurveKind::Line { .. }) => {
+                        turned.push(first_curve + j);
+                    }
                     Some(true) => {
                         reversed.insert(old.id.clone());
                     }
@@ -821,6 +827,11 @@ impl Sketch {
                         unknown_direction.insert(old.id.clone());
                     }
                 }
+            }
+        }
+        for i in turned {
+            if let Some(CurveKind::Line { a, b }) = self.curves.get_mut(i).map(|c| &mut c.kind) {
+                std::mem::swap(a, b);
             }
         }
         // The halves of a circle that is one curve now: the first half's id names the circle.
@@ -889,6 +900,7 @@ impl Sketch {
         // Closed groups recapture the outline; open groups keep its replacement member IDs.
         let keep_groups = (!outside_groups.is_empty() || self.groups.iter().any(|b| b.texts.iter().any(|t| t.link == id)))
             .then(|| std::mem::take(&mut self.groups));
+        let keep_patterns = (keep_groups.is_some() && !self.patterns.is_empty()).then(|| std::mem::take(&mut self.patterns));
         let chain_offsets = self.freeform_chain_offsets.clone();
         self.remove_curves(curves);
         // A rebuild is not a user deletion. An unresolved source must still
@@ -906,6 +918,9 @@ impl Sketch {
         self.links = keep;
         if let Some(groups) = keep_groups {
             self.groups = groups;
+            if let Some(patterns) = keep_patterns {
+                self.patterns = patterns;
+            }
             let rebuilt: Vec<String> = self.link_curves(id).into_iter().filter_map(|i| self.curves.get(i).map(|c| c.id.clone())).collect();
             let rebuilt_points: Vec<String> = self.link_points(id).into_iter().filter_map(|i| self.points.get(i).map(|p| p.id.clone())).collect();
             let existing: BTreeSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
@@ -937,6 +952,7 @@ impl Sketch {
             if !self.try_recapture_group_text(id) {
                 return Err(crate::SketchError::Invalid("rebuilt text cannot be captured by its group".into()));
             }
+            self.prune_patterns();
         }
         Ok(())
     }

@@ -212,7 +212,8 @@ fn ascii_to_text(bytes: &[u8]) -> String {
     let Some(page) = declared_code_page(bytes) else { return String::from_utf8_lossy(bytes).into_owned() };
     let mut out = String::with_capacity(bytes.len());
     // A line break is never a trail byte of the double-byte pages, so a line decodes on its own.
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
+    let mac = crate::carriage_return_ends_lines(bytes);
+    for line in bytes.split_inclusive(|b| *b == b'\n' || (mac && *b == b'\r')) {
         match std::str::from_utf8(line) {
             Ok(text) => out.push_str(text),
             Err(_) => out.push_str(&page.decode_without_bom_handling(line).0),
@@ -227,7 +228,7 @@ fn ascii_to_text(bytes: &[u8]) -> String {
 fn declared_code_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     // A group code reads as the ASCII reader reads it: `009` is 9.
     let group = |code: &[u8]| std::str::from_utf8(code).ok().and_then(|c| c.parse::<i32>().ok());
-    let mut lines = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
+    let mut lines = crate::byte_lines(bytes).map(<[u8]>::trim_ascii);
     let (mut page, mut utf8_version) = (None, false);
     while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
         match (group(code), value) {
@@ -459,5 +460,19 @@ pub(crate) mod tests {
             }
             let _ = binary_to_text(&b);
         }
+    }
+
+    #[test]
+    fn an_old_ascii_dxf_with_carriage_return_line_ends_keeps_its_code_page() {
+        let mut bytes = b"0\rSECTION\r2\rHEADER\r9\r$ACADVER\r1\rAC1015\r9\r$DWGCODEPAGE\r3\rANSI_1252\r0\rENDSEC\r1\rM".to_vec();
+        bytes.extend([0xfc]);
+        bytes.extend(b"ller\r0\rEOF\r");
+        let text = dxf_text_from_bytes(&bytes).unwrap();
+        assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
+        // A CR and LF further down the header is one line end, not two.
+        let at = bytes.windows(8).position(|w| w == b"SECTION\r").unwrap() + 8;
+        bytes.insert(at, b'\n');
+        let text = dxf_text_from_bytes(&bytes).unwrap();
+        assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
     }
 }

@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
+use solidcraft_sketch::{CurveKind, DimFrame, Sketch, dim_frame, dim_layout};
 
 use crate::Session;
 
@@ -3276,6 +3276,34 @@ fn a_driven_dimension_made_driving_and_autoconstrain_dimensions_use_the_design_u
     assert!(lengths.iter().all(|p| p.unit == "in" && p.expr.ends_with(" in")), "{lengths:?}");
 }
 
+/// #40734: a changed angle turns the second line of the dimension about the corner, and the first one
+/// stays where it is. Where the second one can't turn, the first one does.
+#[test]
+fn a_changed_angle_keeps_its_first_line() {
+    for hold_second in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [45, 5]], "infer": false}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [35, 35]], "infer": false}));
+        let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": "45 deg"}));
+        if hold_second {
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l2.start"}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l2.end"}));
+        }
+        for degrees in [60.0, 30.0, 45.0] {
+            run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": format!("{degrees} deg")}));
+            let sk = sketch(&s);
+            let at = |p: &str| sk.point(sk.resolve_point(p).unwrap()).unwrap();
+            let near = |p: &str, x: f64, y: f64| at(p).dist(cad_values::Vec2::new(x, y)) < 1e-6;
+            let (first, second) = (at("l1.end") - at("l1.start"), at("l2.end") - at("l2.start"));
+            let turned = first.cross(second).det_atan2(first.dot(second)).to_degrees();
+            assert!((turned - degrees).abs() < 1e-6, "{degrees}, second held {hold_second}: {turned}");
+            assert!(near("l1.start", 5.0, 5.0), "{degrees}, second held {hold_second}: {:?}", at("l1.start"));
+            let (stays, x, y) = if hold_second { ("l2.end", 35.0, 35.0) } else { ("l1.end", 45.0, 5.0) };
+            assert!(near(stays, x, y), "{degrees}, second held {hold_second}: {stays} at {:?}", at(stays));
+        }
+    }
+}
+
 /// #6070: changing a rectangle side's dimension keeps the side's first corner where it is, so
 /// the side grows from where it was drawn, not from both ends. A centred rectangle (Symmetric
 /// about the axis) still grows both ways, as it must.
@@ -3307,6 +3335,245 @@ fn a_changed_length_dimension_keeps_its_first_point() {
     let width = run(&mut s, "sketch.dimension", json!({"entities": [bottom]}))["param"].as_str().unwrap().to_string();
     run(&mut s, "parameters.change", json!({"name": width, "expression": "60 mm"}));
     assert!((at(&s, "p1").x + 30.0).abs() < 1e-6 && (at(&s, "p2").x - 30.0).abs() < 1e-6, "{:?} {:?}", at(&s, "p1"), at(&s, "p2"));
+}
+
+/// #40731: a corner's new radius moves the arc and the line ends at it. The two lines stay where
+/// they are, in a rectangle without lengths, between lines nothing keeps level, and with the radius
+/// a formula; a corner whose line has a length of its own still solves.
+#[test]
+fn a_changed_corner_radius_leaves_the_lines_where_they_are() {
+    let assert_line = |s: &Session, line: &str, from: [f64; 2], to: [f64; 2]| {
+        let sk = sketch(s);
+        for (end, [x, y]) in [("start", from), ("end", to)] {
+            let at = sk.point(sk.resolve_point(&format!("{line}.{end}")).unwrap()).unwrap();
+            assert!(at.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{line}.{end} is at {at:?}, not at ({x}, {y})");
+        }
+    };
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end", "l2.end", "l3.end", "l4.end"], "radius": "r"}));
+    for (change, r) in [
+        (json!({"name": "r", "expression": "5 mm"}), 5.0),
+        (json!({"changes": {"r": "2 mm"}}), 2.0),
+        (json!({"name": "r", "expression": "14 mm"}), 14.0),
+        (json!({"name": "r", "expression": "3 mm"}), 3.0),
+    ] {
+        run(&mut s, "parameters.change", change);
+        assert_line(&s, "l1", [r, 0.0], [40.0 - r, 0.0]);
+        assert_line(&s, "l2", [40.0, r], [40.0, 30.0 - r]);
+        assert_line(&s, "l3", [40.0 - r, 30.0], [r, 30.0]);
+        assert_line(&s, "l4", [0.0, 30.0 - r], [0.0, r]);
+        assert!((sketch(&s).radius(4).unwrap() - r).abs() < 1e-6);
+    }
+
+    // Nothing keeps these two lines level or upright: they turned. The radius is worked out from `t`.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "1.5 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "t * 2"}));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "4 mm"}));
+    assert_line(&s, "l1", [0.0, 0.0], [32.0, 0.0]);
+    assert_line(&s, "l2", [40.0, 8.0], [40.0, 30.0]);
+
+    // The straight part of `l1` is 37 long and stays so: the corner has to move.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    let r = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length"}));
+    let radius =
+        sketch(&s).constraints.iter().find_map(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Radius { .. }).then(|| c.param.clone())?);
+    run(&mut s, "parameters.change", json!({"name": radius.expect("the radius has a parameter"), "expression": "5 mm"}));
+    let sk = sketch(&s);
+    let end = |p: &str| sk.point(sk.resolve_point(p).unwrap()).unwrap();
+    assert!((end("l1.start").dist(end("l1.end")) - 37.0).abs() < 1e-6 && (sk.radius(4).unwrap() - 5.0).abs() < 1e-6, "{r}");
+}
+
+/// A tab 60 mm long with a round end of radius 10, its sides `lean` degrees off parallel each and
+/// held by nothing but the arc, before and after its radius is changed to `radius`.
+fn tab_given_a_radius(lean: f64, radius: f64) -> [Sketch; 2] {
+    let (sin, cos) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+    let (x, y) = (50.0 + 10.0 * sin, 10.0 * cos);
+    let base = y + x * sin / cos;
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[x, y], [0, base], [0, -base], [x, -y]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [50, 0], "start": [x, -y], "end": [x, y]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.start", "b": "l3.end"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.end", "b": "l1.start"}));
+    for side in ["l1", "l3"] {
+        run(&mut s, "sketch.constraint.tangent", json!({"a": side, "b": "a1"}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "r"}));
+    let before = sketch(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": format!("{radius} mm")}));
+    [before, sketch(&s)]
+}
+
+/// The round end of a tab whose sides are nearly parallel stays in its place when its radius
+/// changes from 10 to 8 or 12. Scaled about the point where the sides meet, `10 / sin(lean)` away, it
+/// slid along the tab by `2 / sin(lean)`: 11.5 mm at 10 degrees, 57 at 2 and 229 at a half. From
+/// 14.5 degrees, where that point is 4 radii away, it is a corner like any other: the sides stay
+/// where they are.
+#[test]
+fn a_changed_radius_leaves_the_round_end_of_a_tapered_tab_in_its_place() {
+    for lean in [0.001, 0.5, 2.0, 10.0, 14.4, 14.6, 20.0] {
+        for radius in [8.0, 12.0] {
+            let [before, after] = tab_given_a_radius(lean, radius);
+            let case = format!("{lean} degrees, radius {radius}");
+            let arc = after.curves.iter().position(|c| matches!(c.kind, CurveKind::Arc { .. })).unwrap();
+            assert!((after.radius(arc).unwrap() - radius).abs() < 1e-6, "{case}");
+            assert_eq!(before.points.len(), after.points.len(), "{case}");
+            let far = before.points.iter().zip(&after.points).map(|(p, q)| p.pos.dist(q.pos)).fold(0.0, f64::max);
+            if lean < 14.5 {
+                assert!(far < 5.0, "{case}: a point moved {far} mm");
+            } else {
+                let slid = 2.0 / f64::to_radians(lean).det_sin();
+                assert!((far - slid).abs() < 1e-6, "{case}: the arc moved {far} mm, not {slid}");
+            }
+        }
+    }
+}
+
+/// #40731: one edit gives the corners a new radius and takes a copy out of a pattern drawn before
+/// them, so the corners' points move up the list. The edit goes through as it did before, with the
+/// outline still square: by one formula, by two parameters, and with a second pattern growing by the
+/// copy the first loses, which leaves as many points as before.
+#[test]
+fn a_changed_corner_radius_goes_with_fewer_pattern_copies() {
+    let new_values = [json!({"n": "5"}), json!({"n": "5", "r": "4 mm"}), json!({"n": "5", "q": "4", "r": "4 mm"})];
+    for (radius, changes, r, circles) in [("n * 1 mm", 0, 5.0, 8), ("r", 1, 4.0, 8), ("r", 2, 4.0, 9)] {
+        let mut s = new_sketch();
+        for (name, expression, unit) in [("n", "6", ""), ("q", "3", ""), ("r", "6 mm", "mm")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": unit}));
+        }
+        run(&mut s, "sketch.circle.center", json!({"center": [120, 60], "radius": 2}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [150, 60], "count": "n"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [120, 160], "radius": 2}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c7"], "center": [150, 160], "count": "q"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80, 60], [0, 60]], "closed": true}));
+        run(&mut s, "sketch.fillet", json!({"points": ["l1.end", "l2.end", "l3.end", "l4.end"], "radius": radius}));
+        run(&mut s, "parameters.change", json!({"changes": new_values[changes].clone()}));
+        let sk = sketch(&s);
+        let count = |arc: bool| {
+            sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. }) == arc && !matches!(c.kind, CurveKind::Line { .. })).count()
+        };
+        assert_eq!((count(true), count(false)), (4, circles), "{changes}");
+        for (i, c) in sk.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Arc { .. })) {
+            assert!((sk.radius(i).unwrap() - r).abs() < 1e-6, "{changes}: {}", c.id);
+        }
+        // The solve that shares the change out moves these ends by about 2 mm.
+        for (end, [x, y]) in [
+            ("l1.start", [r, 0.0]),
+            ("l1.end", [80.0 - r, 0.0]),
+            ("l2.start", [80.0, r]),
+            ("l2.end", [80.0, 60.0 - r]),
+            ("l3.start", [80.0 - r, 60.0]),
+            ("l3.end", [r, 60.0]),
+            ("l4.start", [0.0, 60.0 - r]),
+            ("l4.end", [0.0, r]),
+        ] {
+            let at = sk.point(sk.resolve_point(end).unwrap()).unwrap();
+            assert!(at.dist(cad_values::Vec2::new(x, y)) < 2.5, "{changes}: {end} is at {at:?}, far from ({x}, {y})");
+        }
+    }
+}
+
+/// #40731: the lines beside a corner stay where they are too when the corner takes its new radius
+/// from a circle, through Equal.
+#[test]
+fn a_corner_equal_to_a_circle_leaves_its_lines_where_they_are() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 10], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius"}));
+    let made = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": 3}));
+    run(&mut s, "sketch.delete", json!({"entities": made["created"]["dimensions"]}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "a1"}));
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "5 mm"}));
+    let sk = sketch(&s);
+    for (end, [x, y]) in [("l1.start", [0.0, 0.0]), ("l1.end", [35.0, 0.0]), ("l2.start", [40.0, 5.0]), ("l2.end", [40.0, 30.0])] {
+        let at = sk.point(sk.resolve_point(end).unwrap()).unwrap();
+        assert!(at.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{end} is at {at:?}, not at ({x}, {y})");
+    }
+}
+
+/// #41698: a corner radius raised past what fits is refused with the corner and the radius it must
+/// stay below, not as a sketch that flips over. The limits follow from the outline: a round of
+/// radius r takes r / tan(half the corner's angle) of each line beside it.
+#[test]
+fn a_corner_radius_past_what_fits_names_the_corner_and_the_limit() {
+    let refused = |points: Value, rounds: Value, radius: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        for end in ["l1.start", "l1.end", "l2.end", "l3.end"] {
+            run(&mut s, "sketch.constraint.fix", json!({"entity": end}));
+        }
+        run(&mut s, "sketch.fillet", json!({"points": rounds, "radius": "r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let why = s.execute("parameters.change", &json!({"name": "r", "expression": radius})).unwrap_err().to_string();
+        assert_eq!(s.doc.param("r").unwrap().expr, "3 mm", "the value was changed: {why}");
+        assert!(why.contains("the values were not changed") && !why.contains("flip"), "{why}");
+        why
+    };
+    let four = json!(["l1.start", "l1.end", "l2.end", "l3.end"]);
+    let rectangle = json!([[0, 0], [40, 0], [40, 30], [0, 30]]);
+    // Two rounds share the 30 mm side, each taking its own radius of it: 15.
+    let why = refused(rectangle.clone(), four.clone(), "20 mm");
+    assert!(why.contains("radius 20 mm") && why.contains("smaller than 15 mm"), "{why}");
+    // One round has the whole 30 mm side.
+    let why = refused(rectangle, json!(["l1.end"]), "31 mm");
+    assert!(why.contains("radius 31 mm") && why.contains("rounded corner a1") && why.contains("smaller than 30 mm"), "{why}");
+    // The short side of this trapezoid is 30 long. The slanted sides run (45, 154), so at its ends
+    // tan(half)^2 = (L + 45) / (L - 45) with L = |(45, 154)|, and each round has 15 mm: r = 15 tan(half).
+    let why = refused(json!([[60, 0], [15, -154], [-15, -154], [-60, 0]]), four, "21 mm");
+    let slant = (45.0 * 45.0 + 154.0 * 154.0_f64).sqrt();
+    let limit = 15.0 * ((slant + 45.0) / (slant - 45.0)).sqrt();
+    let named: f64 = why.split("smaller than ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+    assert!((named - limit).abs() < 1e-5, "{named}, not {limit}: {why}");
+
+    // One round of the 30 mm side shrinks as the other grows (10 and 10, then 24 and 7.2): the side
+    // has room up to r = 22.5, not the 20 it has beside a round of 10, so no limit is named.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    for end in ["l1.start", "l1.end", "l2.end", "l3.end"] {
+        run(&mut s, "sketch.constraint.fix", json!({"entity": end}));
+    }
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "r"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l2.end"], "radius": "12 mm - r / 5"}));
+    let why = s.execute("parameters.change", &json!({"name": "r", "expression": "24 mm"})).unwrap_err().to_string();
+    assert!(why.contains("the values were not changed") && !why.contains("smaller than"), "{why}");
+}
+
+/// #41698: the outline is tied to a projected rectangle that the same edit makes shorter, 30 to 20
+/// mm, as the radii grow from 3 to 16 mm. There is room up to 10 mm then, and not the 15 mm the
+/// outline had room for before the edit, so no limit is named.
+#[test]
+fn no_radius_limit_is_named_when_the_projected_outline_moves_too() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let refs: Vec<Value> = ["l1", "l2", "l3", "l4"].iter().map(|c| json!({"sketch": "Source", "curve": c})).collect();
+    run(&mut s, "sketch.project", json!({"refs": refs}));
+    let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}));
+    let lines: Vec<String> = curve_ids(&outline);
+    let corners: Vec<String> = lines.iter().map(|l| format!("{l}.start")).collect();
+    run(&mut s, "sketch.fillet", json!({"points": corners, "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let alone = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(alone.contains("smaller than 15 mm"), "{alone}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "30 mm - (r - 3 mm) * 10 / 13"}));
+    let both = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(both.contains("the values were not changed") && !both.contains("smaller than"), "{both}");
 }
 
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the

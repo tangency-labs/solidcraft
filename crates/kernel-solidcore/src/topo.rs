@@ -384,6 +384,26 @@ pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
 }
 
+/// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
+/// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
+/// that crosses the cylinder's own periodic seam. Reads exact geometry only.
+pub fn seam_face_pairs(b: &Body) -> Vec<(usize, usize)> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut pairs = Vec::new();
+    for e in 0..faces.edge_count() {
+        let fs = faces.edge_faces(e);
+        if let [x, y] = fs.as_slice()
+            && *x != *y
+            && is_seam(&faces, e, &fs)
+            && (keep.is_empty() || !on_split_line(&faces.edge_points(e), keep))
+        {
+            pairs.push((*x, *y));
+        }
+    }
+    pairs
+}
+
 /// Most record edges [`whole_edge`] gathers into one edge.
 pub(crate) const MAX_PIECES: usize = 4096;
 
@@ -712,10 +732,19 @@ fn polygon_area(faces: &Faces, f: usize) -> f64 {
 /// (#35280).
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let body_tol = b.tolerance().max(1e-9);
-    let faces = Faces::of(b, body_tol);
+    // Of a moved part, its record is not made for the counts: that proves the bound of every
+    // offset face again, which nothing here reads (#26513).
+    let looked_at = b.record.moved_to_look_at();
+    let faces = match &looked_at {
+        Some(record) => Faces::new(b, record, body_tol),
+        None => Faces::of(b, body_tol),
+    };
     let nf = faces.face_count();
     let tiny = (body_tol * 1e-3).min(1e-9).det_powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    // A move keeps every area, so a moved part's faces are measured where it was made.
+    let made_at = OnceCell::new();
+    let area = |f: usize| face_area_exact(made_at.get_or_init(|| b.before_its_move()).as_ref().unwrap_or(b), f);
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && area(f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two
@@ -1140,7 +1169,34 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     let seam = crate::build::SEAM_ANGLE;
     let holes = if r_in > 0.0 { vec![Loop2::circle_from(Vec2::ZERO, r_in, seam).reversed()] } else { Vec::new() };
     let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, r_out, seam), holes };
-    let ring = crate::extrude(&plane, &[region], 0.0, a1 - a0)?.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
+    // Validate the extrusion as usual, but avoid building and importing a probe beyond a
+    // free end. Only a conservative solid box can rule out material, never a display mesh.
+    let mut plans = crate::build::extrusion_plans(&plane, std::slice::from_ref(&region), 0.0, a1 - a0, None, Ok)?;
+    let plan = plans.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
+    // A probe the sweep would refuse (a radius past its largest coordinate) is built, for that
+    // refusal, wherever it lies; a stopped probe stops before the body's bounds are measured
+    // (a placed copy's first measure imports its source, which no stop interrupts).
+    let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
+    if !b.is_mesh() && plan.within_sweep_limits(&plane) {
+        if stopped() {
+            return Err(crate::watch::cancelled_error("ring"));
+        }
+        if let Ok((bb, _)) = b.conservative_bounds() {
+            let [lo, hi] = cad_geom::vec_geom::span_along(bb.min, bb.max, plane.origin, plane.normal());
+            // Leave more than both tolerance zones (including the ring's 2e-5 mm) and
+            // projection roundoff. Close calls, including a touching cap, take the boolean.
+            let scale = bb.min.len() + bb.max.len() + plane.origin.len() + r_out + plan.distance;
+            let gap = 4.0 * (b.tolerance().abs() + 2e-5) + 128.0 * f64::EPSILON * scale;
+            if lo.is_finite() && hi.is_finite() && (hi < -gap || lo > plan.distance + gap) {
+                // (a stop while the bounds were measured)
+                if stopped() {
+                    return Err(crate::watch::cancelled_error("ring"));
+                }
+                return Ok(false);
+            }
+        }
+    }
+    let ring = plan.build(&plane)?;
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
 }
 

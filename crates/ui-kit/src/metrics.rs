@@ -86,6 +86,19 @@ pub(super) fn header_column(ui: &Ui, text: &str) -> f32 {
     (label_width(ui, text) + t.space_4).clamp(base, base * LABEL_COLUMN_MAX).min(base * TABLE_COLUMN_BASIS * 0.5)
 }
 
+/// Base label column width for a row of `row_width` before any growth: wide manager and wide
+/// feature cards use the approved 104 pt column; compact cards use `form_label_width`.
+pub(super) fn base_label_width(row_width: f32) -> f32 {
+    let t = Tokens::get();
+    if row_width >= t.form_card_width + t.space_24 * 2.0 { t.form_label_width + t.space_24 + t.space_10 } else { t.form_label_width }
+}
+
+/// Label/control gutter for a row of `row_width` before any growth.
+pub(super) fn base_label_gap(row_width: f32) -> f32 {
+    let t = Tokens::get();
+    if row_width >= t.form_card_width + t.space_24 * 2.0 { t.space_10 } else { t.space_8 }
+}
+
 /// Allocate exactly one control-height row. Long labels elide; controls cannot widen the card.
 /// The design's label column is `form_label_width` wide; a dialog with longer labels widens the
 /// column for all of its rows (up to 1.6 times that), so the controls still line up and labels
@@ -99,9 +112,10 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         return width.min(row_width * 0.6);
     }
     let t = Tokens::get();
-    // Wide manager cards use the approved 104 pt label column; compact cards retain room
-    // for their existing controls. Both sizes derive from the same form/spacing tokens.
-    let base = if row_width >= t.form_card_width + t.space_24 * 2.0 { t.form_label_width + t.space_24 + t.space_10 } else { t.form_label_width };
+    let grow = ui.stack().iter().find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied();
+    // Decide narrow vs wide once from the card's width before growth so widening a card never
+    // shifts its own baseline while wide dialogs keep their 104 pt column.
+    let base = base_label_width(grow.map_or(row_width, |grow| grow.base_row_width));
     let natural = label_width(ui, text);
     // The widest label the form's rows above this one were given room for in this pass; None
     // for its first row of the pass.
@@ -124,7 +138,6 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         }
         None => natural,
     };
-    let grow = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)).copied();
     let column = |widest: f32| {
         let needed = widest + t.space_4;
         if grow.is_some() { needed.max(base).min(row_width * 0.7) } else { needed.clamp(base, base * LABEL_COLUMN_MAX).min(row_width * 0.5) }
@@ -135,17 +148,23 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
     if above.is_some_and(|above| column(widest) - column(above) > 0.5) {
         ui.ctx().request_discard("form label column grew below its first rows");
     }
-    if let Some(key) = grow {
+    if let Some(grow) = grow {
+        let key = grow.key;
         // A growing card (#10620): labels up to the ordinary 1.6x cap keep the design's card
         // width; a longer label grows the column past the cap, and the extra the card must
         // gain is published under `key` so the card widens by the same amount and the
         // control column keeps its design width.
-        let extra = (widest + t.space_4 - base * LABEL_COLUMN_MAX).max(0.0);
+        let needed_label = (widest + t.space_4).max(base);
+        let extra = (needed_label - base * LABEL_COLUMN_MAX).max(0.0);
         let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
         if (extra - previous).abs() > 0.5 {
             ui.ctx().request_discard("dialog label column width");
         }
-        ui.ctx().data_mut(|d| d.insert_temp(key, extra));
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(key, extra);
+            d.insert_temp(super::Panel::label_needed_key(key), (pass, needed_label));
+        });
     }
     column(widest)
 }
@@ -189,9 +208,12 @@ pub(super) fn label_gap(ui: &Ui, width: f32) -> f32 {
     let t = Tokens::get();
     if ui.stack().iter().any(|node| node.tags().contains(super::layout::FIXED_LABEL)) {
         t.space_14
-    } else if width >= t.form_card_width + t.space_24 * 2.0 {
-        t.space_10
     } else {
-        t.space_8
+        let basis = ui
+            .stack()
+            .iter()
+            .find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL))
+            .map_or(width, |grow| grow.base_row_width);
+        base_label_gap(basis)
     }
 }
