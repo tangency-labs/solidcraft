@@ -24,6 +24,8 @@ import re
 import sys
 from pathlib import Path
 
+import solidcraft as sc
+
 TASKS = {
     "quadruped": {
         "prompt": "Design a full quadruped robot assembly using high torque hobby servos, including mounting points for a Raspberry Pi 5.",
@@ -117,8 +119,6 @@ def _rect(holes: list[dict], a_len: float, b_len: float, tol: float) -> list[lis
 
 
 def facts(design: str, task: str = "quadruped") -> dict:
-    import solidcraft as sc
-
     out: dict = {}
     with sc.headless(design=design, allow_paths=[str(Path(design).parent)]) as d:
         bodies = d.measure(summary=True).get("bodies", [])
