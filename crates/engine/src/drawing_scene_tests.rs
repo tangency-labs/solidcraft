@@ -260,6 +260,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            alternate_unit: None,
             number: Default::default(),
             language: String::new(),
             font: String::new(),
@@ -267,6 +268,7 @@ fn labels(record: &Sheet) -> Set {
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
             ends: Vec::new(),
         },
+        Default::default(),
         &[],
         true,
     )
@@ -530,6 +532,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             tolerance: 0.01,
             variable_unit: Default::default(),
             radians_trig: false,
+            units: None,
         })
     });
     for bad in cases {
@@ -1373,6 +1376,10 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     let (mut s, first, _) = front_and_top();
     let drawing = ids::encode(s.open_drawing.unwrap());
     let source = s.drawing("test").unwrap().sources[0].id;
+    // Steel from the start: without a material there is no mass to read, before or after.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let second = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].as_str().and_then(ids::decode).unwrap();
     let mut block = solidcraft_geom::title_block::default_block();
     let mass = block.cells.iter_mut().find_map(|c| if let CellKind::Text(text) = &mut c.kind { Some(text) } else { None }).unwrap();
@@ -1384,6 +1391,7 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new_body"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Tower"], "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
 
     // Back and forth between the sheets, each is its own.
@@ -1395,6 +1403,9 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
     assert_eq!(bytes(&settled(&mut s, first).scene), bytes(&built(&s, first).scene));
     assert_ne!(shown(&s), with_tower, "the mass read from the model as it is");
+    for cells in [shown(&s), with_tower] {
+        assert!(cells.iter().any(|cell| cell.text.ends_with("kg")), "a mass both times: {:?}", cells.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
 }
 
 #[test]
@@ -1410,7 +1421,7 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     let drawing = s.open_drawing.unwrap();
     let record = s.drawing("test").unwrap();
     let (sheet, source) = (record.sheets[0].id, record.sources[0].id);
-    let mut block = solidcraft_geom::title_block::default_block();
+    let mut block = solidcraft_geom::title_block::iso_7200_block();
     for (cell, property) in [("identification_number", "Num"), ("title", "Name")] {
         let cell = block.cells.iter_mut().find(|c| c.name == cell).unwrap();
         let CellKind::Text(text) = &mut cell.kind else { panic!("expected a text cell") };
@@ -1586,6 +1597,23 @@ fn changing_the_text_height_draws_the_dimensions_again() {
     assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
 }
 
+/// Another date format sets the title block's date again and no dimension (#22084), as none shows a
+/// date; another language sets them again.
+#[test]
+fn changing_the_date_format_draws_no_dimension_again() {
+    use crate::drawing_dimension_paper::dimension_texts;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    settled(&mut s, sheet);
+    dimension_texts::take();
+    run(&mut s, "drawing.set", json!({"dates": "day_month_year_dot"}));
+    settled(&mut s, sheet);
+    assert_eq!(dimension_texts::take(), 0);
+    run(&mut s, "drawing.set", json!({"language": "de"}));
+    settled(&mut s, sheet);
+    assert!(dimension_texts::take() > 0);
+}
+
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
 /// sheet's dimensions again, as a change of units does, instead of keeping the numbers drawn before.
 /// 100 mm is 3.94 in as a decimal and 3 15/16 in as sixteenths.
@@ -1712,6 +1740,21 @@ fn a_fractions_tolerance_is_checked_from_the_fraction_it_shows() {
     assert!(read(&mut s, sixteenths).1, "at halves the drawing's dimension reads 4");
 }
 
+/// A drawing's second unit is part of what its dimensions are drawn in (#22084): setting one draws
+/// the sheet's dimensions again with the second value under the first, as a fresh sheet draws them,
+/// and taking it away draws them as they were.
+#[test]
+fn changing_the_second_unit_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let one = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"alternate_unit": {"unit": "in", "decimals": 2, "place": "below"}}));
+    let two = settled(&mut s, sheet);
+    assert_ne!(bytes(&two.scene), bytes(&one.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&two.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"alternate_unit": null}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&one.scene), "and back");
+}
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.
@@ -1772,6 +1815,8 @@ fn a_title_blocks_text_follows_the_model_state_alone() {
     let without_tower = s.model.clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new_body"}));
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
+    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     settled(&mut s, sheet);
     let shown = |s: &Session| s.drawing_scenes.last.as_ref().unwrap().cells.clone();
@@ -3972,7 +4017,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let (text, _) = block_text(record, &lettering, &[], true).unwrap();
+    let (text, _) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));
@@ -4207,6 +4252,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 text_height: None,
                 text_direction: None,
                 length_format: None,
+                alternate_unit: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {
@@ -4216,6 +4262,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 number: Some("⌀1.00".into()),
                 label: Some(LabelKind::Diameter),
                 tolerance: None,
+                second_line: None,
                 warnings: vec![],
                 members: vec![],
                 exact: true,
@@ -5514,6 +5561,96 @@ fn a_job_is_dropped_after_an_edit_an_undo_a_reopen_or_a_cancel() {
         assert_eq!(untouched(&mut s, sheet), was, "{order}");
         assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene), "{order}");
     }
+}
+
+/// A shaded block and a second body beside it, the front view at 1:1 centred at (200, 150) drawing
+/// them both: the session, the sheet and the view.
+fn shaded_front_of_two() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Spare", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200.0, 150.0], "visual_style": "shaded"});
+    let id = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    (s, sheet, id)
+}
+
+/// A change to what is shown alone, as a click on the sheet or the browser's eye makes it: it moves
+/// the session's revision, not the design or the model (#36127).
+fn only_what_is_shown_changes() -> [(&'static str, Box<dyn Fn(&mut Session, u64)>); 2] {
+    [
+        (
+            "a selection",
+            Box::new(|s, view| {
+                let item = json!({"type": "drawing", "drawing": ids::encode(s.open_drawing.unwrap()), "object": ids::encode(view)});
+                assert_eq!(run(s, "select.set", json!({"items": [item]}))["selected"], 1);
+            }),
+        ),
+        ("hiding a body", Box::new(|s, _| drop(run(s, "browser.visibility", json!({"items": ["Spare"], "visible": false}))))),
+    ]
+}
+
+/// A selection or a hidden body while a view's lines are worked out doesn't throw them away (#36127):
+/// the model they were drawn from is the model now. They are taken, the view is up to date and drawn
+/// once, and the sheet is the built one.
+#[test]
+fn a_job_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        extract(&mut s, sheet).unwrap();
+        let done = begin(&mut s).unwrap().run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(!extract(&mut s, sheet).unwrap().stale.contains(&view), "{order}");
+        assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene), "{order}");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: drawn once");
+    }
+}
+
+/// The same for a picture's setup (#36127): a selection or a hidden body leaves it taken.
+#[test]
+fn a_pictures_setup_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        let mut answer = extract(&mut s, sheet).unwrap();
+        while !answer.stale.is_empty() {
+            let done = begin(&mut s).unwrap().run();
+            assert!(finish(&mut s, done));
+            answer = extract(&mut s, sheet).unwrap();
+        }
+        let job = begin(&mut s).expect("its picture's setup");
+        assert!(matches!(job.0, Work::Picture(_)), "{order}");
+        let done = job.run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(s.drawing_scenes.picturing.as_ref().is_some_and(|p| !p.rows.preparing()), "{order}: its triangles placed");
+        assert!(begin(&mut s).is_none(), "{order}: set up, its bands are step's");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: the lines are not drawn again");
+    }
+}
+
+/// A view that shows only what the design shows still drops its job when a body it draws is hidden
+/// meanwhile: it resolves differently (#22107, #36127), unlike a selection.
+#[test]
+fn a_job_of_a_view_that_follows_the_design_is_dropped_after_a_hide() {
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made =
+        run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:2", "position_mm": [100.0, 200.0], "shows": "design"}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    extract(&mut s, sheet).unwrap();
+    let done = begin(&mut s).unwrap().run();
+    run(&mut s, "browser.visibility", json!({"items": ["Door"], "visible": false}));
+    assert!(!finish(&mut s, done));
+    assert_eq!(s.drawing_scenes.projections, 0);
+    assert_eq!(extract(&mut s, sheet).unwrap().stale, vec![view]);
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
 }
 
 /// A result is dropped too when what it was asked from changes without the session's revision
@@ -7033,7 +7170,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
@@ -11144,7 +11281,7 @@ fn a_detail_view_draws_its_region_cut_to_its_window_and_its_mark_on_the_parent()
     let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
     assert_eq!((made["scale"]["text"].as_str(), made["letter"].as_str()), (Some("1:1"), Some("A")), "{made}");
     let d = s.drawing("test").unwrap().clone();
-    assert_eq!(d.label_text(detail).as_deref(), Some("DETAIL A\nSCALE 1:1"));
+    assert_eq!(d.label_text(detail, &|words| crate::paper_words::resolve(&d.language, words)).as_deref(), Some("DETAIL A\nSCALE 1:1"));
     let scene = built(&s, sheet);
     let status = scene.views.iter().find(|v| v.view == detail).map(|v| v.status.clone());
     assert_eq!(status, Some(Status::Drawn));
@@ -11196,7 +11333,7 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
     assert_eq!(made["letter"].as_str(), Some("A"), "{made}");
     let d = s.drawing("test").unwrap().clone();
-    assert_eq!(d.label_text(section).as_deref(), Some("A-A"), "its scale is its sheet's");
+    assert_eq!(d.label_text(section, &|words| crate::paper_words::resolve(&d.language, words)).as_deref(), Some("A-A"), "its scale is its sheet's");
     let scene = built(&s, sheet);
     // The cut on the parent: the front view at 1:2 centred at (150, 150) maps its plane's x 50 to paper
     // x 150, and y -10 and 70 to y 140 and 180.

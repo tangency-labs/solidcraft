@@ -174,6 +174,7 @@ impl Fixture {
             text_height: None,
             text_direction: None,
             length_format: None,
+            alternate_unit: None,
             first_end: None,
             second_end: None,
             extension_from_point: false,

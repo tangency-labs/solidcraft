@@ -12,6 +12,7 @@
 //! | `calc_quad_num` (private)    | `sm_CalcQuadNum` (file static, unit `topology.loopuse`) |
 //! | `WindingHull` (crate)        | none (a shortcut for `sm_AssertTestFace37`)    |
 //! | `WalkExclusion` (crate)      | none (a shortcut for `SmFace::PointClassify`)  |
+//! | `FaceWalkIndex` (crate)      | none (`loop/face_index.rs`)                    |
 //!
 //! Deviations:
 //! - **Topology.** The loop is a [`LoopId`] of a [`Brep`], taken mutably: upstream's
@@ -79,6 +80,10 @@ use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
+
+mod face_index;
+
+pub(crate) use face_index::{FaceWalkIndex, NearWalk};
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -303,10 +308,15 @@ pub fn contains_uv_point(
         surface,
         uv,
         tol_3d,
+        None,
     )
 }
 
 /// Shared containment walk, with lazy trim creation limited to mutable topology.
+///
+/// With `near` (from a [`FaceWalkIndex`] of the loop's face as it is), only the edge uses
+/// it names are looked at: every other one is passed over by the walk anyway (the index's
+/// docs), so the answer is the same.
 pub(crate) fn contains_uv_point_with_topology(
     k: &Kernel,
     b: &mut QueryTopology<'_>,
@@ -314,6 +324,7 @@ pub(crate) fn contains_uv_point_with_topology(
     surface: Option<&Surface>,
     uv: Point2,
     _tol_3d: f64,
+    near: Option<NearWalk<'_>>,
 ) -> Result<UvContainment> {
     k.work_counters.add_loop_walk();
     // Work from Loopuses, because they will give us an ordered list of Edgeuses.
@@ -321,7 +332,13 @@ pub(crate) fn contains_uv_point_with_topology(
         .loop_(l)?
         .loopuse
         .ok_or_else(|| null("ContainsUVPoint: loop without loop use"))?;
-    let eus = eu1::loopuse_edgeuses(b, lu)?;
+    let listed;
+    let eus: &[EdgeuseId] = if let Some(near) = near {
+        near.edge_uses
+    } else {
+        listed = eu1::loopuse_edgeuses(b, lu)?;
+        &listed
+    };
     let Some(&last_eu) = eus.last() else {
         // could be a vertex loopuse
         return Ok(UvContainment::of(PointContainment::Outside));
@@ -466,8 +483,19 @@ pub(crate) fn contains_uv_point_with_topology(
         // `last_end_param` and `last_end_uv` are then not its end, only the quadrant is
         let mut stale_end = false;
 
-        // Now start the outer loop, on Edgeuses.
-        for &this_eu in &eus {
+        // Now start the outer loop, on Edgeuses: with an index, on those it names, until the
+        // walk starts over.
+        let named = near.filter(|_| skip_far).map(|n| n.near);
+        let mut after_last = 0;
+        for at in 0..named.map_or(eus.len(), <[usize]>::len) {
+            let at = named.map_or(Some(at), |named| named.get(at).copied());
+            let Some((at, &this_eu)) = at.and_then(|at| Some((at, eus.get(at)?))) else {
+                continue;
+            };
+            // those passed over lie in the quadrant the walk is in, as below
+            stale_end |= at > after_last;
+            after_last = at + 1;
+            k.work_counters.add_loop_walk_candidate();
             let this_edge = edge_of(b, this_eu)?;
 
             // low work: see if TgtPoint is on this EdgeCurve
@@ -1000,7 +1028,6 @@ fn far_quadrant(k: &Kernel, b: &Brep, eu: EdgeuseId, origin: Point3, tol_uv: f64
 /// within the convex hull of its control points (their box).
 fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)> {
     use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     let edge = b.edge(edge_of(b, eu).ok()?).ok()?;
@@ -1053,36 +1080,14 @@ fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)
         _ => return None,
     };
     let nurb = trim.nurb.as_ref()?;
-    let p = nurb.degree();
-    let cpts = nurb.cpts();
-    let well_made = p >= 1
-        && cpts.len() > p
-        && nurb.knots().len() == cpts.len() + p + 1
-        && nurb
-            .knots()
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if a <= b));
     let domain = trim.natural_interval();
     let within = edge.interval.min() >= domain.min()
         && edge.interval.max() <= domain.max()
         && in_hull_domain(nurb, &edge.interval);
-    if !(well_made && within && evaluates_everywhere(nurb.knots(), p))
-        || trim.is_out_of_bounds_enabled()
-    {
+    if !within || trim.is_out_of_bounds_enabled() {
         return None;
     }
-    for c in cpts {
-        if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
-            return None;
-        }
-        let e = c.to_euclid();
-        if !(e.x.is_finite() && e.y.is_finite()) {
-            return None;
-        }
-        lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
-        hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
-    }
-    (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
+    nurb.trim_hull()
 }
 
 /// The most boxes [`trim_boxes`] or [`edge_curve_boxes`] makes in one call: past this the
@@ -1343,7 +1348,9 @@ fn with_solve_slack(ivl: &Extent1d) -> Extent1d {
 fn in_hull_domain(nurb: &crate::nurbs::crv_basic::Curve, ivl: &Extent1d) -> bool {
     let (p, knots) = (nurb.degree(), nurb.knots());
     let n = nurb.cpts().len();
-    if !knots.windows(2).all(|w| matches!(w, [a, b] if a <= b)) {
+    // the kept answer first: a point tested against a face asks this of every trim
+    if !(nurb.knots_are_nondecreasing() || knots.windows(2).all(|w| matches!(w, [a, b] if a <= b)))
+    {
         return false;
     }
     let (Some(&first), Some(&last), Some(&lo), Some(&hi)) =
@@ -1353,23 +1360,6 @@ fn in_hull_domain(nurb: &crate::nurbs::crv_basic::Curve, ivl: &Extent1d) -> bool
     };
     let widened = with_solve_slack(ivl);
     widened.min().max(first) >= lo && widened.max().min(last) <= hi
-}
-
-/// Not upstream: whether a B-spline of degree `p` on `knots` (nondecreasing, as many as
-/// its control points call for) evaluates at every finite parameter, points and
-/// derivatives (`sm_CrvEval`, `sm_CrvDerivs`): a degree below the evaluators' scratch
-/// bounds, finite knots, and every positive knot gap far above the `1e-24` (basis) and
-/// `SM_EFF_ZERO_SQ` (derivative) divisor guards. Each divisor they test is a difference
-/// of two knots on either side of the evaluated span (which `FindSpan` returns nonempty),
-/// so it is at least that span's length less a few roundings of the knots' size.
-fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
-    let size = knots.iter().fold(0.0_f64, |m, u| m.max(u.abs()));
-    let shortest = 1e-12 * (1.0 + size);
-    p < crate::nurbs::knots::MAX_DEGREE
-        && size.is_finite()
-        && knots
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if b == a || b - a >= shortest))
 }
 
 /// Not upstream: what a point classification of face `f` at `uv` needs to leave out an
@@ -2185,6 +2175,13 @@ mod tests {
                 5.0 * crate::math::det::sin(a),
             ]
         };
+        outline(&(0..n).map(corner).collect::<Vec<_>>())
+    }
+
+    /// [`polygon`] with the given corners.
+    fn outline(corners: &[[f64; 2]]) -> Brep {
+        let n = u32::try_from(corners.len()).unwrap();
+        let corner = |i: u32| corners[(i % n) as usize];
         let mut b = square(plane(), true, &[]);
         let ids = |i: u32| (EdgeuseId::from_index(i % n), VertexId::from_index(i % n));
         for i in 0..n {
@@ -2225,6 +2222,149 @@ mod tests {
             }
         }
         b
+    }
+
+    /// Face 0's classification at `uv` as [`crate::query::face::p2::point_classify`] gives it
+    /// and as it is with `index`, as debug text, and the edge uses the second one looked at.
+    fn classified_by_index(
+        b: &mut Brep,
+        index: &crate::query::face::p2::FaceClassifyIndex,
+        uv: [f64; 2],
+        outer_only: bool,
+    ) -> (String, String, u64) {
+        let k = Kernel::default();
+        let mut classify = |index| {
+            k.work_counters.reset();
+            let mut pc =
+                crate::intersect::point_class::PointClassification::<crate::EntityRef>::new(1e-6);
+            let r = crate::query::face::p2::point_classify_by_index(
+                &k,
+                (&mut *b).into(),
+                FaceId::from_index(0),
+                Point2::new(uv[0], uv[1]),
+                &mut pc,
+                crate::query::face::p2::PointClassifyOptions {
+                    tgt_loops_only: outer_only,
+                    ..crate::query::face::p2::PointClassifyOptions::default()
+                },
+                index,
+            );
+            format!("{r:?} {pc:?}")
+        };
+        let walked = classify(None);
+        let indexed = classify(Some(index));
+        (walked, indexed, k.work_counters.loop_walk_candidates())
+    }
+
+    /// An outline with `n` teeth: corners in turn at radius 5 and a tooth's width less about
+    /// the origin, so that a line across it meets a few of them whatever `n` is.
+    fn toothed(n: u32) -> Brep {
+        let corners: Vec<_> = (0..2 * n)
+            .map(|i| {
+                let a = 0.01 + crate::math::PI * f64::from(i) / f64::from(n);
+                let r = if i % 2 == 0 {
+                    5.0
+                } else {
+                    5.0 - 24.0 / f64::from(n)
+                };
+                [r * crate::math::det::cos(a), r * crate::math::det::sin(a)]
+            })
+            .collect();
+        let mut b = outline(&corners);
+        for i in 0..2 * n {
+            let vu = b
+                .add_vertexuse_record(crate::topology::Vertexuse {
+                    vertex: Some(VertexId::from_index(i)),
+                    owner: crate::topology::VertexuseOwner::Edgeuse(Some(EdgeuseId::from_index(i))),
+                    ..crate::topology::Vertexuse::default()
+                })
+                .unwrap();
+            b.edgeuse_mut(EdgeuseId::from_index(i)).unwrap().vertexuse = Some(vu);
+        }
+        b.face_mut(FaceId::from_index(0)).unwrap().uv_domain =
+            Extent2d::from_bounds(-6.0, -6.0, 6.0, 6.0);
+        b
+    }
+
+    /// A face's index gives the classification of the walk over every edge use, for points
+    /// in and out of a toothed outline and of a square hole in a square, on their corners and
+    /// sides, and within a tolerance of them.
+    #[test]
+    fn a_face_index_classifies_as_the_whole_walk() {
+        let mut hole = square(plane(), false, &[]);
+        hold_in_outer_square(&mut hole);
+        for (name, mut b, teeth) in [("teeth", toothed(24), 24_u32), ("hole", hole, 4)] {
+            let mut points = Vec::new();
+            for i in 0..40 {
+                for j in 0..40 {
+                    points.push([-5.9 + 0.29 * f64::from(i), -5.9 + 0.29 * f64::from(j)]);
+                    points.push([-5.9 + 0.29 * f64::from(i), 0.5 * f64::from(j - 20)]);
+                }
+            }
+            for i in 0..2 * teeth {
+                let at = |i: u32| b.vertex(VertexId::from_index(i)).unwrap().point;
+                let (p, q) = (at(i), at((i + 1) % (2 * teeth)));
+                for t in [0.0, 1e-7, 0.25, 0.5] {
+                    for off in [0.0, 5e-7, 2e-6, 1e-3] {
+                        let m = p + (q - p) * t;
+                        points.push([m.x + off, m.y]);
+                        points.push([m.x, m.y - off]);
+                    }
+                }
+            }
+            for outer_only in [false, true] {
+                let index = crate::query::face::p2::FaceClassifyIndex::new(
+                    &Kernel::default(),
+                    &b,
+                    FaceId::from_index(0),
+                    outer_only,
+                )
+                .unwrap();
+                let mut classes = std::collections::BTreeSet::new();
+                for &uv in &points {
+                    let (walked, indexed, _) = classified_by_index(&mut b, &index, uv, outer_only);
+                    assert_eq!(
+                        walked, indexed,
+                        "{name} at {uv:?}, outer only: {outer_only}"
+                    );
+                    for class in ["Unknown", "Vertex", "Edge", "Face"] {
+                        if walked.contains(&format!("point_class: {class}")) {
+                            classes.insert(class);
+                        }
+                    }
+                }
+                assert_eq!(classes.len(), 4, "{name}: {classes:?}");
+            }
+        }
+    }
+
+    /// The edge uses looked at for a point do not grow with the outline: the walk without
+    /// the index looks at every one.
+    #[test]
+    fn a_face_index_looks_at_the_edge_uses_near_the_point_only() {
+        for n in [64, 512, 2048] {
+            let mut b = toothed(n);
+            let index = crate::query::face::p2::FaceClassifyIndex::new(
+                &Kernel::default(),
+                &b,
+                FaceId::from_index(0),
+                false,
+            )
+            .unwrap();
+            for uv in [[0.0, 0.0], [1.0, -2.0], [5.5, 5.5]] {
+                let (walked, indexed, looked_at) = classified_by_index(&mut b, &index, uv, false);
+                assert_eq!(walked, indexed, "{n} teeth at {uv:?}");
+                assert!(looked_at <= 32, "{n} teeth at {uv:?}: {looked_at}");
+            }
+        }
+    }
+
+    /// No index of a face with a trim curve missing: a walk would make it.
+    #[test]
+    fn a_face_with_a_missing_trim_has_no_index() {
+        let b = square(plane(), true, &[2]);
+        let index = FaceWalkIndex::new(&Kernel::default(), &b, FaceId::from_index(0), false);
+        assert!(index.is_none());
     }
 
     /// #12063: the walk steps along only the edge uses near the point's quadrant
@@ -3209,6 +3349,7 @@ mod tests {
             None,
             Point2::new(0.0, -5.0),
             0.0,
+            None,
         )
         .unwrap();
         assert_eq!(prepared.containment, PointContainment::OnBoundary);
@@ -3232,6 +3373,7 @@ mod tests {
                 None,
                 Point2::new(0.0, -5.0),
                 0.0,
+                None,
             ),
             Err(SolidError::Unported {
                 unit: "topology.edgeuse_p3",
