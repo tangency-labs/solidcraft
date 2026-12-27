@@ -3901,16 +3901,19 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
 #[test]
 fn a_shorter_line_keeps_the_bevels_at_its_ends() {
     let (r, c, thick) = (40.0, 8.0, 6.0);
-    for own in [false, true] {
+    // `tied`: to the origin; else the profile is free to move as a whole.
+    for (own, tied) in [(false, true), (true, true), (false, false), (true, false)] {
         for to in [70.0, 40.0, 20.0, 160.0] {
             let mut s = Session::default();
             for (name, value) in [("r", r), ("c", c), ("L", 80.0)] {
                 run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
             }
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
-            let points = json!([[0, 0], [0, 32], [8, 40], [88, 40], [96, 32], [96, 0]]);
+            let points = [[0, 0], [0, 32], [8, 40], [88, 40], [96, 32], [96, 0]].map(|[x, y]| if tied { [x, y] } else { [x + 5, y + 7] });
             run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
-            run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+            if tied {
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+            }
             for (line, mode) in [("l1", "vertical"), ("l3", "horizontal"), ("l5", "vertical"), ("l6", "horizontal")] {
                 run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
             }
@@ -3926,7 +3929,7 @@ fn a_shorter_line_keeps_the_bevels_at_its_ends() {
             assert!(rel(volume(&mut s), by_hand(80.0)) < 1e-9);
             run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{to} mm")}));
             let got = volume(&mut s);
-            assert!(rel(got, by_hand(to)) < 1e-9, "own {own}, 80 to {to}: {got}, not {}", by_hand(to));
+            assert!(rel(got, by_hand(to)) < 1e-9, "own {own}, tied {tied}, 80 to {to}: {got}, not {}", by_hand(to));
         }
     }
 }

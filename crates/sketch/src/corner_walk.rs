@@ -139,7 +139,8 @@ pub(super) fn keep_corners(sk: &mut Sketch, start: &Sketch, old: &DrivingValues,
         let mut step = at(t, from);
         let left = budget.numeric_left().unwrap_or(0);
         let mut own = Budget::full().for_edit(left);
-        let report = solve_from(&mut step, &Hold::default(), Some(&last.0), step_analysis, None, &mut own);
+        // An edit, not a drag to where `last` is: what nothing ties down may move as a whole.
+        let report = solve_from(&mut step, &Hold::default(), Some(&last.0), step_analysis, Some(&[]), &mut own);
         budget.charge_numeric(left.saturating_sub(own.numeric_left().unwrap_or(0)));
         let kept = report.ok() && !any_turned(&corners, &walked(&step).0, &before.0) && flips(&step, &stored, Turned::Both, 0.0).is_empty();
         kept.then_some((step, report))
