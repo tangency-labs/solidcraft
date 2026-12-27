@@ -18,6 +18,7 @@ pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_section;
 pub mod chamfer_side;
+pub mod closed_rim;
 pub mod consume;
 pub mod contact_crossings;
 pub use solidcore_kernel::blend::definition_check;
