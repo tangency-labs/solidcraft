@@ -1125,7 +1125,7 @@ impl ProceduralBlend {
         let beyond = (end - before) / (crease - before);
         let mut moved = 0.0_f64;
         for column in 0..=last_column {
-            let mut span = Vec::with_capacity(p + 1);
+            let mut span = Vec::new();
             for i in (p..=2 * p).rev() {
                 let (u, v) = place(i, column);
                 let point = nurb.cpt(u, v)?;
