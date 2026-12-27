@@ -260,3 +260,23 @@ fn names_given_with_new_picks_are_kept() {
     run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": set}));
     assert_eq!(at(&mut s), are(&[("First", -5.0), ("Last", 35.0)]));
 }
+
+/// The edit window sends the picks still there, and with a changed Body Name the stored names of all
+/// the old ones: the lost pin's name goes to no other pin.
+#[test]
+fn a_new_name_in_the_edit_window_leaves_the_lost_name_out() {
+    let mut s = Session::default();
+    let profiles = three_circles(&mut s);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+    );
+    run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
+    let params = json!({
+        "sketch": "Layout", "profiles": [{"point": [0, 0]}, {"point": [40, 0]}], "distance": 10, "operation": "new",
+        "body_name": "First", "body_names": ["Pin (2)", "Pin (3)"],
+    });
+    run(&mut s, "timeline.redefine", json!({"feature": "Pins", "command": "solid.extrude", "params": params}));
+    assert_eq!(at(&mut s), are(&[("First", -5.0), ("Pin (3)", 35.0)]));
+}
