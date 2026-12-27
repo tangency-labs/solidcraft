@@ -320,7 +320,6 @@ crates/doc/src/project3d.rs:meeting cross=1,normalized=1
 crates/doc/src/project3d.rs:onto_face normalized=1
 crates/doc/src/project3d.rs:ray_hit cross=2,dot=4
 crates/doc/src/project3d.rs:span_over dot=1
-crates/doc/src/project3d.rs:spun_outline cross=1,dot=2,normalized=2,triangles=1
 crates/doc/src/project3d.rs:tris triangles=1
 crates/doc/src/project3d.rs:turning_corners cross=1
 crates/doc/src/project_order.rs:boundary_edges cross=2

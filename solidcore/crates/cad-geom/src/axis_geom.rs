@@ -8,9 +8,11 @@
 
 use std::f64::consts::{PI, TAU};
 
+use cad_mesh::Mesh;
 use cad_values::{Plane, Vec2, Vec3};
 
 use crate::det::DetMath;
+use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
 
 /// Whether directions `a` and `b` are square to each other: their dot product is within `slack`
@@ -27,6 +29,52 @@ pub fn is_square_to(a: Vec3, b: Vec3, slack: f64) -> bool {
 #[must_use]
 pub fn direction_in_plane(plane: &Plane, direction: Vec3) -> Option<Vec2> {
     Vec2::new(direction.dot(plane.x), direction.dot(plane.y)).normalized()
+}
+
+/// A map from axial height and radius to a spun profile in the sketch plane.
+pub fn spun_in_plane(plane: &Plane, origin: Vec3, axis: Vec3) -> Option<impl Fn([f64; 2]) -> Vec2> {
+    let axis = axis.normalized()?;
+    let radial = plane.normal().cross(axis).normalized()?;
+    Some(move |[height, radius]: [f64; 2]| plane.to_local(origin + axis * height + radial * radius))
+}
+
+/// Sample the radial envelope of an imported mesh body. The facets are the body's geometry.
+/// The norm is convex on each triangle's section segment, so an endpoint has the greatest radius.
+pub fn spun_mesh_samples(mesh: &Mesh, origin: Vec3, axis: Vec3, intervals: u16) -> Vec<[f64; 2]> {
+    let Some([lo, hi]) = span_along_axis(&mesh.positions, origin, axis) else {
+        return Vec::new();
+    };
+    let Some(axis) = axis.normalized() else {
+        return Vec::new();
+    };
+    if intervals == 0 || !lo.is_finite() || hi <= lo {
+        return Vec::new();
+    }
+    let height = |p: Vec3| (p - origin).dot(axis);
+    let radius = |p: Vec3| (p - origin - axis * height(p)).len();
+    let mut samples = Vec::new();
+    for i in 0..=intervals {
+        let z = lo + (hi - lo) * f64::from(i) / f64::from(intervals);
+        let mut r = f64::NEG_INFINITY;
+        for triangle in &mesh.triangles {
+            let Some([a, b, c]) = mesh.tri(triangle) else {
+                continue;
+            };
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (hp, hq) = (height(p) - z, height(q) - z);
+                if hp.abs() < 1e-12 {
+                    r = r.max(radius(p));
+                }
+                if (hp > 0.0) != (hq > 0.0) && (hp - hq).abs() > 1e-15 {
+                    r = r.max(radius(p.lerp(q, hp / (hp - hq))));
+                }
+            }
+        }
+        if r.is_finite() {
+            samples.push([z, r]);
+        }
+    }
+    samples
 }
 
 /// How far the run of points `points` turns round the axis through `on_axis` along `axis`, in

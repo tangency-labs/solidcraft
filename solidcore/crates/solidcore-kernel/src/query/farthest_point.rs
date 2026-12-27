@@ -46,7 +46,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::blend::blend_corner::on_face::bezier_spans;
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::PointClassType;
@@ -438,22 +438,21 @@ fn size_of(p: Point3) -> f64 {
     p.x.abs().max(p.y.abs()).max(p.z.abs())
 }
 
-/// Wait edge `e`'s pieces, their ends taken at once. A straight edge has none: its farthest point is an end.
-fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) -> Result<()> {
-    let edge = b.edge(e)?;
-    let Some(curve) = edge.curve.as_ref() else {
-        return Ok(());
-    };
-    if matches!(curve.kind(), CurveKind::Line(_)) {
-        return Ok(());
-    }
+/// Bound the squared distance on each rational span, restricted to the curve's trim.
+fn curve_cells(
+    k: &Kernel,
+    curve: &Curve,
+    [lo, hi]: [f64; 2],
+    p: Point3,
+    of: Of,
+    bi: &Binomials,
+) -> Result<Vec<Cell>> {
     let refused = |reason| SolidError::Unsupported {
         operation: OP,
         reason,
     };
     let spans = bezier_spans(k, curve)?
         .ok_or_else(|| refused("an edge whose curve has no B-spline of positive weights"))?;
-    let (lo, hi) = (edge.interval.min(), edge.interval.max());
     let (first, last) = spans
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), ([s, t], _)| {
@@ -463,13 +462,14 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
     if !(lo >= first - room && hi <= last + room) {
         return Err(refused("an edge that runs past its curve's B-spline"));
     }
+    let mut cells = Vec::new();
     for ([a, b], piece) in spans {
         let (from, to) = (a.max(lo), b.min(hi));
         if from >= to {
             continue;
         }
         let degree = piece.len().saturating_sub(1);
-        let of = |f: &dyn Fn(&[f64; 4]) -> f64| -> Result<Bernstein2> {
+        let coordinate = |f: &dyn Fn(&[f64; 4]) -> f64| -> Result<Bernstein2> {
             let c = Bernstein2::new(degree, 0, piece.iter().map(f).collect())?;
             Ok(if from == a && to == b {
                 c
@@ -478,19 +478,34 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
             })
         };
         let h = [
-            of(&|h| h[0] - p.x * h[3])?,
-            of(&|h| h[1] - p.y * h[3])?,
-            of(&|h| h[2] - p.z * h[3])?,
-            of(&|h| h[3])?,
+            coordinate(&|h| h[0] - p.x * h[3])?,
+            coordinate(&|h| h[1] - p.y * h[3])?,
+            coordinate(&|h| h[2] - p.z * h[3])?,
+            coordinate(&|h| h[3])?,
         ];
-        let cell = Cell::new(
-            Of::Edge(e),
+        cells.push(Cell::new(
+            of,
             &h,
             [from, to, 0.0, 0.0],
             size_of(p),
             0.0,
-            &search.bi,
-        )?;
+            bi,
+        )?);
+    }
+    Ok(cells)
+}
+
+/// Wait edge `e`'s pieces, their ends taken at once. A straight edge has none: its farthest point is an end.
+fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) -> Result<()> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(());
+    };
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(());
+    }
+    let interval = [edge.interval.min(), edge.interval.max()];
+    for cell in curve_cells(k, curve, interval, p, Of::Edge(e), &search.bi)? {
         // the ends of a piece, where the curve may have a corner
         for end in [0.0, 1.0] {
             let at = cell.at([end, 0.0]);
@@ -499,6 +514,54 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
         search.push(cell);
     }
     Ok(())
+}
+
+/// The greatest distance from `p` to a bounded section curve. At a section square to
+/// a spin axis this is also the greatest distance to the axis, when `p` is on it.
+///
+/// # Errors
+/// The curve's evaluation and span errors, cancellation, or subdivision past the work limit.
+pub(crate) fn farthest_on_section(
+    k: &Kernel,
+    curve: &Curve,
+    face: FaceId,
+    p: Point3,
+) -> Result<f64> {
+    let interval = curve.natural_interval();
+    let [a, b] = [interval.min(), interval.max()];
+    let mut best = (curve.evaluate_point(k, a)? - p)
+        .length_squared()
+        .max((curve.evaluate_point(k, b)? - p).length_squared());
+    if a == b || matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(best.sqrt());
+    }
+    let bi = Binomials::default();
+    let mut cells = curve_cells(k, curve, [a, b], p, Of::Face(face), &bi)?;
+    for _ in 0..MAX_CELLS {
+        let Some(cell) = cells.pop() else {
+            return Ok(best.sqrt());
+        };
+        k.check_cancelled(OP)?;
+        best = best.max(cell.value(0.0, 0.0)).max(cell.value(1.0, 0.0));
+        if cell.upper <= best + cell.tol {
+            continue;
+        }
+        let slopes = cell.slopes(&bi)?;
+        if cell.one_way(&slopes) {
+            continue;
+        }
+        best = best.max(cell.summit(&slopes).1);
+        if cell.upper > best + cell.tol {
+            if cell.depth >= MAX_DEPTH {
+                break;
+            }
+            cells.extend(cell.halves(&bi)?);
+        }
+    }
+    Err(SolidError::Unsupported {
+        operation: OP,
+        reason: "a section search past its limit of pieces",
+    })
 }
 
 /// Wait face `f`'s patches that reach past the greatest value found, and their borders and

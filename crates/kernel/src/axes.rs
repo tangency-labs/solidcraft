@@ -13,7 +13,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::SurfaceAxes;
 use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::record::brep::Surface;
-use solidcraft_kernel_api::record::{Plane, Vec3};
+use solidcraft_kernel_api::record::{Plane, Vec2, Vec3};
 
 pub use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis};
 
@@ -22,6 +22,16 @@ use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Body, Result, Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// The body's outer radius along an axis, laid into the sketch plane.
+pub fn spun_profile(body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.spun_profile(body, origin, direction, plane, intervals),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("spun_profile: {NO_KERNEL}"))),
+    }
+}
 
 /// The section of face `face` of `body` by `plane` when its surface is one of revolution the
 /// record holds and the plane holds its axis wherever it passes the body's box. `Ok(None)` for any

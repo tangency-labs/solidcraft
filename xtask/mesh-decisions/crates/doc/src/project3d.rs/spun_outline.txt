@@ -1,1 +1,0 @@
-spins a body's outline from mesh triangles

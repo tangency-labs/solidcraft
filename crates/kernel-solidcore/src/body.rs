@@ -1,7 +1,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::form_clearance;
-use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 
@@ -2876,6 +2876,22 @@ impl Body {
         let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
         let tol = self.tolerance().max(before.tolerance());
         cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
+    }
+
+    /// The radial outline in the sketch plane, using a mesh only for a mesh body.
+    pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>> {
+        let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Vec::new()) };
+        if let Some(mesh) = &self.mesh {
+            let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals);
+            return Ok(vec![points.into_iter().map(place).collect()]);
+        }
+        let form = self.exact_form("Spun Profile")?;
+        guard("Spun Profile", || {
+            let (body, _) = &*form;
+            let profile =
+                body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()).map_err(|e| ops_failure("Spun Profile", e))?;
+            Ok(profile.unwrap_or_default().into_iter().map(|run| run.into_iter().map(&place).collect()).collect())
+        })
     }
 
     /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.

@@ -4,7 +4,7 @@
 //! the faces beside a face and the draft of the walls round it.
 
 use cad_geom::Aabb3;
-use cad_values::{Plane, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcore_record::brep::Surface;
 
 use crate::Backend;
@@ -83,6 +83,11 @@ pub struct AxisSpread {
 /// Faces about an axis and analytic surfaces carried on, in one kernel
 /// ([`crate::OpKind::Query`]).
 pub trait SurfaceAxes: Backend {
+    /// The body's outer radius at stations along `origin + t * direction`, laid into
+    /// `plane`. Separate runs have an empty axial interval between them. B-rep bodies
+    /// use their exact sections. Mesh bodies use their own facets.
+    fn spun_profile(&self, body: &Self::Form, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Vec<Vec<Vec2>>, Self::Error>;
+
     /// The section of face `face` by `plane` when its surface is one of revolution the record
     /// holds and the plane holds its axis; `None` for any other face or plane, a plane face, a
     /// mesh body or an index out of range; empty when the plane misses the face.

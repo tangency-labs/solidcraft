@@ -1333,6 +1333,27 @@ impl Body {
         Ok([lo, hi])
     }
 
+    /// Outer radii of exact sections normal to the axis, in runs of `[height, radius]`.
+    ///
+    /// # Errors
+    /// An invalid axis or a failed section or distance query.
+    pub fn radial_profile(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        intervals: u16,
+        tolerance: f64,
+    ) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+        let origin = point(origin)?;
+        let direction = point(direction)?;
+        measure_body("radial_profile", self, |k, b| {
+            let axis = solidcore::geom::datum::Line::new(origin, direction)?;
+            solidcore::topology::brep::planar_section::radial_profile(
+                k, b, axis, intervals, tolerance,
+            )
+        })
+    }
+
     /// The samples of the kernel's edge/face gap for record edge `edge` and record face `face`
     /// (`order`): the edge's curve over its interval against the face's surface over that
     /// surface's own domain. Each sample gives its points, their distance and, where the kernel

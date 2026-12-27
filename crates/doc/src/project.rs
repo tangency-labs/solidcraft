@@ -1393,10 +1393,7 @@ fn resolve_uncached(
         }
         LinkSource::Spun { body, origin, dir } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let pts = crate::project3d::spun_outline(&b.mesh(), *origin, *dir, plane);
-            let mut g = Vec::new();
-            fit_chain(&pts, Some(b.mesh().bounds().diagonal().max(1e-9) * 2e-3), &mut g);
-            g
+            crate::project3d::spun_outline(b, *origin, *dir, plane)?
         }
         LinkSource::SketchPoint { sketch, point } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;

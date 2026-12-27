@@ -374,6 +374,128 @@ pub struct PlanarSection {
     pub faces: Option<Vec<FaceId>>,
 }
 
+/// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
+/// Each radius is the greatest distance on the trimmed curves in that section. The axial
+/// ranges of the faces add stations at shoulders. At a shared station only the faces that
+/// continue into the adjoining interval contribute to that interval's endpoint.
+///
+/// Returns runs of `[height, radius]` separated by empty sections. The body's frame may
+/// change, so the caller supplies a disposable copy.
+///
+/// # Errors
+/// A bad axis, or a failure of the transform, bounds, section or distance query.
+pub fn radial_profile(
+    k: &mut Kernel,
+    b: &mut Brep,
+    axis: crate::geom::datum::Line,
+    intervals: u16,
+    tolerance: f64,
+) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+    const OP: &str = "topology::brep::planar_section::radial_profile";
+    if intervals == 0 {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the profile needs at least one interval",
+        ));
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the section tolerance must be finite and positive",
+        ));
+    }
+    if axis.direction != Vec3::Z || axis.origin != Vec3::ZERO {
+        let frame = crate::geom::datum::Plane::from_normal(axis.origin, axis.direction)?;
+        let into_frame =
+            crate::Transform::into_plane_frame(frame.origin, frame.x, frame.normal.cross(frame.x))?;
+        super::mirror::transform_matrix(k, b, &into_frame.m, true)?;
+    }
+
+    let mut spans = Vec::new();
+    let mut levels = Vec::new();
+    for face in brep1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        let bounds = crate::query::api_queries::face_bounding_box(k, b, face, true)?;
+        let (lo, hi) = (bounds.min().z, bounds.max().z);
+        if lo < hi && lo.is_finite() && hi.is_finite() {
+            spans.push((face, lo, hi));
+            levels.extend([lo, hi]);
+        }
+    }
+    levels.sort_by(f64::total_cmp);
+    levels.dedup();
+    let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
+        return Ok(None);
+    };
+    let grid: Vec<f64> = (1..intervals)
+        .map(|i| first + (last - first) * (f64::from(i) / f64::from(intervals)))
+        .collect();
+
+    let mut runs = Vec::new();
+    let mut run = Vec::new();
+    for window in levels.windows(2) {
+        let &[lo, hi] = window else { continue };
+        let faces = spans
+            .iter()
+            .filter(|(_, start, end)| *start <= lo && hi <= *end)
+            .map(|(face, _, _)| *face)
+            .collect::<Vec<_>>();
+        if faces.is_empty() {
+            if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+            continue;
+        }
+        let opts = PlanarSectionOptions {
+            subset_faces: Some(faces),
+            approx_tol_3d: Some(tolerance),
+            outputs: SectionOutputs {
+                curves_3d: true,
+                faces: true,
+                ..SectionOutputs::default()
+            },
+            ..PlanarSectionOptions::default()
+        };
+        let between = grid.iter().copied().filter(|&z| lo < z && z < hi);
+        for z in std::iter::once(lo)
+            .chain(between)
+            .chain(std::iter::once(hi))
+        {
+            k.check_cancelled(OP)?;
+            if let Some(radius) = radius_of_section(k, b, z, &opts)? {
+                run.push([z, radius]);
+            } else if lo < z && z < hi && !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    Ok(Some(runs))
+}
+
+fn radius_of_section(
+    k: &Kernel,
+    b: &mut Brep,
+    z: f64,
+    opts: &PlanarSectionOptions,
+) -> Result<Option<f64>> {
+    let p = Point3::new(0.0, 0.0, z);
+    let section = create_planar_section_curves(k, b, p, Vec3::Z, opts)?;
+    let mut radius = None;
+    for (curve, face) in section
+        .curves_3d
+        .into_iter()
+        .flatten()
+        .zip(section.faces.into_iter().flatten())
+    {
+        let r = crate::query::farthest_point::farthest_on_section(k, &curve, face, p)?;
+        radius = Some(radius.map_or(r, |previous: f64| previous.max(r)));
+    }
+    Ok(radius)
+}
+
 /// `SmBrep::CreatePlanarSectionCurves`: the section of `b` by the infinite plane
 /// through `plane_point` with normal `plane_normal`. Every face's surface is
 /// sectioned over the face's UV domain ([`surface_planar_section_curves`]); section

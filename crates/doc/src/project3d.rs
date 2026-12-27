@@ -544,43 +544,18 @@ pub(crate) fn onto_face(m: &Mesh, f: u32, pts: &[Vec3], dir: Vec3) -> Vec<Vec<Ve
     out
 }
 
-/// Outline of a body spun about the axis `origin + t·dir`: the largest distance from the axis
-/// at each station along it, laid into the sketch plane on the side of the axis the plane's
-/// in-plane perpendicular points to.
-pub(crate) fn spun_outline(m: &Mesh, origin: Vec3, dir: Vec3, plane: &Plane) -> Vec<Vec2> {
-    let Some(d) = dir.normalized() else { return Vec::new() };
-    let Some(u) = plane.normal().cross(d).normalized() else { return Vec::new() };
-    let ax = |p: Vec3| (p - origin).dot(d);
-    let rad = |p: Vec3| {
-        let v = p - origin;
-        (v - d * v.dot(d)).len()
-    };
-    let (t0, t1) = m.positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(ax(*p)), b.max(ax(*p))));
-    if !(t0.is_finite() && t1 > t0) {
-        return Vec::new();
-    }
-    let n = 240;
+/// Fit the body's outer radii about `origin + t·dir` into sketch curves.
+pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, plane: &Plane) -> crate::Result<Vec<solidcraft_sketch::LinkGeom>> {
+    let runs = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, 240)?;
     let mut out = Vec::new();
-    for i in 0..=n {
-        let t = t0 + (t1 - t0) * i as f64 / n as f64;
-        let mut r = f64::NEG_INFINITY;
-        for tri in &m.triangles {
-            let Some(p) = m.tri(tri) else { continue };
-            for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
-                let (ha, hb) = (ax(a) - t, ax(b) - t);
-                if ha.abs() < 1e-12 {
-                    r = r.max(rad(a));
-                }
-                if (ha > 0.0) != (hb > 0.0) && (ha - hb).abs() > 1e-15 {
-                    r = r.max(rad(a.lerp(b, ha / (ha - hb))));
-                }
-            }
-        }
-        if r.is_finite() {
-            out.push(plane.to_local(origin + d * t + u * r));
+    if !runs.is_empty() {
+        // Keep the sketch fitting tolerance, scaled by the body's own size.
+        let tolerance = body.body.exact_bounds()?.diagonal().max(1e-9) * 2e-3;
+        for points in runs {
+            crate::project::fit_chain(&points, Some(tolerance), &mut out);
         }
     }
-    out
+    Ok(out)
 }
 
 /// An isoparametric curve of face `f` through `p`: the face cut by a plane through `p`. For
