@@ -353,6 +353,61 @@ fn a_curved_loop_cut_elsewhere_has_the_same_grid() {
     }
 }
 
+/// A loop of curves with corners, cut elsewhere: four parabolas between (40, 20, 3), (-40, 20, -3),
+/// (-40, -20, 3) and (40, -20, -3), each bent inwards (its middle control point 8 or 6 inside the line
+/// between its ends). All four corners are as far from the centroid and two are as high, so the start
+/// hangs on the coordinates. Whole, cut in halves, or at a fifth, the sides are four and the grid and its
+/// control points are the same, to 1e-5 as for the smooth loop above.
+#[test]
+fn a_curved_loop_with_corners_cut_elsewhere_has_the_same_grid() {
+    let corner = |k: usize| {
+        [
+            [40.0, 20.0, 3.0, 1.0],
+            [-40.0, 20.0, -3.0, 1.0],
+            [-40.0, -20.0, 3.0, 1.0],
+            [40.0, -20.0, -3.0, 1.0],
+        ][k % 4]
+    };
+    let middle = |k: usize| {
+        [
+            [0.0, 12.0, 2.0, 1.0],
+            [-34.0, 0.0, 0.0, 1.0],
+            [0.0, -12.0, 2.0, 1.0],
+            [34.0, 0.0, 0.0, 1.0],
+        ][k]
+    };
+    let mix = |a: [f64; 4], b: [f64; 4], t: f64| -> [f64; 4] {
+        std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
+    };
+    let edge = |points: [[f64; 4]; 3]| Edge(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points.to_vec());
+    let whole: Vec<Edge> = (0..4)
+        .map(|k| edge([corner(k), middle(k), corner(k + 1)]))
+        .collect();
+    let cut_at = |t: f64| -> Vec<Edge> {
+        (0..4)
+            .flat_map(|k| {
+                let (a, m, b) = (corner(k), middle(k), corner(k + 1));
+                let (p, q) = (mix(a, m, t), mix(m, b, t));
+                let c = mix(p, q, t);
+                [edge([a, p, c]), edge([c, q, b])]
+            })
+            .collect()
+    };
+    let want = end_fill(&whole, 1e-4);
+    let points = want.surface.homogeneous();
+    for edges in [whole, cut_at(0.5), cut_at(0.2)]
+        .iter()
+        .flat_map(|e| ways(e))
+    {
+        assert_eq!(shape(&edges).unwrap().sides(), 4);
+        let got = end_fill(&edges, 1e-4);
+        assert_eq!(got.surface.count(), want.surface.count());
+        for (g, w) in got.surface.homogeneous().iter().zip(points) {
+            near(g.xyz(), w.xyz(), 1e-5, "a control point");
+        }
+    }
+}
+
 /// Two loops of eight corners, about 200 across, that no grid follows within a millionth of their
 /// size: they are filled by the closest one, within 10 times that, from every corner to the bit.
 /// Held to the one tolerance they are refused, and so was a loft that ended on them.

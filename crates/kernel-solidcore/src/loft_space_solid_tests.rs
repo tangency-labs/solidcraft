@@ -545,6 +545,75 @@ fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
     assert!(matches!(&refused, KernelError::Failed(m) if m.contains("over section 1 could not be closed")), "{refused:?}");
 }
 
+/// Eleven corners, about 203 across, that no grid follows closer than about 0.0126 (0.0141 with the
+/// first corner rounded), by a separate reckoning of the fit: the end is taken at 1e-4 of the size, about
+/// 0.02, and sewn across ten times that. The shadow's area is 24254.5 by the shoelace formula.
+const JAGGED: [[f64; 3]; 11] = [
+    [92.0, -13.0, 5.0],
+    [78.0, 55.0, -14.0],
+    [50.0, 86.0, -26.0],
+    [-13.0, 90.0, 27.0],
+    [-52.0, 77.0, -25.0],
+    [-86.0, 27.0, 21.0],
+    [-93.0, -15.0, -21.0],
+    [-67.0, -73.0, 21.0],
+    [-20.0, -73.0, -28.0],
+    [37.0, -66.0, 17.0],
+    [85.0, -44.0, 26.0],
+];
+
+fn too_short(sections: &[SpaceLoftSection], length: &str) {
+    let refused = loft(sections).unwrap_err();
+    assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(&format!("the loft has an edge only {length} mm long"))), "{refused:?}");
+}
+
+/// A small round in a loop has no corners, so it does not hold the end's fit back, but it has two ends
+/// that must not be sewn into one. The first corner of [`JAGGED`] is rounded by an arc that leaves both
+/// its lines `d` from it. With u and v the lines' unit directions from the corner, the arc's ends are
+/// d |u - v| apart: 0.0969 for d = 0.05, half of what the ends are sewn across, which is refused by name.
+/// For d = 5 they are 9.7 apart, and the loft to the same loop 60 up is the shadow's area times 60:
+/// 24254.5 less what the round cuts off, d r - r² (π - θ) / 2 in the lines' plane, θ the angle between
+/// them and r = d tan(θ / 2), times the slope of that plane's normal to the vertical.
+#[test]
+fn a_round_shorter_than_the_ends_are_sewn_across_is_refused() {
+    let corner = |k: usize| Vec3::from(JAGGED[k]);
+    let c = corner(0);
+    let (u, v) = ((corner(10) - c).normalized().unwrap(), (corner(1) - c).normalized().unwrap());
+    let angle = u.cross(v).len().det_atan2(u.dot(v));
+    let half = 0.5 * angle;
+    let rounded = |d: f64, up: f64| {
+        let lift = Vec3::new(0.0, 0.0, up);
+        let (a, b) = (c + u * d + lift, c + v * d + lift);
+        let center = c + (u + v).normalized().unwrap() * (d / half.det_cos()) + lift;
+        let axis = (a - center).cross(b - center).normalized().unwrap();
+        let line = |p: Vec3, q: Vec3| PointPiece::Polyline(vec![p, q]);
+        let mut pieces = vec![PointPiece::Spans(vec![PathSeg::Arc { a, center, axis, angle: PI - angle }]), line(b, corner(1) + lift)];
+        pieces.extend((1..10).map(|k| line(corner(k) + lift, corner(k + 1) + lift)));
+        pieces.push(line(corner(10) + lift, a));
+        SpaceLoftSection::Space(PointPath { pieces })
+    };
+    let (b, _) = loft(&[rounded(5.0, 0.0), rounded(5.0, 60.0)]).unwrap();
+    let r = 5.0 * half.det_sin() / half.det_cos();
+    let cut = (5.0 * r - 0.5 * r * r * (PI - angle)) * u.cross(v).normalized().unwrap().z.abs();
+    let got = volume(&b, "rounded by 5");
+    assert!(close(got, (24254.5 - cut) * 60.0, 1e-6), "{got}");
+    too_short(&[rounded(0.05, 0.0), rounded(0.05, 60.0)], "0.0969");
+}
+
+/// The ends' sewing reaches the whole body, so a short edge at the other end counts too: [`JAGGED`] is
+/// lofted to its flat shadow (200 more of height add its area times 200), but not to the shadow with its first
+/// corner cut by a side of 0.1 (0.06 by 0.08).
+#[test]
+fn a_short_side_at_the_other_end_from_a_loose_one_is_refused() {
+    let on = |z: f64| volume(&loft(&[ring(&JAGGED, 0, false), flat(&JAGGED, z)]).unwrap().0, "jagged");
+    let between = on(260.0) - on(60.0);
+    assert!(close(between, 24254.5 * 200.0, 1e-6), "{between}");
+    let mut cut = JAGGED.to_vec();
+    cut.insert(1, [91.94, -12.92, 5.0]);
+    too_short(&[ring(&JAGGED, 0, false), flat(&cut, 60.0)], "0.1000");
+    too_short(&[flat(&cut, -60.0), ring(&JAGGED, 0, false)], "0.1000");
+}
+
 /// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no
 /// corner: a circle of radius 10 under a bent square.
 #[test]

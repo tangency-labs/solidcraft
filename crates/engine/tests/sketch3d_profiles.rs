@@ -470,7 +470,7 @@ fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
     let (error, warning) = last_says(&s);
     assert_eq!(error, None);
     let warning = warning.unwrap();
-    assert!(warning.contains("end over section 1 lies up to 0.00") && !warning.contains("section 2"), "{warning}");
+    assert!(warning.contains("end over section 1 lies about 0.00") && !warning.contains("section 2"), "{warning}");
 }
 
 /// A parameter that raises one corner of a loft's first section by b takes the loop from flat to

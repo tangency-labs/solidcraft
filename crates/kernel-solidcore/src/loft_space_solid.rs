@@ -11,12 +11,13 @@
 //! solid before it hands it on.
 
 use cad_geom::space_section::section_frame;
-use solidcore_record::brep::{Brep, Surface};
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_record::brep::{Brep, Edge, Surface};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::surfaces::{SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
+use crate::surfaces::{SEWN_ACROSS, SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
 use crate::{KernelError, Result, record};
 
 /// How far apart (mm) the two ends must stay: ten times the finest tolerance a body has, as far
@@ -49,8 +50,8 @@ pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
 /// # Errors
 /// [`KernelError::Invalid`] for fewer than 2 or more than 50 sections, one that is open, has no
 /// curves or encloses no area, and ends that meet or pass through each other;
-/// [`KernelError::Failed`] where an end cannot be closed (the section is named) or the solid
-/// would pass through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it
+/// [`KernelError::Failed`] where an end cannot be closed (the section is named), an edge of the walls is
+/// too short beside the distance the ends are sewn across, or the solid would pass through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it
 /// was at; else the walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
 pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<LoftedSolid> {
     solid_through(sections, joins, homogeneous_spacing).map_err(|e| match e {
@@ -80,6 +81,7 @@ fn solid_through(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous
             sections.len()
         )));
     }
+    kept_apart(&walls, &caps)?;
     let solid = sewn(walls, caps)?;
     sound(&solid, sections)?;
     Ok((solid, numbers, loose))
@@ -179,6 +181,41 @@ fn meet(caps: &[Body; 2]) -> Result<bool> {
     let [a, b] = caps;
     let apart = crate::distance::faces_closest(a, &all(a), b, &all(b))?.is_some_and(|d| d.distance > ENDS_APART);
     Ok(!apart)
+}
+
+/// Refuses walls with an edge shorter than twice the distance they and the caps are sewn across
+/// ([`SEWN_ACROSS`] times the largest of their tolerances): sewing could take the edge's two ends for one
+/// point. That distance grows with the gap of a loosely fitted end, and holds for the whole body: the edge
+/// may be at the other end, or lie between two smooth joints of the loop, where the fit does not see it.
+fn kept_apart(walls: &Body, caps: &[Body; 2]) -> Result<()> {
+    let tolerance = caps.iter().map(|c| c.record().tolerance).fold(walls.record().tolerance, f64::max);
+    let least = 2.0 * SEWN_ACROSS * tolerance;
+    let mut shortest = f64::INFINITY;
+    for edge in &walls.record().edges {
+        let across = extent(walls.record(), edge).ok_or_else(|| KernelError::Failed("an edge of the loft's walls does not evaluate".into()))?;
+        shortest = shortest.min(across);
+    }
+    // An end held to a share of its loop's shortest side is just within this, to rounding.
+    if shortest >= least * (1.0 - 1e-6) {
+        return Ok(());
+    }
+    Err(KernelError::Failed(format!(
+        "the loft has an edge only {shortest:.4} mm long, too short beside its ends, which can only be joined to its walls with every edge longer than {least:.4} mm: remove that edge or make it longer, or make the loops at the loft's two ends flatter"
+    )))
+}
+
+/// How far apart the ends of `edge` are, or for a closed one how far it gets from its start, at eight
+/// places round it.
+fn extent(record: &Brep, edge: &Edge) -> Option<f64> {
+    let [p, q] = edge.vertices;
+    if p != q {
+        let at = |v: u32| record.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+        return Some(at(p)?.dist(at(q)?));
+    }
+    let curve = ExactCurve::new(edge.parameters()).ok()?;
+    let [a, z] = edge.interval;
+    let start = curve.point(a)?;
+    (1..8u32).try_fold(0.0, |far, k| Some(f64::max(far, curve.point(a + (z - a) * f64::from(k) / 8.0)?.dist(start))))
 }
 
 /// The walls and the two caps sewn along the edges they share, each wall with the history it has

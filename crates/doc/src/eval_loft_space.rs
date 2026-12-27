@@ -135,7 +135,7 @@ pub(super) fn through_loops(
         super::append_warning(
             warning,
             format!(
-                "the loft's end over section {} lies up to {off:.4} mm off its loop, which turns too sharply for one smooth face to follow it closer: make the loop flatter, or flat, for a closer end",
+                "the loft's end over section {} lies about {off:.4} mm off its loop, which turns too sharply for one smooth face to follow it closer: make the loop flatter, or flat, for a closer end",
                 k + 1
             ),
         );
