@@ -23,7 +23,7 @@
 //!   carried piece added as an edge of its own. Every other edge and every inner loop is kept.
 //!   A grown trim that crosses the face's own outline is refused.
 //! - A corner of the grown trim within the body's tolerance of a seam of the surface is on the
-//!   seam ([`end_on_seams`]): the face ends there, or closes where its other side is there
+//!   seam (`end_on_seams`): the face ends there, or closes where its other side is there
 //!   already. The face constructor takes an edge on a seam or clear of it, not one a hair off.
 //! - The surface is continued past each side of its parameter box the grown trim's new curves
 //!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides`]: a
@@ -1190,7 +1190,7 @@ fn piece_of_seam(
     let start = seam.evaluate_point(k, whole.min())?;
     let closed = (seam.evaluate_point(k, whole.max())? - start).length() <= tol;
     // the way it runs, told clear of its ends
-    let (Some(&second), Some(&fore)) = (at.get(1), at.iter().rev().nth(1)) else {
+    let (Some(&second), Some(&fore)) = (at.get(1), at.iter().nth_back(1)) else {
         return Ok(None);
     };
     let up = fore > second;
@@ -2181,18 +2181,15 @@ mod tests {
         // (one angle at 100 times the size: the longer the geodesics, the slower)
         for (scale, angles) in [
             (1.0, &[15.0, 30.0, 40.0, 60.0, 90.0][..]),
-            (0.01, &[15.0, 30.0, 40.0, 60.0]),
-            (100.0, &[15.0]),
+            (0.01, &[15.0, 30.0, 40.0, 60.0][..]),
+            (100.0, &[15.0][..]),
         ] {
             for &a in angles {
-                for (a0, a1, side, turned) in [
-                    (a, 200.0, a, 200.0),
-                    (160.0, 360.0 - a, 360.0 - a, 200.0_f64),
-                ] {
+                for (a0, a1, side) in [(a, 200.0, a), (160.0, 360.0 - a, 360.0 - a)] {
                     let (b, f) = part_tube(&mut k, scale, a0, a1);
                     let e = edge_at(&k, &b, round(10.0 * scale, side, 10.0 * scale));
                     let to_seam = 10.0 * scale * f64::to_radians(a);
-                    let whole = 200.0 * scale * scale * turned.to_radians();
+                    let whole = 200.0 * scale * scale * f64::to_radians(200.0);
                     for (off, short) in [
                         (0.0, 0.0),
                         (-1e-9, 0.0),
