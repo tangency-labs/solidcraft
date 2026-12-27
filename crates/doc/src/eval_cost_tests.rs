@@ -4108,6 +4108,47 @@ fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
     assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
 }
 
+/// A slot whose walls lie in the planes of earlier slots, and a stud whose faces lie in the planes
+/// of earlier studs, are known to change the plate without measuring its volume before and after
+/// (#35894): one of the new walls lies where the plate had none.
+#[test]
+fn slots_and_studs_in_line_with_others_are_told_without_measuring() {
+    let brick = |doc: &mut Document, corner: Vec3, height: &str, operation: Operation| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: "3".into(),
+            width: "5".into(),
+            height: height.into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Brick")).unwrap()
+    };
+    // The tool from its lower corner, what one takes or adds, and the words of a tool that does
+    // neither: through slots, blind pockets on one floor, and studs of one height.
+    let rows = [(-1.0, "12", Operation::Cut, -150.0), (6.0, "4", Operation::Cut, -60.0), (10.0, "4", Operation::Join, 60.0)];
+    for (z, height, operation, change) in rows {
+        let mut doc = Document::new("in line");
+        block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+        let mut last = 0;
+        for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0)] {
+            last = brick(&mut doc, Vec3::new(x, y, z), height, operation);
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(last).unwrap().error.is_none());
+        // Its walls lie on the x planes of the second and the y planes of the third.
+        let fourth = brick(&mut doc, Vec3::new(20.0, 12.0, z), height, operation);
+        let work = counted(|| model.evaluate(&doc));
+        let result = model.result(fourth).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{operation:?} at {z}: {:?} {:?}", result.error, result.warning);
+        assert_eq!(work.measures, 0, "{operation:?} at {z}: {work:?}");
+        let expected = 8000.0 + 4.0 * change;
+        assert!((volume(&model, "A") - expected).abs() < 1e-6, "{operation:?} at {z}: {}", volume(&model, "A"));
+    }
+}
+
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
 /// times: a design and its state, made without evaluating it.
 fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copies: usize) -> (Document, ModelState) {

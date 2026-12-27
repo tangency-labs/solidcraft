@@ -524,26 +524,42 @@ fn planned_beside(body: &Body, beside: Beside, r: &Ruled, handles: &[Option<Vec<
                 }
                 Some(false) => {}
             }
-            // Rulings along a fixed direction carry the edge along unchanged, so its far edge
-            // never runs against it: the strip turns back over itself where the edge passes along
-            // the direction and runs back beside it (a circle's rim pushed sideways in its plane,
-            // a cylinder's edge turning past its axis; [`solidcore_ops::ruled_strip::turns_back`]).
-            if let RuledMode::Direction(v) = mode {
-                match solidcore_ops::ruled_strip::turns_back(&base.knots, &base.ctrl, a3(v)) {
-                    None => return Err(KernelError::Invalid("a strip's edge can't be evaluated".into())),
-                    Some(true) => {
-                        return Err(KernelError::Invalid(
-                            "the strip would turn back over itself where an edge runs along the direction: use another direction".into(),
-                        ));
-                    }
-                    Some(false) => {}
-                }
-            }
+        }
+        // Rulings along a fixed direction carry the edge along unchanged, so its far edge never runs
+        // against it: the strip lies on itself where the edge passes along the direction and runs back
+        // beside it (a circle's rim pushed sideways in its plane; for a close strip, which may bend
+        // with its edge, a cylinder's edge turning past its axis too).
+        let past = match (follow, mode) {
+            (Follow::Within(_), RuledMode::Direction(v)) => turns_past(&base, v, eps * 1e3)?,
+            _ => false,
+        };
+        if past || matches!(s.affine, Some(Affine::Translate(_))) && turns_back(&base, s.first.3, eps * 1e3)? {
+            return Err(KernelError::Invalid(
+                "the strip would fold back over itself, however narrow: its edge turns round beside the direction the strip runs in. Use another direction".into(),
+            ));
         }
         free.push(s.affine.is_none());
         strips.push(Strip::new(base, top, s, d));
     }
     Ok(Plan { chain, closed, mode, eps, strips, free, follows })
+}
+
+/// Whether the flat strip on `base` with all its rulings along `direction` lies on itself because
+/// its edge turns back by more than `tol` ([`solidcore_ops::ruled_strip::turns_back`]).
+fn turns_back(base: &CurveN<4>, direction: Vec3, tol: f64) -> Result<bool> {
+    let turn = solidcore_ops::ruled_strip::turns_back(&base.knots, &base.ctrl, range(base), a3(direction), tol);
+    turn.ok_or_else(|| KernelError::Invalid("a strip's edge can't be evaluated".into()))
+}
+
+/// Whether the strip on `base` with all its rulings along `direction`, where that is not flat within
+/// `tol`, turns back over itself ([`solidcore_ops::ruled_strip::turns_past`]; a flat one is
+/// [`turns_back`]'s).
+fn turns_past(base: &CurveN<4>, direction: Vec3, tol: f64) -> Result<bool> {
+    let unread = || KernelError::Invalid("a strip's edge can't be evaluated".into());
+    if solidcore_ops::ruled_strip::is_flat(&base.ctrl, a3(direction), tol).ok_or_else(unread)? {
+        return Ok(false);
+    }
+    solidcore_ops::ruled_strip::turns_past(&base.knots, &base.ctrl, a3(direction)).ok_or_else(unread)
 }
 
 /// Whether the strip between `base` and its far edge `top` folds over itself
@@ -2353,6 +2369,50 @@ mod tests {
         let counts: Vec<usize> = (0..s.face_count()).map(edges).collect();
         assert_eq!(counts.iter().filter(|n| **n == 1).count(), 2, "{counts:?}");
         assert!(counts.iter().all(|n| *n == 1 || *n == 2), "{counts:?}");
+    }
+
+    /// #41874: a strip 5 wide along x off an arc of radius 10 that starts at 0 degrees. To 90 it covers
+    /// 5 times the arc's rise; past that the arc comes down again and the strip lies on itself, which
+    /// a flat face can't be: at any width and either way along x it is refused, with the reason. One
+    /// that leaves the arc's plane does not fold.
+    #[test]
+    fn a_flat_strip_whose_edge_turns_back_is_refused() {
+        let wall = |start: f64, end: f64| {
+            let (start, end) = (start.to_radians(), end.to_radians());
+            let arc = solidcore_record::Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: end - start };
+            let sheet = crate::extrude_sheet(&Plane::named("XY").unwrap(), &[vec![arc]], 0.0, 10.0).unwrap();
+            let middle = (start + end) / 2.0;
+            (sheet, [Vec3::new(10.0 * middle.det_cos(), 10.0 * middle.det_sin(), 10.0)])
+        };
+        let strip = |(start, end): (f64, f64), direction: Vec3, d: f64| {
+            let (sheet, at) = wall(start, end);
+            ruled_surface(
+                &sheet,
+                &at,
+                &Ruled { distance: d, mode: RuledMode::Direction(direction), flip: false, corners: RuledCorners::Mitre, face: None },
+            )
+        };
+        for (end, rise) in [(60.0, 75f64.sqrt()), (85.0, 9.961946980917455), (89.9, 9.999984769132877)] {
+            let built = strip((0.0, end), Vec3::X, 5.0).unwrap();
+            assert!((area(&built) - 5.0 * rise).abs() < 1e-6, "{end}: {}", area(&built));
+        }
+        for (range, direction, d) in [
+            ((0.0, 95.0), Vec3::X, 5.0),
+            ((0.0, 120.0), Vec3::X, 5.0),
+            ((0.0, 120.0), Vec3::X, 1.0),
+            ((0.0, 120.0), Vec3::X, 25.0),
+            ((0.0, 120.0), Vec3::X * -1.0, 5.0),
+            ((0.0, 170.0), Vec3::X, 5.0),
+            ((0.0, 180.0), Vec3::X, 5.0),
+            ((60.0, 300.0), Vec3::X, 5.0),
+        ] {
+            let e = strip(range, direction, d).expect_err("folds").to_string();
+            assert!(e.contains("fold back over itself"), "{range:?} {direction:?} {d}: {e}");
+        }
+        for direction in [Vec3::Z, Vec3::new(1.0, 0.0, 0.5)] {
+            assert!(strip((0.0, 120.0), direction, 5.0).is_ok(), "{direction:?}");
+        }
+        assert!((area(&strip((0.0, 120.0), Vec3::Z, 5.0).unwrap()) - 5.0 * 10.0 * 120f64.to_radians()).abs() < 1e-6);
     }
 
     /// Hostile settings are refused, never a panic: a zero, negative or non-finite distance, a

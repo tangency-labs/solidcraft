@@ -6378,7 +6378,7 @@ mod tests {
         let sheet = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([4, 1], knots, &points, &[1.0; 10]).unwrap()).unwrap();
         let at = [Vec3::new(1.0, 0.1, 5.0)];
         let e = extend_surface(&sheet, &at, &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap_err();
-        assert!(e.to_string().contains("turn back over itself"), "{e}");
+        assert!(e.to_string().contains("fold back over itself"), "{e}");
         let out = extend_surface(&sheet, &at, &law_along(Vec3::Y, ExtendLimit::Distance(10.0))).unwrap();
         assert!(rel(area(&out), 2.0 * area(&sheet)) < 1e-6, "{} vs {}", area(&out), area(&sheet));
     }
@@ -6527,7 +6527,12 @@ mod tests {
 
         let c = cylinder_strip(PI);
         let e = extend_surface(&c, &[Vec3::new(0.0, 10.0, 20.0)], &law_along(Vec3::new(-1.0, 1.0, 0.0), ExtendLimit::Distance(5.0))).unwrap_err();
-        assert!(e.to_string().contains("turn back over itself"), "{e}");
+        assert!(e.to_string().contains("fold back over itself"), "{e}");
+        // A quarter of the rim only ends along the direction: it covers 5 times its rise of 10.
+        let c = cylinder_strip(PI / 2.0);
+        let rim = [Vec3::new(50f64.sqrt(), 50f64.sqrt(), 20.0)];
+        let out = extend_surface(&c, &rim, &law_along(Vec3::X, ExtendLimit::Distance(5.0))).unwrap();
+        assert!(rel(area(&out), 100.0 * PI + 50.0) < 1e-3, "{}", area(&out)); // (measured on meshes)
         // The strips meet at every corner along a direction: nothing to round.
         let e =
             extend_surface(&square20(), &OPPOSITE, &ExtendOptions { corners: RuledCorners::Round, ..law_along(Vec3::Z, ExtendLimit::Distance(5.0)) })

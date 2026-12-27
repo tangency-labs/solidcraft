@@ -1,5 +1,5 @@
 //! The Bézier pieces of a spline and what they may be off by. A ruled strip's proofs on control
-//! points ([`super::turns_back`], [`super::ruling_copies_face`]) bound a curve or a surface by
+//! points ([`super::turns_past`], [`super::ruling_copies_face`]) bound a curve or a surface by
 //! them, and such a bound holds only with the pieces' own rounding in it.
 //!
 //! A piece is cut from the control points its span depends on, no others, so what it may be off

@@ -39,13 +39,35 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>) -> O
     kernel::strip_folds(|f| at(f).map(|(a, b)| (vec(a), vec(b))))
 }
 
-/// Whether a strip along `direction` turns back over itself: whether its edge, the spline on
+/// Whether the edge of a flat strip with all its rulings along `direction` turns back by more than
+/// `tol`, so that the strip lies on itself from there on ([`kernel::turns_back`]): the edge the
+/// B-spline on `knots` with homogeneous control points `ctrl` over `range`. `None` where it is not
+/// a valid one.
+#[must_use]
+pub fn turns_back(
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    range: [f64; 2],
+    direction: [f64; 3],
+    tol: f64,
+) -> Option<bool> {
+    kernel::turns_back(knots, ctrl, range, vec(direction), tol)
+}
+
+/// Whether a strip along `direction` off the edge with homogeneous control points `ctrl` is flat
+/// within `tol` ([`kernel::is_flat`]). `None` for no points, or a direction of no length.
+#[must_use]
+pub fn is_flat(ctrl: &[[f64; 4]], direction: [f64; 3], tol: f64) -> Option<bool> {
+    kernel::is_flat(ctrl, vec(direction), tol)
+}
+
+/// Whether a strip along `direction`, not a flat one, turns back over itself: whether its edge, the spline on
 /// `knots` with homogeneous control points `ctrl`, reverses as seen along the direction
-/// ([`kernel::turns_back`]). `None` for an edge that is no positive-weight spline, or a direction
+/// ([`kernel::turns_past`]). `None` for an edge that is no positive-weight spline, or a direction
 /// of no length.
 #[must_use]
-pub fn turns_back(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Option<bool> {
-    kernel::turns_back(knots, ctrl, vec(direction))
+pub fn turns_past(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Option<bool> {
+    kernel::turns_past(knots, ctrl, vec(direction))
 }
 
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
@@ -503,8 +525,10 @@ mod tests {
         assert_eq!(strip_folds(|_| Some((x, x))), Some(false));
         let line = [[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
         let knots = [0.0, 0.0, 1.0, 1.0];
-        assert_eq!(turns_back(&knots, &line, [0.0, 1.0, 0.0]), Some(false));
-        assert_eq!(turns_back(&knots, &line, x), Some(true));
+        assert_eq!(turns_past(&knots, &line, [0.0, 1.0, 0.0]), Some(false));
+        assert_eq!(turns_past(&knots, &line, x), Some(true));
+        assert_eq!(is_flat(&line, [0.0, 1.0, 0.0], 1e-9), Some(true));
+        assert_eq!(is_flat(&line, x, 1e-9), Some(false));
         assert_eq!(
             strays(1e-3, |f| Some(([f, 0.0, 0.0], [f, 0.0, 0.0]))),
             Some(false)
