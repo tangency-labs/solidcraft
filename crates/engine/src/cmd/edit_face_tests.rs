@@ -1531,6 +1531,31 @@ fn a_wall_beside_the_extended_one_keeps_its_whole_surface() {
     walls_are(&rulings(&s, "Wall"), &[(false, 15.0), (true, 20.0)]);
 }
 
+/// #36722: a wall that grows to meet the sheet extended up to it (`extend_target`) gets a surface of
+/// its own too. It is 12 mm high on a surface 20 mm high, the sheet across it 14 mm: it grows to 14,
+/// still a trim of the old surface. Its part moved or not, it ends up a whole wall 14 mm high.
+#[test]
+fn a_wall_grown_to_meet_an_extension_gets_its_own_surface_where_its_part_stands() {
+    for moved in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        wall(&mut s, "Wall", 0);
+        trim_wall(&mut s, [0.0, 0.0, 12.0], [0.0, 0.0, 1.0], false);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        if moved {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 5, 0]}));
+        }
+        walls_are(&rulings(&s, "Wall"), &[(true, 20.0)]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Across"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[12, -40], [12, -20]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Across", "curves": [line], "distance": 14, "body_name": "Sheet"}));
+        let grow = json!({"body": "Sheet", "edges": [[12, -20, 7]], "up_to": {"body": "Wall"}, "extend_target": true, "shrink_surface": true});
+        run(&mut s, "surface.extend", grow);
+        walls_are(&rulings(&s, "Wall"), &[(false, 14.0)]);
+    }
+}
+
 /// #36722: a face is what its own body's history says, not what another body's face looks like. Two
 /// bodies on the same wall, each in its own frame: `Wall`, whole, and `Low`, a trim of it at z = 15
 /// shown 5 mm higher. One plane at z = 15 splits both. The lower piece of `Wall` then has every
