@@ -399,6 +399,7 @@ fn a_solid_loft_through_a_bent_loop_says_what_it_does_not_take() {
     refused(&mut s, first(json!({ "sketch": "Flat", "curves": all, "point": "p1" })), json!({}), "`point` or `curves`, not both");
     refused(&mut s, first(json!({ "sketch": "Lo", "curves": ["w1", "w2", "w3"] })), json!({}), "do not make one closed loop");
     refused(&mut s, first(json!({ "sketch": "Lo", "curves": ["w1", "w9"] })), json!({}), "no curve `w9`");
+    refused(&mut s, first(json!({ "sketch": "Lo", "curves": [] })), json!({}), "`curves` needs 1 to 1000 curve ids");
 
     run(&mut s, "solid.loft", json!({ "sections": two, "operation": "new", "body_name": "B" }));
     near_to(body_volume(&mut s, "B"), 12_000.0, 1e-6, "with none of them it builds");
@@ -638,6 +639,72 @@ fn a_profile_of_the_same_sketch_does_not_hide_a_hole_in_a_bent_loop() {
         let made = s.execute("solid.loft", &json!({ "sections": [loop_3d, profile], "operation": "new" }));
         let said = made.err().map(|e| e.to_string()).unwrap_or_default();
         assert_eq!(said.contains("closed curves inside it (`c"), round, "{round}: {said}");
+    }
+}
+
+/// A square of 3D lines that is not flat and, in the sketch's own plane, an ellipse of half axes 8 and 4
+/// turned by 17° whose farthest point along x, √(64 cos² 17° + 16 sin² 17°) = 7.7393 from its centre, is
+/// at x = 10.002: it crosses the side at x = 10, so it is no hole and the loft is made, 400 · 30. (Its
+/// polyline of 96 points gets to 10.0003 only, nearer than 0.001.) Moved 0.01 the other way it is
+/// inside, and refuses the loft.
+#[test]
+fn an_ellipse_that_crosses_a_bent_loop_is_no_hole() {
+    let (sin, cos) = cad_geom::det::sin_cos(17.0_f64.to_radians());
+    let reach = (64.0 * cos * cos + 16.0 * sin * sin).sqrt();
+    for (to, hole) in [(10.002, false), (9.992, true)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "S" }));
+        let x = to - reach;
+        run(&mut s, "sketch.ellipse", json!({ "center": [x, 0.0], "major": [x + 8.0 * cos, 8.0 * sin], "minor_radius": 4.0 }));
+        run(&mut s, "sketch.options", json!({ "sketch": "S", "sketch_3d": true }));
+        let bent = bent_square(0.0, 2.0);
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({ "points": [bent[k], bent[(k + 1) % 4]] }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        loops_sketch(&mut s, "Level", &[&square_at(30.0, 0.0)], &[]);
+        let bent = json!({ "sketch": "S", "curves": ["w1", "w2", "w3", "w4"] });
+        let made = s.execute("solid.loft", &json!({ "sections": [bent, { "sketch": "Level" }], "operation": "new", "body_name": "B" }));
+        if hole {
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("closed curves inside it ("), "{to}: {said}");
+        } else {
+            made.unwrap_or_else(|e| panic!("{to}: {e}"));
+            near_to(body_volume(&mut s, "B"), 12_000.0, 1e-6, "past the ellipse");
+        }
+    }
+}
+
+/// A line drawn twice inside a bent square, there and back, goes round nothing: the loft is made,
+/// 400 · 30. With a third line to a point beside it, and back from there, it is a triangle and a hole.
+#[test]
+fn a_line_drawn_twice_in_a_bent_loop_is_no_hole() {
+    for tip in [None, Some([1.0, 4.0, 0.0])] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({ "name": "S" }));
+        let bent = bent_square(0.0, 2.0);
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({ "points": [bent[k], bent[(k + 1) % 4]] }));
+        }
+        let (a, b) = ([1.0, 1.0, 0.0], [4.0, 1.0, 0.0]);
+        run(&mut s, "sketch.line3d", json!({ "points": [a, b] }));
+        if let Some(tip) = tip {
+            run(&mut s, "sketch.line3d", json!({ "points": [b, tip] }));
+            run(&mut s, "sketch.line3d", json!({ "points": [tip, a] }));
+        } else {
+            run(&mut s, "sketch.line3d", json!({ "points": [b, a] }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        loops_sketch(&mut s, "Level", &[&square_at(30.0, 0.0)], &[]);
+        let bent = json!({ "sketch": "S", "curves": ["w1", "w2", "w3", "w4"] });
+        let made = s.execute("solid.loft", &json!({ "sections": [bent, { "sketch": "Level" }], "operation": "new", "body_name": "B" }));
+        if tip.is_some() {
+            let said = made.unwrap_err().to_string();
+            assert!(said.contains("closed curves inside it (`w5`, `w6`, `w7`)"), "{said}");
+        } else {
+            made.unwrap_or_else(|e| panic!("{e}"));
+            near_to(body_volume(&mut s, "B"), 12_000.0, 1e-6, "past the line");
+        }
     }
 }
 

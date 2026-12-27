@@ -1523,7 +1523,7 @@ fn a_short_line_a_joint_draws_to_nothing_is_found() {
 
 /// [`loops_inside`], never stopped.
 fn inside(outline: &[Vec3], curves: &[Vec<Vec3>], join: f64) -> Vec<usize> {
-    loops_inside(outline, curves, join, &|| false).unwrap()
+    loops_inside(outline, curves, join, join, &|| false).unwrap()
 }
 
 /// The outline of a square of side 20 with its corners 2 up and 2 down, and beside it what a
@@ -1779,13 +1779,131 @@ fn a_ring_close_to_a_curved_side_is_inside_where_the_points_are_close() {
         .collect();
     let seen = |tol: f64| {
         let mut outline = vec![arc(10.0).start()];
-        outline.extend(arc(10.0).points_within(tol));
+        outline.extend(arc(10.0).points_within(tol).0);
         outline.push(Vec3::new(-10.0, -10.0, 2.0));
         outline.push(Vec3::new(10.0, -10.0, 0.0));
         inside(&outline, std::slice::from_ref(&ring), 1e-3)
     };
     assert!(seen(1e-2).is_empty());
     assert_eq!(seen(0.25e-3), [0]);
+}
+
+/// The same half circle with a radius of 1e6, where the most points there are leave its chords 0.0046
+/// off it: a ring of radius 1 that comes within 0.001 of it, over the middle of a chord, sticks out of
+/// that chord by 0.0036. It is a hole all the same, looked at as coarsely as the points are.
+#[test]
+fn a_ring_close_to_a_side_too_large_for_its_points_is_inside() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let arc = PathSpan::Arc {
+        a: Vec3::new(1e6, 0.0, 0.0),
+        center: Vec3::ZERO,
+        axis: z,
+        angle: PI,
+    };
+    let (points, off) = arc.points_within(0.25e-3);
+    let mut outline = vec![arc.start()];
+    outline.extend(points);
+    outline.push(Vec3::new(-1e6, -10.0, 2.0));
+    outline.push(Vec3::new(1e6, -10.0, 0.0));
+    // The middle of the chord after the 8192nd point of 16384, which is at a quarter turn.
+    let out = rotate_about(
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::ZERO,
+        z,
+        PI * 8192.5 / 16384.0,
+    );
+    let ring: Vec<Vec3> = (0..=512)
+        .map(|k| PI * f64::from(k % 512) / 256.0)
+        .map(|a| out * (1e6 - 1.001) + rotate_about(out, Vec3::ZERO, z, a))
+        .collect();
+    let seen = |near: f64| {
+        loops_inside(&outline, std::slice::from_ref(&ring), 1e-3, near, &|| false).unwrap()
+    };
+    assert!(seen(1e-3).is_empty());
+    assert_eq!(seen(4.0 * off), [0]);
+}
+
+/// Curves that lead to and fro on one another go round nothing, so they are no hole: a line drawn
+/// twice, the second time back or as two halves, one that goes out and back by itself, three lines
+/// from one point each drawn twice, and an arc drawn twice with other points along it, within 0.001.
+/// Two arcs between the same ends do, 0.005 apart at their middles; so does a figure of eight, whose
+/// two sides have areas that cancel, as one curve and as two, and a triangle with one side drawn twice.
+#[test]
+fn curves_that_lead_back_along_themselves_are_not_a_hole() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let outline = [
+        v(-10.0, -10.0, 2.0),
+        v(10.0, -10.0, -2.0),
+        v(10.0, 10.0, 2.0),
+        v(-10.0, 10.0, -2.0),
+    ];
+    let (a, b, c) = (v(1.0, 1.0, 0.0), v(2.0, 1.0, 0.0), v(1.0, 3.0, 0.0));
+    let middle = v(1.5, 1.0, 0.0);
+    // A flat arc over the line from (-4, 0) to (4, 0), `rise` high, by `n` chords.
+    let arc = |rise: f64, n: u32| -> Vec<Vec3> {
+        (0..=n)
+            .map(|k| f64::from(k) / f64::from(n))
+            .map(|t| v(8.0 * t - 4.0, 4.0 * rise * t * (1.0 - t), 0.0))
+            .collect()
+    };
+    let star: Vec<Vec<Vec3>> = [b, c, v(-3.0, 1.0, 0.0)]
+        .into_iter()
+        .flat_map(|p| [vec![a, p], vec![p, a]])
+        .collect();
+    let nothing = [
+        vec![vec![a, b], vec![b, a]],
+        vec![vec![a, b], vec![a, b]],
+        vec![vec![a, b], vec![b, middle], vec![middle, a]],
+        vec![vec![a, b, a]],
+        star,
+        vec![arc(2.0, 256), arc(2.0, 200)],
+    ];
+    for curves in &nothing {
+        assert!(inside(&outline, curves, 1e-3).is_empty(), "{curves:?}");
+    }
+    assert_eq!(
+        inside(&outline, &[arc(2.0, 256), arc(2.005, 256)], 1e-3),
+        [0, 1]
+    );
+    let eight = [
+        v(0.0, 0.0, 0.0),
+        v(3.0, 2.0, 0.0),
+        v(3.0, -2.0, 0.0),
+        v(-3.0, 2.0, 0.0),
+        v(-3.0, -2.0, 0.0),
+        v(0.0, 0.0, 0.0),
+    ];
+    assert_eq!(inside(&outline, &[eight.to_vec()], 1e-3), [0]);
+    let halves = [eight[..3].to_vec(), eight[2..].to_vec()];
+    assert_eq!(inside(&outline, &halves, 1e-3), [0, 1]);
+    let twice = [vec![a, b], vec![b, a], vec![b, c], vec![c, a]];
+    assert_eq!(inside(&outline, &twice, 1e-3), [0, 1, 2, 3]);
+}
+
+/// Many curves that end at one point: 600 lines from it, each other end loose, close nothing, and with
+/// two of them joined by a line those three are a triangle. (Every end once kept a list of all the
+/// others there, 360 000.)
+#[test]
+fn many_lines_from_one_point_close_nothing() {
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let outline = [
+        v(-10.0, -10.0),
+        v(10.0, -10.0),
+        v(10.0, 10.0),
+        v(-10.0, 10.0),
+    ];
+    let tip = |k: u32| {
+        rotate_about(
+            v(5.0, 0.0),
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+            2e-3 * f64::from(k),
+        )
+    };
+    let mut lines: Vec<Vec<Vec3>> = (0..600).map(|k| vec![Vec3::ZERO, tip(k)]).collect();
+    assert!(inside(&outline, &lines, 1e-3).is_empty());
+    lines.push(vec![tip(7), tip(500)]);
+    assert_eq!(inside(&outline, &lines, 1e-3), [7, 500, 600]);
 }
 
 /// The look for loops inside stops the first time it is told to, whichever time that is: at the
@@ -1810,7 +1928,7 @@ fn a_look_for_loops_inside_can_be_stopped() {
                 asked.set(asked.get() + 1);
                 asked.get() == stop
             };
-            let found = loops_inside(&outline, curves, 1e-3, &cancelled);
+            let found = loops_inside(&outline, curves, 1e-3, 1e-3, &cancelled);
             (found, asked.get())
         };
         let (found, times) = look(0);

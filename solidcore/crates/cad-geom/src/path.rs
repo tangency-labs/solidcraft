@@ -779,28 +779,32 @@ impl PathSpan {
     /// As [`PathSpan::points_after_start`], for a `tol` finer than its most points keep: it gives an
     /// arc or a Bézier span 512, whose chords lie 0.0019 off a whole circle of radius 100. Here they
     /// are doubled until each chord's middle is within `tol` of the curve, or they are 16384.
+    ///
+    /// The second value is the farthest a chord's middle is off the curve: more than `tol` where even
+    /// that many points are too few (0.0046 for a half circle of radius 1e6).
     #[must_use]
-    pub fn points_within(&self, tol: f64) -> Vec<Vec3> {
+    pub fn points_within(&self, tol: f64) -> (Vec<Vec3>, f64) {
         /// From how many points on they are not doubled.
         const MOST: usize = 1 << 14;
         let mut points = self.points_after_start(tol);
         let mut steps = points.len();
-        while steps < MOST {
+        loop {
             let mut from = self.start();
-            let close = points.iter().enumerate().all(|(i, to)| {
+            let mut off = 0.0_f64;
+            for (i, to) in points.iter().enumerate() {
                 let middle = (from + *to) * 0.5;
                 from = *to;
-                // (the chords of an arc given as few points as `tol` allows are `tol` off it)
-                self.point_on((i as f64 + 0.5) / steps as f64)
-                    .is_none_or(|p| len3(p - middle) <= tol * (1.0 + 1e-6))
-            });
-            if close {
-                break;
+                if let Some(p) = self.point_on((i as f64 + 0.5) / steps as f64) {
+                    off = off.max(len3(p - middle));
+                }
+            }
+            // (the chords of an arc given as few points as `tol` allows are `tol` off it)
+            if off <= tol * (1.0 + 1e-6) || steps >= MOST {
+                return (points, off);
             }
             steps *= 2;
             points = self.points_after_start_with_steps_at_planes(steps, tol, &[]);
         }
-        points
     }
 
     /// As [`PathSpan::points_after_start`], also including exact interior crossing points with
@@ -1261,7 +1265,7 @@ mod tests {
                 .fold(0.0, f64::max)
         };
         let half = arc(10.0, std::f64::consts::PI);
-        assert_eq!(half.points_within(tol), half.points_after_start(tol));
+        assert_eq!(half.points_within(tol).0, half.points_after_start(tol));
         let whole = arc(100.0, std::f64::consts::TAU);
         let few = whole.points_after_start(tol);
         assert_eq!(few.len(), 512);
@@ -1287,15 +1291,31 @@ mod tests {
             },
         };
         for span in [half, whole, PathSpan::Bezier(turning.unwrap()), sketched] {
-            let points = span.points_within(tol);
-            assert!(off(&span, &points) <= tol * (1.0 + 1e-6), "{span:?}");
+            let (points, most) = span.points_within(tol);
+            assert!(most <= tol * (1.0 + 1e-6), "{span:?}");
+            assert_eq!(off(&span, &points), most, "{span:?}");
             assert!(len3(points.last().copied().unwrap() - span.end()) < 1e-9);
         }
         let line = PathSpan::Line {
             a: Vec3::ZERO,
             b: Vec3::new(1e3, 0.0, 0.0),
         };
-        assert_eq!(line.points_within(tol), [line.end()]);
+        assert_eq!(line.points_within(tol), (vec![line.end()], 0.0));
+    }
+
+    /// 16384 points, the most there are, leave the chords of a half circle of radius 1e6
+    /// 1e6 (1 − cos(π / 32768)) = 0.004596 off it: that is said, not passed off as the 0.00025 asked for.
+    #[test]
+    fn points_too_few_for_a_tolerance_say_how_far_off_they_are() {
+        let half = PathSpan::Arc {
+            a: Vec3::new(1e6, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::PI,
+        };
+        let (points, off) = half.points_within(0.25e-3);
+        assert_eq!(points.len(), 16384);
+        assert!((off - 0.004_596).abs() < 1e-6, "{off}");
     }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal

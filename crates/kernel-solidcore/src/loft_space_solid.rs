@@ -5,8 +5,9 @@
 //! sections' own exact curves, paired by the one matcher closed sections have. Each end is closed
 //! over the walls' own free edges by Patch's methods (`fill::patch_edge_loop`): the exact plane where
 //! the loop is flat, else the smooth surface through it, proved to run along the loop within its
-//! edges' tolerance. That surface is told by the loop alone, so two lofts that end on one loop share
-//! it and fit there (#42375). Walls and caps are sewn along the edges they share.
+//! edges' tolerance. Where one surface follows the loop, it is told by the loop alone, so two lofts that
+//! end on one loop share it and fit there (#42375); [`loft_space_solid`] says where not. Walls and caps
+//! are sewn along the edges they share.
 //! Nothing here computes geometry: it puts those steps in order, and checks what they made as a
 //! solid before it hands it on.
 
@@ -17,6 +18,7 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+use crate::distance::Members;
 use crate::surfaces::{SEWN_ACROSS, SpaceLoftSection, lofted_sheet_space, sheet_of, space_loft_section_closed};
 use crate::{KernelError, Result, record};
 
@@ -47,12 +49,17 @@ pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
 /// their place in its path. The third names the ends that could only be fitted loosely: the section's
 /// place and how far (mm) the end lies off its loop there, more than the fit's own tolerance.
 ///
+/// Two lofts that end on one loop have one surface there where it is flat or one height field follows it.
+/// Over any other loop (one too steep for that) the end is made of patches between the walls' own edges,
+/// so the two fit only if both cut the loop into the same edges. The answer does not say which it was.
+///
 /// # Errors
 /// [`KernelError::Invalid`] for fewer than 2 or more than 50 sections, one that is open, has no
 /// curves or encloses no area, and ends that meet or pass through each other;
-/// [`KernelError::Failed`] where an end cannot be closed (the section is named), two corners of the walls
-/// are nearer than the ends are sewn across, or the solid would pass through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it
-/// was at; else the walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
+/// [`KernelError::Failed`] where an end cannot be closed (the section is named), two corners of the walls,
+/// or two of their edges that share none, are nearer than the ends are sewn across, or the solid would pass
+/// through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it was at; else the
+/// walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
 pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<LoftedSolid> {
     solid_through(sections, joins, homogeneous_spacing).map_err(|e| match e {
         e @ KernelError::Stopped(_) => e,
@@ -183,13 +190,18 @@ fn meet(caps: &[Body; 2]) -> Result<bool> {
     Ok(!apart)
 }
 
-/// Refuses walls with two corners as near each other as the sewing joins corners: it glues two vertices
-/// that are nearer than the distance it sews across ([`SEWN_ACROSS`] times the largest tolerance of the
-/// walls and caps), or than their own tolerances together, whether an edge joins them or not. A cap's
-/// corners lie on the walls', so none moves and the distance itself is enough. It grows with the gap of a
-/// loosely fitted end and holds for the whole body, so the two corners may be at the other end, the ends of
-/// a small round in the loop, or face each other across a slot: the fit sees none of these. A closed edge
-/// has one corner, and has to reach as far from it.
+/// Refuses walls two parts of whose edges are as near each other as the sewing joins, but for edges that
+/// meet at a corner. It glues two vertices that are nearer than the distance it sews across ([`SEWN_ACROSS`]
+/// times the largest tolerance of the walls and caps), or than their own tolerances together, whether an
+/// edge joins them or not, and splits an edge near a vertex to join them there. A cap's corners and edges
+/// lie on the walls', so none moves and the distance itself is enough. It grows with the gap of a loosely
+/// fitted end and holds for the whole body, so the two parts may be at the other end, the ends of a small
+/// round in the loop, or face each other across a slot: the fit sees none of these.
+///
+/// Two corners are compared first, to say so. A corner near an edge that does not end there is found by
+/// the other edges at it: one of them, the one between the sections if no other, does not meet that edge.
+/// A closed edge has one corner, and has to reach as far from it; that it comes back near that corner
+/// farther round is not looked for.
 fn kept_apart(walls: &Body, caps: &[Body; 2]) -> Result<()> {
     let records = || std::iter::once(walls).chain(caps).map(Body::record);
     let tolerance = records().map(|r| r.tolerance).fold(0.0, f64::max);
@@ -201,12 +213,44 @@ fn kept_apart(walls: &Body, caps: &[Body; 2]) -> Result<()> {
         let reach = reach(edge).ok_or_else(|| KernelError::Failed("an edge of the loft's walls does not evaluate".into()))?;
         nearest = nearest.min(reach);
     }
-    if nearest > joined * (1.0 + 1e-6) {
-        return Ok(());
+    let enough = joined * (1.0 + 1e-6);
+    if nearest <= enough {
+        return Err(KernelError::Failed(format!(
+            "the loft has two corners only {nearest:.4} mm apart, and its ends can only be joined to its walls where corners are more than {joined:.4} mm apart: move those corners apart or make them one, or make the loops at the loft's two ends flatter"
+        )));
     }
-    Err(KernelError::Failed(format!(
-        "the loft has two corners only {nearest:.4} mm apart, and its ends can only be joined to its walls where corners are more than {joined:.4} mm apart: move those corners apart or make them one, or make the loops at the loft's two ends flatter"
-    )))
+    match nearest_edges(walls, enough)? {
+        Some(d) if d <= enough => Err(KernelError::Failed(format!(
+            "the loft has a corner or side only {d:.4} mm from another side it does not meet, and its ends can only be joined to its walls where these are more than {joined:.4} mm apart: move them apart or let them meet at a corner, or make the loops at the loft's two ends flatter"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The least distance between two edges of `walls` that share no corner, on their exact curves
+/// ([`crate::distance::edges_closest`]). Only edges whose boxes, which hold them, are within `reach` of
+/// each other are measured: `None` where none are, so that no two are as near as that.
+fn nearest_edges(walls: &Body, reach: f64) -> Result<Option<f64>> {
+    let edges = &walls.record().edges;
+    let boxes: Vec<_> = edges.iter().map(crate::intersection::edge_box).collect();
+    let mut least: Option<f64> = None;
+    for (i, (edge, hold)) in edges.iter().zip(&boxes).enumerate() {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("loft: cancelled".into()));
+        }
+        // Twice the reach: room for rounding. An edge without a box may be anywhere.
+        let apart = |other: &Option<_>| hold.zip(*other).is_some_and(|(a, b)| crate::body::shell_groups::boxes_separate(a, b, 2.0 * reach));
+        let others = edges.iter().zip(&boxes).enumerate().skip(i + 1);
+        let near: Vec<usize> =
+            others.filter(|(_, (e, held))| e.vertices.iter().all(|v| !edge.vertices.contains(v)) && !apart(held)).map(|(k, _)| k).collect();
+        if near.is_empty() {
+            continue;
+        }
+        let found = crate::distance::edges_closest(walls, &[i], walls, Members::Edges(&near))?
+            .ok_or_else(|| KernelError::Failed("the loft's walls have no exact edges to measure".into()))?;
+        least = Some(least.map_or(found.distance, |d| d.min(found.distance)));
+    }
+    Ok(least)
 }
 
 /// The least distance between two of `points`; infinite for fewer than two.

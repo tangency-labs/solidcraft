@@ -10479,6 +10479,10 @@ pub(crate) fn loft_loop_alone(sec: &Value) -> std::result::Result<(), String> {
     if given("profiles_3d") && given("curves") {
         return Err("a section takes `profiles_3d` or `curves`, not both".into());
     }
+    // An empty list picks nothing: it is not the sketch's own profiles, as no list is.
+    if sec.get("curves").and_then(Value::as_array).is_some_and(|a| a.is_empty() || a.len() > 1000) {
+        return Err("a section's `curves` needs 1 to 1000 curve ids".into());
+    }
     Ok(())
 }
 

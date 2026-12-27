@@ -160,10 +160,17 @@ pub(super) fn through_loops(
 /// within [`kernel::PATH_JOIN`], by which one may be off the outline and still count as on it.
 const CHORD: f64 = 0.25 * kernel::PATH_JOIN;
 
-/// Points along `spans`, end to end, each chord between them within [`CHORD`] of its span.
-fn points_along(spans: &[kernel::PathSeg]) -> Vec<Vec3> {
-    let start = spans.first().map(kernel::PathSeg::start);
-    start.into_iter().chain(spans.iter().flat_map(|s| s.points_within(CHORD))).collect()
+/// Points along `spans`, end to end, and how far their chords lie off them: within [`CHORD`], but for a
+/// span so large that the most points it is given are too few.
+fn points_along(spans: &[kernel::PathSeg]) -> (Vec<Vec3>, f64) {
+    let mut points: Vec<Vec3> = spans.first().map(kernel::PathSeg::start).into_iter().collect();
+    let mut off = 0.0_f64;
+    for span in spans {
+        let (after, gap) = span.points_within(CHORD);
+        points.extend(after);
+        off = off.max(gap);
+    }
+    (points, off)
 }
 
 /// The curves of `ss` that close round something inside `outline`, the path of the loft section `sec`
@@ -189,17 +196,27 @@ fn holes_within(ss: &SolvedSketch, outline: &kernel::PointPath, sec: &LoftSectio
     let drawn = wires.filter_map(|w| Some((w.id.as_str(), super::wire_piece(w).ok()?)));
     let planar = ss.sketch.curves.iter().enumerate().filter(|(_, c)| !(c.construction || c.centerline || c.infinite || used.contains(&c.id)));
     let planar = planar.map(|(k, c)| {
-        let spans = ss.sketch.segs(k).iter().map(|s| kernel::PathSeg::of_sketch(&ss.plane, s)).collect();
+        // A free curve's own pieces: its polyline is as coarse as it is drawn.
+        let segs = ss.sketch.exact_segs(k).unwrap_or_else(|| ss.sketch.segs(k));
+        let spans = segs.iter().map(|s| kernel::PathSeg::of_sketch(&ss.plane, s)).collect();
         (c.id.as_str(), kernel::PointPiece::Spans(spans))
     });
     let points = |piece: &kernel::PointPiece| match kernel::piece_spans(piece) {
         Ok(Some(spans)) => points_along(&spans),
-        _ => kernel::piece_points(piece),
+        _ => (kernel::piece_points(piece), 0.0),
     };
-    let (ids, points): (Vec<&str>, Vec<Vec<Vec3>>) = drawn.chain(planar).map(|(id, piece)| (id, points(&piece))).unzip();
+    let (outline, mut off) = points_along(&kernel::path_segs(outline)?);
+    let (mut ids, mut curves): (Vec<&str>, Vec<Vec<Vec3>>) = (Vec::new(), Vec::new());
+    for (id, piece) in drawn.chain(planar) {
+        let (points, gap) = points(&piece);
+        off = off.max(gap);
+        ids.push(id);
+        curves.push(points);
+    }
     let cancelled = || kernel::stop_token().is_some_and(|t| t.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
-    let outline = points_along(&kernel::path_segs(outline)?);
-    let inside = cad_geom::space_section::loops_inside(&outline, &points, kernel::PATH_JOIN, &cancelled)
+    // Chords farther off than CHORD are looked at as much more coarsely.
+    let near = kernel::PATH_JOIN * f64::max(1.0, off / CHORD);
+    let inside = cad_geom::space_section::loops_inside(&outline, &curves, kernel::PATH_JOIN, near, &cancelled)
         .map_err(|_| kernel::KernelError::Stopped("loft: cancelled".into()))?;
     Ok(inside.iter().filter_map(|k| ids.get(*k)).map(|id| format!("`{id}`")).collect())
 }

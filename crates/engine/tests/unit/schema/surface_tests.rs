@@ -784,6 +784,8 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "profiles_3d": [0]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": ["first"]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "curves": [1]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": []}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": vec!["w1"; 1001]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "point": "apex"}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "curves": ["w1"]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "profiles_3d": [0]}, {"sketch": "Top"}]})),

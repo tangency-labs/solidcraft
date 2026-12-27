@@ -641,6 +641,40 @@ fn a_notch_with_a_mouth_narrower_than_the_ends_are_sewn_across_is_refused() {
     too_near(&[ring(&narrow, 0, false), flat(&narrow, 60.0)], "0.0986");
 }
 
+/// A corner near the middle of a side it does not end is kept off it as well, though no two corners are
+/// near: the sewing would split the side there. A notch in the same side of [`JAGGED`], widths t along the
+/// side from its middle and w square to it in plan, runs (4, 0), (4, 4), (-10, `off`), (-10, 10), (14, 10),
+/// (14, 0): its third corner is `off` from the side, which runs on from t = -26.8 to 4 there, and 8 or more
+/// from every other corner. The fit follows the loop within 0.0166 (by the separate reckoning), so it is
+/// taken at 1e-4 of the size and sewn across about 0.2.
+///
+/// `off` = 0.1 is refused by name, at the other end from the loose one too. With `off` = 2, 200 more of height
+/// add the shadow's area times 200: 24254.5 less the notch's 24 · 10 - 14 (2 + 4) / 2 = 198, times s, the
+/// side's length in plan over its length.
+#[test]
+fn a_corner_near_the_middle_of_another_side_is_refused() {
+    let along = Vec3::new(48.0, 22.0, 9.0).normalized().unwrap();
+    let s = Vec3::new(along.x, along.y, 0.0).len();
+    let inwards = Vec3::new(-along.y, along.x, 0.0) * (1.0 / s);
+    let hooked = |off: f64| {
+        let at = |t: f64, w: f64| Vec3::new(61.0, -55.0, 21.5) + along * t + inwards * w;
+        let notch = [at(4.0, 0.0), at(4.0, 4.0), at(-10.0, off), at(-10.0, 10.0), at(14.0, 10.0), at(14.0, 0.0)];
+        let mut corners = JAGGED.to_vec();
+        corners.splice(10..10, notch.map(|p| [p.x, p.y, p.z]));
+        corners
+    };
+    let clear = hooked(2.0);
+    let on = |z: f64| volume(&loft(&[ring(&clear, 0, false), flat(&clear, z)]).unwrap().0, "2 off the side");
+    let between = on(260.0) - on(60.0);
+    assert!(close(between, (24254.5 - 198.0 * s) * 200.0, 1e-6), "{between}");
+    let near = hooked(0.1);
+    for sections in [[ring(&near, 0, false), flat(&near, 60.0)], [flat(&near, -60.0), ring(&near, 0, false)]] {
+        let refused = loft(&sections).unwrap_err();
+        let want = "the loft has a corner or side only 0.1000 mm from another side it does not meet";
+        assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(want)), "{refused:?}");
+    }
+}
+
 /// The least distance between two points, whichever axis it is along and whatever order they come in.
 #[test]
 fn the_nearest_two_of_several_points() {
