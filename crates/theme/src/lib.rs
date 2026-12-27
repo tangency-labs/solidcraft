@@ -1616,6 +1616,17 @@ impl Tokens {
         Tokens::viewport_own(vision()).unwrap_or_else(|| Tokens::themed(is_dark(), vision())).with_background(viewport_background())
     }
 
+    /// The fill behind quiet text drawn straight onto the view, and the text's colour (#36534): the
+    /// panel's colour with nothing let through, so the model's colour never matters, and the dim
+    /// text. A theme whose dim text is too faint on its panel gets its plain text instead, or black
+    /// or white, one of which reads on any colour.
+    pub fn text_on_view(&self) -> (Color32, Color32) {
+        let [r, g, b, _] = self.panel.to_srgba_unmultiplied();
+        let fill = Color32::from_rgb(r, g, b);
+        let reads = |ink: &Color32| contrast_ratio(composite(*ink, fill), fill) >= 4.5;
+        (fill, [self.text_dim, self.text, Color32::BLACK].into_iter().find(reads).unwrap_or(Color32::WHITE))
+    }
+
     pub fn protect_tab_panel(&mut self) {
         self.panel = readable_fill(self.panel, &[self.text, self.text_dim, self.form_ink, self.dialog_label], 1.0);
     }
@@ -2279,6 +2290,32 @@ mod tests {
                 assert_eq!(t.figure_highlight, Color32::WHITE, "a model highlight stays light in either theme");
                 assert_eq!(t.figure_shadow, Color32::BLACK, "a model shadow stays dark in either theme");
             }
+        }
+    }
+
+    /// #36534: the text drawn on the view reads on its fill in every theme, also one with a faint dim
+    /// text on a middling panel (#606060 on #c0c0c0), a see-through panel or one text colour that
+    /// reads on neither; and a theme whose dim text reads keeps it.
+    #[test]
+    fn text_on_the_view_reads_whatever_the_theme() {
+        let mut themes: Vec<Tokens> =
+            [false, true].into_iter().flat_map(|dark| ColorVision::ALL.map(|vision| Tokens::themed(dark, vision))).collect();
+        for t in &themes {
+            assert_eq!(t.text_on_view().1, t.text_dim);
+        }
+        let grey = Color32::from_gray;
+        for (panel, dim, text) in [
+            (grey(0xc0), grey(0x60), grey(0)),
+            (Color32::from_rgba_unmultiplied(0x76, 0x76, 0x76, 0), grey(0x76), grey(0x80)),
+            (Color32::from_rgba_unmultiplied(20, 20, 30, 90), grey(0x76), grey(0xf0)),
+        ] {
+            let mut t = Tokens::themed(true, ColorVision::ALL[0]);
+            (t.panel, t.text_dim, t.text) = (panel, dim, text);
+            themes.push(t);
+        }
+        for t in themes {
+            let (fill, ink) = t.text_on_view();
+            assert!(fill.is_opaque() && contrast_ratio(ink, fill) >= 4.5, "{ink:?} on {fill:?}");
         }
     }
 
