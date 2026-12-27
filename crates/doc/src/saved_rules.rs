@@ -223,8 +223,8 @@ mod tests {
                 "pattern": {"type": "circular", "angle": "360 deg", "axis": [0.0, 0.0, 1.0], "count": "3", "origin": [0.0, y, 0.0]}})
         };
         let mirror = |features: &[u64], x: f64| {
-            json!({"type": "mirror", "features": features, "plane": {"type": "custom", "plane": cad_values::Plane::from_normal(
-                cad_values::Vec3::new(x, 0.0, 0.0), cad_values::Vec3::new(1.0, 0.0, 0.0)).unwrap()}})
+            json!({"type": "mirror", "features": features,
+                "plane": {"type": "custom", "plane": {"origin": [x, 0.0, 0.0], "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}})
         };
         let mut add = |kind: Value, suppressed: Option<u64>, want: &[&str], what: &str| {
             for f in &mut doc.features {
