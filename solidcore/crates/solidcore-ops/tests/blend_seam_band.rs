@@ -1501,6 +1501,65 @@ fn the_foot_of_a_pipe_that_touches_the_circle_under_a_dome_is_rounded() {
     }
 }
 
+/// SolidCraft #41861, the same foot with a radius for each of its three pieces: at the two seams'
+/// ends and at the touch the kernel's vertices cut it into pieces between the same two faces. Two
+/// radii there are refused, the part as it was, where the second one was lost without a word (1,
+/// 2 and 1 mm gave the round of 1 mm all the way round). Of one radius the three make one round.
+#[test]
+fn two_radii_on_a_foot_that_touches_the_circle_are_not_made_one() {
+    all_fixes();
+    let (big, a) = (20.0, 5.0);
+    let wall = make_cylinder([0.0; 3], big, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], big).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], a, 59.0).unwrap();
+    // the pipe's seam to the side, a quarter round from the touch and from the tank's seam
+    let along = then(
+        &rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+    )
+    .unwrap();
+    let placed = then(&along, &translation([0.0, 0.0, 30.0 + a]).unwrap()).unwrap();
+    pipe.transform(&placed).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    let before = part.volume(1e-8).unwrap();
+    // the foot at 45 and 135 degrees round the pipe on both sides, straight down being 0
+    let mut pieces: Vec<usize> = Vec::new();
+    for turn in [45.0_f64, 135.0, 225.0, 315.0] {
+        let (y, z) = (
+            a * det::sin(turn.to_radians()),
+            a - a * det::cos(turn.to_radians()),
+        );
+        let x = (big * big - y * y - z * z).sqrt();
+        let piece = edge_within(&part, [x, y, 30.0 + z], 1e-4);
+        if !pieces.contains(&piece) {
+            pieces.push(piece);
+        }
+    }
+    assert_eq!(pieces.len(), 3);
+    for other in 0..3 {
+        let radii: Vec<f64> = (0..3).map(|i| if i == other { 2.0 } else { 1.0 }).collect();
+        let done = blend(&part, Blend::Round, &pieces, &radii, &[], Corners::Filled);
+        assert!(done.is_err(), "{radii:?}");
+        assert!(
+            (part.volume(1e-8).unwrap() - before).abs() < 1e-6,
+            "{radii:?}"
+        );
+    }
+    blend(
+        &part,
+        Blend::Round,
+        &pieces,
+        &[1.0; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let added = part.volume(1e-8).unwrap() - before;
+    let want = touching_pipe_foot_round(big, a, 1.0);
+    assert!((added - want).abs() < 2e-5 * want, "{added}, {want}");
+}
+
 /// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
 /// everything past the plane x = 2.618 - 10.508 z / 35.36 cut off, has one size wherever the seam
 /// is. The section at the edge's lower end does not lie on both faces, so its solve moved off to

@@ -38,8 +38,10 @@
 //! **The crease's other pieces.** `V`, and a seam's end, cut `F` into pieces between the same two
 //! faces, which only the kernel's vertices tell apart. With the split the pieces are one crease
 //! that runs on smoothly, and a round of one piece alone has nowhere to end on it. So the pieces
-//! that follow a picked edge over such vertices are named with it, for its size. The chain's own
-//! vertex of the touch is taken out where the pieces beside it are of one size.
+//! that follow a picked edge over such vertices are named with it, for its size, and the chain's
+//! own vertex of the touch is taken out. A seam's turn joins two pieces and cuts another, so a
+//! piece's size is only known where all that are picked between the two faces are of one size.
+//! Where two of them differ the chain is left as it is: a size would be lost without a word.
 
 use std::collections::BTreeSet;
 
@@ -164,9 +166,10 @@ pub struct TouchesApart {
 }
 
 /// Each vertex where a smooth edge touches the chain `edges` split in two (module docs), and the
-/// chain then. `None`, `b` perhaps changed, where there is no such vertex or one does not come
-/// apart into the chain's and the smooth edges'. `same` tells whether the picked edges at two
-/// places are of one size.
+/// chain then. `None`, `b` perhaps changed, where there is no such vertex, where one does not come
+/// apart into the chain's and the smooth edges', or where two picked edges between the same two
+/// faces are of different sizes (module docs). `same` tells whether the picked edges at two
+/// places are of one size; without it no size is handed on, and no pieces are joined.
 ///
 /// # Errors
 ///
@@ -176,7 +179,7 @@ pub fn split_smooth_touches(
     b: &mut Brep,
     edges: &[EdgeId],
     tangency_deg: f64,
-    same: &dyn Fn(usize, usize) -> bool,
+    same: Option<&dyn Fn(usize, usize) -> bool>,
 ) -> Result<Option<TouchesApart>> {
     // (a turn that joins a picked edge to the piece it follows may keep the other one's id)
     let pieces = with_pieces(b, edges)?;
@@ -184,6 +187,19 @@ pub fn split_smooth_touches(
     let touches = smooth_touches(k, b, &list, tangency_deg)?;
     if touches.is_empty() {
         return Ok(None);
+    }
+    let pairs: Vec<BTreeSet<FaceId>> = edges.iter().map(|&e| sides(b, e)).collect::<Result<_>>()?;
+    if let Some(same) = same {
+        for (i, pair) in pairs.iter().enumerate() {
+            if pairs
+                .iter()
+                .take(i)
+                .zip(0..)
+                .any(|(p, j)| p == pair && !same(i, j))
+            {
+                return Ok(None);
+            }
+        }
     }
     let mut faces: Vec<FaceId> = Vec::new();
     for (_, pair) in &touches {
@@ -193,7 +209,6 @@ pub fn split_smooth_touches(
             }
         }
     }
-    let pairs: Vec<BTreeSet<FaceId>> = edges.iter().map(|&e| sides(b, e)).collect::<Result<_>>()?;
     let before = b.edge_list().to_vec();
     let turns = seams_on_crease(k, b, &faces, &touches)?;
     let mut turned = turn_seams(k, b, turns)?;
@@ -218,7 +233,9 @@ pub fn split_smooth_touches(
         Ok(touches.iter().any(|(w, _)| *w == v))
     })?;
     other_pieces(b, &mut chain)?;
-    join_pieces(k, b, &mut chain, &vertices, &touches, same)?;
+    if same.is_some() {
+        join_pieces(k, b, &mut chain, &vertices, &touches)?;
+    }
     let list: Vec<EdgeId> = chain.iter().map(|&(e, _)| e).collect();
     if smooth_touches(k, b, &list, tangency_deg)?.is_empty() && !list.is_empty() {
         Ok(Some(TouchesApart {
@@ -230,17 +247,15 @@ pub fn split_smooth_touches(
     }
 }
 
-/// The chain's own vertex of each touch taken out once it has come apart, where the two pieces of
-/// `chain` that end there are of one size (`same`): they are one curve of two faces that nothing
-/// ends on any more ([`join_split_ends`]), and the round of a chain that closes needs no vertex
-/// there. `vertices` are the body's before the split.
+/// The chain's own vertex of each touch taken out once it has come apart, where both pieces that
+/// end there are of `chain`: they are of one size, and one curve of two faces that nothing ends on
+/// any more ([`join_split_ends`]), and the round of a chain that closes needs no vertex there. `vertices` are the body's before the split.
 fn join_pieces(
     k: &mut Kernel,
     b: &mut Brep,
     chain: &mut Vec<(EdgeId, usize)>,
     vertices: &[VertexId],
     touches: &[(VertexId, BTreeSet<FaceId>)],
-    same: &dyn Fn(usize, usize) -> bool,
 ) -> Result<()> {
     let mut joins: Vec<(VertexId, FaceId, BTreeSet<FaceId>, usize)> = Vec::new();
     for &(e, i) in chain.iter() {
@@ -254,11 +269,11 @@ fn join_pieces(
             if !of_a_touch || joins.iter().any(|(w, ..)| *w == v) {
                 continue;
             }
-            let one_size = at_vertex(b, v, &pair)?
+            let both = at_vertex(b, v, &pair)?
                 .crease
                 .iter()
-                .all(|&p| chain.iter().any(|&(q, j)| q == p && same(i, j)));
-            if one_size {
+                .all(|&p| chain.iter().any(|&(q, _)| q == p));
+            if both {
                 joins.push((v, f, pair.clone(), i));
             }
         }

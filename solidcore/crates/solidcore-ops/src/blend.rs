@@ -1753,8 +1753,10 @@ fn pass_as_asked(
 /// was given with that edge on a vertex of its own there: the chain runs on through the point,
 /// where the one vertex asks for a corner of more edges than any kind builds. A round of one
 /// radius an edge takes the other pieces of its creases with it, each at the radius of the edge it
-/// follows; another section is tried only where the chain has them all. The second pass is kept
-/// only where it builds; otherwise the first refusal stands, and the body as it left it.
+/// follows; another section is tried only where the chain has them all, and a chamfer not at all:
+/// none was found that builds this way, and trying made its refusal many times as long. The
+/// second pass is kept only where it builds; otherwise the first refusal stands, and the body as
+/// it left it.
 fn pass_or_touches_apart(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1763,6 +1765,9 @@ fn pass_or_touches_apart(
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // (the question only decides whether a refusal is tried again: where it cannot be answered
     // the pass runs as without it)
+    if p.section.chamfer() {
+        return pass_from_seam(k, b, p, stopped);
+    }
     let touched = match touches_smooth_edges(k, b, p.edges, SMOOTH_TOUCH_DEG) {
         Ok(touched) => touched,
         Err(e) if e.is_cancelled() => return Err(e),
@@ -1802,8 +1807,9 @@ fn pass_or_touches_apart(
 
 /// The second pass of [`pass_or_touches_apart`], kept only where its result is as sound as the
 /// body it was given ([`validation::standing`](solidcore::topology::brep::validation::standing)).
-/// Refused as having no effect where no vertex comes apart, or where a section that is not one
-/// radius an edge lacks a piece of its crease.
+/// Refused as having no effect where no vertex comes apart, where two picked edges between the
+/// same two faces have different radii, or where a section that is not one radius an edge lacks a
+/// piece of its crease.
 fn pass_touches_apart(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1813,11 +1819,15 @@ fn pass_touches_apart(
     use solidcore::topology::brep::validation;
     let none = || Ok(Err(Refused::Error(Error::NoEffect)));
     let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-    let same = |i: usize, j: usize| match p.section {
-        Section::Round(radii) => p.laws.is_empty() && radii.get(i) == radii.get(j),
-        _ => false,
+    let same;
+    let same: Option<&dyn Fn(usize, usize) -> bool> = match p.section {
+        Section::Round(radii) if p.laws.is_empty() => {
+            same = move |i: usize, j: usize| radii.get(i) == radii.get(j);
+            Some(&same)
+        }
+        _ => None,
     };
-    let Some(apart) = split_smooth_touches(k, b, p.edges, SMOOTH_TOUCH_DEG, &same)? else {
+    let Some(apart) = split_smooth_touches(k, b, p.edges, SMOOTH_TOUCH_DEG, same)? else {
         return none();
     };
     *stopped = Stopped::default();
