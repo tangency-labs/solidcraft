@@ -12128,7 +12128,7 @@ mod tests {
         for (feature, units, want, dropped) in [
             (inspected, "mm", 750.0, None),
             (in_file, "mm", 750.0, None),
-            (changed, "mm", 729.0, Some("the sizes it had (5 mm, 10 mm) are dropped")),
+            (changed.clone(), "mm", 729.0, Some("the sizes it had (5 mm, 10 mm) are dropped")),
             (inches.clone(), "in", 658.75, None),
             (inches, "mm", 625.0, Some("saved with `in` as the design's units")),
         ] {
@@ -12142,6 +12142,33 @@ mod tests {
             assert!(dropped.map_or(said.is_empty(), |why| said.contains(why) && said.contains("are dropped")), "{reply}");
             assert_eq!(saved_feature(&t, "Each").get("edge_distances").is_none(), dropped.is_some());
         }
+        // the name of a distance that is dropped is no reason to refuse the step where the design
+        // has it already
+        let mut t = Session::default();
+        sheet_20(&mut t);
+        let taken = changed["param_names"][1].clone();
+        run(&mut t, "parameters.add", json!({"name": taken, "expression": "1"}));
+        changed["param_names"][0] = json!("");
+        let reply = run(&mut t, "timeline.add", json!({ "feature": changed }));
+        assert!(reply["error"].is_null() && reply["warning"].as_str().is_some_and(|said| said.contains("are dropped")), "{reply}");
+    }
+
+    /// The 20 × 20 sheet's x = 20 by 5 and y = 20 by 10, then x = 0 picked instead of y = 20 with the
+    /// box left at 5: both are 5 now, 30 × 20 = 600. The name of y = 20's distance is free then, and
+    /// x = 0's gets another: what reads y = 20's would read x = 0's (#34041).
+    #[test]
+    fn extend_edit_gives_a_new_pick_no_name_of_one_taken_away() {
+        let mut s = Session::default();
+        sheet_20(&mut s);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": [5, 10], "name": "Each"}));
+        let names = |s: &Session| s.doc.find_feature("Each").unwrap().param_names.clone();
+        let before = names(&s);
+        let params = json!({"body": "Sheet", "edges": [[20, 10, 0], [0, 10, 0]], "distance": "5"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+        assert!((area(&s, "Sheet") - 600.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let after = names(&s);
+        assert_eq!((after.len(), &after[0]), (2, &before[0]), "x = 20 keeps its name");
+        assert!(!after[1].is_empty() && !before.contains(&after[1]), "{before:?}, then {after:?}");
     }
 
     /// Edit Feature of a Surface Extend with a distance per edge (#34041): the window gives the

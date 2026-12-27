@@ -109,12 +109,22 @@ fn distances_an_older_build_left_alone_are_kept() {
 /// Distances of a design in inches, its units made millimetres by an older build, which leaves these as
 /// they were written: 2 mm and `second` for the edge x = 20 and y = 20, the last one going to `end`. They
 /// are kept where each is as long as before. A sum of plain numbers, as a distance or at the end of
-/// a varying one, was 6.35 mm and would be 0.25 mm: all are dropped, with a warning.
+/// a varying one, was 6.35 mm and would be 0.25 mm: all are dropped, with a warning. So are they where
+/// one is the same length now and wouldn't be once `w`, 1 now, changes: `(w - 1) / 4` is 0 in both.
 #[test]
 fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
-    for (second, end, kept) in [("6 mm", "1/4 in", true), ("4", "5", true), ("1/4", "6 mm", false), ("6 mm", "1/4", false)] {
+    for (second, end, kept) in [
+        ("6 mm", "1/4 in", true),
+        ("4", "5", true),
+        ("(w - 1) * 1 in", "5", true),
+        ("1/4", "6 mm", false),
+        ("6 mm", "1/4", false),
+        ("(w - 1) / 4", "6 mm", false),
+        ("6 mm", "(w - 1) / 4", false),
+    ] {
         let mut d = each();
         d.units = "in".into();
+        d.set_param("w", "1", None, None).unwrap();
         if let FeatureKind::SurfaceExtend { distance, edge_distances, varying, .. } = &mut d.features[0].kind {
             *distance = "2 mm".into();
             *edge_distances = vec![second.into()];

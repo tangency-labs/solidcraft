@@ -48,9 +48,9 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::expr::{Kind, is_bare_number, references};
+use crate::expr::{Kind, eval_with_units_given, is_bare_number, is_literal, references};
 use crate::params::ParamUser;
-use crate::{BodyName, Document, Expr, Feature, FeatureKind, Mat, Position};
+use crate::{BodyName, DocError, Document, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -507,7 +507,8 @@ fn name_as_saved(design: &mut Document, kept: &[(usize, SavedInputs)]) {
 }
 
 /// The features of `kept` with a length that isn't the same in the design's units as in the ones it
-/// was saved in. An older build that changed the units left the lengths it reads as long as they were.
+/// was saved in, or that needn't stay so when a parameter changes. An older build that changed the
+/// units left the lengths it reads as long as they were.
 fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize> {
     let elsewhere = |saved: &SavedInputs| saved.units != design.units;
     // (one save writes every note, so they all say the same units)
@@ -515,8 +516,13 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
     let mut then = design.clone();
     then.units.clone_from(&first.units);
     let (read_now, read_then) = (design.length_reader(), then.length_reader());
+    let (values, _) = design.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+    // `(w - 1) / 4` is 0 in every unit while `w` is 1, and `max(w, 1)` is `w` while that is longer:
+    // they are other lengths once `w` changes, so being as long now says nothing of them
+    let in_every_unit = |e: &str| is_literal(e) || eval_with_units_given(e, &look).is_some_and(|value| !value.unitless());
     let same = |e: &str| match (read_now(e), read_then(e)) {
-        (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0),
+        (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0) && in_every_unit(e),
         (now, then) => now == then,
     };
     let reads_the_same = |i: usize| {

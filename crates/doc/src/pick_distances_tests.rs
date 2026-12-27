@@ -128,8 +128,9 @@ fn a_varying_thickness_an_older_build_left_alone_is_kept() {
 /// older build, which writes the old unit into the lengths it reads and leaves this one as it was
 /// written. It is kept where it is as long as before: one with a unit, a bare number (saved in
 /// millimetres whatever the units), and a parameter that says inches, as one that build wrote them into
-/// does. A sum and a parameter that is only a number were 6.35 mm and 101.6 mm and would be 0.25 mm and 4 mm: they are
-/// dropped, with a warning.
+/// does. A sum and a parameter that is only a number were 6.35 mm and 101.6 mm and would be 0.25 mm and
+/// 4 mm: they are dropped, with a warning. So is one that is the same length now and wouldn't be once
+/// `w` changes: `max(w, 1)` is 4 in, and 1 in or 1 mm with `w` at 0.
 #[test]
 fn a_varying_thickness_that_reads_otherwise_in_new_units_is_dropped_with_a_warning() {
     for (size, unit, mm) in [
@@ -140,6 +141,8 @@ fn a_varying_thickness_that_reads_otherwise_in_new_units_is_dropped_with_a_warni
         ("1/4", "", None),
         ("w", "", None),
         ("w / 2 + 1", "", None),
+        ("(w - 4) / 4", "", None),
+        ("max(w, 1)", "in", None),
     ] {
         let mut d = varying();
         d.units = "in".into();
