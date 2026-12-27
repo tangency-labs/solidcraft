@@ -577,6 +577,24 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<S
     ))
 }
 
+/// The sizes of the feature `id`, a step's that [`settle_recorded`] left as they are and that is in
+/// `design` now, dropped where a length of it is another one in the units of this design than in those
+/// it was saved in (`saved`), as a design's own are when it opens ([`read_otherwise`]): `1/4` typed in
+/// inches is 6.35 mm there and 0.25 mm in a design in mm. What to say of those dropped.
+pub fn settle_recorded_units(design: &mut Document, id: u64, saved: SavedInputs) -> Option<String> {
+    let at = design.features.iter().position(|f| f.id == id)?;
+    own(design.features.get(at)?, &[])?;
+    let units = crate::expr::length_unit_or_mm(&saved.units).to_owned();
+    read_otherwise(design, &[(at, saved)]).first()?;
+    let feature = design.features.get_mut(at)?;
+    let sizes = sizes_it_had(&feature.kind);
+    take(&mut feature.kind, true);
+    feature.param_names.truncate(feature.kind.inputs().len());
+    Some(format!(
+        "{sizes} are dropped, and one size is used for the whole feature: they were saved with `{units}` as the design's units, and with this design's one of its lengths is another"
+    ))
+}
+
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from
 /// what was read of it (`known`): they were read, so they are not kept as something this build
 /// can't read.

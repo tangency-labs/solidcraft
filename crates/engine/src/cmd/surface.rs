@@ -12108,7 +12108,9 @@ mod tests {
     /// sheet's x = 20 and y = 20 by 5 and 10 (750), onto the same sheet: as `timeline.inspect` has
     /// it, and as the design's file has it, with what the distances were saved with, it builds the
     /// same with nothing said. One whose distance an older build made 7 builds as that build
-    /// showed, every edge by 7 (27 · 27 = 729), and the reply says which distances are dropped.
+    /// showed, every edge by 7 (27 · 27 = 729), and the reply says which distances are dropped. So are
+    /// those saved in inches, the second `1/4`, in a design in mm, where that would be 0.25 mm: every
+    /// edge by 5, 25 · 25 = 625. A design in inches takes them, y = 20 by 6.35: 25 · 26.35 = 658.75.
     #[test]
     fn extend_distances_are_kept_or_said_to_be_dropped_by_timeline_add() {
         let mut s = Session::default();
@@ -12120,16 +12122,25 @@ mod tests {
         assert!(in_file.get("distances_saved_with").is_some(), "{in_file}");
         let mut changed = in_file.clone();
         changed["distance"] = json!("7");
-        for (feature, want, dropped) in [(inspected, 750.0, false), (in_file, 750.0, false), (changed, 729.0, true)] {
+        let mut inches = in_file.clone();
+        inches["edge_distances"][0] = json!("1/4");
+        inches["distances_saved_with"]["inputs"]["units"] = json!("in");
+        for (feature, units, want, dropped) in [
+            (inspected, "mm", 750.0, None),
+            (in_file, "mm", 750.0, None),
+            (changed, "mm", 729.0, Some("the sizes it had (5 mm, 10 mm) are dropped")),
+            (inches.clone(), "in", 658.75, None),
+            (inches, "mm", 625.0, Some("saved with `in` as the design's units")),
+        ] {
             let mut t = Session::default();
             sheet_20(&mut t);
+            run(&mut t, "document.units", json!({ "units": units }));
             let reply = run(&mut t, "timeline.add", json!({ "feature": feature }));
             assert!(reply["error"].is_null(), "{reply}");
             assert!((area(&t, "Sheet") - want).abs() < 1e-9, "{} for {want}", area(&t, "Sheet"));
             let said = reply["warning"].as_str().unwrap_or_default();
-            assert_eq!(said.contains("the sizes it had (5 mm, 10 mm) are dropped"), dropped, "{reply}");
-            assert_eq!(said.is_empty(), !dropped, "{reply}");
-            assert_eq!(saved_feature(&t, "Each").get("edge_distances").is_none(), dropped);
+            assert!(dropped.map_or(said.is_empty(), |why| said.contains(why) && said.contains("are dropped")), "{reply}");
+            assert_eq!(saved_feature(&t, "Each").get("edge_distances").is_none(), dropped.is_some());
         }
     }
 
