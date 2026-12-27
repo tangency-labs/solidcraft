@@ -2272,11 +2272,13 @@ impl OriginFailures {
 /// The frames joint origins on a face, an edge or a round face resolved to, kept so that solving
 /// the joints again (a drive, a drag) does not search the bodies' triangles again for an origin
 /// whose bodies did not change. An entry is keyed by the origin's definition, its component and
-/// the identity ([`ModelBody::geometry_key`]) and offset of every body of the component, so a
-/// body that changed finds none, and copies of a state may share one.
+/// the identity ([`ModelBody::geometry_key`]), owner and offset of every body of the component, so
+/// a body that changed finds none, and copies of a state may share one. An origin whose face was
+/// looked for on every body of the model has no frame under that key (`None`): its frame is under
+/// the key of all the bodies.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OriginFrames {
-    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (Mat, Vec<Body>)>>>,
+    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (Option<Mat>, Vec<Body>)>>>,
     /// How many origins were resolved from the bodies (not found here).
     resolved: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2285,10 +2287,11 @@ impl OriginFrames {
     /// Most frames kept; past it all are dropped, as the contact meshes' cache does.
     const MAX: usize = 1 << 14;
 
-    /// The frame kept for `key`, if the bodies it was found on are still the very same bodies as
-    /// `bodies`: `ModelBody::body` is public, so a body replaced in place keeps its
-    /// [`ModelBody::geometry_key`] and must not be answered from the old geometry.
-    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<Mat> {
+    /// What was kept for `key` (`Some(None)`: the frame is under all the bodies), if the bodies it
+    /// was found on are still the very same bodies as `bodies`: `ModelBody::body` is public, so a
+    /// body replaced in place keeps its [`ModelBody::geometry_key`] and must not be answered from
+    /// the old geometry.
+    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<Option<Mat>> {
         let found = self.found.lock().ok()?;
         let (frame, kept) = found.get(key)?;
         (kept.len() == bodies.len() && kept.iter().zip(bodies).all(|(a, b)| a.same(b))).then_some(*frame)
@@ -2299,7 +2302,7 @@ impl OriginFrames {
         self.resolved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: Mat, bodies: Vec<Body>) {
+    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: Option<Mat>, bodies: Vec<Body>) {
         if let Ok(mut found) = self.found.lock() {
             if found.len() >= Self::MAX {
                 found.clear();
@@ -2732,6 +2735,15 @@ impl ModelState {
             }
         }
         out
+    }
+
+    /// The bodies feature `feature` made or changed, by name, those used up since too
+    /// ([`ModelState::feature_body_names`] has only the live ones).
+    pub(crate) fn bodies_worked_on(&self, feature: u64) -> Vec<&str> {
+        match self.feature_bodies.get(&feature) {
+            Some(names) => names.iter().map(String::as_str).collect(),
+            None => self.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect(),
+        }
     }
 
     /// The feature that made the first live body a Scale of `bodies` and `body_features` works
@@ -6942,13 +6954,61 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
     // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
     adopt_wires(stored, solved);
+    // Stage text adoption before pattern adoption when a rebuilt text inside a patterned group
+    // changed copy-group outlines and their `instances` curve/point lists.
+    let text_changed = stored
+        .links
+        .iter()
+        .any(|l| matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }) && solved.link(&l.id).is_some_and(|d| d.source != l.source));
+    if text_changed {
+        let mut staged = stored.clone();
+        if staged.adopt_texts(solved) {
+            if staged.patterns == solved.patterns && adopt_solution(&mut staged, solved) {
+                *stored = staged;
+                return true;
+            }
+            if staged.patterns != solved.patterns {
+                let same_topology = staged.patterns.len() == solved.patterns.len()
+                    && staged
+                        .patterns
+                        .iter()
+                        .zip(&solved.patterns)
+                        .all(|(a, b)| a.id == b.id && a.entities == b.entities && a.groups == b.groups && a.instances == b.instances);
+                if same_topology {
+                    staged.patterns.clone_from(&solved.patterns);
+                    if adopt_solution(&mut staged, solved) {
+                        *stored = staged;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if stored.patterns != solved.patterns {
+        let same_topology = stored.patterns.len() == solved.patterns.len()
+            && stored
+                .patterns
+                .iter()
+                .zip(&solved.patterns)
+                .all(|(a, b)| a.id == b.id && a.entities == b.entities && a.groups == b.groups && a.instances == b.instances);
+        if same_topology {
+            let mut updated = stored.clone();
+            updated.patterns.clone_from(&solved.patterns);
+            if !adopt_solution(&mut updated, solved) {
+                return false;
+            }
+            *stored = updated;
+            return true;
+        }
         // Rebuild authored copies without storing topology derived from links or offsets.
         let mut updated = stored.clone();
         for pattern in &solved.patterns {
             let Some(index) = updated.patterns.iter().position(|p| p.id == pattern.id) else { return false };
             if updated.update_pattern(index, pattern.kind.clone()).is_err() {
                 return false;
+            }
+            if let Some(slot) = updated.patterns.iter_mut().find(|p| p.id == pattern.id) {
+                slot.expressions.clone_from(&pattern.expressions);
             }
         }
         if updated.patterns != solved.patterns || !adopt_solution(&mut updated, solved) {
@@ -6958,10 +7018,6 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         return true;
     }
     // Stage text adoption: an identity mismatch must not partially replace the authored sketch.
-    let text_changed = stored
-        .links
-        .iter()
-        .any(|l| matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }) && solved.link(&l.id).is_some_and(|d| d.source != l.source));
     let mut staged = text_changed.then(|| stored.clone());
     if let Some(next) = &mut staged
         && !next.adopt_texts(solved)
@@ -7000,6 +7056,16 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         if let Some(v) = d.kind.value() {
             c.kind.set_value(v);
         }
+        if let (
+            solidcraft_sketch::ConstraintKind::PatternPoint { center, angle, offset, directions, .. },
+            solidcraft_sketch::ConstraintKind::PatternPoint { center: sc, angle: sa, offset: so, directions: sd, .. },
+        ) = (&mut c.kind, &d.kind)
+        {
+            *center = *sc;
+            *angle = *sa;
+            *offset = *so;
+            *directions = *sd;
+        }
         solidcraft_sketch::keep_point_order(&mut c.kind, &d.kind);
     }
     for group in &mut stored.groups {
@@ -7010,6 +7076,9 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
             group.points.clone_from(&sg.points);
             group.radii.clone_from(&sg.radii);
             group.texts.clone_from(&sg.texts);
+            group.patterns.clone_from(&sg.patterns);
+            group.loose.clone_from(&sg.loose);
+            group.scale = sg.scale;
             group.length = sg.length;
         }
     }
@@ -13090,6 +13159,7 @@ impl Model {
                 && doc.sketch(s.feature).is_ok_and(|stored| {
                     stored.driving_values() != s.sketch.driving_values()
                         || stored.patterns != s.sketch.patterns
+                        || stored.groups != s.sketch.groups
                         // 3D dimensions and 3D points placed by expressions (#10608).
                         || stored.wire_constraints != s.sketch.wire_constraints
                         || stored.wires.iter().zip(&s.sketch.wires).any(|(a, b)| a.link.is_none() && a.id == b.id && a.fit != b.fit)
@@ -37356,7 +37426,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 mod surface;
 pub use surface::boundary_notice;
 pub use surface::refined_symmetric_uses_half_walls;
-pub use surface::surface_edge_names;
+pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
