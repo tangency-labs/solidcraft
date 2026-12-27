@@ -6906,6 +6906,12 @@ fn a_section_view_marks_no_hole_the_cut_takes_away() {
     run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
     let (_, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
     assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
+    // Its line moved and turned round, the same section marks what the new cut keeps (#32740).
+    let line = json!({"kind": "full", "points": [[60, -10], [60, 30]], "arrows": "right"});
+    run(&mut s, "drawing.view.edit", json!({"view": made["view"], "set": {"line": line}}));
+    let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+    assert!(marks.len() == 1 && (marks[0].radius - 4.0).abs() < 1e-9, "moved: {marks:?}");
+    assert!(lines.len() == 1 && (lines[0].ends[0].x - 80.0).abs() < 1e-9, "moved: {lines:?}");
 }
 
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
