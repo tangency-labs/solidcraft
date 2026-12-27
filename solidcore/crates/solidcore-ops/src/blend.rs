@@ -9374,7 +9374,21 @@ fn full_round_in_turns(
 /// code stay as the refusal left them.
 fn any_concave(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> bool {
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    let read = native_places(body, order, edges).and_then(|places| {
+    // read only: opened to change, the body would count as edited, and the blend's later tries
+    // are refused on a body another call edited ([`Body::take_from_unchanged`])
+    let places = read_held("any_concave", body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Vec<usize> = edges
+            .iter()
+            .filter_map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(Some(places))
+    });
+    let read = places.and_then(|places| {
         measure_body("any_concave", body, |k, b| {
             let native = b.edge_list().to_vec();
             for place in places.into_iter().flatten() {

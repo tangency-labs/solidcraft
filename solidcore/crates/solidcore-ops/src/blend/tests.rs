@@ -759,9 +759,12 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
         crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
     );
     let picks = edges_at(&bar, 10.0, -1e-6);
-    // the last try for square walls answers convex edges only: the foot makes it one it does not
+    // the last try for square walls answers convex edges only: the foot makes it one it does not.
+    // Asking does not count as an edit of the body
+    let seen = bar.copy_counted().unwrap().1;
     assert!(any_concave(&bar, None, &picks));
     assert!(!any_concave(&bar, None, &edges_at(&bar, 0.0, -20.0)));
+    assert_eq!(bar.copy_counted().unwrap().1, seen);
     assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
     let disc = disc_with_post_at(8.333);
     let picks = edges_at(&disc, 12.168, -20.0);
