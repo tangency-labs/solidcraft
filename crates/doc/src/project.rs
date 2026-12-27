@@ -2013,9 +2013,11 @@ fn running_on(
     let seen: Vec<(bool, [Vec3; 2])> = seen.iter().map(&lies).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     let mut kept = seen.clone();
     let mut left = Vec::with_capacity(hidden.len());
+    let mut unread = Vec::new();
     for piece in hidden {
-        if let Some(at) = lies(&piece)? {
-            left.push((piece, at));
+        match lies(&piece)? {
+            Some(at) => left.push((piece, at)),
+            None => unread.push(piece),
         }
     }
     let mut run_on = Vec::new();
@@ -2025,11 +2027,11 @@ fn running_on(
         run_on.push(piece);
         kept.push(at);
     }
-    for (piece, (side, _)) in &left {
+    // (a piece whose side the kernel cannot tell is left out as well, and said so)
+    let on_a_seen_side = left.iter().filter(|(_, (side, _))| seen.iter().any(|(s, _)| s == side)).map(|(piece, _)| piece);
+    for piece in on_a_seen_side.chain(&unread) {
         let slack = 4.0 * target.display_tol();
-        if seen.iter().any(|(s, _)| s == side)
-            && asked(crate::kernel::projection_behind_another_face(&target.body, face as usize, source, piece, dir, slack).map(Some))? == Some(true)
-        {
+        if asked(crate::kernel::projection_behind_another_face(&target.body, face as usize, source, piece, dir, slack).map(Some))? == Some(true) {
             return Ok((run_on, true));
         }
     }

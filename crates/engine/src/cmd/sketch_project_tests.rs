@@ -4473,6 +4473,8 @@ fn project_to_surface_keeps_a_curve_whole_that_a_wall_hides_in_part() {
         ([37.0, 30.0], [22.0, 47.0, 6.0], 30.5),
         // clear of the edges, over the bore's seam and past its outline
         ([28.0, 20.0], [9.0, 14.0, 12.0], 21.0),
+        // whose hidden end is fitted 4e-5 off the wall at its middle: too far to ask for the wall's normal there
+        ([25.0, 20.0], [18.47, 28.873, 8.889], 20.1),
     ] {
         let mut s = Session::default();
         let made = circle_projected_into_a_tube(&mut s, tube, circle, y);

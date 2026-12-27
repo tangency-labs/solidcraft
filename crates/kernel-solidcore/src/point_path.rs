@@ -373,12 +373,21 @@ fn middle((curve, [a, b]): &(brep::Curve, [f64; 2])) -> Result<Vec3> {
     eval.point(0.5 * (a + b)).ok_or_else(|| bad("no middle point"))
 }
 
-/// Whether a projection along `direction` goes out of `body` through face `face` at the middle of
+/// Whether a projection along unit `direction` goes out of `body` through face `face` at the middle of
 /// `piece`, a curve it made there: it meets the face from inside the material. Two pieces of one
 /// projection between which the face's outline, seen along `direction`, lies differ in this.
-/// `None` where the face has no normal there.
+/// `None` where the face has no normal there. The curve is fitted and lies up to some 1e-4 off the
+/// face, farther than a point of the face may, so the normal is read where the line through its
+/// middle meets the face.
 pub fn projection_leaves_body(body: &Body, face: usize, piece: &(brep::Curve, [f64; 2]), direction: Vec3) -> Result<Option<bool>> {
-    Ok(body.face_normal_at(face, middle(piece)?)?.map(|normal| solidcore_ops::measure::cosine_between(normal.into(), direction.into()) > 0.0))
+    let mid = middle(piece)?;
+    let start = mid - direction * (2.0 * body.size().max(1e-9));
+    let ahead = start.dist(mid);
+    let hits = body.face_hits_by_ray(start.into(), direction.into())?;
+    let on_face = hits.iter().filter(|h| h.face == face).min_by(|p, q| (p.distance - ahead).abs().total_cmp(&(q.distance - ahead).abs()));
+    let Some(on_face) = on_face else { return Ok(None) };
+    let normal = body.face_normal_at(face, on_face.point.into())?;
+    Ok(normal.map(|normal| solidcore_ops::measure::cosine_between(normal.into(), direction.into()) > 0.0))
 }
 
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
