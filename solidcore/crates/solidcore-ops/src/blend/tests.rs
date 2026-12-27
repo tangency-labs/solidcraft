@@ -652,6 +652,108 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
     assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
 }
 
+/// tangency-labs/solidcraft#42420: a stepped section, 22 high with a top 4 wide, turned 200 degrees
+/// about z or drawn 14 along y. A 4.1 round on the top's inner edge takes the whole top off and the
+/// edge at its end with it. On the turned part that end edge gets no round of its own, so it is
+/// reported dropped also where the step's inside edge is rounded in a turn before or after. On the
+/// straight part its own round is built, and it is not. In every order the flag is set exactly
+/// where asking for the end edge changes nothing of the part.
+#[test]
+fn sides_in_turns_report_the_edge_a_larger_round_of_their_turn_took_whole() {
+    use crate::sweep::{extrude, revolve, Curve, DraftCorner};
+    use solidcore::math::det;
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let corners = [
+        [4.0, 0.0, 22.0],
+        [8.0, 0.0, 22.0],
+        [9.0, 0.0, 14.0],
+        [18.0, 0.0, 6.0],
+        [18.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+    ];
+    let section: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 6],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let along = [0.0, 1.0, 0.0];
+    let turned = revolve(&section, [0.0; 3], up, 200_f64.to_radians(), true).unwrap();
+    let straight = extrude(&section, along, 14.0, 0.0, DraftCorner::default(), true).unwrap();
+    let half = 100_f64.to_radians();
+    let on_arc = |r: f64, z: f64| Vec3::new(r * det::cos(half), r * det::sin(half), z);
+    let end = Vec3::new(6.0, 0.0, 22.0);
+    let parts = [
+        (
+            "turned",
+            turned,
+            [on_arc(9.0, 14.0), on_arc(4.0, 22.0), end],
+        ),
+        (
+            "straight",
+            straight,
+            [Vec3::new(9.0, 7.0, 14.0), Vec3::new(4.0, 7.0, 22.0), end],
+        ),
+    ];
+    for (name, part, at) in parts {
+        let picks = at.map(|q| {
+            measure_body("stepped_section_edge", &part, |k, b| {
+                for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                    if runs_through(k, b, e, (q, 1e-6))? {
+                        return Ok(Ok::<_, Error>(Some(i)));
+                    }
+                }
+                Ok(Ok(None))
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        });
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::RollPast,
+            ..BlendOptions::default()
+        };
+        let rounded = |edges: &[usize], sides: [Side; 2], alone: bool| {
+            let out = part.copy().unwrap();
+            let each = vec![4.1; edges.len()];
+            let asked = Asked {
+                order: None,
+                edges,
+                each: &each,
+                edge_turns: &[],
+                split: SplitEnds::No,
+            };
+            let made = sides_in_turns(&out, asked, options, sides, alone).unwrap()?;
+            Some((made.dropped, out.volume(1e-9).unwrap()))
+        };
+        let mut taken = Vec::new();
+        for sides in [[Side::Convex, Side::Concave], [Side::Concave, Side::Convex]] {
+            for alone in [true, false] {
+                let (Some((both, without)), Some((all, with))) = (
+                    rounded(&picks[..2], sides, alone),
+                    rounded(&picks, sides, alone),
+                ) else {
+                    continue;
+                };
+                let what = format!("{name}, {sides:?}, alone {alone}: {without}, {with}");
+                assert_eq!(both, [false; 2], "{what}");
+                let gone = (with - without).abs() < 1e-6;
+                assert_eq!(all, [false, false, gone], "{what}");
+                taken.push(gone);
+            }
+        }
+        // the end edge asked first: the flag is at its own place
+        let first = [picks[2], picks[0], picks[1]];
+        let first = rounded(&first, [Side::Convex, Side::Concave], true)
+            .unwrap()
+            .0;
+        assert_eq!(first, [name == "turned", false, false], "{name}");
+        assert!(taken.contains(&(name == "turned")), "{name}: {taken:?}");
+    }
+}
+
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
 /// crease, the top edge is gone.
 #[test]
