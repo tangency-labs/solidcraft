@@ -62,6 +62,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 
 #[path = "component_align.rs"]
 pub(crate) mod align;
+#[path = "component_capture_in_place.rs"]
+mod capture_in_place;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -1865,9 +1867,13 @@ fn place_occurrence(
                 }
             }
             repin_after_move(s, id);
+            if !result.reverted {
+                s.doc_mut().note_placed(id);
+            }
             return reply(result);
         }
         repin_after_move(s, id);
+        s.doc_mut().note_placed(id);
     } else {
         let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
@@ -2046,6 +2052,10 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let entry = bool_(p, "timeline").unwrap_or(true);
+    if !entry && (explicit || feature_name.is_some()) {
+        return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
+    }
 
     if explicit {
         let raw_moves = params.moves.unwrap_or_default();
@@ -2179,6 +2189,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: occ_ids.len(),
             joints: resolved_joints.len(),
             feature: Some(feature_id),
+            pending: 0,
             param_warnings: Vec::new(),
         });
     }
@@ -2186,6 +2197,9 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
+    if !entry {
+        return capture_in_place::capture(s, &uncaptured);
+    }
     let (vals, _) = s.doc.param_values();
     let mut captured_moves: Vec<CapturedOccurrenceMove> =
         s.pending_move_records.iter().filter(|r| uncaptured.contains_key(&r.occurrence)).map(|r| r.step.clone()).collect();
@@ -2289,7 +2303,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     if uncaptured.is_empty() && !any_joint_changed {
-        return reply(CapturePositionResult { captured: 0, joints: 0, feature: None, param_warnings: Vec::new() });
+        return reply(CapturePositionResult { captured: 0, joints: 0, feature: None, pending: 0, param_warnings: Vec::new() });
     }
 
     let n = uncaptured.len();
@@ -2331,7 +2345,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         id
     };
     s.revision += 1;
-    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), param_warnings: Vec::new() })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, param_warnings: Vec::new() })
 }
 
 /// Capture Position for a move just made, without asking (#26617). `moved` lists the occurrences

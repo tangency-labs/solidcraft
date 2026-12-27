@@ -542,6 +542,18 @@ fn captures(d: &Dialog) -> bool {
     d.extra.get("capture").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Whether the captured moves go into a Capture Position entry in the timeline. Without one the components keep
+/// their new places all the same (#42112). The choice is remembered for the next move and for the question before a
+/// save or a joint ([`crate::prefs::Prefs::capture_in_timeline`]).
+fn in_timeline(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("capture_in_timeline").and_then(Value::as_bool).unwrap_or(app.preferences.capture_in_timeline)
+}
+
+/// The Capture Position command that OK runs, with a timeline entry or without one.
+pub(crate) fn capture_command(in_timeline: bool) -> (String, Value) {
+    ("component.capture_position".to_string(), if in_timeline { json!({}) } else { json!({ "timeline": false }) })
+}
+
 /// The components picked without Create Copy, which move by their placement
 /// (`occurrence.move`) rather than by a Move feature on their bodies, as their exact
 /// placements. A component inside another picked one moves with it, so it is left out. An
@@ -945,7 +957,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
             }
             let changed = !out.is_empty();
             if captures(d) && (changed || !app.session.pending_moves.is_empty()) {
-                out.push(("component.capture_position".to_string(), json!({})));
+                out.push(capture_command(in_timeline(app, d)));
             }
             let bodies = items(d, 0).body_names();
             if !bodies.is_empty()
@@ -977,7 +989,8 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "occurrence": occurrence,
                     "path": path,
                     "space": "world",
-                    "capture": false,
+                    // Without an entry to hold it, a move that follows a parameter is kept by the placement.
+                    "capture": capture && has_expr && !in_timeline(app, d),
                 });
                 if is_grounded(app, occurrence) {
                     cmd_params["move_grounded"] = json!(true);
@@ -1000,7 +1013,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         // Capture All Positions: record moved components and any pre-existing pending moves/joints
         // into one editable CapturePosition timeline feature.
         if capture && (!moved.is_empty() || !app.session.uncaptured_moves().is_empty() || app.session.uncaptured_joint_count() > 0) {
-            out.push(("component.capture_position".to_string(), json!({})));
+            out.push(capture_command(in_timeline(app, d)));
         }
     }
     let moves_bodies = p.get("bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()) || p.get("occurrences").is_some();

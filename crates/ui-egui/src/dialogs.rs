@@ -9536,7 +9536,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // Keep the visible Move/Copy settings, but never replay the transform accumulated
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
-            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order"));
         }
         // The next section starts square to its plane, turning about the view's centre.
         if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {

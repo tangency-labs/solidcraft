@@ -6751,7 +6751,11 @@ fn changes_or_writes(what: &str) -> bool {
 pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
     let Some(what) = app.tree.capture_prompt.clone() else { return Err("no Capture Position question is open".into()) };
     match action {
-        "capture" => drop(app.run("component.capture_position", json!({}))),
+        "capture" => {
+            // With a timeline entry or without one, as last chosen in Move/Copy (#42112).
+            let (command, params) = crate::dialogs_move::capture_command(app.preferences.capture_in_timeline);
+            drop(app.run(&command, params));
+        }
         "revert" => drop(app.run("component.revert_position", json!({}))),
         "cancel" => {
             app.tree.capture_prompt = None;

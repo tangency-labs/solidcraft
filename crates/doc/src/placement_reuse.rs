@@ -1403,6 +1403,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         visibility,
         hidden_sketch_copies,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.

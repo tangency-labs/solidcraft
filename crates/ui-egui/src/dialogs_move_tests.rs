@@ -1736,6 +1736,34 @@ fn a_component_picked_without_create_copy_moves_its_placement() {
     assert!(placement_x(&h, occurrence).abs() < 1e-9, "back where it was: {}", placement_x(&h, occurrence));
 }
 
+/// #42112: with Add to Timeline off a moved component keeps its new place and the timeline gets no entry. The tool
+/// remembers the choice for the next move and for the Capture Position question, and one Undo takes the move back.
+#[test]
+fn a_move_is_kept_without_a_timeline_entry_when_add_to_timeline_is_off() {
+    let (mut h, occurrence) = click_cube_in_move(true, false);
+    h.frames(2);
+    let option = |h: &Harness| h.app.dialog.as_ref().unwrap().extra.get("capture_in_timeline").cloned();
+    assert_eq!(option(&h), Some(json!(true)), "an entry by default, as before");
+    h.step(&json!({"click": {"handle": "dialog:Add to Timeline"}})).unwrap();
+    h.frames(2);
+    assert_eq!((option(&h), h.app.preferences.capture_in_timeline), (Some(json!(false)), false), "the click is remembered");
+    type_x(&mut h, "15 mm");
+    assert_eq!(command_ids(&h), ["occurrence.move", "component.capture_position"]);
+    let features = h.app.session.doc.features.len();
+    press_ok(&mut h);
+    let stored = |h: &Harness| h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().transform[3][0];
+    assert!(h.app.dialog.is_none() && h.app.session.pending_moves.is_empty(), "nothing is left to ask about");
+    assert!((stored(&h) - 15.0).abs() < 1e-9, "the design holds the new place: {}", stored(&h));
+    assert_eq!(h.app.session.doc.features.len(), features, "no entry");
+
+    // The question before a save or a joint keeps to the same choice.
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
+    h.app.start("solid.extrude");
+    crate::browser::answer_capture(&mut h.app, "capture").unwrap();
+    assert!(h.app.session.pending_moves.is_empty() && (stored(&h) - 20.0).abs() < 1e-9, "{}", stored(&h));
+    assert_eq!(h.app.session.doc.features.len(), features, "no entry from the question either");
+}
+
 #[test]
 fn unticking_capture_all_positions_leaves_the_component_move_pending() {
     let (mut h, occurrence) = click_cube_in_move(true, false);

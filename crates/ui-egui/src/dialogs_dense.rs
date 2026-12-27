@@ -2566,8 +2566,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 // Ticked at first, as the Browser's move captured.
                 d.extra.entry("capture").or_insert(json!(true));
                 let capture = ("Capture All Positions", "capture");
-                let options: &[(&str, &str)] = if pasted { &[capture] } else { &[("Create Copy", "copy"), capture] };
-                extra_options(host, "move_options", &mut d.extra, options);
+                let mut options = if pasted { vec![capture] } else { vec![("Create Copy", "copy"), capture] };
+                // Captured with a timeline entry or without one: the tool remembers which (#42112).
+                if d.extra.get("capture").and_then(Value::as_bool) == Some(true) {
+                    d.extra.entry("capture_in_timeline").or_insert(json!(app.preferences.capture_in_timeline));
+                    options.push(("Add to Timeline", "capture_in_timeline"));
+                }
+                extra_options(host, "move_options", &mut d.extra, &options);
+                if let Some(entry) = d.extra.get("capture_in_timeline").and_then(Value::as_bool) {
+                    app.preferences.capture_in_timeline = entry;
+                }
                 let mut revert = false;
                 if !revertible.is_empty() {
                     render(host, [Field::action("revert_position", solidcraft_ui_text::tr_label("Revert Position"), true, &mut revert)]);

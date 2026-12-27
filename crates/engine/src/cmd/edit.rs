@@ -899,6 +899,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
     }
+    s.doc_mut().keep_placed(&placed_doc, &gone_ids).map_err(|e| bad(cmd, e.to_string()))?;
     if !folders.is_empty() {
         s.doc_mut().timeline_groups.retain(|group| !folders.contains(&group.id));
         let gone_folders: Vec<ObjectId> = folders.iter().copied().collect();

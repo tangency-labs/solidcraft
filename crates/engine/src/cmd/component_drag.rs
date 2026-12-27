@@ -281,6 +281,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
                     moved.push((id, prev));
                 } else {
                     o.adjust_base_for_direct_move(&prev, &next);
+                    s.doc_mut().note_placed(id);
                 }
             }
         }

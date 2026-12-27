@@ -8828,6 +8828,11 @@ pub struct Document {
     /// the last setting they know about and they omit the whole visibility record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
+    /// The placements put somewhere directly, without a timeline entry, after a Capture Position entry had moved
+    /// them: the occurrence's id, and that of the last such entry before it (#42112). While it is here, deleting the
+    /// entry leaves the part where it was put ([`Document::keep_placed`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub placed_after: std::collections::BTreeMap<u64, u64>,
     /// The order its welds are made in, set by the user (#24180 W55): weld ids, first made first.
     /// Welds not in it have no place in the sequence. Empty: none set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9496,6 +9501,7 @@ impl Document {
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
+            placed_after: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -10013,6 +10019,7 @@ impl Document {
             design_notes,
             visibility,
             hidden_sketch_copies,
+            placed_after,
             weld_sequence,
             drawings,
             plugin_data,
@@ -10031,6 +10038,7 @@ impl Document {
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
+            && *placed_after == other.placed_after
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views

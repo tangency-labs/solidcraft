@@ -2380,6 +2380,49 @@ impl Document {
         Ok(())
     }
 
+    /// Note that `occurrence` was put somewhere directly, without a timeline entry ([`Self::placed_after`]).
+    pub fn note_placed(&mut self, occurrence: u64) {
+        let marker = self.marker.unwrap_or(usize::MAX);
+        let last = self.features.iter().take(marker).rfind(|f| !f.suppressed && captures(f, occurrence)).map(|f| f.id);
+        match last {
+            Some(entry) => self.placed_after.insert(occurrence, entry),
+            None => self.placed_after.remove(&occurrence),
+        };
+    }
+
+    /// After the features `gone` were deleted from `before`: the placements that were put somewhere after one of
+    /// those entries stand where they stood (#42112). An entry holds a move and not a place, so without this the part
+    /// would jump back by that move although it was placed again since.
+    pub fn keep_placed(&mut self, before: &Self, gone: &std::collections::BTreeSet<u64>) -> Result<()> {
+        let marker = before.marker.unwrap_or(usize::MAX);
+        let mut stay = Vec::new();
+        for (&occurrence, &last) in &before.placed_after {
+            let Some(at) = before.features.iter().position(|f| f.id == last).filter(|at| *at < marker) else { continue };
+            let moves = || before.features.iter().take(at + 1).filter(|f| !f.suppressed && captures(f, occurrence));
+            if moves().any(|f| gone.contains(&f.id)) {
+                let left = moves().rfind(|f| !gone.contains(&f.id)).map(|f| f.id);
+                stay.extend(before.occurrences.iter().find(|o| o.id == occurrence).map(|o| (occurrence, o.transform, left)));
+            }
+        }
+        if stay.is_empty() {
+            return Ok(());
+        }
+        let (replayed, _) = self.replay_occurrence_transforms()?;
+        for (occurrence, place, left) in stay {
+            match left {
+                Some(entry) => self.placed_after.insert(occurrence, entry),
+                None => self.placed_after.remove(&occurrence),
+            };
+            if let Some(o) = self.occurrences.iter_mut().find(|o| o.id == occurrence) {
+                if let Some(now) = replayed.get(&occurrence) {
+                    o.adjust_base_for_direct_move(now, &place);
+                }
+                o.transform = place;
+            }
+        }
+        Ok(())
+    }
+
     /// Replay `base_transform` plus active (`!suppressed && i < marker`) `CapturePosition` steps in
     /// timeline order and return `(resolved_occurrence_transforms, resolved_joints)`.
     pub fn replay_occurrence_transforms(
@@ -2409,6 +2452,11 @@ impl Document {
         let occs = working.occurrences.into_iter().map(|o| (o.id, o.transform)).collect();
         Ok((occs, joints))
     }
+}
+
+/// Whether `f` is a Capture Position entry that moves `occurrence`.
+fn captures(f: &crate::Feature, occurrence: u64) -> bool {
+    matches!(&f.kind, FeatureKind::CapturePosition { moves, .. } if moves.iter().any(|m| m.occurrence == occurrence))
 }
 
 fn transform_through_slice(component: u64, occurrences: &[Occurrence], transforms: &[Mat], first_of: &std::collections::HashMap<u64, usize>) -> Mat {
