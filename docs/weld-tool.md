@@ -66,7 +66,7 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 With `size` left out, `weld.create` takes the type's own default size. An edge weld needs none:
 its cap then spans the edges it joins.
 Values are length expressions, stored in millimetres. A size that names a parameter follows it.
-Tack `n` is a unitless positive integer stored as a number (maximum 100000).
+`n` is a unitless whole number, not a length: at most 100000 for tacks, and 1 to 10000 for a row of spots.
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
 `picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area`, `start` (one face at the
@@ -76,8 +76,9 @@ backing strips that `weld.create` refuses). Each entry is either `{"point":[x,y,
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
 groove/area/backing groups and an edge in the other groups. References must
-identify existing exact topology. Each pick is saved with the persistent name of its face or
-edge, so the weld finds it again after its part changes; `weld.status` says when it cannot.
+identify existing exact topology. A face or edge pick is saved with its persistent name, so
+the weld finds it again after its part changes; `weld.status` says when it cannot. A
+`{"point":[x,y,z]}` pick names no part and stays at its coordinates.
 The `symbol` is a validated `solidcraft_feature_weld::symbol_drawing::Weld`; left out, it is
 built from the weld's settings.
 Butt keeps face, side and process even when penetration `s` is empty.
