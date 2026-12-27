@@ -13,7 +13,7 @@
 //! it is guarded: each caller in `crates/io` guards its call.
 
 use cadmpeg_ir::codec::DecodeResult;
-use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
+use cadmpeg_ir::codec::write::{EncodeInput, Encoder, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 
 use crate::{ExchangeError, decode::decode, records};
@@ -41,7 +41,7 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     crate::decode::validated(name, format, &mut ir, bytes, max_bytes, &mut warnings)?;
 
     // Write it as STEP AP214.
-    let plan = cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
+    let plan = cadmpeg_codec_step::StepCodec::default()
         .plan(EncodeInput::new(&ir, Some(&fidelity)).with_target(TargetRequest::Explicit("ap214")))
         .map_err(|e| format!("{name}: could not restate as STEP: {e}"))?;
     let losses = &plan.report().losses;
