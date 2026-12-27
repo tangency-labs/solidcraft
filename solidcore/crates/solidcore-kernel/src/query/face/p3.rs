@@ -4659,9 +4659,17 @@ pub fn sector_classify_curve_on(
         // A curve that turns there has two tangents, and the one read may be that of the
         // span past the crossing (for a use that ends there): such a reading is stepped off,
         // as upstream.
+        // The curve has to leave along the face too: across it, its tangent has no direction in
+        // the face to place (#40957: a chamfer 1e-4 larger than the step beside its edge, whose
+        // short end runs square to the step's face from its corner).
+        let along_face = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize()) {
+            (Ok(normal), Ok(t)) => normal.dot(t).abs() < det::sin(ten_deg),
+            _ => false,
+        };
         let at_crossing = count == 0
             && !input.on_singularity
             && first_max_dist < one_point
+            && along_face
             && !turns_at(k, cp_curve, curve_param)?
             && !turns_at(k, &eu1_curve, eu1_in.param)?
             && !turns_at(k, &eu2_curve, eu2_in.param)?;
@@ -6871,6 +6879,25 @@ mod tests {
             Some(edges),
         );
         assert!(r.inside, "{r:?}");
+    }
+
+    /// #40957: a short curve that leaves the corner (1, 0) square to the face, a hair longer than
+    /// the tolerances. Its tangent has no part in the face, so the tangents at the corner do not
+    /// settle where it lies: it is stepped along, runs out, and is marked as doubtful.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_settled_at_the_corner() {
+        for up in [1.0, -1.0] {
+            // (a spline, as a cut's curve is: a line among lines is read at the corner alone)
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(r.possible_problem, "up {up}: {r:?}");
+        }
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no
