@@ -567,7 +567,8 @@ impl FilletBrep {
                 let c = corners.corner(corner)?;
                 let (vertex, tol, roll_over) =
                     (c.filleted_vertex(), c.tangency_tol_radians, c.roll_over);
-                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over)
+                let into_body = self.side_edge_runs_into_body(k, e, target, c)?;
+                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over, into_body)
             }
             FilletEdgeType::OnExtendEdge => {
                 self.calc_edge_on_extended_edge(k, e, Some(corner), corners, target)
@@ -584,6 +585,27 @@ impl FilletBrep {
             // SM_FE_SPLIT_FACE, SM_FE_UNKNOWN
             _ => Ok(()),
         }
+    }
+
+    /// Whether an end of corner edge `e` (one on a side edge) lies on that side edge's line carried
+    /// on inside the body ([`rail_end_inside_body`]).
+    ///
+    /// # Errors
+    /// Those of the edge's end lookups and of the test.
+    fn side_edge_runs_into_body(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        target: &mut Brep,
+        corner: &FilletCorner,
+    ) -> Result<bool> {
+        let (start, end) = edge::start_end_vertices(self.brep(), e)?;
+        for fv in [start, end].into_iter().flatten() {
+            if super::p6::rail_end_inside_body(k, target, self, corner, fv)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Dispatch an actual corner edge using retained solver/surface context.
@@ -655,7 +677,8 @@ impl FilletBrep {
                 let c = corners.corner(corner)?;
                 let (vertex, tol, roll_over) =
                     (c.filleted_vertex(), c.tangency_tol_radians, c.roll_over);
-                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over)
+                let into_body = self.side_edge_runs_into_body(k, e, target, c)?;
+                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over, into_body)
             }
             FilletEdgeType::RailRailInterpolation => self
                 .calc_rail_rail_interpolation_with_context(
