@@ -5722,6 +5722,62 @@ fn an_open_drawing_allows_every_model_command_it_would_without_one() {
     assert!(!s.selection.is_empty(), "Select All in Design picks the model's bodies with a drawing open");
 }
 
+/// Renaming a parameter keeps the sheet sketches that use it whole, through Undo and Redo of the
+/// model and of the drawing, and through Cancel of an edit it was renamed in (#39397).
+#[test]
+fn sheet_sketches_follow_a_renamed_parameter_through_undo_redo_and_cancel() {
+    let (mut s, drawing, sketch, made) = sheet_editor();
+    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "20 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [["Width / 2", "10"], [60, 10]], "ids": ["sized"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["sized"], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let used = |s: &Session| -> (Vec<String>, Vec<String>) {
+        s.doc.solve_sheet_sketch(drawing, sketch).unwrap();
+        let sk = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let points = sk.points.iter().filter_map(|p| p.exprs.as_ref()?.x.clone()).collect();
+        (sk.constraints.iter().filter_map(|c| c.param.clone()).collect(), points)
+    };
+    let named = |name: &str| (vec![format!("2 * {name}")], vec![format!("{name} / 2")]);
+    assert_eq!(used(&s), named("Width"));
+    let renamed = run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Plate"}));
+    assert_eq!(renamed["references_updated"], 2, "{renamed}");
+    assert_eq!(used(&s), named("Plate"));
+    run(&mut s, "parameters.rename", json!({"name": "Plate", "new_name": "Span"}));
+
+    // The drawing's own steps go back and forth under the new name.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(used(&s), (vec![], vec!["Span / 2".to_string()]), "the dimension is undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(used(&s), named("Span"));
+
+    // The model's steps take the drawing's names with them.
+    s.model_focus = true;
+    for (id, name) in [("edit.undo", "Plate"), ("edit.undo", "Width"), ("edit.redo", "Plate"), ("edit.redo", "Span")] {
+        run(&mut s, id, json!({}));
+        assert!(s.doc.param(name).is_some(), "{id}");
+        assert_eq!(used(&s), named(name), "{id}");
+    }
+    s.model_focus = false;
+
+    // What Cancel puts back has the new name too, also after the rename is undone and redone.
+    for undone in [false, true] {
+        run(&mut s, "drawing.sketch.edit", json!({"sketch": made["sketch"]}));
+        let from = if undone { "Width" } else { "Span" };
+        run(&mut s, "parameters.rename", json!({"name": from, "new_name": "Width_2"}));
+        if undone {
+            s.model_focus = true;
+            run(&mut s, "edit.undo", json!({}));
+            s.model_focus = false;
+        }
+        run(&mut s, "sketch.cancel", json!({}));
+        let now = if undone { "Width" } else { "Width_2" };
+        assert_eq!(used(&s), named(now));
+        if !undone {
+            run(&mut s, "parameters.rename", json!({"name": "Width_2", "new_name": "Width"}));
+        }
+    }
+}
+
 /// A circumscribed polygon's size naming a source parameter works on a sheet sketch: the support
 /// circle's dimension keeps the expression and no model parameter is defined (#20920).
 #[test]
