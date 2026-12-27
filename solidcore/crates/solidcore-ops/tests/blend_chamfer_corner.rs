@@ -3331,8 +3331,8 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
         (60.0, 2.0, [0.4, 0.4], false),
         (45.0, 1.0, [0.3, 0.3], true),
         (-30.0, 1.0, [0.4, 0.3], true),
-        // One offset for the whole chain would be 3.5 % off at 1 degree, within the 5 % it may be,
-        // and 7 % at 2. Each edge can be held here, and has its own size.
+        // One offset for the whole chain would be 3.5 % off at 1 degree and 7 % at 2, within the
+        // 10 % it may be. Each edge can be held here, and has its own size.
         (1.0, 1.0, [0.4, 0.2], true),
         (-1.0, 1.0, [0.4, 0.2], true),
         (2.0, 1.0, [0.2, 0.4], false),
@@ -3403,22 +3403,19 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
 /// chamfered on round the end. The arc meets the bar's side at more than a right angle, the end at
 /// a right one, so the straight edge and the upright one need offsets of their own, and 0.2 took
 /// the upright's: 53 % too little along the top at a rise of 1.5. It takes what the same chamfer takes
-/// from the bar without the round, or is refused with the body as it was. Each distance may be 5 %
-/// off, and here only short, as the end's wedge is the narrower: the section is then up to
-/// `1 - 0.95^2` = 9.75 % short, within 10 %. The small one on the top that rises 0.5 must build, and so
-/// must 0.4 along a top that rises 0.034 by 0.2 down the side: the arc's radius is
-/// `(64 + 0.034^2) / 0.068` = 941.19, the wedge `w` = 90 + asin(8 / 941.19) = 90.487 degrees, and the
-/// end's offsets make `(0.4 + 0.2 cos w) / sin w` by `(0.2 + 0.4 cos w) / sin w` = 0.3983 x 0.1966 of
-/// it, 0.4 and 1.7 % short.
+/// from the bar without the round, or is refused with the body as it was. Its feet are where the
+/// round's chamfer has them, whose distances are measured from where the faces' tangent planes at
+/// the feet meet: on an arc of radius `R` that is `d1^2 / 2R` below the edge, so much of `d2`
+/// (and less than half as much again for the wedge). All but the one on the top that rises 3 must build.
 #[test]
 fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
     all_fixes();
     for (rise, [d1, d2], must_build) in [
-        (0.5_f64, [0.2, 0.2], false),
-        (1.5, [0.2, 0.2], false),
+        (0.5_f64, [0.2, 0.2], true),
+        (1.5, [0.2, 0.2], true),
         (3.0, [0.2, 0.2], false),
         (0.5, [0.05, 0.05], true),
-        (1.5, [0.05, 0.05], false),
+        (1.5, [0.05, 0.05], true),
         (0.034, [0.4, 0.2], true),
     ] {
         let what = format!("rise {rise}, chamfer {d1} x {d2}");
@@ -3475,9 +3472,123 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
         let edge = edge_at(&plain, [20.0, -8.0, 8.0]);
         chamfer(&plain, &[edge]).unwrap();
         let (top, want) = (whole - within(&after), whole - within(&plain));
+        let off = 0.75 * d1 * d1 / (radius * d2);
         assert!(
-            (top - want).abs() < 0.1 * want,
-            "{what}: top {top} vs {want}"
+            (top - want).abs() < off * want,
+            "{what}: top {top} vs {want}, may be {off} off"
+        );
+    }
+}
+
+/// A bar along x whose top is an arc up `rise` at its middle (below 0: hollow) between sides `half`
+/// off the z axis and `high`, cut off by an upright plane through the z axis that leans `lean` off
+/// square, a round of `round` on the end's top edge.
+fn arc_topped_bar([half, high]: [f64; 2], rise: f64, lean: f64, round: f64) -> Body {
+    use solidcore_ops::BooleanOp;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [-40.0, a[0], a[1]],
+        end: [-40.0, b[0], b[1]],
+    };
+    let corners = [[-half, 0.0], [half, 0.0], [half, high], [-half, high]];
+    let profile = [
+        line(corners[0], corners[1]),
+        line(corners[1], corners[2]),
+        bulged(-40.0, corners[2], corners[3], rise),
+        line(corners[3], corners[0]),
+    ];
+    let x = |y: f64| y * det::sin(lean) / det::cos(lean);
+    let ends = [
+        [x(-30.0), -30.0, -5.0],
+        [60.0, -30.0, -5.0],
+        [60.0, 30.0, -5.0],
+        [x(30.0), 30.0, -5.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: ends[i],
+            end: ends[(i + 1) % 4],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let past = extrude(&sides, up, 60.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let bar = along_x(&profile, 60.0);
+    let bar = solidcore_ops::boolean::boolean(bar, past, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let end = edge_at(&bar, [0.0, 0.0, high + rise]);
+    blend(&bar, Blend::Round, &[end], &[round], &[], Corners::Filled).unwrap();
+    bar
+}
+
+/// SolidCraft #38782: a bar 23.08 wide and 12.833 high whose top rises 0.331, its end's top edge
+/// rounded 1.667 and the straight top edge along its flat side chamfered 0.387 on round the end.
+/// With the upright's offset for all of it that took 10.6 % too little along the top. Held, it did not
+/// close where the straight edge runs on into the round (the two chamfers ended 0.0004 apart), and
+/// was refused, as it was on every such bar at more than about 0.18. So for a hollow top, an end that
+/// leans, and two distances either way round.
+///
+/// The top's radius is `R = (h^2 + r^2) / 2r` for half the width `h` and the rise `r`, and it meets
+/// the side at `w = 90 degrees + asin(h / R)`, taken off for a hollow top. The size takes the
+/// triangle between the edge and its two feet, and the sliver between the arc and its chord:
+/// `d1 d2 sin(w - t / 2) / 2 + R^2 (t - sin t) / 2` by the mm, `t = 2 asin(d1 / 2R)` the arc to the
+/// foot, both the other way for a hollow top. `d2` is `d1^2 / 2R` off, as
+/// [`a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused`] says. The upright
+/// lies between planes, and takes its triangle `d1 d2 cos(lean) / 2` exactly.
+#[test]
+fn a_chamfer_beside_a_nearly_flat_arc_top_has_its_size_into_a_rounded_end() {
+    all_fixes();
+    let (wide, bar) = ([11.54, 12.833], [8.0, 8.0]);
+    for ([half, high], rise, lean, round, [d1, d2]) in [
+        (wide, 0.331_f64, 0.0_f64, 1.667, [0.387, 0.387]),
+        (wide, 0.331, 0.0, 1.667, [0.2, 0.2]),
+        (wide, -0.331, 0.0, 1.667, [0.387, 0.387]),
+        (bar, 0.5, 10.0, 2.0, [0.2, 0.4]),
+        (bar, 0.5, -10.0, 2.0, [0.4, 0.2]),
+        (bar, -0.5, 30.0, 2.0, [0.384, 0.384]),
+    ] {
+        let what = format!("{half} x {high} up {rise}, lean {lean}, {d1} x {d2}");
+        let lean = lean.to_radians();
+        let before = arc_topped_bar([half, high], rise, lean, round);
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [-30.0, -half, high]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), 3, "{what}: the chain");
+        if d1 == d2 {
+            let sizes = [d1; 3];
+            let filled = Corners::Filled;
+            blend(&after, Blend::Chamfer, &chain.members, &sizes, &[], filled).map(|_| ())
+        } else {
+            let second = ChamferSecond::Distance(d2);
+            chamfer_sides_facing(&after, &chain.members, d1, second, [0.0, 0.0, 1.0])
+        }
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let within = |b: &Body, corner: [f64; 3], size: [f64; 3]| {
+            let slab = make_box(corner, size).unwrap();
+            let intersect = solidcore_ops::BooleanOp::Intersect;
+            let part = solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, intersect);
+            part.unwrap().unwrap().volume(1e-12).unwrap()
+        };
+        let taken = |corner, size| within(&before, corner, size) - within(&after, corner, size);
+        let radius = (half * half + rise * rise) / (2.0 * rise.abs());
+        let side = rise.signum();
+        let wedge = std::f64::consts::FRAC_PI_2 + side * det::asin(half / radius);
+        let arc = 2.0 * det::asin(d1 / (2.0 * radius));
+        let triangle = d1 * d2 * det::sin(wedge - side * arc / 2.0) / 2.0;
+        let sliver = radius * radius * (arc - det::sin(arc)) / 2.0;
+        let want = 10.0 * (triangle + side * sliver);
+        let top = taken([-35.0, -half - 1.0, high - 2.0], [10.0, 4.0, 4.0]);
+        let off = 0.75 * d1 * d1 / (radius * d2);
+        assert!(
+            (top - want).abs() < off * want,
+            "{what}: top {top} vs {want}, may be {off} off"
+        );
+        let end = -half * det::sin(lean) / det::cos(lean);
+        let upright = taken([end - 6.0, -half - 1.0, 1.0], [12.0, 3.0, 4.0]);
+        let want = 4.0 * d1 * d2 * det::cos(lean) / 2.0;
+        assert!(
+            (upright - want).abs() < 1e-6,
+            "{what}: upright {upright} vs {want}"
         );
     }
 }

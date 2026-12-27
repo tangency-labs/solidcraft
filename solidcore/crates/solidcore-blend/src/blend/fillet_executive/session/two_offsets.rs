@@ -17,7 +17,7 @@
 //! section on the ball of radius the distance (#2793,
 //! `FilletSession::set_chamfers_as_before`). No recursion.
 
-use super::chain_sizes::{plan, Hold, May, Member, Plan};
+use super::chain_sizes::{plan, Hold, May, Member, Plan, FAR_FROM_THE_SIZE};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
@@ -126,12 +126,9 @@ const NO_KINK: f64 = 1e-5;
 /// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
 const FOLD_MARGIN: f64 = 1000.0;
 
-/// How far, as a part of the distance asked, one offset for a chain may take a straight edge beside
-/// a curved face from its size and still stand in for a chamfer that cannot be held (#37207). At an
-/// end that leans a little, or beside a top that is almost flat, as imported parts have many, the
-/// two offsets differ by about that angle, and by more where the distances differ. That is past
-/// the body's tolerance, but such a chamfer looks and measures as asked: it is not refused. A chain
-/// with no edge between planes is held to it too ([`super::chain_sizes`]).
+/// How far, as a part of the distance asked, a chamfer held to its size may still be off on an edge
+/// other than the one its setbacks are taken from ([`super::chain_sizes`]), or on a straight edge
+/// made to meet a held one ([`setbacks_beside_held`]).
 pub(super) const NEAR_THE_SIZE: f64 = 0.05;
 
 fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
@@ -1042,7 +1039,7 @@ fn wedge_samples(
 /// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
 /// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
 /// With each, whether the planar edges' offsets would make it another size: of two distances, one
-/// more than [`NEAR_THE_SIZE`] off. Never for an angle, which one offset may stand in for, or a
+/// more than [`FAR_FROM_THE_SIZE`] off. Never for an angle, which one offset may stand in for, or a
 /// chord, which has no station solve.
 ///
 /// # Errors
@@ -1107,7 +1104,7 @@ pub(super) fn apart([a0, a1]: [f64; 2], [b0, b1]: [f64; 2], tol: f64) -> bool {
 }
 
 /// Whether the offsets `there` give an edge of wedge `own` two distances more than
-/// [`NEAR_THE_SIZE`] off those of `size`; never for an angle or a chord.
+/// [`FAR_FROM_THE_SIZE`] off those of `size`; never for an angle or a chord.
 fn makes_another_size(size: ChamferSize, there: [f64; 2], own: f64) -> bool {
     let ChamferSize::Distances(asked) = size else {
         return false;
@@ -1116,7 +1113,7 @@ fn makes_another_size(size: ChamferSize, there: [f64; 2], own: f64) -> bool {
         made.setbacks()
             .iter()
             .zip(asked)
-            .all(|(made, asked)| (made - asked).abs() <= NEAR_THE_SIZE * asked)
+            .all(|(made, asked)| (made - asked).abs() <= FAR_FROM_THE_SIZE * asked)
     })
 }
 
@@ -1172,6 +1169,67 @@ fn first_size_on_second(
             EntityRef::Edge(id),
         )),
     }
+}
+
+/// The setbacks, in the order of its edge uses, that edge `id` of wedge `wedge` takes with offsets
+/// of its own where it runs on into an edge held at every station at the distances `asked`
+/// (#38782). A held chamfer is measured from where the faces' tangent planes at its feet meet
+/// ([`chamfer_section::held_setbacks`]), which beside a face that bends is not the edge: under a
+/// top of radius 201 the two chamfers of 0.387 ended 0.0004 apart where they meet, and the corner
+/// did not close. These have their feet where the held one has them. `None`, for the distances
+/// asked, where the faces are straight in the section or bend otherwise at the edge's middle than
+/// at its ends, by more than half the body's tolerance on the setbacks, or where a distance would
+/// be more than [`NEAR_THE_SIZE`] off.
+///
+/// # Errors
+///
+/// Those of the topology reads and the faces' curvatures.
+fn setbacks_beside_held(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    asked: [f64; 2],
+    wedge: f64,
+    along: Along,
+) -> Result<Option<[f64; 2]>> {
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(None);
+    };
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+    let [d1, d2] = asked;
+    let held = if first_size_on_second(b, id, [u0, u1], along)? {
+        [d2, d1]
+    } else {
+        asked
+    };
+    let tol = 0.5 * b.tolerance();
+    let interval = b.edge(id)?.interval;
+    let mut out: Option<[f64; 2]> = None;
+    for t in [0.5, 0.0, 1.0] {
+        let bends = match section_bends(k, b, u0, u1, interval.evaluate(t)) {
+            Ok(Some(bends)) => bends,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        if bends.iter().all(|x| x.abs() <= chamfer_section::STRAIGHT) {
+            return Ok(None);
+        }
+        let at = chamfer_section::distances_held(wedge, bends, held)
+            .filter(|made| {
+                made.iter()
+                    .zip(held)
+                    .all(|(made, held)| (made - held).abs() <= NEAR_THE_SIZE * held)
+            })
+            .and_then(|made| chamfer_section::straight_setbacks(wedge, bends, made));
+        let Some(at) = at else {
+            return Ok(None);
+        };
+        if out.is_some_and(|middle| apart(middle, at, tol)) {
+            return Ok(None);
+        }
+        out = out.or(Some(at));
+    }
+    Ok(out)
 }
 
 /// The edges `on_chain` of a chain (indices into `edges`) as [`plan`] takes them for a chamfer of
@@ -2388,10 +2446,12 @@ impl FilletSession<'_> {
         // does. Where the chain's edges between planes ask for another offset, taking theirs
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
         // station by station, as between two edges between planes that differ. Two distances are
-        // held or refused where one offset for the chain would make them another size: at a slanted
-        // end that took the straight edge up to several times too deep, or not at all (#37207).
+        // held or refused where one offset for the chain would make them another size, more than
+        // `FAR_FROM_THE_SIZE` off: at a slanted end that took the straight edge up to several times
+        // too deep, or not at all (#37207).
         // Where it stays near the size, for an angle that cannot be held (#37076), and for a chord,
         // which has no station solve, the chain may still be built so, as before.
+        let mut own_offsets = Vec::new();
         if !conic {
             let one_offset = super::open_chains_one_offset();
             let steady = steady_beside_planes(
@@ -2415,6 +2475,7 @@ impl FilletSession<'_> {
                 }
                 if let Some(&id) = edges.get(index) {
                     self.objects.own_offset_chamfers.push(id);
+                    own_offsets.push(index);
                 }
             }
         }
@@ -2842,6 +2903,24 @@ impl FilletSession<'_> {
                             .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
                         }
                     }
+                }
+            }
+            // the chain's round is held at `size` from where the faces' tangent planes meet: beside a
+            // face that bends the edge's own offsets are made to meet it there
+            if let (true, true, ChamferSize::Distances(asked)) =
+                (equal_chamfer, own_offsets.contains(&index), size)
+            {
+                let id = value(OP_ALONG, edges, index)?;
+                let at = setbacks_beside_held(
+                    k,
+                    target,
+                    id,
+                    asked,
+                    wedge,
+                    value(OP_ALONG, along, index)?,
+                )?;
+                if let Some(slot) = held_at.get_mut(index) {
+                    *slot = at;
                 }
             }
             measured.push((wedge, stationwise));

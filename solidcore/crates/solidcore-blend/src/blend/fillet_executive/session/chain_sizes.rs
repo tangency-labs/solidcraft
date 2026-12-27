@@ -28,14 +28,14 @@ use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 
 /// How far, as a part of the distance asked, one offset may take a chain's longest edge from its size
 /// before the chain is held instead. Nothing is refused for this alone (that is
-/// [`FAR_FROM_THE_SIZE`]), so it is less than an edge between planes on the chain allows
-/// ([`HELD_NEAR_THE_SIZE`]).
+/// [`FAR_FROM_THE_SIZE`]).
 const NEAR_THE_SIZE: f64 = 0.01;
 
 /// How far, as a part of the distance asked, one offset may be off on any edge and still stand in
 /// where the chain cannot be held within [`HELD_NEAR_THE_SIZE`] of its size on the edges other than
 /// the one its setbacks are taken from: a tenth, past which a chamfer that comes out narrow is told of
-/// (`NARROW_RIM`). Past it the chamfer is refused.
+/// (`NARROW_RIM`). Past it the chamfer is refused. So it is for a straight edge beside a curved face
+/// on a chain with an edge between planes, whose offsets the one is taken from (#37207).
 pub(super) const FAR_FROM_THE_SIZE: f64 = 0.1;
 
 /// One edge of the chain.
