@@ -60,13 +60,48 @@ struct CachedCover {
     cover: Cover,
 }
 
+pub(crate) const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+pub(crate) const MAX_IMAGE_DIM: u32 = 16_384;
+pub(crate) const MAX_IMAGE_ALLOC: u64 = 256 << 20;
+
+fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Result<impl image::ImageDecoder + 'a, String> {
+    use image::ImageDecoder as _;
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    if !allowed.contains(&format) {
+        return Err(format!("unsupported image format: {format:?}"));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS {
+        return Err(format!("image dimensions {w}x{h} exceed the decode limit"));
+    }
+    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+        return Err(format!("decoded image size {} bytes exceeds the decode limit", decoder.total_bytes()));
+    }
+    Ok(decoder)
+}
+
+/// Decode an image only after verifying its format allowlist, header dimensions, pixel count, and
+/// `image::Limits` allocation cap.
+pub(crate) fn decode_bounded(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    image::DynamicImage::from_decoder(bounded_decoder(bytes, allowed)?).map_err(|e| e.to_string())
+}
+
+/// [`decode_bounded`] followed by EXIF upright orientation.
+pub(crate) fn decode_bounded_upright(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    solidcraft_engine::render::image_orientation::upright(bounded_decoder(bytes, allowed)?).map(|(img, _)| img).map_err(|e| e.to_string())
+}
+
 // Codec features are unified across crates. Enabling bounded HDR preparation must
 // not route HDR through this synchronous whole-image canvas decoder.
 fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
-    match image::guess_format(bytes).ok()? {
-        image::ImageFormat::Png | image::ImageFormat::Jpeg => image::load_from_memory(bytes).ok(),
-        _ => None,
-    }
+    decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg]).ok()
 }
 
 /// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
@@ -918,5 +953,70 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
+    }
+
+    #[test]
+    fn bounded_ui_decoders_enforce_header_pixel_caps_and_format_allowlists() {
+        let encode = |fmt: image::ImageFormat| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut buf, fmt).unwrap();
+            buf.into_inner()
+        };
+        let png = encode(image::ImageFormat::Png);
+        let webp = encode(image::ImageFormat::WebP);
+        let bmp = encode(image::ImageFormat::Bmp);
+        let tiff = encode(image::ImageFormat::Tiff);
+        let hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x00\x00\x00\x00";
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let png_with_dims = |w: u32, h: u32| -> Vec<u8> {
+            let mut out = png.clone();
+            out[16..20].copy_from_slice(&w.to_be_bytes());
+            out[20..24].copy_from_slice(&h.to_be_bytes());
+            let crc = crc32(&out[12..29]);
+            out[29..33].copy_from_slice(&crc.to_be_bytes());
+            out
+        };
+        let bomb_dim = png_with_dims(20_000, 20_000);
+        let bomb_pixels = png_with_dims(10_000, 10_000);
+
+        // Oversized header bombs hit the dimension/pixel limits (not CRC errors), and HDR hits format allowlist.
+        for (bad, must_contain) in [(&bomb_dim[..], "limit"), (&bomb_pixels[..], "exceed the decode limit"), (&hdr[..], "unsupported image format")] {
+            assert!(super::decode_reference(bad).is_none());
+            assert!(crate::review_pins::decode_review_thumb(bad).is_none());
+            let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
+            let bg_err = crate::gpu::decode_background(bad, 64).unwrap_err();
+            assert!(mips_err.to_ascii_lowercase().contains(must_contain) && !mips_err.contains("CRC"), "{mips_err}");
+            assert!(bg_err.to_ascii_lowercase().contains(must_contain) && !bg_err.contains("CRC"), "{bg_err}");
+        }
+
+        // Valid 2x2 PNG succeeds on all 4 decoders.
+        assert_eq!(super::decode_reference(&png).unwrap().width(), 2);
+        assert_eq!(crate::review_pins::decode_review_thumb(&png).unwrap().width(), 2);
+        assert_eq!(crate::plugin_shaders::mips(&png, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&png, 64).unwrap().resolution(), [2, 2]);
+
+        // WebP allowed in plugin_shaders and background, rejected in ref_images and review_pins.
+        assert!(super::decode_reference(&webp).is_none());
+        assert!(crate::review_pins::decode_review_thumb(&webp).is_none());
+        assert_eq!(crate::plugin_shaders::mips(&webp, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&webp, 64).unwrap().resolution(), [2, 2]);
+
+        // BMP and TIFF allowed in background (matching Preferences picker), rejected elsewhere.
+        for img in [&bmp[..], &tiff[..]] {
+            assert!(super::decode_reference(img).is_none());
+            assert!(crate::review_pins::decode_review_thumb(img).is_none());
+            assert!(crate::plugin_shaders::mips(img, 64).is_err());
+            assert_eq!(crate::gpu::decode_background(img, 64).unwrap().resolution(), [2, 2]);
+        }
     }
 }

@@ -1388,6 +1388,10 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
     });
 }
 
+pub(crate) fn decode_review_thumb(bytes: &[u8]) -> Option<image::DynamicImage> {
+    crate::ref_images::decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg]).ok()
+}
+
 /// A picture's small copy as a texture, made once from the design's bytes (at most [`THUMBS`]
 /// kept).
 fn thumb(app: &mut SolveApp, ctx: &egui::Context, picture: &Picture) -> Option<(egui::TextureHandle, Vec2)> {
@@ -1402,7 +1406,7 @@ fn thumb(app: &mut SolveApp, ctx: &egui::Context, picture: &Picture) -> Option<(
         app.review.thumbs.clear();
     }
     let made = app.session.doc.markup_images.get(path).and_then(|bytes| {
-        let img = image::load_from_memory(bytes).ok()?;
+        let img = decode_review_thumb(bytes)?;
         let small = img.thumbnail((THUMB.x * 2.0) as u32, (THUMB.y * 2.0) as u32).to_rgba8();
         let (w, h) = (small.width() as usize, small.height() as usize);
         let pixels = ColorImage::from_rgba_unmultiplied([w, h], small.as_raw());
