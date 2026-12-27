@@ -4372,7 +4372,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
-        Target::Measurement { id } => doc.measurements.iter().any(|m| m.id == *id),
+        Target::Measurement { id } => crate::kept_measurements::unique(app, *id),
         Target::ExplodedViews => crate::browser::has_exploded_views_folder(app),
         Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
         Target::Canvas { id } => doc.canvases.iter().any(|c| c.id == *id),

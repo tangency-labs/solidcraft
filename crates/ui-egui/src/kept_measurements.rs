@@ -242,23 +242,46 @@ fn current(app: &SolveApp) -> Option<&Measured> {
     app.kept_measurements.measured.as_ref().filter(|m| app.deferred.is_none() && m.design == Design::shown(&app.session))
 }
 
-struct Readings<'a> {
-    known: Option<&'a HashMap<ObjectId, Value>>,
-    failed: Option<&'a String>,
-    unmeasured: Option<Value>,
+/// A row in either view. None means the reply is pending, Null means no usable reading.
+struct Record<'a, 'm> {
+    kept: &'a KeptMeasurement,
+    row: Option<&'m Value>,
+    unique: bool,
 }
 
-impl Readings<'_> {
-    fn row(&self, id: ObjectId) -> Option<&Value> {
-        self.known.and_then(|rows| rows.get(&id)).or(self.unmeasured.as_ref())
+impl Record<'_, '_> {
+    fn value(&self, app: &SolveApp) -> String {
+        self.row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row))
+    }
+
+    fn note(&self) -> Option<String> {
+        if !self.unique {
+            return Some(tr!("measure.duplicate_id").to_owned());
+        }
+        self.row?.get("why")?.as_str().map(crate::i18n::tr_diagnostic)
     }
 }
 
-fn readings(app: &SolveApp) -> Readings<'_> {
-    let measured = current(app);
-    let known = measured.and_then(|m| m.rows.as_ref().ok());
-    let failed = measured.and_then(|m| m.rows.as_ref().err());
-    Readings { known, failed, unmeasured: failed.map(|_| json!({"state": "unchecked"})) }
+/// Keep document order and one row per id. A hand-edited file can repeat an id:
+/// commands address the first record while a map of replies would show the last.
+fn records<'a, 'm>(measurements: &'a [KeptMeasurement], measured: Option<&'m Measured>) -> Vec<Record<'a, 'm>> {
+    let mut positions = HashMap::new();
+    let mut records: Vec<Record<'_, '_>> = Vec::with_capacity(measurements.len());
+    for kept in measurements {
+        let index = *positions.entry(kept.id).or_insert(records.len());
+        if let Some(record) = records.get_mut(index) {
+            record.unique = false;
+            record.row = Some(&Value::Null);
+        } else {
+            let row = measured.map(|m| m.rows.as_ref().ok().and_then(|rows| rows.get(&kept.id)).unwrap_or(&Value::Null));
+            records.push(Record { kept, row, unique: true });
+        }
+    }
+    records
+}
+
+pub(crate) fn unique(app: &SolveApp, id: ObjectId) -> bool {
+    app.session.doc.measurements.iter().filter(|m| m.id == id).take(2).count() == 1
 }
 
 /// Take a measuring that is in, and measure the design as it is now unless that is done or
@@ -364,22 +387,23 @@ fn value_text(app: &SolveApp, row: &Value) -> String {
 }
 
 /// One line of the list. `row`: the measurement measured in the design as it is now, once it is.
-fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: bool) -> Readout {
-    let state = row.and_then(|row| row["state"].as_str());
+fn readout(app: &SolveApp, record: &Record<'_, '_>, chosen: bool) -> Readout {
+    let kept = record.kept;
+    let state = record.row.and_then(|row| row["state"].as_str());
     Readout {
         key: format!("kept_{}", kept.id),
         name: kept.name.clone(),
-        value: row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row)),
-        selected: Some(chosen),
+        value: record.value(app),
+        selected: record.unique.then_some(chosen),
         flagged: state == Some("lost"),
-        action: Some(ReadoutAction {
+        action: record.unique.then(|| ReadoutAction {
             key: "delete",
             label: tr!("ui.delete").to_owned(),
             icon: Some("close"),
             help: tr!("measure.kept_delete", name = &kept.name),
             enabled: true,
         }),
-        note: row.and_then(|row| row["why"].as_str()).map(crate::i18n::tr_diagnostic),
+        note: record.note(),
         ..Default::default()
     }
 }
@@ -414,7 +438,7 @@ fn wanted(value: &str) -> std::ops::RangeInclusive<usize> {
 /// A saved measurement is picked by id, never by its name, its position or its geometry.
 fn picked(app: &SolveApp) -> Option<ObjectId> {
     let (session, id) = app.tree.picked_measurement?;
-    (session == app.session.uid && crate::browser::no_other_selection(app) && app.session.doc.measurements.iter().any(|m| m.id == id)).then_some(id)
+    (session == app.session.uid && crate::browser::no_other_selection(app) && unique(app, id)).then_some(id)
 }
 
 fn select(app: &mut SolveApp, id: ObjectId) {
@@ -429,15 +453,22 @@ pub(crate) fn editable(app: &SolveApp) -> Option<ObjectId> {
 
 pub(crate) fn delete_picked(app: &mut SolveApp) -> bool {
     let Some(id) = editable(app) else { return false };
-    if let Err(e) = change(app, "measurement.delete", json!({"measurement":id})) {
+    delete(app, id);
+    true
+}
+
+/// A row menu can be opened on a different measurement from the one selected.
+pub(crate) fn delete(app: &mut SolveApp, id: ObjectId) {
+    if unique(app, id)
+        && let Err(e) = change(app, "measurement.delete", json!({"measurement":id}))
+    {
         app.set_localized_status(e, true);
     }
-    true
 }
 
 /// Open the existing name and Pick again controls, including when Kept was folded.
 pub(crate) fn edit(app: &mut SolveApp, id: ObjectId) {
-    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, Kind::Measure { .. })) || !app.session.doc.measurements.iter().any(|m| m.id == id) {
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, Kind::Measure { .. })) || !unique(app, id) {
         return;
     }
     select(app, id);
@@ -496,16 +527,16 @@ pub(crate) fn browser_rows(
     let selected = picked(app);
     let mut menu = None;
     let mut click = None;
-    let readings = readings(app);
-    for kept in &doc.measurements {
+    let measured = current(app);
+    for record in records(&doc.measurements, measured) {
+        let kept = record.kept;
         let key = format!("measurement:{}", kept.id);
-        let row = readings.row(kept.id);
-        let value = row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row));
-        let why = row.and_then(|row| row["why"].as_str()).map(crate::i18n::tr_diagnostic).or_else(|| readings.failed.cloned());
+        let value = record.value(app);
+        let why = record.note().or_else(|| measured?.rows.as_ref().err().cloned());
         let tip = why.map(|warning| crate::ui_kit::StatusTip { head: kept.name.clone(), warning: Some(warning), ..Default::default() });
         let hit = node_row(
             rows,
-            Spec { key: &key, item: true, class: class::MEASUREMENT, ..Default::default() },
+            Spec { key: &key, item: record.unique, class: class::MEASUREMENT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 icon: "measure",
@@ -517,10 +548,13 @@ pub(crate) fn browser_rows(
                 selected: selected == Some(kept.id),
                 status: tip.as_ref().map(|_| Status::Warning),
                 status_tip: tip.as_ref(),
-                tip: Some(tr!("cmd.measurement_edit")),
+                dim: !record.unique,
                 ..Default::default()
             },
         );
+        if !record.unique {
+            continue;
+        }
         if hit.clicked {
             click = Some((kept.id, hit.double, hit.keyed));
         }
@@ -586,12 +620,12 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     if measure(app) {
         host.request_frame_after(std::time::Duration::from_millis(30));
     }
-    let readings = readings(app);
+    let measured = current(app);
     let picked = draft.chosen.as_ref().map(|c| c.id);
     let design = app.session.doc.clone();
-    let shown = |kept: &KeptMeasurement| readings.row(kept.id);
-    let readouts = design.measurements.iter().map(|kept| readout(app, kept, shown(kept), picked == Some(kept.id))).collect();
-    let chosen_row = design.measurements.iter().find(|kept| picked == Some(kept.id)).map(|kept| (kept, shown(kept).cloned()));
+    let records = records(&design.measurements, measured);
+    let readouts = records.iter().map(|record| readout(app, record, picked == Some(record.kept.id))).collect();
+    let chosen_row = records.iter().find(|r| r.unique && picked == Some(r.kept.id)).map(|r| (r.kept, r.row.cloned()));
     let (mut clicked, mut hovered, mut acted) = (None, None, None);
     host.show([Field::accessory(
         "measure_kept_rows",
@@ -605,21 +639,25 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
             acted: &mut acted,
         },
     )]);
-    if let Some(e) = readings.failed {
+    if let Some(e) = measured.and_then(|m| m.rows.as_ref().err()) {
         host.show([Field::content("measure_kept_failed", Content::Error(e))]);
     }
+
+    let target = |i: usize| records.get(i).filter(|r| r.unique).map(|r| r.kept.id);
+    let acted = acted.and_then(target);
+    let clicked = clicked.and_then(target);
 
     if let Some((kept, row)) = chosen_row {
         chosen_rows(app, d, host, draft, picks, kept, row.as_ref());
     }
 
-    if let Some(kept) = acted.and_then(|i| design.measurements.get(i)) {
+    if let Some(id) = acted {
         draft.error.clear();
-        if let Err(e) = change(app, "measurement.delete", json!({"measurement": kept.id})) {
+        if let Err(e) = change(app, "measurement.delete", json!({"measurement": id})) {
             draft.error = e;
         }
         host.request_repaint();
-    } else if let Some(kept) = clicked.and_then(|i| design.measurements.get(i)) {
+    } else if let Some(kept) = clicked.and_then(|id| design.measurements.iter().find(|m| m.id == id)) {
         draft.error.clear();
         let again = picked == Some(kept.id);
         if again {

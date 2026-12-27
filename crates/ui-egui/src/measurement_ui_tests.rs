@@ -1438,6 +1438,18 @@ fn browser_kept_measurements_share_the_editor_and_delete_only_the_record() {
     crate::kept_measurements::settle(&mut h);
     assert_eq!(h.app.session.doc.measurements[0].id, ids[0]);
     assert_painted(&mut h, &["Clearance", "0.100 mm"], &[]);
+
+    let file = h.dir.join("clearance.sc");
+    h.app.run("file.save", json!({"path":file})).unwrap();
+    h.app.run("doc.open", json!({"path":file})).unwrap();
+    h.app.run("document.units", json!({"units":"cm"})).unwrap();
+    h.frames(4);
+    if crate::scenario::handle_at(&row(0)).is_none() {
+        press(&mut h, "fold:measurements");
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(h.app.session.doc.measurements.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+    assert_painted(&mut h, &["Clearance", "0.010 cm"], &["0.100 mm"]);
 }
 
 /// Identical names and a shared component do not identify a row. The placement does.
@@ -1469,4 +1481,45 @@ fn browser_kept_measurements_distinguish_two_placements() {
     assert_painted(&mut h, &["10.00 mm", "47.00 mm"], &["40.00 mm"]);
     assert!(lit_at(&h, 57.) && !lit_at(&h, 20.));
     assert_eq!(h.app.tree.picked_measurement, Some((h.app.session.uid, ids[1])));
+}
+
+#[test]
+fn browser_kept_measurements_refuse_ambiguous_ids() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let id = h.app.session.doc.measurements[0].id;
+    h.app.session.doc_mut().measurements[1].id = id;
+    h.frames(3);
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Not measured", "9.800 mm"], &["0.100 mm", "0.300 mm"]);
+    assert!(crate::scenario::handle_at(&format!("measure:delete:kept_{id}")).is_none());
+    press(&mut h, &format!("row:measurement:{id}"));
+    assert!(h.app.tree.picked_measurement.is_none());
+    assert!(h.app.highlighted().is_empty());
+}
+
+#[test]
+fn browser_kept_measurements_menu_acts_on_its_own_row() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    h.app.dialog = None;
+    let ids: Vec<_> = h.app.session.doc.measurements.iter().map(|m| m.id).collect();
+    h.frames(3);
+    press(&mut h, "fold:measurements");
+    press(&mut h, &format!("row:measurement:{}", ids[0]));
+    let menu = items(&h.app, &Target::Measurement { id: ids[1] });
+    let action = |id: &str| menu.iter().find(|item| item.id == id).unwrap();
+    let undo = h.app.session.undo.len();
+    run_item(&mut h.app, action("measurement.delete"), egui::Pos2::ZERO);
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.doc.measurements.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[0], ids[2]]);
+    assert_eq!(h.app.tree.picked_measurement, Some((h.app.session.uid, ids[0])));
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    run_item(&mut h.app, action("ui.editMeasurement"), egui::Pos2::ZERO);
+    h.frames(5);
+    assert_eq!(crate::kept_measurements::chosen(&h), Some(ids[1]));
 }

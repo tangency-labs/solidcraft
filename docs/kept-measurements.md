@@ -83,8 +83,8 @@ They are looked up in the body's own component, then measured in the placement t
 
 `measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
 
-Nothing is measured while the design is edited, only when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
+Nothing is measured while the design is edited, only when `measurement.list` is called (the open list in Measure and the expanded Measurements folder share one call), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window and the Browser. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.
