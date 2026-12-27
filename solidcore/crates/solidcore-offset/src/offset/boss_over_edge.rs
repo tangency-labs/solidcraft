@@ -23,7 +23,8 @@
 //! **Where it declines** (`None`: the refusal stands). A cap or the side meets anything but
 //! `A`, `B` and each other; the boss has a part in the opening; its hollow reaches one of the
 //! two offsets (the hollows join, or touch), or is only a few tolerances wide or high; another
-//! face is not shown to stay out of its cylinder; or a step does not build.
+//! face is not shown to stay out of its cylinder; the solid is in more than one piece; or a
+//! step does not build.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! body's faces.
@@ -352,6 +353,23 @@ fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss,
     Ok(pairs.filter_map(|(boss, h)| Some((boss, h?))).collect())
 }
 
+/// Whether every face of `b` is reached from the first across edges. A boss that only touches
+/// the body along a line (solidcraft#42176) is a piece of its own, which the shell leaves solid.
+fn one_piece(b: &Brep) -> Result<bool> {
+    let mut seen: BTreeSet<FaceId> = b.faces().ids().take(1).collect();
+    let mut rest: Vec<FaceId> = seen.iter().copied().collect();
+    while let Some(f) = rest.pop() {
+        for e in face_edges(b, f)? {
+            for g in edge::faces(b, e, None)? {
+                if seen.insert(g) {
+                    rest.push(g);
+                }
+            }
+        }
+    }
+    Ok(seen.len() == b.faces().ids().count())
+}
+
 /// Whether the shell `made` left one of the hollows of `found` solid, read at its middle.
 fn left_solid(k: &Kernel, made: &Brep, found: &[(Boss, Hollow)]) -> Result<bool> {
     let mut read = made.clone_standing_for_self()?;
@@ -405,7 +423,7 @@ fn hollowing(
         return Ok(None);
     }
     let found = bosses(k, b, open, wall)?;
-    if found.is_empty() || found.len() > MAX_FEATURES || !is_manifold_solid(b)? {
+    if found.is_empty() || found.len() > MAX_FEATURES || !is_manifold_solid(b)? || !one_piece(b)? {
         return Ok(None);
     }
     if let Some(made) = made {
