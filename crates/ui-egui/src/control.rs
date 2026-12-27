@@ -1256,7 +1256,28 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
+/// Add the design's revision right before and right after a command ran to its reply
+/// (`revisions`, beside `ok`): a client that sends several commands sees whether anyone else
+/// changed the design in between, also while its command waited or computed.
+pub(crate) fn say_revisions(reply: &mut Value, before: u64, after: u64) {
+    if let Value::Object(o) = reply {
+        o.insert("revisions".into(), json!({"before": before, "after": after}));
+    }
+}
+
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return run_request(app, ctx, req);
+    }
+    let before = app.session.design_revision();
+    let mut out = run_request(app, ctx, req);
+    if let Outcome::Done(reply) = &mut out {
+        say_revisions(reply, before, app.session.design_revision());
+    }
+    out
+}
+
+fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,
         Err(e) => return err(e),
@@ -2920,6 +2941,7 @@ fn handle_background_request(
         &p_owned
     };
     let mut run = |session: &mut solidcraft_engine::Session| {
+        let before = matches!(req.method.as_str(), "engine.execute" | "command").then(|| session.design_revision());
         let own = session.param_check;
         if let Some(level) = level {
             session.param_check = level;
@@ -2930,6 +2952,9 @@ fn handle_background_request(
             && let Value::Object(o) = &mut reply
         {
             o.insert("param_check".into(), json!(level.name()));
+        }
+        if let Some(before) = before {
+            say_revisions(&mut reply, before, session.design_revision());
         }
         reply
     };
@@ -5406,6 +5431,30 @@ pub(crate) mod tests {
         let (fresh, revision) = now(&mut h);
         assert!(fresh != id && fresh != other, "{fresh}");
         assert!(revision > other_revision, "{revision} after {other_revision}");
+    }
+
+    /// #41617: a command's reply says the revision the design had right before and right after it,
+    /// so a client sees that a person changed the design between two of its commands.
+    #[test]
+    fn a_commands_reply_says_the_revisions_around_it() {
+        fn run(h: &mut crate::scenario::Harness, command: &str, params: Value) -> (u64, u64) {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            (r["revisions"]["before"].as_u64().expect("before"), r["revisions"]["after"].as_u64().expect("after"))
+        }
+        let cube = |x: i32| json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "new"});
+        let mut h = crate::scenario::Harness::new();
+        let first = run(&mut h, "solid.box", cube(0));
+        assert!(first.1 > first.0, "{first:?}");
+        assert_eq!(h.call("document.revision", json!({}))["result"]["revision"], first.1);
+        // A read, and a command that fails, leave it.
+        assert_eq!(run(&mut h, "inspect.measure", json!({})), (first.1, first.1));
+        assert_eq!(run(&mut h, "solid.extrude", json!({"sketch": "none", "distance": 1})), (first.1, first.1));
+        // The person at the window makes a box: the next command starts from another revision.
+        h.app.session.execute("solid.box", &cube(20)).expect("the person's box");
+        let second = run(&mut h, "solid.box", cube(40));
+        assert!(second.0 > first.1 && second.1 > second.0, "{first:?} {second:?}");
+        // Only a single command's reply has them.
+        assert!(h.call("document.inspect", json!({})).get("revisions").is_none());
     }
 
     /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only

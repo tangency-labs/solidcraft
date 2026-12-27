@@ -669,6 +669,14 @@ Any other word is refused; other methods ignore the field. An app older than thi
 reply without `param_check` as unchecked. The bridged MCP server asks once per connection
 ([mcp.md](mcp.md)).
 
+The reply to `engine.execute` also has `revisions: {before, after}`, beside `ok`: the design's
+revision (as `document.revision` gives it) right before and right after the command ran, also when
+it failed. A client that sends several commands sees from them that someone else changed the design:
+a command's `before` is then not the `after` of the one before it. That also shows a change made
+while the command waited or computed, since the person's edit goes first. Replies that come from
+elsewhere (a reading answered on a copy, a file loaded, a plugin run, a request stopped or
+refused before it ran) and those of an older app do not have them.
+
 ### Cancelling a request
 
 `control.cancel {id?}` cancels the request the connection still waits for: the timed-out one
