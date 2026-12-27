@@ -24692,6 +24692,113 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
     }
 }
 
+/// A block 10 high whose outline turns inwards at the origin: a flat wall y = 0 to x = 30, and a
+/// hollow cylindrical wall of radius `wall` that leaves the origin `angle` degrees from it and
+/// bends towards the open side.
+fn block_with_a_hollow_wall(angle: f64, wall: f64) -> Body {
+    let a = angle.to_radians();
+    let c = [wall * det::sin(a), -wall * det::cos(a)];
+    let (end, sweep) = (a + PI / 2.0, 20.0 / wall);
+    let far = [
+        c[0] + wall * det::cos(end - sweep),
+        c[1] + wall * det::sin(end - sweep),
+        0.0,
+    ];
+    let mut outline = vec![Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: wall,
+        start: end - sweep,
+        end,
+    }];
+    let corners = [
+        [0.0; 3],
+        [30.0, 0.0, 0.0],
+        [30.0, -20.0, 0.0],
+        [-30.0, -20.0, 0.0],
+        [-30.0, far[1], 0.0],
+        far,
+    ];
+    outline.extend(corners.windows(2).map(|w| Curve::Line {
+        start: w[0],
+        end: w[1],
+    }));
+    extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The upright inside corner between a flat wall and a hollow cylindrical wall, rounded together
+/// with the flat wall's top edge (a 3x2 mixed-convexity corner), builds where the two walls
+/// meet at 95 to 157 degrees. The corner patch's side along the cylinder's rim is two curves joined at the corner,
+/// one of them traced; where their parameters ran at different speeds (twentyfold at the
+/// smaller bends) the patch's net folded and the result was refused as invalid.
+///
+/// The volume is enclosed by what is known outside the corner. The upright round fills the
+/// section `fill` between the walls and the ball's circle, up to `r` under the top; the top
+/// round takes `(1 - pi / 4) r^2` along the edge past the corner patch, which ends at `past`
+/// (where the wall's circle, run on, meets the top round's rail, or the ball's own foot). The
+/// patch lies within the ball's reach of the corner: at most it fills the section up to the
+/// top, or takes the box from the ball's far foot to `past`, `r` wide and `r` deep.
+#[test]
+fn an_inside_corner_at_a_hollow_wall_rounds_with_the_top_edge_beside_it() {
+    all_fixes();
+    let r = 0.5;
+    let taken = (1.0 - PI / 4.0) * r * r;
+    for angle in [95.0_f64, 131.0, 157.0] {
+        for wall in [7.0, 11.0, 13.0, 17.0] {
+            let case = format!("wall of radius {wall} at {angle} degrees");
+            let body = block_with_a_hollow_wall(angle, wall);
+            let before = volume(&body);
+            let edges = [
+                edge_at(&body, [0.0, 0.0, 5.0]),
+                edge_at(&body, [15.0, 0.0, 10.0]),
+            ];
+            blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            body.check_solid()
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+
+            // the wall's axis, the ball's centre and its feet on the two walls
+            let a = angle.to_radians();
+            let axis = [wall * det::sin(a), -wall * det::cos(a)];
+            let ball_x = axis[0] - (det::powi(wall - r, 2) - det::powi(r - axis[1], 2)).sqrt();
+            let grow = wall / (wall - r);
+            let foot = [
+                axis[0] + (ball_x - axis[0]) * grow,
+                axis[1] + (r - axis[1]) * grow,
+            ];
+            let segment = |radius: f64, chord: f64| {
+                let half = det::asin(chord / 2.0 / radius);
+                radius * radius * (half - det::sin(half) * det::cos(half))
+            };
+            // the triangle of the corner and the two feet, with the wall's bulge behind its
+            // chord and without the ball's
+            let fill = 0.5 * ball_x * foot[1] + segment(wall, det::hypot(foot[0], foot[1]))
+                - segment(r, det::hypot(foot[0] - ball_x, foot[1]));
+            let run_on = axis[0] - (wall * wall - det::powi(r + axis[1], 2)).sqrt();
+            let past = run_on.max(ball_x);
+
+            let outside = 9.5 * fill - taken * (30.0 - past);
+            let (low, high) = (outside - (past - foot[0]) * r * r, outside + 0.5 * fill);
+            let change = volume(&body) - before;
+            assert!(
+                (low..=high).contains(&change),
+                "{case}: volume changed by {change}, not within {low} to {high}"
+            );
+        }
+    }
+}
+
 /// SolidCraft #1370: a circular-arc swept handle whose flat upper end cap protrudes slightly
 /// outside a tapered cup cone leaves two mirror-symmetric 3x2 mixed-convexity corners (at +y
 /// and -y) where the concave cone/handle edge meets the convex end-cap rim. At each corner
@@ -39127,6 +39234,263 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
     }
 }
 
+/// A convex rim that touches the foot of a post on its face and runs on past it, both rounded:
+/// a bar 20 wide and 10 high whose post reaches one of its long sides or both, away from the
+/// bar's ends. Four picked edges meet where they touch. Built together they were joined by one
+/// patch that stood out past the bar's side (y up to 10.126 at radius 1).
+mod rim_touching_a_foot {
+    use super::*;
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_box, make_cylinder, BooleanOp, CheckLevel};
+
+    /// Half the bar's width, and the radius of its rounded ends.
+    const HALF: f64 = 10.0;
+    /// The bar's height; the post stands as high again above it.
+    const HIGH: f64 = 10.0;
+    /// The bar's length between the axes of its ends.
+    const LONG: f64 = 50.0;
+
+    /// The bar with a post of radius `post` touching its side y = 10 at x = 10 (and y = -10 too
+    /// where it is as wide as the bar), the post turned `turn` degrees about its axis, which
+    /// moves the seam of its wall round its foot.
+    fn bar_with_post(post: f64, turn: f64) -> Body {
+        let mut b = make_box([-LONG / 2.0, -HALF, 0.0], [LONG, 2.0 * HALF, HIGH]).unwrap();
+        for x in [-LONG / 2.0, LONG / 2.0] {
+            let end = make_cylinder([x, 0.0, 0.0], HALF, HIGH).unwrap();
+            b = boolean(b, end, BooleanOp::Union).unwrap().unwrap();
+        }
+        let pin = make_cylinder([0.0; 3], post, 2.0 * HIGH).unwrap();
+        let (s, c) = (det::sin(turn.to_radians()), det::cos(turn.to_radians()));
+        pin.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, HALF - post, 0.0, 1.0],
+        ])
+        .unwrap();
+        boolean(b, pin, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The edges at the bar's top level: its rims and the post's foot.
+    fn at_the_top(b: &Body, foot: bool) -> Vec<usize> {
+        let (k, brep) = kernel_copy(b);
+        let level = |e: EdgeId, s: f64| {
+            let at = edge::interval(&brep, e).unwrap().evaluate(s);
+            let curve = edge::curve(&brep, e).unwrap().unwrap();
+            curve.evaluate_point(&k, at).unwrap()
+        };
+        // the same body read again, for the convexity test, which gives its edges trims
+        let (_, mut copy) = kernel_copy(b);
+        brep.edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                [0.25, 0.5, 0.75]
+                    .iter()
+                    .all(|&s| (level(e, s).z - HIGH).abs() < 1e-6)
+                    && (foot
+                        || !solidcore::blend::fillet_solver::p5::is_concave_edge(&k, &mut copy, e)
+                            .unwrap())
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The body with only its rims rounded `r`, and with the post's foot rounded too, worked out
+    /// without the kernel. The rims' round is a quarter circle's section, cut off by the post
+    /// carried on down. The foot's is the ball of radius `r` rolling on the post and on the
+    /// rounded bar: over a point `(x, y)` its fill reaches the lowest the ball's underside comes
+    /// there, over the ball's places round the post, the ball's centre at the height
+    /// `centre(y)`. Integrated over the post's angle and the distance from it by the midpoint
+    /// rule, both spaced quadratically towards the touch and the wall.
+    fn rounded(post: f64, r: f64) -> [f64; 2] {
+        let y0 = HALF - post;
+        let centre = |y: f64| {
+            let past = y.abs() - (HALF - r);
+            if past <= 0.0 {
+                HIGH + r
+            } else if past <= 2.0 * r {
+                HIGH - r + (4.0 * r * r - past * past).sqrt()
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        let area = r * r * (1.0 - PI / 4.0);
+        let centroid = r * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0);
+        let sharp = (LONG * 2.0 * HALF + PI * HALF * HALF) * HIGH + PI * post * post * HIGH;
+        let ends = 2.0 * area * PI * (HALF - centroid);
+        let mut rims = 0.0;
+        let n = 400_000_u32;
+        for i in 0..n {
+            let s = (f64::from(i) + 0.5) / f64::from(n);
+            let (y, dy) = (HALF - r * s * s, 2.0 * r * s / f64::from(n));
+            let deep = r - (r * r - (y - HALF + r).powi(2)).sqrt();
+            let within = |y: f64| 2.0 * (post * post - (y - y0) * (y - y0)).max(0.0).sqrt();
+            rims += deep * dy * (2.0 * LONG - within(y) - within(-y));
+        }
+        let mut fill = 0.0;
+        let n = 160_u32;
+        for i in 0..2 * n {
+            let a = (f64::from(i % n) + 0.5) / f64::from(n);
+            let side = if i < n { 1.0 } else { -1.0 };
+            let at = side * PI / 2.0 * (1.0 - (1.0 - a) * (1.0 - a));
+            let da = PI * (1.0 - a) / f64::from(n);
+            for j in 0..n {
+                let u = (f64::from(j) + 0.5) / f64::from(n);
+                let (rho, drho) = (post + r * u * u, 2.0 * r * u / f64::from(n));
+                let (x, y) = (rho * det::cos(at), y0 + rho * det::sin(at));
+                if y.abs() >= HALF {
+                    continue;
+                }
+                let past = y.abs() - (HALF - r);
+                let (top, foot) = if past <= 0.0 {
+                    (HIGH, y)
+                } else {
+                    let ball = (HALF - r + 2.0 * past) * y.signum();
+                    (HIGH - r + (r * r - past * past).sqrt(), ball)
+                };
+                // past the round's contact with the bar
+                if x.hypot(foot - y0) >= post + r {
+                    continue;
+                }
+                let under = |t: f64| {
+                    let (cx, cy) = ((post + r) * det::cos(t), y0 + (post + r) * det::sin(t));
+                    let away = (cx - x).powi(2) + (cy - y).powi(2);
+                    if away > r * r {
+                        f64::INFINITY
+                    } else {
+                        centre(cy) - (r * r - away).sqrt()
+                    }
+                };
+                let reach =
+                    det::acos((rho * rho + (post + r).powi(2) - r * r) / (2.0 * rho * (post + r)));
+                let (steps, mut low, mut best) = (80_i32, f64::INFINITY, at);
+                for l in -steps..=steps {
+                    let t = at + reach * f64::from(l) / f64::from(steps);
+                    let h = under(t);
+                    if h < low {
+                        (low, best) = (h, t);
+                    }
+                }
+                let step = reach / f64::from(steps);
+                let (mut lo, mut hi) = (best - step, best + step);
+                for _ in 0..40 {
+                    let (p, q) = (lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618);
+                    if under(p) < under(q) {
+                        hi = q;
+                    } else {
+                        lo = p;
+                    }
+                }
+                low = low.min(under(0.5 * (lo + hi)));
+                if low > top {
+                    fill += 2.0 * da * (low - top) * rho * drho;
+                }
+            }
+        }
+        let bare = sharp - ends - rims;
+        [bare, bare + fill]
+    }
+
+    fn whole(b: &Body, label: &str) {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+    }
+
+    /// Every post touching the bar's side, wherever its wall's seam lies: turned 90 degrees, the
+    /// seam ends at the touch itself. One case is left out: the round 3 at the foot of the post of
+    /// 6 turned 30 degrees is refused, as that foot's round is when it is asked alone on the bar
+    /// with its rims rounded.
+    #[test]
+    fn the_rims_go_first_and_the_foot_rolls_over_them() {
+        all_fixes();
+        let mut wrong = Vec::new();
+        for post in [10.0, 6.0, 3.0] {
+            for r in [0.5, 1.0, 2.0, 3.0] {
+                let [_, want] = rounded(post, r);
+                for turn in [0.0, 30.0, 90.0, 180.0] {
+                    if [post, r, turn] == [6.0, 3.0, 30.0] {
+                        continue;
+                    }
+                    let label = format!("post {post}, round {r}, turned {turn}");
+                    let b = bar_with_post(post, turn);
+                    let edges = at_the_top(&b, true);
+                    if let Err(e) = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+                        wrong.push(format!("{label}: {e:?}"));
+                        continue;
+                    }
+                    whole(&b, &label);
+                    let got = volume(&b);
+                    if (got - want).abs() >= 2e-3 {
+                        wrong.push(format!("{label}: {got}, not {want}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The rims alone round a post as wide as the bar, whose foot closes only over the two parts
+    /// it leaves of the bar's top: they die out on the post carried on down.
+    #[test]
+    fn the_rims_alone_die_out_on_a_post_as_wide_as_the_bar() {
+        all_fixes();
+        for r in [0.5, 1.0, 2.0] {
+            let [want, _] = rounded(10.0, r);
+            let b = bar_with_post(10.0, 0.0);
+            let edges = at_the_top(&b, false);
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            whole(&b, "the rims alone");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-5, "round {r}: {got}, not {want}");
+        }
+    }
+
+    /// A round sized by its chord, or by two distances, is not built in that order: it is refused,
+    /// and the body stays as it was, where the one patch over the touch stood out 0.09 and 0.12
+    /// past the bar's side. A chord of 1 between square faces is the round of radius
+    /// `1 / sqrt(2)`, so were it built, that volume would be the right one.
+    #[test]
+    fn a_chord_or_a_two_distance_round_leaves_no_bulge_there() {
+        all_fixes();
+        for post in [10.0, 6.0] {
+            let b = bar_with_post(post, 30.0);
+            let edges = at_the_top(&b, true);
+            let before = volume(&b);
+            match blend(&b, Blend::Chord, &edges, &[1.0], &[], Corners::Filled) {
+                Ok(_) => {
+                    let [_, want] = rounded(post, 0.5_f64.sqrt());
+                    let got = volume(&b);
+                    assert!((got - want).abs() < 2e-3, "post {post}: {got}, not {want}");
+                }
+                Err(_) => assert_eq!(volume(&b), before, "post {post}: chord"),
+            }
+            let b = bar_with_post(post, 30.0);
+            let refused = fillet_two_distances(&b, &edges, [1.0, 1.5], false);
+            assert!(refused.is_err(), "post {post}: volume {}", volume(&b));
+            assert_eq!(volume(&b), before, "post {post}: two distances");
+        }
+    }
+
+    /// An edge of the picks that no touch holds (the post's own top rim) is rounded with them.
+    #[test]
+    fn another_rim_picked_with_them_is_rounded_too() {
+        all_fixes();
+        let (post, r) = (6.0, 1.0);
+        let b = bar_with_post(post, 0.0);
+        let mut edges = at_the_top(&b, true);
+        edges.push(edge_at(&b, [10.0 - post, HALF - post, 2.0 * HIGH]));
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        whole(&b, "with the post's top rim");
+        let [_, want] = rounded(post, r);
+        let centroid = r * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0);
+        let want = want - 2.0 * PI * (post - centroid) * r * r * (1.0 - PI / 4.0);
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-3, "{got}, not {want}");
+    }
+}
+
 /// tangency-labs/solidcore#3466 (T-6921): a round of a disc's bottom rim where a boss stands on
 /// the bottom face near the rim. Where the face between the rim and the boss's foot is
 /// narrower than the round, the round's contact line on it would lie inside the boss's foot:
@@ -39369,6 +39733,35 @@ mod round_into_wall {
         .unwrap();
         let overhang = boolean(shelf, big, BooleanOp::Subtract).unwrap().unwrap();
         boolean(block, overhang, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// #41081: a bar 100 x 20 x 15 on a pin of radius 8, its bottom edge 10 from the pin's axis
+    /// chamfered in over the pin by sizes that were refused as keeping none of the edge. The
+    /// bar keeps what lies on the pin: with the chamfer's leg ending `a` from the pin's axis, the
+    /// integral of `2 sqrt(64 - y^2) (y - a)` from `a` to 8. Nine faces: the bar's six, the
+    /// chamfer, and the pin's side and bottom.
+    #[test]
+    fn a_wide_chamfer_of_a_bar_over_its_pin_is_built() {
+        all_fixes();
+        let pin = make_cylinder([0.0; 3], 8.0, 30.0).unwrap();
+        let bar = make_box([-50.0, -10.0, 30.0], [100.0, 20.0, 15.0]).unwrap();
+        let whole = boolean(pin, bar, BooleanOp::Union).unwrap().unwrap();
+        for d in [4.0, 5.0] {
+            let b = whole.copy().unwrap();
+            let edge = edge_at(&b, [-30.0, -10.0, 30.0]);
+            let made = blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled);
+            assert_eq!(made.unwrap().made.len(), 1, "{d}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{d}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 9, "{d}");
+            let a = 10.0 - d;
+            let half = (64.0 - a * a).sqrt();
+            let on_the_pin =
+                2.0 / 3.0 * half * half * half - a * (64.0 * (a / 8.0).acos() - a * half);
+            let want = PI * 64.0 * 30.0 + 30_000.0 - 50.0 * d * d + on_the_pin;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{d}: {got} for {want}");
+        }
     }
 
     /// A blend that cannot fit for want of room, with no wall leaning over its faces, keeps its
@@ -43365,6 +43758,322 @@ fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
             (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
             "setback on the {what} {low} to {high}"
         );
+    }
+}
+
+/// #41144: the rim of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`]
+/// chamfered in one step with an edge it meets at a corner keeps its setback as it does alone.
+/// The cylinder's axis lies in the side face y = 20, so it leaves that face along two straight
+/// lines through the rim's ends, (+-8 / cos 30, 20, 0), leaning with the axis: the point 5 below
+/// the top is `5 tan 30` back in x. With one offset for the rim the setbacks ran from 0.58 to 1.72.
+#[test]
+fn an_open_rim_chamfered_with_an_edge_it_meets_keeps_its_setback() {
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let on_side = [(8.0 - 5.0 * sin) / cos, 20.0, -5.0];
+    let (top, wall) = leaning_rim_setbacks(20.0, |body, rim| {
+        let side = edge_at(body, on_side);
+        blend(
+            body,
+            Blend::Chamfer,
+            &[rim, side],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("the chamfers do not build: {e:?}"));
+    });
+    // as in the test above: the cylinder's bend over the setback
+    let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// A loft of #41144 as the application builds it: from the polygon `foot`, anticlockwise about
+/// (0, 0) at z = 0, to the circle of radius `r` about `centre`, each wall one face. An arc of the
+/// circle runs between the directions of two corners from (0, 0); one past a quarter turn is given
+/// as two equal pieces, and the side it goes with as two halves, joined into one curve each
+/// ([`solidcore_ops::sweep::loft_runs`]). Gives the loft and the points of the circle its upright
+/// edges run to.
+fn loft_to_circle(foot: &[[f64; 2]], centre: [f64; 3], r: f64) -> (Body, Vec<[f64; 3]>) {
+    use solidcore_ops::sweep::{loft, loft_runs, LoftCurve, LoftRunSection};
+
+    let n = foot.len();
+    let mut at: Vec<f64> = foot.iter().map(|[x, y]| det::atan2(*y, *x)).collect();
+    at.push(at[0]);
+    for i in 1..=n {
+        while at[i] <= at[i - 1] {
+            at[i] += 2.0 * PI;
+        }
+    }
+    let on = |angle: f64, r: f64| {
+        let (sin, cos) = det::sin_cos(angle);
+        [centre[0] + r * cos, centre[1] + r * sin, centre[2]]
+    };
+    let weighted = |[x, y, z]: [f64; 3], w: f64| [w * x, w * y, w * z, w];
+    let mut sections = [(); 2].map(|()| LoftRunSection {
+        pieces: Vec::new(),
+        joins: Vec::new(),
+    });
+    let [polygon, circle] = &mut sections;
+    for i in 0..n {
+        let (p, q) = (foot[i], foot[(i + 1) % n]);
+        let span = at[i + 1] - at[i];
+        let pieces = if span > PI / 2.0 { 2 } else { 1 };
+        for piece in 0..pieces {
+            let part = |j: i32| f64::from(j) / f64::from(pieces);
+            let side = |t: f64| [0, 1].map(|c| p[c] + (q[c] - p[c]) * t);
+            let ends = [part(piece), part(piece + 1)];
+            polygon.pieces.push(LoftCurve {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: ends
+                    .map(|t| weighted([side(t)[0], side(t)[1], 0.0], 1.0))
+                    .to_vec(),
+            });
+            // a rational quadratic, its middle weight the cosine of half the piece's turn
+            let [a, b] = ends.map(|t| at[i] + span * t);
+            let w = det::cos((b - a) / 2.0);
+            circle.pieces.push(LoftCurve {
+                degree: 2,
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    weighted(on(a, r), 1.0),
+                    weighted(on((a + b) / 2.0, r / w), w),
+                    weighted(on(b, r), 1.0),
+                ],
+            });
+            polygon.joins.push(piece > 0);
+            circle.joins.push(piece > 0);
+        }
+    }
+    // from the lower section up
+    if centre[2] < 0.0 {
+        sections.reverse();
+    }
+    let curves: Vec<Vec<Curve>> = loft_runs(&sections, true, true, false)
+        .unwrap()
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|run| Curve::Nurbs {
+                    degree: run.curve.degree,
+                    knots: run.curve.knots,
+                    points: run
+                        .curve
+                        .points
+                        .iter()
+                        .map(|&[x, y, z, w]| [x / w, y / w, z / w, w])
+                        .collect(),
+                })
+                .collect()
+        })
+        .collect();
+    let loft = loft(&curves, 1, true).unwrap();
+    let order = loft.own_order();
+    assert_eq!((order.faces.len(), order.edges.len()), (n + 2, 3 * n));
+    (loft, at[..n].iter().map(|&a| on(a, r)).collect())
+}
+
+/// How far the contact lines a chamfer of `made` leaves on the foot z = 0 lie from the points
+/// `stations` along the foot's edge from `p` to `q`: the least and the most.
+fn foot_setbacks(made: &Body, p: [f64; 2], q: [f64; 2], stations: &[f64]) -> [f64; 2] {
+    let (k, brep) = kernel_copy(made);
+    let samples = made
+        .edge_samples(&made.own_order(), &[0.0, 0.5, 1.0])
+        .unwrap();
+    let flat: Vec<EdgeId> = samples
+        .iter()
+        .zip(brep.edge_list())
+        .filter(|(s, _)| s.iter().all(|p| p[2].abs() < 1e-7))
+        .map(|(_, &e)| e)
+        .collect();
+    stations
+        .iter()
+        .fold([f64::INFINITY, 0.0], |[low, high], &t| {
+            let [x, y] = [0, 1].map(|c| p[c] + (q[c] - p[c]) * t);
+            let near = |&e: &EdgeId| {
+                let found = edge_closest_point(&k, &brep, e, Vec3::new(x, y, 0.0)).unwrap();
+                found.closest.distance
+            };
+            let gap = flat.iter().map(near).fold(f64::INFINITY, f64::min);
+            [low.min(gap), high.max(gap)]
+        })
+}
+
+/// #41144: a loft's upright edge and a foot edge beside it, or two foot edges, chamfered in one
+/// step: each keeps its setback, as one after the other. The foot lies in the plane z = 0, so on
+/// it a chamfer's contact line is the foot's straight edge moved in by the distance `d`, near its
+/// ends as at its middle, until another foot edge's chamfer cuts it off. With one offset for the
+/// edge, measured at its middle, the contact line bent away towards the ends, where a section came
+/// out up to a third too large.
+///
+/// A held setback is measured between the faces' tangent planes at the contact lines. The wall
+/// twists from the foot's edge, of length `s`, to an arc of length `l`, `h` below: its tangent
+/// plane at the contact line, `d` up it, is turned from that at the foot by about
+/// `(d / h) (l / s)` at most, and the rulings lean less than `h` along the foot, so the contact
+/// lines are off by no more than that part of `d`.
+///
+/// The upright edge and the foot chamfered in turn take the same volume, to the kernel's fit.
+#[test]
+fn a_loft_s_upright_and_foot_edges_chamfered_together_keep_their_setbacks() {
+    all_fixes();
+    let foot = [
+        [-17.475_310_492_270_037, -0.508_687_598_728_017_8],
+        [9.302_091_551_602_292, -11.557_627_248_432_063],
+        [8.173_218_940_667_74, 12.066_314_847_160_072],
+    ];
+    let centre = [
+        -3.107_227_447_411_399_4,
+        1.362_101_890_996_093_6,
+        -17.041_734_626_520_06,
+    ];
+    let (loft, tops) = loft_to_circle(&foot, centre, 5.064_344_006_789_648);
+    let half = |p: [f64; 2], q: [f64; 3]| {
+        let [x, y] = [0, 1].map(|c| f64::midpoint(p[c], q[c]));
+        [x, y, q[2] / 2.0]
+    };
+    let side = |i: usize| half(foot[i], [foot[(i + 1) % 3][0], foot[(i + 1) % 3][1], 0.0]);
+    let upright = half(foot[0], tops[0]);
+    // the first side is 28.967 long, and its arc turns 2.219
+    let twist = 5.064_344_006_789_648 * 2.219 / 28.967 / 17.041_734_626_520_06;
+    let before = volume(&loft);
+
+    for d in [0.156_009_620_774_868_9, 0.5] {
+        let edges = [upright, side(0)].map(|p| edge_at(&loft, p));
+        let made = chamfered_copy(&loft, &edges, d).unwrap();
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        let [low, high] = foot_setbacks(&made, foot[0], foot[1], &[0.05, 0.1, 0.5, 0.8, 0.95]);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "with the upright edge: {low} to {high} for {d}"
+        );
+        let turn = chamfered_copy(&loft, &edges[..1], d).unwrap();
+        let turn = chamfered_copy(&turn, &[nearest_edge(&turn, side(0))], d).unwrap();
+        let (together, apart) = (before - volume(&made), before - volume(&turn));
+        assert!(
+            (together - apart).abs() < 1e-3 * apart,
+            "{together} taken together, {apart} in turn"
+        );
+
+        let edges = [side(2), side(0)].map(|p| edge_at(&loft, p));
+        let made = chamfered_copy(&loft, &edges, d).unwrap();
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        // clear of the corner, where the other chamfer cuts the contact line off
+        let [low, high] = foot_setbacks(&made, foot[0], foot[1], &[0.1, 0.3, 0.5, 0.8, 0.95]);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "with the other foot edge: {low} to {high} for {d}"
+        );
+    }
+}
+
+/// #41144: all four edges of a loft's foot in one step. The foot is a square standing on a corner,
+/// so the boxes round two opposite edges meet at its middle though the edges are `12 sqrt 2` apart:
+/// no band of one comes near the other's, and each edge keeps its setback `d` all along, as in
+/// [`a_loft_s_upright_and_foot_edges_chamfered_together_keep_their_setbacks`]. The corners are
+/// square, so a neighbour's chamfer cuts the contact line off `d` before the edge's end.
+#[test]
+fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
+    all_fixes();
+    let foot = [[12.0, 0.0], [0.0, 12.0], [-12.0, 0.0], [0.0, -12.0]];
+    let (loft, _) = loft_to_circle(&foot, [4.0, 1.0, 15.0], 5.0);
+    let edges: Vec<usize> = (0..4)
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (foot[i], foot[(i + 1) % 4]);
+            edge_at(&loft, [(x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0])
+        })
+        .collect();
+    // the wall's twist, as there: arcs a quarter of the circle, sides 12 sqrt 2, 15 up
+    let d = 0.4;
+    let twist = 5.0 * (PI / 2.0) / (12.0 * 2f64.sqrt()) / 15.0;
+    let made = chamfered_copy(&loft, &edges, d).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    for i in 0..4 {
+        // 0.05 of an edge 12 sqrt 2 long is 0.85, past `d`
+        let stations = [0.05, 0.2, 0.5, 0.8, 0.95];
+        let [low, high] = foot_setbacks(&made, foot[i], foot[(i + 1) % 4], &stations);
+        assert!(
+            (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
+            "edge {i}: {low} to {high} for {d}"
+        );
+    }
+}
+
+/// #41144: a curved blade that leans, on a round bar: the foot of a side and the foot of an end,
+/// chamfered in one step, add what they add one by one, and the piece round the upright edge
+/// between them. Round a square corner that piece is `d^3 / 3`; here the walls lean. With one
+/// offset for the side's foot the two added 19% less than one by one.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
+    use solidcore_ops::sweep::loft;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    // four corners [x, z] of a section at a distance y along the bar
+    let section = |y: f64, corners: [[f64; 2]; 4]| -> Vec<Curve> {
+        let at = |i: usize| [corners[i % 4][0], y, corners[i % 4][1]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect()
+    };
+    let blade = loft(
+        &[
+            section(10.0, [[2.7, -3.0], [-0.1, -3.0], [-2.6, 24.0], [0.2, 24.0]]),
+            section(14.0, [[2.5, -3.0], [-0.3, -3.0], [9.4, 18.0], [12.2, 18.0]]),
+            section(18.0, [[1.9, -3.0], [-0.9, -3.0], [-1.5, 18.0], [1.3, 18.0]]),
+        ],
+        2,
+        true,
+    )
+    .unwrap();
+    // the bar's axis runs along y, its top at z = 0
+    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -25.0, 1.0],
+    ])
+    .unwrap();
+    let part = boolean(bar, blade, BooleanOp::Union).unwrap().unwrap();
+    // the feet by their middles: of the end at y = 10, and of the two sides
+    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    let feet: Vec<(usize, f64)> = part
+        .edge_samples(&part.own_order(), &[0.0, 0.3, 0.5, 1.0])
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.len() == 4
+                && s.iter()
+                    .all(|p| on_bar(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
+        })
+        .map(|(e, s)| (e, s[2][1]))
+        .collect();
+    assert_eq!(feet.len(), 4, "{feet:?}");
+    let end = feet.iter().find(|f| f.1 < 10.01).unwrap().0;
+    let sides = feet.iter().filter(|f| f.1 > 10.01 && f.1 < 17.99);
+    let before = volume(&part);
+    for d in [0.0375, 0.3] {
+        let added = |edges: &[usize]| {
+            let made = chamfered_copy(&part, edges, d).unwrap();
+            assert!(made.check(CheckLevel::All).unwrap().is_valid());
+            volume(&made) - before
+        };
+        for &(side, _) in sides.clone() {
+            let corner = added(&[side, end]) - added(&[side]) - added(&[end]);
+            let square = d.powi(3) / 3.0;
+            assert!(
+                corner > 0.5 * square && corner < 2.0 * square,
+                "side {side}, {d}: {corner} round the corner, {square} round a square one"
+            );
+        }
     }
 }
 
