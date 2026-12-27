@@ -1051,6 +1051,9 @@ pub struct Dialog {
     /// indices in its corner styles (its result's warning place, decision 93): listed until the
     /// preview names its own, kept in step as styles are replaced or removed.
     pub(crate) corner_unused: Vec<usize>,
+    /// The ends of the fillet or chamfer that have a choice of how it ends there, as its last
+    /// settled preview found them for the picks held with them (decision 206).
+    pub(crate) blend_ends: (Vec<Sel>, Vec<solidcraft_engine::kernel::OfferedEnd>),
     /// The note (a message id) a click that the waiting pick field does not take leaves under
     /// the form: what that field is for (#10428).
     pub(crate) pick_refused: Option<&'static str>,
@@ -1613,6 +1616,7 @@ impl Dialog {
             awaiting_pick: false,
             corner_repick: None,
             corner_unused: Vec::new(),
+            blend_ends: (Vec::new(), Vec::new()),
             pick_refused: None,
             confirm: false,
             collapsed: false,
@@ -16326,6 +16330,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             {
                 d.extra.insert(dense::CURVED_END.into(), json!(word));
             }
+            // And how it ends at the ends of its edges (decision 206), always as a word: the command
+            // keeps what the feature has where none is sent.
+            if let Some((ends, _)) = solidcraft_engine::doc::blend_ends_of(&f.kind) {
+                d.extra.insert(dense::BLEND_ENDS.into(), json!(ends.word()));
+            }
             // And how the chamfer's own chamfers meet over a flat narrower than two of them (decision 168).
             if let FeatureKind::Chamfer { one_plane, .. } = &f.kind {
                 d.extra.insert(dense::ONE_PLANE.into(), json!(one_plane));
@@ -16486,6 +16495,27 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     v
                 });
                 d.extra.insert("corner_styles".into(), Value::Array(saved.collect()));
+            }
+            // The ends the user gave a choice of their own (decision 206), kept in the same way. What
+            // the last build recorded of the others isn't the user's, and stays with the feature.
+            if let Some((_, at)) = solidcraft_engine::doc::blend_ends_of(&f.kind) {
+                let frames = stored_frames(s);
+                let saved: Vec<Value> = at
+                    .iter()
+                    .filter(|e| e.picked)
+                    .map(|e| {
+                        let owner = corner_owner(s, &frames, &d.picked_edges, e.vertex.0);
+                        let shown = owner.as_deref().map_or(e.vertex.0, |b| stored_on(&frames, b, e.vertex.0));
+                        let mut v = json!({"vertex": pt3(shown), "end": e.end.word()});
+                        if let (Some(b), Some(o)) = (owner, v.as_object_mut()) {
+                            o.insert("body".into(), Value::String(b));
+                        }
+                        v
+                    })
+                    .collect();
+                if !saved.is_empty() {
+                    d.extra.insert(dense::BLEND_END_STYLES.into(), Value::Array(saved));
+                }
             }
             // Variable and Spline: the start was at an end of the first edge (with faces alone, the
             // first edge the first face rounds), at its last point with the ends swapped. The saved

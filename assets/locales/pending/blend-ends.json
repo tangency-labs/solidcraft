@@ -1,0 +1,90 @@
+{
+  "en": {
+    "ui.blend_ends": "Ends",
+    "ui.blend_end_automatic": "Automatic",
+    "ui.blend_end_stop": "Stop at Edge's End",
+    "ui.blend_end_run_on": "Run On",
+    "ui.blend_end_at": "End at {place}",
+    "ui.blend_end_same": "Same as Ends",
+    "ui.blend_end_unused": "No end with a choice at {place}: its own setting is not used.",
+    "ui.blend_ends_tip": "Where the part goes on past the end of a picked edge.\nAutomatic: stops there or runs on, by what is beside the edge, as in designs made before this option.\nStop at Edge's End: ends where the picked edge ends.\nRun On: goes straight on along the edge until the stock ends. This takes a straight edge between two flat faces with nothing standing in the way.",
+    "ui.blend_end_at_tip": "How this end alone ends. Same as Ends: as the row above says."
+  },
+  "de": {
+    "ui.blend_ends": "Enden",
+    "ui.blend_end_automatic": "Automatisch",
+    "ui.blend_end_stop": "Am Kantenende aufhören",
+    "ui.blend_end_run_on": "Weiterlaufen",
+    "ui.blend_end_at": "Ende bei {place}",
+    "ui.blend_end_same": "Wie bei Enden",
+    "ui.blend_end_unused": "Bei {place} gibt es kein Ende mit Auswahl: Die eigene Einstellung wird nicht verwendet.",
+    "ui.blend_ends_tip": "Wenn das Teil über das Ende einer gewählten Kante hinausgeht.\nAutomatisch: hört dort auf oder läuft weiter, je nachdem, was neben der Kante liegt, wie in Konstruktionen vor dieser Option.\nAm Kantenende aufhören: endet, wo die gewählte Kante endet.\nWeiterlaufen: geht gerade an der Kante entlang weiter, bis das Material endet. Dafür muss die Kante gerade sein, zwischen zwei ebenen Flächen liegen, und nichts darf im Weg stehen.",
+    "ui.blend_end_at_tip": "Wie nur dieses Ende endet. Wie bei Enden: wie in der Zeile darüber."
+  },
+  "ar": {
+    "ui.blend_ends": "النهايات",
+    "ui.blend_end_automatic": "تلقائي",
+    "ui.blend_end_stop": "التوقف عند نهاية الحافة",
+    "ui.blend_end_run_on": "المتابعة",
+    "ui.blend_end_at": "النهاية عند {place}",
+    "ui.blend_end_same": "مثل النهايات",
+    "ui.blend_end_unused": "لا توجد نهاية لها خيار عند {place}: لا يُستخدم إعدادها الخاص.",
+    "ui.blend_ends_tip": "عندما تمتد القطعة إلى ما بعد نهاية حافة محددة.\nتلقائي: يتوقف هناك أو يتابع بحسب ما يجاور الحافة، كما في التصاميم المنشأة قبل هذا الخيار.\nالتوقف عند نهاية الحافة: ينتهي حيث تنتهي الحافة المحددة.\nالمتابعة: يستمر مستقيمًا على امتداد الحافة حتى تنتهي المادة. يتطلب ذلك حافة مستقيمة بين وجهين مستويين دون عائق.",
+    "ui.blend_end_at_tip": "كيفية انتهاء هذه النهاية وحدها. مثل النهايات: كما في الصف أعلاه."
+  },
+  "he": {
+    "ui.blend_ends": "קצוות",
+    "ui.blend_end_automatic": "אוטומטי",
+    "ui.blend_end_stop": "עצירה בקצה המקצוע",
+    "ui.blend_end_run_on": "המשך ישר",
+    "ui.blend_end_at": "קצה ב-{place}",
+    "ui.blend_end_same": "כמו בקצוות",
+    "ui.blend_end_unused": "אין ב-{place} קצה שיש לו בחירה: ההגדרה שלו אינה בשימוש.",
+    "ui.blend_ends_tip": "כשהחלק ממשיך מעבר לקצה של מקצוע שנבחר.\nאוטומטי: נעצר שם או ממשיך, לפי מה שלצד המקצוע, כמו בעיצובים שנוצרו לפני אפשרות זו.\nעצירה בקצה המקצוע: מסתיים היכן שהמקצוע שנבחר מסתיים.\nהמשך ישר: ממשיך ישר לאורך המקצוע עד שהחומר נגמר. נדרש מקצוע ישר בין שתי פאות שטוחות, בלי דבר שעומד בדרך.",
+    "ui.blend_end_at_tip": "איך קצה זה לבדו מסתיים. כמו בקצוות: לפי השורה שלמעלה."
+  },
+  "ja": {
+    "ui.blend_ends": "端部",
+    "ui.blend_end_automatic": "自動",
+    "ui.blend_end_stop": "エッジの端で止める",
+    "ui.blend_end_run_on": "延長する",
+    "ui.blend_end_at": "{place} の端",
+    "ui.blend_end_same": "「端部」と同じ",
+    "ui.blend_end_unused": "{place} に選択できる端がないため、個別の設定は使われません。",
+    "ui.blend_ends_tip": "選択したエッジの端より先に部品が続いている場合です。\n自動：エッジの隣の形状に応じて、そこで止まるか先へ続きます（このオプション以前のデザインと同じ）。\nエッジの端で止める：選択したエッジの端で終わります。\n延長する：材料が終わるまでエッジに沿ってまっすぐ続きます。2つの平面の間の直線エッジで、途中に障害物がない場合に使えます。",
+    "ui.blend_end_at_tip": "この端だけの終わり方です。「端部」と同じ：上の行に従います。"
+  },
+  "ko": {
+    "ui.blend_ends": "끝",
+    "ui.blend_end_automatic": "자동",
+    "ui.blend_end_stop": "모서리 끝에서 멈춤",
+    "ui.blend_end_run_on": "계속 이어가기",
+    "ui.blend_end_at": "{place}의 끝",
+    "ui.blend_end_same": "끝과 같음",
+    "ui.blend_end_unused": "{place}에 선택할 수 있는 끝이 없어 개별 설정이 사용되지 않습니다.",
+    "ui.blend_ends_tip": "부품이 선택한 모서리의 끝을 지나 계속되는 경우입니다.\n자동: 모서리 옆의 형상에 따라 그곳에서 멈추거나 이어집니다. 이 옵션 이전의 디자인과 같습니다.\n모서리 끝에서 멈춤: 선택한 모서리가 끝나는 곳에서 끝납니다.\n계속 이어가기: 재료가 끝날 때까지 모서리를 따라 곧게 이어집니다. 두 평면 사이의 직선 모서리이고 가로막는 것이 없어야 합니다.",
+    "ui.blend_end_at_tip": "이 끝만의 처리 방식입니다. 끝과 같음: 위 행을 따릅니다."
+  },
+  "vi": {
+    "ui.blend_ends": "Các đầu",
+    "ui.blend_end_automatic": "Tự động",
+    "ui.blend_end_stop": "Dừng ở cuối cạnh",
+    "ui.blend_end_run_on": "Chạy tiếp",
+    "ui.blend_end_at": "Đầu tại {place}",
+    "ui.blend_end_same": "Như Các đầu",
+    "ui.blend_end_unused": "Không có đầu nào có lựa chọn tại {place}: thiết lập riêng của nó không được dùng.",
+    "ui.blend_ends_tip": "Khi chi tiết còn kéo dài qua cuối cạnh đã chọn.\nTự động: dừng ở đó hoặc chạy tiếp, tùy phần nằm cạnh cạnh đó, như trong các thiết kế trước tùy chọn này.\nDừng ở cuối cạnh: kết thúc tại nơi cạnh đã chọn kết thúc.\nChạy tiếp: đi thẳng dọc theo cạnh cho đến khi hết vật liệu. Cần một cạnh thẳng giữa hai mặt phẳng và không có gì cản đường.",
+    "ui.blend_end_at_tip": "Cách kết thúc của riêng đầu này. Như Các đầu: theo hàng phía trên."
+  },
+  "zh": {
+    "ui.blend_ends": "端部",
+    "ui.blend_end_automatic": "自动",
+    "ui.blend_end_stop": "止于边的端点",
+    "ui.blend_end_run_on": "继续延伸",
+    "ui.blend_end_at": "{place} 处的端部",
+    "ui.blend_end_same": "与“端部”相同",
+    "ui.blend_end_unused": "{place} 处没有可选择的端部：其单独设置未被使用。",
+    "ui.blend_ends_tip": "当零件在所选边的端点之外继续延伸时。\n自动：根据边旁的形状在此停止或继续，与此选项之前的设计相同。\n止于边的端点：在所选边结束处结束。\n继续延伸：沿边笔直延伸，直到材料结束。需要两个平面之间的直边，且途中没有阻挡。",
+    "ui.blend_end_at_tip": "仅此端部的结束方式。与“端部”相同：按上一行的设置。"
+  }
+}

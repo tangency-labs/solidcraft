@@ -456,6 +456,7 @@ impl MovePreview {
             refused: None,
             warning: None,
             unused_corner_picks: None,
+            blend_ends: None,
             hole_past_body: None,
             bounds,
             layer,

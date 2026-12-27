@@ -181,6 +181,10 @@ pub struct Built {
     /// Fillet window lists them for a repair. `None` where the preview built no feature of its
     /// own (an edit not changed yet shows the design as it is).
     pub unused_corner_picks: Option<Vec<usize>>,
+    /// The ends of the previewed fillet or chamfer that have a choice of how it ends there (decision
+    /// 206), where the view shows them: the window offers the choice for these alone. `None`
+    /// where the preview built no fillet or chamfer.
+    pub blend_ends: Option<Vec<solidcraft_engine::kernel::OfferedEnd>>,
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
@@ -471,6 +475,8 @@ pub struct PreviewState {
     /// Its corner picks that styled no corner (see [`Built::unused_corner_picks`]): `None`
     /// until a preview of the feature settles, so a preview that names none is told from none yet.
     pub unused_corner_picks: Option<Vec<usize>>,
+    /// Its ends that have a choice (see [`Built::blend_ends`]).
+    pub blend_ends: Option<Vec<solidcraft_engine::kernel::OfferedEnd>>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// A preview is being computed.
@@ -762,6 +768,7 @@ impl PreviewState {
         self.plugin_view = None;
         self.warning = None;
         self.unused_corner_picks = None;
+        self.blend_ends = None;
         self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
@@ -905,6 +912,7 @@ impl PreviewState {
                 self.refused = b.refused;
                 self.warning = b.warning;
                 self.unused_corner_picks = b.unused_corner_picks;
+                self.blend_ends = b.blend_ends;
                 self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -962,6 +970,7 @@ impl PreviewState {
                 self.refused = None;
                 self.warning = None;
                 self.unused_corner_picks = None;
+                self.blend_ends = None;
                 self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
@@ -1032,6 +1041,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.unused_corner_picks = None;
+            self.blend_ends = None;
             self.hole_past_body = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -1915,6 +1925,30 @@ pub(crate) fn unused_corner_picks(p: &solidcraft_engine::Preview, cmds: &[(Strin
         .find_map(|id| p.model.result(id).map(|r| r.location.as_ref().map(|l| l.unused_corner_picks.clone()).unwrap_or_default()))
 }
 
+/// The ends of a previewed fillet or chamfer that have a choice of how it ends there (decision 206),
+/// where the view shows them. Read here, on the preview's thread, so that opening the window doesn't
+/// wait for it. `None` when the preview built neither.
+pub(crate) fn blend_ends(
+    s: &Session,
+    p: &solidcraft_engine::Preview,
+    cmds: &[(String, Value)],
+) -> Option<Vec<solidcraft_engine::kernel::OfferedEnd>> {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+    let edited = cmds.first().filter(|(c, _)| c == "timeline.redefine").and_then(|(_, params)| params.get("feature")?.as_u64());
+    let id = p
+        .replies
+        .iter()
+        .filter_map(|r| r.get("feature").and_then(Value::as_u64))
+        .chain(edited)
+        .find(|id| p.doc.feature(*id).is_some_and(|f| solidcraft_engine::doc::blend_ends_of(&f.kind).is_some()))?;
+    let size = solidcraft_engine::cmd::blend_size(s, &p.doc, id)?;
+    let ends = p.model.offered_blend_ends(&p.doc, id, size)?;
+    let Some(frame) = feature_frame(&s.placed_document(), &p.doc, id) else { return Some(ends) };
+    let shown =
+        ends.into_iter().map(|e| solidcraft_engine::kernel::OfferedEnd { at: apply_point(&frame, e.at), along: apply_vector(&frame, e.along) });
+    Some(shown.collect())
+}
+
 fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> WorkerResult {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
@@ -1982,6 +2016,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     b.unused_corner_picks = unused_corner_picks(&p, cmds);
+    b.blend_ends = blend_ends(s, &p, cmds);
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
@@ -2290,6 +2325,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         refused: None,
         warning: None,
         unused_corner_picks: None,
+        blend_ends: None,
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2415,6 +2451,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         refused: None,
         warning: None,
         unused_corner_picks: None,
+        blend_ends: None,
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2954,6 +2991,7 @@ fn build_scene(
         refused: None,
         warning: None,
         unused_corner_picks: None,
+        blend_ends: None,
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3737,6 +3775,7 @@ mod tests {
             refused: None,
             warning: None,
             unused_corner_picks: None,
+            blend_ends: None,
             hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,

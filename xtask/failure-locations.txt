@@ -5,6 +5,7 @@ crates/doc/src/sheet_surface_convert.rs:at helper Convert to Sheet's point words
 crates/kernel/src/text.rs:point_text helper-crate formats a point for a message; each caller makes its error with `.at(..)`
 crates/engine/src/cmd/frame_cope.rs:export a cope template's printed datum labels (origin, axis, seam direction), not a failure
 crates/engine/src/selection_context.rs:point3 the selection's description for an agent: a picked point, not a failure
+crates/ui-egui/src/dialogs_dense.rs:blend_end_rows the Ends rows' labels say which end each is for, not a failure
 crates/ui-egui/src/dialogs_dense.rs:corner_refusal_words the Fillet window's words for a refused corner style; its place is the error's data (FailureLocation::corner), marked in the view
 crates/kernel-api/src/modelling.rs:fmt ThickWall's words; its `at` is the warning's data, marked where Shell says it (`warned_at` in crates/doc/src/eval.rs)
 crates/kernel/src/lib.rs:fold_words KernelError::WallFolds's words; its `at` is the error's data (KernelError::location)

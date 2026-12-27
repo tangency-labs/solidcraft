@@ -455,6 +455,8 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
         "tangent_chain" | "overflow" | CURVED_END => extra.get("type").and_then(Value::as_str) != Some("full_round"),
+        // A full round and a round in a chamfer's place take their edges from faces.
+        BLEND_ENDS | BLEND_END_STYLES => !between && extra.get("type").and_then(Value::as_str) != Some("full_round"),
         "fit" => constant,
         "corner" => constant && exact,
         // Saved distances go with every corner style the command sets back (Auto, Setback, G2),
@@ -666,6 +668,106 @@ fn chamfer_one_plane_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<S
 /// A fillet dialog's choice of how its rounds end on a curved face, in its `extra`, sent under this
 /// name to `solid.fillet` (scx PF6136, behaviour decision 182).
 pub(super) const CURVED_END: &str = "curved_end";
+/// How a fillet or chamfer ends at the ends of its edges, in `extra` and as the commands' parameter
+/// (behaviour decision 206), and the ends with a choice of their own.
+pub(super) const BLEND_ENDS: &str = "ends";
+pub(super) const BLEND_END_STYLES: &str = "end_styles";
+/// Their choices with their labels. The first is the rule from before the choice.
+const BLEND_END_CHOICES: [(&str, solidcraft_engine::doc::BlendEnd); 3] = [
+    ("ui.blend_end_automatic", solidcraft_engine::doc::BlendEnd::AsBefore),
+    ("ui.blend_end_stop", solidcraft_engine::doc::BlendEnd::Square),
+    ("ui.blend_end_run_on", solidcraft_engine::doc::BlendEnd::RunOn),
+];
+/// How near an end the place of its own choice is, in millimetres: both come from the same point.
+const SAME_END: f64 = 1e-3;
+
+/// How a fillet or chamfer ends where the part goes on past a picked edge's end (decision 206): one row
+/// for all such ends and, where there are several, one for each. Shown only where the settled preview
+/// found an end that has the choice, or where a choice is made already.
+fn blend_end_rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
+    use solidcraft_engine::doc::BlendEnd;
+    let picks = selection::items(&d.inputs, 0).to_vec();
+    if let Some(ends) = &app.preview.blend_ends {
+        d.blend_ends = (picks.clone(), ends.clone());
+    }
+    // While a preview runs, and where the choice made can't be built, those it found last.
+    let offered = if d.blend_ends.0 == picks { d.blend_ends.1.clone() } else { Vec::new() };
+    let all = d.extra.get(BLEND_ENDS).and_then(Value::as_str).and_then(BlendEnd::from_word).unwrap_or(BlendEnd::NEW);
+    let mut own: Vec<Value> = d.extra.get(BLEND_END_STYLES).and_then(Value::as_array).cloned().unwrap_or_default();
+    if offered.is_empty() && own.is_empty() && all == BlendEnd::AsBefore {
+        return;
+    }
+    let position = |end: BlendEnd| BLEND_END_CHOICES.iter().position(|(_, e)| *e == end).unwrap_or(0);
+    let was = position(all);
+    let mut chosen = was;
+    let labels = BLEND_END_CHOICES.map(|(label, _)| label);
+    render(host, [Field::choice("blend_ends", "ui.blend_ends", &mut chosen, &labels).with_help(tr!("ui.blend_ends_tip"))]);
+    if let Some((_, end)) = BLEND_END_CHOICES.get(chosen).filter(|_| chosen != was) {
+        d.extra.insert(BLEND_ENDS.into(), json!(end.word()));
+    }
+    let at = |v: &Value| v.get("vertex").and_then(solidcraft_engine::params::vec3);
+    let place = |p: Vec3| {
+        let [x, y, z] = [p.x, p.y, p.z].map(|x| crate::prefs::show_mm_bare(app, if x.abs() < 5e-7 { 0.0 } else { x }));
+        format!("({x}, {y}, {z})")
+    };
+    let mut changed = false;
+    let mut unmatched: Vec<usize> = (0..own.len()).collect();
+    let own_labels = ["ui.blend_end_same", labels[0], labels[1], labels[2]];
+    for (i, end) in offered.iter().enumerate() {
+        let mine = own.iter().position(|v| at(v).is_some_and(|p| p.dist(end.at) <= SAME_END));
+        unmatched.retain(|j| Some(*j) != mine);
+        if offered.len() < 2 && mine.is_none() {
+            continue;
+        }
+        let word = mine.and_then(|j| own.get(j)?.get("end")?.as_str()).and_then(BlendEnd::from_word);
+        let was = word.map_or(0, |w| position(w) + 1);
+        let mut chosen = was;
+        let label = tr!("ui.blend_end_at", place = &place(end.at)).to_string();
+        render(host, [Field::choice(&format!("blend_end_{i}"), &label, &mut chosen, &own_labels).with_help(tr!("ui.blend_end_at_tip"))]);
+        if chosen == was {
+            continue;
+        }
+        changed = true;
+        let made = chosen.checked_sub(1).and_then(|c| BLEND_END_CHOICES.get(c)).map(|(_, e)| e.word());
+        match (mine, made) {
+            (Some(j), Some(word)) => {
+                if let Some(v) = own.get_mut(j).and_then(Value::as_object_mut) {
+                    v.insert("end".into(), json!(word));
+                }
+            }
+            (None, Some(word)) => own.push(json!({"vertex": [end.at.x, end.at.y, end.at.z], "end": word})),
+            (Some(j), None) => {
+                own.remove(j);
+                unmatched.iter_mut().filter(|k| **k > j).for_each(|k| *k -= 1);
+            }
+            (None, None) => {}
+        }
+        // One change a frame: the places of the others are read again in the next.
+        break;
+    }
+    // A choice for an end that isn't there now (or has none): kept until the user takes it away.
+    if !changed && d.blend_ends.0 == picks {
+        for j in unmatched {
+            let Some(p) = own.get(j).and_then(at) else { continue };
+            let text = tr!("ui.blend_end_unused", place = &place(p)).to_string();
+            let (line, target) = (format!("blend_end_unused_{j}"), format!("dialog:blend_end_remove_{j}"));
+            let mut remove = false;
+            render(
+                host,
+                [Field::warning(&line, &text), Field::action(&target[7..], tr!("ui.fillet_unused_corner_remove"), true, &mut remove).target(&target)],
+            );
+            if remove {
+                own.remove(j);
+                changed = true;
+                break;
+            }
+        }
+    }
+    if changed {
+        // Sent also when empty: the command keeps the feature's own where nothing is sent.
+        d.extra.insert(BLEND_END_STYLES.into(), Value::Array(own));
+    }
+}
 
 /// The choices of a fillet's Round's End row: each label and the word it sends.
 const CURVED_ENDS: [(&str, &str); 2] = [("ui.fillet_curved_end_tangent", "tangent"), ("ui.fillet_curved_end_follow", "follow")];
@@ -1752,6 +1854,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
             d.set_sheet_corners(&app.session, sheet_corners);
+            if !full_round && !between {
+                blend_end_rows(app, host, d);
+            }
         }
         Kind::PatternRect { .. } => {
             enter |= pattern_direction_group(app, d, host, 0);
@@ -5164,6 +5269,60 @@ mod tests {
             h.frames(2);
             h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
         }
+    }
+
+    /// Decision 206: a chamfer's Ends row is there only where the preview found an end that has a choice,
+    /// its words go to the command, one end can have its own, and editing sends the saved ones back.
+    #[test]
+    fn a_fillets_ends_row_shows_where_an_end_has_a_choice() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        // sides at x 0 and 20 that turn in by about 5 degrees past y 5 and y 15
+        let m = 0.4375;
+        let outline = [[m, 0.0], [20.0 - m, 0.0], [20.0, 5.0], [20.0, 15.0], [20.0 - m, 20.0], [m, 20.0], [0.0, 15.0], [0.0, 5.0], [m, 0.0]];
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": outline})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"})).unwrap();
+        let sent = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let p = commands.first().unwrap().1.clone();
+            let p = p.get("params").unwrap_or(&p).clone();
+            (p.get("ends").cloned(), p.get("end_styles").cloned())
+        };
+        let row = |h: &mut Harness| h.step(&json!({"click":{"handle":"dialog:ui.blend_ends"}})).is_ok();
+        // an upright edge ends with the part at both ends: no choice, no row
+        h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(0.0, 5.0, 10.0)).unwrap()];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(8);
+        assert_eq!(h.app.preview.blend_ends.as_ref().map(Vec::len), Some(0), "{:?}", h.app.preview.error);
+        assert!(!row(&mut h), "no end has a choice");
+        assert_eq!(sent(&h), (None, None));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+
+        h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(0.0, 10.0, 20.0)).unwrap()];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        if let Some(Dialog { kind: Kind::Fillet { chain, .. }, .. }) = h.app.dialog.as_mut() {
+            *chain = false;
+        }
+        h.frames(8);
+        assert_eq!(h.app.preview.blend_ends.as_ref().map(Vec::len), Some(2), "{:?}", h.app.preview.error);
+        choose(&mut h, "ui.blend_ends", "ui.blend_end_run_on");
+        assert_eq!(sent(&h), (Some(json!("run_on")), None));
+        choose(&mut h, "ui.blend_ends", "ui.blend_end_stop");
+        assert_eq!(sent(&h), (Some(json!("square")), None));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+
+        let one = json!([{"vertex": [0.0, 15.0, 20.0], "end": "run_on"}]);
+        h.app
+            .run("solid.chamfer", json!({"edges": [[0, 10, 20]], "distance": "2", "tangent_chain": false, "ends": "square", "end_styles": one}))
+            .unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(saved);
+        h.frames(4);
+        assert_eq!(sent(&h), (Some(json!("square")), Some(one)));
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until
