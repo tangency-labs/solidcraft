@@ -63,7 +63,8 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
 /// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
-/// it has every piece of `body`.
+/// it has every piece of `body`. Solids of `body` that touch stay the solids they are where `moved`
+/// has them right.
 ///
 /// # Errors
 /// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
@@ -94,11 +95,15 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     if !lost && met.iter().all(BTreeSet::is_empty) {
         return Ok(None);
     }
+    // What only a boolean of touching solids taken a few at a time could tell (#39345).
+    let mut told = None;
     if let Some(along) = along {
+        let apart = solidcore_ops::boolean::kept_so_far();
         // (a body that lost a piece says nothing of the move, however small the piece)
         match trimmed(op, body, &flat, along, (!lost).then_some(moved))? {
             Swept::Right => return Ok(None),
-            Swept::Trimmed(body) => return Ok(Some(*body)),
+            Swept::Trimmed(made) if lost || solidcore_ops::boolean::kept_so_far() == apart => return Ok(Some(*made)),
+            Swept::Trimmed(made) => told = Some(*made),
             Swept::Untold => {}
         }
     }
@@ -120,6 +125,16 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         let near: BTreeSet<usize> = swept.iter().zip(&met).filter(|(other, _)| beside(other)).flat_map(|(_, met)| met).copied().collect();
         through = ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, swept_by_it.as_ref(), moved)?;
     }
+    if let Some(made) = told {
+        // It has the solids that touched before the move joined into one. Where the kernel's own
+        // body holds as much and no face ran through another, that one stays, with their faces.
+        let volume = |b: &Body| unless_stopped(b.measured_volume());
+        let as_much = match (volume(body)?, volume(&made)?, volume(moved)?) {
+            (Some(before), Some(made), Some(moved)) => (made - moved).abs() <= SWEPT_SHARE * (made - before).abs() + BODY_SHARE * before,
+            _ => false,
+        };
+        return Ok((through || !as_much).then_some(made));
+    }
     if through {
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
     }
@@ -140,6 +155,41 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
         Swept::Trimmed(body) => Some(*body),
         Swept::Right | Swept::Untold => None,
     })
+}
+
+/// Refuses `made`, `body` with its one picked face moved, where a second face lies on the picked one
+/// at the picked point (#39345): two solids that touch, in one body. The point does not tell which
+/// of the two is meant. `along` is how far each would move along its outward normal, the picked one
+/// first. What the one changes is never what the other does, so the two come to the same body only
+/// where neither changes it: each goes into the solid beside it. A click in the window lands where a
+/// face can be seen, and only one lies there.
+///
+/// # Errors
+/// The two give different bodies, or the other's is not known, or a stop.
+pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], along: [f64; 2], made: &Body) -> Result<()> {
+    let (&[face], &[at]) = (faces, at) else { return Ok(()) };
+    if body.material_region_count() < 2 {
+        return Ok(());
+    }
+    let Some(plane) = body.planar_face(face) else { return Ok(()) };
+    let (facing, tol) = (plane.flipped(false), body.tolerance());
+    let there = unless_stopped(body.faces_within(at, tol))?.unwrap_or_default();
+    let mut others = there.into_iter().filter(|&(g, _)| g != face).filter_map(|(g, _)| Some((g, body.planar_face(g)?)));
+    let Some(other) = others.find(|(_, p)| facing.matches_oriented_face(p.origin, p.normal(), SAME_WAY, tol)) else { return Ok(()) };
+    let unchanged = |to: &Body| -> Result<bool> {
+        let (Some(before), Some(after)) = (unless_stopped(body.measured_volume())?, unless_stopped(to.measured_volume())?) else {
+            return Ok(false);
+        };
+        let swept = unless_stopped(body.face_area(face))?.flatten().unwrap_or(0.0) * along[0].abs();
+        Ok((after - before).abs() <= SWEPT_SHARE * swept + BODY_SHARE * before)
+    };
+    if unchanged(made)?
+        && let Some(Swept::Trimmed(others)) = unless_stopped(trimmed(op, body, &[other], along[1], None))?
+        && unchanged(&others)?
+    {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!("{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it")))
 }
 
 /// What [`trimmed`] finds.
