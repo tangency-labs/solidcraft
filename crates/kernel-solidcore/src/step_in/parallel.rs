@@ -74,21 +74,22 @@ pub(super) enum Note {
     Repaired(String),
     /// A face left out, with the reason.
     LeftOut(String),
+    /// A face the sewing left out of a body it made of the others, a solid too (#41762).
+    NotSewn(String),
 }
 
 /// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
-/// open without saying why: the import's warning is cut short in the timeline.
+/// open without saying why: the import's warning is cut short in the timeline. A solid says so
+/// only of the faces the sewing closed it without.
 fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
     // Sewing can close a shell whose original topology was refused. Describe the final body.
-    if part.closed {
-        return None;
-    }
-    if let Some(why) = &part.refused {
+    if let Some(why) = part.refused.as_ref().filter(|_| !part.closed) {
         return Some(format!("imported as surfaces: {why}"));
     }
     let mut left = read.iter().filter_map(|n| match n {
-        Note::LeftOut(why) => Some(why),
-        Note::Repaired(_) => None,
+        Note::NotSewn(why) => Some(why),
+        Note::LeftOut(why) if !part.closed => Some(why),
+        Note::LeftOut(_) | Note::Repaired(_) => None,
     });
     let first = left.next()?;
     Some(match left.count() {
@@ -858,6 +859,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             && let Ok(part) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
+            notes.extend(not_sewn(&pieces, &part));
             notes.extend(carried_on(&faces, &part.face_origin));
             return Ok((part, notes));
         }
@@ -906,8 +908,18 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
         refused
     })?;
+    notes.extend(not_sewn(&pieces, &part));
     notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
+}
+
+/// A note for each of `pieces` that `part`, sewn from them, has no face of: a face that divides a
+/// solid in two finds each of its edges taken by the two faces that close the solid there, and
+/// the sewing drops it (#41762).
+fn not_sewn<'a>(pieces: &'a [(u64, Body)], part: &Part) -> impl Iterator<Item = Note> + use<'a> {
+    let sewn: std::collections::HashSet<u64> = part.face_origin.iter().copied().collect();
+    let without = if part.closed { "the solid's other faces close without it" } else { "it could not be sewn to the solid's other faces" };
+    pieces.iter().filter(move |(face, _)| !sewn.contains(face)).map(move |(face, _)| Note::NotSewn(format!("left out: face #{face}: {without}")))
 }
 
 /// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
