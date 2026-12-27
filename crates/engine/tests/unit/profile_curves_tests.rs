@@ -1118,3 +1118,36 @@ fn a_loop_that_closes_narrowly_extrudes_lofts_and_revolves() {
         assert!(got.len() == 1 && (got[0].0 - want).abs() < 1e-5 * want, "{feature}: {got:?}, wanted {want}");
     }
 }
+
+/// #42200: a loop that closes at 2.4°. Cut half-way, its two walls ran side by side and the kernel's
+/// check refused the body ("Bad Gap"). The volumes are the curve's integrals.
+#[test]
+fn a_spline_whose_loop_is_a_thin_sliver_extrudes_every_region() {
+    let mut s = crate::session();
+    closed_cubic(&mut s, "S", 0.0, [[21.391, 7.17], [0.529, -2.092], [4.968, -1.446], [35.138, 14.208]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "B", "operation": "new"}));
+    let got: Vec<f64> = measured(&mut s).iter().map(|b| b.0).collect();
+    let want = [0.700483, 1.285498, 20.194905];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{got:?}, wanted {want:?}");
+}
+
+/// #42200: a lone loop that closes at 1.5°, extruded, lofted straight up to the same loop, and revolved
+/// about Y, 20 mm from its middle. Cut half-way it was refused in all three.
+#[test]
+fn a_loop_that_closes_at_a_degree_and_a_half_extrudes_lofts_and_revolves() {
+    let points = [[19.538, -146.669], [23.395, 99.816], [16.605, 99.816], [20.462, -146.669]];
+    let at = json!([{"point": [20, 0]}]);
+    let sections = json!([{"sketch": "S", "profiles": at}, {"sketch": "T", "profiles": at}]);
+    for (feature, params, want) in [
+        ("solid.extrude", json!({"sketch": "S", "profiles": at, "distance": 10}), 1629.419496),
+        ("solid.loft", json!({"sections": sections, "operation": "new"}), 1629.419496),
+        ("solid.revolve", json!({"sketch": "S", "profiles": at, "axis": "Y"}), 20475.889271),
+    ] {
+        let mut s = crate::session();
+        closed_cubic(&mut s, "S", 0.0, points);
+        closed_cubic(&mut s, "T", 10.0, points);
+        run(&mut s, feature, params);
+        let got = measured(&mut s);
+        assert!(got.len() == 1 && (got[0].0 - want).abs() < 1e-5 * want, "{feature}: {got:?}, wanted {want}");
+    }
+}
