@@ -61,8 +61,8 @@ pub struct NarrowSide {
 /// being shorter than their tolerance.
 ///
 /// A narrow side is a face of one loop of four edges between four corners: one of `refused`, its whole
-/// curve proved within its own gap of its middle; the opposite one proved shorter than twice the
-/// tolerance the first holds; the ends of the other two farther apart than that. Each edge at a corner
+/// curve proved within its own gap of its middle; the opposite one proved shorter than the tolerance
+/// the first holds; the ends of the other two over twice that apart. Each edge at a corner
 /// needs twice the sum of its own proved gap and how far a corner moves ([`GAP_SHARE`]), and the two
 /// long ones, which become one, the larger of theirs. A side is left out where a gap is not proved,
 /// where a tolerance would pass `most` or [`MOST_TO_THE_BODY`], or where it would reach another vertex,
@@ -88,15 +88,18 @@ pub fn narrow_sides(
         let Ok(around) = <[EdgeId; 4]>::try_from(edges) else {
             continue;
         };
-        let Some(short) = around.into_iter().find(|&e| refused(e)) else {
-            continue;
-        };
-        if face2::loops(b, f, false, None)?.len() != 1 {
+        if !around.iter().any(|&e| refused(e)) || face2::loops(b, f, false, None)?.len() != 1 {
             continue;
         }
-        if let Some(side) = side_at(k, b, f, around, short, most, &vertices)? {
-            out.push(side);
+        // where the check refuses both short edges, the one farther off its faces speaks for the side
+        let mut found: Option<NarrowSide> = None;
+        for short in around.into_iter().filter(|&e| refused(e)) {
+            let side = side_at(k, b, f, around, short, most, &vertices)?;
+            if let Some(side) = side.filter(|s| found.as_ref().is_none_or(|x| s.gap > x.gap)) {
+                found = Some(side);
+            }
         }
+        out.extend(found);
     }
     Ok(out)
 }
@@ -137,7 +140,7 @@ fn side_at(
     let Some([p, q]) = two_ends(b, short)? else {
         return Ok(None);
     };
-    let holds = 2.0 * edge::tolerance(b, short)?;
+    let holds = edge::tolerance(b, short)?;
     let mut across = None;
     let mut long = Vec::new();
     for e in around.into_iter().filter(|&e| e != short) {
@@ -164,8 +167,10 @@ fn side_at(
         return Ok(None);
     };
     // (each refuses a NaN too)
-    let shaped =
-        reach < gap && 2.0 * other_reach < holds && chord(b, l)? > holds && chord(b, m)? > holds;
+    let shaped = reach < gap
+        && 2.0 * other_reach < holds
+        && chord(b, l)? > 2.0 * holds
+        && chord(b, m)? > 2.0 * holds;
     if !shaped {
         return Ok(None);
     }
@@ -252,7 +257,7 @@ fn edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
 /// Whether what the edges at each of `places` hold in the healed `b`, and the vertices at both their
 /// ends, stays clear of everything they do not bound: an edge's tube along its whole length
 /// ([`edge_tube_reaches_trimmed`]) and a vertex's ball ([`vertex_ball_reaches`]). A place is where a
-/// side's corners were and the tolerance they were given: a corner moved by less than a quarter of it,
+/// side's corners were and the tolerance they were given: a corner moved by less than half of it,
 /// and no other vertex is within two ([`narrow_sides`]). A proof that fails counts as reaching. Asked of
 /// the healed B-rep, where each of the side's ends is one vertex: before, its corners lie in each
 /// other's balls. Only what the proofs keep in `b` is written, so `b` should be a copy.

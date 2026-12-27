@@ -15351,7 +15351,7 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]], round: Opti
             let (lo, hi) = (a.min(z), a.max(z));
             let edge = *edges.entry((lo, hi)).or_insert_with(|| {
                 if let Some((_, [x, y])) = round.filter(|r| lo % n == r.0 && hi == lo + 1) {
-                    let r = (corners[lo][0] - x).hypot(corners[lo][1] - y);
+                    let r = (corners[lo][0] - x).det_hypot(corners[lo][1] - y);
                     let point = add(format!("CARTESIAN_POINT('',{})", xyz([x, y, corners[lo][2]])));
                     let axis = add(format!("DIRECTION('',{})", xyz([0.0, 0.0, 1.0])));
                     let axes = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{axis},$)"));
@@ -15377,7 +15377,7 @@ fn prism_shell(s: &mut String, next: &mut u64, corners: &[[f64; 3]], round: Opti
         let axes = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"));
         let plane = match round.filter(|r| f == r.0 + 2) {
             Some((k, [x, y])) => {
-                let r = (corners[k][0] - x).hypot(corners[k][1] - y);
+                let r = (corners[k][0] - x).det_hypot(corners[k][1] - y);
                 let point = add(format!("CARTESIAN_POINT('',{})", xyz([x, y, 0.0])));
                 let axis = add(format!("DIRECTION('',{})", xyz([0.0, 0.0, 1.0])));
                 let axes = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{axis},$)"));

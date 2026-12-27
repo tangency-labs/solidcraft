@@ -450,9 +450,10 @@ its tolerance, even where its gap between those places is larger.
 An imported side whose edge the check refuses as shorter than its tolerance, because it lies off a face
 by more than half its length, is made one edge. Each edge at its four corners is first given twice the
 sum of its own proved gap and how far a corner moves (in the kernel's tolerance, half the record's), at
-most 0.05 mm and 990 times the body's. The side is left as it was where a gap is not proved, where such
-a tolerance reaches another vertex or the whole of another edge, or where the healed body's tubes and
-balls there are not proved clear of what they do not bound (`solidcore/src/heal/narrow_sides.rs`).
+most 0.05 mm and 990 times the body's. The side is left as it was where a gap is not proved, or where
+such a tolerance reaches another vertex or the whole of another edge; all of a body's sides are, where
+the healed body's tubes and balls there are not proved clear of what they do not bound
+(`solidcore/src/heal/narrow_sides.rs`).
 In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it

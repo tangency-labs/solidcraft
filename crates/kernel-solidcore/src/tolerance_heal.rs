@@ -299,8 +299,10 @@ pub(crate) fn heal_narrow_sides(body: &Body, own: &CheckFailure) -> Result<Optio
     let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
     let Some((healed, heal)) = heal_tolerance_defects(&wide)? else { return Ok(None) };
     let gone: Vec<usize> = (0..body.face_count()).filter(|f| !heal.face_source.contains(f)).collect();
-    if gone != sides.iter().map(|s| s.face).collect::<Vec<_>>() || heal.squeezed_edges > 2 * sides.len() {
-        log::debug!(target: "repair", "narrow sides not made one edge: faces gone {gone:?}, {} edges squeezed, sides {sides:?}", heal.squeezed_edges);
+    // (a hairpin folded or a piece cut out is an edit the heal of `body` itself did not keep)
+    let more = heal.squeezed_edges > 2 * sides.len() || heal.folded_hairpins > 0 || heal.cut_pieces > 0;
+    if gone != sides.iter().map(|s| s.face).collect::<Vec<_>>() || more {
+        log::debug!(target: "repair", "narrow sides not made one edge: faces gone {gone:?}, {}, sides {sides:?}", heal.summary());
         return Ok(None);
     }
     if let Some(why) = worse_than(own, heal.check.as_ref()) {
