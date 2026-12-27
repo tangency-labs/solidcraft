@@ -129,7 +129,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{HatchedSection, View, ViewLetters};
+use view::{CutOnly, HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -271,6 +271,10 @@ pub struct Drawing {
     /// older readers draw every section and preserve the choice as a single unknown field.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub thin_section_hatches: BTreeSet<HatchedSection>,
+    /// Section views that show their cut faces alone, and where each puts them ([`CutOnly`]). Kept
+    /// outside the view records as the thin faces are: an older reader draws the whole section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -366,6 +370,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sheets",
     "views",
     "thin_section_hatches",
+    "cut_only_sections",
     "dimensions",
     "balloons",
     "images",
@@ -695,6 +700,7 @@ impl Drawing {
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
             thin_section_hatches: BTreeSet::new(),
+            cut_only_sections: BTreeMap::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -1137,6 +1143,7 @@ impl Drawing {
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
         self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
+        self.cut_only_sections.retain(|v, _| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1683,6 +1690,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     thin_section_hatches: BTreeSet<HatchedSection>,
     #[serde(default)]
+    cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
+    #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
     balloons: ById<Balloon>,
@@ -1758,6 +1767,7 @@ impl DrawingWire<'_> {
             sheets: self.sheets,
             views: self.views,
             thin_section_hatches: self.thin_section_hatches,
+            cut_only_sections: self.cut_only_sections,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),

@@ -1027,6 +1027,89 @@ pub fn point_classify_prepared(
     )
 }
 
+/// [`point_classify_prepared`] with the face's `index` ([`point_classify_by_index`]).
+///
+/// # Errors
+///
+/// Those of [`point_classify_prepared`].
+pub(crate) fn point_classify_prepared_by_index(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    index: Option<&FaceClassifyIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Prepared(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        None,
+        None,
+        index,
+    )
+}
+
+/// Which of two faces each point of `uvs` lies in, worked out beside each other
+/// ([`crate::beside::work_beside`]): 1 for inside the first, 2 for inside the second and not the
+/// first, 0 for neither, as `ClassifyParamOnFaces` asks them in turn, by the faces' `indices`
+/// where they have one. The B-rep is only read. `None` where the caller classifies the points
+/// itself: where nothing is worked out beside, or where a point fails, as one that needs a trim
+/// made does. A repair on one point can affect how a later one is classified, so the caller
+/// then takes all of them, in order.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] for a cancelled kernel.
+pub(crate) fn points_on_faces_beside(
+    k: &Kernel,
+    b: &Brep,
+    faces: [FaceId; 2],
+    uvs: &[Point2],
+    tolerance: f64,
+    indices: [Option<&FaceClassifyIndex>; 2],
+) -> Result<Option<Vec<i32>>> {
+    let ([first, second], [first_index, second_index]) = (faces, indices);
+    let classified = crate::beside::work_beside(k, uvs.len(), |wk, i| -> Result<i32> {
+        let &uv = uvs
+            .get(i)
+            .ok_or_else(|| SolidError::invalid_input(OP_CLASSIFY, "missing split point"))?;
+        wk.work_counters.add_split_face_classification();
+        for (face, side, index) in [(first, 1, first_index), (second, 2, second_index)] {
+            let mut pc = PointClassification::new(tolerance);
+            let options = PointClassifyOptions {
+                src_zone_tol_3d: tolerance,
+                do_boundary_intersections: true,
+                use_uv_classification: true,
+                ..PointClassifyOptions::default()
+            };
+            point_classify_prepared_by_index(wk, b, face, uv, &mut pc, options, index)?;
+            if pc.point_class() == PointClassType::Face {
+                return Ok(side);
+            }
+        }
+        Ok(0)
+    });
+    let Some(classified) = classified else {
+        return Ok(None);
+    };
+    if classified.iter().any(|(side, _)| side.is_err()) {
+        k.check_cancelled("classify split points")?;
+        return Ok(None);
+    }
+    let mut sides = Vec::with_capacity(uvs.len());
+    for (side, counted) in classified {
+        k.work_counters.add_counted(&counted);
+        sides.push(side?);
+    }
+    Ok(Some(sides))
+}
+
 pub(crate) fn point_classify_requested(
     k: &Kernel,
     b: &Brep,
