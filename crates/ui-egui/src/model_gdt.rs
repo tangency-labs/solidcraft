@@ -1190,6 +1190,17 @@ mod tests {
             .unwrap();
         let picture = zone::Picture::read(&h.app, id).unwrap();
         assert_eq!(picture.zone.covers.path, vec![copy]);
+        let apart = solidcraft_engine::doc::IDENTITY;
+        h.app.session.exploded.insert(copy, apart);
+        assert!(!picture.displaced(&h.app));
+        let previous = h.app.session.pending_moves.insert(copy, apart);
+        assert!(picture.displaced(&h.app));
+        h.app.session.exploded.remove(&copy);
+        h.app.session.pending_moves.remove(&copy);
+        if let Some(placement) = previous {
+            h.app.session.pending_moves.insert(copy, placement);
+        }
+        assert!(!picture.displaced(&h.app));
         let middle = Vec3::from(picture.zone.middle.point);
         assert!(middle.dist(Vec3::new(105., 240., 40.)) < 1e-8);
         for (shift, y) in picture.offsets(1.).into_iter().zip([239.95, 240.05]) {

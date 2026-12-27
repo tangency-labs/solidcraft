@@ -34,7 +34,7 @@ struct Cached {
 pub(super) struct Picture {
     pub(super) zone: ZoneDescription,
     datums: Vec<String>,
-    triangles: Vec<[Vec3; 3]>,
+    fill: Vec<[Vec3; 3]>,
     pub(super) rims: Vec<Vec<Vec3>>,
 }
 
@@ -59,23 +59,28 @@ impl Picture {
         };
         let world = |p| apply_point(&transform, p);
         let mesh = body.mesh();
-        let vertex = |i: u32| mesh.positions.get(i as usize).copied().map(world).ok_or_else(missing);
-        let mut triangles = Vec::new();
-        for (&[a, b, c], &f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-            if f as usize == index {
-                triangles.push([vertex(a)?, vertex(b)?, vertex(c)?]);
-            }
-        }
+        let face_id = u32::try_from(index).map_err(|_| missing())?;
+        let fill = mesh.face_facets(face_id, world).ok_or_else(missing)?;
         let mut rims = Vec::new();
-        for (edge, faces) in mesh.edges.iter().zip(&mesh.edge_faces) {
-            if faces.iter().any(|&f| f as usize == index) && edge.len() >= 2 {
+        for i in mesh.face_edges(face_id) {
+            let edge = mesh.edges.get(i).ok_or_else(missing)?;
+            if edge.len() >= 2 {
                 rims.push(edge.iter().copied().map(world).collect());
             }
         }
-        if triangles.is_empty() || rims.is_empty() {
+        if fill.is_empty() || rims.is_empty() {
             return Err(missing());
         }
-        Ok(Self { zone, datums: reply.datums, triangles, rims })
+        Ok(Self { zone, datums: reply.datums, fill, rims })
+    }
+
+    // Display-only moves can change without invalidating the saved zone or its cache.
+    pub(super) fn displaced(&self, app: &SolveApp) -> bool {
+        self.zone
+            .covers
+            .path
+            .iter()
+            .any(|id| app.session.exploded.get(id).is_some_and(|placement| app.session.pending_moves.get(id) == Some(placement)))
     }
 
     pub(super) fn offsets(&self, factor: f64) -> [Vec3; 2] {
@@ -115,7 +120,7 @@ impl Picture {
         for (offset, ink) in self.offsets(f64::from(factor)).into_iter().zip([t.preview_cut, t.accent]) {
             let screen = |p: Vec3| proj.to_screen(p + offset);
             let mut fill = egui::Mesh::default();
-            for triangle in &self.triangles {
+            for triangle in &self.fill {
                 let [Some(a), Some(b), Some(c)] = triangle.map(screen) else { continue };
                 let Ok(start) = u32::try_from(fill.vertices.len()) else { break };
                 let Some(last) = start.checked_add(2) else { break };
@@ -180,6 +185,9 @@ impl Preview {
         }
         let Some(c) = &self.cache else { return };
         match &c.picture {
+            Ok(picture) if picture.displaced(app) => {
+                host.show([Field::hint("model_zone_reason", tr!(app, "ui.model_zone.exploded"))]);
+            }
             Ok(picture) => {
                 host.show([Field::choice("model_zone_scale", tr!(app, "ui.model_zone.scale"), &mut self.scale, &["1×", "10×", "50×", "100×"])]);
                 picture.legend(app, host, self.factor());
@@ -197,6 +205,7 @@ impl Preview {
             && frame == Some(cache.frame)
             && cache.revision == app.session.revision
             && let Ok(picture) = &cache.picture
+            && !picture.displaced(app)
         {
             picture.paint(app, painter, proj, self.factor());
         }
