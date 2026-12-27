@@ -1405,11 +1405,13 @@ fn around_the_ellipse() -> f64 {
         / f64::from(steps)
 }
 
-/// The wall [`elliptical_wall`] from z = 0 to 20 stitched to its floor, floor first: its kept rim is
-/// the floor's four arcs, which start a quarter turn from the wall's own seam.
-fn elliptical_cup() -> Body {
+/// The wall [`elliptical_wall`] from z = 0 to 20 stitched to its floor, the floor or the wall first.
+/// Floor first, its kept rim is the floor's four arcs, which start a quarter turn from the wall's own
+/// seam.
+fn elliptical_cup(floor_first: bool) -> Body {
     let floor = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs: ellipse(10.0, 6.0, 0.0, false) }, holes: Vec::new() }).unwrap();
-    let cup = stitch(&[&floor, &elliptical_wall(0.0, false, 0.0, 20.0)], 1e-3).unwrap();
+    let wall = elliptical_wall(0.0, false, 0.0, 20.0);
+    let cup = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 1e-3).unwrap();
     assert_eq!((cup.face_count(), cup.is_surface()), (2, true));
     cup
 }
@@ -1450,7 +1452,7 @@ fn a_closed_wall_is_matched_straight_wherever_the_two_rims_start() {
     // (#36287), π·10·6 = 188.50 mm² more: 1464.85.
     let walls = around_the_ellipse() * 25.0;
     let floor = std::f64::consts::PI * 60.0;
-    let (wall, cup) = (elliptical_wall(0.0, false, 0.0, 20.0), elliptical_cup());
+    let (wall, cup) = (elliptical_wall(0.0, false, 0.0, 20.0), elliptical_cup(true));
     let (on, rim) = (Vec3::new(0.0, 6.0, 10.0), Vec3::new(0.0, 6.0, 25.0));
     for (name, body, expected) in [("the wall", &wall, walls), ("the wall on its floor", &cup, walls + floor)] {
         for degrees in [0.0f64, 37.0, 180.0, 250.0] {
@@ -1470,25 +1472,28 @@ fn a_closed_wall_is_matched_straight_wherever_the_two_rims_start() {
     }
 }
 
-/// A closed wall on a floor it shares its kept rim with, matched to rims that start elsewhere and run
-/// either way round (#36287 with #41929). Through 33 stations the kept side misses the ellipse by more
-/// than the floor is sewn within, so it is built again through more, and each of those builds pairs the
-/// two rims as the first does: the wall is straight, sewn to the floor along all four of its arcs, and
-/// the two are 51.054·25 + π·10·6 = 1464.85 mm². A match saved before the other faces were kept gives
-/// the wall alone, 1276.35 mm², as straight, through its 33 stations.
+/// A closed wall on a floor it shares its kept rim with, the two stitched in either order, matched to
+/// rims that start where the wall's does or elsewhere and run either way round (#36287 with #41929).
+/// Through 33 stations the kept side misses the ellipse by more than the floor is sewn within, so it
+/// is built again through more, and each of those builds pairs the two rims as the first does: the
+/// wall is straight, sewn to the floor along all four of its arcs, and the two are 51.054·25 + π·10·6
+/// = 1464.85 mm². A match saved before the other faces were kept gives the wall alone, 1276.35 mm²,
+/// as straight, through its 33 stations.
 #[test]
 fn a_closed_wall_built_closer_to_its_floor_is_straight_and_still_sewn() {
-    let cup = elliptical_cup();
+    let cups = [("floor, wall", elliptical_cup(true)), ("wall, floor", elliptical_cup(false))];
     let (on, rim) = (Vec3::new(0.0, 6.0, 10.0), Vec3::new(0.0, 6.0, 25.0));
     let walls = around_the_ellipse() * 25.0;
-    for (degrees, back) in [(37.0f64, false), (37.0, true), (250.0, false), (250.0, true)] {
-        let case = format!("target from {degrees} back {back}");
+    let targets = [(0.0f64, false), (0.0, true), (37.0, false), (37.0, true), (250.0, false), (250.0, true)];
+    for (i, (degrees, back)) in (0..2).flat_map(|i| targets.map(|t| (i, t))) {
+        let (stitched, cup) = &cups[i];
+        let case = format!("{stitched}, target from {degrees} back {back}");
         let target = elliptical_wall(degrees.to_radians(), back, 25.0, 40.0);
-        let matched = |keep_others: bool| match_surface_with_warning(&cup, &[on], &target, &[rim], Continuity::G1, keep_others).unwrap();
+        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, keep_others).unwrap();
         let (made, warning) = matched(true);
         assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
         assert_eq!(made.face_count(), 2, "{case}");
-        let wall = rebuilt_face(&made, &cup, on);
+        let wall = rebuilt_face(&made, cup, on);
         let r = made.record();
         assert_eq!(crate::surface_extend::shared_edges(r, wall, 1 - wall).len(), 4, "{case}: sewn along the floor's four arcs");
         let open = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize != wall) && e.uses.len() != 2).count();
