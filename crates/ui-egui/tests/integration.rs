@@ -14,6 +14,8 @@ use solidcraft_ui_egui::scenario::Harness;
 
 #[path = "assistant_render.rs"]
 mod assistant_render;
+#[path = "blend_ends_render.rs"]
+mod blend_ends_render;
 #[path = "browser_search.rs"]
 mod browser_search;
 #[path = "coincident_circles.rs"]
