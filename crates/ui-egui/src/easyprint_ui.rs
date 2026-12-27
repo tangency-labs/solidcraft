@@ -124,7 +124,11 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
             ctx.open_url(egui::OpenUrl::new_tab(url));
             let line = format!("{}{threads}", tr!("ui.easyprint_opened"));
-            over_unread(app, None, |app| if unread { app.set_localized_status_sticky(line) } else { app.set_localized_status(line, false) });
+            over_unread(
+                app,
+                None,
+                |app: &mut SolveApp| if unread { app.set_localized_status_sticky(line) } else { app.set_localized_status(line, false) },
+            );
         }
         Err(e) => over_unread(app, None, |app| app.set_status(tr!("ui.easyprint_failed", error = &e), true)),
     }
