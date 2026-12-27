@@ -43984,6 +43984,29 @@ impl Document {
 }
 
 impl ModelState {
+    /// Re-express a feature during an organisational move. An unscoped Draft or Offset Face
+    /// uses the same target lookup as evaluation, in the state before the feature. Bind that
+    /// target only while mapping its body-relative geometry; keep the saved scope unchanged.
+    pub fn reframe_feature_geometry(&self, kind: &mut FeatureKind, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        let inferred = match kind {
+            FeatureKind::Draft { body: None, faces, .. } | FeatureKind::OffsetFace { body: None, faces, .. } => {
+                body_at(self, &None, &crate::plain(faces)).ok().and_then(|i| self.bodies.get(i)).map(|b| b.name.clone())
+            }
+            _ => None,
+        };
+        if let Some(name) = &inferred
+            && let FeatureKind::Draft { body, .. } | FeatureKind::OffsetFace { body, .. } = kind
+        {
+            *body = Some(name.clone().into());
+        }
+        kind.transform_geometry_with_bodies(m, moved);
+        if inferred.is_some()
+            && let FeatureKind::Draft { body, .. } | FeatureKind::OffsetFace { body, .. } = kind
+        {
+            *body = None;
+        }
+    }
+
     /// Of the two bodies a Surface Fillet or Chamfer picks its faces on, the one whose frame they
     /// are cut, sewn and rounded in: `a`'s, or `b`'s where `a`'s is a solid (`round_seam`). `None`
     /// where it is not there.
