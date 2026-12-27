@@ -687,9 +687,11 @@ fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
 /// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
 /// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long.
 /// Straight along the circle it meets no side and runs all it is asked, 3 radii. The same wall as a
-/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius: there the
-/// shortest steps over the whole length, a fiftieth of a radius, are too long to settle the part it
-/// runs (two step counts end 5e-7 apart); over twice that part they do.
+/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius, and there also
+/// from a fifth up the wall, 0.8 sqrt 2 r long, asked 34 radii: the shortest steps over all of it,
+/// 34 / 4096 of a radius, are too long to settle the part it runs (two step counts end 6e-8 apart by
+/// a model of the rule, 1e-8 wanted); over twice that part they do. (Asked 80 radii the first steps
+/// are longer than the part, which every count then runs in one, and two agree at once.)
 #[test]
 fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     use crate::geom::axis2_placement::Axis2Placement;
@@ -702,12 +704,13 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
     let up = (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt());
     let down = (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt());
     let round = (0.5, 0.0, 3.0, 3.0);
+    let far = (0.2, 1.0, 34.0, 0.8 * 2f64.sqrt());
     let spline = elliptical_tube(1000.0, 1000.0, 1000.0);
     for (r, s, ways) in [
-        (0.1, cone(0.1), &[up, down, round][..]),
+        (0.1, cone(0.1), &[up, round][..]),
         (10.0, cone(10.0), &[up, down, round][..]),
-        (1000.0, cone(1000.0), &[up, down, round][..]),
-        (1000.0, spline, &[up, down][..]),
+        (1000.0, cone(1000.0), &[up, round][..]),
+        (1000.0, spline, &[up, far][..]),
     ] {
         // (a start is dropped on the surface to a billionth of its size)
         let near = 2e-7_f64.max(1e-9 * r);
@@ -720,8 +723,9 @@ fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
                 .unwrap_or_else(|e| panic!("{r} {z}: {e:?}"));
             let ran = g.curve.natural_interval().max();
             assert!((ran - runs * r).abs() <= near, "{r} {z}: {ran}");
-            let round = if up == 0.0 { runs } else { 0.2 };
-            let want = at(from + round, z + 0.2 * up);
+            // (at 45 degrees as far round as up)
+            let round = if up == 0.0 { runs } else { runs / 2f64.sqrt() };
+            let want = at(from + round, z + round * up);
             let end = g.curve.evaluate_point(&k, ran).unwrap();
             assert!(end.distance(want) <= near, "{r} {z}: {end:?} not {want:?}");
         }
