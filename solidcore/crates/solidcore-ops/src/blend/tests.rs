@@ -785,17 +785,18 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     assert!((volume - 7400.7237).abs() < 5e-3, "{volume}");
 }
 
-/// tangency-labs/solidcraft#41317: a turn refused keeping an edge rolls past it by itself, once,
-/// and refused both ways it keeps the first refusal and leaves nothing for a caller to try again.
+/// tangency-labs/solidcraft#41317: a turn refused keeping an edge is refused, and never built rolling
+/// past the edge it was asked to keep. Where rolling past builds, the edge stays counted as kept: a
+/// caller may ask for that. Refused both ways, nothing is left for a caller to try again.
 #[test]
-fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
+fn a_turn_refused_keeping_an_edge_leaves_rolling_past_to_the_caller() {
     let options = BlendOptions::default();
     assert_eq!(options.edge_overflow, EdgeOverflow::KeepEdges);
     // a turn that keeps an edge where it is asked to, and what it says each way
     let tried = |keeping: Result<u8>, past: Result<u8>| {
         let asked = std::cell::RefCell::new(Vec::new());
         let before = edges_kept();
-        let made = or_rolled_past(options, |o| {
+        let made = tried_both_ways(options, |o| {
             asked.borrow_mut().push(o.edge_overflow);
             if o.edge_overflow.keeps_edges() {
                 EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -810,7 +811,7 @@ fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
     assert_eq!(tried(Ok(1), Ok(2)), (Ok(1), vec![keep], true));
     assert_eq!(
         tried(Err(first.clone()), Ok(2)),
-        (Ok(2), vec![keep, roll], false)
+        (Err(first.clone()), vec![keep, roll], true)
     );
     assert_eq!(
         tried(Err(first.clone()), Err(second)),
@@ -818,7 +819,7 @@ fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
     );
     assert_eq!(
         tried(Err(first.clone()), Err(Error::Cancelled)),
-        (Err(Error::Cancelled), vec![keep, roll], false)
+        (Err(Error::Cancelled), vec![keep, roll], true)
     );
     assert_eq!(
         tried(Err(Error::Cancelled), Ok(2)),
@@ -826,11 +827,59 @@ fn a_turn_refused_keeping_an_edge_rolls_past_it_by_itself() {
     );
     // a turn that kept no edge rolled past already
     let runs = std::cell::Cell::new(0);
-    let made: Result<u8> = or_rolled_past(options, |_| {
+    let made: Result<u8> = tried_both_ways(options, |_| {
         runs.set(runs.get() + 1);
         Err(first.clone())
     });
     assert_eq!((made, runs.get()), (Err(first), 1));
+}
+
+/// tangency-labs/solidcraft#41317: only a foot refused with its rims built is marked, for the tries
+/// after it and in the failure code. A round of 100 on a bar's rim is refused before there is a
+/// foot to round, and has neither mark.
+#[test]
+fn only_a_foot_refused_with_its_rims_built_is_marked() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let refused = |base: Body, post: Body, picks: (f64, f64), r: f64| {
+        let body = crate::boolean::boolean(base, post, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let picks = edges_at(&body, picks.0, picks.1);
+        let each = vec![r; picks.len()];
+        let asked = Asked {
+            order: None,
+            edges: &picks,
+            each: &each,
+            edge_turns: &[],
+            split: SplitEnds::No,
+        };
+        let turns = RIMS_TURNS.with(std::cell::Cell::get);
+        let made = rims_before_feet(&body, asked, BlendOptions::default());
+        assert!(made.is_err(), "r {r}: {made:?}");
+        // the two turns were planned and begun
+        assert_eq!(RIMS_TURNS.with(std::cell::Cell::get), turns + 1);
+        let code = crate::session::failed_so_far().0;
+        (
+            refused_at_foot(),
+            code.is_some_and(|c| c.call == FOOT_AFTER_RIMS),
+        )
+    };
+    // (first, while no other refusal has left its code)
+    let bar = refused(
+        crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
+        crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
+        (10.0, -1e-6),
+        100.0,
+    );
+    assert_eq!(bar, (false, false), "the rims");
+    let disc = refused(
+        crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
+        crate::make_cylinder([0.0, 8.333_001, 11.168], 5.094, 7.566).unwrap(),
+        (12.168, -20.0),
+        1.5,
+    );
+    assert_eq!(disc, (true, true), "the foot");
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are

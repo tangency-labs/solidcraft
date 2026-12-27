@@ -4418,8 +4418,8 @@ fn turn_end_seams(
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
 /// line in it, what it makes without such stops ([`without_knot_stops`], #37198): a stop beside a
 /// round's rail can leave a curve that later steps do not get on with. Where that is refused
-/// too, the first refusal stands. A refusal of [`rims_before_feet`] stands as it is
-/// ([`refused_by_rims`]).
+/// too, the first refusal stands. A foot refused after its rims stays refused
+/// ([`refused_at_foot`]).
 fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     let ends = |e: &Error| {
         matches!(
@@ -4427,10 +4427,10 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
-    note_refused_by_rims(false);
+    note_refused_at_foot(false);
     match noting_knot_stops(&run) {
         (Err(refused), true)
-            if !ends(&refused) && !trimming_at_end_rims() && !refused_by_rims() =>
+            if !ends(&refused) && !trimming_at_end_rims() && !refused_at_foot() =>
         {
             match without_knot_stops(&run) {
                 Err(e) if !ends(&e) => Err(refused),
@@ -4828,7 +4828,7 @@ fn blend_impl_tried(
     let mut kept_refused = false;
     let mut next = 0;
     // (what refused the blend asked, not what a size tried below comes to)
-    let _asked = RefusedByRims(refused_by_rims());
+    let _asked = RefusedAtFoot(refused_at_foot());
     while let Some(&size) = sizes_tried.get(next) {
         next += 1;
         // on a copy: a blend that builds changes the body it is given
@@ -5641,6 +5641,10 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 /// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
 /// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
 /// for step, so the same blends asked to roll past give the same answers.
+///
+/// A blend that is a turn of a larger one (a wall's foot after the rims that touch it) and was
+/// refused is not counted where it is refused rolling past as well: that was tried, so rolling the
+/// larger blend past gives no answer either.
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
@@ -5843,18 +5847,18 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a blend makes take to cover their own distance to their faces and edges (#33644): the second
 /// try gives it to every corner, the first only to those of a blend that ends past the start of
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
-/// not build the first refusal stands. A blend inside a blend is part of its try. A refusal of
-/// [`rims_before_feet`] stands as it is ([`refused_by_rims`]).
+/// not build the first refusal stands. A blend inside a blend is part of its try. A foot refused
+/// after its rims stays refused ([`refused_at_foot`]).
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside || trimming_at_end_rims() {
         return run();
     }
-    note_refused_by_rims(false);
+    note_refused_at_foot(false);
     let refused = match in_trace_try(TraceTry::First, &run) {
         (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
             return Err(e)
         }
-        (Err(e), TraceTry::LeftShort) if !refused_by_rims() => e,
+        (Err(e), TraceTry::LeftShort) if !refused_at_foot() => e,
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -8366,16 +8370,17 @@ thread_local! {
 }
 
 thread_local! {
-    /// Whether the last blend refused on this thread was refused by [`rims_before_feet`].
-    static REFUSED_BY_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last blend refused on this thread was refused at the foot of [`rims_then_feet`].
+    static REFUSED_AT_FOOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The call a failure code names ([`crate::FailureCode::call`]) where a round of rims that touch the
-/// foot of a wall, and of that foot, was refused with the rims built first and the foot after them:
-/// a caller tells the refusal by it.
-pub const RIMS_BEFORE_FEET: &str = "blend_rims_before_feet";
+/// foot of a wall, and of that foot, was refused at the foot, its rims built: a caller tells the
+/// refusal by it. A refusal of the rims, or of a step between the two, never has it.
+pub const FOOT_AFTER_RIMS: &str = "blend_foot_after_rims";
 
-/// Whether the refusal at hand is of a round [`rims_before_feet`] planned.
+/// Whether the refusal at hand is of the foot of a round [`rims_before_feet`] planned, its rims
+/// built. A refusal of the rims is none.
 ///
 /// Such a blend is not tried again without the stops on knot lines ([`or_without_knot_stops`]) or
 /// with its traces closed onto their ends ([`or_with_trace_ends_closed`]): each of those would build
@@ -8383,22 +8388,22 @@ pub const RIMS_BEFORE_FEET: &str = "blend_rims_before_feet";
 /// (tangency-labs/solidcraft#41317). Of the rims touching a foot measured there, none is built by
 /// either where the tries inside [`blend_impl_in`] refuse it. Those stay: a post on a disc's edge can
 /// build only with the foot's round split where its contact crosses the post's seam.
-fn refused_by_rims() -> bool {
-    REFUSED_BY_RIMS
+fn refused_at_foot() -> bool {
+    REFUSED_AT_FOOT
         .try_with(std::cell::Cell::get)
         .unwrap_or(false)
 }
 
-fn note_refused_by_rims(by: bool) {
-    let _ = REFUSED_BY_RIMS.try_with(|r| r.set(by));
+fn note_refused_at_foot(by: bool) {
+    let _ = REFUSED_AT_FOOT.try_with(|r| r.set(by));
 }
 
-/// What [`refused_by_rims`] says once this is dropped.
-struct RefusedByRims(bool);
+/// What [`refused_at_foot`] says once this is dropped.
+struct RefusedAtFoot(bool);
 
-impl Drop for RefusedByRims {
+impl Drop for RefusedAtFoot {
     fn drop(&mut self) {
-        note_refused_by_rims(self.0);
+        note_refused_at_foot(self.0);
     }
 }
 
@@ -8422,7 +8427,7 @@ fn rims_before_feet(
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
-    const CALL: &str = RIMS_BEFORE_FEET;
+    const CALL: &str = "blend_rims_before_feet";
     let Asked { order, edges, .. } = asked;
     // the picks' places, with the body's count of edits: the copies below must be of the body as
     // it was here, or the places would name other edges
@@ -8458,54 +8463,56 @@ fn rims_before_feet(
     let Some(first) = first else {
         return Ok(None);
     };
-    let made = rims_then_feet(body, asked, options, (&places, seen), &first);
-    note_refused_by_rims(made.is_err());
-    if made.is_err() {
-        crate::session::failed_as(CALL);
-    }
-    made.map(Some)
+    rims_then_feet(body, asked, options, (&places, seen), &first).map(Some)
 }
 
 /// What `turn` makes with `options`, a turn of [`rims_then_feet`]. Where it is refused having kept an
-/// edge ([`edges_kept`]: a turn of one edge does, as a lone round), what it makes rolling past that
-/// edge; refused both ways, the first refusal, with what the session held for it.
+/// edge ([`edges_kept`]: a turn of one edge does, as a lone round), the turn alone is tried rolling
+/// past that edge, only to learn whether that builds: the refusal stands either way, with what the
+/// session held for it, and no edge asked to be kept is rolled past here.
 ///
-/// A caller rolls a refused blend past the edges it kept, all of it built again. A turn refused
-/// both ways has had that, so it leaves the count as it was and the rims are not built twice more
-/// (tangency-labs/solidcraft#41317). `turn` leaves its body as it was where it refuses.
-fn or_rolled_past<T>(options: BlendOptions, turn: impl Fn(BlendOptions) -> Result<T>) -> Result<T> {
-    let kept = edges_kept();
+/// A caller may roll a refused blend past the edges it kept, all of it built again
+/// ([`edges_kept`]). Where the turn is refused both ways that cannot help, so the count is as if it
+/// had kept none and the rims are not built twice more (tangency-labs/solidcraft#41317). Where it
+/// builds rolling past, the count stays, and rolling past is the caller's choice.
+fn tried_both_ways<T>(
+    options: BlendOptions,
+    turn: impl Fn(BlendOptions) -> Result<T>,
+) -> Result<T> {
+    let before = edges_kept();
     let refused = match turn(options) {
         Err(e)
             if options.edge_overflow == EdgeOverflow::KeepEdges
-                && edges_kept() != kept
+                && edges_kept() != before
                 && !ends_the_work(&e) =>
         {
             e
         }
         made => return made,
     };
+    let kept = edges_kept();
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    EDGES_KEPT.with(|n| n.set(kept));
-    let past = BlendOptions {
+    let past = turn(BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
         ..options
+    });
+    let after = match past {
+        Err(e) if ends_the_work(&e) => return Err(e),
+        Err(_) => before,
+        Ok(_) => kept,
     };
-    match turn(past) {
-        Err(e) if !ends_the_work(&e) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
-        }
-        made => made,
-    }
+    EDGES_KEPT.with(|n| n.set(after));
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    Err(refused)
 }
 
 /// The two turns of [`rims_before_feet`]: the picks at `places` of `body` as it was when it had been
 /// open to change `seen` times, those `first` says before the others.
 ///
 /// # Errors
-/// As [`rims_before_feet`].
+/// As [`rims_before_feet`]; a refusal of the foot is marked ([`refused_at_foot`]) and its code names
+/// [`FOOT_AFTER_RIMS`].
 fn rims_then_feet(
     body: &Body,
     asked: Asked<'_>,
@@ -8523,6 +8530,7 @@ fn rims_then_feet(
     } = asked;
     #[cfg(test)]
     RIMS_TURNS.with(|n| n.set(n.get() + 1));
+    note_refused_at_foot(false);
     let (out, copied) = body.copy_counted()?;
     if copied != seen {
         return Err(Error::ChangedMeanwhile);
@@ -8541,7 +8549,7 @@ fn rims_then_feet(
         judge: None,
         ..options
     };
-    let rims = or_rolled_past(judged_last, |options| {
+    let rims = tried_both_ways(judged_last, |options| {
         blend_impl_in(
             &out,
             None,
@@ -8646,7 +8654,7 @@ fn rims_then_feet(
         .iter()
         .filter_map(|&(_, i)| edge_turns.get(i).copied())
         .collect();
-    let foot = or_rolled_past(options, |options| {
+    let foot = tried_both_ways(options, |options| {
         blend_impl_in(
             &out,
             None,
@@ -8660,7 +8668,12 @@ fn rims_then_feet(
             InTurn::No,
             split,
         )
-    })?;
+    });
+    if foot.as_ref().is_err_and(|e| !ends_the_work(e)) {
+        note_refused_at_foot(true);
+        crate::session::failed_as(FOOT_AFTER_RIMS);
+    }
+    let foot = foot?;
     // the marks off; the faces both turns made, by index
     let made = with_body(CALL, &out, |_, b| {
         let mut made = foot.made.clone();

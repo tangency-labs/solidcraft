@@ -33,11 +33,11 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
-/// A round of rims that touch a wall's foot, and of that foot, refused after the rims were built
-/// ([`solidcore_ops::RIMS_BEFORE_FEET`]), told by the failed call's name, never its words.
+/// A round of rims that touch a wall's foot, and of that foot, refused at the foot, its rims built
+/// ([`solidcore_ops::FOOT_AFTER_RIMS`]), told by the failed call's name, never its words.
 #[must_use]
 pub fn foot_refused_after_rims(code: &ErrorCode) -> bool {
-    code.call == solidcore_ops::RIMS_BEFORE_FEET
+    code.call == solidcore_ops::FOOT_AFTER_RIMS
 }
 
 /// A round refused because it would remove a pin or fill a hole beside its edge
@@ -134,6 +134,17 @@ mod tests {
             let code = error_code(FailureCode { call: "blend", kind: 6, operation: "blend::op", class });
             assert_eq!(code, ErrorCode { call: "blend".into(), kind: 6, operation: "blend::op".into(), class: name.into() });
             assert_eq!(serde_json::to_value(&code).unwrap()["class"], name);
+        }
+    }
+
+    /// #41317: only a foot refused with its rims built is told so. The code of the rims' own refusal,
+    /// or of a step between the two, names another call: such a fillet is still run again certified.
+    #[test]
+    fn a_rims_refusal_is_not_told_as_the_foots() {
+        let code = |call| error_code(FailureCode { call, kind: 6, operation: "blend::op", class: ErrorClass::PortFailure });
+        assert!(foot_refused_after_rims(&code(solidcore_ops::FOOT_AFTER_RIMS)));
+        for call in ["blend", "blend_rims_before_feet"] {
+            assert!(!foot_refused_after_rims(&code(call)), "{call}");
         }
     }
 

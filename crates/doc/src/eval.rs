@@ -12266,8 +12266,9 @@ fn ms_since(start: web_time::Instant) -> f64 {
 ///   the fast run's cause, the corner, is the more useful refusal;
 /// - a fillet of rims that touch a wall's foot, and of that foot, refused at the foot after the rims
 ///   were built ([`kernel::failure::foot_refused_after_rims`], told by the failed call's code): the
-///   foot's trace ends at the touch. In 651 such rounds, 164 of them refused, no certified run built
-///   one, and it can take a hundred times as long (a post on a disc's edge: 108 s of the 110 s);
+///   foot's trace ends at the touch. In 651 such rounds, 113 of them refused at the foot, no certified
+///   run built one, and it can take a hundred times as long (a post on a disc's edge: 108 s of the
+///   110 s). A refusal of the rims themselves is not told so, and is run again;
 /// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
 ///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
 ///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
