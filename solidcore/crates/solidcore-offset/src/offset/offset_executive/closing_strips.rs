@@ -69,6 +69,7 @@ use crate::query::api_queries::brep_is_manifold_solid;
 use crate::query::brep::BrepClassifier;
 use crate::query::contact::{Clear, FaceClearance, FaceInside};
 use crate::query::distance_bound::face_distance_lower_bound;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::exact_pieces::trim_unsnapped;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::create_missing_uv_trim_curves;
@@ -106,6 +107,8 @@ const ENDS: f64 = 0.1;
 /// The cosine of the angle between two opposite edges of a face, at either end, under which they do
 /// not run side by side and are no rails: an eighth of a turn.
 const SIDE_BY_SIDE: f64 = core::f64::consts::FRAC_1_SQRT_2;
+/// The sine of the angle up to which a plane counts as along a cylinder's axis.
+const ALONG_AXIS: f64 = 1e-9;
 /// How many times the body's tolerance long a part at a strip's end must be to be a piece of its
 /// own. A shorter one is no wider than the tolerance unless its rails part at once.
 const SHORTEST: f64 = 10.0;
@@ -788,6 +791,24 @@ impl Shape {
         Ok(matches!(ends, (Some(from), Some(to)) if (from - to).abs() > tol))
     }
 
+    /// Whether the strip is a crest: a cylinder between two planes along its axis, as an arc between
+    /// the straight sides of an extruded section.
+    fn is_crest(&self) -> bool {
+        let Some(AnalyticSupport::Cylinder { placement, .. }) =
+            AnalyticSupport::of(&self.own.surface)
+        else {
+            return false;
+        };
+        let axis = placement.z_axis();
+        self.beside.iter().all(|side| match side.surface.kind() {
+            SurfaceKind::Plane(p) => p
+                .evaluate_normal()
+                .unitize()
+                .is_ok_and(|n| n.dot(axis).abs() <= ALONG_AXIS),
+            _ => false,
+        })
+    }
+
     /// How nearly the strip's two rails run side by side at the end of the first, or at its start:
     /// the cosine of the angle between them there, 0 where one has no direction.
     fn side_by_side(&self, k: &Kernel, last: bool) -> Result<f64> {
@@ -1193,6 +1214,9 @@ fn count_once(k: &Kernel, found: &mut [(Shape, Vec<Extent1d>)]) -> Result<()> {
 /// - Closed along all of it, between planes and wider at one end than at the other: the neighbours'
 ///   insets then meet in a line that runs askew to the strip, and the offset, which mates them
 ///   straight across it, refused every chamfer of a block that an oblique plane had cut.
+/// - Closed along all of it, a crest ([`Shape::is_crest`]): the offset leaves a round out by its
+///   radius, and that of a crest can be far more than the wall that closes it (20 mm at 2.5). Pinned
+///   by `a_closed_shell_whose_crest_closes_builds_without_the_crest` (kernel-solidcore).
 /// - Closed along all of it, on a B-spline that keeps no definition ([`is_free`]): the foot of the
 ///   dome of #25995 from a 3.75 mm wall up. The offset leaves out by itself a plane, a band round an
 ///   axis or a ball's strip (`eliminated_strip`), as the chamfers of a block at a wall 1.71 times as
@@ -1224,6 +1248,7 @@ pub(super) fn any(
             };
             if runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)
                 || is_free(&b, f)
+                || shape.is_crest()
                 || shape.is_askew(k, &mut b, wall)?
             {
                 return Ok(true);
