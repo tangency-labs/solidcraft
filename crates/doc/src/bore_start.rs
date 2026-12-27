@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use solidcraft_geom::prelude::*;
+use cad_values::Vec3;
 use solidcraft_kernel::{FaceSurface, affine};
 
 use crate::eval::{ToolFrames, evaluation_values, hole_spots, targets_as_shown};
