@@ -1,1 +1,0 @@
-blend: an inside round wider than the ledge beside it runs past the ledge's rim again and is cut off at the front, as in 0.74.0: rolling on the rim is taken out until a round at the foot of a low step keeps its volume (#41649)
