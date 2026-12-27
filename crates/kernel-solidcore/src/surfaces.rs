@@ -2176,36 +2176,38 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    let made = imp::thicken(body, thickness, symmetric);
-    if let Ok(wall) = &made
-        && loses_a_face(body, wall)
-    {
-        return match thicken_run_by_run(body, thickness, symmetric) {
-            Ok(Some(whole)) => Ok(whole),
-            Err(e @ KernelError::Stopped(_)) => Err(e),
-            Ok(None) | Err(_) => Err(failed(
-                "thicken: the wall would come out without some of the sheet's faces, where a fold ends and the sheet runs on flat: \
-                 Unstitch the sheet, thicken its faces on their own and combine them",
-            )),
-        };
+    let in_runs = || match thicken_run_by_run(body, thickness, symmetric) {
+        Ok(Some(whole)) => Some(Ok(whole)),
+        Err(e @ KernelError::Stopped(_)) => Some(Err(e)),
+        Ok(None) | Err(_) => None,
+    };
+    let refused = match imp::thicken(body, thickness, symmetric) {
+        Ok(wall) => {
+            let lost = loses_a_face(body, &wall);
+            let missing = match with_every_face(body, wall) {
+                Ok(wall) if !lost => return Ok(wall),
+                Ok(_) => failed(
+                    "thicken: the wall would come out without some of the sheet's faces, where a fold ends and the sheet runs on flat: \
+                     Unstitch the sheet, thicken its faces on their own and combine them",
+                ),
+                Err(e @ KernelError::Stopped(_)) => return Err(e),
+                Err(missing) => missing,
+            };
+            return in_runs().unwrap_or(Err(missing));
+        }
+        Err(refused) => refused,
+    };
+    // SMLib may still build with the proofs what it refused without them (a symmetric wall
+    // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
+    // too is built face by face. Its answer isn't this refusal, so this one isn't final.
+    if crate::rigor::certified_retry_follows() {
+        crate::rigor::worded_by_rigor();
+        return Err(refused);
     }
-    made.or_else(|refused| {
-        // SMLib may still build with the proofs what it refused without them (a symmetric wall
-        // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
-        // too is built face by face. Its answer isn't this refusal, so this one isn't final.
-        if crate::rigor::certified_retry_follows() {
-            crate::rigor::worded_by_rigor();
-            return Err(refused);
-        }
-        if let Some(walls) = flat_walls(body, thickness, symmetric) {
-            return Ok(walls);
-        }
-        match thicken_run_by_run(body, thickness, symmetric) {
-            Ok(Some(whole)) => Ok(whole),
-            Err(e @ KernelError::Stopped(_)) => Err(e),
-            Ok(None) | Err(_) => Err(refused),
-        }
-    })
+    if let Some(walls) = flat_walls(body, thickness, symmetric).and_then(|walls| with_every_face(body, walls).ok()) {
+        return Ok(walls);
+    }
+    in_runs().unwrap_or(Err(refused))
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
@@ -2248,7 +2250,13 @@ fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool) -> Result<Op
         }
         tried = runs.count;
         match thicken_sheet_by_sheet(body, &runs, thickness, symmetric) {
-            Ok(whole) if !whole.is_surface() && whole.material_region_count() == 1 && !loses_a_face(body, &whole) => return Ok(Some(whole)),
+            Ok(whole) if !whole.is_surface() && whole.material_region_count() == 1 && !loses_a_face(body, &whole) => {
+                match with_every_face(body, whole) {
+                    Ok(whole) => return Ok(Some(whole)),
+                    Err(e @ KernelError::Stopped(_)) => return Err(e),
+                    Err(_) => {}
+                }
+            }
             Err(e @ KernelError::Stopped(_)) => return Err(e),
             Ok(_) | Err(_) => {}
         }
@@ -2286,6 +2294,37 @@ fn seams_at_fold_ends(r: &Brep, smooth: &[bool]) -> Vec<bool> {
         }
     }
     r.edges.iter().enumerate().map(|(e, edge)| is_smooth(e) && edge.vertices.iter().any(|v| folds.get(v) == Some(&1))).collect()
+}
+
+/// How many points of each face [`with_every_face`] asks for, taken over the sheet, and how many
+/// of a sheet of many faces (each still gives one at least).
+const ASKED_A_FACE: usize = 8;
+const ASKED_A_SHEET: usize = 2048;
+
+/// `wall`, thickened from `sheet`, or its refusal where part of the sheet is left out of it
+/// (#41938: a floor beside one with walls went missing from a valid solid). To one side the sheet
+/// is the wall's own skin, half each way it runs through the middle, so no point of it is ever
+/// outside a whole wall, however short a face or sharp a fold. Points spread over every face are
+/// asked, larger faces more of them, off its rim. A wall that can't be asked passes: nothing
+/// shows it is wrong.
+fn with_every_face(sheet: &Body, wall: Body) -> Result<Body> {
+    let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
+    // (a spacing this small is coarsened to give the most points allowed)
+    let asked = sheet.area_samples(1e-3, most).map(|made| made.points.into_iter().filter(|p| p.area > 0.0).map(|p| v3(p.point)).collect::<Vec<_>>());
+    let answers = asked.and_then(|at| Ok(wall.classify_points(&at)?.into_iter().zip(at).collect::<Vec<_>>()));
+    let missing = match answers {
+        Ok(answers) => answers.into_iter().find(|(class, _)| *class == crate::PointClass::Outside).map(|(_, at)| at),
+        Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+        Err(_) => None,
+    };
+    let Some(at) = missing else { return Ok(wall) };
+    let mm = crate::blend::trimmed_mm;
+    Err(failed(format!(
+        "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -9035,6 +9074,35 @@ mod tests {
         let sheet = stitch(&[&walled, &plain], 1e-3).unwrap();
         for t in [2.0, -2.0] {
             check_whole_wall("round past a wall", &sheet, t, true, t.abs() * (60.0 * (40.0 + 4.0 * std::f64::consts::PI) + 600.0));
+        }
+    }
+
+    /// Two square floors of side s beside each other, the second with a wall of height h up from
+    /// each of its two edges square to their seam, thickened by t half each way (#41938: the first
+    /// floor was left out, s²t too little, without a word). Half each way the mitres cancel along both
+    /// creases: V = 2(s² + sh)t. A refusal that names the missing part is as true.
+    #[test]
+    fn thicken_two_floors_half_each_way_leaves_neither_out() {
+        for s in [30.0, 50.0, 400.0] {
+            let h = 0.4 * s;
+            let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+            let faces = [
+                open_rectangle(Vec3::ZERO, y, x, s, s),
+                open_rectangle(x * s, y, x, s, s),
+                open_rectangle(x * s, x, z, s, h),
+                open_rectangle(Vec3::new(s, s, 0.0), x, z, s, h),
+            ];
+            let sheet = stitch(&faces.iter().rev().collect::<Vec<_>>(), 1e-6).unwrap();
+            assert_eq!((sheet.face_count(), sheet.shell_count()), (4, 1), "side {s}");
+            for t in [0.01 * s, 0.04 * s] {
+                match thicken(&sheet, t, true) {
+                    Ok(wall) => {
+                        let (v, want) = (measure(&wall).unwrap().volume, 2.0 * (s * s + s * h) * t);
+                        assert!(rel(v, want) < 1e-9 && wall.validity().is_empty(), "side {s}, by {t}: {v}, not {want}");
+                    }
+                    Err(e) => assert!(e.to_string().contains("missing the part of the sheet"), "side {s}, by {t}: {e}"),
+                }
+            }
         }
     }
 
