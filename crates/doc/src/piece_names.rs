@@ -15,6 +15,19 @@ pub(crate) fn piece_parts(n: &str) -> Option<(&str, Vec<&str>)> {
     Some((stem, around.map(split_top_level).unwrap_or_default()))
 }
 
+/// The name of the piece of the split face `face` that nothing around it tells apart, so that it
+/// goes by the face's own name on the body: `<face>#[<face>]`. No face lies beside itself, so no
+/// other piece is named so. A build that doesn't know this name takes the piece at the saved point.
+pub(crate) fn own_name_piece(face: &str) -> String {
+    format!("{face}#[{face}]")
+}
+
+/// The face `n` names a piece of by [`own_name_piece`]; `None` for any other name.
+pub(crate) fn own_name_piece_of(n: &str) -> Option<&str> {
+    let (stem, around) = piece_parts(n)?;
+    (around.as_slice() == [stem] && n.ends_with(']')).then_some(stem)
+}
+
 /// The numeric tie-breaker suffix (`"2"` for `F2:side:c1#2` or `"1"` for
 /// `F2:side:c1#[F4:split:right]#1`), `None` when `n` does not end with `#k` after a non-empty stem.
 pub(crate) fn tie_number_str(n: &str) -> Option<&str> {
