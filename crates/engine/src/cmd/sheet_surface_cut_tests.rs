@@ -4134,3 +4134,57 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
+
+/// #41748: two holes that overlap, both straight down through one bend, were refused at the second
+/// one: where their outlines cross next to a corner, the joined outline had an edge too short to be
+/// one, or stood open by a hair. The issue's sixteen pairs, with the volumes it gives, and two whose
+/// outline stood open by a little less than the sew joins, which the bend's outside stretches past
+/// it. All are worked out apart from the kernel: a hole takes, at each depth of the plate and the
+/// flange and at each angle round the bend, the widest strip it reaches within the thickness. (The
+/// outline on a bend is a curve through points: one hole alone is up to 0.09 mm³ off on the plate
+/// 400 mm wide, so the margin goes with the plate's width.)
+#[test]
+fn two_holes_that_overlap_through_a_bend_are_both_cut() {
+    // The plate's size, its thickness, bend radius and K, the holes (x, y, radius), what is left.
+    type Pair = ([f64; 2], [f64; 3], [[f64; 3]; 2], f64);
+    let pairs: [Pair; 18] = [
+        ([100.0, 60.0], [1.0, 5.0, 0.5], [[57.14, 3.6532, 0.6998], [58.6369, 4.0183, 1.015]], 8657.344),
+        ([100.0, 60.0], [1.5, 2.0, 0.5], [[59.47, 3.1539, 0.8944], [58.1237, 3.0738, 1.245]], 13084.501),
+        ([20.0, 20.0], [0.8, 1.0, 0.33], [[7.25, 2.4208, 1.4265], [5.5924, 2.4208, 1.3259]], 768.345),
+        ([400.0, 240.0], [3.0, 10.0, 0.44], [[175.84, 5.6908, 7.6194], [182.7026, 6.6332, 3.259]], 312918.638),
+        ([20.0, 20.0], [1.0, 1.0, 0.33], [[11.276, 1.5062, 0.6677], [12.1954, 1.5062, 0.6677]], 913.251),
+        ([20.0, 20.0], [1.0, 2.0, 0.33], [[7.444, 2.4765, 0.3429], [7.9488, 2.37, 0.3429]], 957.494),
+        ([20.0, 20.0], [0.8, 2.0, 0.33], [[8.35, 1.1132, 1.5702], [6.9917, 1.2633, 0.4751]], 694.920),
+        ([400.0, 240.0], [1.0, 5.0, 0.44], [[222.36, 8.5459, 9.4421], [235.6045, 11.3505, 9.4421]], 105829.484),
+        ([20.0, 20.0], [0.5, 2.0, 0.44], [[7.368, 1.4603, 1.3738], [5.695, 1.4603, 0.7274]], 452.879),
+        ([20.0, 20.0], [0.5, 1.0, 0.33], [[11.166, 1.42, 0.9306], [12.8379, 1.4863, 0.9306]], 482.162),
+        ([20.0, 20.0], [0.8, 0.5, 0.44], [[7.58, 0.7072, 1.6657], [5.2796, 0.7072, 0.6673]], 667.516),
+        ([20.0, 20.0], [0.5, 2.0, 0.44], [[10.008, 2.6849, 0.7395], [11.3181, 2.6849, 1.0694]], 482.756),
+        ([20.0, 20.0], [0.8, 1.0, 0.33], [[7.418, 0.5009, 0.3062], [8.0954, 0.7578, 0.5743]], 740.414),
+        ([400.0, 240.0], [5.0, 10.0, 0.33], [[224.76, 5.947, 1.5562], [221.9221, 6.6508, 1.5562]], 518747.549),
+        ([100.0, 60.0], [1.0, 10.0, 0.33], [[38.29, 9.6306, 1.0346], [40.1916, 9.2004, 1.0346]], 8441.948),
+        ([20.0, 20.0], [0.5, 1.0, 0.44], [[7.276, 1.9029, 1.5862], [10.3205, 1.9029, 1.5862]], 437.837),
+        ([100.0, 60.0], [2.0, 2.0, 0.5], [[63.598, 2.5719, 0.5606], [64.12, 2.8504, 0.5606]], 17333.160),
+        ([20.0, 20.0], [0.8, 1.0, 0.33], [[9.087, 1.1364, 0.1455], [9.2168, 1.1364, 0.1455]], 777.303),
+    ];
+    for ([wide, long], [t, radius, k], holes, want) in pairs {
+        let mut s = session();
+        rule(&mut s, "Q", t, k, radius, t / 4.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [wide, long]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[wide / 2.0, 0, t]], "height": 30}));
+        for [x, y, r] in holes {
+            run(&mut s, "solid.cylinder", json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": [0, 0, 1], "operation": "cut"}));
+        }
+        let near = |s: &Session, what: &str| {
+            let got = exact_volume(s);
+            assert!((got - want).abs() < 0.001 * wide, "{holes:?} {what}: {got} vs {want}");
+        };
+        near(&s, "cut");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, "refolded");
+    }
+}
