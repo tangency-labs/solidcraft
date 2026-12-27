@@ -1780,6 +1780,14 @@ fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
     };
     let ring_volume = PI * (outer * outer - r * r) * thick;
     let rod_volume = PI * r * r * long;
+    // every face is still a plane or a cylinder
+    let round_and_flat = |body: &Body| {
+        let (record, _) = body.to_record().unwrap();
+        record
+            .faces
+            .iter()
+            .all(|f| matches!(f.surface, Surface::Plane { .. } | Surface::Cylinder { .. }))
+    };
     let mut wrong = Vec::new();
     for d in [1e-5, 1.01e-5, 1.5e-5, 2e-5, 3.8e-5] {
         let crescent =
@@ -1798,8 +1806,7 @@ fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
                 let what = format!("{op:?}, {d} off, turned {turn}");
                 let got = match boolean(ring(), rod([d * c, d * s, -9.525], r, long), op) {
                     Ok(Some(got)) => got,
-                    // One wall: nothing is shared.
-                    Ok(None) if one_wall && matches!(op, BooleanOp::Intersect) => continue,
+                    Ok(None) if one_wall && op == BooleanOp::Intersect => continue,
                     other => {
                         wrong.push(format!("{what}: {other:?}"));
                         continue;
@@ -1808,10 +1815,13 @@ fn a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis() {
                 let report = got.check(CheckLevel::All).unwrap();
                 let v = got.volume(1e-12).unwrap();
                 let (solids, made) = (got.solid_count().unwrap(), got.counts().unwrap());
-                // One wall: the crescent is left out. Written to accept: a NaN volume fails.
-                let error = if one_wall { shared + 1e-7 } else { 1e-7 };
-                let sized = v.is_finite() && (v - want).abs() <= error;
-                if !report.is_valid() || solids != 1 || !(one_wall || made == counts) || !sized {
+                // One wall: the crescent is left out of the union and the cut, and nothing is shared.
+                let want = if one_wall { want + shared } else { want };
+                // Written to accept: a NaN volume fails.
+                let sized = v.is_finite() && (v - want).abs() <= 1e-7;
+                let one_place = one_wall && op != BooleanOp::Intersect;
+                let shaped = one_place || (!one_wall && made == counts && round_and_flat(&got));
+                if !report.is_valid() || solids != 1 || !shaped || !sized {
                     wrong.push(format!(
                         "{what}: {solids} solids of {v}, closed form {want}, {made:?} for {counts:?}: {}",
                         report.text

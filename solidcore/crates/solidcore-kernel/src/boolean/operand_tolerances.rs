@@ -468,18 +468,17 @@ fn distinct_clearances(k: &Kernel, a: &Brep, b: &Brep) -> Result<(f64, f64)> {
     Ok((first.min(second), distinct_parallel_planes(k, a, b)?))
 }
 
-/// The operands as they were before the gap between two parallel planes or two parallel
-/// cylinder walls tightened them, for a boolean that is refused at that finer tolerance
-/// ([`matched_tolerances_or_without_gap`]).
-pub struct WithoutGap {
+/// The operands as they were before the gap between two parallel planes tightened them, for a
+/// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
+pub struct WithoutPlanes {
     a: Snapshot,
     b: Snapshot,
-    /// The clearance of the corner feet, which holds whatever the gap does.
+    /// The clearance of the corner feet, which holds whatever the planes do.
     feet: f64,
 }
 
-impl WithoutGap {
-    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the gap.
+impl WithoutPlanes {
+    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the planes.
     ///
     /// # Errors
     /// As [`matched_tolerances`].
@@ -493,22 +492,16 @@ impl WithoutGap {
     }
 }
 
-/// Tightens both operands for the corner feet and the gap between two parallel planes, and with
-/// `walls` for that between two parallel cylinder walls too, whichever is the smallest.
 fn resolve_distinct_corner_feet(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-    walls: bool,
-) -> Result<Option<WithoutGap>> {
-    let (feet, mut gap) = distinct_clearances(k, a, b)?;
-    if walls {
-        gap = gap.min(distinct_parallel_cylinders(k, a, b)?);
-    }
+) -> Result<Option<WithoutPlanes>> {
+    let (feet, planes) = distinct_clearances(k, a, b)?;
     let before = (a.tolerance(), b.tolerance());
-    let need = zone_tolerance(FEATURE_MARGIN * gap);
-    let kept = if gap < feet && need > 0.0 && need < before.0.max(before.1) {
-        Some(WithoutGap {
+    let need = zone_tolerance(FEATURE_MARGIN * planes);
+    let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
+        Some(WithoutPlanes {
             a: a.snapshot()?,
             b: b.snapshot()?,
             feet,
@@ -516,7 +509,7 @@ fn resolve_distinct_corner_feet(
     } else {
         None
     };
-    tighten_for_clearance(k, a, b, feet.min(gap))?;
+    tighten_for_clearance(k, a, b, feet.min(planes))?;
     Ok(kept.filter(|_| (a.tolerance(), b.tolerance()) != before))
 }
 
@@ -688,9 +681,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b, false)?;
-    matched_after_clearance(k, a, b)
+    matched_tolerances_or_without_planes(k, a, b).map(|_| ())
 }
 
 /// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
@@ -700,28 +691,59 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
 /// curved side whose edges close only to the tolerance it came with, the finer one can leave the
 /// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
 /// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
-///
-/// Here alone the gap between two parallel cylinder walls tightens them too
-/// ([`distinct_parallel_cylinders`]). The lines such walls cross in run nearly along both, so
-/// where a wall's seam lies beside one of them the finer tolerance tells apart what the wider
-/// one took for one line, and the boolean is refused: that needs the second run.
-///
-/// `None` where no gap tightened anything.
+/// `None` where the planes tightened nothing.
 ///
 /// # Errors
 /// As [`matched_tolerances`].
-pub fn matched_tolerances_or_without_gap(
+pub fn matched_tolerances_or_without_planes(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutGap>> {
+) -> Result<Option<WithoutPlanes>> {
     tightened_to_finer(k, a, b)?;
-    let without = resolve_distinct_corner_feet(k, a, b, true)?;
+    let without = resolve_distinct_corner_feet(k, a, b)?;
     matched_after_clearance(k, a, b)?;
     Ok(without)
 }
 
-/// The rules of [`matched_tolerances`] after the feet's and the gap's.
+/// The operands of a boolean, tightened to resolve the gap between two parallel cylinder walls
+/// ([`distinct_parallel_cylinders`]) and matched as [`matched_tolerances`] does, for a first run of
+/// the boolean on them; `a` and `b` stay as they are for the run after it. `None` where no such gap
+/// asks for a finer tolerance than the other clearances do, or an operand fails its check there.
+///
+/// A first run and no rule of [`matched_tolerances`]: the lines such walls cross in run nearly
+/// along both, so where a wall's seam lies beside one of them, the finer tolerance parts what the
+/// operands' own takes for one line, and only the boolean at their own builds.
+///
+/// # Errors
+/// As [`matched_tolerances`].
+pub fn resolving_cylinder_walls(
+    k: &mut Kernel,
+    a: &Brep,
+    b: &Brep,
+) -> Result<Option<(Brep, Brep)>> {
+    let gap = distinct_parallel_cylinders(k, a, b)?;
+    if gap == f64::INFINITY {
+        return Ok(None);
+    }
+    let (mut first, mut second) = (Brep::new(), Brep::new());
+    first.restore(a.snapshot()?);
+    second.restore(b.snapshot()?);
+    tightened_to_finer(k, &mut first, &mut second)?;
+    let (feet, planes) = distinct_clearances(k, &first, &second)?;
+    if gap >= feet.min(planes) {
+        return Ok(None);
+    }
+    let before = (first.tolerance(), second.tolerance());
+    tighten_for_clearance(k, &mut first, &mut second, gap)?;
+    if (first.tolerance(), second.tolerance()) == before {
+        return Ok(None);
+    }
+    matched_after_clearance(k, &mut first, &mut second)?;
+    Ok(Some((first, second)))
+}
+
+/// The rules of [`matched_tolerances`] after the feet's and the planes'.
 fn matched_after_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
@@ -1372,6 +1394,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// tangency-labs/solidcore#3745: the walls of two cylinders of one radius on axes `d` apart
+    /// bound a crescent `d` thick, turned and far out too. Radii that differ take that off one of
+    /// the two crescents. No gap: axes within the contact tolerance, a crescent too thick to ask
+    /// for a finer zone, a wall inside the other all round, walls apart along the axis, and axes
+    /// whose lean lets the walls meet inside the first one.
+    #[test]
+    fn two_cylinder_walls_a_hair_apart_bound_a_crescent() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let turned = Point3::new(0.64, 0.48, 0.6);
+        for at in [Point3::ZERO, Point3::new(1000.0, -2000.0, 500.0)] {
+            for (x, y) in [
+                (Point3::X, Point3::Y),
+                (turned, Point3::new(-0.6, 0.8, 0.0)),
+            ] {
+                let turn = Axis2Placement::new(at, x, y);
+                let mut gap = |offset: Point3, radius: f64, lean: f64| {
+                    let mut a = create_cylinder(&mut k, Point3::ZERO, 12.7, 30.0).unwrap();
+                    let mut b = create_cylinder(&mut k, Point3::ZERO, radius, 30.0).unwrap();
+                    let leaning =
+                        Axis2Placement::new(offset, Point3::new(1.0, 0.0, lean), Point3::Y);
+                    transform(&mut k, &mut b, &leaning, None, false).unwrap();
+                    transform(&mut k, &mut a, &turn, None, false).unwrap();
+                    transform(&mut k, &mut b, &turn, None, false).unwrap();
+                    distinct_parallel_cylinders(&k, &a, &b).unwrap()
+                };
+                for (offset, radius, want) in [
+                    (Point3::new(1.5e-5, 0.0, 10.0), 12.7, 1.5e-5),
+                    (Point3::new(-1.2e-5, 1.6e-5, 0.0), 12.7, 2e-5),
+                    (Point3::new(3e-5, 0.0, 0.0), 12.7 - 1e-5, 2e-5),
+                ] {
+                    let found = gap(offset, radius, 0.0);
+                    assert!(
+                        found <= want + 1e-11 && found > want - 1e-9,
+                        "{offset:?}, radius {radius} at {at:?}: {found:e} for {want:e}"
+                    );
+                }
+                for (offset, radius, lean) in [
+                    (Point3::new(9e-6, 0.0, 0.0), 12.7, 0.0),
+                    (Point3::new(1e-3, 0.0, 0.0), 12.7, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 0.0), 12.6, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 31.0), 12.7, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 0.0), 12.7, 1e-6),
+                ] {
+                    let found = gap(offset, radius, lean);
+                    assert!(
+                        found.is_infinite(),
+                        "{offset:?}, radius {radius}, lean {lean} at {at:?}: {found:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The search for a crescent stops at a cancel among the pairs of walls too, not only among the
+    /// faces it reads first.
+    #[test]
+    fn the_search_for_a_crescent_stops_at_a_cancel_among_the_walls() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        let faces = u64::try_from(a.faces().ids().count() + b.faces().ids().count()).unwrap();
+        for polls in [1, faces + 1] {
+            k.set_cancel_token(CancelToken::after_polls(polls));
+            let found = distinct_parallel_cylinders(&k, &a, &b);
+            assert!(
+                matches!(found, Err(SolidError::Cancelled { .. })),
+                "{polls}: {found:?}"
+            );
+        }
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(distinct_parallel_cylinders(&k, &a, &b)
+            .unwrap()
+            .is_infinite());
     }
 
     #[test]

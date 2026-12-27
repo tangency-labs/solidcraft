@@ -20,8 +20,8 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance,
-    WithoutGap,
+    matched_tolerances, matched_tolerances_or_without_planes, resolving_cylinder_walls,
+    sized_tolerances, CoarserTolerance, WithoutPlanes,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -382,12 +382,23 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        let without_gap = matched_tolerances_or_without_gap(k, &mut ca, &mut cb)?;
+        // (tangency-labs/solidcore#3745) Two cylinder walls a hair apart: first at the tolerance
+        // that tells them apart. Only a sound body with every piece is taken; else all goes on
+        // below as if this had not run. Not inside a later try of another kind either.
+        if expect.solid() && !later_try() {
+            match with_walls_apart(k, &ca, &cb, op, expect) {
+                Ok(Some(body)) if balls == BallReading::USUAL => return Ok(body),
+                Ok(Some(body)) => return balls_put_back(body),
+                Err(stop) if stop.is_cancelled() => return Err(stop),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
         let mut done = matched_pair(k, ca, cb, op, expect, contract);
-        // (#37439) A gap of theirs tightened both bodies and that boolean is refused, or its body
+        // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
         // is not sound: once more without it. Only a sound body with every piece is taken. Not
         // inside a later try of another kind, or the tries would multiply.
-        if let Some(without) = without_gap {
+        if let Some(without) = without_planes {
             if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
                 match without_the_gap(k, without, op, expect) {
                     Ok(Some(body)) => done = Ok(body),
@@ -435,8 +446,8 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
     })
 }
 
-/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes or
-/// two cylinder walls tightened them, where that gives a body that is proved and passes the check
+/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
+/// tightened them, where that gives a body that is proved and passes the check
 /// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
 /// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
 /// tolerance the boolean can miss a wedge that starts a hair inside the tool.
@@ -445,11 +456,47 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
 /// The kernel's, from the matching, the boolean and the checks.
 fn without_the_gap(
     k: &mut Kernel,
-    operands: WithoutGap,
+    operands: WithoutPlanes,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
     let (a, b) = operands.matched(k)?;
+    sound_with_every_piece(k, a, b, op, expect)
+}
+
+/// The boolean of [`boolean_with`] on its operands at a tolerance that tells two cylinder walls a
+/// hair apart from one ([`resolving_cylinder_walls`]), where there are such walls and it gives a
+/// body [`without_the_gap`] would take; else `None`. An empty result is not taken: the walls cross,
+/// so each operand has material outside the other and some in common.
+///
+/// # Errors
+/// The kernel's, from the matching, the boolean and the checks.
+fn with_walls_apart(
+    k: &mut Kernel,
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    let Some((a, b)) = resolving_cylinder_walls(k, a, b)? else {
+        return Ok(None);
+    };
+    sound_with_every_piece(k, a, b, op, expect)
+}
+
+/// `a` op `b` of operands whose tolerances are matched, where it gives a body that is proved,
+/// passes the check of [`refused_or_unsound`] and has every piece of the operands
+/// ([`has_every_piece`]); else `None`.
+///
+/// # Errors
+/// The kernel's, from the boolean and the checks.
+fn sound_with_every_piece(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
     let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
     let mut done = matched_pair(k, a, b, op, expect, Contract::Proved);
     if refused_or_unsound(k, &mut done)? {

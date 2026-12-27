@@ -427,15 +427,17 @@ B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is
 
 **Walls a hair apart.** Two parallel planes, or the walls of two cylinders of about one radius on
 parallel axes, that stand farther apart than the coincidence tolerance are two places, but some steps
-still take what lies within the sum of both operands' tolerances for one. Before the faces are paired,
-both operands are read at an eighth of that distance, where each passes its check there
-(`distinct_parallel_planes`, `distinct_parallel_cylinders`, `boolean/operand_tolerances.rs`). Two such
-cylinders, as a rod through a bore of its own radius, cross in two lines and leave a crescent on
-either side, whose thickness is the distance taken. The lines run nearly along both walls, so where a
-seam lies beside one of them the finer tolerance parts what the wider one took for one line, and the
-boolean is refused. It then runs once more at the operands' own tolerances (`without_the_gap`,
-`solidcore-ops/src/boolean.rs`), and only that entry point reads the cylinders' distance (test
-`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`).
+still take what lies within the sum of both operands' tolerances for one. For the planes, both
+operands are read at an eighth of that distance before the faces are paired, where each passes its
+check there (`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). Two such cylinders, as a
+rod through a bore of its own radius, cross in two lines and leave a crescent on either side, whose
+thickness is the distance (`distinct_parallel_cylinders`). The lines run nearly along both walls, so
+where a seam lies beside one of them the finer tolerance parts what the operands' own took for one
+line, and the boolean is refused. The ops boolean of two solids therefore runs first on copies that
+resolve the crescent (`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes a sound body that
+has every piece of the operands, and otherwise does what it does for any other operands (test
+`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis`). Unions of a list, imprints and trims
+do not make that run.
 
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its
