@@ -2252,8 +2252,9 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
             .filter(|f| f.body == source.definition_name() && !f.strict_name)
             .filter_map(|f| source_names.get(on(source, f.point)?).map(|name| (f.clone(), key(name))))
             .collect();
-        // A pick whose point went to a piece goes with it. Left behind, its name would colour
-        // another face of that name.
+        // A pick whose point went to a piece stays on this body too, so that suppressing, deleting
+        // or rolling back the split gives the colour back. Where its name would now colour a face
+        // here that did not show that colour, it goes with the piece.
         if let Some(left) = state.body(&source.name).filter(|_| split) {
             let gone: Vec<_> = picked
                 .iter()
@@ -2262,7 +2263,21 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                 .filter(|f| state.bodies.iter().any(|b| pieces.iter().any(|(piece, _)| *piece == b.name) && on(b, f.point).is_some()))
                 .collect();
             if !gone.is_empty() {
-                s.doc_mut().appearances.faces.retain(|f| !gone.contains(&f));
+                let left_names = solidcraft_doc::naming::face_names(left);
+                let harmful: Vec<_> = s
+                    .doc
+                    .appearances
+                    .faces
+                    .iter()
+                    .zip(s.doc.face_look_pieces(left))
+                    .filter(|(f, shown)| {
+                        gone.contains(f) && shown.iter().any(|(index, _)| left_names.get(*index).and_then(|name| colour_of(name)) != Some(&f.look))
+                    })
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                if !harmful.is_empty() {
+                    s.doc_mut().appearances.faces.retain(|f| !harmful.contains(f));
+                }
             }
         }
         let targets = state.bodies.iter().filter(|b| {

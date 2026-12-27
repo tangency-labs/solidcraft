@@ -1650,6 +1650,42 @@ fn a_divided_face_with_one_part_painted_paints_no_other_part() {
     }
 }
 
+/// A painted block is split or cut in two, and the split goes away again: suppressed, rolled back
+/// past or deleted, the block shows the colours it was given.
+#[test]
+fn a_painted_block_keeps_its_colours_when_the_split_goes_away_again() {
+    let paint = [([0.0, 0.0, 5.0], "#0000ff"), ([40.0, 0.0, 5.0], "#00ff00"), ([10.0, 0.0, 10.0], "#ff0000")];
+    for how in ["split", "cut"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        for (at, colour) in paint {
+            run(&mut s, "appearance.assign", json!({"faces": [at], "color": colour}));
+        }
+        let before = s.doc.features.len();
+        if how == "split" {
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "Middle"}));
+            run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "Middle", "name": "Divide"}));
+        } else {
+            let slot =
+                json!({"corner": [19, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["blk"], "name": "Divide"});
+            run(&mut s, "solid.box", slot);
+        }
+        let check = |s: &Session, when: &str| {
+            for (at, colour) in paint {
+                assert_eq!(painted(s, "blk", at).as_deref(), Some(colour), "{how}, {when}: the face at {at:?}");
+            }
+        };
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": true}));
+        check(&s, "suppressed");
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": false}));
+        run(&mut s, "timeline.roll_to", json!({"position": before}));
+        check(&s, "rolled back");
+        run(&mut s, "timeline.roll_to", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Divide"}));
+        check(&s, "deleted");
+    }
+}
+
 /// A tool's painted face keeps its colour on the body a Combine join takes it into, whether the
 /// tool is kept or not. Before, the colour stayed with the tool's name and the joined face showed
 /// none.
