@@ -2241,7 +2241,13 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
                 .map(|l| l.id.clone());
             let l = match existing {
                 Some(l) => l,
-                None => add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("sketch: {e}")))?,
+                None => {
+                    let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("sketch: {e}")))?;
+                    if !is_point {
+                        mark_construction(sk, &l);
+                    }
+                    l
+                }
             };
             if is_point {
                 let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "sketch point projects to nothing"))?;

@@ -1067,7 +1067,9 @@ fn external_sketch_snap_arg(
         if let Some(&ci) = sk.link_curves(&link.id).first() {
             let curve = sk.curves.get(ci)?;
             if kind == SnapKind::Middle {
-                if matches!(sk.shape(ci), Some(Shape::Line { .. })) {
+                if let Some(Shape::Line { a, b }) = sk.shape(ci)
+                    && ((a + b) * 0.5).dist(local) <= local_tol
+                {
                     return Some(format!("mid:{}", curve.id));
                 }
             } else {
@@ -1118,6 +1120,7 @@ fn external_sketch_snap_arg(
             && matches!(&l.source, LinkSource::SketchPoint { sketch, point } if *sketch == src_sketch && point == src_pid)
     }) && let Some(&pi) = sk.link_points(&link.id).first()
         && let Some(p) = sk.points.get(pi)
+        && p.pos.dist(local) <= local_tol
     {
         return Some(p.id.clone());
     }

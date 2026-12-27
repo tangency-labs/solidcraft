@@ -1990,6 +1990,49 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     assert!(mid_projected.1.as_deref().is_some_and(|arg| arg.starts_with("mid:")), "midpoint snap reuses the projected curve: {mid_projected:?}");
 }
 
+#[test]
+fn center_circle_on_another_sketch_endpoint_keeps_the_link() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let working = h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap()["sketch"].as_u64().unwrap();
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    h.app.start("sketch.circle.center");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    h.step(&json!({"move":[ex,ey]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":[ex,ey]})).unwrap();
+    h.frames(2);
+    let [rx, ry] = h.at(&json!({"world":[-10,-10,0]})).unwrap();
+    h.step(&json!({"click":[rx,ry]})).unwrap();
+    h.settle();
+    let sk = h.app.session.doc.sketch(working).unwrap();
+    assert!(!sk.links.is_empty(), "circle center snapped to external endpoint creates a projection link");
+    let circle_center = sk.curves.iter().find_map(|c| match c.kind {
+        solidcraft_engine::sketch::CurveKind::Circle { c, .. } => Some(c),
+        _ => None,
+    });
+    let center = circle_center.and_then(|pi| sk.points.get(pi)).expect("circle center point");
+    let linked = center.link.is_some()
+        || sk.constraints.iter().any(|c| {
+            matches!(
+                c.kind,
+                solidcraft_engine::sketch::ConstraintKind::Coincident { p, q }
+                    if (Some(p) == circle_center && sk.points[q].link.is_some())
+                        || (Some(q) == circle_center && sk.points[p].link.is_some())
+            )
+        });
+    assert!(linked, "circle center stays linked to the projected endpoint: {center:?}");
+}
+
 /// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
 /// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
 /// again on every frame of the orbit.

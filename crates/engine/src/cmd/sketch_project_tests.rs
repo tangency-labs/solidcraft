@@ -2011,6 +2011,34 @@ fn drawing_on_another_sketch_endpoint_or_midpoint_projects_and_stays_linked() {
     let p_mid = sk.points.iter().find(|p| Some(p.id.as_str()) == mid_start.as_str()).unwrap();
     assert!((p_start.pos.x - 15.0).abs() < 1e-6, "endpoint follows source: {p_start:?}");
     assert!((p_mid.pos.x - 35.0).abs() < 1e-6, "midpoint follows source: {p_mid:?}");
+
+    // A Center Rectangle placed on the middle of a 100 mm line in another sketch must keep a
+    // single profile: the newly projected midpoint line is marked construction so it does not
+    // split the rectangle.
+    let mut s2 = Session::default();
+    let base = run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Base"}))["sketch"].as_u64().unwrap();
+    let span = ids(&run(&mut s2, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s2, "sketch.rectangle.center", json!({"center": format!("sketch:{base}:mid:{span}"), "corner": [10, 6]}));
+    let ri = inspect(&mut s2);
+    assert_eq!(ri["profiles"].as_array().unwrap().len(), 1, "center rectangle on midpoint keeps 1 profile: {ri}");
+    let link_id = ri["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = ri["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], true, "midpoint helper projection is construction: {proj_curve}");
+
+    // A line the user already projected as normal stays normal when snapped to its midpoint.
+    let mut s3 = Session::default();
+    let src = run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Src"}))["sketch"].as_u64().unwrap();
+    let src_line = ids(&run(&mut s3, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s3, "sketch.finish", json!({}));
+    run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Dst"}));
+    run(&mut s3, "sketch.project", json!({"refs": [{"sketch": src, "curve": src_line}]}));
+    run(&mut s3, "sketch.line", json!({"points": [format!("sketch:{src}:mid:{src_line}"), [0, 15]], "infer": false}));
+    let di = inspect(&mut s3);
+    let link_id = di["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = di["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], false, "existing normal projection stays normal: {proj_curve}");
 }
 
 #[test]
