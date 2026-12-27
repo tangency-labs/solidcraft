@@ -1205,7 +1205,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default)]
     pub path: Option<PlacementPath>,
     /// All of a kind: bodies, sketches, construction, origin, joints, routes or all. Showing also shows
-    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides.
+    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides. With `paths` and
+    /// `visible: true`, `bodies` shows every body in those placements and leaves the rest as it is.
     #[serde(default)]
     pub folder: Option<VisibilityFolder>,
     /// The folders or groups themselves, by tree key; their items keep their own state.

@@ -1,0 +1,8 @@
+{
+  "en": {
+    "browser.bodies_all_in_component_tip": "Shows every hidden body in this component and in the components inside it. Bodies elsewhere stay as they are; the menu of the design's own row shows them all."
+  },
+  "pl": {
+    "browser.bodies_all_in_component_tip": "Pokazuje wszystkie ukryte bryły w tym komponencie i w komponentach wewnątrz niego. Pozostałe bryły zostają bez zmian; wszystkie pokazuje menu wiersza projektu."
+  }
+}

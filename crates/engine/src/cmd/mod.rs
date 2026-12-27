@@ -69,6 +69,7 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::bodies_hidden_in;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
 mod check_body;
