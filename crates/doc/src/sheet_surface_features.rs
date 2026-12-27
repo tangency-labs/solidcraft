@@ -884,6 +884,27 @@ impl SurfaceSheet {
     /// free along the line where its lap leaves its material (see
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
+        match self.edge_near(p)? {
+            Some((_, None)) => err("that edge is the bend line of a flange; pick a free edge of the sheet"),
+            near => Ok(near.and_then(|(_, edge)| edge)),
+        }
+    }
+
+    /// How far off the point `p` the edge lies that a feature on an edge of the sheet reads there
+    /// (see [`SurfaceSheet::free_edge_at`]): a free one, one a cut left inside a panel (see
+    /// [`SurfaceSheet::take_cuts_into_panel_at`]), or a bend's, which the feature refuses. `None`
+    /// where the sheet has no edge near enough.
+    pub fn edge_off(&self, p: Vec3) -> Option<f64> {
+        let mut sheet = std::borrow::Cow::Borrowed(self);
+        if !self.sheet.cuts.is_empty() {
+            sheet.to_mut().take_cuts_into_panel_at(p);
+        }
+        sheet.edge_near(p).ok().flatten().map(|(off, _)| off)
+    }
+
+    /// The edge [`SurfaceSheet::free_edge_at`] reads at the point `p` and how far off it lies:
+    /// `None` for the edge where a bend's is nearer than any free one.
+    fn edge_near(&self, p: Vec3) -> Result<Option<(f64, Option<FreeEdge>)>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -930,9 +951,9 @@ impl SurfaceSheet {
             }
         }
         if bent <= reach && best.as_ref().is_none_or(|(x, _)| bent < *x) {
-            return err("that edge is the bend line of a flange; pick a free edge of the sheet");
+            return Ok(Some((bent, None)));
         }
-        Ok(best.map(|(_, e)| e))
+        Ok(best.map(|(off, e)| (off, Some(e))))
     }
 
     /// Whether the sheet closes a corner at the point `p` (the body's coordinates): a rip runs along
@@ -3887,26 +3908,33 @@ impl SurfaceSheet {
         Ok([first, second])
     }
 
-    /// Whether the line from `a` to `b` lies on a face of one of the sheet's flat panels, across
-    /// it: what [`Self::add_fold`] folds.
-    pub fn fold_panel_at(&self, a: Vec3, b: Vec3) -> bool {
+    /// How far, in mm, the line from `a` to `b` runs on a face of one of the sheet's flat panels
+    /// that it lies across: what [`Self::add_fold`] folds. 0 where it only touches the panel, `None`
+    /// where it lies on none.
+    pub fn fold_panel_at(&self, a: Vec3, b: Vec3) -> Option<f64> {
         let t = self.sheet.thickness;
-        let Ok(dev) = self.develop() else { return false };
-        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let dev = self.develop().ok()?;
+        let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?;
         let on_face = |z: f64| z.abs() < 1e-4 || (z - t).abs() < 1e-4;
-        self.sheet.panels.iter().zip(&folded.places).any(|(panel, place)| {
-            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return false };
+        let runs = self.sheet.panels.iter().zip(&folded.places).filter_map(|(panel, place)| {
+            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return None };
             let back = place.inverse();
             let (qa, qb) = (back.point(a), back.point(b));
+            if !(on_face(qa.z) && on_face(qb.z) && (qa.z - qb.z).abs() < 1e-4) {
+                return None;
+            }
             let (a2, b2) = (Vec2::new(qa.x, qa.y), Vec2::new(qb.x, qb.y));
-            on_face(qa.z)
-                && on_face(qb.z)
-                && (qa.z - qb.z).abs() < 1e-4
-                && (b2 - a2).normalized().is_some_and(|d| {
-                    crate::sheet_surface_convert::extent_across(&panel.region, (a2, d))
-                        .is_some_and(|(lo, hi)| hi >= -1e-9 && lo <= a2.dist(b2) + 1e-9)
-                })
-        })
+            let length = a2.dist(b2);
+            let at = crate::sheet_surface_convert::crossings_across(&panel.region, (a2, (b2 - a2).normalized()?));
+            let (first, last) = at.first().zip(at.last())?;
+            // Within the panel from each crossing to the next of a pair.
+            let within = |pair: &[f64]| match pair {
+                [from, to] => (to.min(length) - from.max(0.0)).max(0.0),
+                _ => 0.0,
+            };
+            (*last >= -1e-9 && *first <= length + 1e-9).then(|| at.chunks(2).map(within).sum::<f64>())
+        });
+        runs.max_by(f64::total_cmp)
     }
 
     /// The place of the flat panel whose material holds `p` (a point on or in the folded sheet),

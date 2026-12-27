@@ -703,9 +703,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             } else {
                                 vec![fid]
                             };
-                            let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, sel_count, &targets);
+                            // The folder entries of the other History layouts, after Edit.
+                            items.splice(1..1, crate::timeline_folders::menu_items(app, &targets, &[]));
                             if targets.as_slice() == [fid]
                                 && let Some(feature) = app.session.doc.feature(fid)
                             {
@@ -725,11 +726,11 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
-                                    "group" => {
-                                        let ordered_selected: Vec<u64> =
-                                            dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
+                                    "timeline.move_to_group" => crate::context_menu::run_item(app, &picked, chip_rect.left_top()),
+                                    "ui.groupFeatures" => {
                                         // As the 1D timeline groups: folded, with its name to type.
-                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
+                                        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets, &[]);
+                                        if let Some(gid) = crate::timeline_folders::group(app, &targets, &[], parent, chip_rect.left_top()) {
                                             state.folded_groups.insert(gid);
                                         }
                                     }
@@ -2169,13 +2170,9 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
 
 /// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
 /// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
-fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+fn chip_menu_items(is_suppressed: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
-    if is_adjacent && sel_count >= 2 {
-        let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-        items.push(Item::action("group", &label, "folder"));
-    }
     if sel_count <= 1 {
         items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
     }
@@ -2438,7 +2435,7 @@ mod tests {
         let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
         assert!(made.is_ok(), "{made:?}");
         let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
-        let items = chip_menu_items(false, true, 1, &[feature]);
+        let items = chip_menu_items(false, 1, &[feature]);
         let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
         crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
         h.frames(2);
