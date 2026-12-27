@@ -359,6 +359,16 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
 /// the material inside it (a boss's side: its outward normal points away from the axis);
 /// `None` for any other face, a hole's side among them.
 fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+    Ok(oriented_cylinder(k, b, f)?
+        .and_then(|(o, axis, r, outward)| outward.then_some((o, axis, r))))
+}
+
+/// Cylinder origin, unit axis, radius and whether the material is inside the cylinder.
+pub(super) fn oriented_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64, bool)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -391,10 +401,7 @@ fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3
     };
     let from_axis = at - origin;
     let radial = from_axis - axis * axis.dot(from_axis);
-    if normal.dot(radial) <= 0.0 {
-        return Ok(None);
-    }
-    Ok(Some((origin, axis, radius)))
+    Ok(Some((origin, axis, radius, normal.dot(radial) > 0.0)))
 }
 
 /// A set of faces reached across a feature's own edges ([`feature_from`]).

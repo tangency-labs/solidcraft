@@ -87,7 +87,7 @@ const OP: &str = "offset::offset_executive::past_opening";
 /// (`Some(false)`); `None` for a face on another plane or surface. The normals are unit
 /// vectors, parallel where their cross product is rounding; the face's plane is on `p`
 /// where its origin is, within `tolerance`.
-fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool>> {
+pub(super) fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool>> {
     let Some(q) = plane(b, f)? else {
         return Ok(None);
     };
@@ -304,7 +304,7 @@ fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Op
 /// Runs `f` and hands the kernel's `doing_boolean` back as it came: a Boolean leaves it set
 /// on its error exits (`OffsetExecutive::shell_brep` in `p2.rs` hands it back for that), and a
 /// declined construction must leave the ordinary offset the kernel it would have had.
-fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+pub(super) fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
     let doing_boolean = k.context.doing_boolean();
     let result = f(k);
     k.context.set_doing_boolean(doing_boolean);

@@ -953,6 +953,23 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
     }
 }
 
+/// #41917: the hole at y = 12 cuts the bar's top edge, and moved in by the wall it touches the
+/// inset of the bar's side. The shell had no wall round it, and said nothing, whether or not a
+/// second hole lay below the top. The volume is integrated level by level from the sizes, as in
+/// solidcore-ops' `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`.
+#[test]
+fn a_shelled_bar_keeps_the_wall_round_a_hole_at_its_rim_beside_a_lower_hole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "Bar"}));
+    for (y, z, radius) in [(12, 28, 4), (-10, 27, 2)] {
+        run(&mut s, "solid.cylinder", json!({"base": [-40, y, z], "radius": radius, "height": 80, "axis": "X", "operation": "cut", "targets": ["Bar"]}));
+    }
+    run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, 2, 30]]}));
+    sound(&s);
+    let got = volume(&s);
+    assert!((got - 10_885.4195).abs() < 0.05, "shell volume {got}");
+}
+
 /// #37596: two blocks cut by turned slots, from its review. Both shells are right, and both were
 /// refused once a hollow lost inside a shell was looked for: a slot's grown side reaches several
 /// walls past the edge where it meets the next wall at a small angle, and the solid there was

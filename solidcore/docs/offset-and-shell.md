@@ -1241,6 +1241,22 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**A hole across the rim whose wall reaches the side's** (`offset_executive/lost_bores.rs`). A
+hole of radius r, its axis along the opening's plane P and a depth d below it, parts the plane
+face there into the opening and a closed piece, the cap. Once the hole's offset (radius r + w)
+reaches the inset of the body's side, the cap's inset has shrunk to a point or to nothing, and
+the offset is refused, or closes with only a piece of the hole's wall. For a hole of radius 4 at
+y = 12 in a bar of radius 20 that is from a wall of 2, where 12 + 4 + w = 20 - w. So where a hole
+parts P, the cavity is first made apart from the caller. If it is nowhere nearer than w to the
+body's outside (`wall_kept`), the ordinary offset runs. Otherwise two pieces are cut from it: the
+step, all that lies past the hole's axis on the cap's side and nearer to P than w, and the
+cylinder of radius r + w along the hole. No point of either belongs to the cavity: the way
+straight up from the step, and towards the axis from the cylinder, leaves the body within w
+through a wall that is not open. The result stands only where `wall_kept` then holds; if not, the
+ordinary offset runs as before. A hole that leans against P, or ends in the body, is left to the
+ordinary offset (`shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
 w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
 the face they open through, the two holes' loops run along one another the same way. The face is

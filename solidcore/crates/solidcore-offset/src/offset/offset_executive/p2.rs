@@ -6796,6 +6796,13 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
+        // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
+        // the cavity lost where it came to the wall of the body's side
+        if let Some(cavity) =
+            super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
+        {
+            return super::isolated::adopt(cavity, notifications);
+        }
         (was_clipped || joined || sharpened || seams || triangles || again).then_some((
             source,
             open,
