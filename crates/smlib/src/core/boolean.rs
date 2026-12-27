@@ -59,6 +59,11 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
+/// Whether every one of `points` shows that `result` is `a` op `b` there ([`ops::right_at_every_point`]).
+pub(crate) fn right_at_every_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]]) -> Result<bool> {
+    call::ops_on("classify_points", &operands(&[a, b]), || ops::right_at_every_point(a, b, operation(op), result, points))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the

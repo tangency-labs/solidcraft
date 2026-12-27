@@ -3365,8 +3365,14 @@ impl Surface {
                             .copied(),
                     );
                     if found.len() == known {
-                        // the solve can miss a shallow crossing here too (#41551), but where it is
-                        // on the curve is known, and with it where it is on the plane
+                        // the solve can miss a shallow crossing here too (#41551); it stays left out
+                        // unless thin ones are asked for: another low wave beside it can be lost
+                        // with it added, where the body without is refused
+                        if !readings.crossings().takes_thin() {
+                            readings.crossings().note_withheld(&dips_over(interval)?);
+                            continue;
+                        }
+                        // where it is on the curve is known, and with it where it is on the plane
                         let uv = plane.project_point_to_uv_domain(point);
                         found.push(crossing_solution(handles, crossing.t, uv)?);
                     }

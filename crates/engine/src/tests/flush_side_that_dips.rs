@@ -308,3 +308,31 @@ fn a_shallow_wave_along_a_face_does_not_lose_the_dip_beside_it() {
         assert!(volume.as_ref().is_ok_and(|v| (v - exact).abs() < 1e-6), "{exact}: {volume:?}");
     }
 }
+
+/// #41551, review: a plate whose side starts with a wave 0.00017 over a box's face, dips 0.0014 through
+/// it and rises 0.00026 again. With every crossing split the first wave was still taken for the face, and
+/// as it is too low to be placed the overlap came out as 2999.666523 mm³ and the cut as 0.048954 mm³. Each
+/// is the integral of the side, or refused.
+#[test]
+fn a_wave_too_low_to_be_placed_is_not_lost_without_a_word() {
+    let heights = [0.0, 0.0005417376851903249, -0.00115064205279384, -0.0017159242050389897, 0.0, 0.0004332088748510983, 0.0, 0.0];
+    let points: Vec<[f64; 2]> = (0_u32..).zip(heights).map(|(x, y)| [f64::from(x) * 100.0 / 7.0, y]).collect();
+    for (operation, exact) in [("intersect", 2999.647347), ("cut", 0.068130)] {
+        let volume = combined(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": points, "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0, 0], [0, -3], [100, -3], [100, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 10.0, "operation": "new", "body_name": "P"})),
+            ("solid.box", json!({"corner": [-1, -5, -1], "length": 102, "width": 5, "height": 12.0, "operation": "new", "body_name": "B"})),
+            ("solid.combine", json!({"target": "P", "tools": ["B"], "operation": operation})),
+        ]);
+        match volume {
+            Ok(volume) => assert!((volume - exact).abs() < 1e-5, "{operation}: {volume}"),
+            Err(why) => assert!(why.contains("SMLib boolean"), "{operation}: {why}"),
+        }
+    }
+}

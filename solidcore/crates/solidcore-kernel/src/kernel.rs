@@ -539,7 +539,8 @@ impl AddedCrossings {
     }
 
     /// Such crossings are added, thin ones too: those with the curve close to the plane on both
-    /// sides, which are else left out ([`AddedCrossings::withheld`]).
+    /// sides, and those the solve misses even close by, which are else left out
+    /// ([`AddedCrossings::withheld`]).
     #[must_use]
     pub fn with_thin() -> Self {
         Self {

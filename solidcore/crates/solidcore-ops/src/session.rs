@@ -344,7 +344,7 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
     if second_try() {
         return settled(&AddedCrossings::default(), &mut attempt, &stands).0;
     }
-    settling_crossed(attempt, stands, |_, _| None, false)
+    settling_crossed(attempt, stands, |_, _| None, |_, _| false, false)
 }
 
 /// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
@@ -378,17 +378,21 @@ const HELD_BEFORE: f64 = 30.0;
 /// Where a crossing was left out because the curve stays close to the plane on both sides of it, or a
 /// curve that only touches a plane at places was taken for on it all along
 /// ([`AddedCrossings::withheld`], tangency-labs/solidcraft#41551), the answer is held against the dips
-/// of that curve. Where it does not stand or has lost one, the operation is done again with such
-/// crossings added too, then also with such a curve solved for its touches
-/// ([`AddedCrossings::with_touches`]). The first of the two answers is taken that stands and is right at the
-/// dips the first was held against: a shallower one can lie within the tolerance an edge of the result
-/// has. In place of a refusal it is taken only where it is right at every dip.
+/// of that curve, and halfway from there to the plane, for an edge of its own can lie over a dip it
+/// lost. Where it does not stand or has lost one, the operation is done again with such crossings
+/// added too, then also with such a curve solved for its touches ([`AddedCrossings::with_touches`]).
+/// In place of a wrong answer the first of the two is taken that stands and is right at those dips: a
+/// shallower one can lie within the tolerance an edge of the result has. In place of a refusal it is
+/// taken only where no dip is left in doubt: nothing was left out in it, and `shown` tells that it is
+/// right at every dip and halfway from there to the plane. A dip too close to the plane to be placed
+/// is in doubt: a part that lost it is off by its volume, and nothing says so.
 pub fn settling_contacts_held<T>(
     attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+    shown: impl Fn(&T, &[[f64; 3]]) -> bool,
 ) -> T {
-    settling_crossed(attempt, stands, refuted, true)
+    settling_crossed(attempt, stands, refuted, shown, true)
 }
 
 /// [`settling_contacts_held`], or where `refuted` tells nothing (`held` false)
@@ -398,6 +402,7 @@ fn settling_crossed<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+    shown: impl Fn(&T, &[[f64; 3]]) -> bool,
     held: bool,
 ) -> T {
     let second = second_try();
@@ -423,15 +428,21 @@ fn settling_crossed<T>(
     // (its failure's words and code are put back where it stays the answer)
     let (words, code) = (take_failure_detail(), take_failure_code());
     let stood = stands(&answer);
-    if stood && refuted(&answer, &deeper_than(HELD, &withheld, second)).is_none() {
+    if stood && refuted(&answer, &deeper_than(HELD, &withheld, true)).is_none() {
         return answer;
     }
-    let held_to = if stood { HELD } else { 0.0 };
     for more in [AddedCrossings::with_thin(), AddedCrossings::with_touches()] {
         let other = settled(&more, &mut attempt, &stands).0;
         let mut dips = more.dips();
         dips.extend_from_slice(&withheld);
-        if stands(&other) && refuted(&other, &deeper_than(held_to, &dips, second)).is_none() {
+        let right = || {
+            if stood {
+                refuted(&other, &deeper_than(HELD, &dips, second)).is_none()
+            } else {
+                more.withheld().is_empty() && shown(&other, &deeper_than(0.0, &dips, true))
+            }
+        };
+        if stands(&other) && right() {
             return other;
         }
         let _ = (take_failure_detail(), take_failure_code());
@@ -872,17 +883,18 @@ pub fn settling_splits<T>(
     stands: impl Fn(&T) -> bool,
     whole: impl Fn(&T) -> bool,
 ) -> T {
-    settling_splits_held(attempt, stands, whole, |_, _| None)
+    settling_splits_held(attempt, stands, whole, |_, _| None, |_, _| false)
 }
 
 /// [`settling_splits`] of an operation whose answers can also be held against the dips beside its
-/// added crossings: `refuted` is as for [`settling_contacts_held`], and the refusal it gives does
+/// added crossings: `refuted` and `shown` are as for [`settling_contacts_held`], and the refusal the first gives does
 /// not stand, so the operation is done again without the splits there too.
 pub fn settling_splits_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     whole: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+    shown: impl Fn(&T, &[[f64; 3]]) -> bool,
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
@@ -898,6 +910,7 @@ pub fn settling_splits_held<T>(
         },
         &stands,
         &refuted,
+        &shown,
     );
     if !split.get() && !left_edge.get() {
         return first;
@@ -916,6 +929,7 @@ pub fn settling_splits_held<T>(
             },
             &stands,
             &refuted,
+            &shown,
         );
         let stood = stands(&answer);
         (answer, stood)
