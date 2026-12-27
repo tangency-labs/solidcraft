@@ -351,3 +351,19 @@ fn a_chamfer_over_a_block_that_covers_half_of_a_hole_at_an_angle_builds() {
         assert!((added - want).abs() < 1e-5, "{lean}: {added} against {want}");
     }
 }
+
+/// The same with a thin pin that stands in the hole, clear of its rim on the floor: it grows out of
+/// the hole's wall further down. The chamfer is open straight over the whole mouth, 1 wide each way
+/// along the wall, and the pin in it.
+#[test]
+fn a_chamfer_over_a_pin_that_stands_in_a_hole_at_an_angle_builds() {
+    for lean in [0.2_f64, -0.2] {
+        let mut s = Session::default();
+        step(&mut s);
+        slanted(&mut s, [10.0, 2.0, lean], 1.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 0.3, "height": 7.5, "base": [10, -12, 3], "axis": [0, 0, 1], "operation": "join"}));
+        let open = PI * (1.0 + lean * lean).sqrt() * 2.0;
+        let (added, want) = (chamfered(&mut s), CHAMFER - open);
+        assert!((added - want).abs() < 1e-5, "{lean}: {added} against {want}");
+    }
+}

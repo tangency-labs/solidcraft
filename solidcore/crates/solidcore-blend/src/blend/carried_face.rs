@@ -1193,6 +1193,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let mut mouths: Vec<Mouth> = Vec::new();
     // the outlines of those the blend stays open straight over
     let mut plain: Vec<Loop2> = Vec::new();
+    // and of those that can be cut along their own way, with that and their rims
+    let mut bored: Vec<(Loop2, Bore, Vec<EdgeId>)> = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -1256,9 +1258,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             };
             match way {
                 Some((d, Some(bore))) if !is_square(d, up) => {
-                    out.rims.extend(rim.into_iter().map(|(e, _)| e));
-                    let mouth = left_turning(mouth)?;
-                    out.slanted.push(Slanted { mouth, bore });
+                    bored.push((mouth, bore, rim.into_iter().map(|(e, _)| e).collect()));
                 }
                 _ => plain.push(mouth),
             }
@@ -1350,6 +1350,25 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     } else {
         (holes_at(shallow)?, holes_at(0.5 * shallow)?)
     };
+    // A pin that stands in a hole, clear of its rim on the face, covers it in part as well.
+    let above = if bored.is_empty() {
+        None
+    } else {
+        section_at(-shallow).ok()
+    };
+    for (mouth, bore, rim) in bored {
+        let within = |r: &Region2| {
+            let mut sides = r.outer.segs.iter();
+            sides.all(|s| mouth.holds(s.point_at(0.5)) == Some(true))
+        };
+        if above.iter().flatten().any(within) {
+            plain.push(mouth);
+            continue;
+        }
+        out.rims.extend(rim);
+        let mouth = left_turning(mouth)?;
+        out.slanted.push(Slanted { mouth, bore });
+    }
     // (beside a foot none is told where a hole at an angle runs through one)
     let told_apart = feet.is_empty() || deep.iter().all(square);
     out.unopened = !told_apart && !out.lids.is_empty();
