@@ -42,6 +42,8 @@ If main's engine passes one of these, the test is wrong.
 
 | Part | Rule | By hand |
 |---|---|---|
+| Plate 100 x 60 with a vertex that a person put on a 100 edge, 40 from a corner | Section 8, from Rule 1 | 12,000.00. That edge has two rims, and each other edge has one |
+| Plate 100 x 60. A cut across the full plate leaves a strip along a 100 edge. Then a window 20 wide leaves a strip beside that edge. Both times the strip is 0.005 wide, then 0.02 | Section 2, "One number" | the strip of 0.005 is gone. The strip of 0.02 stays |
 | Cube corner, a rod of radius 2 square through the middle of each bend | Rule 5 | each hole is 6.667 wide on the outside, measured straight across, and removes 35.78 |
 | Angle whose panels are drawn with a 45° side across the bend, its end marked "follows" | Rules 2, 4 | 1 mm from the sharp edge, the side is 38.66° around the bend |
 | Same side on the flat | Rules 7, 8 | that point is 2.522 from the start line, into the bend |
@@ -59,6 +61,7 @@ If main's engine passes one of these, the test is wrong.
 | Rip between two panels at 90°, gap 0.5 | Rule 3 | each panel stops 2.354 from the sharp edge |
 | Two flanges at a corner, no shared edge, each set back 1 | Rules 3, 6 | refused: metal in the same place, 1 x 1 along the corner |
 | Same, set back 1 and 2.5 | Rule 3 | both flanges stay as drawn, 0.5 apart. A tear 1 wide separates their bends |
+| Plate 60 x 60, the same two flanges 25 high, set back 0 and 2.5 | Rule 3 | 12,162.29. Both flanges stay as drawn, 0.5 apart, with the same tear between their bends |
 | Two flanges in line, 0.3 apart | Rule 3 | both stay as drawn, 0.3 apart |
 | Floor 60 x 50, two walls 40 high bent up from one 50 edge by 90° and by 60°, each 25 long. They share only a corner | Rule 3 | 9,724.45. The walls stay as drawn. A tear 1 wide between their bends goes straight to the start lines |
 | Same, one wall 90° up and the other 90° down | Rule 3 | 9,815.75, with the same tear |
@@ -67,6 +70,8 @@ If main's engine passes one of these, the test is wrong.
 | Channel, inside radius 4, with an end plate that stops inside it, whole lap to the floor and to the wall | Rule 3 | the corner of the end plate has a radius of 3, one gap from the round |
 | A flange 30 long in the middle of a 100 mm edge, no relief in the sheet rule | Rule 4 | nothing is cut: the bend and the plate stay connected at both ends |
 | Same, a relief 1.5 wide and 0.5 deep | 3.3 | a slot 1.5 wide beside each end. It goes 0.5 past the start line |
+| Bend 20 long. Its wall gets 1 wider at each end for each 1 of height, up to 12, and is 40 high. The plate is 60 deep and goes on 0.5 past each end of the bend. No marks. The metal inside, then outside | Rules 3, 4 | 5,588.19, then 5,760.92. Past the ends of the bend, both panels stop as at a rip. Past the plate, the wall keeps all metal that is one gap or more from it |
+| Plate with corners at (-20, 0), (80, 0) and (60, 40). A wall 20 high on its slanted edge, with a rip. A flange 20 high at y = 0, from x = 0 to 50, with reliefs 2 wide and 3 deep | 3.3, Rule 3 | 8,194.27. The slot at x = 0 runs into the rip. The point of the plate is loose: 35.68 mm². With the wall, there are three pieces |
 | Strip of a tube, radius 30 outside, 20 high. It goes around three times and climbs 25 for each turn. The same going down | 7.8, Rule 7 | 21,865.48. Each side is one cylinder. The flat covers 10,932.74. Its long sides are 551.76 |
 | Closed tube, radius 30, 100 long, cut 1 wide, measured along the tube, on a line that climbs 40 for each turn, from one end to the other. The same going down | 7.8, Rule 5 | 35,531.41. One strip is left. Each side is one cylinder |
 | Rip between a tube of radius 20 and a lid at 45° | Rule 3 | 6.13 back on one side, 1.37 on the other |
@@ -80,6 +85,9 @@ If main's engine passes one of these, the test is wrong.
 | Same at 90°, with a space of 0.2 typed for each change | 3.1 | the two panels that continue are 0.2 apart there. The rest does not change |
 | Same at 90°, the lap ends at 20, and the rip has no lap after that | 3.1 | the panel that continues ends at 19.5, and the other one stops as far back as at the lap until 20.5 |
 | The same changes on the rip that ends where the panels do not turn | 3.1 | the two panels are 1.00 apart along each part of the rip |
+| One panel, 40 high, rolled along a curve that leaves a corner and comes back to it at 90°. The curve is a cubic with its control points at (0, 0), (120, 0), (0, 120) and (0, 0). A rip where the panel meets itself | 1.2, Rule 3 | 13,009.42, in one piece. The same with the surface on its inside face |
+| Same, with a whole lap. One end continues, then the other one | 1.2, Rule 3 | 13,205.27 each |
+| Lid with corners at V = (0, 0, 0), A = (40, 0, 0), (0, 40, 0) and B, 40 from V at 190°. Its metal is under it. Two flat walls under the lid meet on the edge from V to L, 40 from V along (-cos 30°, 0, -sin 30°). One wall has corners V, A, (40, 0, -20) and L, and the other one V, B and L. The metal of both is on the lid's side. All three edges are rips | Rule 3 | 5,273.78, in three pieces. Under the corner of the lid, the first wall keeps the metal that is one gap away from the lid: a horn of 1.90 mm² |
 | Tray corner, both bends of radius 3, then one of 3 and one of 8, with a whole lap, then with a shelf of 1 and 50 % | Rule 3, 3.1 | the lap goes down to the plate, and the nearest metal is 1.00 along it. The shelf becomes nothing where the start lines cross |
 | Same, the lap changes sides on the wall | Rule 3, 3.1 | one panel continues above the change. The other one continues below it, through the bends |
 | Flat panel with a rolled panel after it. Change the seam between them to a rip | Rule 3 | a slit 1 wide. Each panel stops 0.5 from the seam |
@@ -108,5 +116,7 @@ Each part is also tested in these ways. The part must stay the same each time:
 - Divide a panel with a seam, with the same surface on both sides. Write a panel as a free-form surface.
 - Build it with another part beside it.
 - Add a later step in another place on the part. Only the metal of that step can change.
+
+On each part, no rim is divided except where section 8 divides it.
 
 After each step, the flat is compared with the solid. h0witzer keeps other parts back.
