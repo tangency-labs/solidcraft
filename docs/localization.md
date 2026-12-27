@@ -1,6 +1,6 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
+SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Estonian, Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
 Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Slovak, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
