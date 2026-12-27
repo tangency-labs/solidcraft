@@ -3043,13 +3043,14 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
-/// An agent's change to the design it names in `document` lands there, also when the person opens a
-/// file while it computes: it waits for the file, which then has its own tab in front. It had lost
-/// the name by then and changed the design just opened (#42338). With its design closed meanwhile it
-/// is refused, and no other design changes.
+/// An agent's change to the design it names in `document`, or to the one in front when it names none,
+/// lands there, also when the person opens a file while it computes: it waits for the file, which
+/// then has its own tab in front. It changed the design just opened (#42338). With its design closed
+/// meanwhile it is refused, and no other design changes.
 #[test]
-fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
-    for (batch, closed) in [(false, false), (true, false), (false, true), (true, true)] {
+fn an_agents_change_stays_in_its_design_when_a_file_opens_meanwhile() {
+    for case in 0..8 {
+        let (batch, closed, names_it) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
         let (mut h, tx) = agent_harness();
         h.app.preferences.file_operations_wait = true;
         let opened = h.dir.join("opened.sc");
@@ -3065,7 +3066,9 @@ fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
         until_settled(&mut h);
         assert_eq!(h.app.session.document_id, named);
         let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
-        request["document"] = json!(named);
+        if names_it {
+            request["document"] = json!(named);
+        }
         let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
         h.frames(1);
         assert!(h.app.agent_computing().is_some(), "computed off the window thread");
@@ -3093,13 +3096,51 @@ fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
         assert!(if closed { !designs.is_empty() } else { designs.len() == 3 }, "{designs:?}: {reply}");
         for (id, now) in &designs {
             let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
-            assert_eq!(*now, want, "batch {batch}, {id} (named {named}, beside {beside}): {reply}");
+            assert_eq!(*now, want, "batch {batch}, names it {names_it}, {id} (its design {named}, beside {beside}): {reply}");
         }
         assert_eq!(reply["ok"] == true, !closed, "{reply}");
         if closed {
             assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
         }
     }
+}
+
+/// An agent's change that names no design is refused when the person turns to another design and opens
+/// a file while it computes: neither of those two changes, nor the one it was computed for (#42338).
+#[test]
+fn an_agents_unnamed_change_is_refused_after_a_turn_and_an_opened_file() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.file_operations_wait = true;
+    let opened = h.dir.join("opened.sc");
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    other.execute("file.save", &json!({"path": opened})).unwrap();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    let designs = |h: &Harness| -> Vec<(String, usize)> {
+        crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect()
+    };
+    let before = designs(&h);
+    let reply = ask(&tx, "engine.execute", second_hole());
+    h.frames(1);
+    assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+    crate::documents::switch(&mut h.app, 1);
+    crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+    assert!(h.app.file_load_holds(), "the file is opening");
+    h.app.wait_control_job_for_test();
+    let ctx = h.ctx.clone();
+    h.app.poll_control_jobs(&ctx);
+    let reply = reply_to(&mut h, &reply);
+    until_settled(&mut h);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+    let after = designs(&h);
+    for design in &before {
+        assert!(after.contains(design), "{design:?} is as it was: {after:?} {reply}");
+    }
+    assert!(after.iter().all(|(id, n)| before.iter().any(|(b, _)| b == id) || *n == 1), "nor did the file's design change: {after:?}");
 }
 
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
