@@ -161,9 +161,21 @@ pub(super) fn taken_to(body: Option<&str>, at: Vec3, nth: usize) -> Option<Strin
     crate::frames::picked_nth(at, nth)?.into_iter().next().filter(|own| body.is_none_or(|n| n == own))
 }
 
-/// The body the command's `nth` pick seen at `at` is on, as shown in `world`, its name in `model`,
-/// and the pick in that body's frame. With `body` named it is the placement of that name, hidden or
-/// not, where that one has a face there ([`taken_to`]): another placement can have a face at the
+/// The placed body a pick is on ([`picked_body`]).
+pub(super) struct PickedBody {
+    /// Its name as the messages give it.
+    pub shown: String,
+    /// Its name in the model.
+    pub model_name: String,
+    /// The pick in its frame.
+    pub at: Vec3,
+    /// Where it stands: the frame of the placement whose face was found, which isn't always the
+    /// one the command named. `None` for a body with no frame.
+    pub frame: Option<solidcraft_doc::Mat>,
+}
+
+/// The body the command's `nth` pick seen at `at` is on, as shown in `world`. With `body` named it
+/// is the placement of that name, hidden or not, where that one has a face there ([`taken_to`]): another placement can have a face at the
 /// same point. Else it is the shown body with a face there ([`face_near`]), so a hidden body never
 /// takes a pick meant for what is on screen; with `body` named only the bodies of that name count,
 /// and the hidden ones too where no shown one is there.
@@ -175,10 +187,10 @@ pub(super) fn picked_body(
     body: Option<&str>,
     at: Vec3,
     nth: usize,
-) -> Result<(String, String, Vec3)> {
+) -> Result<PickedBody> {
     let named = body.and_then(|_| taken_to(body, at, nth));
     if let Some(own) = named.filter(|own| face_near(model.body(own).into_iter(), at).is_some()) {
-        return Ok((own.clone(), own, at));
+        return Ok(PickedBody { shown: own.clone(), model_name: own, at, frame: crate::frames::picked_frame_nth(at, nth) });
     }
     let picked = crate::frames::picked_world(at, nth);
     let seen = picked.unwrap_or(at);
@@ -190,7 +202,8 @@ pub(super) fn picked_body(
         (None, None) => return Err(no_face_near(cmd, shown(), None, seen)),
     };
     let own = picked.and_then(|seen| crate::frames::in_body_frame(s, &b.name, seen)).unwrap_or(at);
-    Ok((b.name.clone(), b.definition_name().to_owned(), own))
+    let frame = s.body_frames().iter().find(|(w, _, _)| *w == b.name).map(|(_, _, m)| *m);
+    Ok(PickedBody { shown: b.name.clone(), model_name: b.definition_name().to_owned(), at: own, frame })
 }
 
 /// Why no face of `bodies` was found at `at` ([`face_near`]): a mesh body is there, which has no
@@ -234,7 +247,8 @@ fn picked_on_one_body(s: &Session, cmd: &str, body: Option<&str>, faces: &[Rebui
             RebuildFace::Point(at) => {
                 // the same point given earlier in this call was another pick seen there
                 let nth = faces.iter().take(i).filter(|f| matches!(f, RebuildFace::Point(p) if p == at)).count();
-                picked_body(s, cmd, &world, &model, body, *at, nth)?
+                let b = picked_body(s, cmd, &world, &model, body, *at, nth)?;
+                (b.shown, b.model_name, b.at)
             }
             RebuildFace::Name(name) => {
                 let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;

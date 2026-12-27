@@ -328,6 +328,88 @@ fn a_named_occurrence_keeps_the_pick_whichever_is_hidden() {
     }
 }
 
+/// A 10 mm cube at x = 20 in a part placed twice, the copy turned 90 degrees about Z (at x -10 to 0,
+/// y 20 to 30). Form mode given the name of one placement and a point on the other's top refuses it and
+/// opens nothing, whichever of the two are hidden: the name stands for one placement.
+#[test]
+fn form_mode_refuses_a_pick_off_the_placement_named() {
+    let (first, copy) = ("Box", "Box (Part:2)");
+    let cases: [&[&str]; 4] = [&[], &[first], &[copy], &[first, copy]];
+    for hidden in cases {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+        if !hidden.is_empty() {
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        }
+        for (named, at) in [(first, [-5, 25, 10]), (copy, [25, 5, 10])] {
+            let why = format!("{named} named, {hidden:?} hidden");
+            let e = s.execute("form.edit_face", &json!({"face": at, "body": named, "freeform": true})).expect_err(&why).to_string();
+            assert!(e.contains("no face of `Box`"), "{why}: {e}");
+            assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+        }
+    }
+}
+
+/// The panel's part placed three times, the first placement left out by the active configuration, so
+/// that no body has the panel's own name: the second is turned 90 degrees about Z and stands at
+/// x = 100, the third 40 along -Y. The panel's end (30, 0, 5) is at (100, 30, 5) and at (30, -40, 5).
+/// Form mode named one placement and picked on the other finds the other's face, and its cage is
+/// drawn there: over y 0 to 30 on the second, over x 0 to 30 on the third. Every point dragged 3 along
+/// the world's Y and finished is (3, 0, 0) in the frame of the second, (0, 3, 0) in the third's, so
+/// the sheet picked on is moved 3 along Y as drawn. Also where both are hidden.
+#[test]
+fn form_mode_draws_the_cage_on_the_placement_the_face_was_found_on() {
+    let (second, third) = ("Panel (Part:2)", "Panel (Part:3)");
+    // the axis along which the sheet's 30 lies, and the move kept
+    let on_second = (second, [100.0, 30.0, 5.0], 1, [3.0, 0.0, 0.0]);
+    let on_third = (third, [30.0, -40.0, 5.0], 0, [0.0, 3.0, 0.0]);
+    let cases: [&[&str]; 2] = [&[], &[second, third]];
+    for hidden in cases {
+        for (stands, at, along, kept) in [on_second, on_third] {
+            for named in [second, third] {
+                let mut s = Session::default();
+                let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+                panel(&mut s);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "translate": [100, 0, 0]}));
+                run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, -40, 0]}));
+                run(&mut s, "config.configure", json!({"occurrences": [first]}));
+                run(&mut s, "config.row", json!({"name": "Without first", "values": {format!("suppress_occurrence:{first}"): true}}));
+                run(&mut s, "config.activate", json!({"row": "Without first"}));
+                if !hidden.is_empty() {
+                    run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+                }
+                let why = format!("{named} named, picked on {stands}, {hidden:?} hidden");
+                let opened = run(&mut s, "form.edit_face", json!({"face": at, "body": named}));
+                let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+                let low = points.iter().map(|p| p[along]).fold(f64::INFINITY, f64::min);
+                let high = points.iter().map(|p| p[along]).fold(f64::NEG_INFINITY, f64::max);
+                assert!(low.abs() < 1e-9 && (high - 30.0).abs() < 1e-9, "{why}: the cage runs from {low} to {high}");
+                let ids: Vec<usize> = (0..points.len()).collect();
+                let dragged: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 3.0, 0.0], p)).collect();
+                run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": dragged}));
+                run(&mut s, "form.prototype.commit", json!({}));
+
+                let vectors = s.doc.features.iter().find_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::EditFace { field, .. } => Some(field.vectors.clone()),
+                    _ => None,
+                });
+                let vectors = vectors.expect("the Edit Face");
+                assert!(!vectors.is_empty() && vectors.iter().all(|&v| near(v, kept)), "{why}: {vectors:?}");
+                let bounds = s.world_state().unwrap().body(stands).unwrap().body.exact_bounds().unwrap();
+                let (low, high) = if along == 1 { (bounds.min.y - 3.0, bounds.max.y - 3.0) } else { (bounds.min.x, bounds.max.x) };
+                assert!(low.abs() < 1e-6 && (high - 30.0).abs() < 1e-6, "{why}: the sheet runs from {low} to {high}");
+            }
+        }
+    }
+}
+
 /// A hidden body given by name has its face edited, on the model and in Form mode, as one on a
 /// moved part already did: a 10 cube's top raised by 2 makes 10 x 10 x 12 = 1200 mm^3. Without the
 /// name the pick is one on screen, and is refused.
