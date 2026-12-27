@@ -748,6 +748,7 @@ pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], mad
     /// How much of the volume a body's own measure may differ by and still be the same.
     const SAME_VOLUME: f64 = 1e-9;
     let (&[face], &[at]) = (faces, at) else { return Ok(()) };
+    use solidcraft_math::{PlaneGeom as _, Vec3Geom as _};
     if body.material_region_count() < 2 {
         return Ok(());
     }

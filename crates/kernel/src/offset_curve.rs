@@ -408,6 +408,7 @@ fn curve_side(curve: &Curve, range: [f64; 2], sheet: &OnSurface<'_>, toward: Vec
             Err(_) if crate::blend::cancelled() => return Err(crate::watch::cancelled_error("offset curve")),
             Err(_) => continue,
         };
+        use solidcraft_math::Vec3Geom as _;
         let Some(dir) = closest(&o.curve, span, at_foot).and_then(|(_, q)| (q - at_foot).normalized()) else { continue };
         let across = (toward - at_foot).dot(dir);
         if across.abs() <= on.max(step * 1e-3) {
