@@ -112,6 +112,32 @@ pub fn split_at(
     Some((from_homogeneous(&left)?, from_homogeneous(&right)?))
 }
 
+/// The part of rational piece `s` between its parameters `from` and `to` (0 ≤ `from` < `to` ≤ 1), read
+/// off `s` itself: control `i` of `n` is the blossom of the homogeneous controls at `from` taken
+/// `n − i` times and `to` taken `i` times. A part of a part would take a parameter divided by what is
+/// left of the piece, which rounds to 1 for two cuts within the last 1e-15 or so, where weights far
+/// apart can still hold much of the curve. Parts that share a parameter meet to the bit. `None` for
+/// a piece that is not rational, or where a part's weights are not positive and finite.
+pub fn between(s: &Seg2, from: f64, to: f64) -> Option<Seg2> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    let (h, k) = (homogeneous(n, p, w), degree(n));
+    let blossom = |i: usize| {
+        (0..k)
+            .fold(h.clone(), |row, step| {
+                let t = if step < k - i { from } else { to };
+                row.iter()
+                    .zip(row.iter().skip(1))
+                    .map(|(a, b)| lerp(*a, *b, t))
+                    .collect()
+            })
+            .first()
+            .copied()
+    };
+    from_homogeneous(&(0..=k).map(blossom).collect::<Option<Vec<_>>>()?)
+}
+
 /// The piece the other way round: the control points and the weights reversed.
 pub fn reversed(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> Seg2 {
     let (mut p, mut w) = (*p, *w);
@@ -1077,6 +1103,31 @@ mod tests {
             "{}",
             s.area_term()
         );
+    }
+
+    /// The part between 0.2 and 0.7 runs along the piece there evenly in its parameter; the parts
+    /// before and after it are those of a split, to the bit, and all three meet to the bit. A line
+    /// has no such part.
+    #[test]
+    fn a_part_between_two_parameters_is_the_pieces_own() {
+        let s = quarter();
+        let part = |from: f64, to: f64| between(&s, from, to).unwrap();
+        let (before, middle, after) = (part(0.0, 0.2), part(0.2, 0.7), part(0.7, 1.0));
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let q = s.point_at(0.2 + 0.5 * t);
+            assert!(middle.point_at(t).dist(q) < 1e-12, "{t}");
+        }
+        assert_eq!((before, after), (s.split_at(0.2).0, s.split_at(0.7).1));
+        assert_eq!(
+            (before.end(), middle.end()),
+            (middle.start(), after.start())
+        );
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(1.0, 0.0),
+        };
+        assert_eq!(between(&line, 0.2, 0.7), None);
     }
 
     /// A conic's slope numerator against its closed form: for `A = (a0, w a1, a2)` and `W = (1,

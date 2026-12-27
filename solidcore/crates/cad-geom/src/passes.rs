@@ -97,7 +97,11 @@ fn one_pass(seg: &Seg2, first: &Pass, later: &Pass, tol: f64) -> bool {
                 .all(|p| p.dist(first.by) <= 4.0 * tol))
 }
 
-/// The parameters inside a segment, away from its ends by more than a rounding.
+/// The parameters inside a segment, away from its ends by more than a rounding. Of a rational piece
+/// this leaves out the more of its curve the further apart its weights are: with inner weights `r`
+/// times an end one, some `n r 10⁻⁹` of the first leg of its control polygon at that end (0.03 mm of
+/// a cubic's leg of 10 mm at `r = 10⁶`). A point there is no pass. It is the least that
+/// [`Seg2Geom::split_at`] splits off, so a finer test here alone would give a part it cannot.
 const INSIDE: std::ops::Range<f64> = 1e-9..1.0 - 1e-9;
 
 /// Adds the polyline of `piece`, which runs `along` the whole segment, to `out`: all but its

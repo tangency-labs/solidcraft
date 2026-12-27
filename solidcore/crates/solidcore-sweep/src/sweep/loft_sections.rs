@@ -662,16 +662,15 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
             let (l, r) = split_span(&span(s)?, t);
             Some((bezier(s, &l)?, bezier(s, &r)?))
         }
-        // mixed as `(1 − t) a + t b`, which keeps its digits where the weights crowd the curve
-        // into the last 1e-13 of `t`; `a + (b − a) t` does not
-        Seg2::Rational { .. } => {
-            let cad_values::Seg2::Rational { n, p, w } = rational(s)? else {
-                return None;
-            };
-            let (l, r) = cad_geom::rational_piece::split_at(n, &p, &w, t)?;
-            Some((from_rational(&l)?, from_rational(&r)?))
-        }
+        Seg2::Rational { .. } => Some((rational_between(s, 0.0, t)?, rational_between(s, t, 1.0)?)),
     }
+}
+
+/// The piece of a rational segment between two of its parameters. It is mixed as `(1 − t) a + t b`,
+/// which keeps its digits where the weights crowd the curve into the last 1e-13 of `t`;
+/// `a + (b − a) t` does not.
+fn rational_between(s: &Seg2, from: f64, to: f64) -> Option<Seg2> {
+    from_rational(&cad_geom::rational_piece::between(&rational(s)?, from, to)?)
 }
 
 /// How many times its own length a loop must lie from the plane's origin before its area and
@@ -981,6 +980,11 @@ impl Traced {
                         let pieces = (conic(&l)?, conic(&r)?);
                         rest_h = Some(r);
                         pieces
+                    }
+                    // by the segment's own parameters: `u` rounds to 1 for two cuts close to its
+                    // end, where weights far apart can still hold much of its length
+                    None if matches!(s, Seg2::Rational { .. }) => {
+                        (rational_between(s, done, t)?, rational_between(s, t, 1.0)?)
                     }
                     None => split_at(&rest, u)?,
                 };
@@ -6007,6 +6011,46 @@ mod tests {
             assert_eq!(from_middle.segs.len(), 5, "{inner:?}");
             let q = from_middle.segs[0].start();
             assert!(middle(q), "{inner:?}: started at {q:?}");
+        }
+    }
+
+    /// The same straight bottom cut twice or more, the last cuts within 2.3·10⁻¹⁶ of the parameter's
+    /// end (the review): each vertex is the bottom's own point there, by exact arithmetic, and the
+    /// pieces meet and have its length. Taken from what the cut before left, 1 − 1.1·10⁻¹⁶ after 0.3
+    /// rounds to the end itself, 0.013 further on.
+    #[test]
+    fn cuts_one_after_another_in_a_crowded_piece_land_at_their_own_parameters() {
+        let n = crate::prism::profile::MAX_BEZIER_CTRL;
+        let (mut q, mut w) = (vec![p(0.0, 0.0); n], vec![0.0; n]);
+        q[..4].copy_from_slice(&[0.0, 1.0, 2.0, 40.0].map(|x| p(x, 0.0)));
+        w[..4].copy_from_slice(&[1e-6, 1e6, 1e6, 1e-6]);
+        let bottom = Seg2::Rational {
+            n: 3,
+            p: q.try_into().unwrap(),
+            w: w.try_into().unwrap(),
+        };
+        let l = Traced {
+            segs: vec![bottom],
+            from: vec![vec![0]],
+            hard: Vec::new(),
+            marks: Vec::new(),
+        };
+        let first = (0.3, 1.3000000000009508);
+        let before = (1.0 - f64::EPSILON, 39.97470376571559);
+        let last = (0.9999999999999999, 39.987347671591166);
+        for cuts in [vec![first, last], vec![first, before, last]] {
+            let out = l
+                .cut(&[cuts.iter().map(|(t, _)| *t).collect()], &[])
+                .unwrap();
+            assert_eq!(out.segs.len(), cuts.len() + 1);
+            for (pair, (t, x)) in out.segs.windows(2).zip(&cuts) {
+                assert_eq!(pair[0].end(), pair[1].start(), "{t}");
+                let q = pair[1].start();
+                assert!(dist(q, p(*x, 0.0)) < 1e-9, "at {t}: {q:?} against {x}");
+            }
+            let long: Vec<f64> = out.segs.iter().map(length).collect();
+            assert!(long.iter().all(|l| *l > 0.01), "{long:?}");
+            assert!((long.iter().sum::<f64>() - 40.0).abs() < 1e-5, "{long:?}");
         }
     }
 
