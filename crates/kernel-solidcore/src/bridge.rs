@@ -553,6 +553,53 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
     Ok(out)
 }
 
+/// How much of a unit direction a tangent plane must hold for its projection to be a direction
+/// there and not the rounding of the points it was read from ([`frames_round`]).
+const SQUARE: f64 = 1e-3;
+
+/// The frames of two closed chains that a surface is built between station by station, `a`'s and
+/// `b`'s (each a body, its face and a chain of that face's edges). Two rims start wherever their
+/// edges do, so neither start decides anything here: `b`'s stations run from its own, `a`'s from
+/// where they pair best with them, the same way round ([`pair_with`]) (at `a`'s own start where
+/// that pairs as closely), and each frame leaves towards its partner, projected into its face's
+/// tangent plane. `None` where that says nothing: either chain is open, or a frame's partner
+/// stands square to its face (within [`SQUARE`]), or beside the face, so no direction in the
+/// tangent plane leads there.
+pub fn frames_round(a: (&Body, usize, &Chain), b: (&Body, usize, &Chain), count: usize) -> Result<Option<[Vec<Frame>; 2]>> {
+    if !(2..=4097).contains(&count) {
+        return Err(KernelError::Invalid("a bridge needs 2 to 4097 stations".into()));
+    }
+    if !(chain_closes(a.0, a.2) && chain_closes(b.0, b.2)) {
+        return Ok(None);
+    }
+    let (line_a, line_b) = (ChainLine::of(a.0, a.2)?, ChainLine::of(b.0, b.2)?);
+    let stations_b = line_b.stations(count, 0.0, false)?;
+    let cost = |stations: &[Station]| -> f64 { stations.iter().zip(&stations_b).map(|(p, q)| p.p.dist(q.p)).sum() };
+    let mut stations_a = pair_with(&stations_b, &line_a, None)?;
+    let least = cost(&stations_a);
+    // The search for the start ends a hair beside a vertex the least lies on: where the chain's
+    // own start pairs as closely, to the rounding of the cost, it is the start (see `pair_with`).
+    let sizes: f64 = stations_a.iter().zip(&stations_b).map(|(p, q)| p.p.len() + q.p.len()).sum();
+    for backwards in [false, true] {
+        let own = line_a.stations(count, 0.0, backwards)?;
+        let c = cost(&own);
+        if c - least <= 8.0 * f64::EPSILON * (c + sizes) {
+            stations_a = own;
+            break;
+        }
+    }
+    let read = |(body, face, chain): (&Body, usize, &Chain), line: &ChainLine, stations: &[Station], partners: &[Station]| -> Option<Vec<Frame>> {
+        let faces = vec![face; chain.len()];
+        let one = |(p, q): (&Station, &Station)| {
+            let towards = q.p - p.p;
+            let frame = frames_on(body.record(), &faces, std::slice::from_ref(p), line, Leave::Along(towards)).ok()?.pop()?;
+            (!cad_geom::axis_geom::is_square_to(towards, frame.leave, SQUARE * p.p.dist(q.p))).then_some(frame)
+        };
+        stations.iter().zip(partners).map(one).collect()
+    };
+    Ok(read(a, &line_a, &stations_a, &stations_b).zip(read(b, &line_b, &stations_b, &stations_a)).map(|(a, b)| [a, b]))
+}
+
 /// A support surface read at stations: the surface, where its parameters run (a periodic
 /// direction without bound), whether its face is used along its natural normal, and how close a
 /// station must lie to it.
