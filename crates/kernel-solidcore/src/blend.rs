@@ -1325,19 +1325,6 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::measure(&b.body).map(|m| m.volume)
     }
 
-    fn moved_aside(&self, fill: &Traced, hole: &solidcore_ops::LeaningRim) -> Result<Option<f64>> {
-        let Some(form) = fill.body.ops_body() else { return Ok(None) };
-        match solidcore_ops::moved_aside(&form.0, hole) {
-            Ok(aside) => Ok(Some(aside)),
-            Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
-            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
-                Err(crate::body::ops_failure("measuring the opening over a hole", e))
-            }
-            // Deliberate: what can't be measured is asked by its volume instead.
-            Err(_) => Ok(None),
-        }
-    }
-
     fn closed(&self, b: Traced) -> Result<Traced> {
         Ok(Traced { body: closed(self.body, b.body)?, from: b.from })
     }

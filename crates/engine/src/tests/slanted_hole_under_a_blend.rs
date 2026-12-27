@@ -242,17 +242,12 @@ fn a_chamfer_over_a_low_boss_leaves_its_blind_hole_open_into_a_leaning_wall() {
     assert!((made[0] - made[1] - open).abs() < 1e-5, "{made:?} against {open}");
 }
 
-/// An oval hole that leans `lean` towards the wall for each unit up, its rim `high` inside the far
-/// side of a chamfer of 4, can't be cut along its way through the chamfer. The opening straight over
-/// its mouth stands for its own up to 0.01 aside and is refused past that. Nearest the wall the
-/// chamfer is `high` over the rim, and the hole's own way comes out of it `high / (1 - lean)` up:
-/// both come out on the chamfer, `2.sqrt() * lean * high / (1 - lean)` from each other, square to
-/// the rim there.
+/// An oval hole at an angle can't be cut along its way through a chamfer, so the chamfer is open
+/// straight over the hole's mouth, whatever the hole leans (`lean` towards the wall for each unit
+/// up) and wherever its rim ends (`high` inside the far side of a chamfer of 4).
 #[test]
-fn an_oval_hole_at_an_angle_is_refused_only_past_a_hundredth_aside() {
-    for (high, aside, builds) in [(0.25, 0.0098, true), (0.25, 0.0102, false), (0.25, -0.0098, true), (0.25, -0.0102, false), (0.1, 0.005, true)] {
-        let per = aside / (2.0_f64.sqrt() * high);
-        let lean = per / (1.0 + per);
+fn a_chamfer_over_an_oval_hole_at_an_angle_is_open_straight_over_its_mouth() {
+    for (high, lean) in [(0.25, 0.027_f64), (0.25, 0.03), (0.25, -0.03), (0.1, 0.035), (0.25, 0.22)] {
         let long = (1.0 + lean * lean).sqrt();
         let [major, minor] = [0.8, 0.5];
         let reach = minor * long;
@@ -263,11 +258,6 @@ fn an_oval_hole_at_an_angle_is_refused_only_past_a_hundredth_aside() {
         run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 60, "operation": "cut"}));
-        if !builds {
-            let refused = s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 4}));
-            assert!(refused.is_err(), "{high} {aside}: built");
-            continue;
-        }
         // what stands over the mouth, in 10,000 strips along the wall
         let strip = high / 10_000.0;
         let open: f64 = (0..10_000)
@@ -278,7 +268,7 @@ fn an_oval_hole_at_an_angle_is_refused_only_past_a_hundredth_aside() {
             })
             .sum();
         let (added, want) = (chamfered(&mut s), CHAMFER - open);
-        assert!((added - want).abs() < 1e-5, "{high} {aside}: {added} against {want}");
+        assert!((added - want).abs() < 1e-5, "{high} {lean}: {added} against {want}");
     }
 }
 
@@ -322,10 +312,11 @@ fn a_chamfer_clear_of_an_oval_hole_at_an_angle_builds_on_a_long_part() {
 }
 
 /// An oval hole at an angle through a short pin that a chamfer covers is never filled, however long
-/// the part and however far aside the hole has moved below the face: its way isn't known, so the
-/// chamfer is refused. Up to 0.73.0 the chamfer left the whole pin open.
+/// the part and however far aside the hole has moved below the face. Its way isn't known, so the
+/// chamfer leaves the whole pin open: over a foot of radius 0.7 whose middle is 2 from the wall, where
+/// the chamfer is 2 high.
 #[test]
-fn a_chamfer_over_a_pin_with_an_oval_hole_at_an_angle_is_refused_on_a_long_part_too() {
+fn a_chamfer_over_a_pin_with_an_oval_hole_at_an_angle_leaves_the_pin_open_on_a_long_part_too() {
     for length in [40, 100, 300] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": length, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
@@ -337,7 +328,26 @@ fn a_chamfer_over_a_pin_with_an_oval_hole_at_an_angle_is_refused_on_a_long_part_
         run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [0.3, 0], "minor_radius": 0.2}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 60, "operation": "cut"}));
-        let made = s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 4}));
-        assert!(made.is_err(), "{length}: built");
+        // 8 for each unit along the wall, less what stands over the 0.2 of the cut-out inside it
+        let want = 8.0 * f64::from(length) - 3.0 * 0.2 * 0.2 / 2.0 - PI * 0.49 * 2.0;
+        let added = chamfered(&mut s);
+        assert!((added - want).abs() < 1e-5, "{length}: {added} against {want}");
+    }
+}
+
+/// A block that stands on the floor over half of a round hole at an angle: the chamfer that covers
+/// both builds, open straight over the block and the other half of the hole's mouth. The mouth is 0.5
+/// wide each way along the wall, the block 1 by 1.6, and the middle of both is 2 from the wall, where
+/// the chamfer is 2 high.
+#[test]
+fn a_chamfer_over_a_block_that_covers_half_of_a_hole_at_an_angle_builds() {
+    for lean in [0.035_f64, 0.18] {
+        let mut s = Session::default();
+        step(&mut s);
+        slanted(&mut s, [10.0, 2.0, lean], 0.5);
+        run(&mut s, "solid.box", json!({"corner": [10, -12.8, 10], "length": 1, "width": 1.6, "height": 0.5, "operation": "join"}));
+        let half = 0.5 * PI * 0.25 * (1.0 + lean * lean).sqrt();
+        let (added, want) = (chamfered(&mut s), CHAMFER - 2.0 * (1.6 + half));
+        assert!((added - want).abs() < 1e-5, "{lean}: {added} against {want}");
     }
 }
