@@ -24008,6 +24008,77 @@ fn a_block_with_small_corner_rounds_shells_far_from_the_origin() {
     }
 }
 
+/// solidcraft#13701: an 80 x 79 x 32.5 block with a pocket 74 x 73 in its top that leaves
+/// walls of 3 and a floor of 2.5. The floor is drafted about the pocket's end wall x = 77,
+/// pulled along -x, so it falls by `(77 - x) t`, `t` the angle's tangent, and by `74 t` at
+/// the other end wall, x = 3.
+///
+/// At 1.9 degrees that is 2.455: the floor stays above the underside and the topology is the
+/// block's. At 2 and 5 degrees it is 2.584 and 6.474: from `l = 2.5 / t` past the end wall
+/// the floor would lie below the underside, so the pocket opens there in a slot 73 wide and
+/// `74 - l` long. The slot adds no face. The floor's edge at x = 3 gives way to the slot's
+/// four edges in the underside, and that edge's two ends to the slot's four corners.
+///
+/// The pocket takes `73 (74 x 30 + t 74^2 / 2)`, less the wedge of it below the underside,
+/// `73 t (74 - l)^2 / 2`. The draft gave a body whose floor ran on below an underside that
+/// stayed closed. It subtracted that wedge too, although it lies outside the block.
+#[test]
+fn a_pocket_floor_drafted_through_the_underside_opens_a_slot_there() {
+    all_fixes();
+    // 1.9, 2 and 5 degrees: (radians, the tangent, faces, edges and vertices)
+    let rows: [(f64, f64, [usize; 3]); 3] = [
+        (
+            0.033_161_255_787_892_26,
+            0.033_173_416_604_132_68,
+            [11, 24, 16],
+        ),
+        (
+            0.034_906_585_039_886_59,
+            0.034_920_769_491_747_73,
+            [11, 27, 18],
+        ),
+        (
+            0.087_266_462_599_716_47,
+            0.087_488_663_525_924_01,
+            [11, 27, 18],
+        ),
+    ];
+    for (angle, t, counts) in rows {
+        let body = make_box([0.0; 3], [80.0, 79.0, 32.5]).unwrap();
+        let pocket = make_box([3.0, 3.0, 2.5], [74.0, 73.0, 40.0]).unwrap();
+        let body = crate::boolean::boolean(body, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - 2.5).abs() < 1e-9 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle).unwrap();
+        // the slot's length, none where the floor stays above the underside
+        let slot = (74.0 - 2.5 / t).max(0.0);
+        let below = 73.0 * t * slot * slot / 2.0;
+        let taken = 73.0 * (74.0 * 30.0 + t * 74.0 * 74.0 / 2.0) - below;
+        let want = 80.0 * 79.0 * 32.5 - taken;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "tan {t}: volume {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), counts, "tan {t}");
+        // the slot is at the far end, x = 3: just above the underside there is no material at
+        // x = 4, and there is at x = 76
+        let far = if slot > 0.0 {
+            crate::PointClass::Outside
+        } else {
+            crate::PointClass::Inside
+        };
+        assert_eq!(body.classify_point([4.0, 40.0, 0.01]).unwrap(), far);
+        let near = body.classify_point([76.0, 40.0, 0.01]).unwrap();
+        assert_eq!(near, crate::PointClass::Inside, "tan {t}");
+        assert!(body.is_manifold_solid().unwrap(), "tan {t}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "tan {t}: {}", report.text);
+    }
+}
+
 /// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
 /// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
 /// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with
