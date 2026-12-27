@@ -1629,6 +1629,19 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// Tells the threads drawing the Home pictures to stop, without waiting for them: for a host about
+    /// to start the app again, which may end this process at once. Only the mark of a recent design cut off
+    /// by it is waited for, shortly: left behind, it would keep the design from being built at the next start.
+    /// [`Self::finish_gpu_work`] or dropping the app then waits for the threads.
+    ///
+    /// `within` is how long it waits for the mark. A host that closes calls this first with no wait at all, before
+    /// anything a build needs is shut down: a design that finds no renderer then would be marked as having no
+    /// picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_home_pictures(&self, within: std::time::Duration) {
+        home::stop_pictures_within(&self.home, within);
+    }
+
     /// For a host that ends the process without dropping the app: waits for the GPU work
     /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
     /// off can crash the graphics driver.
@@ -4122,6 +4135,11 @@ impl SolveApp {
             let _ = self.run(id, json!({}));
             return;
         }
+        // They act on the selected features and folders, and the ribbon keeps its tab.
+        if matches!(id, "timeline.group" | "timeline.move_to_group") {
+            timeline_folders::start(self, id, opener);
+            return;
+        }
         // A display choice opens its choices, as the navigation bar's menus do: run with no
         // parameters it could only fail (#8868); so does the selection filter's mode (#11505). The choices menu is not the command's ribbon
         // place, so the ribbon keeps its tab however the menu was opened (#10540).
@@ -6191,7 +6209,7 @@ impl SolveApp {
             || self.workshop.ask.is_some()
             || self.existing_drawing.is_some()
             || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
-            || !self.recoverable.is_empty()
+            || !recovery_ui::offered(self).is_empty()
     }
 
     /// The design's own FRONT and TOP changed (#6455): the camera takes them and keeps the picture
@@ -7180,6 +7198,7 @@ impl SolveApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         frame_watch::ui_begins(self);
+        recovery_ui::advance_offer(self, ui.ctx());
         // Each drawing asks for its rings again: a layout re-pass whose pointer moved to another
         // row asks for that row's face alone, not both ([`refused_part::next_frame`]).
         self.viewport.refused_ring_drawn = true;
@@ -8319,6 +8338,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_driven",
     "tab.view.move_to_window",
     "timeline.edit",
+    "timeline.move_to_group",
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
