@@ -876,6 +876,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let mut others = sk.clone();
     others.links.retain(|l| l.id != link);
     let (src, placement) = super::sketch_project::pick(s, &doc, id, &others, reference, cmd, true, super::sketch_project::PickedIn::Component)?;
+    let wire_ids = |sk: &Sketch| sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect::<Vec<_>>();
+    let before = wire_ids(&sk);
     super::sketch_project::refresh(s, &doc, id, &mut sk);
     let mut scratch = sk.clone();
     let what = src.describe();
@@ -885,7 +887,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let used: std::collections::BTreeSet<usize> = curves.iter().filter_map(|c| scratch.curves.get(*c)).flat_map(|c| c.kind.point_ids()).collect();
     let mut geom: Vec<LinkGeom> = curves.iter().filter_map(|c| scratch.curve_link_geom(*c)).collect();
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
-    let wires: Vec<Vec<cad_values::Vec3>> = scratch.link_wires(&fresh).iter().filter_map(|w| scratch.wires.get(*w).map(|w| w.pts.clone())).collect();
+    let made: Vec<_> = scratch.link_wires(&fresh).into_iter().filter_map(|w| scratch.wires.get(w)).collect();
+    let wires: Vec<Vec<cad_values::Vec3>> = made.iter().map(|w| w.pts.clone()).collect();
+    let sources: Vec<solidcraft_sketch::WireSource> = made.iter().map(|w| w.source.clone()).collect();
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;
@@ -904,8 +908,22 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    sk.set_link_wires(&link, &wires)?;
-    let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    // The repaired reference may be another edge, where a place along the old one says nothing: the
+    // ids go by the pieces and their order alone.
+    let placeless: Vec<_> = sources.iter().map(|s| solidcraft_sketch::WireSource { piece: s.piece.clone(), spans: Vec::new() }).collect();
+    sk.set_link_wires_from(&link, &wires, &placeless, &[])?;
+    sk.set_link_wire_sources(&link, &sources)?;
+    let mut update = sk.relink(&link, &geom, &new.curve_edges)?;
+    // The 3D curves the new source doesn't make: the 3D constraints and the blends on them would name
+    // curves the sketch no longer has.
+    let now = wire_ids(&sk);
+    let went: Vec<String> = before.into_iter().filter(|w| !now.contains(w)).collect();
+    let on_gone = |c: &&solidcraft_sketch::WireConstraint| c.kind.wires().iter().any(|w| went.iter().any(|gone| gone == w));
+    update.dropped.extend(sk.wire_constraints.iter().filter(on_gone).map(|c| c.id.clone()));
+    for w in &went {
+        sk.drop_wire_constraints_on(w);
+    }
+    sk.release_blends_on(&went);
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;

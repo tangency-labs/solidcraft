@@ -3103,6 +3103,35 @@ fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
     }
 }
 
+/// A row of spots stays on the face clicked where its edge runs on smoothly round a bend: the
+/// upper sheet (40 x 40 x 1) turns up at x = 18 through an inside bend of radius 3, so its top
+/// face ends at x = 15 and its edge at y = -20 is 35 mm long, from x = -20, with the bend's arc
+/// tangent to it. Five spots 5 mm in lie in the middle of each 7 mm: x = -16.5, -9.5, -2.5, 4.5
+/// and 11.5, at y = -15.
+#[test]
+fn a_row_beside_a_bend_stays_on_the_flat_face_clicked() {
+    let [lower, flat] = sheets(false);
+    let web = block([18.0, -20.0, 2.5], [20.0, 20.0, 20.0]);
+    let sharp = solidcraft_kernel::boolean(&flat, &web, BoolOp::Union).unwrap().unwrap();
+    let upper = solidcraft_kernel::fillet(&sharp, &[[18.0, 0.0, 2.5].into()], 3.0).unwrap();
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let edge = (0..upper.edge_count())
+        .find(|&e| solidcraft_kernel::picks::edge_distance(&upper, e, [-2.5, -20.0, 2.5].into()).unwrap().is_some_and(|d| d < 1e-9))
+        .expect("the top edge at y = -20");
+    let line = WeldPick { edge: Some([-2.5, -20.0, 2.5]), face: None, ..face("upper", edge, [-2.5, -20.0, 2.5]) };
+    let picks = vec![("line", vec![line]), ("point", vec![face("upper", top, [-10.0, 0.0, 2.5])])];
+    let s = saved("spot", &[("d", 5.0), ("o", 5.0), ("n", 5.0)], picks, |_| {});
+    let made = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let mut middles: Vec<[f64; 2]> =
+        made.bodies.iter().map(|b| b.exact_bounds().unwrap()).map(|b| [(b.min.x + b.max.x) * 0.5, (b.min.y + b.max.y) * 0.5]).collect();
+    middles.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    middles.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-3);
+    let want = [-16.5, -9.5, -2.5, 4.5, 11.5];
+    assert_eq!(middles.len(), want.len(), "{middles:?}");
+    assert!(middles.iter().zip(want).all(|(m, x)| (m[0] - x).abs() < 1e-3 && (m[1] + 15.0).abs() < 1e-3), "{middles:?}");
+}
+
 /// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
 /// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
 /// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces

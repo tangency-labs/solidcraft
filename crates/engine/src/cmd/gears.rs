@@ -362,7 +362,8 @@ fn check_tooth_picks(s: &Session, profile: u64, solid: u64, cmd: &str) -> Result
         });
         sketch.links.iter().any(|l| {
             reads(&l.source) || l.face_name.iter().chain(&l.edge_name).chain(&l.vertex_name).chain(&l.curve_edges).chain(&l.omit_edges).any(named)
-        }) || held.any(|plane| reads(&plane.source) || plane.face_name.iter().any(named))
+        }) || sketch.wires.iter().any(|w| named(&w.source.piece))
+            || held.any(|plane| reads(&plane.source) || plane.face_name.iter().any(named))
     };
     for f in &s.doc.features {
         let picks = f.kind.input_sketches().contains(&profile) || f.face_names.iter().chain(&f.edge_names).any(|n| n.contains(&side));

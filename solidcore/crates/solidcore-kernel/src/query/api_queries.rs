@@ -926,13 +926,19 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
 /// upstream). A point further than `r` from this box is further than `r` from the face by any
 /// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
-/// search.
+/// search. The loose box misses where a face linear in one direction bulges at a knot between its
+/// edges, so this one takes that face's surface box too
+/// ([`crate::query::face::p1::bulging_linear_face_box`]).
 ///
 /// # Errors
 ///
-/// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
+/// Those of [`face_bounding_box`] and of the face's surface box; [`SolidError::NotFound`] for a
+/// dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
+    if let Some(bulge) = crate::query::face::p1::bulging_linear_face_box(k, brep, face)? {
+        x = x.union(&bulge);
+    }
     x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
 }

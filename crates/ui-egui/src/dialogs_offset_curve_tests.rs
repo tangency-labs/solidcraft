@@ -254,7 +254,7 @@ fn edit_reopens_the_offset_curve_and_ok_changes_it_in_place() {
     assert!((ys.clone().fold(f64::INFINITY, f64::min)).abs() < 1e-9 && (ys.fold(f64::NEG_INFINITY, f64::max) - 30.0).abs() < 1e-9);
 }
 
-/// The status line's words for a reply, and none for a reply without a deviation.
+/// The status line's words for a reply, its first warning after them, and none for a reply without a deviation.
 #[test]
 fn the_status_line_gives_the_deviation_and_a_cut() {
     assert_eq!(
@@ -266,6 +266,11 @@ fn the_status_line_gives_the_deviation_and_a_cut() {
         solidcraft_ui_text::format("ui.offset_curve_done_clipped", &[("deviation", "0.000000")])
     );
     assert_eq!(status(&json!({"link": "j1"})), None);
+    // the first of its warnings after them
+    assert_eq!(
+        status(&json!({"deviation": 0.0, "clipped": true, "warnings": ["the offset stays on one face.", "more"]})).unwrap(),
+        format!("{} the offset stays on one face.", solidcraft_ui_text::format("ui.offset_curve_done_clipped", &[("deviation", "0.000000")]))
+    );
 }
 
 /// Remember dialog values on: an Edit's OK keeps its values for the next Offset Curve, but not
@@ -309,4 +314,50 @@ fn a_new_offset_curve_after_an_edit_adds_a_curve_and_keeps_the_edited_one() {
     assert_eq!(now[1].2.len(), 1);
     let pts = wire_points(&h, &now[1].2[0]);
     assert!(pts.iter().all(|q| (q.x - 8.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{pts:?}");
+}
+
+/// A distance typed as an expression of a parameter (#34047): an offset curve made with `L / 2`
+/// (L = 12 mm) in a straight line from the line x = 20, toward x = 30, is the line x = 26. Edit
+/// shows the expression, OK sends it as typed (the curve keeps following L) and no `measure`, and
+/// the link stays straight. With the sketch finished and L = 16 mm the curve is the line x = 28.
+#[test]
+fn edit_keeps_a_distance_expression_and_the_measure() {
+    let (mut h, mark, line) = plate();
+    h.app.run("parameters.add", json!({"name": "L", "expression": "12 mm"})).unwrap();
+    let made = h
+        .app
+        .run(
+            "surface.offset_curve",
+            json!({"face": [30, 15, 0], "body": "Plate", "from": {"sketch": mark, "curve": line}, "distance": "L / 2", "measure": "straight"}),
+        )
+        .unwrap();
+    h.settle();
+    let (link, wire) = (made["link"].as_str().unwrap().to_string(), made["wires"][0].as_str().unwrap().to_string());
+    assert!(wire_points(&h, &wire).iter().all(|q| (q.x - 26.0).abs() < 1e-9));
+    let expr = match &links(&h)[0].1 {
+        LinkSource::FaceOffset { distance_expr: Some(e), .. } => e.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(edit(&mut h.app, &link));
+    h.settle();
+    assert_eq!(opts(&h).distance, expr);
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p["distance"], json!(expr));
+    assert!(p.get("measure").is_none(), "{p}");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert!(matches!(
+        &links(&h)[0].1,
+        LinkSource::FaceOffset { distance_expr: Some(e), measure: solidcraft_engine::sketch::FaceOffsetMeasure::Straight, .. } if *e == expr
+    ));
+    // the sketch finished, the model rebuilt with L = 16 mm
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("parameters.change", json!({"name": "L", "expression": "16 mm"})).unwrap();
+    h.settle();
+    let st = h.app.session.model.state();
+    let sk = &st.sketch(sid).unwrap().sketch;
+    let pts = &sk.wires[sk.wire_index(&wire).unwrap()].pts;
+    assert!(!pts.is_empty() && pts.iter().all(|q| (q.x - 28.0).abs() < 1e-9), "{pts:?}");
 }

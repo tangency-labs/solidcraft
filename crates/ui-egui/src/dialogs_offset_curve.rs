@@ -8,7 +8,8 @@
 //! An offset curve is a link of its sketch, not a feature of its own: Edit Offset Curve (the
 //! context menu of its 3D curve) reopens the dialog with the link's stored values, and OK changes
 //! that link in place (`surface.offset_curve`'s `link`). The dialog computes nothing: the lengths
-//! are the design's expressions evaluated to mm, the rest is the command's.
+//! are the design's expressions evaluated to mm (a distance naming a parameter goes as typed, and
+//! the curve follows it), the rest is the command's; an edit keeps the curve's measure.
 
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -87,6 +88,9 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
         _ => return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_from").to_string()),
     };
     let distance = length(app, "Distance", &o.distance)?;
+    // A distance naming a parameter goes as typed, so the curve keeps it and follows it (#34047).
+    let typed = o.distance.trim();
+    let distance = if solidcraft_engine::doc::expr::references(typed).is_empty() { json!(distance) } else { json!(typed) };
     let mut p = json!({"face": [point.x, point.y, point.z], "body": body, "from": from, "distance": distance});
     if !o.tolerance.trim().is_empty() {
         p["tolerance"] = json!(length(app, "Tolerance", &o.tolerance)?);
@@ -104,7 +108,7 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
 /// its face and what it is offset from picked again where they are stored, its numbers in the
 /// design's unit. `None` when `source` is not an offset curve.
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(OffsetCurveOpts, Vec<SelInput>)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } = source else { return None };
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, distance_expr, .. } = source else { return None };
     let s = &app.session;
     let only = |b: &str| (!b.is_empty()).then_some(b.to_string());
     let face = crate::dialogs::face_sel_on(s, only(body).as_deref(), *at);
@@ -114,7 +118,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Offs
         _ => None,
     };
     let o = OffsetCurveOpts {
-        distance: crate::length_input::model(&s.doc, *distance),
+        distance: distance_expr.clone().unwrap_or_else(|| crate::length_input::model(&s.doc, *distance)),
         flip: *flip,
         tolerance: tolerance.map(|t| crate::length_input::model(&s.doc, t)).unwrap_or_default(),
         link: Some(link.to_string()),
@@ -150,11 +154,17 @@ pub fn edit(app: &mut SolveApp, link: &str) -> bool {
 }
 
 /// What the status line says after OK: the deviation the command reports, and whether the face's
-/// edge cut the curve short. `None` for a reply without a deviation.
+/// edge cut the curve short, then the first of its warnings (why it did not run on across a smooth
+/// edge). `None` for a reply without a deviation.
 pub fn status(reply: &Value) -> Option<String> {
     let deviation = reply.get("deviation").and_then(Value::as_f64)?;
     let id = if reply.get("clipped").and_then(Value::as_bool).unwrap_or(false) { "ui.offset_curve_done_clipped" } else { "ui.offset_curve_done" };
-    Some(solidcraft_ui_text::format(id, &[("deviation", &format!("{deviation:.6}"))]))
+    let mut said = solidcraft_ui_text::format(id, &[("deviation", &format!("{deviation:.6}"))]);
+    if let Some(w) = reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+        said.push(' ');
+        said.push_str(w);
+    }
+    Some(said)
 }
 
 #[cfg(test)]

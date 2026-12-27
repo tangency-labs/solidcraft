@@ -1,5 +1,6 @@
 //! Contract and reply of `surface.offset_curve` (`cmd/surface_offset_curve.rs`, #22414): a curve
-//! at a distance from an edge of a face, or from a curve lying on it, measured along the face.
+//! at a distance from an edge of a face, or from a curve lying on it, measured along the face or
+//! in a straight line (#34047).
 //!
 //! Whether the face, the edge or the sketch curve exist, and whether the curve lies on the face,
 //! are the handler's (and the design's) to check.
@@ -14,7 +15,7 @@ use serde_json::Value;
 use super::check::whole;
 use super::motion::require;
 use super::sketch_project::LinkMade;
-use super::types::Point3;
+use super::types::{Point3, not_blank_pattern};
 use crate::cmd::{RefForm, ref_form};
 
 /// The handler's message for `from`.
@@ -59,8 +60,12 @@ impl JsonSchema for OffsetFrom {
 /// the face, measured along the face (each point is that far along the straightest path on the
 /// face that leaves the source square to it), as a linked 3D curve that follows the face and the
 /// source. On a plane it is the ordinary offset; on a cylinder, cone or extrusion it is the offset
-/// in the face unrolled flat, exactly. Where the offset would leave the face it stops at the
-/// face's edge. One undo step.
+/// in the face unrolled flat, exactly. Across an edge where the face meets another face of its
+/// body smoothly the offset runs on along that face, and from an edge the source runs on along
+/// the edges continuing it tangentially round those faces (#34046); it stops at a crease, a
+/// corner or the faces' outline. With `across_smooth_edges` false it stops at the edge of the face
+/// picked. With `measure: straight` each point is instead the distance from the source in a
+/// straight line, on the face (#34047). One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
@@ -79,9 +84,18 @@ pub struct OffsetCurveParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OffsetFrom")]
     pub from: Option<OffsetFrom>,
-    /// How far along the face, in mm (more than 0).
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
-    pub distance: Option<f64>,
+    /// How far, in mm (more than 0): a number, or an expression over the design's parameters as
+    /// a string (`"L / 2"`), which the curve keeps and follows when it names a parameter (#34047).
+    /// Measured as `measure` says.
+    #[serde(default, deserialize_with = "distance", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "distance_schema")]
+    pub distance: Option<Value>,
+    /// How the distance is measured: `surface` (along the face, the default) or `straight` (each
+    /// point that far from the source in a straight line, on the face: where a ball of that
+    /// radius rolled along the source touches it; refused where the face does not reach that
+    /// far). Changing an offset curve (`link`), left out: the curve's own.
+    #[serde(default)]
+    pub measure: Option<OffsetMeasureParam>,
     /// How far (mm, more than 0) the fitted cubic B-spline may be from the true offset, measured
     /// between the points it is made through. Default: 0.01. A straight offset comes out exactly
     /// straight; a circular one is a spline within the tolerance.
@@ -91,6 +105,12 @@ pub struct OffsetCurveParams {
     /// Default: false. Refused from an edge, whose offset always goes into the face.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Whether the offset runs on across smooth edges onto the faces joined to the one picked.
+    /// False cuts it at the edge of the face picked, and offsets the picked edge alone. Default:
+    /// true for a new offset; with `link`, what that offset has. An offset saved by a version
+    /// before this option has false: it stays cut until this is given as true.
+    #[serde(default)]
+    pub across_smooth_edges: Option<bool>,
     /// The id of an offset curve's link in the active sketch: change that offset curve to these
     /// values (one undo step; the link and its 3D curves keep their ids) instead of adding one.
     /// With the same `face` point and the same sketch curve it also stays on the side it is on.
@@ -98,17 +118,45 @@ pub struct OffsetCurveParams {
     pub link: Option<String>,
 }
 
+/// `measure`'s values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetMeasureParam {
+    /// Along the face.
+    Surface,
+    /// In a straight line.
+    Straight,
+}
+
+/// `distance`: a number of mm more than 0, or an expression (the handler evaluates it).
+fn distance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let ok = match &v {
+        Value::Number(n) => n.as_f64().is_some_and(|x| x.is_finite() && x > 0.0),
+        Value::String(e) => !e.trim().is_empty() && e.len() <= 4096,
+        _ => false,
+    };
+    if ok { Ok(Some(v)) } else { Err(D::Error::custom(whole("`distance` must be a number of mm more than 0, or an expression"))) }
+}
+
+fn distance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "anyOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": not_blank_pattern()}
+        ]
+    })
+}
+
 fn required(schema: &mut Schema) {
     require(schema, "face");
     require(schema, "from");
     require(schema, "distance");
-    // Both lengths are more than 0, as the handler checks.
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for key in ["distance", "tolerance"] {
-            if let Some(p) = props.get_mut(key).and_then(Value::as_object_mut) {
-                p.insert("exclusiveMinimum".into(), Value::from(0.0));
-            }
-        }
+    // The tolerance is more than 0, as the handler checks (the distance's schema says so itself).
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        && let Some(p) = props.get_mut("tolerance").and_then(Value::as_object_mut)
+    {
+        p.insert("exclusiveMinimum".into(), Value::from(0.0));
     }
 }
 
@@ -120,9 +168,21 @@ pub struct OffsetCurveResult {
     /// The largest distance (mm) found between the curve (a cubic B-spline through the exact
     /// offset points) and the true offset, measured between the points it was made through.
     pub deviation: f64,
-    /// True when the face's boundary cut the offset short (it would have left the face), false
-    /// when the offset runs the source's whole length.
+    /// True when the face's boundary (with the faces joined to it smoothly, their outline) cut
+    /// the offset short, false when the offset runs the source's whole length.
     pub clipped: bool,
+    /// Where the offset stopped short, [x, y, z] in mm in the sketch's model space: from an edge,
+    /// the ends of its tangent chain onto the faces joined smoothly (an edge with none to run on
+    /// to: its own ends) where a crease, a corner or a branch stopped it; and the ends of the
+    /// offset where its geodesics left the faces or their outline cut it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_at: Vec<[f64; 3]>,
+    /// Why the offset does not run on across a smooth edge where it would, when that failed rather
+    /// than ended (a fold, too many faces, a fit past the tolerance): it stays on one face, is cut
+    /// short there, or leaves a piece out. Each says the reason.
+    /// Of an edit, last: the 3D curves the link had and has no longer, by their ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -209,6 +209,12 @@ impl ExactSurface {
         self.0.is_foot(uv, vec3(p), reach)
     }
 
+    /// Whether this surface and `other`, which meet at `p` with one tangent plane, have their
+    /// normals on the same side of it ([`SurfaceEval::normals_agree`]).
+    pub fn normals_agree(&self, other: &Self, p: Vec3, accept: f64) -> Option<bool> {
+        self.0.normals_agree(&other.0, vec3(p), accept)
+    }
+
     /// [`Self::project`] with the search grid of a spline or revolution kept in `starts`, which
     /// must serve this surface only.
     pub fn project_with(

@@ -8,6 +8,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
+use solidcraft_kernel_api::op_values::OffsetToward;
 use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
@@ -387,6 +388,20 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
     let _ = which(OpKind::OffsetFaces);
     solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_on_face_alone`], marking the OffsetFaces operation's family used.
+pub fn offset_on_face_alone(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: impl Into<OffsetToward>,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_on_face_alone(body, face, from, distance, toward, tolerance, flip)
 }
 
 /// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
