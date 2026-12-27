@@ -224,7 +224,7 @@ impl SurfaceSheet {
                 }
             }
         }
-        let shrink = (t * 1e-3).max(1e-6);
+        let shrink = crate::sheet_surface_through::touch(t);
         let overlaps = |o: &solidcraft_geom::Aabb3| {
             let part = |lo: f64, hi: f64, olo: f64, ohi: f64| hi.min(ohi) - lo.max(olo) > shrink;
             part(b.min.x, b.max.x, o.min.x, o.max.x) && part(b.min.y, b.max.y, o.min.y, o.max.y) && part(b.min.z, b.max.z, o.min.z, o.max.z)
@@ -254,12 +254,7 @@ impl SurfaceSheet {
                 Some(body) => &*body,
                 None => &*tab.insert(slab_body(&frame, added)?),
             };
-            let meets = match solidcraft_kernel::boolean(tab, &theirs, BoolOp::Intersect) {
-                Ok(None) => false,
-                Ok(Some(common)) => solidcraft_kernel::measure_mass(&common).map_or(true, |m| m.volume > 0.0 && overlaps(&m.bbox)),
-                Err(_) => true,
-            };
-            if meets {
+            if !matches!(crate::sheet_surface_through::shared(tab, &theirs, shrink), Ok(None)) {
                 return err(TAB_OVERLAPS);
             }
         }
