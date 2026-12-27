@@ -3046,6 +3046,9 @@ fn spun_profile_of_an_offset_sphere_is_its_outer_half_circle() {
     assert!((a.dist(*c) - 10.).abs() < tol, "radius: {}", a.dist(*c));
     assert!((a.x - c.x).abs() < tol && (b.x - c.x).abs() < tol, "poles: {a:?}, {b:?}");
     assert!((a.y.min(b.y) + 10.).abs() < tol && (a.y.max(b.y) - 10.).abs() < tol, "heights: {a:?}, {b:?}");
+    // The arc is counter-clockwise. Its pole order selects the outer side in the sketch plane.
+    let mid_x = c.x - (a.y - c.y);
+    assert!((mid_x.abs() - 30.).abs() < tol, "outer equator: {mid_x}");
 }
 
 #[test]
