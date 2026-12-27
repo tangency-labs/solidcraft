@@ -534,6 +534,17 @@ pub(crate) fn farthest_radius_on_section(
     k.check_cancelled(OP)?;
     let [a, b] = [interval.min(), interval.max()];
     let squared_radius = |p: Point3| p.x * p.x + p.y * p.y;
+    if let CurveKind::Ellipse(round) = curve.kind() {
+        let frame = &round.position;
+        if round.radius_x == round.radius_y && frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 {
+            let center = squared_radius(frame.origin());
+            let whole =
+                *interval == curve.natural_interval() && round.anal_domain.length() >= 360.0;
+            if center == 0.0 || whole {
+                return Ok(center.sqrt() + round.radius_x);
+            }
+        }
+    }
     let mut best = squared_radius(curve.evaluate_point(k, a)?)
         .max(squared_radius(curve.evaluate_point(k, b)?));
     if a == b || matches!(curve.kind(), CurveKind::Line(_)) {
