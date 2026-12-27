@@ -19,6 +19,7 @@ use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
+use super::Extents;
 use super::lines::{chain_dashes_mm, chain_line, drawable};
 use crate::params::bad;
 use crate::{Result, Session};
@@ -39,6 +40,12 @@ pub struct Flat {
 }
 
 impl Flat {
+    /// How far it reaches on the view's plane: exactly its outlines' box, whose middle is on the
+    /// view's centre.
+    pub(crate) fn extents(&self) -> Extents {
+        Extents { model: self.model, error_mm: 0.0, bodies: 1, about: None }
+    }
+
     /// The centre, on the view's plane, of hole `copy` (from 0) of press-in hardware feature `feature`: none
     /// when the flat has no such hole, which a hardware callout reads as lost.
     pub fn hardware_at(&self, feature: u64, copy: u32) -> Option<Vec2> {
