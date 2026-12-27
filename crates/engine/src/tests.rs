@@ -2760,6 +2760,7 @@ mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
+mod coaxial_tori_rounds_saved;
 mod coil_touches_rod_saved;
 mod combine_pattern_saved;
 mod component_frames;
@@ -2846,6 +2847,7 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod near_crossings_saved;
+mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod nut_chamfer_saved;
