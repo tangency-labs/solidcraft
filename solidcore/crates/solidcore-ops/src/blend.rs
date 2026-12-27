@@ -61,9 +61,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_knots, seams_back,
-    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
-    turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_knots,
+    seam_turns_opposite_chain, seams_back, sphere_seam_turns_off_chain,
+    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
@@ -1519,10 +1519,11 @@ impl ConcaveTrim {
         Self::with(true)
     }
 
-    /// The trim `on` or off, not taken yet.
+    /// The trim `on` or off, not taken yet. It is off in a blend's try with its chain's seams
+    /// turned, unless that try asks for it ([`or_with_chain_seams_turned`]).
     fn with(on: bool) -> Self {
         Self {
-            on,
+            on: on && !matches!(chain_seams(), ChainSeams::Turned | ChainSeams::Opposite),
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
@@ -1805,8 +1806,12 @@ fn pass_from_seam(
     }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
     if !turns.is_empty() {
-        if chain_seams() == ChainSeams::Turned {
-            let turns = seam_turns_off_chain_knots(k, b, p.edges)?;
+        if in_turned_try() {
+            let turns = if chain_seams() == ChainSeams::Turned {
+                seam_turns_off_chain_knots(k, b, p.edges)?
+            } else {
+                seam_turns_opposite_chain(k, b, p.edges)?
+            };
             return crate::attempts::run_nested("ops.pass.turning_chain_seams_first", || {
                 pass_turning_seams_sound(k, b, p, stopped, turns)
             });
@@ -2384,7 +2389,10 @@ fn pass_on(
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
         }
-        if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
+        if s.passed_end_rim()
+            && END_RIMS.with(std::cell::Cell::get) != EndRims::Off
+            && !in_turned_try()
+        {
             END_RIMS.with(|c| c.set(EndRims::Watching(true)));
         }
         if s.left_an_edge_ride() {
@@ -4146,7 +4154,7 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
         )
     };
     match noting_knot_stops(&run) {
-        (Err(refused), true) if !ends(&refused) && !trimming_at_end_rims() => {
+        (Err(refused), true) if !ends(&refused) && !tried_once() => {
             match without_knot_stops(&run) {
                 Err(e) if !ends(&e) => Err(refused),
                 made => made,
@@ -4446,7 +4454,7 @@ fn blend_impl_tried(
             | (Blend::Chord, FitKind::Chord)
             | (Blend::Chamfer, FitKind::Distance)
     );
-    let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
+    let Some(asked) = asked.filter(|_| sized && !estimated_sizes() && !in_turned_try()) else {
         return Err(too_large(estimate, false));
     };
     // The kernel's estimate, built once at the rigor of the blend asked (its contract): named
@@ -5332,6 +5340,10 @@ enum ChainSeams {
     Watching(bool),
     /// Turned first, clear of the chain's knots ([`seam_turns_off_chain_knots`]).
     Turned,
+    /// Turned first, the ruling opposite kept within the chain ([`seam_turns_opposite_chain`]).
+    Opposite,
+    /// As [`Self::Opposite`], with the concave-overflow trim on ([`ConcaveTrim`]).
+    OppositeAndTrimmed,
 }
 
 thread_local! {
@@ -5343,6 +5355,26 @@ fn chain_seams() -> ChainSeams {
     CHAIN_SEAMS
         .try_with(std::cell::Cell::get)
         .unwrap_or(ChainSeams::Off)
+}
+
+/// Whether this thread is in a blend's second try with its chain's seams turned
+/// ([`or_with_chain_seams_turned`]). The tries a refused blend comes to are not made inside it:
+/// with its traces' ends closed ([`or_with_trace_ends_closed`]), split where a ball's contact
+/// crosses a seam ([`or_split_at_crossings`]), without rolls past a wall
+/// ([`or_refused_at_the_wall`]), at a looser tolerance ([`or_at_a_looser_tolerance`]), with the
+/// seams in its band taken off the chain ([`with_band_seams`]). Each runs the whole blend again,
+/// so one inside the other they made some refusals over ten times as long.
+fn in_turned_try() -> bool {
+    matches!(
+        chain_seams(),
+        ChainSeams::Turned | ChainSeams::Opposite | ChainSeams::OppositeAndTrimmed
+    )
+}
+
+/// Whether this thread is in a second try whose blend is run once, so that no two tries multiply
+/// ([`trimming_at_end_rims`], [`in_turned_try`]).
+fn tried_once() -> bool {
+    trimming_at_end_rims() || in_turned_try()
 }
 
 /// Notes that a pass has a cylinder's seam to turn ([`ChainSeams::Watching`]).
@@ -5377,6 +5409,15 @@ fn with_chain_seams<T>(state: ChainSeams, run: impl FnOnce() -> T) -> (T, ChainS
 /// an oval blade on a hub, the trace stops there with a status, or the pass builds and its body
 /// is no solid, which only the end of the blend finds. So the whole blend is run again, and
 /// whatever built before is what it was.
+///
+/// The second try is for a seam in the way, not for a size that does not fit, so it is kept short:
+/// the blend is run once in it, without the further tries a refused blend otherwise comes to
+/// ([`in_turned_try`]). A round whose rail leaves its face is refused there, not run on past the
+/// face and trimmed by the walls beyond ([`ConcaveTrim`]): that trim takes twenty times as long as
+/// the refusal. A wide round's rail can leave the face only for where the seam is, so it is tried
+/// with the seam straight opposite the chain ([`seam_turns_opposite_chain`]). Where it is refused
+/// there too, and no size at all stays on the face, a round rolls past a face's end, as one does
+/// that is larger than its blade is long: only then is the blend run once more, with the trim.
 fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if chain_seams() != ChainSeams::Off || trimming_at_end_rims() {
         return run();
@@ -5386,11 +5427,20 @@ fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match with_chain_seams(ChainSeams::Turned, || {
-        crate::attempts::run("ops.blend.chain_seams_turned", &run)
-    })
-    .0
-    {
+    let turned = |state| {
+        with_chain_seams(state, || {
+            crate::attempts::run("ops.blend.chain_seams_turned", &run)
+        })
+        .0
+    };
+    let made = match turned(ChainSeams::Turned) {
+        Err(e) if off_the_face(&e) => match turned(ChainSeams::Opposite) {
+            Err(e) if off_the_face_at_any_size(&e) => turned(ChainSeams::OppositeAndTrimmed),
+            made => made,
+        },
+        made => made,
+    };
+    match made {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => {
             crate::session::note_back(note);
@@ -5399,6 +5449,29 @@ fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         }
         made => made,
     }
+}
+
+/// Whether `e` says that a round's rail leaves its face.
+fn off_the_face(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::TooLarge {
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }
+    )
+}
+
+/// Whether `e` says that a round's rail leaves its face, and names no size whose rail does not.
+fn off_the_face_at_any_size(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::TooLarge {
+            size,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        } if *size <= 0.0
+    )
 }
 
 /// Whether `e` says that a step of the blend failed, or that what it built is no solid, and not
@@ -5476,7 +5549,7 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if trace_try() != TraceTry::Outside || trimming_at_end_rims() {
+    if trace_try() != TraceTry::Outside || tried_once() {
         return run();
     }
     let refused = match in_trace_try(TraceTry::First, &run) {
@@ -5551,7 +5624,7 @@ fn with_wall_rolls<T>(state: WallRolls, run: impl FnOnce() -> T) -> (T, WallRoll
 /// again: one blend more for such a failure, none otherwise. A blend inside a blend is part of
 /// its try.
 fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if wall_rolls() != WallRolls::Outside || trimming_at_end_rims() {
+    if wall_rolls() != WallRolls::Outside || tried_once() {
         return run();
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -5648,7 +5721,7 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 
 /// The two tries of [`or_at_a_looser_tolerance`].
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if tolerance_try() != ToleranceTry::Outside || trimming_at_end_rims() {
+    if tolerance_try() != ToleranceTry::Outside || tried_once() {
         return run();
     }
     let refused = match in_tolerance_try(ToleranceTry::First, &run) {
@@ -5699,7 +5772,7 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
-    if band_seams_asked() {
+    if band_seams_asked() || in_turned_try() {
         return or_split_at_crossings(run);
     }
     let stops = |e: &Error| {
@@ -5724,7 +5797,7 @@ fn blend_impl_in(
 /// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
 fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     or_at_a_looser_tolerance(|| {
-        if seam_split() != SeamSplit::Off {
+        if seam_split() != SeamSplit::Off || in_turned_try() {
             return run();
         }
         match with_seam_split(SeamSplit::Watching(false), &run) {
