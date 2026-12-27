@@ -1528,7 +1528,7 @@ fn extrude_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Resu
 /// A saved vertex's exact topological point, or the nearest exact vertex for a new pick.
 fn extrude_vertex(st: &ModelState, at: Vec3, names: &Option<Vec<String>>) -> Result<Vec3> {
     if let Some(names) = names {
-        return named_vertex(st, at, names).ok_or_else(|| DocError::reselect(&names.join(", ")));
+        return named_vertex(st, at, names).ok_or_else(|| DocError::reselect(names.join(", ")));
     }
     let points = bodies(st).flat_map(|b| (0..b.body.vertex_count()).filter_map(move |vertex| b.body.vertex_point(vertex)));
     cad_geom::extrude::reference_vertex_at(points, at).ok_or_else(|| bad("there is no exact vertex at the target"))
