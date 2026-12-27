@@ -2576,7 +2576,7 @@ impl<'a> Extended<'a> {
                 Err(e) => return Err(e),
             }),
         };
-        Ok(side.as_ref().is_some_and(|s| s.gap(p) <= tol))
+        Ok(side.as_ref().is_some_and(|s| s.holds(p, tol)))
     }
 
     /// Whether some one of `faces` has every one of `points` on its surface, extended.
