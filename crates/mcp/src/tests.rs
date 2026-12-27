@@ -1813,6 +1813,10 @@ impl crate::backend::Backend for Answers {
         self.calls.push((method.to_string(), params.clone()));
         (self.answer)(method, &params)
     }
+    /// It answers every call, without saying the revisions, as an app before them does.
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        crate::backend::Revisions::Unsaid
+    }
     fn has_ui(&self) -> bool {
         true
     }
@@ -12884,7 +12888,7 @@ fn check_parameters_keeps_what_someone_else_made_meanwhile() {
         tool(&mut s, "call_command", json!({"id": "solid.box", "params": ours}));
         (s, seen)
     };
-    let volume = |s: &mut Server| tool(s, "measure", json!({"bodies": ["Ours"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let volume = |s: &mut Server| tool(s, "measure", json!({"body": "Ours"}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
     let good = json!({"set": {"len": 60}, "report": ["measure", "errors"]});
     // The values go in, and the report then fails.
     let bad = json!({"set": {"len": 60}, "report": ["measure"], "bodies": ["Nope"]});
