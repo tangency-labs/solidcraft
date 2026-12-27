@@ -1,0 +1,1 @@
+boolean: a face whose outline starts on its closed surface's start keeps it on that surface, not a whole turn on, so two rings crossing a hair beside a middle plane keep their volume
