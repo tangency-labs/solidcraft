@@ -358,8 +358,7 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    let out = crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b));
-    unless_overlapping(body, edges, radius, out)
+    crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b))
 }
 
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
@@ -379,7 +378,6 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
-    let out = unless_overlapping(body, edges, radius, out);
     op.end(&out);
     out
 }
@@ -475,39 +473,29 @@ fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// `out`, what the blend of `edges` at `radius` gave, unless [`rounds_overlap`] proves the blend
-/// cannot be built: then a refusal as too large, whether the blend gave a body or failed some
-/// other way, so that the search for the largest radius that fits goes below it. A refusal the
-/// blend already made as too large stays. Work cancelled before or during the proof is the cancel.
-fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T>) -> Result<T> {
-    let out = match out {
-        Err(e @ KernelError::TooLarge(_)) => return Err(e),
-        out => out,
-    };
+/// A constant-radius fillet requires opposite rounds to stay separate. Check before
+/// construction: cutting both prisms can leave a positive-volume lens with two new
+/// creases even though the rounds run through each other.
+pub(crate) fn check_opposite_rounds(body: &Body, edges: &[usize], radius: f64) -> Result<()> {
     let overlap = !cancelled() && rounds_overlap(body, edges, radius);
-    let stopped = cancelled();
-    match out {
-        Err(e) if stopped && e.to_string().contains("cancelled") => Err(e),
-        // a stop here is passed on too: the proof may have been cut short
-        _ if stopped => Err(crate::watch::cancelled_error("fillet")),
-        _ if overlap => Err(too_large("the rounds are too large for the body: they would run into each other")),
-        out => out,
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
     }
+    if overlap {
+        return Err(too_large("the rounds are too large for the body: they would run into each other"));
+    }
+    Ok(())
 }
 
-/// Whether two of the edges picked at `edges` are parallel, have no face in one plane, and
+/// Whether two of the picked edges are parallel, have no face in one plane, and
 /// have rounds of `radius` that remove a common part of the body, a convex solid with flat faces
 /// ([`opposite_rounds`]). `false` for any other body, where nothing is proved. Rounds of several
 /// edges roll past the far edge of a face they are bigger than whatever the overflow asked for
 /// (only a lone round may keep it), so their shape is the one proved on.
-fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
-    if edges.len() < 2 || body.is_mesh() || body.is_surface() {
+fn rounds_overlap(body: &Body, picked: &[usize], radius: f64) -> bool {
+    if picked.len() < 2 || body.is_mesh() || body.is_surface() {
         return false;
     }
-    if !radius.is_finite() || radius <= 0.0 {
-        return false;
-    }
-    let Ok((picked, _)) = crate::blend_smlib::picked_middles(body, edges) else { return false };
     let Ok(f) = Faces::of(body) else { return false };
     let xyz = |p: Vec3| [p.x, p.y, p.z];
     let rounded: Vec<(BTreeSet<u32>, opposite_rounds::RoundedEdge)> = picked

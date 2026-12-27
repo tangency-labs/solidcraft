@@ -935,15 +935,9 @@ fn plan_swallowed(
                 return Ok(None);
             }
         }
-        for f in w.faces {
-            let mut all_picked = true;
-            for other in face_edges(b, f)? {
-                all_picked = all_picked && edges.contains(&other);
-            }
-            if all_picked {
-                return Ok(None);
-            }
-        }
+    }
+    if whole_face_picked(b, &wedges, edges)? {
+        return Ok(None);
     }
     let chain = chains(&wedges);
     for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
@@ -991,6 +985,19 @@ fn plan_swallowed(
         }
     }
     Ok(Some(plans))
+}
+
+/// A face picked all the way round can shrink to a point where its
+/// rails meet. The blend executives size and close that polygon even
+/// when the opposite rails run off the faces beside it.
+fn whole_face_picked(b: &Brep, wedges: &[StraightWedge], edges: &[EdgeId]) -> Result<bool> {
+    let mut seen = std::collections::BTreeSet::new();
+    for f in wedges.iter().flat_map(|w| w.faces) {
+        if seen.insert(f) && face_edges(b, f)?.iter().all(|e| edges.contains(e)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Convex rounds whose original sections must be cut together. Building
@@ -1097,7 +1104,7 @@ pub fn plan_overlapping_rounds(
             }
         }
     }
-    if !overlap {
+    if !overlap || whole_face_picked(b, &wedges, edges)? {
         return Ok(None);
     }
     for (i, p) in plans.iter_mut().enumerate() {

@@ -550,8 +550,8 @@ fn fillet_max_finds_the_largest_radius_that_works() {
 
 /// Two upright edges of a 40 x 30 x 20 block that share no face (#33882). R25 rounds each on its
 /// own: 24000 less (1 − π/4)·25² along 20, twice, 18634.95 mm³. R50 overflows both faces of each
-/// edge, and the two rounds meet past them: SMLib's result encloses no positive volume (turned
-/// inside out), which is refused as too large, never returned as a body.
+/// edge. Their cylinders intersect inside the block, so a constant-radius fillet must refuse
+/// them even though trimming the cylinders against each other would leave a solid lens.
 #[test]
 fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
@@ -562,6 +562,8 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!((want - 18634.95).abs() < 0.005, "{want}");
     assert!(rel(measure(&fits).unwrap().volume, want) < 1e-6, "{}", measure(&fits).unwrap().volume);
     let e = fillet_removing(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
+    let e = crate::blend_smlib::fillet(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
@@ -622,7 +624,8 @@ fn rounds_of_opposite_edges_that_just_meet_are_built() {
 
 /// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
 /// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
-/// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
+/// result comes back unmeasured. Turning every face of that same fillet over negates the
+/// signed volume, so it must fail the cheap test and be refused as inside out.
 /// Nor does a box of 100 with walls of 0.1, 0.6 % of its box, though it does enclose volume: its
 /// fillet is measured and accepted.
 #[test]
@@ -633,8 +636,11 @@ fn only_a_blend_that_does_not_clearly_enclose_volume_is_measured() {
     let fits = fillet(&block, &edges, 25.0).unwrap();
     assert!(crate::blend::clearly_encloses_volume(&fits));
     assert!(!measured(&fits));
-    let inverted = crate::blend_smlib::fillet(&block, &edges, 50.0, FilletTurn::Mitre).unwrap();
+    let flipped = (0..fits.face_count()).map(|f| (f, true)).collect::<Vec<_>>();
+    let inverted = crate::surfaces::taken(&fits, fits.record(), &flipped).unwrap();
     assert!(!crate::blend::clearly_encloses_volume(&inverted));
+    let e = crate::blend::closed(&block, inverted).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(ref why) if why.contains("turn it inside out")), "{e}");
 
     let outer = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
     let inner = box_solid(Vec3::new(0.1, 0.1, 0.1), Vec3::new(99.9, 99.9, 99.9)).unwrap();
