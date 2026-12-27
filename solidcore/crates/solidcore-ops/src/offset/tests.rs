@@ -2044,6 +2044,99 @@ fn a_hole_through_two_neighbouring_sides_is_shelled() {
     assert!(rel(volume(&b), before) < 1e-12, "changed");
 }
 
+/// solidcraft#40746: a hole through the middle of a slot's side leaves a short piece of the side at
+/// either end, `low` and `high` long. Moved in by `t`, the lower one is gone, some of the upper is
+/// left, and the hole comes back out past the slot's top, where the plate's own wall is already. The
+/// lower one was left to a refusal that never came: the piece of the hole's wall under the slot was
+/// missing, or the shell was refused.
+///
+/// Each part is the plate's width, its bottom and top edge, the slot's width and height from (0, 0)
+/// and the hole's centre and radius. The cavity's section is the plate's moved in by `t`, less the
+/// slot from y = -t up into the plate's wall and the parts of the hole's circle, of radius r + t,
+/// left of the slot's side and under its bottom, but for what the plate's wall and each other cut
+/// off them. The issue's part, 14.732 high with a wall of 4.003, is left with 12131.287 mm³.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_short_side_closes_beside_a_hole_that_comes_back_out_inside_the_plates_wall() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let round = ([-28.0, 24.0], [-20.0, 14.7], [15.0, 12.7], [-2.0, 6.3, 6.5]);
+    let issue = (
+        [-30.323, 25.098],
+        [-19.235, 14.929],
+        [14.767, 12.415],
+        [-2.024, 6.17, 6.37],
+    );
+    for (part, high, walls) in [
+        (round, 12.0, &[3.3, 3.5, 3.7, 3.9, 4.0][..]),
+        (issue, 14.732, &[3.7, 4.003][..]),
+    ] {
+        let ([x0, x1], [y0, y1], [wide, tall], [cx, cy, r]) = part;
+        for (&t, turned) in walls.iter().flat_map(|t| [(t, false), (t, true)]) {
+            let big: f64 = r + t;
+            let under =
+                |x: f64| 0.5 * (x * (big * big - x * x).sqrt() + big * big * det::asin(x / big));
+            // the part of the disc past both of two lines square to each other
+            let corner = |a: f64, b: f64| {
+                let to = (big * big - b * b).sqrt();
+                under(to) - under(a) - b * (to - a)
+            };
+            let (side, bottom, top) = (t + cx, t + cy, y1 - t - cy);
+            let section = (x1 - x0 - 2.0 * t) * (y1 - y0 - 2.0 * t)
+                - (wide + 2.0 * t) * y1
+                - (disc_segment(big, side) - corner(side, top))
+                - (disc_segment(big, bottom) - corner(side, bottom));
+            for both in [false, true] {
+                // `turned` puts the closing corner at the slot's other end
+                let (from, slot_from, at) = if turned {
+                    (-y1, -tall, -cy)
+                } else {
+                    (y0, 0.0, cy)
+                };
+                let plate = make_box([x0, from, 0.0], [x1 - x0, y1 - y0, high]).unwrap();
+                let hole = make_cylinder([cx, at, -1.0], r, high + 2.0).unwrap();
+                let slot = make_box([0.0, slot_from, -1.0], [wide, tall, high + 2.0]).unwrap();
+                let b = cut(cut(plate, hole), slot);
+                let o = order(&b);
+                let flat = |z: f64| {
+                    face(&b, &o, |x| {
+                        (x.min.z - z).abs() < 1e-6 && (x.max.z - z).abs() < 1e-6
+                    })
+                };
+                let (open, height) = if both {
+                    (vec![flat(high), flat(0.0)], high)
+                } else {
+                    (vec![flat(high)], high - t)
+                };
+                let want = volume(&b) - height * section;
+                let what = format!("the hole of radius {r}, turned {turned}, both ends {both}");
+                shells_to(&b, &open, t, want, &what);
+                if t == 4.003 && both {
+                    assert!((volume(&b) - 12131.287).abs() < 1e-3, "{}", volume(&b));
+                }
+            }
+        }
+    }
+
+    // With the plate to y = 54.7 the piece past the slot's top is in no wall, and it stays refused.
+    let plate = make_box([-28.0, -20.0, 0.0], [52.0, 74.7, 12.0]).unwrap();
+    let hole = make_cylinder([-2.0, 6.3, -1.0], 6.5, 14.0).unwrap();
+    let slot = make_box([0.0, 0.0, -1.0], [15.0, 12.7, 14.0]).unwrap();
+    let b = cut(cut(plate, hole), slot);
+    let o = order(&b);
+    let top = face(&b, &o, |x| {
+        (x.min.z - 12.0).abs() < 1e-6 && (x.max.z - 12.0).abs() < 1e-6
+    });
+    let before = volume(&b);
+    let said = format!("{:?}", shell(&b, &o, &[top], -3.7));
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
 /// solidcraft#37123, the piece past the side is the plate's wall already: a plate x -35 to 35,
 /// y -35 to `edge`, 9 high, a rectangular hole x 0 to 5.8 and y 0 to 13.27, and a round one of
 /// radius 2.06 about (-0.66, 11.24) through its side x = 0. Shelled 3 with the top open, the
