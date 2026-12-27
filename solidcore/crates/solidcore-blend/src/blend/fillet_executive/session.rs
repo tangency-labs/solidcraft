@@ -134,6 +134,9 @@ thread_local! {
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`with_traces_ending_at_the_edge`] is running on this thread.
     static TRACES_END_AT_THE_EDGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`watching_ends_elsewhere`] is running on this thread, and then whether the
+    /// blend built last has an end on another edge's ball.
+    static ENDS_ELSEWHERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -261,6 +264,44 @@ pub fn with_traces_ending_at_the_edge<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_traces_ending_at_the_edge`] is running on this thread.
 pub(crate) fn traces_end_at_the_edge() -> bool {
     TRACES_END_AT_THE_EDGE.with(std::cell::Cell::get)
+}
+
+/// `f`, noting on this thread where `watch` whether a blend it builds ends on the ball of another
+/// edge that the same two faces meet along ([`ends_elsewhere`]). Nothing is built differently.
+/// Without `watch`, nothing is noted in `f`.
+pub fn watching_ends_elsewhere<T>(watch: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            ENDS_ELSEWHERE.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(ENDS_ELSEWHERE.with(|c| c.replace(watch.then_some(false))));
+    f()
+}
+
+/// Whether the blend built last under [`watching_ends_elsewhere`] has a rail that ends on another
+/// edge's ball: a chamfer of one size held along a lone edge, whose edge does not lie between the
+/// two contacts at that end. False where nothing is watched.
+#[must_use]
+pub fn ends_elsewhere() -> bool {
+    ENDS_ELSEWHERE.with(std::cell::Cell::get) == Some(true)
+}
+
+/// Whether [`watching_ends_elsewhere`] is watching on this thread.
+pub(crate) fn ends_watched() -> bool {
+    ENDS_ELSEWHERE.with(std::cell::Cell::get).is_some()
+}
+
+/// What [`ends_elsewhere`] answers from here on, where it is watched: a blend begun or given up
+/// has no such end, one with a rail's end on another edge's ball has.
+pub(crate) fn note_ends_elsewhere(met: bool) {
+    ENDS_ELSEWHERE.with(|c| {
+        if c.get().is_some() {
+            c.set(Some(met));
+        }
+    });
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).

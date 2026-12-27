@@ -4322,8 +4322,8 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 
 /// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
 /// at the first four sizes and 0.74.0 took far too much off, neither with a message; 3.513 mm was right in 0.73.0 and
-/// refused in 0.74.0. Then the same turned, and 3.513 mm on the flat's other edge, where 0.73.0 left only the
-/// chip (1.9 mm there still leaves it: #41907 stays open); three parts from which both took too much; and three with the cylinder's seam on
+/// refused in 0.74.0. Then the same turned, and two sizes on the flat's other edge: 1.9 mm, of which 0.74.0 left
+/// only the chip there, and 3.513 mm, of which 0.73.0 did; three parts from which both took too much; and three with the cylinder's seam on
 /// the edge, the first right in 0.74.0, the others wrong in both.
 /// The volumes are integrated apart from the kernel, as for #41804's part above.
 #[test]
@@ -4354,6 +4354,7 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
         (report, 0.0, 1.0, 1.9, 21_009.535_470),
         (report, 0.0, 1.0, 3.513, 20_975.426_463),
         (report, 90.0, 1.0, 1.9, 21_009.535_470),
+        (report, 0.0, -1.0, 1.9, 21_009.535_470),
         ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.124_169),
         (report, 0.0, -1.0, 3.513, 20_975.426_463),
         (report, 100.175_9, 1.0, 3.513, 20_975.426_463),

@@ -13577,7 +13577,9 @@ fn chamfer_sides_impl_in(
 /// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
 /// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
 /// two faces meet along. Then so with the seams cleared. Where that is
-/// refused too, the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out
+/// refused too, the rest goes as if none of these had run. These two come first where `attempt`
+/// itself, or with the seams cleared, builds a chamfer that ends on that other edge; refused, they
+/// leave it standing. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(
     body: &Body,
@@ -13602,7 +13604,53 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
-    let refused = match attempt() {
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared. `None` where both are refused
+    let cleared = || with_seams_cleared(&attempt);
+    let ended = || -> Result<Option<T>> {
+        let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
+        for held in held {
+            match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+                crate::body::expecting_unchanged(body, edits, || {
+                    crate::body::keeping_ends_elsewhere(|| with_traces_ending_at_the_edge(held))
+                })
+            }) {
+                Ok(built) => return Ok(Some(built)),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    };
+    // `attempt` as it is, but where what it builds ends on another edge that the same two faces
+    // meet along (the mirror image of the edge's own end), the attempt that ends on the edge's own
+    // comes first. Where that is refused, what `attempt` builds stands
+    let own_ends_first = |attempt: &dyn Fn() -> Result<T>| -> Result<T> {
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let (made, elsewhere) = crate::body::refusing_ends_elsewhere(body, attempt);
+        if !elsewhere
+            || matches!(
+                made,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+            )
+        {
+            return made;
+        }
+        crate::session::note_back(note);
+        crate::session::code_back(code);
+        if let Some(built) = ended()? {
+            return Ok(built);
+        }
+        crate::session::note_back(note);
+        crate::session::code_back(code);
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::body::keeping_ends_elsewhere(attempt)
+        })
+    };
+    let refused = match own_ends_first(&attempt) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
@@ -13610,7 +13658,7 @@ fn held_or_one_offset<T>(
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+    match crate::body::expecting_unchanged(body, edits, || own_ends_first(&cleared)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
@@ -13634,24 +13682,12 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
-    // seams cleared
-    let cleared = || with_seams_cleared(&attempt);
-    let ended: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
-    for held in ended {
-        match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
-            crate::body::expecting_unchanged(body, edits, || with_traces_ending_at_the_edge(held))
-        }) {
-            Ok(built) => return Ok(built),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e);
-            }
-            Err(_) => {
-                crate::session::note_back(note);
-                crate::session::code_back(code);
-            }
-        }
+    // (solidcraft#41907) ended at the edge's end
+    if let Some(built) = ended()? {
+        return Ok(built);
     }
+    crate::session::note_back(note);
+    crate::session::code_back(code);
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset

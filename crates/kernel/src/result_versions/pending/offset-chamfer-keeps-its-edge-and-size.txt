@@ -1,1 +1,1 @@
-offset: a chamfer along an edge whose faces' angle changes, refused with its size held, is tried again with its section and its trace ended at the edge's end, instead of being made at once by one offset, far too wide (#41804, part of #41907)
+offset: a chamfer along an edge whose faces' angle changes, refused with its size held or built with an end on another edge of the same two faces, is tried again with its section and its trace ended at the edge's end, instead of being made by one offset, far too wide, or leaving only the cut-off chip (#41804, #41907)

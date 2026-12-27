@@ -3,9 +3,8 @@
 //! cylinder a little past the part's end. The search for the chamfer's end started one ball
 //! radius along the end edge instead, which on a narrow flat is past the flat's other edge, and
 //! found the mirror image of the end there: the chamfer ran along both edges, and only the
-//! cut-off chip was left, or far too much was taken off. These are parts on which the attempts before
-//! the one that ends at the edge are refused; where one of those builds the mirror image, it stays
-//! (#41907 is open for that).
+//! cut-off chip was left, or far too much was taken off. On most of these parts the attempts before the
+//! one that ends at the edge are refused; on the app's body the first of them builds the chip.
 //!
 //! The volumes are worked out apart from the kernel. At each height the chamfer runs straight
 //! from the flat to the cylinder, between the contacts of the ball that touches both from inside,
@@ -122,6 +121,34 @@ fn chamfers_on_the_leaning_flats_other_edge_and_turned() {
         assert!(
             (got - want).abs() < 1e-3,
             "side {side}, turned {turn}, seam {seam}, chamfer {d}: {got} against {want}"
+        );
+    }
+}
+
+/// #41907's part as the app cuts it (its body at the chamfer, kept with every bit), on the flat's
+/// other edge. There the first attempt is not refused: one of the four ends of its borders is on the
+/// flat's other edge, and it left the chip, 10.5874. The attempt that ends on the edge's own ball
+/// comes before it.
+#[test]
+fn a_chamfer_that_built_its_mirror_image_gives_way_to_its_own() {
+    all_fixes();
+    let bytes = include_bytes!("data/issue_41907_shaft_with_a_leaning_flat_from_the_app.smb");
+    let z = 0.37 * REPORT.height;
+    let y = REPORT.lean * z - REPORT.off;
+    let x = (REPORT.radius * REPORT.radius - y * y).sqrt();
+    for (side, d, want) in [
+        (-1.0, 1.9, 21_009.535_470),
+        (1.0, 1.9, 21_009.535_470),
+        (-1.0, 3.513, 20_975.426_463),
+    ] {
+        let part = Body::from_smb(bytes.to_vec(), false).unwrap();
+        let edge = edge_at(&part, [side * x, y, z]);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&part);
+        assert!(
+            (got - want).abs() < 1e-3,
+            "side {side}, chamfer {d}: {got} against {want}"
         );
     }
 }

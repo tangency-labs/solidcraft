@@ -5380,6 +5380,20 @@ impl FilletBrep {
 
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
+            // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
+            // another edge's ball is noted for the caller ([`lies_between`])
+            if crate::blend::fillet_executive::session::ends_watched()
+                && corners.corner(corner)?.ends_one_blend()
+                && solvers.solver(si)?.station_size().is_some()
+                && own_section_is_told(solvers.solver(si)?)?
+            {
+                let other = rail_surface_point(self, k, solvers, g1, 1 - rail_index, &tsect1);
+                if let (Some(vertex), Ok(other)) = (section_vertex, other) {
+                    if !lies_between(target.vertex(vertex)?.point, pnt, other) {
+                        crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                    }
+                }
+            }
 
             // project it onto the side edge's curve
             let side_e =
