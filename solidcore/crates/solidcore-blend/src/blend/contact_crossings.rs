@@ -1087,16 +1087,13 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Point3> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::blend) mod tests {
     use super::*;
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2: it reaches z = 1 at (0.5, 0.5) (the quadratic
-    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its reach box stops
-    /// short of it. The box a side rules faces out by holds that point: a ball touching the
-    /// bulge does not pass the face over.
-    #[test]
-    fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
+    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0.
+    pub(in crate::blend) fn face_bulging_between_its_edges() -> (Kernel, Brep, FaceId) {
         use crate::geom::extent2d::Extent2d;
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -1140,6 +1137,14 @@ mod tests {
         let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let face =
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        (k, b, face)
+    }
+
+    /// The reach box of [`face_bulging_between_its_edges`] stops short of its top. The box a side
+    /// rules faces out by holds that point: a ball touching the bulge does not pass the face over.
+    #[test]
+    fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
+        let (k, b, face) = face_bulging_between_its_edges();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
         let reach = face_reach_box(&k, &b, face).unwrap();
         assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
