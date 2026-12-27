@@ -5760,6 +5760,28 @@ fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
     assert!((-1e-3..=3e-6 * length * 80.0 + 1e-3).contains(&shared), "shared {shared}");
 }
 
+/// #42255: a cylinder sunk 3e-6 into the corner of a slab with two rounded edges is joined. The
+/// first try leaves the slab open to the outside, the repeat with the plain search fails another
+/// way, and only the join the other way round builds: it is still tried. Expected, by the parts
+/// themselves: both less what they share, at most 3e-6 under the quarter of the cylinder's foot
+/// that stands on the slab.
+#[test]
+fn a_cylinder_sunk_a_hair_into_a_slab_s_rounded_corner_joins() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.036099398, "body": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.518049699, "body": "A", "type": "curvature"})).unwrap();
+    let radius = 29.751231;
+    let post =
+        json!({"base": [-1.403254, 75.260011, 19.999997], "axis": "Z", "radius": radius, "height": 34.580132, "operation": "new", "body_name": "B"});
+    s.execute("solid.cylinder", &post).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "A");
+    assert!((-1e-3..=3e-6 * radius * 34.5 + 1e-3).contains(&shared), "shared {shared}");
+}
+
 /// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
 /// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
 /// [`OUTPUT_KEPT`] the middle is read and dropped, with a marker that counts it.

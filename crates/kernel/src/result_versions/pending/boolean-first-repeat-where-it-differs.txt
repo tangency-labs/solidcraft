@@ -1,1 +1,1 @@
-boolean: a union that was tried again after it left the solid open takes the first try's repeat where the two searches differ, so some joins that built have trim points moved in the last digit (#42255)
+boolean: a union that was tried again after it left the solid open takes the first try's repeat where the two searches differ, so some joins that built have edges trimmed or described differently, with the same shape (#42255)
