@@ -58,6 +58,19 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectedParams>(), &["axonometry", "parent", "place", "side"]);
 }
 
+#[test]
+fn thin_hatching_is_an_optional_boolean_edit_of_the_view_itself() {
+    let omitted = serde_json::from_value::<ViewSet>(json!({})).expect("empty edit");
+    assert_eq!(omitted.hatch_thin_faces, None);
+    for choice in [true, false] {
+        let edit = serde_json::from_value::<ViewSet>(json!({"hatch_thin_faces": choice})).expect("boolean edit");
+        assert_eq!(edit.hatch_thin_faces, Some(choice));
+    }
+    for invalid in [json!(null), json!(1), json!("true"), json!([]), json!({})] {
+        assert!(serde_json::from_value::<ViewSet>(json!({"hatch_thin_faces": invalid})).is_err());
+    }
+}
+
 /// `drawing.view.edit` changes what a saved view sets itself, field for field, and its direction,
 /// place, link and cutting line, so the edit and the record keep one list of a view's settings.
 /// The subtrees a view draws (`occurrences`) are its `source`, as `drawing.view.snapshot` takes them.
@@ -83,7 +96,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows,
-    // a section view's line (#13046), a detail view's region and border (#25423), and the view's own name (#24734).
+    // a section view's cut line and thin-face hatching, a detail view's region and border (#25423), and the view's own name (#24734).
     theirs.extend(
         [
             "align",
@@ -91,6 +104,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
             "border",
             "boundary",
             "boundary_mm",
+            "hatch_thin_faces",
             "label",
             "line",
             "linked",
