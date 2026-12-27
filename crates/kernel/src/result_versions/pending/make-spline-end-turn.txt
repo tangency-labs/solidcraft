@@ -1,0 +1,1 @@
+make: a tight turn within the endpoint zone of a spline is split exactly before sweeping, and a crossed two-edge cap is refused

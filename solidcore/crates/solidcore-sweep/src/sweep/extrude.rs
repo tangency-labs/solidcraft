@@ -9,9 +9,10 @@
 use crate::curve::composite_curve::OffsetCornerType;
 use crate::curve::curve::p3::compute_crvs_normal;
 use crate::curve::curve::Curve;
-use crate::curve::path::{closed_loop, profile_square_to};
+use crate::curve::path::{closed_loop, loop_runs, profile_square_to};
 use crate::error::{Result, SolidError};
 use crate::geom::certified::{dot, unit, unit_error, Bounded};
+use crate::geom::tol::{zone_tol_3d, SmallTopoType};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::sweep::api_brep::{
@@ -42,6 +43,21 @@ pub struct ExtrudeTolerances {
     pub parallel: f64,
 }
 
+/// A transverse crossing inside a two-sided loop crosses the walls at every
+/// height. Check the original sides before a tight turn splits one into several edges.
+fn check_two_sided_loops(k: &Kernel, curves: &[Curve]) -> Result<()> {
+    let tol = zone_tol_3d(k, SmallTopoType::NormalSize);
+    for run in loop_runs(k, curves, tol)? {
+        let Some([a, b]) = curves.get(run) else {
+            continue;
+        };
+        if super::skin_flat_walls::loop_sides_cross(k, a, b, tol)? {
+            return Err(SolidError::invalid_input(OP, "the profile crosses itself"));
+        }
+    }
+    Ok(())
+}
+
 /// `curves` extruded `distance` along `direction` (any length): straight without a
 /// draft (the linear sweep), or drafted with one (the taper extrusion), capped at both
 /// ends with `cap`. A drafted profile must be proved one closed loop (to
@@ -54,8 +70,9 @@ pub struct ExtrudeTolerances {
 /// # Errors
 ///
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
-/// distance not finite and positive, a drafted profile not proved one closed loop in
-/// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
+/// distance not finite and positive, a crossing two-sided cap, a drafted profile not
+/// proved one closed loop in the plane square to the direction, or one whose normal
+/// is not proved along it; those of [`create_linear_sweep`],
 /// [`compute_crvs_normal`] and [`create_taper_extrude_matching`].
 pub fn extrude(
     k: &mut Kernel,
@@ -108,6 +125,9 @@ pub fn extrude_matching(
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
     let Some(draft) = draft else {
+        if cap {
+            check_two_sided_loops(k, curves)?;
+        }
         return create_linear_sweep(k, &refs, dir, distance, cap).map(TaperExtrude::Solid);
     };
     if !closed_loop(k, curves, tol.loop_gap)?.is_yes() {

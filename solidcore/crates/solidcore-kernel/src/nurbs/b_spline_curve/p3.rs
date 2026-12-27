@@ -2182,9 +2182,10 @@ impl BSplineCurve {
     }
 
     /// Search for the minimum radius over the natural interval with the splitter's
-    /// threshold and spacing ([`bounded_scale`]). The derivative check's end criterion
-    /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
-    /// by the interval).
+    /// threshold and spacing ([`bounded_scale`]). A stationary minimum at an end can
+    /// be returned just inside the interval. Treat it as an end turn only if the
+    /// entire intervening arc is proved to fit in one vertex zone. The cut still
+    /// has to preserve the curve and every piece must clear its own threshold.
     fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
@@ -2216,12 +2217,19 @@ impl BSplineCurve {
             return Ok(SmallRadius::Nowhere);
         }
         let t = first.param(0)?;
-        let (on_end, other) = domain.is_value_on_boundary(t, EFF_ZERO * (1.0 + domain.length()));
-        Ok(match on_end {
-            false => SmallRadius::Elsewhere,
-            true if other == domain.max() => SmallRadius::End(0),
-            true => SmallRadius::End(1),
-        })
+        let (end, lo, hi) = if t < domain.mid() {
+            (0, domain.min(), t)
+        } else {
+            (1, t, domain.max())
+        };
+        let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
+        if hi - lo < EFF_ZERO * (1.0 + domain.length())
+            || super::trim_image::sliver_within_space(k, self, lo, hi, zone)?
+        {
+            Ok(SmallRadius::End(end))
+        } else {
+            Ok(SmallRadius::Elsewhere)
+        }
     }
 
     /// This curve cut in two where the longest piece at end `end` (0: the start, 1: the

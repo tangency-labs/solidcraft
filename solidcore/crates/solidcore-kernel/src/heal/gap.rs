@@ -2508,6 +2508,63 @@ impl<'a> GapFunction<'a> {
         Ok(Some((cos, other.natural_uv_domain_with_nurb(k)?)))
     }
 
+    /// A clamped spline patch restricts to its outer control rows on its four sides.
+    /// If the edge has the same degree, knots and homogeneous controls as one of
+    /// them, its parameter is the varying surface parameter, even on a subinterval.
+    /// Return the fixed coordinate and its value. A fitted net alone proves no such
+    /// identity on the underlying surface.
+    fn boundary_parameter(&self) -> Option<(SurfParamType, f64)> {
+        let GapGeometry::CrvSrf { curve, other } = self.geometry else {
+            return None;
+        };
+        let (CurveKind::BSpline(c), SurfaceKind::BSpline(s)) = (curve.kind(), other.kind()) else {
+            return None;
+        };
+        let (edge, net) = (c.gw_nurb()?, s.gw_nurb()?);
+        if other.net_is_fitted()
+            || other.procedural_definition().is_some()
+            || !crate::nurbs::srf_attach::strip::clamped(net)
+        {
+            return None;
+        }
+        // A polynomial curve can have implicit unit weights (NOW) while
+        // the same control row on an imported patch has explicit ones.
+        let homogeneous = |p: &crate::nurbs::math::CPoint| {
+            let mut point = *p;
+            if point.w == crate::nurbs::math::NOW {
+                point.w = 1.0;
+            }
+            point
+        };
+        let controls = edge.cpts().iter().map(homogeneous);
+        let domain = s.natural_uv_domain();
+        if edge.degree() == net.p() && edge.knots() == net.u_knots() {
+            for (j, v) in [(0, domain.min().y), (net.m(), domain.max().y)] {
+                if net
+                    .rows()
+                    .map(|row| row.get(j).map(homogeneous))
+                    .eq(controls.clone().map(Some))
+                {
+                    return Some((SurfParamType::V, v));
+                }
+            }
+        }
+        if edge.degree() == net.q() && edge.knots() == net.v_knots() {
+            for (i, u) in [(0, domain.min().x), (net.n(), domain.max().x)] {
+                if net
+                    .row(i)
+                    .ok()?
+                    .iter()
+                    .map(homogeneous)
+                    .eq(controls.clone())
+                {
+                    return Some((SurfParamType::U, u));
+                }
+            }
+        }
+        None
+    }
+
     /// The sample loop of `BuildSampleSet`.
     fn evaluate_samples(
         &mut self,
@@ -2523,6 +2580,7 @@ impl<'a> GapFunction<'a> {
         );
         let mut last: Option<usize> = None;
         let own = self.own_surface(k)?;
+        let boundary = self.boundary_parameter();
 
         // iteration statistics
         let mut min_gap = BIG_DOUBLE;
@@ -2562,8 +2620,17 @@ impl<'a> GapFunction<'a> {
                     None
                 };
                 // not upstream (#18325): a curve on the other surface itself is seeded at
-                // its own surface parameters, the exact foot of its point
-                if let Some((cos, domain)) = &own {
+                // its own surface parameters, the exact foot of its point.
+                // This also holds for a patch boundary. Near a tight turn the
+                // preceding foot can itself be a different local minimum.
+                if let Some((fixed, value)) = boundary {
+                    let (u, v) = if fixed == SurfParamType::U {
+                        (value, this_u)
+                    } else {
+                        (this_u, value)
+                    };
+                    (guess_u, guess_v) = (Some(u), Some(v));
+                } else if let Some((cos, domain)) = &own {
                     let uv = cos.evaluate_uv_point(k, this_u)?;
                     if domain.contains_point(uv, 0.0) {
                         (guess_u, guess_v) = (Some(uv.x), Some(uv.y));
@@ -3127,6 +3194,41 @@ mod tests {
         assert!(blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn patch_boundary_requires_the_whole_control_row() {
+        let k = Kernel::default();
+        let knots = [2., 2., 2., 5., 5., 5.];
+        let point = |x, y, z| CPoint::from_point(Vec3::new(x, y, z));
+        let rows = [0., 1., 2.].map(|x| [0., 1., 2.].map(|y| CPoint::new(x, y, 0., 1.)).to_vec());
+        let patch = Surface::from(
+            BSplineSurface::from_data(2, 2, 2, 2, 5, 5, &rows, &knots, &knots).unwrap(),
+        );
+        for (x, param) in [(0., 2.), (2., 5.)] {
+            for axis in [SurfParamType::U, SurfParamType::V] {
+                for lift in [0., 0.002] {
+                    let points = [0., 1., 2.].map(|y| {
+                        let z = if y == 1. { lift } else { 0. };
+                        if axis == SurfParamType::U {
+                            point(x, y, z)
+                        } else {
+                            point(y, x, z)
+                        }
+                    });
+                    let edge =
+                        Curve::from(BSplineCurve::from_data(3, 2, 5, 2, &points, &knots).unwrap());
+                    let interval = edge.natural_interval();
+                    let mut gap = GapFunction::crv_srf(1e-5, &edge, &interval, &patch, 20);
+                    assert_eq!(
+                        gap.boundary_parameter(),
+                        (lift == 0.).then_some((axis, param))
+                    );
+                    let max = gap.max_gap_sample(&k, false).unwrap();
+                    assert!((max.length() - lift / 2.).abs() < 1e-10);
+                }
+            }
+        }
     }
 
     #[test]

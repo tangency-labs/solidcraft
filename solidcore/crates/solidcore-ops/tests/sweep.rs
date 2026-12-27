@@ -9409,3 +9409,160 @@ fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
         assert!(rel(got, want) < 1e-9, "{i}: {got}, not {want}");
     }
 }
+
+fn sliver_cubic(points: [[f64; 2]; 4]) -> Curve {
+    Curve::Nurbs {
+        degree: 3,
+        points: points.map(|[x, y]| [x, y, 0.0, 1.0]).to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+fn check_sliver(profile: &[Curve], expected: f64) -> usize {
+    let b = extrude(profile, Z, 10.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    // The engine checks the saved form, where an extrusion is a spline patch.
+    let (record, _) = b.to_record().unwrap();
+    let (saved, _) = Body::from_record(&record, true).unwrap();
+    for body in [b, saved] {
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{profile:?}: {}", report.text);
+        let v = body.volume(1e-9).unwrap();
+        assert!(rel(v, expected) < 1e-6, "{profile:?}: {v} vs {expected}");
+    }
+    record.faces.len()
+}
+
+#[test]
+fn extrude_two_spline_sliver() {
+    rig_fixes();
+    let profile = [
+        sliver_cubic([
+            [-12.7264, 17.0668],
+            [-13.2732, 17.2701],
+            [-13.5364, 17.3792],
+            [-13.5312, 17.3829],
+        ]),
+        sliver_cubic([
+            [-13.5312, 17.3829],
+            [-13.5261, 17.3866],
+            [-13.2526, 17.2849],
+            [-12.7264, 17.0668],
+        ]),
+    ];
+    // In units of 0.0001 mm, integrating x(t)y'(t) on both cubics gives
+    // -44_215_677 / 60 square units. Take the absolute area times the height.
+    for mut curves in [reversed(profile.to_vec()), profile.to_vec()] {
+        for _ in 0..2 {
+            let faces = check_sliver(&curves, 44_215_677.0 / 60.0 * 1e-8 * 10.0);
+            assert_eq!(faces, 4, "two intact spline walls and their caps");
+            curves.reverse();
+        }
+    }
+}
+
+/// Split x = a t(1-t)(1-2t), y = 4 h t(1-t) at t = 1/2. The width is
+/// a/(3 sqrt(3)), the half angle at the origin has tangent a/(4 h),
+/// and integrating x dy gives 2 a h / 15. The other end is a smooth turn.
+#[test]
+fn symmetric_spline_slivers_extrude_at_shallow_angles() {
+    rig_fixes();
+    for (i, (width, angle)) in [
+        (0.015, 1.0_f64),
+        (0.05, 1.5),
+        (0.15, 1.5),
+        (0.5, 1.5),
+        (1.5, 1.5),
+        (0.015, 1.5),
+        (0.15, 2.0),
+        (1.5, 2.6),
+        (0.015, 5.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = 3.0 * 3.0_f64.sqrt() * width;
+        let h = a / (4.0 * det::tan(angle.to_radians() / 2.0));
+        let half = |x| {
+            [
+                [0.0, 0.0],
+                [x / 6.0, 2.0 * h / 3.0],
+                [x / 12.0, h],
+                [0.0, h],
+            ]
+        };
+        let place = |[x, y]: [f64; 2]| {
+            if i % 2 == 0 {
+                [x, y]
+            } else {
+                [17.0 + 0.6 * x - 0.8 * y, -21.0 + 0.8 * x + 0.6 * y]
+            }
+        };
+        let check = |front: [[f64; 2]; 4], mut back: [[f64; 2]; 4], area: f64| {
+            back.reverse();
+            let mut curves = vec![
+                sliver_cubic(front.map(place)),
+                sliver_cubic(back.map(place)),
+            ];
+            // Vary winding and starting vertex independently of placement.
+            if i & 2 != 0 {
+                curves = reversed(curves);
+            }
+            if i & 4 != 0 {
+                curves.reverse();
+            }
+            check_sliver(&curves, 10.0 * area);
+        };
+        check(half(a), half(-a), 2.0 * a * h / 15.0);
+
+        // Two shallow ends: x = ±2 w t(1-t), y = length * t.
+        let length = 2.0 * width / det::tan(angle.to_radians() / 2.0);
+        let bow = |w| {
+            [
+                [0.0, 0.0],
+                [2.0 * w / 3.0, length / 3.0],
+                [2.0 * w / 3.0, 2.0 * length / 3.0],
+                [0.0, length],
+            ]
+        };
+        check(bow(width), bow(-width), 2.0 * width * length / 3.0);
+    }
+}
+
+#[test]
+fn extrude_refuses_invalid_spline_slivers() {
+    rig_fixes();
+    let arch = [[0., 0.], [1., 1.], [2., 1.], [3., 0.]];
+    // The last pair crosses at x = 1, leaving unequal lobes and a nonzero signed area.
+    for (a, mut b) in [
+        (arch, arch),
+        ([[0., 0.]; 4], [[0., 0.]; 4]),
+        (arch, [[0., 0.], [1., 2.], [2., -1.], [3., 0.]]),
+    ] {
+        b.reverse();
+        let curves = [sliver_cubic(a), sliver_cubic(b)];
+        assert!(extrude(&curves, Z, 10., 0., DraftCorner::Tangent, true).is_err());
+    }
+
+    // The two sides have the same y(t) when traced from the origin. Their
+    // x difference changes sign at t = 2/3 (y ≈ 17.7778), or 3/5 when the
+    // return side starts half as wide. Both turn sharply enough to split.
+    let a = sliver_cubic([
+        [0., 0.],
+        [-0.0698138, 13.33333],
+        [0.0349069, 20.],
+        [0., 20.],
+    ]);
+    for x in [0.0698138, 0.0349069] {
+        let b = sliver_cubic([[0., 20.], [-0.0349069, 20.], [x, 13.33333], [0., 0.]]);
+        let pair = vec![a.clone(), b];
+        for mut curves in [pair.clone(), reversed(pair)] {
+            for _ in 0..2 {
+                assert!(matches!(
+                    extrude(&curves, Z, 10., 0., DraftCorner::Tangent, true),
+                    Err(Error::Argument)
+                ));
+                curves.reverse();
+            }
+        }
+    }
+}

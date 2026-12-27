@@ -20416,3 +20416,20 @@ fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
     let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
     assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }
+
+#[test]
+fn extrude_two_spline_sliver() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in [
+        [[-12.7264, 17.0668], [-13.2732, 17.2701], [-13.5364, 17.3792], [-13.5312, 17.3829]],
+        [[-13.5312, 17.3829], [-13.5261, 17.3866], [-13.2526, 17.2849], [-12.7264, 17.0668]],
+    ] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":10,"body_name":"B","operation":"new"}));
+    // The two cubic Béziers enclose |∮ x dy| = 0.0073692795 mm².
+    let v = volume(&mut s);
+    assert!(rel(v, 0.073_692_795) < 1e-6, "{v}");
+}

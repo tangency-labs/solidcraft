@@ -12,9 +12,11 @@
 
 use crate::blend::blend_corner::on_face::{bezier_pieces, Hom};
 use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
+use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::solution_array::{SolutionArray, SolutionType};
 use crate::kernel::Kernel;
 use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
@@ -23,7 +25,7 @@ use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{replace_surface, with_reused_arena_env, OldSurface};
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId, ObjectHandle};
 
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
 const MARGIN: f64 = 0.01;
@@ -270,9 +272,7 @@ enum Meeting {
 
 /// Where the edges `e1` and `e2` of `b` meet away from the vertices they share.
 fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meeting>> {
-    use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
-    use solidcore_kernel::geom::solution_array::SolutionType;
-    use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
+    use solidcore_kernel::topology::edge as tedge;
 
     k.check_cancelled(OP_UNFOLDED)?;
     let (ed1, ed2) = (b.edge(e1)?, b.edge(e2)?);
@@ -286,8 +286,9 @@ fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meetin
     let v2e = tedge::end_vertex(b, e2)?;
     let mut shared = Vec::new();
     for v in [v1s, v1e].into_iter().flatten() {
-        if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
-            shared.push(v);
+        if v2s == Some(v) || v2e == Some(v) {
+            let vertex = b.vertex(v)?;
+            shared.push((vertex.point, vertex.tolerance));
         }
     }
     let Some(found) = solidcore_kernel::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
@@ -301,6 +302,18 @@ fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meetin
     else {
         return Ok(Vec::new());
     };
+    curve_meetings(k, c1, c2, &found, tol, &shared)
+}
+
+/// Meetings away from the shared vertices, whether or not the edges have been built.
+fn curve_meetings(
+    k: &Kernel,
+    c1: &Curve,
+    c2: &Curve,
+    found: &SolutionArray<ObjectHandle>,
+    tol: f64,
+    shared: &[(Vec3, f64)],
+) -> Result<Vec<Meeting>> {
     let mut meetings = Vec::new();
     for sol in found.as_slice() {
         if sol.solution_type == SolutionType::RangeOfValues {
@@ -328,12 +341,9 @@ fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meetin
         if p1.distance(p2) > 2.0 * tol {
             continue;
         }
-        let at_shared_vertex = shared.iter().any(|&v| {
-            b.vertex(v).is_ok_and(|vert| {
-                let vtol = vert.tolerance.max(tol);
-                p1.distance(vert.point) <= 2.0 * (vtol + tol)
-            })
-        });
+        let at_shared_vertex = shared
+            .iter()
+            .any(|&(point, zone)| p1.distance(point) <= 2.0 * (zone.max(tol) + tol));
         if !at_shared_vertex {
             meetings.push(Meeting::At(s1, s2));
         }
@@ -388,7 +398,29 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
     let (Some(c1), Some(c2)) = (b.edge(e1)?.curve.as_ref(), b.edge(e2)?.curve.as_ref()) else {
         return Ok(false);
     };
-    for meeting in edges_meet(k, b, e1, e2)? {
+    crosses_at(k, c1, c2, edges_meet(k, b, e1, e2)?)
+}
+
+/// The two sides of a closed profile share both ends. Exclude their vertex
+/// zones just as for built edges, with the profile tolerance at both ends.
+pub(super) fn loop_sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+    let ends = a.ends(k)?;
+    let found = a.global_curve_intersect::<ObjectHandle>(
+        k,
+        &a.natural_interval(),
+        b,
+        &b.natural_interval(),
+        tol,
+        &CurveIntersectOptions::default(),
+    )?;
+    let shared = [(ends.start, tol), (ends.end, tol)];
+    let meetings = curve_meetings(k, a, b, &found, tol, &shared)?;
+    crosses_at(k, a, b, meetings)
+}
+
+/// A crossing has distinct tangent lines at an isolated meeting.
+fn crosses_at(k: &Kernel, c1: &Curve, c2: &Curve, meetings: Vec<Meeting>) -> Result<bool> {
+    for meeting in meetings {
         let Meeting::At(t1, t2) = meeting else {
             continue;
         };
@@ -489,8 +521,6 @@ pub fn any_section_crosses_itself(
     tol: f64,
 ) -> Result<bool> {
     use solidcore_kernel::curve::curve::CurveKind;
-    use solidcore_kernel::geom::solution_array::SolutionType;
-    use solidcore_kernel::topology::ObjectHandle;
 
     for curve in curves_3d.iter().flatten() {
         k.check_cancelled(OP_UNFOLDED)?;
