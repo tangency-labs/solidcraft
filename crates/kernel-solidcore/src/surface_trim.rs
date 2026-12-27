@@ -416,7 +416,7 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
 }
 
 /// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
-fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
+pub(crate) fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, stop),
         None => stop(),
