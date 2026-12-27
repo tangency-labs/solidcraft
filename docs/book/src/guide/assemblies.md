@@ -954,6 +954,12 @@ is not linked activates it. **Double-click a component to activate it, or to edi
 place** (Preferences, Design, `double_click_components`) turns this off: a double-click in the
 Browser then activates every component, and one in the view does nothing.
 
+To rename a component, double-click the text of its name in the Browser, which also makes it the
+active component. A double-click on the rest of its row only activates it. A linked component
+that a double-click opens for editing in place is not renamed, nor is a standard part, which opens
+its size: for those, click the name, wait a moment and click it again, or select the component and
+press F2.
+
 If a source file moves or is renamed, right-click its linked component or occurrence in the
 Browser and choose **Component → Relink Source (All Instances)…**. Choose the saved `.sc` design
 to use. Relinking updates that component's stored path and solid bodies for **all its

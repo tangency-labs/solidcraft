@@ -3889,8 +3889,14 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Feature(f) => app.run("timeline.rename", json!({ "feature": f, "name": name })).map(|_| ()),
         RenameWhat::Component(c) => {
             // A name another component has takes the next free number: `Bracket` → `Bracket (2)`.
+            // A name left as it is stays, even one two components share: closing the editor
+            // without typing never renames.
             let c = *c;
             let doc = &app.session.doc;
+            let now = if c == 0 { Some(&doc.name) } else { doc.components.iter().find(|k| k.id == c).map(|k| &k.name) };
+            if now.is_some_and(|now| *now == name) {
+                return Ok(());
+            }
             let taken = |n: &str| doc.components.iter().any(|k| k.id != c && k.name == n);
             let name = if taken(&name) { solidcraft_engine::doc::copy_name(&name, taken) } else { name };
             app.run("component.rename", json!({ "component": c, "name": name })).map(|_| ())

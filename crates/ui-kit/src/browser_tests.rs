@@ -476,6 +476,25 @@ fn a_slower_second_click_on_a_name_opens_the_editor_and_a_double_click_opens_the
     assert_eq!(rig.state.borrow().renaming(), None, "a double-click never renames");
 }
 
+/// A double-click says whether it was on the name's text: the empty rest of the row, though it is
+/// where the name's editor goes, is not the name.
+#[test]
+fn a_double_click_tells_the_names_text_from_the_rest_of_the_row() {
+    let rig = Rig::new();
+    let area = rig.out(3).label_rect.unwrap();
+    let on_name = pos2(area.left() + 2.0, area.center().y);
+    let beside = pos2(area.right() - 2.0, area.center().y);
+    rig.per_row.set(true);
+    for (at, named) in [(on_name, true), (beside, false)] {
+        rig.double_click(at);
+        let out = rig.out(3);
+        assert!(out.double, "a double-click on the row at {at:?}");
+        assert_eq!(out.double_on_name, named, "at {at:?}");
+    }
+    rig.click(on_name);
+    assert!(!rig.out(3).double_on_name, "a single click is no double-click on the name");
+}
+
 #[test]
 fn a_modified_click_or_a_click_on_another_row_never_renames() {
     let rig = Rig::new();

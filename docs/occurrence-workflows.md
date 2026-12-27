@@ -93,8 +93,8 @@ the solver's first-placement frame to jointed peers, including repeated peers.
 An inserted standard part is one component with an active catalogue configuration.
 Its Browser entry shows that configuration alongside its placement name, for example
 `Screw:1 [M6×20]`. Double-click the entry or choose **Edit** to open its configuration
-dialog. The activation radio still activates the component; double-clicking ordinary
-components keeps its existing activation behavior. The viewport also offers
+dialog. The activation radio still activates the component; double-clicking an ordinary
+component activates it, and on the text of its name also renames it. The viewport also offers
 **Change Part Size** for a picked standard screw, bolt, nut, washer, pin or bearing.
 The dialog starts with the
 component's current family, size and actual length, including a non-catalogue

@@ -1510,6 +1510,8 @@ pub(crate) struct Hit {
     /// row unpicks it picks it instead.
     pub(crate) keyed: bool,
     pub(crate) double: bool,
+    /// The double-click was on the name's text, not on the rest of the row (nor Enter).
+    pub(crate) double_on_name: bool,
     pub(crate) slow_rename: bool,
     pub(crate) secondary: Option<Pos2>,
     pub(crate) fold: bool,
@@ -1582,6 +1584,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
+        double_on_name: out.double_on_name,
         keyed: out.keyed,
         ..Default::default()
     };
@@ -3425,11 +3428,12 @@ fn occurrence_rows_inner(
     let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
         let _ = app.run("component.activate", params);
-    } else if r.double && !takes_components && !app.session.doc.parts.contains_key(&placement.component) {
-        crate::edit_in_place::double_click_component(app, params);
-    }
-    if r.double && !takes_components && app.session.doc.parts.contains_key(&placement.component) {
-        crate::dialogs_part_size::open(app, placement.component);
+    } else if r.double && !takes_components {
+        if app.session.doc.parts.contains_key(&placement.component) {
+            crate::dialogs_part_size::open(app, placement.component);
+        } else {
+            double_click_row(app, rows.ui(), placement.component, params, &r);
+        }
     }
     let rename_here = r.slow_rename && app.dialog.is_none();
     if r.clicked && (takes_components || crate::dialogs_move::picks_components(app)) {
@@ -6018,6 +6022,21 @@ fn order_before(top: &[BrowserEntry], dragged: &[BrowserEntry], before: Option<&
         order.insert(at + i, e.clone());
     }
     order
+}
+
+/// A double-click on a placement's row, other than a standard part's. A linked component edited in
+/// place opens its design in another tab, so it is not renamed. Any other becomes the active
+/// component, and a plain double-click on the text of its name also edits the name in the row.
+/// With a dialog open, or when the activation is refused, no rename starts. The design's own row
+/// is no placement: a double-click there only goes back to the whole design.
+fn double_click_row(app: &mut SolveApp, ui: &egui::Ui, component: u64, params: serde_json::Value, r: &Hit) {
+    let plain = !ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift);
+    let on_name = r.double_on_name && plain && app.dialog.is_none();
+    if !on_name || crate::edit_in_place::edits_on_double_click(app, component) {
+        crate::edit_in_place::double_click_component(app, params);
+    } else if app.run("component.activate", params).is_ok() {
+        start_inline_rename(app, crate::context_menu::RenameWhat::Component(component), r.name_at());
+    }
 }
 
 pub(crate) fn start_inline_rename(app: &mut SolveApp, what: crate::context_menu::RenameWhat, row: NameAt) {

@@ -299,6 +299,8 @@ pub struct RowOut {
     /// A click the panel took as a click on the row (selection or [`Event::Click`]).
     pub clicked: bool,
     pub double: bool,
+    /// The double-click was on the name's text, not on the empty rest of the row.
+    pub double_on_name: bool,
     /// A secondary click, where.
     pub secondary: Option<Pos2>,
     /// A drag of the row began: [`Rows::drag_with`] may give its set now.
@@ -1036,6 +1038,7 @@ impl Rows<'_> {
             hovered: out.hovered,
             clicked: out.clicked && !out.double,
             double: out.double,
+            double_on_name: out.double_on_name,
             secondary: out.secondary,
             drag_started,
             drop_zone,

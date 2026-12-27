@@ -498,6 +498,157 @@ fn browser_name_rows_rename_on_a_delayed_second_click() {
     assert_eq!(h.app.session.doc.feature(feature).map(|feature| feature.name.as_str()), Some("Renamed feature"));
 }
 
+/// The points of the browser row `handle` a double-click is tried at: on the text of its name, and
+/// on the empty rest of the row beside it.
+fn name_and_beside(handle: &str) -> (egui::Pos2, egui::Pos2) {
+    let text = crate::scenario::rect_of(&format!("row_label:{handle}")).unwrap_or_else(|| panic!("{handle} is drawn"));
+    (text.center(), egui::pos2(text.right() + 24.0, text.center().y))
+}
+
+/// A double-click at `at`, past egui's double-click window, so it never adds to an earlier click.
+fn double_click_at(h: &mut Harness, at: egui::Pos2, more: Value) {
+    h.frames(40);
+    let mut click = json!({"x": at.x, "y": at.y, "double": true});
+    click.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    h.call("ui.click", click);
+    h.frames(3);
+}
+
+/// The component being renamed in its row, if any.
+fn renaming_component(h: &Harness) -> Option<u64> {
+    match h.app.menu.rename.as_ref() {
+        Some(crate::context_menu::Rename { what: crate::context_menu::RenameWhat::Component(c), inline: true, .. }) => Some(*c),
+        _ => None,
+    }
+}
+
+/// A double-click on the text of a placement's name activates the component and edits its name in
+/// the row. Beside the text, with Shift held or with a window open it never renames.
+#[test]
+fn a_double_click_on_a_components_name_activates_and_renames_it() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    let top = |h: &mut Harness| {
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_component, 0);
+    };
+    top(&mut h);
+    let (name, beside) = name_and_beside("Bracket:1");
+    double_click_at(&mut h, beside, json!({}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (part, None), "beside the name it only activates");
+    top(&mut h);
+    double_click_at(&mut h, name, json!({"shift": true}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (part, None), "Shift is no plain double-click");
+    top(&mut h);
+    h.app.start("solid.box");
+    h.frames(4);
+    assert!(h.app.dialog.is_some());
+    double_click_at(&mut h, name, json!({}));
+    assert_eq!(renaming_component(&h), None, "a window is open");
+    crate::dialogs::cancel(&mut h.app);
+
+    top(&mut h);
+    double_click_at(&mut h, name, json!({}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (part, Some(part)), "on the name it activates and renames");
+    h.step(&json!({"text": "Lid"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.menu.rename.is_none());
+    assert_eq!(component_name(&h, part), "Lid");
+}
+
+/// The name of `component` in the design.
+fn component_name(h: &Harness, component: u64) -> String {
+    h.app.session.doc.components.iter().find(|c| c.id == component).unwrap().name.clone()
+}
+
+/// Closing the editor a double-click opened without typing changes nothing, on Enter, on Escape
+/// and on a click elsewhere, even where another component has the same name: a double-click only
+/// meant to activate must not number the component or leave an undo step.
+#[test]
+fn a_double_clicked_name_left_as_it_is_stays_even_when_two_components_share_it() {
+    let mut h = Harness::new();
+    let parts = [0, 1].map(|_| {
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap()
+    });
+    assert_eq!(parts.map(|part| component_name(&h, part)), ["Bracket", "Bracket"], "two components share the name");
+    let row = {
+        let occurrence = h.app.session.doc.occurrence_of(parts[1]).unwrap();
+        format!("row:occurrence:{}", occurrence.id)
+    };
+    for close in ["Enter", "Escape", "click"] {
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.settle();
+        let undo = h.app.session.undo.len();
+        let y = handle_at(&row).unwrap_or_else(|| panic!("{row} is drawn")).y;
+        let (name, _) = name_and_beside("Bracket:1");
+        double_click_at(&mut h, egui::pos2(name.x, y), json!({}));
+        assert_eq!(renaming_component(&h), Some(parts[1]), "{close}");
+        if close == "click" {
+            h.step(&json!({"click": {"handle": "row:Origin"}})).unwrap();
+            h.frames(3);
+        } else {
+            h.step(&json!({"key": close})).unwrap();
+        }
+        assert!(h.app.menu.rename.is_none(), "{close} closes the editor");
+        assert_eq!(parts.map(|part| component_name(&h, part)), ["Bracket", "Bracket"], "{close}");
+        assert_eq!(h.app.session.undo.len(), undo, "{close} leaves no undo step");
+    }
+}
+
+/// A component placed twice is renamed in the row that was double-clicked, for both placements.
+#[test]
+fn a_double_click_on_a_second_placements_name_renames_the_component_in_that_row() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.copy", json!({"component": part, "translate": [20, 0, 0]})).unwrap();
+    h.settle();
+    let (second, _) = name_and_beside("Bracket:2");
+    double_click_at(&mut h, second, json!({}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (part, Some(part)));
+    let editor = crate::scenario::handles("rename:");
+    assert!(editor.len() == 1 && (editor[0].1.y - second.y).abs() < 2.0, "one editor, in the row clicked: {editor:?}");
+    h.step(&json!({"text": "Lid"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(component_name(&h, part), "Lid");
+    assert!(["Lid:1", "Lid:2"].iter().all(|name| handle_at(&format!("row:{name}")).is_some()), "both placements show it");
+}
+
+/// Where the double-click doesn't make a component the active one there is no rename: a virtual
+/// component can't be activated, and the design's own row only goes back to the whole design.
+#[test]
+fn a_double_click_on_a_name_renames_neither_a_refused_component_nor_the_design() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Glue", "virtual": true})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    h.settle();
+    assert_eq!(h.app.session.active_component, part);
+    let (glue, _) = name_and_beside("Glue:1");
+    double_click_at(&mut h, glue, json!({}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (part, None), "a virtual component");
+    let design = h.app.session.doc.name.clone();
+    let (top, _) = name_and_beside(&design);
+    double_click_at(&mut h, top, json!({}));
+    assert_eq!((h.app.session.active_component, renaming_component(&h)), (0, None), "the design's own row");
+}
+
+/// A double-click on a standard part's name opens its size, as one on the rest of its row does,
+/// and never renames it.
+#[test]
+fn a_double_click_on_a_standard_parts_name_opens_its_size() {
+    let mut h = Harness::new();
+    let screw = h.app.run("parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.settle();
+    let occurrence = h.app.session.doc.occurrence_of(screw).unwrap();
+    let label = crate::dialogs_part_size::browser_label(&h.app, screw, &occurrence.name);
+    let (name, _) = name_and_beside(&label);
+    double_click_at(&mut h, name, json!({}));
+    assert!(renaming_component(&h).is_none() && h.app.dialog.is_some());
+}
+
 /// With no dialog open a construction row is selected like any other row, so a delayed second
 /// click renames it.
 #[test]

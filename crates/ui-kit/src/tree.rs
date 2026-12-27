@@ -173,6 +173,8 @@ pub struct RowResp {
     pub row_id: Option<egui::Id>,
     pub clicked: bool,
     pub double: bool,
+    /// The double-click was on the name's text itself, not on the empty rest of the row.
+    pub double_on_name: bool,
     /// A slower second click on the row's name: rename it.
     pub slow_rename: bool,
     pub secondary: Option<Pos2>,
@@ -706,6 +708,9 @@ pub(crate) fn tree_row_with_badges(
     out.on_control = press_on != 0 || over_action(ui.input(|i| i.pointer.press_origin()));
     out.clicked = resp.clicked() && click_on == 0 && !action_click;
     out.double = resp.double_clicked() && click_on == 0 && !action_click;
+    // The text as drawn (`label_rect` runs on to the end of the row), over the row's height.
+    let name_r = Rect::from_min_max(pos2(x, r.top()), pos2(x + lw, r.bottom()));
+    out.double_on_name = out.double && resp.interact_pointer_pos().is_some_and(|p| name_r.contains(p));
     out.resp = Some(resp.clone());
     if resp.secondary_clicked() {
         out.secondary = resp.interact_pointer_pos().or(Some(r.left_bottom()));
