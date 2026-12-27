@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 21`: a new note takes `1 << 22` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -270,6 +270,8 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// An offset's edge was kept whole ([`ContactReadings::keeping_edges_whole`], #37302).
+    EdgeKeptWhole = 1 << 21,
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
@@ -277,7 +279,7 @@ enum Note {
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -299,6 +301,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::EdgeKeptWhole,
         Self::AlongInPart,
     ];
 }
@@ -422,6 +425,7 @@ pub enum CornerEnds {
 /// differed. A clone notes into the same record, so what an operation's worker threads read is
 /// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
@@ -433,6 +437,9 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether an offset keeps its edges whole where two faces touch
+    /// ([`Self::keeping_edges_whole`]).
+    edges_whole: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -945,6 +952,39 @@ impl ContactReadings {
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
         self.has(Note::PairTurned)
+    }
+}
+
+/// Whether an offset keeps an edge whole through a point where its two faces' offsets touch (not
+/// upstream, tangency-labs/solidcraft#37302), and whether that made a difference.
+impl ContactReadings {
+    /// These readings with an edge kept whole there: a half of it that was traced twice is taken
+    /// once, so its halves are joined, and a neighbour that crosses it more than once ends where
+    /// it does. For an operation that is done again without where its result is refused. They
+    /// note into the same record.
+    #[must_use]
+    pub fn keeping_edges_whole(self) -> Self {
+        Self {
+            edges_whole: true,
+            ..self
+        }
+    }
+
+    /// Whether edges are kept whole there ([`Self::keeping_edges_whole`]).
+    #[must_use]
+    pub const fn keeps_edges_whole(&self) -> bool {
+        self.edges_whole
+    }
+
+    /// Notes that [`Self::keeping_edges_whole`] made a difference.
+    pub fn note_edge_kept_whole(&self) {
+        self.keep(Note::EdgeKeptWhole);
+    }
+
+    /// Whether it did, so an operation that failed with these may succeed without.
+    #[must_use]
+    pub fn kept_an_edge_whole(&self) -> bool {
+        self.has(Note::EdgeKeptWhole)
     }
 }
 
