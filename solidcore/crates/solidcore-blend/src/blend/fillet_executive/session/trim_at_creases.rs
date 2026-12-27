@@ -142,11 +142,16 @@ fn input_missing(input: OverflowInput) -> SolidError {
 /// and a face it rolls past whole reaches past the box with its far edge (the side of a thin
 /// disc tilted off the axes, #32370). A part standing on the band is reached through them and
 /// touches neither, so its faces are still sampled.
-/// `cut` holds the faces an open end ends on too: its end face and those that carry it on under
-/// the blend ([`end_faces`]). They hold the end of the blended edge or run on from it over the
-/// section, so none is a part standing on the band. One smaller than the blend's end is taken
-/// whole, and a crest taken with it is higher than the edge and the creases, out of the box (a
-/// corner cut off by a slope, the ridge between them inside the blend).
+/// `ends` holds the faces an open end ends on: its end face and those that carry it on under
+/// the blend ([`end_faces`]), each with the edge's direction into the body from that end. One
+/// smaller than the blend's end is taken whole without a boundary of the sheet on it, and a crest
+/// taken with it is higher than the edge and the creases, out of the box (a corner cut off by a
+/// slope, the ridge between them inside the blend). What a blend takes past its end lies over
+/// its section there, straight out along the edge, so such a face is sampled as the others are,
+/// and a sample out of the box is the blend's own if the way back along the edge meets the
+/// box. The end face of a band that never comes to that end reaches out sideways: the band leaves
+/// all of that end open, and the trim would take it off (tangency-labs/solidcraft#42168).
+#[allow(clippy::too_many_arguments)] // the trim's own lists, as it holds them
 fn takes_off_past_the_sheet<'a>(
     k: &Kernel,
     target: &Brep,
@@ -154,6 +159,7 @@ fn takes_off_past_the_sheet<'a>(
     bounds: impl Iterator<Item = &'a Curve>,
     gone: &[FaceId],
     cut: &BTreeSet<FaceId>,
+    ends: &BTreeMap<FaceId, Vec<Vec3>>,
     tol: f64,
 ) -> Result<bool> {
     let mut reach = crate::geom::extent3d::Extent3d::new();
@@ -169,6 +175,7 @@ fn takes_off_past_the_sheet<'a>(
         return Ok(false);
     }
     for &f in gone.iter().filter(|f| !cut.contains(f)) {
+        let ways = ends.get(&f).map_or(&[][..], Vec::as_slice);
         for e in face::p4::edges(target, f, None, false, None)? {
             let Some(c) = edge::curve(target, e)? else {
                 continue;
@@ -176,7 +183,10 @@ fn takes_off_past_the_sheet<'a>(
             let ivl = edge::interval(target, e)?;
             for i in 0..=4_u32 {
                 let p = c.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
-                if !reach.contains_point(p, tol) {
+                // `meets_ray` widens the box by ten times the tolerance it is given
+                if !reach.contains_point(p, tol)
+                    && !ways.iter().any(|&way| reach.meets_ray(p, way, 0.1 * tol))
+                {
                     return Ok(true);
                 }
             }
@@ -3579,6 +3589,26 @@ impl FilletSession<'_> {
         for &e in blended_edges {
             blended_curves.push(edge_curve(k, self.objects.target, e)?);
         }
+        // not the fork's (#39951): the faces the blend ends on, which it takes whole where they
+        // are smaller than its end, whether a valley or a ridge lies past them, each with the
+        // blended edge's direction into the body there, read before an imprint splits the edge
+        let mut ends: BTreeMap<FaceId, Vec<Vec3>> = BTreeMap::new();
+        for end in self.executive.open_ends.iter().filter(|end| !end.section) {
+            let FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v)) = end.vertex
+            else {
+                continue;
+            };
+            let mut ways = Vec::new();
+            for &e in blended_edges {
+                ways.extend(edge_unit_dir_leaving(k, self.objects.target, e, v)?);
+            }
+            if let FilletObject::Topology(FilletBody::Target, EntityRef::Face(f)) = end.end_face {
+                ends.entry(f).or_default().extend(&ways);
+            }
+            for &f in &end.ends_on {
+                ends.entry(f).or_default().extend(&ways);
+            }
+        }
 
         let target_faces = crate::topology::brep::p1::faces(self.objects.target, None)?;
         // the faces the blends roll on: those of the blended edges (not the end faces they
@@ -4666,14 +4696,6 @@ impl FilletSession<'_> {
         let mut front: Vec<FaceId> = Vec::new();
         // the faces the blend cuts: they hold a blended edge or the sheet's boundary
         let mut cut: BTreeSet<FaceId> = BTreeSet::new();
-        // not the fork's (#39951): and the faces the blend ends on, which it takes whole where
-        // they are smaller than its end, whether a valley or a ridge lies past them
-        for end in self.executive.open_ends.iter().filter(|end| !end.section) {
-            if let FilletObject::Topology(FilletBody::Target, EntityRef::Face(f)) = end.end_face {
-                cut.insert(f);
-            }
-            cut.extend(&end.ends_on);
-        }
         for &e in &target_edges {
             let curve =
                 edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
@@ -4720,9 +4742,10 @@ impl FilletSession<'_> {
         // the creases and rails leave open, not one they enclose: a part of the body standing
         // on the band that the trim would take off whole with it (a bar joined on a tube's
         // rim when a chamfer as wide as the wall leaves no rim face under it). The faces the
-        // blend cuts are its own to take, whole where it rolls past them (#32370).
+        // blend cuts are its own to take, whole where it rolls past them (#32370), and so is
+        // what lies straight out from its ends (#39951).
         let bounds = blended_curves.iter().chain(&void_loops);
-        if takes_off_past_the_sheet(k, target, &sheet, bounds, &gone_order, &cut, on_tol)? {
+        if takes_off_past_the_sheet(k, target, &sheet, bounds, &gone_order, &cut, &ends, on_tol)? {
             return refuse(
                 note,
                 FilletErrorType::BadMerge,
