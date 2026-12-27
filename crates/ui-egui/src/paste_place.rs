@@ -12,7 +12,7 @@ use egui::{Key, PointerButton, Response, Ui};
 use serde_json::{Value, json};
 
 use crate::SolveApp;
-use crate::context_menu::Item;
+use crate::ui_kit::Item;
 use crate::viewport::Proj;
 
 /// The menu item that pastes new instances with a click, and the one that pastes independent copies.
