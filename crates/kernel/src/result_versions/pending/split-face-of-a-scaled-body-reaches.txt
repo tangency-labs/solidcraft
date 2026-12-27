@@ -1,1 +1,0 @@
-split: a flat face of a scaled body cuts as far as it reaches, not shorter or longer by the scale (#41906)

@@ -213,6 +213,26 @@ fn a_plane_tool_reaches_as_far_with_short_or_long_axes() {
     }
 }
 
+/// For a feature made before `Rule::FlatToolReach`, the ranges are counted in the axes: the
+/// plane x = 5 with axes 0.1 long over [-1, 11] ends 1.1 along each, inside the square sheet, and
+/// a feature with the rule has its length. Unit axes reach alike either way.
+#[test]
+fn a_plane_tool_reaches_by_its_axes_where_a_saved_design_does() {
+    use solidcraft_kernel_services::result_rules::{self, Rule};
+    let plane = |scale: f64| {
+        let by = |a: [f64; 3]| a.map(|c| c * scale);
+        Spec::Plane { origin: [5.0, 0.0, 0.0], xaxis: by(Y), yaxis: by(Z), u: [-1.0, 11.0], v: [-1.0, 11.0] }
+    };
+    let sheet = square_sheet();
+    let cut = |scale: f64| split_faces(&sheet, &[0], &[&plane(scale)]).map(|r| r.map(|(_, made)| made));
+    {
+        let _as_before = result_rules::hold([Rule::ExtendAlongLines].into_iter().collect());
+        assert_eq!(cut(0.1).err(), Some(Error::ToolStopsShort));
+        assert_eq!(cut(1.0).unwrap(), Some(vec![1]));
+    }
+    assert_eq!(cut(0.1).unwrap(), Some(vec![1]));
+}
+
 /// A sheet is no solid to split by a closed tool either: the whole sphere's split (the body's
 /// intersection and difference with the ball) checks the body first, as the slice does (#14214).
 #[test]

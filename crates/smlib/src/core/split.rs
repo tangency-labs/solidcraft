@@ -18,10 +18,12 @@ pub(crate) const MAX_TOOLS: usize = 4096;
 /// its parameters (radians for angles), which the kernel's `from_parameters` makes into the
 /// surface `smlib_ssi.cpp`'s constructors make ([`super::ssi::surface`]); a revolution's frame made unit and
 /// square from the given axes. A plane keeps its axes as given, and its ranges are lengths along them
-/// ([`Tool::plane`](solidcore_ops::split::Tool::plane)). [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
+/// ([`Tool::plane`](solidcore_ops::split::Tool::plane)), or, for a feature made before
+/// [`Rule::FlatToolReach`], counted in its axes. [`Error::Argument`] for axes that make no frame. A cone's box is its whole turn; a
 /// NURBS net's is its knot range, rows of `nv` points, weighted as homogeneous points.
 fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     use solidcore_ops::split::Tool;
+    use solidcraft_kernel_services::result_rules::{self, Rule};
     use solidcore_record::brep::{Frame, Surface as R};
     // a revolution's frame as the record holds it: unit, square axes, the x axis along the
     // given one and the y axis turned square to it in their plane, as the kernel's
@@ -32,7 +34,10 @@ fn ops_tool(spec: &Spec) -> Result<solidcore_ops::split::Tool> {
     };
     let rad = |d: [f64; 2]| [d[0].to_radians(), d[1].to_radians()];
     let (surface, domain) = match spec {
-        Spec::Plane { origin, xaxis, yaxis, u, v } => return Ok(Tool::plane(*origin, *xaxis, *yaxis, [*u, *v])),
+        Spec::Plane { origin, xaxis, yaxis, u, v } if result_rules::has(Rule::FlatToolReach) => {
+            return Ok(Tool::plane(*origin, *xaxis, *yaxis, [*u, *v]));
+        }
+        Spec::Plane { origin, xaxis, yaxis, u, v } => (R::Plane { origin: *origin, u_axis: *xaxis, v_axis: *yaxis }, [*u, *v]),
         Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
             (R::Cylinder { frame: frame(*origin, *xaxis, *yaxis)?, radius: *radius }, [rad(*angle_deg), *height])
         }
