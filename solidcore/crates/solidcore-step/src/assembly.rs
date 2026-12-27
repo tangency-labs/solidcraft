@@ -42,6 +42,7 @@ use crate::read::R;
 use crate::topology::swept::Extent;
 use solidcore::math::det;
 
+mod ahead;
 mod extend;
 mod exterior_voids;
 mod frames;
@@ -542,6 +543,10 @@ pub struct Assembly<'t> {
     /// are added. Off for a caller that gives pcurves on the edges' own parameters
     /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
     anchor_lines: bool,
+    /// Makes the faces' pcurves together ([`ahead`]); `None` makes them one by one.
+    pub(crate) beside: Option<&'t dyn crate::topology::Beside>,
+    /// The faces' pcurves made ahead ([`ahead`]).
+    ahead: ahead::Ahead,
     /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
@@ -582,6 +587,8 @@ impl<'t> Assembly<'t> {
             off_a_face: 0.0,
             anchored_edges: HashSet::new(),
             anchor_lines: false,
+            beside: None,
+            ahead: ahead::Ahead::default(),
             cone_simplification: true,
         }
     }
@@ -1673,8 +1680,9 @@ impl<'t> Assembly<'t> {
         let mut domains = Vec::with_capacity(self.faces.len());
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
+        self.faces_ahead();
         for fi in 0..self.faces.len() {
-            let mut read = self.face_pcurves(fi);
+            let mut read = self.face_in_order(fi);
             // A spline face refused while its edges run past its patch is read on the patch
             // continued to them; where that is refused too, it stays as it was.
             if read.is_err()
@@ -2052,8 +2060,9 @@ impl<'t> Assembly<'t> {
             // Each shell's side is settled by the kernel's translation-invariant volume estimate
             // where it supports the side the shell's place gives it, and by its interval enclosure
             // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
-            // sign cannot be certified is left as read, and with it the body where the outer
-            // shell's is not.
+            // sign cannot be certified is left as read (and `sides_known` becomes `false`), while
+            // every other shell is still checked independently so an inconclusive outer shell does
+            // not leave an inside-out void unturned (#35840).
             sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
@@ -2068,10 +2077,7 @@ impl<'t> Assembly<'t> {
                 };
                 let Ok(positive) = sign else {
                     sides_known = false;
-                    if cavity {
-                        continue;
-                    }
-                    break;
+                    continue;
                 };
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };

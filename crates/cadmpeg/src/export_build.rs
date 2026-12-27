@@ -279,6 +279,8 @@ struct Builder<'a> {
     /// Each placement of a component placed once named after the component
     /// ([`crate::ExportOptions::component_names`]).
     component_names: bool,
+    /// The physics material written for each design material, by the material's name.
+    physics_materials: HashMap<String, cadmpeg_ir::ids::PhysicalMaterialId>,
     /// The stage has Y up ([`crate::ExportOptions::y_up`]).
     y_up: bool,
     /// The colour of a body with none ([`crate::ExportOptions::default_colour`]).
@@ -326,6 +328,7 @@ impl<'a> Builder<'a> {
             meshes_only: options.meshes_only,
             simulation: options.simulation.clone(),
             component_names: options.component_names,
+            physics_materials: HashMap::new(),
             y_up: options.y_up,
             default_colour: options.default_colour,
             optical: HashMap::new(),
@@ -581,7 +584,13 @@ impl<'a> Builder<'a> {
     /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
     /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
     /// or none. A cylinder is written as the hull, with a warning.
-    fn add_collider(&mut self, b: &ExportBody, body: &BodyId, shape: solidcraft_doc::CollisionShape) -> Result<(), String> {
+    fn add_collider(
+        &mut self,
+        b: &ExportBody,
+        body: &BodyId,
+        shape: solidcraft_doc::CollisionShape,
+        contact: Option<&(String, solidcraft_doc::ContactProperties)>,
+    ) -> Result<(), String> {
         use cadmpeg_ir::physics::{Collider, ColliderShape, PhysicsTarget};
         use solidcraft_doc::CollisionShape as Shape;
         let shape = match shape {
@@ -602,10 +611,30 @@ impl<'a> Builder<'a> {
             target: cadmpeg_ir::references::InstanceTarget::new(PhysicsTarget::Body { body: body.clone() }),
             shape,
             enabled: true,
-            material: None,
+            material: contact.map(|(name, c)| self.physics_material(name, c)).transpose()?,
         };
         self.ir.model.colliders.push(collider);
         Ok(())
+    }
+
+    /// The physics material of material `name` with contact properties `c`, made the first time.
+    fn physics_material(&mut self, name: &str, c: &solidcraft_doc::ContactProperties) -> Result<cadmpeg_ir::ids::PhysicalMaterialId, String> {
+        use cadmpeg_ir::scalar::NonNegativeReal;
+        // By the design's own name: two names that clean to the same text are two materials.
+        if let Some(id) = self.physics_materials.get(name) {
+            return Ok(id.clone());
+        }
+        let id: cadmpeg_ir::ids::PhysicalMaterialId = id("physics-material", self.ir.model.physical_materials.len())?;
+        self.physics_materials.insert(name.to_string(), id.clone());
+        self.ir.model.physical_materials.push(cadmpeg_ir::physics::PhysicalMaterial {
+            id: id.clone(),
+            name: clean(name),
+            density: None,
+            static_friction: NonNegativeReal::new(c.static_friction),
+            dynamic_friction: NonNegativeReal::new(c.dynamic_friction),
+            restitution: NonNegativeReal::new(c.restitution),
+        });
+        Ok(id)
     }
 
     /// The mass of a body in its component's frame, independent of export mesh quality.
@@ -943,7 +972,7 @@ impl<'a> Builder<'a> {
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
                     if part.closed || !hull_of_mesh(part.collision) {
-                        self.add_collider(b, &id, part.collision)?;
+                        self.add_collider(b, &id, part.collision, part.contact.as_ref())?;
                     } else {
                         self.warnings.push(format!(
                             "{}: not a closed solid: it has no collision (a box, sphere or cylinder can be chosen with body.collision)",
