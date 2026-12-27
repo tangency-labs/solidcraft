@@ -158,6 +158,27 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Whether `back` is the point `point`, sent out through at most two rigid placements `through`
+/// and taken back again: whether the two are apart by rounding only. On its way the point is
+/// mapped by the placements, their product and two inverses, each step wrong by a few units of
+/// rounding of the lengths it adds up, the point's own and the placements' translations: 52
+/// `f64::EPSILON` of their sum when every step rounds the worst way (3.5 for a map or a product,
+/// 19 for an inverse by cofactors and its use), so 64 holds them all. 1e6 from the origin that is
+/// 1.5e-8. `false` for numbers that are not finite.
+#[must_use]
+pub fn point_returns<'a>(
+    point: [f64; 3],
+    back: [f64; 3],
+    through: impl IntoIterator<Item = &'a Matrix>,
+) -> bool {
+    let far: f64 = through
+        .into_iter()
+        .map(|m| vector::length([m[3][0], m[3][1], m[3][2]]))
+        .sum();
+    let allowed = 64.0 * f64::EPSILON * (vector::length(point) + far);
+    allowed.is_finite() && vector::length(vector::sub(back, point)) <= allowed
+}
+
 /// How far `point` lies along `direction` from `origin` ([`vector::distance_along`]).
 #[must_use]
 #[inline]
@@ -616,6 +637,79 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allowance is 64 `f64::EPSILON` of the lengths added up. The point (768, 1024, 0) is
+    /// 1280 out and the placement 2816, together 4096 = 2¹²: 2⁶ · 2⁻⁵² · 2¹² = 2⁻³⁴ is still the
+    /// point, one unit of rounding of 768 (2⁻⁴³) more is another. Two placements of 1408 allow the
+    /// same; none leaves the point's own 1280. At the origin only the point itself returns.
+    #[test]
+    fn a_point_returns_within_rounding_of_the_lengths_on_its_way() {
+        let point = [768.0, 1024.0, 0.0];
+        let beside = |by: f64| [768.0 + by, 1024.0, 0.0];
+        let (one, half) = (
+            translation_of([0.0, 0.0, 2816.0]),
+            translation_of([0.0, 1408.0, 0.0]),
+        );
+        let (edge, unit) = (262_144.0 * f64::EPSILON, 512.0 * f64::EPSILON);
+        for through in [vec![one], vec![half, half]] {
+            assert!(point_returns(point, point, &through));
+            assert!(point_returns(point, beside(edge), &through));
+            assert!(point_returns(point, beside(-edge), &through));
+            assert!(!point_returns(point, beside(edge + unit), &through));
+        }
+        assert!(!point_returns(point, beside(edge), &[]));
+        assert!(point_returns(point, beside(edge / 4.0), &[]));
+        assert!(point_returns([0.0; 3], [0.0; 3], &[]));
+        assert!(!point_returns([0.0; 3], [1e-150, 0.0, 0.0], &[]));
+        for wrong in [f64::NAN, f64::INFINITY] {
+            assert!(!point_returns(point, beside(wrong), &[one]));
+            assert!(!point_returns(beside(wrong), beside(wrong), &[one]));
+            assert!(!point_returns(
+                point,
+                point,
+                &[translation_of([wrong, 0.0, 0.0])]
+            ));
+        }
+    }
+
+    /// Taken out by a turn and a shift and back by its inverse (the turn's transpose, the shift
+    /// turned back), a point returns however far out it or the placement is; a point a real
+    /// distance off does not: 0.05 at 1e8, 1e-6 at the origin.
+    #[test]
+    fn a_point_returns_through_a_rigid_placement_and_its_inverse() {
+        let placed = |far: f64, k: f64| {
+            let axis = [1.0, 0.3 * k, 2.0 - 0.7 * k];
+            let mut m = rotation([0.0; 3], axis, 0.41 + 0.83 * k).unwrap();
+            m[3] = [far, -0.61 * far, 0.37 * far, 1.0];
+            m
+        };
+        let taken_back = |m: &Matrix, p: [f64; 3]| {
+            let [x, y, z, t] = rows(m);
+            let d = vector::sub(p, t);
+            [x, y, z].map(|axis| vector::dot(d, axis))
+        };
+        for size in [0.7, 1234.567, 1e8 / 3.0] {
+            let point = [size, -0.77 * size, 0.123 * size];
+            for far in [0.1, 1e5 / 7.0, 1e8 / 1.7] {
+                for k in 0..12 {
+                    let m = placed(far, f64::from(k));
+                    let back = taken_back(&m, apply_point(&m, point));
+                    assert!(
+                        point_returns(point, back, &[m]),
+                        "{size} {far} {k}: {back:?}"
+                    );
+                }
+            }
+        }
+        for (at, by) in [(1e8, 0.05), (1e6, 5e-4), (0.0, 1e-6)] {
+            let point = [at, 4.0, 2.0];
+            let beside = [at, 4.0 + by, 2.0];
+            assert!(
+                !point_returns(point, beside, &[placed(at, 1.0)]),
+                "{by} beside {at}"
+            );
+        }
+    }
 
     /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A
     /// line along the one is 60° from the plane whose normal is the other. A millionth of a degree

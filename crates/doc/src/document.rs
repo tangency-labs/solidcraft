@@ -4288,17 +4288,24 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
     },
-    /// The face at `face` restored towards its surface: the inner loops at the `holes` points
-    /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
-    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
-    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// The face at `face`, and each of `additional_faces`, restored towards its surface: the
+    /// inner loops at the `holes` points taken away (every one when `None`; none when empty), and
+    /// with `outer` its outer boundary back at the surface's natural bounds (an analytic
+    /// surface's: the face's own span; with `full` too, a surface of revolution grown to its full
+    /// turn and poles where it closes). A new surface body per face; with `in_place`, a surface
+    /// body's faces are untrimmed where they are. One feature: a face that can't be untrimmed
+    /// fails it whole (#34052).
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
         face: FaceAt,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holes: Option<Vec<Position>>,
+        /// More faces untrimmed alike, in pick order, each on its own body (#34052). Empty in
+        /// features saved before and in one-face Untrims, which save as before.
+        #[walk(picks_faces)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_faces: Vec<UntrimFace>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
         /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
@@ -4307,12 +4314,21 @@ pub enum FeatureKind {
         full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
-        /// The picks are where the source sheet, in another, moved component, is shown
-        /// from this feature's component. Features saved before pick it where it is modelled.
+        /// With `in_place` and `outer`: a face sewn into a hole taken away is merged into the
+        /// untrimmed face where it lies on its surface (#34054). New features that ask for both save
+        /// it. Designs saved before have none, and still leave such a face lying free over the
+        /// restored one, so that a later feature that picks it there (an Unstitch, to take it away)
+        /// still finds it. With the outer boundary kept every one merges: that was refused before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merge_sewn: bool,
+        /// `face` and its holes are picked where the source sheet, in another, moved component, is
+        /// shown from this feature's component; each of `additional_faces` says so for itself.
+        /// Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
-        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
-        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        /// With `shown_pick`: `face` and its holes are kept in the source body's own frame, so they
+        /// stay on it when its part moves (#41126); each of `additional_faces` says so for itself.
+        /// Features saved before keep them in this feature's component.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
     },
@@ -5700,6 +5716,22 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// One face of an Untrim: a [`FaceAt`] that says which model it is picked in. Each pick has its
+/// own frame, as if it were the only one of its Untrim, so moving one body changes nothing about
+/// the picks on the others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct UntrimFace {
+    pub body: BodyName,
+    pub point: Position,
+    /// Picked where the body is shown from the feature's component; else where it is modelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_pick: bool,
+    /// With `shown_pick`: the point is kept in the body's own frame, so it stays on the face when
+    /// the body's part moves (#41126); else in the frame of the feature's component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picks_on_bodies: bool,
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two

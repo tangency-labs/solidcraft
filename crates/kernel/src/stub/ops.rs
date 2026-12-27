@@ -1960,6 +1960,21 @@ pub fn untrim(
     refused("untrim")
 }
 
+/// [`untrim`], with the faces it left with free edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn untrim_noted(
+    _body: &Body,
+    _face: usize,
+    _holes: solidcraft_kernel_api::op_values::UntrimHoles,
+    _outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    _in_place: bool,
+    _merge_sewn: bool,
+) -> Result<(Body, Vec<usize>)> {
+    refused("untrim")
+}
+
 /// Face `face` trimmed back from its edges by `distance` along it, keeping the regions `keep` picks.
 ///
 /// # Errors

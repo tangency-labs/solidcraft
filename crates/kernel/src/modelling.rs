@@ -2565,4 +2565,60 @@ mod tests {
             assert_eq!(held.held_record_reads().is_some_and(|(made, _)| made), !takes, "the body's record made only when solidcore untrims");
         }
     }
+
+    /// A held kernel's untrim is not told to leave a sewn face free, so one in place that must not
+    /// merge is not asked of it. A 20 mm square with a hole of radius 5 and the disc sewn into it,
+    /// the outer boundary restored: merging, the kernel is asked and gives the whole square, one
+    /// face of 400 mm²; not merging, it is not asked, and the disc is left lying over the square,
+    /// two faces of 400 + 25π, the disc named. Copied out there is nothing to merge: it is asked.
+    #[test]
+    fn an_untrim_that_must_not_merge_is_not_asked_of_a_held_kernel() {
+        use solidcraft_kernel_api::op_values::UntrimOuter;
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel, UntrimHoles};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug, Default)]
+        struct Merges(AtomicUsize);
+        impl HeldKernel for Merges {
+            fn backend(&self) -> BackendId {
+                BackendId("merges")
+            }
+            fn untrim(
+                &self,
+                body: &dyn HeldBody,
+                face: u64,
+                holes: UntrimHoles<'_>,
+                outer: bool,
+                in_place: bool,
+            ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let own = &body.as_any().downcast_ref::<Shifted>().expect("its own body").1;
+                let made = solidcraft_kernel_solidcore::untrim(own, usize::try_from(face - SHIFT).unwrap(), holes, outer, in_place);
+                Some(made.map(|b| Arc::new(Stubbed("merges", b)) as Arc<dyn HeldBody>).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        use cad_geom::prelude::*;
+        let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let circle = Loop2::circle(Vec2::new(10.0, 10.0), 5.0);
+        let holed = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![circle.clone().reversed()] }).unwrap();
+        let disc = crate::patch_region(&Plane::XY, &Region2 { outer: circle, holes: vec![] }).unwrap();
+        let sewn = crate::stitch(&[&holed, &disc], 1e-3).unwrap();
+        assert_eq!((sewn.is_surface(), sewn.face_count()), (true, 2), "the disc sewn into the hole");
+        let square = sewn.nearest_face(Vec3::new(2.0, 2.0, 0.0)).expect("the square").1;
+        let rim = 25.0 * std::f64::consts::PI;
+        // in place, merge_sewn: times asked, faces, area, faces named
+        for (in_place, merge, asked, faces, area, named) in
+            [(true, true, 1, 1, 400.0, vec![]), (true, false, 0, 2, 400.0 + rim, vec![1 - square]), (false, false, 1, 1, 400.0, vec![])]
+        {
+            let kernel = Arc::new(Merges::default());
+            let held = Body::held(Arc::new(Shifted("merges", sewn.clone())));
+            let (got, freed) =
+                crate::held_kernel::with(kernel.clone(), || crate::untrim_noted(&held, square, UntrimHoles::All, UntrimOuter::Span, in_place, merge))
+                    .unwrap_or_else(|e| panic!("in place {in_place}, merge {merge}: {e}"));
+            assert_eq!(kernel.0.load(Ordering::Relaxed), asked, "in place {in_place}, merge {merge}: asked");
+            assert_eq!((got.face_count(), freed), (faces, named), "in place {in_place}, merge {merge}");
+            let measured = crate::measure(&got).unwrap().area;
+            assert!((measured - area).abs() < 1e-6, "in place {in_place}, merge {merge}: {measured} vs {area}");
+        }
+    }
 }

@@ -1,8 +1,9 @@
 //! Untrim and extend: the C API's `smlib_untrim_face` and `smlib_extend_sheet`.
 //!
-//! Untrim is solidcore-ops' ([`solidcore_ops::untrim::untrim_face`]): the face and the holes are
-//! picked here as the capi's `smlib_untrim.cpp` picked them (the face nearest the point, the
-//! inner loop nearest each hole point), and ops restores the face towards its surface.
+//! Untrim is solidcore-ops' ([`solidcore_ops::untrim::untrim_face`]): the face is named by its
+//! index, as no point tells apart two faces that lie on each other (#34052), the holes are picked
+//! here as the capi's `smlib_untrim.cpp` picked them (the inner loop nearest each hole point), and
+//! ops restores the face towards its surface.
 //!
 //! Extend is solidcore-ops' too ([`solidcore_ops::extend::extend_sheet`]): the edge is picked
 //! here as `smlib_extend.cpp` picked it (the nearest to the point by the kernel's closest point,
@@ -21,7 +22,7 @@ use crate::{Error, Result};
 const MAX_HOLE_POINTS: usize = 10_000;
 
 /// The index of the least of `distances` within `tol`, the first of equal ones; an entry that
-/// is `None` or not finite is passed over (`face_at` and the nearest hole, as the capi picked).
+/// is `None` or not finite is passed over (the nearest hole and the nearest edge, as the capi picked).
 pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, tol: f64) -> Option<usize> {
     let (mut best, mut d0) = (None, f64::INFINITY);
     for (i, d) in distances.into_iter().enumerate() {
@@ -35,28 +36,29 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
     best.filter(|_| d0 <= tol)
 }
 
-/// `smlib_untrim_face`: the face of `body` nearest `point` (within `tol`) restored towards its
+/// `smlib_untrim_face`: the face `face` of `body` (in the body's own order) restored towards its
 /// surface: the holes nearest `holes` (all of them for `None`) taken away and its outer boundary
 /// as `outer` says (kept, back on the surface's parameter box, or full: grown where it closes).
 /// The face alone, or with `in_place` the
-/// whole body with it replaced ([`solidcore_ops::untrim::untrim_face`]).
+/// whole body with it replaced ([`solidcore_ops::untrim::untrim_face_noted`]), with the record
+/// faces (indices into the body's own order) it left with free edges. `merge_sewn`: in place, a
+/// face sewn into a hole taken away is merged into the face where it lies on its surface.
 ///
-/// The picks are the capi's: the face nearest `point` as it is trimmed
-/// ([`solidcore_ops::Body::face_distances_within`]), and per hole point the inner loop of that
-/// face whose nearest edge is nearest it ([`solidcore_ops::Body::face_loops`],
-/// [`solidcore_ops::Body::edge_closest_point`]), each within `tol`, the first of equal ones.
+/// The hole picks are the capi's: per point the inner loop of that face whose nearest edge is
+/// nearest it ([`solidcore_ops::Body::face_loops`], [`solidcore_ops::Body::edge_closest_point`]),
+/// within `tol`, the first of equal ones. A `face` the body doesn't have is [`Error::Argument`].
 pub(crate) fn untrim_face(
     body: &Body,
-    point: [f64; 3],
+    face: usize,
     tol: f64,
     holes: Option<&[[f64; 3]]>,
     outer: impl Into<solidcore_ops::untrim::Outer>,
     in_place: bool,
-) -> Result<Body> {
+    merge_sewn: bool,
+) -> Result<(Body, Vec<usize>)> {
     let outer = outer.into();
     let n_holes = holes.map(<[_]>::len);
-    if !point.iter().all(|x| x.is_finite())
-        || !tol.is_finite()
+    if !tol.is_finite()
         || !(tol > 0.0)
         || n_holes.is_some_and(|n| n > MAX_HOLE_POINTS)
         || holes.is_some_and(|h| !h.iter().flatten().all(|x| x.is_finite()))
@@ -76,8 +78,9 @@ pub(crate) fn untrim_face(
         e
     };
     let order = body.own_order();
-    let rows = ops_as(CALL, &[("brep", body)], refused, || body.face_distances_within(&order, &[point], tol))?;
-    let face = nearest_within(rows.iter().map(|row| row.first().copied().flatten()), tol).ok_or_else(missed)?;
+    if face >= order.faces.len() {
+        return Err(Error::Argument);
+    }
     // The holes taken away: all of them, or the one nearest each point, named by an edge of it.
     let mut along: Vec<usize> = Vec::new();
     if let Some(points) = holes {
@@ -104,7 +107,18 @@ pub(crate) fn untrim_face(
         }
     }
     let which = if holes.is_some() { solidcore_ops::untrim::Holes::Along(&along) } else { solidcore_ops::untrim::Holes::All };
-    ops_as(CALL, &[("brep", body)], refused, || solidcore_ops::untrim::untrim_face(body, &order, face, which, outer, in_place))
+    let untrimmed = || solidcore_ops::untrim::untrim_face_noted(body, &order, face, which, outer, in_place, merge_sewn);
+    ops_as(CALL, &[("brep", body)], untrim_error, untrimmed).map(|u| (u.body, u.freed))
+}
+
+/// solidcore-ops' refusal of an Untrim as this crate words it: a face it cannot untrim so is
+/// [`Error::Unported`] with ops' reason, kept for the application to show; the rest as
+/// solidcore-ops' calls are worded ([`refused`]).
+fn untrim_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match e {
+        solidcore_ops::Error::Unsupported(why) => Error::Unported(why),
+        e => refused(call, e, detail),
+    }
 }
 
 /// `smlib_extend_sheet`: the sheet `sheet` continued `distance` past the side of its surface's

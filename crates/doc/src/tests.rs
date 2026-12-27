@@ -6625,6 +6625,66 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
+/// Each face of an Untrim says for itself whether it is picked where its body is shown (#34052): the
+/// first with the feature's `shown_pick`, as a one-face Untrim always has, each further one with
+/// its own, left out when it is not. Each keeps its own body when a body is renamed.
+#[test]
+fn each_face_of_an_untrim_says_which_model_it_is_picked_in() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 2.0, 0.0]}, "shown_pick": true,
+        "additional_faces": [{"body": "B", "point": [3.0, 2.0, 0.0]}, {"body": "C", "point": [5.0, 2.0, 0.0], "shown_pick": true}]
+    });
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    let faces = |kind: &FeatureKind| kind.untrim_faces().into_iter().map(|f| (f.body.0, f.point.0.x, f.shown_pick)).collect::<Vec<_>>();
+    assert_eq!(faces(&kind), [("A".to_string(), 1.0, true), ("B".to_string(), 3.0, false), ("C".to_string(), 5.0, true)]);
+    assert_eq!(kind.face_points().iter().map(|p| p.x).collect::<Vec<_>>(), [1.0, 3.0, 5.0]);
+    assert_eq!([0, 1, 2, 3].map(|slot| kind.face_slot_body(slot)), [Some("A"), Some("B"), Some("C"), None]);
+    kind.remap_bodies(&std::collections::BTreeMap::from([("C".into(), "Renamed".into())]));
+    assert_eq!(kind.input_bodies(), ["A", "B", "Renamed"]);
+    // A design saved before `additional_faces` has the one face.
+    let one: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_untrim", "face": {"body": "A", "point": [1, 2, 0]}})).unwrap();
+    assert_eq!(faces(&one), [("A".to_string(), 1.0, false)]);
+}
+
+/// Each face of an Untrim kept on its body (`picks_on_bodies`, #41126) moves only with that body, the
+/// first with its hole, and stays where its body does not move; one kept in the feature's component
+/// moves with the feature. Only the bodies picks are kept on are named, and the field is left out
+/// where it is not set.
+#[test]
+fn each_face_of_an_untrim_moves_with_the_body_it_is_kept_on() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 0.0, 0.0]}, "holes": [[2.0, 0.0, 0.0]], "shown_pick": true, "picks_on_bodies": true,
+        "additional_faces": [
+            {"body": "B", "point": [3.0, 0.0, 0.0], "shown_pick": true},
+            {"body": "C", "point": [5.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true},
+            {"body": "D", "point": [7.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true}
+        ]
+    });
+    let along = |x: f64, y: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    let moved = |body: &str| match body {
+        "A" => Some(along(100.0, 0.0)),
+        "D" => Some(along(200.0, 0.0)),
+        _ => None,
+    };
+    let points = |kind: &mut FeatureKind| kind.source_picks_mut().into_iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    assert!(kind.keeps_picks_on_bodies());
+    assert_eq!(kind.bodies_picked_on(), ["A", "C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(101.0, 0.0), (102.0, 0.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
+    // The first in the component's frame, a further one on its body: the feature keeps picks on bodies.
+    let mut further = saved;
+    for key in ["shown_pick", "picks_on_bodies"] {
+        further.as_object_mut().unwrap().remove(key);
+    }
+    let mut kind: FeatureKind = serde_json::from_value(further).unwrap();
+    assert_eq!(kind.bodies_picked_on(), ["C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(1.0, 10.0), (2.0, 10.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
+}
+
 /// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
 /// shift and rounding leave none, a quarter turn about x takes +Z to -Y, half a turn to -Z, and
 /// turned back it stays saved, as +Z. A design without the field reads as none, and writes none.

@@ -11270,7 +11270,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // These find their picks on the source where it is shown from this feature's component.
         FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
         FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
-        FeatureKind::SurfaceUntrim { face, shown_pick: true, .. } => reads.placed_body(st, &face.body),
+        FeatureKind::SurfaceUntrim { .. } => {
+            for face in f.kind.untrim_faces().iter().filter(|face| face.shown_pick) {
+                reads.placed_body(st, &face.body);
+            }
+        }
         FeatureKind::Patch { body, shown_pick: true, .. } => {
             reads.placed_body(st, body.as_ref().map_or("", |b| b));
             // The loop may also lie on other surfaces.
@@ -32250,6 +32254,18 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    named_face_points(doc, vals, state, f, false)
+}
+
+/// [`with_named_face_points`]; with `keep_lost`, a point whose name no longer finds its face stays
+/// where it is saved, and the feature's other points still go to their faces.
+fn named_face_points(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    state: &ModelState,
+    f: &Feature,
+    keep_lost: bool,
+) -> Result<Option<(Feature, Vec<String>)>> {
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
@@ -32454,6 +32470,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 }
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
             }
+            None if keep_lost => {}
             None => return Err(DocError::reselect(n.as_str())),
         }
     }
@@ -43963,6 +43980,25 @@ pub fn state_in_frame<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     state_in_frame_at(doc, st, comp, doc.component_transform(comp))
 }
 
+/// How `body`, as it is modelled, is placed to be shown from component `comp`'s frame: what
+/// [`state_in_frame`] moves it by.
+pub fn shown_in_frame(doc: &Document, comp: u64, body: &ModelBody) -> Result<Mat> {
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    Ok(body_frame_in(doc, comp, &frame, &inv, &[], body))
+}
+
+/// The faces of the Untrim `f` ([`FeatureKind::untrim_faces`]), each with the point its evaluation
+/// finds it by in `st`, the model before `f`: where its saved name finds the face now, in the same
+/// frame, or its saved point, where it has no name or a name no longer finds its face. Each face on
+/// its own: one that is not found leaves the others where their names find them.
+pub fn untrim_faces_now(doc: &Document, st: &ModelState, f: &Feature) -> Vec<(crate::UntrimFace, Vec3)> {
+    let saved = f.kind.untrim_faces();
+    let named = named_face_points(doc, &BTreeMap::new(), st, f, true).ok().flatten();
+    let now = named.map_or_else(|| saved.clone(), |(g, _)| g.kind.untrim_faces());
+    saved.into_iter().zip(now).map(|(face, now)| (face, now.point.0)).collect()
+}
+
 /// The model a feature's face points (`FeatureKind::face_points`) are found in. Extrude's To /
 /// From and Revolve's To place geometry, so they are kept in the feature's own component frame
 /// (`comp`): the model as that component sees it, a target in another, moved component where it
@@ -44192,6 +44228,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         kind,
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
     ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || matches!(kind, FeatureKind::SurfaceUntrim { additional_faces, .. } if !additional_faces.is_empty())
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
         let mut names = Vec::with_capacity(pts.len());

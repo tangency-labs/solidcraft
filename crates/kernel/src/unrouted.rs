@@ -280,24 +280,43 @@ pub fn untrim(
     outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
     in_place: bool,
 ) -> Result<Body> {
+    untrim_noted(body, face, holes, outer, in_place, true).map(|(b, _)| b)
+}
+
+/// [`untrim`], with the faces of `body` (in its face order) it left with free edges
+/// ([`solidcraft_kernel_solidcore::untrim_noted`]: in place, a face sewn into a hole taken away
+/// that is not on the face's surface, or along a boundary rebuilt). `merge_sewn`: a face sewn
+/// into such a hole on the face's surface is merged into it, else left free too. A held kernel is
+/// not told which, so an untrim in place that is not to merge is solidcore's; its untrim names no
+/// face.
+#[allow(clippy::too_many_arguments)]
+pub fn untrim_noted(
+    body: &Body,
+    face: usize,
+    holes: UntrimHoles,
+    outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    in_place: bool,
+    merge_sewn: bool,
+) -> Result<(Body, Vec<usize>)> {
     use solidcraft_kernel_api::op_values::UntrimOuter;
     let outer = outer.into();
     let held_outer = match outer {
         UntrimOuter::Kept => Some(false),
         UntrimOuter::Span => Some(true),
         UntrimOuter::Full => None,
-    };
+    }
+    .filter(|_| merge_sewn || !in_place);
     if let Some(held_outer) = held_outer {
         let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
             let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
             k.untrim(h, id, holes, held_outer, in_place)
         };
         if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
-            return made;
+            return made.map(|b| (b, Vec::new()));
         }
     }
     let _ = which(OpKind::Split);
-    crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))
+    crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim_noted(body, face, holes, outer, in_place, merge_sewn))
 }
 
 /// [`solidcraft_kernel_solidcore::stitch_split`], marking the Split operation's family used.

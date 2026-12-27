@@ -837,7 +837,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
-        )
+        ) || matches!(self, FeatureKind::SurfaceUntrim { additional_faces, .. } if additional_faces.iter().any(|f| f.picks_on_bodies))
     }
 
     /// The bodies a feature that [keeps picks on bodies](Self::keeps_picks_on_bodies) keeps them on;
@@ -854,24 +854,33 @@ impl FeatureKind {
                 vec![body.as_ref()]
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
-            FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            // Each face says for itself whether it is kept on its body (#34052).
+            FeatureKind::SurfaceUntrim { face, additional_faces, picks_on_bodies, .. } => {
+                let first = picks_on_bodies.then_some(&*face.body);
+                first.into_iter().chain(additional_faces.iter().filter(|f| f.picks_on_bodies).map(|f| &*f.body)).collect()
+            }
             _ => Vec::new(),
         }
     }
 
-    /// The body an Offset Surface, Ruled or Untrim keeps its picks on, with those picks in the order
-    /// of [`Self::source_picks_mut`]. `None` for one that keeps them in its component's frame.
-    fn picks_on_source(&mut self) -> Option<(crate::BodyName, Vec<Vec3>)> {
-        let body = match self {
+    /// How an Offset Surface, Ruled or Untrim keeps its picks, in the order of
+    /// [`Self::source_picks_mut`]: how many go together, and the body whose frame they are kept in
+    /// (`None`: the frame of the feature's component). Each face of an Untrim goes on its own, the
+    /// first with its holes. Empty where none is kept on a body.
+    fn picks_on_sources(&self) -> Vec<(usize, Option<crate::BodyName>)> {
+        match self {
             FeatureKind::SurfaceOffset { body: Some(body), picks_on_bodies: true, .. }
-            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => body.clone(),
-            FeatureKind::SurfaceUntrim { face, picks_on_bodies: true, .. } => face.body.clone(),
-            _ => return None,
-        };
-        Some((body, self.source_picks_mut().into_iter().map(|p| *p).collect()))
+            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => vec![(usize::MAX, Some(body.clone()))],
+            FeatureKind::SurfaceUntrim { face, holes, additional_faces, picks_on_bodies, .. } if self.keeps_picks_on_bodies() => {
+                let first = (1 + holes.as_ref().map_or(0, Vec::len), picks_on_bodies.then(|| face.body.clone()));
+                std::iter::once(first).chain(additional_faces.iter().map(|f| (1, f.picks_on_bodies.then(|| f.body.clone())))).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
-    /// Every point an Offset Surface, Ruled or Untrim picks on its source body; none for another kind.
+    /// Every point an Offset Surface, Ruled or Untrim picks on its source body (for an Untrim, its
+    /// face, that one's holes, then its further faces, each on its own body); none for another kind.
     pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
         match self {
             FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
@@ -879,8 +888,9 @@ impl FeatureKind {
                 let handles = far.iter_mut().flatten().flatten();
                 edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()
             }
-            FeatureKind::SurfaceUntrim { face, holes, .. } => {
-                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
+            FeatureKind::SurfaceUntrim { face, holes, additional_faces, .. } => {
+                let further = additional_faces.iter_mut().map(|f| &mut f.point);
+                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).chain(further).map(|p| &mut p.0).collect()
             }
             _ => Vec::new(),
         }
@@ -893,14 +903,22 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`, and so does a
+    /// face of an Untrim that is not kept on its body).
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
-        if let Some((body, kept)) = self.picks_on_source() {
-            let delta = moved(&body);
+        let on_sources = self.picks_on_sources();
+        if !on_sources.is_empty() {
+            let kept: Vec<Vec3> = self.source_picks_mut().into_iter().map(|p| *p).collect();
             self.transform_geometry(m);
-            let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
-            for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
-                *slot = point;
+            let mut picks = self.source_picks_mut().into_iter().zip(kept);
+            for (count, body) in on_sources {
+                let delta = body.as_ref().and_then(|body| moved(body));
+                for (slot, p) in picks.by_ref().take(count) {
+                    // One kept in the component's frame has moved by `m`.
+                    if body.is_some() {
+                        *slot = delta.as_ref().map_or(p, |d| apply_point(d, p));
+                    }
+                }
             }
             return;
         }

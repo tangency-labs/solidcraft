@@ -887,6 +887,7 @@ pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
 pub use surface_untrim::UntrimHoles;
 pub use surface_untrim::untrim;
+pub use surface_untrim::untrim_noted;
 pub use surfaces::SpaceLoftPoint;
 pub use surfaces::SpaceLoftSection;
 pub use surfaces::as_surface;
