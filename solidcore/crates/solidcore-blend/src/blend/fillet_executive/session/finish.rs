@@ -49,15 +49,16 @@ use crate::blend::fillet_executive::p3::{
     StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
-use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
+use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol::approx_tol3d;
 use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
-use crate::topology::{Brep, BrepId, EdgeId};
+use crate::topology::{Brep, BrepId, EdgeId, FaceId, VertexId};
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -185,13 +186,13 @@ pub(crate) struct OpenInput {
     edges: Vec<(EdgeId, InputEdge)>,
     /// The target's faces before filleting, sorted. Ids are never reused, so a face of
     /// the result that is not here was made by the fillet.
-    faces: Vec<crate::topology::FaceId>,
+    faces: Vec<FaceId>,
     /// The orientation's failure, when an open result was kept in its place: the
     /// finished body must pass the level-2 check ([`OpenInput::check_kept`]).
     kept: Option<SolidError>,
 }
 
-type InputEdge = (Vec<Option<crate::topology::VertexId>>, usize);
+type InputEdge = (Vec<Option<VertexId>>, usize);
 
 /// A lamina edge's curve, the interval between its vertices and its tolerance.
 type BoundaryPiece = (
@@ -526,6 +527,21 @@ impl FinishAccess<'_, '_> {
         .and_then(|result| result)
     }
 
+    /// (not upstream, tangency-labs/solidcore#3771) The tolerance of each face of the target,
+    /// at the place its mark names, before the fillet's faces are merged into them: the pieces
+    /// a face was split in share one place and have the face's tolerance.
+    fn note_target_face_tolerances(&mut self) -> Result<()> {
+        let mut own = vec![0.0_f64; self.0.cleanup_face_marks.len()];
+        for (face, at) in self.0.marked_target_faces()? {
+            let tolerance = self.0.target.face(face)?.tolerance;
+            if let Some(own) = own.get_mut(at) {
+                *own = own.max(tolerance);
+            }
+        }
+        self.0.target_face_tolerances = own;
+        Ok(())
+    }
+
     /// `ClearAttributes` of target edges an edit deleted.
     fn clear_deleted_edges(&mut self, before: &[EdgeId]) -> Result<()> {
         let serial = self.0.target_serial;
@@ -536,6 +552,30 @@ impl FinishAccess<'_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+impl SessionObjects<'_> {
+    /// The target's faces that carry a mark of [`FilletSession::mark_target_faces`], with the
+    /// place it names among them.
+    fn marked_target_faces(&self) -> Result<Vec<(FaceId, usize)>> {
+        let mut marked = Vec::new();
+        for face in p1::faces(self.target, None)? {
+            let key = p3::topology_ref(self.target_serial, EntityRef::Face(face)).key;
+            let place = self
+                .attributes
+                .find_attribute(key, ids::FILLET_TARGET_FACE)
+                .and_then(|mark| self.attributes.get(mark))
+                .and_then(|mark| match mark.value() {
+                    AttributeValue::Tag(tag) => usize::try_from(tag.primary_ordinal).ok(),
+                    _ => None,
+                })
+                .and_then(|ordinal| ordinal.checked_sub(1));
+            if let Some(place) = place {
+                marked.push((face, place));
+            }
+        }
+        Ok(marked)
     }
 }
 
@@ -693,6 +733,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         k: &mut Kernel,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        self.note_target_face_tolerances()?;
         let edges = executive
             .topo_edges
             .iter()
@@ -783,6 +824,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
+        let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
@@ -802,7 +844,26 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 .into_iter()
                 .filter(|v| !vertices_before.contains(v))
                 .collect();
-            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)
+            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)?;
+            // (#33644) and, once they stand where they stay, they and the vertices their edges
+            // lead to cover their own distances from their edges' ends and their faces: an edge
+            // joined there was measured where its own curve ends
+            let mut joined: BTreeSet<VertexId> = BTreeSet::new();
+            for &v in &vertices {
+                joined.insert(v);
+                for e in crate::topology::vertex::edges(target, v, None)? {
+                    joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
+                }
+            }
+            // (#36057) but only at an end past a foot round, and where the round is refused
+            // without: grown, a corner moves the edges of the rounds and shells made after it
+            let grow = past_a_foot || k.trace_ends_closed();
+            for v in joined {
+                if crate::topology::vertex::cover_ends_and_faces(k, target, v, grow)? && !grow {
+                    k.note_left_short();
+                }
+            }
+            Ok(())
         });
         let cleared = self.clear_deleted_edges(&before);
         result.and(cleared)
@@ -1169,8 +1230,13 @@ impl FilletSession<'_> {
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
         let logged = self.take_blend_faces(k, status.is_ok() && split.is_ok());
+        let restored = if status.is_ok() && split.is_ok() {
+            self.restore_target_face_tolerances()
+        } else {
+            Ok(())
+        };
         let unmarked = self.remove_target_face_marks();
-        (status, split.and(logged).and(unmarked))
+        (status, split.and(logged).and(restored).and(unmarked))
     }
 
     /// (#29989) whether a copy of the target, stitched and oriented as the callers of the
@@ -1232,15 +1298,52 @@ impl FilletSession<'_> {
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with
     /// [`ids::FILLET_TARGET_FACE`] (`SM_AB_COPY`, so a split's pieces and a merge's
-    /// survivor carry it): the clean-up after filleting leaves the faces that carry it.
+    /// survivor carry it): the clean-up after filleting leaves the faces that carry it. The
+    /// mark names the face's place among them, from 1.
     fn mark_target_faces(&mut self) -> Result<()> {
-        for face in p1::faces(self.objects.target, None)? {
-            let mark = Attribute::tag(ids::FILLET_TARGET_FACE, TagData::default(), Behavior::Copy);
+        self.objects.target_face_tolerances.clear();
+        for (face, ordinal) in p1::faces(self.objects.target, None)?.into_iter().zip(1..) {
+            let place = TagData {
+                primary_ordinal: ordinal,
+                ..TagData::default()
+            };
+            let mark = Attribute::tag(ids::FILLET_TARGET_FACE, place, Behavior::Copy);
             let handle = self.objects.attributes.insert(mark)?;
             // recorded first, so a failed attach is still destroyed at the end
             self.objects.cleanup_face_marks.push(handle);
             let key = self.target_identity(EntityRef::Face(face)).key;
             self.objects.attributes.add_attribute(key, handle)?;
+        }
+        Ok(())
+    }
+
+    /// (not upstream, tangency-labs/solidcore#3771) Gives each face of the target the tolerance
+    /// it had before the fillet's faces were merged into it. A fillet carries a face on, past an
+    /// inside corner or over the end of its edge, by a cap on that face's surface, and the merge
+    /// of the two (`RemoveTopoEdges`, `BooleanPostProcess`) keeps either one's tolerance,
+    /// whichever the order of the loops leaves. The cap's is the one the whole fillet is fitted
+    /// at: it bounds the fillet's surfaces and stays on the fillet's edges, the cap's among
+    /// them. On the face it would widen every edge of it, however far from the fillet, for a
+    /// reader that takes an edge at its faces' tolerance.
+    ///
+    /// It is done last, so every decision of the merge and the clean-up is the one it was.
+    fn restore_target_face_tolerances(&mut self) -> Result<()> {
+        let least = self.objects.target.tolerance();
+        for (face, at) in self.objects.marked_target_faces()? {
+            let Some(own) = self.objects.target_face_tolerances.get(at) else {
+                continue;
+            };
+            let own = own.max(least);
+            let now = self.objects.target.face(face)?.tolerance;
+            if now.total_cmp(&own).is_ne() {
+                crate::topology::face::p3::set_tolerance(
+                    self.objects.target,
+                    face,
+                    own,
+                    false,
+                    false,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1517,7 +1620,17 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
-                let result = session.trim_at_creases(k);
+                // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
+                // cross its radius law's corners, so the exact round is built there first: the
+                // joined surface is off it there, and a corner the trim cut could not be built
+                // (after it on the second try of a refused blend, `with_corners_after_the_trim`)
+                let before_the_trim = session.executive.cliff_overflow && !corners_after_the_trim();
+                let result = if before_the_trim {
+                    session.build_law_corners_in_sheet(k)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);

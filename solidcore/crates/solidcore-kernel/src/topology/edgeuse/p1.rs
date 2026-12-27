@@ -1071,15 +1071,9 @@ pub fn calc_max_edge_face_gap(
         return Ok(out);
     }
 
-    // Locals for Edge/UVTrimCurve gap calc
+    // (not upstream: a round's rail on its own face is bounded by the net's certificate,
+    // with no drop onto the exact definition, [`blend_rail_gap`])
     let e = edge(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without edge"))?;
-    let f = face(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without face"))?;
-
-    // avoid infinite loop - don't call SmTol::GetXSectTol3d(pEdge,pFace); the context
-    // tolerance is only used for the gap function
-    let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
-
-    // construct gap function
     let interval = b.edge(e)?.interval;
     if interval.min() == interval.max() {
         return Err(SolidError::topology(
@@ -1087,8 +1081,6 @@ pub fn calc_max_edge_face_gap(
             TopologyFailure::DegenerateEdgeInterval,
         ));
     }
-    // (not upstream: a round's rail on its own face is bounded by the net's certificate,
-    // with no drop onto the exact definition, [`blend_rail_gap`])
     if let Some(rail) = blend_rail_gap(k, b, eu)? {
         let gap = EdgeFaceGap {
             gap_3d: rail.gap_3d,
@@ -1106,36 +1098,8 @@ pub fn calc_max_edge_face_gap(
         }
         return Ok(gap);
     }
-    // (not upstream: the sample is a function of the edge's curve and interval, the surface
-    // and the kernel's tolerances, so one taken of the same content before, by the fit
-    // tolerance or the model check, is taken again from the kernel's memo, #20158)
-    let key = crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?;
-    let memo = || {
-        k.caches
-            .fit_gap_memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let remembered = key.and_then(|key| memo().sample(key));
-    let (edge_t, face_uv) = if let Some(at) = remembered {
-        at
-    } else {
-        let curve = b
-            .edge(e)?
-            .curve
-            .as_ref()
-            .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
-        let surface = b
-            .face(f)?
-            .surface
-            .as_ref()
-            .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
-        let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
-        if let Some(key) = key {
-            memo().insert_sample(key, at);
-        }
-        at
-    };
+
+    let (edge_t, face_uv) = sample_max_edge_face_gap_at(k, b, eu)?;
 
     // set Edge/Face gap - assigns m_pEdgeuse, m_dEdgeT and m_sFaceUV and computes the
     // gap
@@ -1152,6 +1116,76 @@ pub fn calc_max_edge_face_gap(
 
     // all done
     Ok(gap)
+}
+
+/// Computes (and memoizes in `k.caches.fit_gap_memo`) the worst sampled `(edge_t, face_uv)`
+/// pair for `eu` on an immutable `&Brep`, shared by [`calc_max_edge_face_gap`] and
+/// [`prewarm_max_edge_face_gap`].
+fn sample_max_edge_face_gap_at(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<(f64, Point2)> {
+    // Locals for Edge/UVTrimCurve gap calc
+    let e = edge(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without edge"))?;
+    let f = face(b, eu)?.ok_or_else(|| null("CalcMaxEdgeFaceGap: edge use without face"))?;
+
+    // avoid infinite loop - don't call SmTol::GetXSectTol3d(pEdge,pFace); the context
+    // tolerance is only used for the gap function
+    let xsect_tol = context_xsect_tol_3d(k, None, SmallTopoType::NormalSize);
+
+    // construct gap function
+    let interval = b.edge(e)?.interval;
+    if interval.min() == interval.max() {
+        return Err(SolidError::topology(
+            OP,
+            TopologyFailure::DegenerateEdgeInterval,
+        ));
+    }
+    // (not upstream: the sample is a function of the edge's curve and interval, the surface
+    // and the kernel's tolerances, so one taken of the same content before, by the fit
+    // tolerance or the model check, is taken again from the kernel's memo, #20158)
+    let key = crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?;
+    let memo = || {
+        k.caches
+            .fit_gap_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(at) = key.and_then(|key| memo().sample(key)) {
+        return Ok(at);
+    }
+    let curve = b
+        .edge(e)?
+        .curve
+        .as_ref()
+        .ok_or_else(|| null("CalcMaxEdgeFaceGap: edge without curve"))?;
+    let surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
+    let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
+    if let Some(key) = key {
+        memo().insert_sample(key, at);
+    }
+    Ok(at)
+}
+
+/// Read-only prewarm of `k.caches.fit_gap_memo` for `eu`, used by parallel validation passes
+/// on `&Brep` without cloning the body or duplicating gap-check logic.
+pub(crate) fn prewarm_max_edge_face_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<()> {
+    if !has_edge_face_gap(b, eu)? || b.edgeuse(eu)?.max_edge_face_gap.is_init() {
+        return Ok(());
+    }
+    if blend_rail_gap(k, b, eu)?.is_some() {
+        return Ok(());
+    }
+    // (a sample with no memo key is not kept, so the walk would take it again: none is taken)
+    let (Some(e), Some(f)) = (edge(b, eu)?, face(b, eu)?) else {
+        return Ok(());
+    };
+    if crate::topology::edgeuse::p3::gap_sample_key(k, b, e, f)?.is_none() {
+        return Ok(());
+    }
+    ignore_status(sample_max_edge_face_gap_at(k, b, eu))?;
+    Ok(())
 }
 
 /// A round's rail on its own face, bounded by the net's certificate ([`blend_rail_gap`]).
@@ -1269,6 +1303,7 @@ fn max_gap_sample_at(
     interval: &Extent1d,
     surface: &Surface,
 ) -> Result<(f64, Point2)> {
+    k.work_counters.add_edge_face_gap_sample();
     let mut gf = GapFunction::crv_srf(xsect_tol, curve, interval, surface, 20);
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;

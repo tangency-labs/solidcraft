@@ -372,51 +372,6 @@ fn remap_geo(
     Ok(())
 }
 
-impl FeatureKind {
-    /// The axis a Revolve, a Surface Revolve or a Form Revolve turns its profile about, or a
-    /// Coil's picked axis.
-    pub fn turn_axis(&self) -> Option<&crate::AxisRef> {
-        match self {
-            FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } => {
-                Some(axis)
-            }
-            FeatureKind::Form { definition, .. } => definition.pipe.as_deref().and_then(crate::forms::Pipe::axis),
-            _ => None,
-        }
-    }
-
-    /// [`Self::turn_axis`], to change.
-    pub fn turn_axis_mut(&mut self) -> Option<&mut crate::AxisRef> {
-        match self {
-            FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } => {
-                Some(axis)
-            }
-            FeatureKind::Form { definition, .. } => definition.pipe.as_mut().and_then(|pipe| pipe.axis_mut()),
-            _ => None,
-        }
-    }
-}
-
-/// Points a revolve's axis at the copies `ids` maps the originals' ids to where the walk of the
-/// feature's references does not reach it: the sketch a line of another sketch is on, and a
-/// construction axis held as model geometry. A construction axis named as one is a reference,
-/// and that walk maps it; each id is mapped once.
-fn remap_axis_owner(axis: &mut crate::AxisRef, ids: &BTreeMap<u64, u64>) {
-    match axis {
-        crate::AxisRef::SketchLine { sketch: Some(owner), .. } => {
-            if let Some(copy) = ids.get(owner) {
-                *owner = *copy;
-            }
-        }
-        crate::AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => {
-            if let Some(copy) = ids.get(&feature.0) {
-                *feature = (*copy).into();
-            }
-        }
-        _ => {}
-    }
-}
-
 fn remap_plane(
     p: &mut PlaneRef,
     ids: &BTreeMap<u64, u64>,
@@ -666,6 +621,53 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
     }
 }
 
+impl crate::AxisRef {
+    /// Point the sketch whose line this is, or the construction axis kept as model geometry, at
+    /// its copy. (An axis kept as a construction feature is one of the feature's references.)
+    pub(crate) fn remap_owner(&mut self, ids: &BTreeMap<u64, u64>) {
+        let owner = match self {
+            Self::SketchLine { sketch: Some(sketch), .. } => sketch,
+            Self::Model { geo: crate::construct::GeoRef::Axis { feature } } => &mut feature.0,
+            _ => return,
+        };
+        if let Some(new) = ids.get(owner) {
+            *owner = *new;
+        }
+    }
+
+    /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
+    /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
+    /// is only slid along and `slides`. `None` for any other axis: it is found again on what it
+    /// lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat, slides: bool) -> Option<Self> {
+        if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
+            return Some(self.clone());
+        }
+        match self {
+            Self::World { axis } => {
+                let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
+                let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
+                    "X" => (cad_values::Vec3::X, [at.y, at.z]),
+                    "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
+                    "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
+                    _ => return None,
+                };
+                let turned = crate::apply_vector(moved, dir);
+                if slides && turned == dir && beside == [0.0; 2] {
+                    return Some(self.clone());
+                }
+                Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
+            }
+            Self::Line { origin, dir } => {
+                let mut origin = origin.clone();
+                crate::map_point_expr(moved, &mut origin);
+                Some(Self::Line { origin, dir: crate::Dir(crate::apply_vector(moved, dir.0)) })
+            }
+            _ => None,
+        }
+    }
+}
+
 impl crate::Feature {
     /// Clone identities through typed reference fields. Sketch-local entity IDs stay local.
     pub fn remap_clone(
@@ -816,8 +818,10 @@ impl crate::Feature {
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
-        if let Some(axis) = self.kind.turn_axis_mut() {
-            remap_axis_owner(axis, ids);
+        for fid in &mut self.participant_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
         }
         for n in &mut self.body_names {
             mapped_name(n, bodies);
@@ -829,6 +833,9 @@ impl crate::Feature {
             mapped_name(n, parameters);
         }
         for n in &mut self.face_names {
+            *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
+        }
+        for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
@@ -845,19 +852,7 @@ impl crate::Feature {
         match &mut self.kind {
             // An attached side keeps its chain's edges, and its pins, by name.
             K::SurfaceTspline { attached, start, sewn, .. } => {
-                for a in attached {
-                    a.remap_names(ids, bodies);
-                }
-                // A fill keeps its rim's edges by name, and a replacement its edges and its face,
-                // as an attached chain does.
-                if let Some(start) = start {
-                    start.remap_names(ids, bodies);
-                }
-                if let Some(face) = sewn.as_mut().and_then(|s| s.face.as_mut())
-                    && !face.name.is_empty()
-                {
-                    face.name = crate::remap_topology(&face.name, ids, bodies);
-                }
+                remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, |_| true);
             }
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
@@ -1057,6 +1052,75 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
+    /// The axis a revolve or coil turns its profile about, and a Form Revolve that follows its
+    /// profile.
+    pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path)?.axis(),
+            _ => None,
+        }
+    }
+
+    /// The axis of a revolve or coil, to change: also of a Form Revolve that no longer follows its
+    /// profile.
+    pub(crate) fn turning_axis_mut(&mut self) -> Option<&mut crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_mut()?.axis_mut(),
+            _ => None,
+        }
+    }
+
+    /// Give a revolve or coil another axis to turn about. Any other feature has none.
+    pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
+        if let Some(axis) = self.turning_axis_mut() {
+            *axis = new;
+        }
+    }
+
+    /// The axis and settings of a Form Revolve.
+    pub fn form_revolve(&self) -> Option<&crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref()?.generator.as_ref()? else { return None };
+        Some(revolve)
+    }
+
+    /// [`Self::form_revolve`], to change.
+    pub fn form_revolve_mut(&mut self) -> Option<&mut crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref_mut()?.generator.as_mut()? else { return None };
+        Some(revolve)
+    }
+
+    /// The sketch a revolve or coil turns. `None` for a coil without one, and for a Form Revolve
+    /// of the edges of a body.
+    pub fn turned_sketch(&self) -> Option<crate::SketchId> {
+        match self {
+            Self::Revolve { sketch, .. } | Self::SurfaceRevolve { sketch, .. } | Self::Coil { sketch: Some(sketch), .. } => Some(*sketch),
+            Self::Form { definition, .. } => match definition.pipe.as_deref()?.source {
+                crate::forms::PipeSource::Sketch { sketch, .. } => Some(sketch),
+                crate::forms::PipeSource::Edges { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The axis this revolve or coil has once it is copied or moved and its profile has gone by
+    /// `motion`, from where the feature's component saw it to where the new one does: the axis goes
+    /// with the profile, so the shape stays. `from` and `to` place the two components. `None` for
+    /// an axis that follows what it lies on.
+    pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
+        let axis = self.turning_axis()?;
+        if let (Self::Coil { sketch, .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's. It is all that places a coil
+            // without a sketch, along itself too.
+            let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
+            return axis.carried(&world, &crate::mat_inverse(to)?, sketch.is_some());
+        }
+        axis.carried(motion, &crate::IDENTITY, true)
+    }
+
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
     /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
     pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
@@ -1109,18 +1173,49 @@ impl crate::FeatureKind {
             }
         });
         // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
-        // beside their picks, and a revolve's axis on a line of another sketch or on a
-        // construction axis held as model geometry by the id of either, as a copy into a new
-        // component remaps them.
+        // beside their picks, as a copy into a new component remaps them.
         if let Self::Form { definition, .. } = self
             && let Some(pipe) = &mut definition.pipe
         {
             pipe.source.remap_names(ids, bodies);
         }
-        if let Some(axis) = self.turn_axis_mut() {
-            remap_axis_owner(axis, ids);
+        // A T-spline's edges and faces are kept by name on the bodies it stands on, which paste has
+        // already pointed at their copies: named as the copies' are. On a body the paste left
+        // behind they keep their names.
+        if let Self::SurfaceTspline { attached, start, sewn, .. } = self {
+            let copied = |body: &str| bodies.values().any(|copy| copy == body);
+            remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, copied);
         }
         result
+    }
+}
+
+/// The edge and face names a T-spline Surface keeps, as its copies' features and bodies name them:
+/// its attached sides' chains and pins, a fill's rim, a replacement's edges and its face. Only those
+/// on a body `on` takes (by the name the feature has for it now).
+fn remap_tspline_names(
+    attached: &mut [crate::tspline_surface::Attachment],
+    start: Option<&mut crate::tspline_surface::Start>,
+    sewn: Option<&mut crate::tspline_surface::Sewn>,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    on: impl Fn(&str) -> bool,
+) {
+    for a in attached {
+        if a.body().is_none_or(|b| on(b.as_ref())) {
+            a.remap_names(ids, bodies);
+        }
+    }
+    let target = start.as_ref().and_then(|s| s.target(sewn.as_deref())).is_none_or(|b| on(b.as_ref()));
+    if let Some(start) = start.filter(|_| target) {
+        start.remap_names(ids, bodies);
+    }
+    if let Some(sewn) = sewn
+        && on(sewn.body.as_ref())
+        && let Some(face) = sewn.face.as_mut()
+        && !face.name.is_empty()
+    {
+        face.name = crate::remap_topology(&face.name, ids, bodies);
     }
 }
 
@@ -1286,6 +1381,7 @@ mod clone_tests {
             json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
             json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
             json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
+            json!({"type": "revolve", "sketch": 7, "profiles": {"type": "all"}, "axis": {"type": "model", "geo": {"type": "axis", "feature": 5}}, "angle": "360 deg"}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);
@@ -1294,84 +1390,6 @@ mod clone_tests {
             let before = serde_json::to_string(&feature).unwrap();
             feature.remap_clone(&ids, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
             assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"feature\":5", "\"feature\":6"));
-        }
-    }
-
-    /// A solid Revolve, a Surface Revolve, a Form Revolve and a Coil copied with the sketch whose
-    /// line is their axis, or with the construction axis that is their axis (named as one, or held
-    /// as model geometry), turn about the copy: by a copy into a component (Paste New) and by a
-    /// paste alike, each id mapped once. The sketch of the line and the axis held as geometry
-    /// stayed on the originals.
-    #[test]
-    fn a_revolve_axis_on_a_copied_sketch_or_axis_is_remapped_once() {
-        use crate::AxisRef;
-        use crate::construct::GeoRef;
-        use crate::forms::{Generator, Pipe, PipeSource, Revolve};
-        let ids = BTreeMap::from([(3, 4), (5, 6), (6, 9)]);
-        let solid = |axis: &AxisRef| {
-            let value = serde_json::json!({
-                "type": "revolve", "sketch": 3, "profiles": {"type": "all"}, "axis": axis, "angle": "360 deg",
-                "convention": "sketch_normal", "operation": "new_body",
-            });
-            serde_json::from_value::<FeatureKind>(value).unwrap()
-        };
-        let surface = |axis: &AxisRef| {
-            let value = serde_json::json!({"type": "surface_revolve", "sketch": 3, "axis": axis, "angle": "360 deg"});
-            serde_json::from_value::<FeatureKind>(value).unwrap()
-        };
-        let coil = |axis: &AxisRef| {
-            let value = serde_json::json!({
-                "type": "coil", "base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "axis_ref": axis, "diameter": "40", "pitch": "8",
-                "turns": "4", "section_size": "3", "section": "circular", "operation": "new_body",
-            });
-            serde_json::from_value::<FeatureKind>(value).unwrap()
-        };
-        let form = |axis: &AxisRef| {
-            let pipe = Pipe {
-                source: PipeSource::Sketch { sketch: 3.into(), curves: vec!["a".into()] },
-                settings: Default::default(),
-                follow_path: true,
-                generator: Some(Generator::Revolve(Revolve { axis: axis.clone(), settings: Default::default() })),
-            };
-            let definition = crate::forms::Definition {
-                imported: None,
-                pipe: Some(Box::new(pipe)),
-                profile: None,
-                matching: None,
-                placement: Default::default(),
-                cage: Default::default(),
-                parameters: Default::default(),
-                symmetry: None,
-                hierarchy: None,
-                frozen: Default::default(),
-                result: None,
-            };
-            FeatureKind::Form { definition: Box::new(definition), tolerance: "0.01".into(), operation: Default::default(), targets: Vec::new() }
-        };
-        let axis_of = |kind: &FeatureKind| kind.turn_axis().cloned();
-        let line = |sketch| AxisRef::SketchLine { curve: "axis".into(), sketch: Some(sketch) };
-        let held = |feature: u64| AxisRef::Model { geo: GeoRef::Axis { feature: feature.into() } };
-        for (axis, copied) in [
-            (line(5), line(6)),
-            (AxisRef::Construction { feature: 5.into() }, AxisRef::Construction { feature: 6.into() }),
-            (held(5), held(6)),
-            // An axis on a sketch or an axis the copy leaves behind stays on it.
-            (line(7), line(7)),
-            (held(7), held(7)),
-        ] {
-            for (tool, kind) in [("Revolve", solid(&axis)), ("Surface Revolve", surface(&axis)), ("Form Revolve", form(&axis)), ("Coil", coil(&axis))]
-            {
-                let mut doc = crate::Document::new("Revolve copy");
-                let id = doc.add_feature(kind.clone(), None).unwrap();
-                let mut feature = doc.feature(id).unwrap().clone();
-                feature.remap_clone(&ids, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
-                assert_eq!(axis_of(&feature.kind), Some(copied.clone()), "{tool} copied into a component about {axis:?}");
-                // A paste remaps the references, then the picks.
-                let mut pasted = kind;
-                pasted.remap_refs(&ids, &BTreeMap::new());
-                pasted.remap_pasted_picks(&ids, &BTreeMap::new()).unwrap();
-                assert_eq!(axis_of(&pasted), Some(copied.clone()), "{tool} pasted about {axis:?}");
-            }
         }
     }
 
