@@ -2871,6 +2871,7 @@ impl Session {
         }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
+        self.note_copied_bodies();
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]
