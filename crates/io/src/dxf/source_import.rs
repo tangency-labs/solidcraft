@@ -73,16 +73,22 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     let mut file = DxfFile::for_sketch_import()?;
     if let Some(bs) = p.iter().position(|(c, v)| *c == 2 && v == "BLOCKS") {
         let mut current: Option<(String, Vec2, Vec<Ent>)> = None;
+        let mut external = false;
         for entity in section(&p, bs)? {
             match entity.kind.as_str() {
                 "BLOCK" => {
+                    // An external reference's block (flags 4 and 8) is empty here.
+                    external = entity.get(70).is_some_and(|v| (v as i64) & 12 != 0);
                     let base = Vec2::new(entity.get(10).unwrap_or(0.0) * k, entity.get(20).unwrap_or(0.0) * k);
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
                     current = Some((owned_source(name)?, base, Vec::new()));
                 }
                 "ENDBLK" => {
-                    if let Some((name, base, list)) = current.take() {
+                    // Left out, so that placing it counts as placing a missing block.
+                    if let Some((name, base, list)) = current.take()
+                        && !(external && list.is_empty())
+                    {
                         let entities = records(list, k, &mut file, &mut budget)?;
                         file.insert_source_block(name, base, entities)?;
                     }

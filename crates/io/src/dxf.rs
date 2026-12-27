@@ -1519,13 +1519,17 @@ pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)
 }
 
 /// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
-/// of each.
+/// of each: an INSERT of a block the file does not hold (not defined, or an external reference)
+/// among them.
 fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
     let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for entity in file.entities() {
-        if let DxfShape::SourceOmitted { kind } = entity.geometry() {
-            *left_out.entry(kind.clone()).or_insert(0) += 1;
-        }
+        let kind = match entity.geometry() {
+            DxfShape::SourceOmitted { kind } => kind,
+            DxfShape::Insert { block, .. } if file.source_block(block).is_none() => "INSERT (missing block)",
+            _ => continue,
+        };
+        *left_out.entry(kind.to_string()).or_insert(0) += 1;
     }
     left_out.into_iter().collect()
 }
@@ -2878,6 +2882,19 @@ mod tests {
                 if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
             "{polyline:?}"
         );
+    }
+
+    /// An INSERT of a block that is not in the file draws nothing, so it is counted as left out: a
+    /// block never defined, or an external reference, whose geometry is in another file.
+    #[test]
+    fn an_insert_of_a_missing_block_is_counted_as_left_out() {
+        let text = "0~SECTION~2~BLOCKS~0~BLOCK~2~X~70~4~10~0~20~0~1~other.dwg~0~ENDBLK~0~BLOCK~2~E~70~0~10~0~20~0~0~ENDBLK~0~ENDSEC~\
+                    0~SECTION~2~ENTITIES~0~LINE~10~0~20~0~11~1~21~0~0~INSERT~2~X~10~0~20~0~0~INSERT~2~Gone~10~0~20~0~\
+                    0~INSERT~2~E~10~0~20~0~0~ENDSEC~0~EOF~";
+        let (geometry, left_out) = read_dxf_counting(&text.replace('~', "\n")).unwrap();
+        assert_eq!(geometry.len(), 1);
+        // The empty block E is in the file: nothing of it is lost.
+        assert_eq!(left_out, [("INSERT (missing block)".to_string(), 2)]);
     }
 
     /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
