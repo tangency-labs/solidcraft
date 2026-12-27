@@ -233,6 +233,11 @@ impl IsoEdge {
         self.points.iter().enumerate().map(|(i, p)| HPoint::weighted(*p, w(i))).collect()
     }
 
+    /// The homogeneous control points `(w·x, w·y, w·z, w)` as plain numbers.
+    pub fn homogeneous_points(&self) -> Vec<[f64; 4]> {
+        self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()
+    }
+
     /// The weights at the edge's start and end.
     fn end_weights(&self) -> [f64; 2] {
         let w = self.weights.as_ref();
@@ -243,7 +248,7 @@ impl IsoEdge {
     /// (solidcore's `level_ends`), its end points kept to the bit. `None` where that does not
     /// exist (the degree is the highest already).
     fn levelled(&self) -> Option<IsoEdge> {
-        let h: Vec<[f64; 4]> = self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
+        let h = self.homogeneous_points();
         let (knots, h) = level_ends(self.degree, &self.knots, &h).ok()?;
         let mut points = h.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }.project()).collect::<Option<Vec<Vec3>>>()?;
         *points.first_mut()? = *self.points.first()?;
@@ -626,7 +631,7 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
 /// `form_fill::ring::ring_sides` on the edges' homogeneous points. `None` when the loop has no
 /// length.
 fn ring_sides(edges: &[IsoEdge], corner: &[bool]) -> Option<Vec<Vec<SidePiece>>> {
-    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(|e| e.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(IsoEdge::homogeneous_points).collect();
     let ring: Vec<RingEdge<'_>> = edges.iter().zip(&homogeneous).map(|(e, points)| RingEdge { degree: e.degree, knots: &e.knots, points }).collect();
     let sides = solidcore_nurbs::form_fill::ring::ring_sides(&ring, corner)?;
     Some(sides.into_iter().map(|side| side.into_iter().map(|p| SidePiece { edge: p.edge, range: p.range, at: p.at }).collect()).collect())

@@ -297,3 +297,158 @@ fn a_loft_of_many_walls_and_sections_is_checked_in_bounded_time() {
     assert!(!crate::validity::passes_through_itself(&b, &planes, 24).unwrap());
     eprintln!("64 walls through 10 sections: the loft {whole:?}, the look for a crossing {:?} of it", start.elapsed());
 }
+
+/// Two loops of five lines that are not flat (#42375), and the loop of the middles between each two
+/// corners of theirs.
+const A: [[f64; 3]; 5] = [
+    [8.92363, 2.06382, 2.84122],
+    [4.97931, 7.86315, -2.60264],
+    [-7.69974, 3.69765, 2.96069],
+    [-9.28064, -5.12014, 0.96717],
+    [2.36691, -7.64203, -0.85679],
+];
+const Z: [[f64; 3]; 5] = [
+    [7.79387, 2.19891, 16.78576],
+    [3.14523, 6.09352, 15.0707],
+    [-8.20424, 7.15262, 20.77815],
+    [-6.2257, -6.00332, 18.89927],
+    [0.02209, -9.11641, 20.1836],
+];
+
+fn middles() -> [[f64; 3]; 5] {
+    std::array::from_fn(|k| std::array::from_fn(|i| 0.5 * (A[k][i] + Z[k][i])))
+}
+
+/// The loop of lines through `corners`, drawn from corner `from` on, the other way round when `back`.
+fn ring(corners: &[[f64; 3]], from: usize, back: bool) -> SpaceLoftSection {
+    let n = corners.len();
+    let p = |k: usize| Vec3::from(corners[(from + if back { n - k % n } else { k }) % n]);
+    SpaceLoftSection::Space(PointPath { pieces: (0..n).map(|k| PointPiece::Polyline(vec![p(k), p(k + 1)])).collect() })
+}
+
+/// The flat polygon under or over `corners` at height `z`.
+fn flat(corners: &[[f64; 3]], z: f64) -> SpaceLoftSection {
+    let n = corners.len();
+    let p = |k: usize| Vec2::new(corners[k % n][0], corners[k % n][1]);
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
+    SpaceLoftSection::Planar { plane, segs: (0..n).map(|k| Seg2::Line { a: p(k), b: p(k + 1) }).collect() }
+}
+
+fn volume(b: &Body, what: &str) -> f64 {
+    assert!(!b.is_surface() && b.validity().is_empty(), "{what}: {:?}", b.validity());
+    measure(b).unwrap().volume
+}
+
+/// The control points of the end of `b` over its first section, or its last.
+fn end_net(b: &Body, last: bool) -> Vec<Vec3> {
+    let face = caps(b)[usize::from(last)];
+    match b.record().faces[face].parameters() {
+        Surface::Spline { points, .. } => points.iter().flatten().map(|p| Vec3::from(*p)).collect(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().map(|[x, y, z, w]| Vec3::new(x / w, y / w, z / w)).collect(),
+        other => panic!("an end that is no fitted surface: {other:?}"),
+    }
+}
+
+/// Two ends are one surface: as many control points, each on one of the other's. The fits differ by
+/// rounding alone, which the control points past the loop, hanging on little, take up to 1e-7 of;
+/// 1e-6 is the kernel's same-point tolerance.
+fn one_end(a: &[Vec3], b: &[Vec3], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    let off = a.iter().map(|p| b.iter().map(|q| p.dist(*q)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+    assert!(off <= 1e-6, "{what}: {off}");
+}
+
+/// A loft cut in two at a bent loop of its own walls is its two halves (#42375). The middle loop's
+/// corners are the middles of the walls' straight edges, and a wall between two lines is bilinear, so
+/// each half's walls are halves of the whole's and the volumes add up. They missed by 0.38 % while an
+/// end's tolerance came from the size of its walls: over the second loop the whole's end was fitted on
+/// 16 spans and the upper half's on 32. The two ends over the middle loop, one the last of its loft and
+/// the other the first, are one surface, and so are the whole's ends and the halves'.
+#[test]
+fn two_lofts_on_one_bent_loop_fit_exactly() {
+    let m = middles();
+    let made = |a: &[[f64; 3]], b: &[[f64; 3]]| loft(&[ring(a, 0, false), ring(b, 0, false)]).unwrap().0;
+    let (whole, lower, upper) = (made(&A, &Z), made(&A, &m), made(&m, &Z));
+    let (v, l, u) = (volume(&whole, "whole"), volume(&lower, "lower"), volume(&upper, "upper"));
+    assert!(close(l + u, v, 1e-7), "{l} + {u} = {} for {v}", l + u);
+    one_end(&end_net(&lower, true), &end_net(&upper, false), "the middle loop");
+    one_end(&end_net(&lower, false), &end_net(&whole, false), "the first loop");
+    one_end(&end_net(&upper, true), &end_net(&whole, true), "the second loop");
+}
+
+/// The two halves combine into one closed solid of the whole's volume, with nothing left of the face
+/// between them: the ten walls, or five where the halves of a wall are joined, and the two ends.
+#[test]
+fn two_lofts_on_one_bent_loop_combine_without_a_sliver() {
+    let m = middles();
+    let made = |a: &[[f64; 3]], b: &[[f64; 3]]| loft(&[ring(a, 0, false), ring(b, 0, false)]).unwrap().0;
+    let (lower, upper) = (made(&A, &m), made(&m, &Z));
+    let halves = volume(&lower, "lower") + volume(&upper, "upper");
+    for (a, b) in [(&lower, &upper), (&upper, &lower)] {
+        let one = crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+        let v = volume(&one, "combined");
+        assert!(close(v, halves, 1e-6), "{v} for {halves}");
+        let faces = one.record().faces.len();
+        assert!(faces == 12 || faces == 7, "{faces} faces");
+        assert_eq!(one.record().shells.len(), 1, "one shell");
+    }
+}
+
+/// An end is the loop's alone, whatever stands on it. The loop A closed by a flat polygon straight
+/// over it at 30 and at 300 has upright walls, so the second body is the first and a prism of the
+/// loop's shadow 270 high: 184.3545336821 · 270 = 49775.7240942 (the shadow's area by the shoelace
+/// formula). A tolerance by the body's size was over eight times the first's in the second. The end
+/// is the same surface in both, and
+///
+/// - with the loop drawn from another corner, or the other way round,
+/// - with the sections the other way up in the list, the loop the last one,
+/// - under a polygon of six corners, one in the middle of a side, for which the loft cuts one of the
+///   loop's lines in two,
+/// - with a third section past the flat one,
+/// - moved by (100, -50, 20) with everything, when it is moved back.
+#[test]
+fn the_end_over_a_loop_is_the_same_under_any_loft() {
+    let on = |sections: &[SpaceLoftSection]| loft(sections).unwrap().0;
+    let low = on(&[ring(&A, 0, false), flat(&A, 30.0)]);
+    let high = on(&[ring(&A, 0, false), flat(&A, 300.0)]);
+    let between = volume(&high, "300") - volume(&low, "30");
+    assert!(close(between, 49775.7240942, 1e-7), "{between}");
+    let want = end_net(&low, false);
+    one_end(&end_net(&high, false), &want, "300 high");
+    for from in 0..5 {
+        for back in [false, true] {
+            let b = on(&[ring(&A, from, back), flat(&A, 30.0)]);
+            one_end(&end_net(&b, false), &want, &format!("from corner {from}, back {back}"));
+        }
+    }
+    let b = on(&[flat(&A, 30.0), ring(&A, 0, false)]);
+    one_end(&end_net(&b, true), &want, "the last section");
+    let mut six = A.to_vec();
+    six.insert(2, std::array::from_fn(|i| 0.5 * (A[1][i] + A[2][i])));
+    let b = on(&[ring(&A, 0, false), flat(&six, 30.0)]);
+    let start = caps(&b)[0];
+    let around = b.record().edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == start)).count();
+    assert_eq!(around, 6, "a line of the loop is cut in two");
+    assert!(close(volume(&b, "six"), volume(&low, "30"), 1e-7));
+    one_end(&end_net(&b, false), &want, "with a line cut in two");
+    let b = on(&[ring(&A, 0, false), flat(&A, 30.0), ring(&Z.map(|[x, y, z]| [x, y, z + 40.0]), 0, false)]);
+    one_end(&end_net(&b, false), &want, "with a third section");
+    let by = [100.0, -50.0, 20.0];
+    let there = A.map(|p| std::array::from_fn(|i| p[i] + by[i]));
+    let b = on(&[ring(&there, 0, false), flat(&there, 50.0)]);
+    let home: Vec<Vec3> = end_net(&b, false).into_iter().map(|p| p - Vec3::from(by)).collect();
+    one_end(&home, &want, "moved");
+}
+
+/// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no
+/// corner: a circle of radius 10 under a bent square.
+#[test]
+fn a_round_flat_end_under_a_bent_loop_is_a_plane() {
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    let circle = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+    let (b, _) = loft(&[SpaceLoftSection::Planar { plane, segs: vec![circle] }, quad(5.0, 20.0, 1.0, 0, false)]).unwrap();
+    volume(&b, "round to bent");
+    let [start, end] = caps(&b);
+    assert!(matches!(b.record().faces[start].surface, Surface::Plane { .. }));
+    assert!(!matches!(b.record().faces[end].surface, Surface::Plane { .. }));
+}

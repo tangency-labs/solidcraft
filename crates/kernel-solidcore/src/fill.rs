@@ -33,7 +33,9 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
+use solidcore_nurbs::form_fill::ring::RingEdge;
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
+use solidcore_nurbs::loop_shape::LoopShape;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
@@ -233,11 +235,11 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown)
+    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown, face_tolerance(body))
 }
 
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
-/// with `orders[k]` (module docs).
+/// with `orders[k]` (module docs), its faces within `tol` of what they meet.
 fn general_fill(
     body: &Body,
     record: &b::Brep,
@@ -245,6 +247,7 @@ fn general_fill(
     orders: &[Continuity],
     points: &[Vec3],
     crown: f64,
+    tol: f64,
 ) -> Result<(Body, PatchReport)> {
     if !(1..=solidcraft_geom::fill_iso::MAX_ISO_EDGES).contains(&chain.len()) {
         return Err(KernelError::Invalid(format!(
@@ -277,10 +280,9 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
+    let spec = IsoSpec { tol, angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    let made = quilt_body(body, record, &pieces, &fill, tol)?;
     refuse_flat_corners(&made)?;
     let a = fill.achieved;
     let report = PatchReport {
@@ -680,14 +682,90 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
     fill_chain(body, &record, &chain, crown, None)
 }
 
-/// The patch on the closed loop the edges `edges` of `body`'s record form, in any order, as
-/// [`patch_loop`] makes it on the same edges picked by points: the loop's plane when it is
-/// certainly planar, else the smooth surface through it. For a caller that has the edges and need
-/// not find them by a point, which near a vertex may be on another edge.
+/// The end over the closed loop the edges `edges` of `body`'s record form, in any order: the
+/// loop's plane when it is certainly planar, else the smooth surface through it, by the methods of
+/// [`patch_loop`] but told by the loop alone (#42375). Two bodies that share a loop so get one
+/// surface over it, and fit there. What a patch takes from its body is the loop's own here:
+///
+/// - the tolerances, from the loop's size and not the body's: the fit takes the first grid within
+///   the tolerance, so a longer body got a coarser grid and, inside the loop, another surface;
+/// - the points fitted, at even lengths all round between the loop's corners ([`LoopShape`]),
+///   wherever the body cuts the loop into edges and whatever their parameters are. Fitted at as many
+///   points on each edge, a loop with a long and a short one had cells of the finest grid without
+///   any, and more loops were refused;
+/// - where the loop starts and which way it runs, which decide the fill's rounding, and for a
+///   general fill of three sides its pole.
+///
+/// A loop that bounds no height field gets the general fill, whose patches end on the body's own
+/// edges: its surface is the same for two bodies that cut the loop into the same edges.
 pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
     let record = crate::native::brep_record(body)?;
-    let chain = closed_chain(&record, edges.to_vec())?;
-    fill_chain(body, &record, &chain, 0.0, None)
+    let mut chain = closed_chain(&record, edges.to_vec())?;
+    let shape = loop_shape(&record, &chain)?;
+    // The edges as the loop's shape runs them.
+    let (first, along) = shape.first().ok_or_else(|| KernelError::Failed("patch: the loop's start".into()))?;
+    chain.rotate_left(first);
+    if !along {
+        // The first edge stays first, run back.
+        chain.reverse();
+        chain.rotate_right(1);
+        for (_, forward) in &mut chain {
+            *forward = !*forward;
+        }
+    }
+    let points = shape.points(SHAPE_POINTS).ok_or_else(|| KernelError::Failed("patch: the loop does not evaluate".into()))?;
+    let size = solidcraft_geom::Ball::enclosing(&points).map_or(0.0, |ball| ball.diameter());
+    let tol = fitted_tolerance(size);
+    let curves = chain.iter().map(|&(e, _)| Some(&record.edges.get(e)?.curve)).collect::<Option<Vec<_>>>();
+    let plane = curves.and_then(|curves| FlatLoop::through(points, &curves, flat_tolerance(size))?.surface());
+    if let Some(plane) = plane {
+        return patch_body(body, &record, &chain, &[chain.len()], plane, Facing { ccw: true, sheet: None }, &Pcurves::Computed, tol);
+    }
+    // As many pieces as the loop's length needs, and no more than the fill takes.
+    let most = u32::try_from(MAX_LOOP_SIDES.saturating_sub(shape.sides())).unwrap_or(0);
+    let pieces = shape.pieces(SHAPE_PIECES.min(most));
+    let mut point = |k: usize, t: f64| {
+        let &(side, [a, z]) = pieces.get(k)?;
+        shape.point(side, a + (z - a) * t)
+    };
+    match solidcraft_geom::fill::fill_loop(pieces.len(), &mut point, tol, 0.0) {
+        Ok(fill) => {
+            let projection = Projection { origin: fill.origin, axes: fill.axes };
+            let facing = Facing { ccw: fill.counter_clockwise, sheet: None };
+            let surface = crate::surfaces::spline_surface(&fill.surface);
+            patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)
+        }
+        // Not a height field over its plane.
+        Err(SplineError::Unsupported(_)) => {
+            let orders = vec![Continuity::G0; chain.len()];
+            general_fill(body, &record, &chain, &orders, &[], 0.0, tol).map(|(b, _)| b)
+        }
+        Err(e) => Err(spline_error(e)),
+    }
+}
+
+/// At how many places along each side of a loop its size and its plane are read.
+const SHAPE_POINTS: u32 = 16;
+
+/// How many pieces of about one length a loop is fitted in, 16 points on each to begin with. So the
+/// 1024 points are the loop's length / 1024 apart, and where that length is up to four times the
+/// loop's extent, a cell of the finest grid, a 64th of the extent, is at least four of them wide.
+const SHAPE_PIECES: u32 = 64;
+/// The most sides a fill takes, at its fewest points on each and one between each two.
+const MAX_LOOP_SIDES: usize = solidcraft_geom::fill::MAX_LOOP_POINTS / 32;
+
+/// The loop `chain` of `record`'s edges by its shape alone.
+fn loop_shape(record: &b::Brep, chain: &[(usize, bool)]) -> Result<LoopShape> {
+    let edges = chain
+        .iter()
+        .map(|&(e, forward)| {
+            let interval = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?.interval;
+            iso_edge(record, &Piece { edge: e, forward, interval })
+        })
+        .collect::<Result<Vec<IsoEdge>>>()?;
+    let points: Vec<Vec<[f64; 4]>> = edges.iter().map(IsoEdge::homogeneous_points).collect();
+    let edges: Vec<RingEdge> = edges.iter().zip(&points).map(|(e, points)| RingEdge { degree: e.degree, knots: &e.knots, points }).collect();
+    LoopShape::new(&edges, CORNER_TURN_DEG.to_radians()).map_err(spline_error)
 }
 
 /// A one-face sheet — the flat patch of a loop of three or four sketch curves (Surface › Boundary,
@@ -804,7 +882,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
                 // height field's bump.
                 Err(SplineError::Unsupported(_)) if crown == 0.0 => {
                     let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, record, chain, &orders, &[], 0.0).map(|(b, _)| b);
+                    return general_fill(body, record, chain, &orders, &[], 0.0, tol).map(|(b, _)| b);
                 }
                 Err(e) => return Err(spline_error(e)),
             };
@@ -1356,7 +1434,12 @@ fn middle(vertices: &mut Vec<[f64; 3]>, made: &mut std::collections::HashMap<(us
 /// tolerance, since a planar face is exact and other operations treat it as containing its
 /// edges to that tolerance. A fitted face gets [`face_tolerance`], ten times looser.
 pub(crate) fn planarity_tolerance(body: &Body) -> f64 {
-    (placed_size(body) * 1e-7).max(solidcraft_geom::LINEAR_TOL)
+    flat_tolerance(placed_size(body))
+}
+
+/// [`planarity_tolerance`] for a body, or a loop by itself, of size `size`.
+fn flat_tolerance(size: f64) -> f64 {
+    (size * 1e-7).max(solidcraft_geom::LINEAR_TOL)
 }
 
 /// The body's size as the fill tolerances take it, the same wherever the body is and however it
@@ -1380,7 +1463,12 @@ fn placed_size(body: &Body) -> f64 {
 /// tolerance, not the linear one: the face's edges are the body's exact edges, the surface
 /// between them is the fit (the patch record's edges and vertices hold this gap: [`hold_gap`]).
 pub(crate) fn face_tolerance(body: &Body) -> f64 {
-    (placed_size(body) * 1e-6).max(1e-5)
+    fitted_tolerance(placed_size(body))
+}
+
+/// [`face_tolerance`] for a body, or a loop by itself, of size `size`.
+fn fitted_tolerance(size: f64) -> f64 {
+    (size * 1e-6).max(1e-5)
 }
 
 #[cfg(test)]

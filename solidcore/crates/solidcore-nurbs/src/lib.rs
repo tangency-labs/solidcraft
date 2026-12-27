@@ -44,6 +44,7 @@ pub mod interpolation;
 pub mod knot_cut;
 pub mod layout;
 pub mod loop_dome;
+pub mod loop_shape;
 pub mod net;
 pub mod ordered_solve;
 pub mod parameter_line;

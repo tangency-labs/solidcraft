@@ -3,9 +3,10 @@
 //!
 //! The walls are Surface Loft's through the same sections (`surfaces::lofted_sheet_space`): the
 //! sections' own exact curves, paired by the one matcher closed sections have. Each end is closed
-//! over the walls' own free edges, as Patch closes a loop of a body's edges (`fill`): the exact
-//! plane where the loop is flat, else the smooth surface through it, proved to run along the loop
-//! within its edges' tolerance. Walls and caps are sewn along the edges they share.
+//! over the walls' own free edges by Patch's methods (`fill::patch_edge_loop`): the exact plane where
+//! the loop is flat, else the smooth surface through it, proved to run along the loop within its
+//! edges' tolerance. That surface is told by the loop alone, so two lofts that end on one loop share
+//! it and fit there (#42375). Walls and caps are sewn along the edges they share.
 //! Nothing here computes geometry: it puts those steps in order, and checks what they made as a
 //! solid before it hands it on.
 
