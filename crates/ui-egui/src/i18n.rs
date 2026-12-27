@@ -4076,7 +4076,9 @@ mod tests {
                 i = skip_item(&tokens, i + 2);
                 continue;
             }
-            if matches!(&tokens[i], TokenTree::Ident(id) if id == "use") {
+            // `impl Trait + use<'a>` names what a type captures and imports nothing.
+            let captures = matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '<');
+            if matches!(&tokens[i], TokenTree::Ident(id) if id == "use") && !captures {
                 let public = matches!(tokens.get(i.wrapping_sub(1)), Some(TokenTree::Ident(id)) if id == "pub")
                     || matches!(tokens.get(i.wrapping_sub(1)), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
                         && matches!(tokens.get(i.wrapping_sub(2)), Some(TokenTree::Ident(id)) if id == "pub");
