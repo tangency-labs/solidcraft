@@ -111,6 +111,31 @@ fn faces_by_a_plane() {
     assert_eq!(made.iter().sum::<usize>(), 4);
 }
 
+/// A plane tool over lengths reaches as far with short or long axes, each of its own length: x = 5
+/// over y and z in `[-1, 11]` cuts four of the cube's faces, and the cube in half.
+#[test]
+fn a_plane_over_lengths_reaches_them_whatever_its_axes() {
+    let (b, o) = cube();
+    let all: Vec<usize> = (0..6).collect();
+    for (y, z) in [(1.0, 1.0), (0.01, 0.01), (0.1, 3.0), (100.0, 0.02)] {
+        let lengths = [[-1.0, 11.0], [-1.0, 11.0]];
+        let tool = Tool::plane([5.0, 0.0, 0.0], [0.0, y, 0.0], [0.0, 0.0, z], lengths);
+        let (r, made) = split_faces(&b, &o, &all, std::slice::from_ref(&tool))
+            .unwrap()
+            .unwrap();
+        valid("plane over lengths", &r);
+        assert!(rel(volume(&r), 1000.0) < 1e-9, "{y} {z}");
+        assert_eq!(made.iter().sum::<usize>(), 4, "{y} {z}");
+        let (half, _) = split_body(&b, &tool).unwrap().unwrap();
+        assert!(rel(volume(&half), 500.0) < 1e-9, "{y} {z}");
+    }
+    // unit axes: the domain is the lengths, bit for bit
+    assert_eq!(
+        Tool::plane([5.0, 0.0, 0.0], Y, Z, [[-1.0, 11.0], [-1.0, 11.0]]),
+        plane_x(5.0)
+    );
+}
+
 #[test]
 fn faces_by_a_cylinder() {
     let (b, o) = cube();

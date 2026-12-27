@@ -28,7 +28,7 @@ use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::query::plane_touch;
-use solidcore::surface::from_parameters::from_parameters;
+use solidcore::surface::from_parameters::{from_parameters, plane_box_of_lengths};
 use solidcore::surface::plane::Plane;
 use solidcore::surface::surface::p2::TsectCurveType;
 use solidcore::surface::surface::{Surface, SurfaceKind};
@@ -71,6 +71,29 @@ pub struct Tool {
     pub surface: RecordSurface,
     /// The box of its parameters the tool covers.
     pub domain: [[f64; 2]; 2],
+}
+
+impl Tool {
+    /// The plane through `origin` along `u_axis` and `v_axis`, over `lengths`, `[[u0, u1], [v0,
+    /// v1]]` measured along those axes made unit. The axes are kept as given, and a record
+    /// plane's parameters count each axis as long as it is (a face of a body scaled down has short
+    /// ones), so [`Tool::domain`] is the lengths in those parameters ([`plane_box_of_lengths`]).
+    #[must_use]
+    pub fn plane(
+        origin: [f64; 3],
+        u_axis: [f64; 3],
+        v_axis: [f64; 3],
+        lengths: [[f64; 2]; 2],
+    ) -> Self {
+        Self {
+            surface: RecordSurface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            },
+            domain: plane_box_of_lengths(u_axis, v_axis, lengths),
+        }
+    }
 }
 
 /// A tool as the kernel holds it: its surface over its natural UV domain, and a plane's own
