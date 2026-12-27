@@ -474,11 +474,15 @@ fn extract_created_bodies(reply: &Value) -> Vec<String> {
 }
 
 fn is_single_body_key(key: &str) -> bool {
-    matches!(key, "body" | "target" | "tool" | "solid")
+    matches!(key, "body" | "target" | "tool" | "solid" | "path_body" | "face_body")
 }
 
 fn is_body_list_key(key: &str) -> bool {
-    matches!(key, "bodies" | "tools" | "solids")
+    matches!(key, "bodies" | "tools" | "solids" | "targets" | "participants")
+}
+
+fn is_sketch_key(key: &str) -> bool {
+    matches!(key, "sketch" | "path_sketch")
 }
 
 fn collect_referenced_bodies(value: &Value, out: &mut BTreeSet<String>) {
@@ -534,7 +538,7 @@ fn collect_referenced_sketches(value: &Value, out: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                if k == "sketch"
+                if is_sketch_key(k)
                     && let Some(s) = v.as_str()
                 {
                     out.insert(s.to_owned());
@@ -552,24 +556,47 @@ fn collect_referenced_sketches(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Parse one topology segment like `"F6:+z"` into `(6, "+z")`.
-fn split_feature_tag(s: &str) -> Option<(u64, &str)> {
+/// Return true when `s` starts with a topology feature tag prefix (`F<digits>:`).
+fn is_topology_tag(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('F') else { return false };
+    let Some((digits, _)) = rest.split_once(':') else { return false };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parse an `F<digits>` token at the start of `s` when followed by `:` or `.`.
+/// Returns `(feature_id, byte_len_of_token)` without panicking on any UTF-8 input.
+fn parse_leading_feature_token(s: &str) -> Option<(u64, usize)> {
     let rest = s.strip_prefix('F')?;
-    let (digits, suffix) = rest.split_once(':')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
         return None;
     }
-    let id = digits.parse::<u64>().ok()?;
-    Some((id, suffix))
+    let after = rest.as_bytes().get(digit_len)?;
+    if *after != b':' && *after != b'.' {
+        return None;
+    }
+    let id = rest.get(..digit_len)?.parse::<u64>().ok()?;
+    Some((id, 1 + digit_len))
 }
 
 fn collect_referenced_features(value: &Value, out: &mut BTreeSet<u64>) {
     match value {
-        Value::String(s) => {
-            for part in s.split('|') {
-                if let Some((fid, _)) = split_feature_tag(part) {
-                    out.insert(fid);
+        Value::String(s) if is_topology_tag(s) => {
+            let mut pos = 0;
+            let mut prev_is_ident = false;
+            while let Some(tail) = s.get(pos..) {
+                if tail.is_empty() {
+                    break;
                 }
+                if !prev_is_ident && let Some((fid, len)) = parse_leading_feature_token(tail) {
+                    out.insert(fid);
+                    pos += len;
+                    prev_is_ident = true;
+                    continue;
+                }
+                let Some(ch) = tail.chars().next() else { break };
+                prev_is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+                pos += ch.len_utf8();
             }
         }
         Value::Array(arr) => {
@@ -586,38 +613,42 @@ fn collect_referenced_features(value: &Value, out: &mut BTreeSet<u64>) {
     }
 }
 
-/// Rewrite every bound `F<id>:<suffix>` segment inside a single or compound (`|`) topology tag.
+/// Rewrite every bound `F<id>` token inside a topology tag (`F6:+z`, `F3:+z|F3:-x`,
+/// `F1:+z@F3.1`, `F12:blend(F5:bore:base@F12.2|F5:bore:side:0@F12.2)`, etc.).
 fn rewrite_feature_tag(s: &str, feature_vars: &BTreeMap<u64, String>) -> Option<String> {
-    let mut changed = false;
-    let mut out = String::new();
-    for (idx, part) in s.split('|').enumerate() {
-        if idx > 0 {
-            out.push('|');
-        }
-        if let Some((fid, suffix)) = split_feature_tag(part)
-            && let Some(step_var) = feature_vars.get(&fid)
-        {
-            changed = true;
-            let escaped = escape_ts_template(suffix);
-            let _ = write!(out, "F${{{step_var}.feature}}:{escaped}");
-        } else {
-            out.push_str(&escape_ts_template(part));
-        }
+    if !is_topology_tag(s) {
+        return None;
     }
-    changed.then(|| format!("`{out}`"))
-}
-
-fn escape_ts_template(s: &str) -> String {
+    let mut changed = false;
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+    let mut pos = 0;
+    let mut prev_is_ident = false;
+    while let Some(tail) = s.get(pos..) {
+        if tail.is_empty() {
+            break;
+        }
+        if !prev_is_ident && let Some((fid, len)) = parse_leading_feature_token(tail) {
+            if let Some(step_var) = feature_vars.get(&fid) {
+                changed = true;
+                let _ = write!(out, "F${{{step_var}.feature}}");
+            } else if let Some(tok) = tail.get(..len) {
+                out.push_str(tok);
+            }
+            pos += len;
+            prev_is_ident = true;
+            continue;
+        }
+        let Some(ch) = tail.chars().next() else { break };
         match ch {
             '\\' => out.push_str("\\\\"),
             '`' => out.push_str("\\`"),
             '$' => out.push_str("\\$"),
             other => out.push(other),
         }
+        prev_is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+        pos += ch.len_utf8();
     }
-    out
+    changed.then(|| format!("`{out}`"))
 }
 
 /// Format command parameters as clean, readable TypeScript object literals, substituting tracked
@@ -694,7 +725,7 @@ fn format_ts_field(key: &str, value: &Value, bindings: &EmitBindings, indent_ste
     {
         return var.clone();
     }
-    if key == "sketch"
+    if is_sketch_key(key)
         && let Some(name) = value.as_str()
         && let Some(var) = bindings.sketch_vars.get(name)
     {

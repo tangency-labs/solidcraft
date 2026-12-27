@@ -365,4 +365,81 @@ fn recorder_strips_view_rebinds_sketch_and_compound_feature_tags() {
     let compound_ts = compound_rec.emit_typescript();
     assert!(!compound_ts.contains("view:"), "transient view param leaked:\n{compound_ts}");
     assert!(compound_ts.contains("`F${step1.feature}:+z|F${step1.feature}:-x`"), "{compound_ts}");
+
+    // Mirrored (`@F<id>.<n>`) and nested `blend(...)` topology tags rebind every feature id.
+    let mut mirror_rec = crate::recorder::Recorder::default();
+    mirror_rec.start(None, None, None, false);
+    let mirror_spec = crate::find_command("solid.mirror").unwrap();
+    mirror_rec.note_command(
+        box_step_spec,
+        &json!({ "length": 10, "width": 10, "height": 10 }),
+        &json!({ "created_bodies": ["Body2"], "feature": 4 }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    mirror_rec.note_command(
+        mirror_spec,
+        &json!({ "bodies": ["Body2"], "plane": "YZ" }),
+        &json!({ "created_bodies": ["Body2 (2)"], "feature": 7 }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    mirror_rec.note_command(
+        fillet_step_spec,
+        &json!({
+            "body": "Body2 (2)",
+            "faces": ["F4:+z@F7.1", "F7:blend(F4:bore:base@F7.2|F4:bore:side:0@F7.2)"],
+            "radius": 1
+        }),
+        &json!({}),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    let mirror_ts = mirror_rec.emit_typescript();
+    assert!(mirror_ts.contains("`F${step1.feature}:+z@F${step2.feature}.1`"), "{mirror_ts}");
+    assert!(
+        mirror_ts
+            .contains("`F${step2.feature}:blend(F${step1.feature}:bore:base@F${step2.feature}.2|F${step1.feature}:bore:side:0@F${step2.feature}.2)`"),
+        "{mirror_ts}"
+    );
+
+    // `path_sketch`, `path_body`, `face_body`, and `targets` are also rebound cleanly.
+    let mut sweep_rec = crate::recorder::Recorder::default();
+    sweep_rec.start(None, None, None, false);
+    let sweep_spec = crate::find_command("solid.sweep").unwrap();
+    sweep_rec.note_command(
+        box_step_spec,
+        &json!({ "length": 10, "width": 10, "height": 10 }),
+        &json!({ "created_bodies": ["Body5"], "feature": 9 }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    sweep_rec.note_command(sketch_create_spec, &json!({ "plane": "XY" }), &json!({ "name": "Sketch4" }), true, false, None, None, None);
+    sweep_rec.note_command(
+        sweep_spec,
+        &json!({ "path_sketch": "Sketch4", "path_body": "Body5", "targets": ["Body5"], "face_body": "Body5" }),
+        &json!({}),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    let sweep_ts = sweep_rec.emit_typescript();
+    assert!(sweep_ts.contains("path_sketch: sketch1"), "{sweep_ts}");
+    assert!(sweep_ts.contains("path_body: body1"), "{sweep_ts}");
+    assert!(sweep_ts.contains("face_body: body1"), "{sweep_ts}");
+    assert!(sweep_ts.contains("targets: [body1]"), "{sweep_ts}");
 }
