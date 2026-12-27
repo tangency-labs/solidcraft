@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::format::{FORMAT, format_string};
-use crate::{Document, Feature, FeatureKind};
+use crate::{BodyName, Document, Feature, FeatureKind};
 
 /// A Thicken of `Sheet` (made by a feature of its own, beside `Other`), 5 thick at (0, 0) and 10
 /// at (20, 0).
@@ -60,8 +60,8 @@ fn a_varying_thickness_is_saved_with_what_it_goes_with() {
     assert!(saved(&one)["features"][2].get("distances_saved_with").is_none());
 }
 
-/// What an older build changes of the thickness, the sheets or the part makes the varying
-/// thickness it wrote back a gone feature's: it is dropped, with a warning that names it, and the
+/// What an older build changes of the thickness, the sheets or the sheet's part (whose frame the
+/// places are in) makes the varying thickness it wrote back a gone feature's: it is dropped, with a warning that names it, and the
 /// slab is as thick everywhere as that build showed. The design then saves as one that never
 /// varied, also in the file of a format newer than this build's, whose unread fields go back.
 #[test]
@@ -70,7 +70,7 @@ fn a_varying_thickness_an_older_build_edited_around_is_dropped_with_a_warning() 
         ("the thickness", |f| f[2]["thickness"] = json!("7")),
         ("another sheet", |f| f[2]["bodies"] = json!(["Other"])),
         ("a sheet more", |f| f[2]["bodies"] = json!(["Sheet", "Other"])),
-        ("another part", |f| f[2]["component"] = json!(1)),
+        ("the sheet in another part", |f| f[0]["component"] = json!(1)),
     ];
     for (what, edit) in edits {
         for newer in [false, true] {
@@ -95,25 +95,86 @@ fn a_varying_thickness_an_older_build_edited_around_is_dropped_with_a_warning() 
 
 /// What changes neither keeps it: the thickness written as the length it is (as a window gives a
 /// stored `5` back), its sheet given another name, half the thickness each way (which a varying one
-/// is built with too), and a file that doesn't say what it goes with.
+/// is built with too), the feature alone in another part (its places are on the sheet), and a file
+/// that doesn't say what it goes with.
 #[test]
 fn a_varying_thickness_an_older_build_left_alone_is_kept() {
-    let edits: [(&str, fn(&mut Value)); 4] = [
+    let edits: [(&str, fn(&mut Value)); 5] = [
         ("5 mm", |f| f[2]["thickness"] = json!("5 mm")),
         ("a new name", |f| {
             f[0]["body_names"] = json!(["Top"]);
             f[2]["bodies"] = json!(["Top"]);
         }),
         ("symmetric", |f| f[2]["symmetric"] = json!(true)),
+        ("the feature in another part", |f| f[2]["component"] = json!(1)),
         ("no note", |f| {
             f[2].as_object_mut().unwrap().remove("distances_saved_with");
             f[2]["thickness"] = json!("7");
         }),
     ];
     for (what, edit) in edits {
-        let opened = through_an_older_build(edit);
+        let mut file = saved(&varying());
+        file["components"] = json!([{"id": 1, "name": "Part"}]);
+        edit(&mut file["features"]);
+        let opened = Document::from_json(&file.to_string()).unwrap();
         assert!(varies(&opened) && opened.load_warnings.is_empty(), "{what}: {:?}", opened.load_warnings);
     }
+}
+
+/// Two sheets with a place on each: the file says which, by the features that made them, in the
+/// part they are in. An older build that puts the places' sheets the other way round changes what
+/// the places are on, and they are dropped with their sizes.
+#[test]
+fn a_varying_thickness_on_two_sheets_is_saved_with_the_sheet_of_each_place() {
+    let mut d = varying();
+    d.features[1].component = 1;
+    let (sheet, other) = (d.features[0].id, d.features[1].id);
+    if let FeatureKind::Thicken { bodies, places_on, .. } = &mut d.features[2].kind {
+        *bodies = ["Sheet", "Other"].map(BodyName::from).to_vec();
+        places_on.clone_from(bodies);
+    }
+    let mut file = saved(&d);
+    file["components"] = json!([{"id": 1, "name": "Part"}]);
+    let ids = json!([[sheet, 0], [other, 0, 1]]);
+    assert_eq!(file["features"][2]["distances_saved_with"]["settings"], json!({"bodies": ids, "places_on": ids}));
+    assert_eq!(file["features"][2]["places_on"], json!(["Sheet", "Other"]));
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!((&opened.features[2].kind, opened.load_warnings.len()), (&d.features[2].kind, 0));
+    file["features"][2]["places_on"] = json!(["Other", "Sheet"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(!varies(&opened) && opened.load_warnings.len() == 1, "{:?}", opened.load_warnings);
+    assert!(saved(&opened)["features"][2].get("places_on").is_none());
+}
+
+/// Each place moves with its own sheet alone, one with no sheet named with the first of `bodies`,
+/// whatever the feature moves by; a Thicken with one thickness keeps nothing on a sheet.
+#[test]
+fn each_place_moves_with_the_sheet_it_is_on() {
+    let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let moved = |sheet: &str| match sheet {
+        "Sheet" => Some(shift(7.0)),
+        "Other" => Some(shift(100.0)),
+        _ => None,
+    };
+    for (on, want, sheets) in [
+        (&["Sheet"; 0][..], [7.0, 27.0], &["Sheet"][..]),
+        (&["Sheet", "Other"], [7.0, 120.0], &["Other", "Sheet"]),
+        (&["Still", "Other"], [0.0, 120.0], &["Other", "Still"]),
+    ] {
+        let mut d = varying();
+        let kind = &mut d.features[2].kind;
+        if let FeatureKind::Thicken { places_on, .. } = kind {
+            *places_on = on.iter().copied().map(BodyName::from).collect();
+        }
+        assert!(kind.keeps_picks_on_bodies());
+        assert_eq!(kind.bodies_picked_on(), sheets);
+        kind.transform_geometry_with_bodies(&shift(1000.0), &moved);
+        let FeatureKind::Thicken { varying: Some(places), .. } = kind else { panic!("varies") };
+        assert_eq!(places.points().iter().map(|p| p.x).collect::<Vec<_>>(), want, "{on:?}");
+    }
+    let mut d = varying();
+    super::take(&mut d.features[2].kind, true);
+    assert!(!d.features[2].kind.keeps_picks_on_bodies() && d.features[2].kind.bodies_picked_on().is_empty());
 }
 
 /// A Thicken given on its own, as its file has it (`timeline.add`), loses its varying thickness

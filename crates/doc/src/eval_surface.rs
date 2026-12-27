@@ -269,6 +269,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             body_features,
             thickness,
             varying,
+            places_on,
             distances_saved_with: _,
             symmetric,
             form_half_walls,
@@ -292,6 +293,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            // Each place is kept on its sheet: from there it goes where the sheet is shown from the
+            // feature's component, which is where the slab is made below.
+            let shown = |place: usize, at: Vec3| -> Result<Vec3> {
+                let sheet = crate::sheet_of_place(places_on, bodies, place).or_else(|| resolved_bodies.first());
+                let placed = sheet.map(|sheet| source_shown(doc, st, f, sheet)).transpose()?;
+                Ok(where_shown(placed.as_ref(), at))
+            };
+            let varying = match varying {
+                Some((from, to, next)) => Some((shown(0, from)?, shown(1, to)?, next)),
+                None => None,
+            };
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {

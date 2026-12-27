@@ -76,27 +76,6 @@ pub(crate) fn sizes_schema(generator: &mut SchemaGenerator, description: &str) -
     })
 }
 
-/// `given` with the `at` of each place mapped by `map` (`None`: it stays), into another frame:
-/// `given` is one size that varies, or a list with some. `None` where nothing is changed.
-/// Anything that isn't of the form stays as it is, for the handler to refuse.
-pub(crate) fn map_places(given: &Value, map: &mut dyn FnMut(&Value) -> Option<Value>) -> Option<Value> {
-    if let Value::Array(list) = given {
-        let mapped: Vec<Option<Value>> = list.iter().map(|entry| entry.is_object().then(|| map_places(entry, &mut *map)).flatten()).collect();
-        let changed = mapped.iter().any(Option::is_some);
-        return changed.then(|| Value::Array(mapped.into_iter().zip(list).map(|(new, old)| new.unwrap_or_else(|| old.clone())).collect()));
-    }
-    let mut out = given.clone();
-    let mut changed = false;
-    for entry in out.get_mut("sizes")?.as_array_mut()? {
-        let Some(at) = entry.get("at").and_then(&mut *map) else { continue };
-        if let Some(entry) = entry.as_object_mut() {
-            entry.insert("at".into(), at);
-            changed = true;
-        }
-    }
-    changed.then_some(out)
-}
-
 /// A size that varies as a command takes it, from a feature's own size and its places, each point
 /// given by `at` (its place in the frame the command reads) and each size by `size`.
 pub(crate) fn given_back(own: &Expr, places: &solidcraft_doc::SizePlaces, at: &dyn Fn(Vec3) -> Vec3, size: &dyn Fn(&Expr) -> Value) -> Value {
@@ -150,19 +129,6 @@ mod tests {
             let e = read(&given).unwrap_err();
             assert!(e.contains(says), "{given}: {e}");
         }
-    }
-
-    /// The points of a size that varies are mapped, alone or in a list, and nothing else is.
-    #[test]
-    fn places_are_mapped_and_nothing_else() {
-        let varies = |x: f64| json!({"sizes": [{"at": [x, 0.0, 0.0], "size": 1}, {"at": [x + 20.0, 0.0, 0.0], "size": "w"}]});
-        let mut right = |at: &Value| params::vec3(at).map(|p| json!([p.x + 7.0, p.y, p.z]));
-        assert_eq!(map_places(&varies(0.0), &mut right), Some(varies(7.0)));
-        assert_eq!(map_places(&json!([5, varies(0.0), "w"]), &mut right), Some(json!([5, varies(7.0), "w"])));
-        for stays in [json!(5), json!("w"), json!([5, 10]), json!({"start": 1}), json!({"sizes": 5}), json!({"sizes": [5]})] {
-            assert_eq!(map_places(&stays, &mut right), None, "{stays}");
-        }
-        assert_eq!(map_places(&varies(0.0), &mut |_| None), None);
     }
 
     /// What a feature saved reads back as it was given.

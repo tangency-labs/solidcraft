@@ -12,7 +12,9 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
+use super::features::{
+    add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
+};
 use super::varying_size::{is_stored_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
@@ -1715,6 +1717,8 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let mut bodies = string_list(cmd, p, "bodies")?;
     let mut targets = string_list(cmd, p, "targets")?;
+    // As given, which says in which placement of its part each sheet is meant.
+    let given = bodies.clone();
     // Sheets and targets are renamed together or not at all: all are of one placement. A cut, join
     // or intersect names its targets, or it would find them from the part's first placement.
     if operation == solidcraft_doc::Operation::NewBody || !targets.is_empty() {
@@ -1733,6 +1737,13 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         bodies
     };
     let (thickness, varying) = thicken_thickness(s, p, cmd)?;
+    let (varying, places_on) = match varying {
+        Some(places) => {
+            let (places, on) = keep_places_on_sheets(s, places, &given, &bodies, &body_features);
+            (Some(places), on)
+        }
+        None => (None, Vec::new()),
+    };
     let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1769,6 +1780,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         body_features,
         thickness,
         varying,
+        places_on,
         distances_saved_with: None,
         symmetric,
         form_half_walls,
@@ -1777,7 +1789,77 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         targets: targets.into_iter().map(BodyName).collect(),
         target_features,
     };
-    add_feature(s, p, kind)
+    // It has no point but a varying thickness's places, which are on its sheets already.
+    add_feature_local(s, p, kind)
+}
+
+/// Two sheets this near (mm) to a point are as near.
+const AS_NEAR: f64 = 1e-6;
+
+/// The places of a varying thickness, given where the sheets are shown, each on the sheet it is
+/// nearest to and in that sheet's own frame, so that it stays there when the sheet's part moves
+/// (#34045); and what the feature saves of which sheets those are ([`solidcraft_doc::sheet_of_place`]).
+/// They are all on one sheet where one is as near as any to every place. `given` are the sheets as
+/// the command names them, `bodies` by their own names, and `body_features` make more of them.
+///
+/// An edit that gives the places as the feature has them saved leaves them on the sheets they are on;
+/// where one of those is no sheet of the feature any more, they go from where they are shown on it.
+fn keep_places_on_sheets(
+    s: &Session,
+    mut places: solidcraft_doc::SizePlaces,
+    given: &[String],
+    bodies: &[String],
+    body_features: &[solidcraft_doc::FeatureId],
+) -> (solidcraft_doc::SizePlaces, Vec<BodyName>) {
+    use solidcraft_doc::{apply_point, mat_inverse, move_each_place, named_sheets, sheet_of_place};
+    let state = s.model.state();
+    let shown = s.placed_document().body_frames_with_source(&state);
+    // Where a sheet is shown: in the placement it is named in, else in the active one of the active
+    // component's sheets, else in its part's first.
+    let frame = |sheet: &str| {
+        let named = bodies.iter().position(|own| own == sheet).and_then(|i| given.get(i)).filter(|named| *named != sheet);
+        let of_sheet = || shown.iter().filter(move |(_, own, ..)| own == sheet);
+        let in_active = |component: u64, path: &Vec<u64>| component == s.active_component && s.active_occurrence_path.as_ref() == Some(path);
+        let placed = named
+            .and_then(|named| of_sheet().find(|(world, ..)| world == named))
+            .or_else(|| of_sheet().find(|(_, _, component, path, _)| in_active(*component, path)))
+            .or_else(|| of_sheet().next());
+        placed.map_or_else(|| s.active_component_frame(), |(.., m)| *m)
+    };
+    let own: Vec<BodyName> = bodies.iter().map(BodyName::from).collect();
+    let sheets = super::features::resolved_body_names(s, bodies, body_features);
+    if let Some(FeatureKind::Thicken { bodies: were, varying: Some(saved), places_on, .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        && places.points() == saved.points()
+    {
+        let on: Vec<BodyName> = (0..places.points().len()).filter_map(|place| sheet_of_place(places_on, were, place).cloned()).collect();
+        // (With no sheet there is, as with their feature suppressed, there is none to put them on.)
+        if sheets.is_empty() || on.iter().all(|sheet| sheets.iter().any(|name| sheet == name)) {
+            return (places, named_sheets(on, &own));
+        }
+        move_each_place(&mut places, |place, at| on.get(place).map_or(at, |sheet| apply_point(&frame(sheet), at)));
+    }
+    let into: Vec<(BodyName, solidcraft_doc::Mat)> =
+        sheets.iter().filter_map(|name| Some((BodyName::from(name), mat_inverse(&frame(name))?))).collect();
+    // For each place, whether each sheet is as near to it as any. One sheet alone needs no measuring.
+    let near: Vec<Vec<bool>> = places
+        .points()
+        .iter()
+        .map(|at| {
+            let away = |(name, m): &(BodyName, solidcraft_doc::Mat)| {
+                let nearest = state.body(name).and_then(|sheet| sheet.body.nearest_face(apply_point(m, *at)));
+                nearest.map_or(f64::INFINITY, |(away, _)| away)
+            };
+            let away: Vec<f64> = if into.len() > 1 { into.iter().map(away).collect() } else { vec![0.0; into.len()] };
+            let least = away.iter().copied().fold(f64::INFINITY, f64::min);
+            away.into_iter().map(|away| away <= least + AS_NEAR).collect()
+        })
+        .collect();
+    let one = (0..into.len()).find(|sheet| near.iter().all(|near| near.get(*sheet) == Some(&true)));
+    let home = |place: usize| into.get(one.or_else(|| near.get(place)?.iter().position(|near| *near))?);
+    let on = (0..near.len()).filter_map(|place| home(place).map(|(sheet, _)| sheet.clone())).collect();
+    move_each_place(&mut places, |place, at| home(place).map_or(at, |(_, m)| apply_point(m, at)));
+    (places, named_sheets(on, &own))
 }
 
 /// Surface Thicken's `thickness` (#34045): one length, or one that varies between two places
@@ -15183,6 +15265,225 @@ mod tests {
             run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
             check(&s, want, what);
         }
+    }
+
+    /// The issue's sheet in Part, which is then moved 7 mm along x, or turned a quarter about z as
+    /// well; and, made in the root, its Thicken: 1 at the edge drawn at x = 0 rising to 3 at the
+    /// one drawn at x = 20, each given where Part shows it. With the Thicken's id.
+    fn rising_on_a_moved_part(turned: bool) -> (Session, u64) {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        square_sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        move_part(&mut s, [7.0, 0.0, 0.0], turned);
+        let mut p = rising_1_to_3();
+        p["thickness"] = rising_where_shown(&s, 3);
+        let id = run(&mut s, "surface.thicken", p)["feature"].as_u64().unwrap();
+        (s, id)
+    }
+
+    /// 1 at x = 0 and `next` at x = 20 as the sheet is drawn, each place given where Part shows it.
+    fn rising_where_shown(s: &Session, next: i64) -> Value {
+        let f = part_frame(s);
+        json!({"sizes": [{"at": shown_at(&f, [0.0, 0.0, 0.0]), "size": 1}, {"at": shown_at(&f, [20.0, 0.0, 0.0]), "size": next}]})
+    }
+
+    /// Asserts `slab` is the issue's (t = 1 + x/10 over the 20 × 20 sheet, 800) where `frame` shows
+    /// it: its middle at x = (∫x·t)/(∫t) = (200 + 800/3)/40 = 35/3, y = 10 and
+    /// z = (∫t²/2)/(∫t) = (130/3)/40 = 13/12 as drawn, which a slope the other way or at another
+    /// place hasn't.
+    fn rises_as_drawn(s: &Session, what: &str, slab: &str, frame: &solidcraft_doc::Mat) {
+        let st = s.world_state().unwrap();
+        let body = st.body(slab).unwrap_or_else(|| panic!("{what}: no {slab}: {:?}", s.model.results.iter().find_map(|r| r.error.as_ref())));
+        let m = solidcraft_kernel::measure(&body.body).unwrap();
+        let middle = solidcraft_doc::apply_point(frame, cad_values::Vec3::new(35.0 / 3.0, 10.0, 13.0 / 12.0));
+        assert!((m.volume - 800.0).abs() < 1e-6, "{what}: {}, not 800", m.volume);
+        assert!(m.centroid.dist(middle) < 1e-6, "{what}: its middle is at {}, not {middle}", m.centroid);
+    }
+
+    /// The places a feature's varying thickness is saved at, and the sheets it names for them.
+    fn saved_places(s: &Session, id: u64) -> (Vec<cad_values::Vec3>, Vec<String>) {
+        let FeatureKind::Thicken { varying: Some(places), places_on, .. } = &s.doc.feature(id).unwrap().kind else { panic!("varies") };
+        (places.points(), solidcraft_doc::plain(places_on))
+    }
+
+    /// A varying thickness made in the root on a sheet of a moved part stays on the sheet when the
+    /// part moves again, back to where it is drawn, far on, and turned: its places are saved as the
+    /// sheet has them, 0 and 20 along x. (Kept in the root, 1 and 3 would stay at the root's x = 7
+    /// and 27 under a sheet moved on.) The same in the file opened again; after an edit that changes
+    /// nothing, which leaves every place as it is saved, and one that gives the places where the
+    /// sheet is shown by then; and undone and redone.
+    #[test]
+    fn a_varying_thickness_stays_on_its_sheet_when_the_sheets_part_moves() {
+        for turned in [false, true] {
+            let (mut s, id) = rising_on_a_moved_part(turned);
+            let what = |when: &str| format!("turned {turned}, {when}");
+            let check = |s: &Session, when: &str| rises_as_drawn(s, &what(when), "Wedge", &part_frame(s));
+            check(&s, "made");
+            for (by, turn) in [([-7.0, 0.0, 0.0], false), ([10.0, 7.0, -4.0], false), ([3.0, 0.0, 0.0], true)] {
+                let before = saved_places(&s, id);
+                let drawn = [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)];
+                assert!(before.0.iter().zip(drawn).all(|(at, drawn)| at.dist(drawn) < 1e-9) && before.1.is_empty(), "{before:?}");
+                move_part(&mut s, by, turn);
+                check(&s, "moved");
+                check(&reopened(&s), "opened again");
+                run(&mut s, "edit.undo", json!({}));
+                check(&s, "the move undone");
+                run(&mut s, "edit.redo", json!({}));
+                check(&s, "the move redone");
+                for (thickness, when) in [(json!(1), "edited with nothing changed"), (rising_where_shown(&s, 3), "given where it is shown")] {
+                    let unchanged = thickness.is_number();
+                    let params = json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": "Wedge"});
+                    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.thicken", "params": params}));
+                    check(&s, when);
+                    assert!(!unchanged || saved_places(&s, id) == before, "{}: {:?}", what(when), saved_places(&s, id));
+                }
+            }
+        }
+    }
+
+    /// The places stay on the sheet when the feature goes to another component, when the sheet does,
+    /// and in a pasted copy: of the feature alone, on the same sheet, and of the sheet with it, on its
+    /// own copy, also once the originals are deleted.
+    #[test]
+    fn a_varying_thickness_stays_on_its_sheet_in_another_component_and_pasted() {
+        for turned in [false, true] {
+            let what = |when: &str| format!("turned {turned}, {when}");
+            let (mut s, id) = rising_on_a_moved_part(turned);
+            let part = s.doc.occurrences.first().unwrap().component;
+            let of_part = |f: &&solidcraft_doc::Feature| f.component == part && !matches!(f.kind, FeatureKind::CapturePosition { .. });
+            let sheets: Vec<u64> = s.doc.features.iter().filter(of_part).map(|f| f.id).collect();
+            run(&mut s, "component.move_features", json!({"features": [id], "component": part}));
+            rises_as_drawn(&s, &what("feature moved into the part"), "Wedge", &part_frame(&s));
+            move_part(&mut s, [-25.0, 3.0, 0.0], false);
+            rises_as_drawn(&s, &what("and the part moved"), "Wedge", &part_frame(&s));
+
+            let (mut s, _) = rising_on_a_moved_part(turned);
+            run(&mut s, "component.move_features", json!({"features": sheets, "component": 0}));
+            rises_as_drawn(&s, &what("sheet moved into the root"), "Wedge", &part_frame(&s));
+
+            let copy = |s: &Session, r: &Value| {
+                assert_eq!(r["errors"].as_array().map_or(0, Vec::len), 0, "{r}");
+                let pasted = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+                s.model.state().feature_body_names(pasted).first().unwrap().to_string()
+            };
+            let (mut s, id) = rising_on_a_moved_part(turned);
+            run(&mut s, "timeline.copy", json!({"features": [id]}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let r = run(&mut s, "timeline.paste", json!({}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let pasted = copy(&s, &r);
+            rises_as_drawn(&s, &what("pasted into the part"), &pasted, &part_frame(&s));
+
+            let all: Vec<u64> = sheets.iter().copied().chain([id]).collect();
+            for deleted in [false, true] {
+                let (mut s, _) = rising_on_a_moved_part(turned);
+                run(&mut s, "timeline.copy", json!({"features": all}));
+                if deleted {
+                    run(&mut s, "timeline.delete", json!({"features": all}));
+                }
+                let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+                let pasted = copy(&s, &r);
+                let on = solidcraft_doc::rigid(cad_values::Vec3::new(50.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+                let frame = solidcraft_doc::mat_mul(&on, &part_frame(&s));
+                rises_as_drawn(&s, &what(&format!("pasted with its sheet, the originals deleted: {deleted}")), &pasted, &frame);
+            }
+        }
+    }
+
+    /// Two 20 × 20 sheets side by side, `Sheet` in Part shown at x 0…20 and `Next` in Other shown at
+    /// 20…40 (drawn at 0…20), 1 thick at x = 0 rising to 5 at x = 40: t = 1 + x/10, 800 and
+    /// 20·∫₂₀⁴⁰ (1 + x/10) dx = 1600. Each place goes with the sheet it is on: with Other 20 further
+    /// on, 5 is at x = 60, t = 1 + x/15, and they hold 20·(20 + 200/15) = 2000/3 and
+    /// 20·∫₄₀⁶⁰ (1 + x/15) dx = 20·(20 + 1000/15) = 5200/3; with Part moved by −20 instead the same.
+    /// An edit that takes `Next` away leaves 5 where it was shown, now on `Sheet`: 800. With both
+    /// places on `Sheet` (3 at x = 20, on the edge both have) they stay there when Other moves:
+    /// 1 + x/10, 800 and 20·∫₄₀⁶⁰ = 2400.
+    #[test]
+    fn each_place_of_a_varying_thickness_goes_with_its_own_sheet() {
+        let made = |b: f64, next: f64| {
+            let mut s = Session::default();
+            for (part, name) in [("Part", "Sheet"), ("Other", "Next")] {
+                run(&mut s, "component.create", json!({"name": part, "grounded": false}));
+                sheet(&mut s, "XY", name, [0.0, 0.0], [20.0, 20.0]);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+            }
+            shift(&mut s, "Other:1", 20.0);
+            let p = json!({"bodies": ["Sheet", "Next"], "thickness": along_x(0.0, 1.0, b, next), "body_names": ["First", "Second"]});
+            let id = run(&mut s, "surface.thicken", p)["feature"].as_u64().unwrap();
+            (s, id)
+        };
+        fn shift(s: &mut Session, part: &str, x: f64) {
+            run(s, "occurrence.move", json!({"occurrence": part, "space": "world", "translate": [x, 0, 0]}));
+        }
+        let holds = |s: &Session, want: [f64; 2], what: &str| {
+            for s in [s, &reopened(s)] {
+                let got = ["First", "Second"].map(|slab| volume(s, slab));
+                assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+            }
+        };
+        let (apart, together) = ([2000.0 / 3.0, 5200.0 / 3.0], [800.0, 1600.0]);
+        let (mut s, id) = made(40.0, 5.0);
+        holds(&s, together, "made");
+        let twenty = cad_values::Vec3::new(20.0, 0.0, 0.0);
+        let each = (vec![cad_values::Vec3::ZERO, twenty], vec!["Sheet".to_string(), "Next".to_string()]);
+        assert_eq!(saved_places(&s, id), each);
+        for (part, x, want) in [("Other:1", 20.0, apart), ("Other:1", -20.0, together), ("Part:1", -20.0, apart)] {
+            shift(&mut s, part, x);
+            holds(&s, want, &format!("{part} moved by {x}"));
+        }
+        let redefine = |s: &mut Session, bodies: Value| {
+            let params = json!({"bodies": bodies, "thickness": 1, "body_names": ["First", "Second"]});
+            run(s, "timeline.redefine", json!({"feature": id, "command": "surface.thicken", "params": params}));
+        };
+        redefine(&mut s, json!(["Sheet", "Next"]));
+        holds(&s, apart, "edited with nothing changed");
+        assert_eq!(saved_places(&s, id), each);
+        shift(&mut s, "Part:1", 20.0);
+        redefine(&mut s, json!(["Sheet"]));
+        assert_eq!(saved_places(&s, id), (vec![cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 0.0, 0.0)], Vec::new()));
+        assert!((volume(&s, "First") - 800.0).abs() < 1e-6, "one sheet left: {}", volume(&s, "First"));
+
+        let (mut s, id) = made(20.0, 3.0);
+        assert_eq!(saved_places(&s, id), (vec![cad_values::Vec3::ZERO, twenty], Vec::new()));
+        shift(&mut s, "Other:1", 20.0);
+        holds(&s, [800.0, 2400.0], "both places on the sheet that stays");
+    }
+
+    /// Two ways to say which sheet: a sheet given by the feature that makes it, named in the file
+    /// where `bodies` names none, whose places stay on it when its part moves; and the sheet of a
+    /// copy of the active part, by the name the copy shows it under, with the places given there.
+    #[test]
+    fn a_varying_thickness_is_kept_on_a_sheet_given_by_its_feature_or_by_a_copys_name() {
+        let part = |s: &mut Session| {
+            run(s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(s);
+            run(s, "component.activate", json!({"component": "root"}));
+            move_part(s, [7.0, 0.0, 0.0], false);
+        };
+        let mut s = Session::default();
+        part(&mut s);
+        let patch = s.model.state().body("Sheet").unwrap().feature;
+        let params = json!({"body_features": [patch], "thickness": rising_where_shown(&s, 3), "body_name": "Wedge"});
+        let id = run(&mut s, "surface.thicken", params)["feature"].as_u64().unwrap();
+        assert_eq!(saved_places(&s, id).1, ["Sheet"]);
+        move_part(&mut s, [10.0, 0.0, 0.0], true);
+        for s in [&s, &reopened(&s)] {
+            rises_as_drawn(s, "by its feature", "Wedge", &part_frame(s));
+        }
+
+        let mut s = Session::default();
+        part(&mut s);
+        let component = s.doc.occurrences.first().unwrap().component;
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": copy, "space": "world", "translate": [50, 40, 0]}));
+        let shown = s.doc.world_body_name(&s.model.state(), "Sheet", component, &[copy]);
+        assert_ne!(shown, "Sheet");
+        let frame = s.occurrence_placement(&[copy]).unwrap().world;
+        run(&mut s, "component.activate", json!({"component": "Part", "occurrence": copy, "path": [copy]}));
+        let sizes = [([0.0, 0.0, 0.0], 1), ([20.0, 0.0, 0.0], 3)].map(|(at, size)| json!({"at": shown_at(&frame, at), "size": size}));
+        run(&mut s, "surface.thicken", json!({"bodies": [shown], "thickness": {"sizes": sizes}, "body_name": "Wedge"}));
+        rises_as_drawn(&s, "by the copy's name", "Wedge", &part_frame(&s));
     }
 
     /// A varying thickness is refused by name, with the parameters checked first or not, when it is
