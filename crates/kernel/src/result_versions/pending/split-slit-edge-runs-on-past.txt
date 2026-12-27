@@ -1,0 +1,1 @@
+split: stopping a wall at bodies checks every edge use of a slit edge on a kept face so a fin ending inside the wall is not crossed (#41766)
