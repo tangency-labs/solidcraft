@@ -60,6 +60,7 @@ pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
+mod annotation_sketch;
 mod annotation_zone;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
@@ -847,6 +848,10 @@ impl CommandSpec {
             && self.contract.is_some_and(|c| c.allowed_keys().contains("sketch"))
         {
             return Ok(());
+        }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
         }
         self.allowed(s)
     }

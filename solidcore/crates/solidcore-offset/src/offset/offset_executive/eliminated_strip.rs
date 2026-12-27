@@ -118,11 +118,12 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
-use crate::query::api_queries::{brep_bounding_box, edge_bounding_box};
+use crate::query::api_queries::{brep_bounding_box, edge_bounding_box, face_bounding_box};
 use crate::surface::implicit::{lies_on, off_surface_bound, AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::exact::circle_round_torus;
 use crate::surface::surface::Surface;
 use crate::topology::brep::local_operation::{band_axis, Meridian};
+use crate::topology::brep::p1::{faces, vertices};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
@@ -711,7 +712,8 @@ pub(super) fn rails(
             continue;
         }
         // (solidcraft#37004) one of its corners is reentrant
-        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        if !k.short_walls.left_alone()
+            && super::short_wall::closes(k, b, p, [ua, ub], d, parallel, unmoved)?
         {
             k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
@@ -762,7 +764,8 @@ pub(super) enum BesideOpening {
 /// Not upstream (solidcraft#37821): the plane strip `p`, one of whose rails is a reflex edge
 /// with an open face of a shell (one of `unmoved`, which stays where it is) and the other a
 /// convex edge with a face that is inset, closed by the inset `d`. `None` where `p` is no such
-/// strip or keeps a width, or the cavity stops before the face inset ([`stops_before`]).
+/// strip or keeps a width, or the cavity stops before the face inset ([`stops_before`]) or
+/// short of all that runs backwards ([`in_an_outer_wall`]).
 ///
 /// In the section across `p`, with `L` its width, `n` its normal, `n1` the inset neighbour's
 /// and `n2` the open face's, the width of P' from N1' to N2 (which does not move) is
@@ -846,18 +849,124 @@ pub(super) fn beside_opening(
         if stops_before(b, p, [f1, f2], [n1, n2], rail, d, unmoved)? {
             return Ok(None);
         }
-        return Ok(Some(
-            if meets_open_face(b, p, f2, [n1, n2], rail, d, unmoved)? {
-                BesideOpening::Mated([e1, e2])
-            } else {
-                BesideOpening::Closes {
-                    beside: [f1, f2],
-                    largest: width / rate,
-                }
-            },
-        ));
+        let mated = meets_open_face(b, p, f2, [n1, n2], rail, d, unmoved)?;
+        if !mated && in_an_outer_wall(k, b, p, [ua, ub], [strip, n1, n2], d, unmoved)? {
+            return Ok(None);
+        }
+        return Ok(Some(if mated {
+            BesideOpening::Mated([e1, e2])
+        } else {
+            BesideOpening::Closes {
+                beside: [f1, f2],
+                largest: width / rate,
+            }
+        }));
     }
     Ok(None)
+}
+
+/// The point of three planes, each moved in by its distance; `None` where they have none.
+fn meet(planes: [(Plane, f64); 3]) -> Option<Point3> {
+    let [(a, da), (b, db), (c, dc)] = planes;
+    let bc = b.normal.cross(c.normal);
+    let det = a.normal.dot(bc);
+    let from = a.origin;
+    // the heights of the moved planes over `from`
+    let (hb, hc) = (
+        b.normal.dot(b.origin - from) - db,
+        c.normal.dot(c.origin - from) - dc,
+    );
+    let sum = bc * -da + c.normal.cross(a.normal) * hb + a.normal.cross(b.normal) * hc;
+    (det.abs() > gamma(64)).then(|| from + sum * (1.0 / det))
+}
+
+/// Whether what the strip `p` leaves too much, running backwards, lies wholly in the wall of one
+/// outer side of the body: the cavity ends at that side's inset, short of all of it, so it cuts
+/// into no wall (solidcraft#40813).
+///
+/// That is the wedge between the insets of `n1` and of the strip and the open plane `n2`, which
+/// ends at the insets of the two faces across the strip's ends: six corners, each of three planes.
+/// The side is a plane face that is inset, has the whole body on its inner side and no open face
+/// on its plane, and all six corners lie less than `d` inside it or outside it. A half-space
+/// holds what its corners hold. `false` where any of this cannot be told.
+#[allow(clippy::too_many_arguments)]
+fn in_an_outer_wall(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    rails: [EdgeuseId; 2],
+    [strip, n1, n2]: [Plane; 3],
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(false);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(false);
+    };
+    let mut corners = Vec::new();
+    for u in eu::loopuse_edgeuses(b, *lu)? {
+        if rails.contains(&u) {
+            continue;
+        }
+        let Some((_, g)) = neighbour(b, p, u)? else {
+            return Ok(false);
+        };
+        let Some(end) = plane(b, g)? else {
+            return Ok(false);
+        };
+        let end = (end, if unmoved.contains(&g) { 0.0 } else { d });
+        let (first, back, open) = ((n1, d), (strip, d), (n2, 0.0));
+        for [one, other] in [[first, open], [back, open], [first, back]] {
+            let Some(x) = meet([one, other, end]) else {
+                return Ok(false);
+            };
+            corners.push(x);
+        }
+    }
+    let height = |side: Plane, x: Point3| side.normal.dot(x - side.origin);
+    let mut opened = Vec::new();
+    for &f in unmoved {
+        opened.extend(plane(b, f)?);
+    }
+    let faces = faces(b, None)?;
+    // points that hold the body on one side of a plane where they all are
+    let mut held = None;
+    for &g in &faces {
+        if g == p || unmoved.contains(&g) {
+            continue;
+        }
+        let Some(side) = plane(b, g)? else {
+            continue;
+        };
+        if corners.iter().any(|&x| height(side, x) <= tolerance - d)
+            || opened.iter().any(|&o| {
+                height(side, o.origin).abs() <= tolerance
+                    && side.normal.cross(o.normal).length() <= gamma(64)
+            })
+        {
+            continue;
+        }
+        if held.is_none() {
+            let mut points = Vec::new();
+            for v in vertices(b, None)? {
+                points.push(b.vertex(v)?.point);
+            }
+            for &f in &faces {
+                if plane(b, f)?.is_none() {
+                    points.extend(face_bounding_box(k, b, f, false)?.corners());
+                }
+            }
+            held = Some(points);
+        }
+        let mut points = held.iter().flatten();
+        if points.all(|&x| height(side, x) <= tolerance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where the inset by `inset` of a plane face `n` meets the plane `n2` of an open face, in the
