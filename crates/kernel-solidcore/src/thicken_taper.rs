@@ -37,6 +37,9 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     body.require_brep("thicken")?;
     let ramp = ThicknessRamp::new(from, from_thickness, to, to_thickness)
         .ok_or_else(|| KernelError::Invalid("Thicken: a thickness that varies needs two different points and finite thicknesses".into()))?;
+    // On a flat sheet only the thickness along it counts, however steep the ramp is across it.
+    let flat = flat_sheet_plane(body);
+    let ramp = flat.as_ref().map_or(ramp, |plane| ramp.over_plane(plane.origin, plane.normal()));
     let reach = match ramp.slope() {
         Some((dir, _)) => crate::measure::levels_along_direction(body, ramp.from(), dir)?,
         None => [0.0, 0.0],
@@ -55,11 +58,9 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     if (high - low).abs() <= NO_THICKNESS {
         return crate::thicken(body, largest, symmetric);
     }
-    let plane = flat_sheet_plane(body)?;
+    let plane = flat?;
     let n = plane.normal();
-    // Past the largest thickness by as much again, so that every cut crosses the walls between
-    // the near skin and the far one, clear of both.
-    let slab = crate::surfaces::thicken_walls(body, 2.0 * largest, symmetric, true)?;
+    let slab = crate::surfaces::thicken_walls(body, slab_thickness(largest), symmetric, true)?;
     let mut made = slab;
     let faces = body.face_count();
     let cuts: &[f64] = if symmetric { &[0.5, -0.5] } else { &[1.0] };
@@ -76,6 +77,15 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     }
     // The slab has every face of the sheet (`thicken_walls`); so must what the cuts leave of it.
     crate::surfaces::with_every_face(body, &|at| ramp.at(at), symmetric, made)
+}
+
+/// How thick the slab is that a wall of `largest` at its thickest is cut from: past it by as much
+/// again, so that every cut crosses the walls between the near skin and the far one, clear of both,
+/// but by no more than Thicken takes. At that limit itself the cut meets the far skin along the
+/// wall's thickest side, and a wall past it is refused as one of that thickness is.
+fn slab_thickness(largest: f64) -> f64 {
+    let room = (crate::surfaces::MOST_THICKNESS - largest.abs()).max(0.0).min(largest.abs());
+    largest + room.copysign(largest)
 }
 
 /// The plane of the open sheet `body` when every face lies on one plane (that of face 0, facing
@@ -123,7 +133,7 @@ fn skin_origins(faces: usize, front: bool) -> FaceProv {
 /// slab's is left out where its faces can't be measured), or the two can't be composed, neither
 /// has the part.
 fn cut_back(sheet: &Body, made: &Body, skin: &Plane, keep_positive: bool, origins: &FaceProv) -> Result<Body> {
-    // The skin lies inside the slab, half way to its far side at most. A slab all on one side of
+    // The skin lies inside the slab ([`slab_thickness`]). A slab all on one side of
     // it grew the other way: kept whole it would be a wall of the wrong thickness.
     let [low, high] = crate::measure::levels_along_direction(made, skin.origin, skin.normal())?;
     if !(low < 0.0 && high > 0.0) {

@@ -84,6 +84,21 @@ impl ThicknessRamp {
         }
     }
 
+    /// The ramp that is this one at every point of the plane through `origin` with unit normal
+    /// `normal`, and the same all along that normal: its gradient is the part of this one's in the
+    /// plane, and it is given at the foot of [`ThicknessRamp::from`] on the plane. Its slope lies in
+    /// the plane, so what a flat sheet's thickness runs over is read there, however steep this ramp
+    /// is across it: 1 at the origin to 1e13 at (−1e-12, 0, 10) is 1 − x/10 on XY.
+    #[must_use]
+    pub fn over_plane(&self, origin: Vec3, normal: Vec3) -> ThicknessRamp {
+        let from = self.from - normal * (self.from - origin).dot(normal);
+        ThicknessRamp {
+            from,
+            from_thickness: self.at(from),
+            gradient: self.gradient - normal * self.gradient.dot(normal),
+        }
+    }
+
     /// The skin over a flat sheet: the sheet's plane through `origin` with unit normal `normal`,
     /// each of its points `p` moved to `p + c·t(p)·normal`. Those points are a plane: writing
     /// `g = g_n·normal + g_P` (`g_P` in the sheet's plane), `t(p) = t(origin) + g_P·(p − origin)`
@@ -107,6 +122,27 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    /// 1 at the origin to 1e13 at (−1e-12, 0, 10): the gradient is (−1e-12, 0, 10)·1e13/100 =
+    /// (−0.1, 0, 1e12), so on XY it is 1 − x/10, 1 to −1 over 0 to 20. On the plane z = 2 with the
+    /// line from (0, 0, 2) the same. A ramp in the plane is itself there.
+    #[test]
+    fn a_ramp_over_a_plane_keeps_its_part_along_it() {
+        let up = v(0.0, 0.0, 1.0);
+        for z in [0.0, 2.0] {
+            let steep =
+                ThicknessRamp::new(v(0.0, 0.0, z), 1.0, v(-1e-12, 0.0, z + 10.0), 1e13).unwrap();
+            let on = steep.over_plane(v(5.0, 5.0, z), up);
+            let (dir, rate) = on.slope().unwrap();
+            assert!(
+                (dir + v(1.0, 0.0, 0.0)).len() < 1e-15 && (rate - 0.1).abs() < 1e-12,
+                "{dir} {rate}"
+            );
+            assert!((on.at(v(20.0, 7.0, z)) + 1.0).abs() < 1e-11);
+        }
+        let along = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(20.0, 0.0, 0.0), 3.0).unwrap();
+        assert_eq!(along.over_plane(v(5.0, 5.0, 0.0), up), along);
     }
 
     /// The issue's ramp: 1 at x = 0 rising to 3 at x = 20 grows by 2/20 = 0.1 per unit along +X,

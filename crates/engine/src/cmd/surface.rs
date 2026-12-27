@@ -12153,6 +12153,30 @@ mod tests {
         assert!(reply["error"].is_null() && reply["warning"].as_str().is_some_and(|said| said.contains("are dropped")), "{reply}");
     }
 
+    /// An edit that puts the extension on another sheet, in a part shown 100 away along y (#34041): its
+    /// edges x = 20 and y = 20 are at the same points of its own frame as the first sheet's, by 5 and
+    /// 10, but those are other edges, so both take the box's 5: 25 × 25 = 625. The first is as drawn.
+    #[test]
+    fn extend_edit_takes_no_distance_to_another_sheet_by_its_own_coordinates() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Away", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S2", "body_name": "Other"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Away:1", "space": "world", "translate": [0, 100, 0]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0], [10, 20, 0]], "distance": [5, 10], "name": "Each"}));
+        assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let params = json!({"body": "Other", "edges": [[20, 110, 0], [10, 120, 0]], "distance": "5"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+        assert!((area(&s, "Other") - 625.0).abs() < 1e-9, "{}", area(&s, "Other"));
+        assert!((area(&s, "Sheet") - 400.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+    }
+
     /// The 20 × 20 sheet's x = 20 by 5 and y = 20 by 10, then x = 0 picked instead of y = 20 with the
     /// box left at 5: both are 5 now, 30 × 20 = 600. The name of y = 20's distance is free then, and
     /// x = 0's gets another: what reads y = 20's would read x = 0's (#34041).

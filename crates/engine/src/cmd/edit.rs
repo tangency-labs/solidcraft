@@ -6289,7 +6289,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // that changes the box moves every edge by the new distance.
     let mut extend_box_kept = false;
     let mut extend_picks = None;
-    if let FeatureKind::SurfaceExtend { distance, edge_distances, varying, edges, up_to: None, .. } = &old.kind
+    if let FeatureKind::SurfaceExtend { distance, edge_distances, varying, edges, body, up_to: None, .. } = &old.kind
         && !(edge_distances.is_empty() && varying.is_empty())
         && cid == "surface.extend"
         && let Some(parameters) = params.as_object_mut()
@@ -6297,10 +6297,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(picks) = parameters.get("edges").and_then(Value::as_array)
     {
         // the points as `surface.extend` reads them: `frames` has taken the picks into the sheet's
-        // own frame by now, and there the feature keeps its own
+        // own frame by now, and there the feature keeps its own (on another sheet, where that one's
+        // are shown: the same point of its own frame is another place)
         let given: Vec<cad_values::Vec3> = picks.iter().filter_map(crate::params::vec3).collect();
         let saved: Vec<cad_values::Vec3> = edges.iter().map(|p| p.0).collect();
-        let kept = crate::frames::match_saved_picks(&given, &saved, &[solidcraft_doc::IDENTITY]);
+        let frames = other_sheet_frames(s, &old, body, parameters.get("body").and_then(Value::as_str), &given)
+            .unwrap_or_else(|| vec![solidcraft_doc::IDENTITY]);
+        let kept = crate::frames::match_saved_picks(&given, &saved, &frames);
         extend_box_kept = super::varying_size::is_stored_length(s, parameters.get("distance"), distance);
         // (an edit with no picks is `surface.extend`'s to refuse)
         if extend_box_kept && !given.is_empty() {
@@ -7430,6 +7433,28 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// The placements the picks of `feature`, a Surface Extend on `sheet`, are shown through in the frame of
+/// the picks `given` on `named`, one for each of `sheet`'s placements, where an edit puts it on that
+/// other sheet. `None` where it stays on its own, or neither is moved.
+fn other_sheet_frames(
+    s: &Session,
+    feature: &Feature,
+    sheet: &str,
+    named: Option<&str>,
+    given: &[cad_values::Vec3],
+) -> Option<Vec<solidcraft_doc::Mat>> {
+    let named = named?;
+    let placed = s.placed_document().body_frames_with_source(&s.model.state_before(feature.id));
+    let own = placed.iter().find(|(world, ..)| world == named).or_else(|| placed.iter().find(|(_, own, ..)| own == named))?;
+    if own.1 == sheet {
+        return None;
+    }
+    // (no pick has a frame where nothing is moved)
+    let into = solidcraft_doc::mat_inverse(&given.iter().find_map(|p| crate::frames::picked_frame(*p))?)?;
+    let frames: Vec<_> = placed.iter().filter(|(_, own, ..)| own == sheet).map(|(.., m)| solidcraft_doc::mat_mul(&into, m)).collect();
+    (!frames.is_empty()).then_some(frames)
+}
+
 /// What an edit of a Surface Extend with a distance per edge (`old`, #34041) drops though its
 /// edge stays picked: a distance goes with the pick it was set on, so an edge picked at a new
 /// point instead of its saved one takes the window's distance. A pick taken away, its edge picked
@@ -7446,7 +7471,10 @@ fn dropped_edge_distances(
     kept: &crate::frames::KeptPicks,
 ) -> Option<String> {
     let FeatureKind::SurfaceExtend { distance, edge_distances, varying, edges, body, .. } = &old.kind else { return None };
-    let new: Vec<cad_values::Vec3> = given.iter().zip(&kept.from).filter(|(_, from)| from.is_none()).map(|(p, _)| *p).collect();
+    // in the saved picks' frame, which is another one only where the edit is on another sheet
+    let back = solidcraft_doc::mat_inverse(&kept.frame)?;
+    let new: Vec<cad_values::Vec3> =
+        given.iter().zip(&kept.from).filter(|(_, from)| from.is_none()).map(|(p, _)| solidcraft_doc::apply_point(&back, *p)).collect();
     let still: std::collections::BTreeSet<usize> = kept.from.iter().flatten().copied().collect();
     // a stored bare number is millimetres, whatever the design's units
     let length = |e: &solidcraft_doc::Expr| if solidcraft_doc::expr::is_bare_number(e) { format!("{} mm", e.trim()) } else { e.to_string() };
@@ -7476,7 +7504,7 @@ fn dropped_edge_distances(
         .into_iter()
         .filter(|(_, i)| now.get(*i).is_some_and(|at| new.iter().any(|p| on_one_edge(&sheet.body, *at, *p))))
         .filter_map(|(own, i)| {
-            let at = point(edges.get(i)?.0);
+            let at = point(solidcraft_doc::apply_point(&kept.frame, edges.get(i)?.0));
             Some(format!("the edge picked at {at} is picked at another point now: its own distance, {own}, is dropped for {}", length(distance)))
         })
         .collect();

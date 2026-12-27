@@ -149,6 +149,35 @@ fn a_taper_through_zero_or_without_a_line_is_refused() {
     assert!(matches!(&e, KernelError::Invalid(m) if m.contains("two different points")), "{e}");
 }
 
+/// 1 at the origin to 1e13 at (−1e-12, 0, 10) is 1 − x/10 on XY, though the line between the two
+/// points all but follows the sheet's normal: over x 0…20 it reaches −1, refused; over x 0…5 it is
+/// 1 to 0.5, 20·(5 − 25/20) = 75.
+#[test]
+fn a_taper_steep_across_the_sheet_is_read_along_it() {
+    let [from, to] = [v(0.0, 0.0, 0.0), v(-1e-12, 0.0, 10.0)];
+    let e = thicken_tapered(&square_sheet([0.0, 0.0], [20.0, 20.0], vec![]), from, 1.0, to, 1e13, false).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(m) if m.contains("one side of zero")), "{e}");
+    let wedge = thicken_tapered(&square_sheet([0.0, 0.0], [5.0, 20.0], vec![]), from, 1.0, to, 1e13, false).unwrap();
+    let volume = measure(&wedge).unwrap().volume;
+    assert!(rel(volume, 75.0) < 1e-9, "{volume}");
+}
+
+/// A wall is cut from a slab twice its thickest, and past 500 m from one of the 1000 m Thicken takes.
+/// A sheet 200 m square, 400 m thick on one side to 600 m on the other, holds 2e5·2e5·5e5 = 2e16 mm³;
+/// 400 m to 1200 m is refused as 1200 m is.
+#[test]
+fn a_taper_up_to_the_largest_thickness_is_built() {
+    for (largest, slab) in [(3.0, 6.0), (-3.0, -6.0), (5e5, 1e6), (6e5, 1e6), (-6e5, -1e6), (1e6, 1e6), (1.2e6, 1.2e6)] {
+        assert_eq!(super::slab_thickness(largest), slab, "{largest}");
+    }
+    let sheet = square_sheet([0.0, 0.0], [2e5, 2e5], vec![]);
+    let [from, to] = [v(0.0, 0.0, 0.0), v(2e5, 0.0, 0.0)];
+    let volume = measure(&thicken_tapered(&sheet, from, 4e5, to, 6e5, false).unwrap()).unwrap().volume;
+    assert!(rel(volume, 2e16) < 1e-9, "{volume}");
+    let e = thicken_tapered(&sheet, from, 4e5, to, 1.2e6, false).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(m) if m.contains("at most 1000000 mm")), "{e}");
+}
+
 /// Not supported yet, by name: a curved face (a twisted bilinear patch, z = xy/10) and faces on
 /// two planes (an L of two walls).
 #[test]

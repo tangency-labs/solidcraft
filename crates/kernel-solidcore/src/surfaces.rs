@@ -2204,6 +2204,9 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     thicken_walls(body, thickness, symmetric, false)
 }
 
+/// The largest thickness (mm) SMLib's thicken takes, either way.
+pub(crate) const MOST_THICKNESS: f64 = 1e6;
+
 /// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges is recorded
 /// as made in place of each of them ([`crate::offset_backend::thicken_walls`]).
 pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
@@ -2225,7 +2228,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         }
     }
     // SMLib's limit, which it reports only as "invalid argument".
-    if thickness.is_finite() && thickness.abs() > 1e6 {
+    if thickness.is_finite() && thickness.abs() > MOST_THICKNESS {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
     if body.is_surface() {
