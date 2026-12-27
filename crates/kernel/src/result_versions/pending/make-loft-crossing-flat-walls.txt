@@ -1,1 +1,0 @@
-make: refuse a loft whose flat wall reverses between sections too, and take a wall as straight within the evaluation's error bound

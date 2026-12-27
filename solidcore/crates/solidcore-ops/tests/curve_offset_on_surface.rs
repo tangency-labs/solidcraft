@@ -167,3 +167,61 @@ fn malformed_and_off_sheet_offsets_are_refused() {
         );
     }
 }
+
+/// The L (0,0)-(20,0)-(20,10)-(10,10)-(10,20)-(0,20) on XY, its loop counter-clockwise (the face
+/// to its left about +Z): at its re-entrant corner (10, 10) the loop comes in along -X and leaves
+/// along +Y, turning right about +Z. The
+/// inset of the incoming edge (y = 10) ends below it, at (10, 8): the normal is +Z, from (0, -1)
+/// to (-1, 0), a quarter turn. The convex corner (20, 0), in along +X and out along +Y, and a
+/// corner run straight through are not re-entrant.
+#[test]
+fn a_corner_turns_in_only_where_the_loop_turns_right() {
+    use solidcore_ops::curve::{reentrant_corner_turn, runs_straight_on};
+    let t = reentrant_corner_turn(
+        [10.0, 10.0, 0.0],
+        [10.0, 8.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        1e-4,
+    )
+    .unwrap();
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-12);
+    assert!(near(t.normal, [0.0, 0.0, 1.0]), "{t:?}");
+    assert!(
+        near(t.from, [0.0, -1.0, 0.0]) && near(t.to, [-1.0, 0.0, 0.0]),
+        "{t:?}"
+    );
+    assert!((t.sweep - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    // a quarter turn on from `from` is `to`
+    assert!(near(t.toward, t.to), "{t:?}");
+    assert!(reentrant_corner_turn(
+        [20.0, 0.0, 0.0],
+        [18.0, 2.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        1e-4
+    )
+    .is_none());
+    assert!(reentrant_corner_turn(
+        [5.0, 0.0, 0.0],
+        [5.0, 2.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1e-4
+    )
+    .is_none());
+    assert!(reentrant_corner_turn(
+        [5.0, 0.0, 0.0],
+        [5.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        1e-4
+    )
+    .is_none());
+    assert!(runs_straight_on([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1e-4));
+    assert!(!runs_straight_on(
+        [1.0, 0.0, 0.0],
+        [det::cos(0.01), det::sin(0.01), 0.0],
+        1e-4
+    ));
+}

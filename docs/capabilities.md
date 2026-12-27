@@ -78,7 +78,8 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   optionally extruding them into a stack of slabs, one body each, that stands in for the mesh;
   STEP import (AP203/AP214/AP242 solids, assemblies, units, names, colours) and IGES import
   (manifold solid B-reps, or trimmed and bounded surfaces sewn into solids) as a base feature
-  that later features build on — open a `.step`/`.stp`/`.igs`/`.iges` file, insert one into a
+  that later features build on — open a `.step`/`.stp`/`.igs`/`.iges` file, or
+  a STEP file packed as `.stpZ` or `.step.gz`, insert one into a
   design, or drop it on the window ([docs/step-import.md](step-import.md)); FreeCAD
   `.FCStd`, Rhino `.3dm` and Creo `.prt`/`.asm` solids (a Creo assembly's parts read from the
   files beside it, in the desktop app and the CLI) import the same way through
@@ -89,6 +90,7 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   one drawing, that drawing becomes one mesh. If the file would produce more than 2,048 bodies,
   SolidCraft keeps one mesh per drawing or, if that still exceeds the limit, one mesh for the
   whole file. SolidCraft warns when it drops colours or combines drawings.
+  An export writes each body as a drawing of its own.
 - **Render:** opaque surfaces can use metal fraction, roughness and dielectric IOR in the
   integrated product viewport and CPU preview PNGs. Existing simple colors remain supported.
   Fixed direct lighting is a preview; HDRI, refraction and texture maps are not implemented.
