@@ -32,17 +32,23 @@ pub fn describe(session: &Session) -> Vec<ImporterInfo> {
         .collect()
 }
 
-/// The commands an exporter may read the design with: read-only, in no sensitive group. Checked
+/// Reads an exporter may not use. `drawing.inspect` resolves installed fonts, so it reaches past the
+/// design. `inspect.interference` can work for minutes; no exporter has
+/// asked for it, so it stays closed to them.
+const NOT_FOR_EXPORTERS: [&str; 2] = ["drawing.inspect", "inspect.interference"];
+
+/// The commands an exporter may read the design with: read-only, in no sensitive group, and not one
+/// of [`NOT_FOR_EXPORTERS`]. Checked
 /// when its manifest is read, so a plugin that asks for more is refused before it is installed.
 pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
     for command in &runtime.commands {
         // An unknown command is refused next, with the message every plugin gets.
         let Some(spec) = catalog_command(command) else { continue };
-        let readable = spec.effect == Effect::Read && command_group(command).is_none();
+        let readable = spec.effect == Effect::Read && command_group(command).is_none() && !NOT_FOR_EXPORTERS.contains(&command.as_str());
         if !readable {
             return Err(HostError::InvalidManifest {
                 field: "runtime.commands".into(),
-                reason: format!("an exporter reads the design: `{command}` changes it or reaches past it"),
+                reason: format!("an exporter reads the design: `{command}` changes it, reaches past it, or is not open to exporters"),
             }
             .into());
         }

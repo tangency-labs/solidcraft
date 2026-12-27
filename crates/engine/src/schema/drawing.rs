@@ -387,3 +387,23 @@ pub struct TemplateListResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// Inspection keeps the existing open-drawing object, or reports that none is open.
+pub fn drawing_inspect_schema() -> Schema {
+    json_schema!({
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {"open": {"const": false}},
+                "required": ["open"],
+                "additionalProperties": false
+            },
+            {
+                "description": "The existing full drawing inspection, with its identity, sheets, and drafting settings.",
+                "type": "object",
+                "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                "required": ["id", "name"]
+            }
+        ]
+    })
+}

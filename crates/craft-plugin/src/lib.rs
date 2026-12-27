@@ -438,6 +438,12 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "design@0.1 is not available in this host".into() })
     }
     fn command_catalog(&self) -> Vec<CommandSchema>;
+    /// Why a read entry may not run the read command `name` with these `args`, where the arguments
+    /// decide it (a list the command would record, say). Asked before [`Self::run_command`], and
+    /// only for a read entry.
+    fn read_refusal(&self, _name: &str, _args: &Value) -> Option<String> {
+        None
+    }
     /// Run a command for the guest. [`HostError::CommandFailed`] is the command's own error, with
     /// the design left as it was: the guest gets it back and its run goes on. Any other error (a
     /// refused permission, a limit, a cancel) ends the run.

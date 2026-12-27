@@ -240,6 +240,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SolveResult>)
         .params("re-place the occurrences from the joints; quiet?, dof_free_only? (dof lists only occurrences that can still move; omitted.dof counts the rest) → conflicts, errors, dof"),
     CommandSpec::new("inspect.interference", "Interference", crate::checked!("inspect.interference", super::interference::interference))
+        .read_unless(super::interference::read_refusal)
         .contract(&crate::schema::TypedContract::<crate::schema::interference::InterferenceParams>::new())
         .output(crate::schema::output_schema_for::<crate::schema::interference::InterferenceResult>)
         .at("SOLID", "INSPECT")
