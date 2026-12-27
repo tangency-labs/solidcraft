@@ -150,7 +150,7 @@ pub enum StepStructureParam {
 
 /// Export bodies as a STEP file. By default a design with components exports as an assembly, with
 /// `bodies` only of the components those are in, and a design without as one product. The file is
-/// STEP whatever the path's extension.
+/// STEP whatever the path's extension; `.stpx`, STEP written as XML, is refused.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -178,8 +178,9 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
-    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
-    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// Write the model annotations' datums, geometric tolerances and dimensions, and the sketch
+    /// dimensions that have a tolerance or are exact, as AP242 semantic PMI on the faces and edges
+    /// they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
