@@ -7,8 +7,8 @@
 //! Flat walls (two planes), drafted walls (two planes tilted apart by up to
 //! [`MAX_DRAFT_DEGREES`], their sheet on the bisector) and round walls (two coaxial cylinders)
 //! pair. So do the two rounds of a bend whose axes lie a little apart: no more than the wall's
-//! mid-surface tolerance ([`free_tolerance`]) to be built, a tenth of its thickness to be listed
-//! with the reason it is not. A round wall whose two
+//! mid-surface tolerance ([`free_tolerance`]) to be built, half its thickness to be listed with the
+//! reason it is not. A round wall whose two
 //! faces differ only in how far they run along the axis (a tube's outside standing on a plate,
 //! its bore running on through the plate) is built from the shorter face. Where a flat wall
 //! square to a round wall's axis meets it (a tube on a plate, a ring round a tube, a cup's
@@ -131,9 +131,9 @@ pub fn free_tolerance(asked: f64, thickness: f64) -> f64 {
 }
 
 /// How far off concentric two round faces may be, as a share of the difference of their radii, and
-/// still be read as one wall (a tenth): past the mid-surface tolerance such a wall is listed with
-/// the reason it is not built.
-const OFF_CONCENTRIC_SHARE: f64 = 0.1;
+/// still be read as one wall (half, so that the wall is nowhere under half as thick): past the
+/// mid-surface tolerance such a wall is listed with the reason it is not built.
+const OFF_CONCENTRIC_SHARE: f64 = 0.5;
 
 /// How far a pair can be trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1821,13 +1821,14 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             let facing = facing_cylinders_within(&a.cylinder, &b.cylinder, within).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
             let Some(facing) = facing.filter(|w| w.apart > 0.0) else { continue };
             let thickness = thickness_beside(&q, &pairs, [f, g], &facing);
-            if thickness < opts.min_thickness - tol || thickness > opts.max_thickness + tol {
-                missed(f, g, thickness, None, true);
-                continue;
-            }
-            match round_pair(&look, &rounds, [f, g], a, b, &facing, thickness)? {
+            // A wall past the limits, or none, is only worth a word when another limit builds it.
+            let near = facing.apart <= free_tolerance(opts.mid_tolerance, thickness);
+            let within_limits = thickness >= opts.min_thickness - tol && thickness <= opts.max_thickness + tol;
+            let pair = if within_limits { round_pair(&look, &rounds, [f, g], a, b, &facing, thickness)? } else { None };
+            match pair {
                 Some(p) => pairs.push(p),
-                None => missed(f, g, thickness, None, true),
+                None if near => missed(f, g, thickness, None, true),
+                None => {}
             }
         }
     }
@@ -6365,8 +6366,12 @@ mod tests {
         // A larger tolerance takes it: the axes lie closer than 0.1 mm.
         let a = analyze(&part, &Options { mid_tolerance: 0.1, ..opts(5.0) }).unwrap();
         assert!(a.pairs.len() == 3 && a.pairs.iter().all(|p| p.confidence == Confidence::High), "{:?}", a.pairs);
-        // An axis further away than a tenth of the wall is another wall's: no pair.
-        let a = analyze(&bend_with_outside(5.3), &opts(5.0)).unwrap();
+        // So is one 0.5 larger (0.707 apart, the radii 2.5). At 9 the axes lie 5.657 apart, more than
+        // half the radii's 6: no wall to speak of.
+        let a = analyze(&bend_with_outside(5.5), &opts(5.0)).unwrap();
+        let round = a.pairs.iter().find(|p| p.is_round()).unwrap();
+        assert!(round.notes.iter().any(|n| n.starts_with("varying: the two round faces' axes lie 0.7071 mm apart")), "{round:?}");
+        let a = analyze(&bend_with_outside(9.0), &opts(10.0)).unwrap();
         assert!(!a.pairs.iter().any(Pair::is_round), "{:?}", a.pairs);
     }
 
