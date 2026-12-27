@@ -1282,6 +1282,24 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**An opening the wall covers** (`offset_executive/covered_opening.rs`). An open face O on a
+plane P runs between a concave edge, with a face that stands on it, and a convex edge, with a
+face that falls away from it: a pocket's floor that is only a rim round a recess with shallow
+sides. The inset by `t` moves the wall's edge out of O by `t / sin α` and the recess' edge into
+O by `t / sin β`, with α and β the angles of the two faces to P. Once the second passes the
+first, O's loops cross in its inset, which was refused, or lost a lump of the hollow without a
+refusal. The event is decided in closed form before anything is offset, for segments between
+planes and for whole circles of cones and cylinders square to P (`outlines_pass`). The cavity is
+then the union of two insets without it: the body's with O closed, in which no wall is thinner
+than asked and which so lies in the cavity whatever is open, and that of the body's side of P
+(the cut of `past_opening.rs`), open on P, which adds what the opening does. For a recess that
+falls 4 over 238 beside a rim of 0.5 that is from a wall of 0.0085 on; a wall that covers the
+whole rim leaves the cavity closed, as in a rib the wall fills
+(`a_rim_narrower_than_the_wall_beside_a_shallow_recess_is_shelled`,
+`solidcore-ops/tests/shell_narrow_faces.rs`). The construction declines, and the ordinary offset
+runs, where a face beyond P that does not stand on O comes nearer to P than the wall: the second
+inset does not know it and could leave less than the wall below it.
+
 **A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
 A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
 N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it
