@@ -740,8 +740,20 @@ mod tests {
             let on = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
             run(s, "model.control_net", json!({"body": "C", "face": [100.0 - on, on, 7]}))["count"].clone()
         };
+        // The rebuilt wall has the name 0.74.0 gave it, by which Edit Face finds it, also among the
+        // kept faces; the floor has its own.
+        let names = |s: &mut Session| -> Vec<String> {
+            let faces = run(s, "model.faces", json!({"body": "C"}));
+            let mut names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+            names.sort();
+            names
+        };
+        let named = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+        let wall = format!("F{}:face:0", named(&s, "Match C"));
+        assert_eq!(names(&mut s), [wall.clone()]);
         let was = net(&mut s);
         keep_others(&mut s, "Match C");
+        assert_eq!(names(&mut s), ["F20:face:0".to_string(), wall], "the floor is patch F20's face");
         let now = net(&mut s);
         let edit = s.model.result(s.doc.find_feature("Edit C").unwrap().id).cloned().unwrap();
         let said = edit.error.or(edit.warning).unwrap_or_default();
