@@ -1,0 +1,1 @@
+blend: a round or chamfer on a sewn sheet no longer drops the sheets behind its end; it keeps them or is refused (#41728)

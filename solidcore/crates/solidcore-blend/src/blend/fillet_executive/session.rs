@@ -120,6 +120,7 @@ mod piecewise;
 mod planar_bands;
 mod planned_end;
 pub(crate) mod support_plan;
+mod sheet_ends;
 mod surface;
 mod tangent_rollover;
 mod touching_rails;

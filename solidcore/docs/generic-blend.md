@@ -1149,6 +1149,13 @@ balls. At a dip the corner ball's sphere zone between the two sides' touch circl
 round, G1 to both sides; it is built as an exact rational biquadratic patch. At a peak the two
 sides' envelopes cross and each ends on the crossing curve, a crease.
 
+On a surface body nothing need close the blend in at its end: a sheet joined to the end of the strip
+the blend takes off can lie wholly behind it. The trim collects what comes off from face to face, so
+the strip's end edge there is marked with the common edges (`sheet_end_edges`), and the sheet behind
+stays (#41728). Where that sheet stands on the blend's own side and the blend did not cut it, or where
+the trim reaches a face a rail keeps some other way, the blend is refused. Test: `blend.rs`
+`a_round_on_a_sewn_sheet_keeps_the_sheets_it_does_not_touch`.
+
 ### 3.3 Folds and room: the checks
 
 The checks are Lukács's, stated exactly [29, 30]:

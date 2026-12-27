@@ -127,6 +127,7 @@ use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, RolloverGuesses};
+use crate::blend::fillet_solver::p5::edge_bounds_material;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
@@ -3045,6 +3046,8 @@ impl FilletBrep {
 
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
+        // the faces a surface body keeps across its rails
+        let mut kept_across: Vec<FaceId> = Vec::new();
         let pieces_wanted = !self.any_rail_mated(geom, env)?;
 
         // For both Fillet sides (both rails):
@@ -3299,6 +3302,10 @@ impl FilletBrep {
                             continue;
                         }
 
+                        if !edge_bounds_material(target, brep_edge)? {
+                            kept_across.extend(adj_orig_face);
+                        }
+
                         // get MarkType for MatchedOrigFace->Context
                         let lock = mark_locks
                             .iter()
@@ -3344,6 +3351,12 @@ impl FilletBrep {
                 } // end iter kk, every RailEdge->Edgeuse
             } // end iter jj, every RailEdge on this fillet side
         } // end iter ii, both fillet sides (both rails)
+
+        // Not upstream (#41728): the walk from the first rail may already have gone round the end of
+        // the second, whose own walk then finds its faces marked and collects none to check. On a
+        // solid the body is left open then, and refused as that; a surface body is open anyway,
+        // and lost its faces without a word.
+        bad_trim |= kept_across.iter().any(|f| del_faces.contains(f));
 
         // when no connected OrigFaces 'leaked' outside the fillet boundaries
         if !bad_trim {

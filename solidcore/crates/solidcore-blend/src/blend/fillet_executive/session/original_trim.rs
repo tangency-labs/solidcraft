@@ -1,5 +1,6 @@
 //! Original-face selection using the session's actual topology marks.
 
+use super::sheet_ends::sheet_end_edges;
 use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_executive::p3::{
     FilletExecutive, OriginalSurfaceDeletionAccess, OriginalSurfaceTrimAccess,
@@ -327,6 +328,7 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
         self.mark_foot_trim_edges(k, locks, serial)?;
+        self.mark_sheet_end_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
         let mut kept_by = Vec::new();
         let mut deleted_by = Vec::new();
@@ -1106,6 +1108,52 @@ impl FilletSession<'_> {
                     marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#41728): on a surface body, the edges a blend ends beside that part what it
+    /// takes off from a face behind it ([`sheet_end_edges`]) are marked with the common edges.
+    /// Unmarked, the trim went across them and from there round the rail's end into the sheets the
+    /// blend does not touch.
+    fn mark_sheet_end_edges(&mut self, k: &Kernel, locks: &[MarkLock], serial: u64) -> Result<()> {
+        let mark = locks
+            .first()
+            .ok_or_else(|| invalid("no mark lock for the trim"))?
+            .mark_type();
+        let mut marks = TrimMarks {
+            records: &mut self.objects.notification_records,
+            fillet_serial: serial,
+            target_serial: self.objects.target_serial,
+        };
+        let target: &mut crate::topology::Brep = self.objects.target;
+        let mut picked = Vec::new();
+        for &solver in &self.executive.solvers {
+            let FilletObject::Solver(id) = solver else {
+                return Err(invalid("trim solver is not an actual solver"));
+            };
+            let solver = self
+                .objects
+                .solvers
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| invalid("trim solver is not live"))?;
+            let Some(used) = solver.base().edgeuse(0)? else {
+                continue;
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(target, used)? else {
+                continue;
+            };
+            if edge_bounds_material(target, edge)? {
+                return Ok(());
+            }
+            picked.push(edge);
+        }
+        let stops = sheet_end_edges(k, target, &picked, |edge| {
+            marks.is_marked(k, TrimOriginalBody::Target, Entity::Edge(edge), mark)
+        })?;
+        for edge in stops {
+            marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
         }
         Ok(())
     }
