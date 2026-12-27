@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The part of a drill of radius 2.5 between the top of the bore of radius 5 it goes down into and the plane that
 /// touches the bore there: `5 - sqrt(25 - y²)` high, over the drill's circle.
@@ -7,9 +8,9 @@ fn over_the_bore() -> f64 {
     let half = PI / 2.0;
     (0..n)
         .map(|i| {
-            let (sin, cos) = (f64::from(i).mul_add(PI / f64::from(n), PI / f64::from(2 * n)) - half).sin_cos();
+            let (sin, cos) = (f64::from(i).mul_add(PI / f64::from(n), PI / f64::from(2 * n)) - half).det_sin_cos();
             let y = 2.5 * sin;
-            2.0 * (2.5 * cos).powi(2) * (5.0 - (25.0 - y * y).sqrt()) * PI / f64::from(n)
+            2.0 * (2.5 * cos).det_powi(2) * (5.0 - (25.0 - y * y).sqrt()) * PI / f64::from(n)
         })
         .sum()
 }
