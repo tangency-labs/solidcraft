@@ -3004,7 +3004,9 @@ fn runs_through(cut: &Body, met: &[(usize, Vec<Vec3>)], tol: f64) -> Result<Opti
 /// where there is no body), and where it runs through a face left out
 /// ([`StoppingFaces::dropped`]) or another part of `target`.
 fn stopped_by(cut: &Body, target: &Body, stops: &StoppingFaces, beside: bool) -> Result<Option<usize>> {
-    let tol = on_tolerance(cut, target);
+    let on = on_tolerance(cut, target);
+    // A cut that keeps the surface whole is laid on it anew ([`cut_off`]), a curved one as near as that is.
+    let tol = if beside { on.max(crate::smlib_sweeps::curve_tolerance(cut)) } else { on };
     let points: Vec<Vec3> = stops.stopping(beside).flat_map(|(_, p)| p.iter().copied()).collect();
     if !ends_on(cut, &points, tol)? {
         return Err(stops_off_the_body());
@@ -5706,16 +5708,21 @@ mod tests {
 
     /// A curved wall whose cylinder crosses the plate behind the edge (#41921): radius 11 about
     /// (−8, 1), over y 0.7…1.3. The strip runs from x = 2 to the circle x = −8 + √(121 − (y − 1)²),
-    /// ∫₀² of the difference: √120 + 121 asin(1/11) − 20 = 1.969659.
+    /// ∫₀² of the difference: √120 + 121 asin(1/11) − 20 = 1.969659. A hundred times the size too,
+    /// where the cut lies farther from the wall than ten times the bodies' own tolerance.
     #[test]
     fn a_curved_wall_whose_cylinder_crosses_the_sheet_stops_the_extension() {
-        let half = (0.3f64 / 11.0).det_asin();
-        let arc = vec![Seg2::Arc { center: Vec2::new(-8.0, 1.0), radius: 11.0, start: -half, sweep: 2.0 * half }];
-        let wall = crate::extrude_sheet(&Plane::XY, &[arc], -1.0, 1.0).unwrap();
-        let at = [Vec3::new(2.0, 1.0, 0.0)];
-        let out = extend_surface(&with_a_leg(), &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true)).unwrap();
-        let want = 92.0 + 120f64.sqrt() + 121.0 * (1.0f64 / 11.0).det_asin() - 20.0;
-        assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        for k in [1.0, 100.0] {
+            let half = (0.3f64 / 11.0).det_asin();
+            let arc = vec![Seg2::Arc { center: Vec2::new(-8.0 * k, k), radius: 11.0 * k, start: -half, sweep: 2.0 * half }];
+            let wall = crate::extrude_sheet(&Plane::XY, &[arc], -k, k).unwrap();
+            let sheet = [(-4.0, -20.0), (0.0, -20.0), (0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (-4.0, 2.0)].map(|(x, y)| (x * k, y * k));
+            let at = [Vec3::new(2.0 * k, k, 0.0)];
+            let opts = with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true);
+            let out = extend_surface(&outlined(&sheet), &at, &opts).unwrap_or_else(|e| panic!("x{k}: {e}"));
+            let want = (92.0 + 120f64.sqrt() + 121.0 * (1.0f64 / 11.0).det_asin() - 20.0) * k * k;
+            assert!(rel(area(&out), want) < 1e-6, "x{k}: {} vs {want}", area(&out));
+        }
     }
 
     /// The case of #41921 a hundredth and a hundred times the size: 94 times the size squared,
