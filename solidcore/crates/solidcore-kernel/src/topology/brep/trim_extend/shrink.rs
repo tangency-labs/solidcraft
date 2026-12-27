@@ -1122,7 +1122,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             &moved,
             (m0, mt0),
             |reach| carry(m0, away0, reach),
-            &long,
+            long,
             tol,
         )?;
         let last = side_met(
@@ -1133,7 +1133,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             &moved,
             (m1, mt1),
             |reach| carry(m1, away1, reach),
-            &long,
+            long,
             tol,
         )?;
         // both sides cut on one edge, or the walks crossed: nothing of the face between them
