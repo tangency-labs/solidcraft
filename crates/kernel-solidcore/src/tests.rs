@@ -879,6 +879,78 @@ fn tapered_extrudes() {
     assert!(rel(m.volume, v) < 1e-9, "{} vs {v}", m.volume);
 }
 
+/// #32256: tapers that leave a top about as narrow as the tolerance (0.00001). A 30.00002 square
+/// leaning in by 0.75 per unit of height keeps its top 0.00002 across. On outlines of general
+/// angles whose top is narrower still, matching the walls' edges within twice the tolerance
+/// closes the top to an edge, which matching them within the tolerance itself cannot: those
+/// solids are built the first way. Each passes the check of the body the document keeps, and
+/// has its closed form's volume; the square with "Certify geometry" on too (closing the others'
+/// tops leaves gaps past the tolerance, which only the certified check refuses).
+#[test]
+fn tapered_extrudes_to_a_top_as_narrow_as_the_tolerance() {
+    let square: &[(f64, f64)] = &[(0.0, 0.0), (30.00002, 0.0), (30.00002, 30.00002), (0.0, 30.00002)];
+    let five: &[(f64, f64)] = &[(18.5606, 0.0), (7.59116, 14.18025), (-20.75719, 7.47851), (-21.41966, -11.10091), (7.16943, -17.39444)];
+    let four: &[(f64, f64)] = &[(7.04428, 30.1587), (-25.86076, 10.39724), (-34.68866, -10.29224), (33.57132, -14.03161)];
+    // (outline, height, angle in degrees, volume, (faces, edges, vertices), certified too)
+    let parts = [
+        (square, 20.0, 0.75f64.det_atan().to_degrees(), 6000.012000008, (6, 12, 8), true),
+        (five, 6.56, 64.7693379451078, 2103.334469870, (6, 12, 8), false),
+        (four, 12.657563350286646, 54.67888620961474, 7517.057705910639, (5, 9, 6), false),
+    ];
+    for (points, h, angle, want, counts, certified) in parts {
+        let points: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+        let region = Region2 { outer: Loop2::polygon(&points), holes: vec![] };
+        for corner in [crate::DraftCorner::default(), crate::DraftCorner::Tangent] {
+            for certify in [false, true].into_iter().filter(|&on| certified || !on) {
+                let what = format!("{} sides, {corner:?}, certify {certify}", points.len());
+                let made = solidcore_ops::session::certifying(certify, || {
+                    let b = extrude_tapered(&Plane::XY, &region, h, 1.0, -angle.to_radians(), corner)?;
+                    check_kept(&b).map(|()| b)
+                });
+                let b = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(b.validity().is_empty(), "{what}: {:?}", b.validity());
+                let m = measure(&b).unwrap();
+                assert_eq!((m.faces, m.edges, m.vertices), counts, "{what}");
+                assert!(rel(m.volume, want) < 1e-9, "{what}: {} vs {want}", m.volume);
+            }
+        }
+    }
+}
+
+/// #32256: a square top whose corners all lie within twice the tolerance of each other is one
+/// point to what matches points, the display included. A taper to one is refused, or built closed
+/// to that point; it never gives a solid with a face that has no triangles. Turned out of the
+/// sketch plane and "Certify geometry" on, one 0.000011 across was built with such a face.
+#[test]
+fn a_tapered_extrude_never_leaves_a_top_that_is_a_point() {
+    let turned = Plane { origin: Vec3::ZERO, x: Vec3::new(2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0), y: Vec3::new(-2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0) };
+    for (top, wide) in [(1.1e-5, false), (1.41e-5, false), (1.5e-5, true)] {
+        let a = 30.0 + top;
+        for plane in [Plane::XY, turned] {
+            for certify in [false, true] {
+                let what = format!("top {top:e}, {:?}, certify {certify}", plane.x);
+                let made = solidcore_ops::session::certifying(certify, || {
+                    let b = extrude_tapered(&plane, &rect(a, a), 20.0, 1.0, -0.75f64.det_atan(), crate::DraftCorner::Tangent)?;
+                    check_kept(&b).map(|()| b)
+                });
+                let b = match made {
+                    Ok(b) => b,
+                    Err(e) => {
+                        assert!(!wide, "{what}: {e}");
+                        continue;
+                    }
+                };
+                assert!(b.validity().is_empty(), "{what}: {:?}", b.validity());
+                let back = decode_native_body(&encode_native_body(&b).unwrap()).unwrap();
+                check_kept(&back).unwrap();
+                assert!(back.validity().is_empty(), "{what}, read back: {:?}", back.validity());
+                let want = 20.0 / 3.0 * (a * a + a * top + top * top);
+                assert!(rel(measure(&back).unwrap().volume, want) < 1e-9, "{what}");
+            }
+        }
+    }
+}
+
 /// A slot (two lines and two half-circles, tangent) tapered inward: every edge moves in by
 /// d = z · tan 8°, so A(d) = A₀ − P·d + π·d² (#546). A quarter disc, its arc meeting the lines at
 /// corners, tapered outward: each wall continues as itself, so the section at d is the disc of
@@ -7856,4 +7928,38 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
         }
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
+}
+
+/// #29806: two boxes whose edges cross just past the tolerance (1e-5) are joined, cut and
+/// intersected in every quarter turn of the scene, through the application's boolean; and so are
+/// two whose edges cross within 4e-5 of an end of one of them.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
+    let (h, turned) = (0.5f64.sqrt(), |b: &Body, quarters: usize| {
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        (0..quarters).fold(b.clone(), |b, _| transform_matrix(&b, quarter).unwrap())
+    });
+    let (mid, a_ends, b_ends) = ([5.0, 10.0], [3.1470197683021396e-5, 10.0], [5.0, 2.279923057512323e-5]);
+    for (depth, [on_a, on_b]) in [(1.01e-5, mid), (1.2e-5, mid), (1.4e-5, mid), (1.306e-5, a_ends), (1.192e-5, b_ends)] {
+        let a = box_solid(Vec3::new(-on_a, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -on_b), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        let volumes = [100.0 * (5.0 + on_a), 100.0 * (10.0 + on_b)];
+        for quarters in 0..4 {
+            let (a, b) = (turned(&a, quarters), turned(&b, quarters));
+            for (op, whole) in [(BoolOp::Union, volumes[0] + volumes[1]), (BoolOp::Cut, volumes[0]), (BoolOp::Intersect, 0.0)] {
+                let row = format!("depth {depth:e}, ends {on_a:e} {on_b:e}, {quarters} quarter turns, {op:?}");
+                let made = boolean(&a, &b, op).map_err(|e| format!("{row}: {e}")).unwrap();
+                let v = made.map_or(0.0, |m| {
+                    // (the intersection is a real sliver, 2/3 of the depth cubed: at 1.01e-5 that is
+                    // 7e-16, which `validity` calls a volume of 0)
+                    assert!(op == BoolOp::Intersect || m.validity().is_empty(), "{row}: {:?}", m.validity());
+                    measure(&m).unwrap().volume
+                });
+                assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
+            }
+        }
+    }
 }
