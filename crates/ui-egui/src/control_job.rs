@@ -7283,7 +7283,7 @@ mod tests {
                     {"command": "sketch.create", "params": {"plane": "XY", "name": "STl"}},
                     {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
                     {"command": "sketch.finish", "params": {}},
-                    {"command": "timeline.copy", "params": {"features": ["Base"]}},
+                    {"command": "timeline.copy", "params": {"features": ["Profile"]}},
                 ]}),
             );
             assert_eq!(got["ok"], true, "{got}");
