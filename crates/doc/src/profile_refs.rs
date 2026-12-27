@@ -580,10 +580,9 @@ impl<'a> SplineMove<'a> {
             && let Some(group) = self.group_for(old)
             && (previous.is_none() || (old.outer_curves.iter().all(|id| group.curves.contains(id.as_str())) && group.single_end(old).is_some()))
         {
-            // A different region can change this one's index. Check for an exact return
-            // first, since only another group may still differ from the start.
-            if start.sketch.curves == after.sketch.curves
-                && let Ok((restored, _)) = profile_selection_indices_lenient(after, original)
+            // An unrelated edit can change the curve list or the profile
+            // index. Check the selected region and all its boundaries.
+            if let Ok((restored, _)) = profile_selection_indices_lenient(after, original)
                 && let &[current] = restored.as_slice()
                 && let Some(now) = after.profiles.get(current)
                 && old.outer_curves == now.outer_curves
@@ -592,20 +591,20 @@ impl<'a> SplineMove<'a> {
             {
                 return Some(Ok(original.clone()));
             }
-            if let Some(change) = from_start.get_or_init(|| Self::between(&start.sketch, &after.sketch))
-                && change.group_for(old).is_some_and(|initial| initial.curves == group.curves)
-            {
-                return change.follow_from(start, old, group, after, pick);
-            }
+            let change = from_start
+                .get_or_init(|| Self::between(&start.sketch, &after.sketch))
+                .as_ref()
+                .filter(|change| change.group_for(old).is_some_and(|initial| initial.curves == group.curves));
+            return Self::follow_from(change, start, old, group, after, pick);
         }
         let (indices, _) = previous?;
         let &[index] = indices.as_slice() else { return None };
         let old = before.profiles.get(index)?;
-        self.follow_from(before, old, self.group_for(old)?, after, pick)
+        Self::follow_from(Some(self), before, old, self.group_for(old)?, after, pick)
     }
 
     fn follow_from(
-        &self,
+        change: Option<&Self>,
         before: &SolvedSketch,
         old: &Profile,
         group: &SplineGroup<'_>,
@@ -615,7 +614,8 @@ impl<'a> SplineMove<'a> {
         let sides = spline_sides(&before.sketch, old)?;
         let holes = old.source_holes();
         let member = |id: &str| group.curves.contains(id);
-        let moved_boundary = |id: &String| !member(id) && self.moved.contains(id.as_str());
+        let moved = |id: &str| change.is_some_and(|c| c.moved.contains(id));
+        let moved_boundary = |id: &String| !member(id) && moved(id);
         if sides.keys().any(|id| moved_boundary(id) || is_offset_output(&before.sketch, id)) {
             return None;
         }
@@ -629,6 +629,12 @@ impl<'a> SplineMove<'a> {
         // Moving both splines can move the entire lens off its old position.
         // An end lens still has the same two sides and one fixed vertex.
         let lens = if !anchored && sides.len() == 2 { group.single_end(old) } else { None };
+        // After a change to the curve list, the last move alone cannot
+        // tell us which boundaries moved. The two sides and a fixed end
+        // can prevent a switch even if a hole uses only part of a curve.
+        if change.is_none() && lens.is_none() {
+            return None;
+        }
         let mut matches = after.profiles.iter().enumerate().filter(|(_, face)| {
             if face.source_holes() != holes || !face.outer_curves.iter().any(|id| member(id)) {
                 return false;
@@ -647,9 +653,11 @@ impl<'a> SplineMove<'a> {
             // One spline can take over part of another's boundary. The
             // remaining curves must still bound the face on the same side.
             anchored
-                && sides.iter().all(|(id, side)| {
-                    if member(id) { self.moved.contains(id.as_str()) || now.get(id).is_none_or(|s| s == side) } else { now.get(id) == Some(side) }
-                })
+                && sides.iter().all(
+                    |(id, side)| {
+                        if member(id) { moved(id) || now.get(id).is_none_or(|s| s == side) } else { now.get(id) == Some(side) }
+                    },
+                )
                 && now.keys().all(|id| sides.contains_key(id) || member(id))
                 && face.contains_probe_of(old)
                 && old.contains_probe_of(face)
@@ -658,6 +666,7 @@ impl<'a> SplineMove<'a> {
         // but the outer splines alone can prove a switch to the other end.
         let has_offset_hole = holes.unwrap_or_default().iter().flatten().any(|id| is_offset_output(&before.sketch, id));
         if let Some(holes) = holes
+            && (change.is_some() || holes.is_empty())
             && !has_offset_hole
             && !holes.iter().flatten().any(moved_boundary)
             && let Some((found, _)) = matches.next()

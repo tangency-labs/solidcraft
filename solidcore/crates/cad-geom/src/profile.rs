@@ -40,6 +40,31 @@ pub fn snap_cubic_ends(
     segment
 }
 
+/// Returns the cubic between the cuts if any of the three parameter
+/// intervals is nonzero and shorter than [`Seg2Geom::MIN_SPLIT`].
+/// Returns `None` for ordinary splits, other curves or invalid intervals.
+pub fn close_cubic_part(seg: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
+    let Seg2::Cubic { p0, p1, p2, p3 } = *seg else {
+        return None;
+    };
+    let short = |gap: f64| gap > 0.0 && gap < Seg2::MIN_SPLIT;
+    if !(0.0 <= t0 && t0 < t1 && t1 <= 1.0 && [t0, t1 - t0, 1.0 - t1].into_iter().any(short)) {
+        return None;
+    }
+    let controls = [p0, p1, p2, p3];
+    let part = if t1 == 1.0 {
+        casteljau(&controls, t0).2
+    } else {
+        let left = casteljau(&controls, t1).1;
+        if t0 == 0.0 {
+            left
+        } else {
+            casteljau(&left, t0 / t1).2
+        }
+    };
+    bezier(&part)
+}
+
 /// Merge ordered interior crossings with samples at equal parameter intervals.
 /// A sample close to a crossing gives way to it, never the other way round.
 /// The first and last samples are the original endpoints.
@@ -2940,6 +2965,36 @@ mod tests {
         let [a, b] = [1.9999, 2.0001].map(|x| Vec2::new(x, 0.));
         let out = insert_crossings(points.to_vec(), vec![(a.x / 4., a), (b.x / 4., b)], 0.001);
         assert_eq!(out, [points[0], points[1], a, b, points[3], points[4]]);
+    }
+
+    #[test]
+    fn close_cubic_cuts_keep_their_parameters_at_the_ends_and_in_the_middle() {
+        let s = Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(100_000., 100_000.),
+            p2: Vec2::new(200_000., 0.),
+            p3: Vec2::new(300_000., 0.),
+        };
+        let dt = 5e-10;
+        for (lo, hi) in [
+            (0., dt),
+            (dt, 1.),
+            (dt, 2. * dt),
+            (0.5, 0.5 + dt),
+            (0.5, 0.5 + dt / 2.),
+            (1. - dt, 1.),
+        ] {
+            let part = close_cubic_part(&s, lo, hi).unwrap();
+            // The control points give x = 300000 t and y = 300000 t (1 - t)².
+            for u in [0., 0.5, 1.] {
+                let t = lo + u * (hi - lo);
+                let x = 300_000. * t;
+                let p = Vec2::new(x, x * (1. - t) * (1. - t));
+                assert!(part.point_at(u).dist(p) < 1e-9);
+            }
+        }
+        assert!(close_cubic_part(&s, 0., 0.5).is_none());
+        assert!(close_cubic_part(&s, dt, dt).is_none());
     }
 
     #[test]

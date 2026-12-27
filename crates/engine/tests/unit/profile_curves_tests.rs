@@ -275,6 +275,20 @@ fn check_cut_and_reopen(s: &Session, initial: f64, area: f64) {
     }
 }
 
+#[test]
+fn a_divider_just_past_a_spline_keeps_the_cut_on_the_picked_side() {
+    // At x = 1.5 the lower curve is at y = 0.375. Integrate the gap
+    // x (3 - x)² / 9 on each side of the divider.
+    for (pick, area) in [([1., 0.6], 0.515625), ([2., 0.3], 0.234375)] {
+        let splines = [1., 2.].map(|h| [[0., 0.], [1., h], [2., 0.], [3., 0.]]);
+        let mut s = plate_with_splines(50., &splines);
+        run(&mut s, "sketch.line", json!({"points": [[1.5, 0.3749995], [1.5, 1.]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", cut_at(pick));
+        check_cut_and_reopen(&s, 100_000., area);
+    }
+}
+
 fn crossing_lens(scale: f64) -> Session {
     let controls = [
         [[0., 0.], [6.585505923561689, 2.2687112502969864], [11.55087616705159, -0.39905629729408343], [20., 0.]],
@@ -989,6 +1003,87 @@ fn merging_then_splitting_the_lens_in_one_edit_cannot_switch_ends() {
     check_saved_cut_stops_on_plate(&mut s);
     run(&mut s, "edit.undo", json!({}));
     check_plate_side(&s, [9., 4.2], [3., 4.2]);
+}
+
+#[test]
+fn an_independent_line_cannot_move_a_cut_to_the_other_end_of_a_lens() {
+    for (existing, construction) in [(false, false), (false, true), (true, true)] {
+        let merged = || {
+            let mut s = plate_with_splines(300., &[]);
+            if existing {
+                run(&mut s, "sketch.line", json!({"points":[[20,20],[30,20]],"ids":["guide"]}));
+            }
+            let mut s = cut_right_lens(s);
+            run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+            run(&mut s, "sketch.move_points", json!({"moves":[{"near":[4,9],"to":[4,6]}]}));
+            if existing {
+                run(&mut s, "sketch.construction", json!({"curves":["guide"],"value":true}));
+            } else {
+                run(&mut s, "sketch.line", json!({"points":[[20,20],[30,20]],"construction":construction}));
+            }
+            s
+        };
+        let mut s = merged();
+        run(&mut s, "sketch.move_points", json!({"moves":[{"near":[8,6],"to":[8,9]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        check_saved_cut_stops_on_plate(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        check_plate_side(&s, [9., 4.2], [3., 4.2]);
+
+        // The original right lens and its wider version are both valid.
+        for (height, area, kept) in [(6, 32. / 9., [3., 4.2]), (4, 1152. / 125., [1.2, 2.2])] {
+            let mut s = merged();
+            let mut moves = vec![json!({"near":[4,6],"to":[4,9]})];
+            if height != 6 {
+                moves.push(json!({"near":[8,6],"to":[8,height]}));
+            }
+            run(&mut s, "sketch.move_points", json!({"moves":moves}));
+            run(&mut s, "sketch.finish", json!({}));
+            let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+            for plate in [&s, &reopened] {
+                check_spline_plate(plate, 2., area, &[[9., 4.2]]);
+                check_plate_side(plate, [9., 4.2], kept);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lens_with_a_hole_can_return_after_a_guide_is_added() {
+    let mut s = plate_with_splines(300., &[]);
+    run(&mut s, "sketch.circle.center", json!({"center":[9,4],"radius":0.02}));
+    let mut s = cut_right_lens(s);
+    let saved = extrude_kind(&s);
+    run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+    run(&mut s, "sketch.move_points", json!({"moves":[{"near":[4,9],"to":[4,6]}]}));
+    run(&mut s, "sketch.line", json!({"points":[[20,20],[30,20]],"construction":true}));
+    run(&mut s, "sketch.move_points", json!({"moves":[{"near":[4,6],"to":[4,9]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for plate in [&s, &reopened] {
+        assert_eq!(extrude_kind(plate), saved);
+        check_spline_plate(plate, 2., 32. / 9. - std::f64::consts::PI * 0.02 * 0.02, &[[9., 4.2]]);
+        check_plate_side(plate, [9., 4.2], [9., 4.]);
+    }
+}
+
+#[test]
+fn a_new_guide_cannot_hide_a_switch_after_the_picked_lens_disappears() {
+    let mut disc = plate_with_splines(300., &[]);
+    run(&mut disc, "sketch.circle.center", json!({"center":[9,4],"radius":0.02}));
+    let mut partial = plate_with_splines(300., &[]);
+    run(&mut partial, "sketch.line", json!({"points":[[8.94,4],[9.09,4]]}));
+    run(&mut partial, "sketch.line", json!({"points":[[9.02,4],[9.02,4.12],[8.94,4.12],[8.94,4]]}));
+    for mut s in [plate_with_right_lens_cut(), cut_right_lens(disc), cut_right_lens(partial)] {
+        run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+        run(&mut s, "sketch.move_points", json!({"moves":[{"near":[8,8],"to":[8,5]},{"near":[8,6],"to":[8,9]}]}));
+        run(&mut s, "sketch.line", json!({"points":[[20,20],[30,20]],"construction":true}));
+        let saved = s.doc.to_json();
+        let mirror = json!({"moves":[{"near":[8,5],"to":[8,8]},{"near":[4,9],"to":[4,6]}]});
+        let err = s.execute("sketch.move_points", &mirror).unwrap_err();
+        assert!(err.to_string().contains("reselect"), "{err}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
 }
 
 #[test]

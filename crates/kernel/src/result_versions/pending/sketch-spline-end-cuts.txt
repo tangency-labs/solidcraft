@@ -1,0 +1,1 @@
+sketch: keep the regions between distinct splines when a crossing is close to an endpoint (#31524)

@@ -198,8 +198,8 @@ an origin or construction plane while **Profiles** is still empty) opens a sketc
 dialog waits: pick its plane or planar face and draw. **Finish Sketch** (or Extrude's own button
 or shortcut) comes back to the dialog with the dialog's other settings as they were.
 Extrude automatically selects a single profile only if SolidCraft can resolve its boundary
-and all the drawn spline boundaries. If the sketch has more than one profile, select the
-profiles to extrude.
+and all the drawn spline boundaries. If the **Profiles** field is empty, select one or
+more profiles to extrude.
 **Cancel Sketch** comes back without it. **OK** makes the
 sketch and the extrude one undo step; **Cancel** leaves the design and the undo history as they
 were. The sketch is an ordinary timeline entry of its own, and `solid.extrude` is unchanged for

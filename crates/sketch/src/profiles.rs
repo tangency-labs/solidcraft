@@ -13,7 +13,8 @@
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use cad_geom::profile::{
-    CubicCrossings, circle_crossings_on_cubic, clockwise_turn, cubic_crossing_candidate, cubic_crossings, cubic_on_chord, cubic_on_line,
+    CubicCrossings, circle_crossings_on_cubic, clockwise_turn, close_cubic_part, cubic_crossing_candidate, cubic_crossings, cubic_on_chord,
+    cubic_on_line,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -852,10 +853,17 @@ fn restore_exact(
                 let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
                 let (t0, t1) = (seg.closest_param(a), seg.closest_param(b));
                 // Ends that are the segment's own ends need no search.
-                let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
+                let snap = |t: f64, p: Vec2, at: f64| {
+                    if (t - at).abs() >= 1e-6 {
+                        return false;
+                    }
+                    // Both regions must reach a proven crossing, even near an end.
+                    let tol = if cubic_nodes.contains(p) { ON_CARRIER_TOL } else { MERGE_TOL };
+                    seg.point_at(at).dist(p) < tol
+                };
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
+                if has_span(&seg, t0, t1) { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
             }
             None => Run::Plain(plain),
         });
@@ -1011,10 +1019,10 @@ impl Run {
     }
     /// Whether a crossing at parameter `t` can be the run's end: after its start.
     fn may_end_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { t0, .. } if t - t0 <= 1e-9)
+        !matches!(self, Run::Exact { seg, t0, .. } if !has_span(seg, *t0, t))
     }
     fn may_start_at(&self, t: f64) -> bool {
-        !matches!(self, Run::Exact { t1, .. } if t1 - t <= 1e-9)
+        !matches!(self, Run::Exact { seg, t1, .. } if !has_span(seg, t, *t1))
     }
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {
@@ -1101,7 +1109,7 @@ impl Run {
                 let tail = plain.last().filter(|_| chords.1).map(|s| if together { set_start(*s, seg.point_at(t1)) } else { *s });
                 // Use the same graph vertex on both sides of a crossing.
                 let node = |p: &Vec2| cubic_nodes.contains(*p);
-                let part = (!together || t1 - t0 > 1e-9)
+                let part = (!together || has_span(&seg, t0, t1))
                     .then(|| {
                         cad_geom::profile::snap_cubic_ends(
                             exact_part(seg, t0, t1),
@@ -1117,8 +1125,16 @@ impl Run {
     }
 }
 
+/// On a long cubic even a fraction of the normal split interval can separate two cuts.
+fn has_span(seg: &Seg2, t0: f64, t1: f64) -> bool {
+    t1 - t0 > Seg2::MIN_SPLIT || (t1 > t0 && matches!(seg, Seg2::Cubic { .. }) && seg.point_at(t0).dist(seg.point_at(t1)) > ON_CARRIER_TOL)
+}
+
 /// The part of `seg` between parameters `t0` and `t1`.
 fn exact_part(seg: Seg2, t0: f64, t1: f64) -> Seg2 {
+    if let Some(part) = close_cubic_part(&seg, t0, t1) {
+        return part;
+    }
     if t0 <= 1e-12 && t1 >= 1.0 - 1e-12 {
         return seg;
     }
@@ -2591,11 +2607,12 @@ fn side_of(shape: &Shape, q: Vec2) -> f64 {
 /// one point of it.
 fn exact_between(seg: &Seg2, from: Vec2, to: Vec2, tol: f64) -> Option<Seg2> {
     let (t0, t1) = (seg.closest_param(from), seg.closest_param(to));
-    if seg.point_at(t0).dist(from) > tol || seg.point_at(t1).dist(to) > tol || (t1 - t0).abs() < 1e-12 {
+    if seg.point_at(t0).dist(from) > tol || seg.point_at(t1).dist(to) > tol {
         return None;
     }
     // `part` carries `hi` into the tail, whose parameter a conic's split re-normalises.
-    let part = seg.part(t0.min(t1), t0.max(t1));
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    let part = close_cubic_part(seg, lo, hi).or_else(|| (hi - lo >= 1e-12).then(|| seg.part(lo, hi)))?;
     Some(if t0 <= t1 { part } else { part.reversed() })
 }
 
@@ -3367,9 +3384,11 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
     let mut double_points = Vec::new();
     let mut looped_boundaries = HashSet::new();
     let mut crossings: Vec<_> = pairs.values().flat_map(|pair| pair.points.iter().copied()).collect();
-    // A curve through a shared end must not change the tangent order there.
+    // A hit at the end of a divider still splits the spline. Only the
+    // splines' own shared ends need their original tangent order.
     if !boundary_cuts.is_empty() {
-        let endpoints = CurveEndIndex::new(&curve_ends, MERGE_TOL);
+        let shared: Vec<_> = paired_curves.iter().filter_map(|i| cubics.get(i)).flat_map(|s| [s.start(), s.end()]).collect();
+        let endpoints = CurveEndIndex::new(&shared, ON_CARRIER_TOL);
         crossings.extend(boundary_cuts.values().flatten().copied().filter(|&p| !endpoints.contains(p)));
     }
     crossings.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -3378,9 +3397,23 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
     let cubic_nodes = CurveEndIndex::new(&crossings, ON_CARRIER_TOL);
     let has_crossings = |ci: usize| paired_curves.contains(&ci) || boundary_cuts.get(&ci).is_some_and(|cuts| !cuts.is_empty());
     let unmatched_cubic = |ci: &usize| cubics.contains_key(ci) && !paired_curves.contains(ci);
-    let keep_piece = |a: Vec2, b: Vec2, length: f64| {
-        length.is_finite() && !cad_geom::profile::same_cut(length, MERGE_TOL, ON_CARRIER_TOL, || cubic_nodes.contains(a) && cubic_nodes.contains(b))
-    };
+    // Two short chords can connect a shared end to the first real
+    // crossing. Preserve that interval without treating the end as a crossing.
+    let mut tips = std::collections::BTreeSet::new();
+    for (&(i, _), pair) in &pairs {
+        let Some(seg) = cubics.get(&i) else { continue };
+        for &p in &pair.points {
+            for end in [seg.start(), seg.end()] {
+                if p.dist(end) <= ENDPOINT_JOIN_TOL {
+                    tips.insert(spline_end_key([end, p]));
+                }
+            }
+        }
+    }
+    let distinct_cuts =
+        |a: Vec2, b: Vec2| (cubic_nodes.contains(a) && cubic_nodes.contains(b)) || (!tips.is_empty() && tips.contains(&spline_end_key([a, b])));
+    let keep_piece =
+        |a: Vec2, b: Vec2, length: f64| length.is_finite() && !cad_geom::profile::same_cut(length, MERGE_TOL, ON_CARRIER_TOL, || distinct_cuts(a, b));
     curve_ends.extend(&crossings);
     let paired_boundary = |i: usize, j: usize| i != j && paired_curves.contains(&i) && boundary_cuts.contains_key(&j);
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -3571,7 +3604,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
             && let Some(points) = boundary_cuts.get(ci)
             && let Some(cu) = cuts.get_mut(i)
         {
-            cu.extend(points.iter().filter_map(|&p| sh.param_on(p, tol).map(|t| (t, Cut::Spline))));
+            cu.extend(points.iter().filter_map(|&p| sh.param_on(p, ON_CARRIER_TOL).map(|t| (t, Cut::Spline))));
         }
         let cand: Vec<usize> = match grid.cells(b) {
             Some(cs) => cs.iter().flat_map(|c| end_cells.get(c).map(Vec::as_slice).unwrap_or(&[])).copied().collect(),
@@ -3798,7 +3831,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
                 if let Some(v) = grid.get(&(cx + dx, cy + dy))
                     && let Some(i) = v.iter().copied().find(|i| {
                         nodes.get(*i).is_some_and(|q| {
-                            cad_geom::profile::same_cut(q.dist(p), tol, ON_CARRIER_TOL, || cubic_nodes.contains(p) && cubic_nodes.contains(*q))
+                            cad_geom::profile::same_cut(q.dist(p), tol, ON_CARRIER_TOL, || distinct_cuts(p, *q))
                                 && (*q == p || sources.get(*i).is_none_or(|&other| !paired(ci, other)))
                         })
                     })
@@ -3995,11 +4028,7 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
             _ => f64::INFINITY,
         };
         // Two distinct crossings on a cubic can bound a short arc.
-        if length > ENDPOINT_JOIN_TOL
-            || e.u == e.v
-            || between[&(e.u.min(e.v), e.u.max(e.v))] < 2
-            || (cubic_nodes.contains(e.seg.start()) && cubic_nodes.contains(e.seg.end()))
-        {
+        if length > ENDPOINT_JOIN_TOL || e.u == e.v || between[&(e.u.min(e.v), e.u.max(e.v))] < 2 || distinct_cuts(e.seg.start(), e.seg.end()) {
             return true;
         }
         union(&mut short, e.u, e.v);
@@ -4755,7 +4784,8 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Ve
         }
         let s = seg.closest_param(e);
         let q = seg.point_at(s);
-        if (1e-9..1.0 - 1e-9).contains(&s) && q.dist(e) <= hit_tol && q.dist(seg.start()) > hit_tol && q.dist(seg.end()) > hit_tol {
+        let interior = if keep_spans && matches!(seg, Seg2::Cubic { .. }) { s > 0.0 && s < 1.0 } else { (1e-9..1.0 - 1e-9).contains(&s) };
+        if interior && q.dist(e) <= hit_tol && q.dist(seg.start()) > hit_tol && q.dist(seg.end()) > hit_tol {
             on.push((s, e));
         }
     }
@@ -6604,6 +6634,103 @@ mod tests {
         assert_eq!(profiles.len(), 2);
         for area in [0.5 * 0.75 * 0.75 * PI, 0.75] {
             assert!(profiles.iter().any(|p| (p.area - area).abs() < 1e-12));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn both_lenses_end_at_the_crossing_even_within_the_endpoint_tolerance() {
+        for reverse in [false, true] {
+            let mut sk = Sketch::new();
+            for (a, b) in [(0.02, 0.02), (0.0200003, -0.38)] {
+                let mut controls = [(0., 0.), (0.32, a), (0.64, b), (0.96, 0.)];
+                if reverse {
+                    controls.reverse();
+                }
+                cubic(&mut sk, controls);
+            }
+            // x = 0.96 t. The height difference is 3t(1-t)(0.0000003 - 0.4000003 t).
+            let t = 0.0000003 / 0.4000003;
+            let hit = Vec2::new(0.96 * t, 0.06 * t * (1. - t));
+            let profiles = find_profiles(&sk);
+            assert_eq!(profiles.len(), 2);
+            for p in &profiles {
+                assert!(p.region.outer.segs.iter().any(|s| s.start().dist(hit) < 1e-11), "{:?}", p.region.outer.segs);
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_lens_from_a_shared_end_to_a_nearby_crossing_keeps_both_sides() {
+        for reverse in [false, true] {
+            let mut sk = Sketch::new();
+            for (x, y) in [(0.00013, 0.00026), (0.000104, 0.000364)] {
+                let mut controls = [(0., 0.), (x, 0.00013), (y, 0.), (0.00039, 0.)];
+                if reverse {
+                    controls.reverse();
+                }
+                cubic(&mut sk, controls);
+            }
+            let found = find_profiles_checked(&sk);
+            assert!(!found.incomplete && found.unresolved_curves.is_empty());
+            assert_eq!(found.profiles.len(), 3);
+            // With d = 0.00039, y = d t (1-t)² and x2 - x1 = d t (1-t)(t - 0.2).
+            // Integrate (x1 - x2) dy up to the first crossing. Pick halfway across at t = 0.1.
+            let i = profile_at_point(&found.profiles, Vec2::new(0.000037245, 0.00003159)).unwrap();
+            assert!((found.profiles[i].area - 1.174_617_6e-10).abs() < 1e-18);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_divider_near_the_end_of_a_long_spline_keeps_both_cubic_boundaries() {
+        let d = 100_000.;
+        let x = 3. * d * 5e-10;
+        for reverse in [false, true] {
+            for cuts in [1, 2] {
+                let mut sk = Sketch::new();
+                for h in [d, -d] {
+                    let mut controls = [(0., 0.), (d, h), (2. * d, 0.), (3. * d, 0.)];
+                    if reverse {
+                        controls.reverse();
+                    }
+                    cubic(&mut sk, controls);
+                }
+                for &at in &[x, 2. * x][..cuts] {
+                    sk.add_line(Vec2::new(at, -1.), Vec2::new(at, 1.), None, None, None).unwrap();
+                }
+                let found = find_profiles_checked(&sk);
+                assert!(!found.incomplete && found.unresolved_curves.is_empty());
+                assert_eq!(found.profiles.len(), cuts + 1, "reverse={reverse}, cuts={cuts}");
+                for p in &found.profiles {
+                    let boundary = &p.region.outer;
+                    assert_eq!(boundary.segs.iter().filter(|s| matches!(s, Seg2::Cubic { .. })).count(), 2);
+                    assert!(boundary.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9), "{boundary:?}");
+                }
+                // Integrate the gap 2 x (1 - x / (3 d))² up to the first divider.
+                let tip = x * x * (1. - 4. * x / (9. * d) + x * x / (18. * d * d));
+                assert!(found.profiles.iter().any(|p| (p.area - tip).abs() < 1e-6 * tip));
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn both_cuts_of_a_thin_lens_survive_at_the_end_of_a_divider() {
+        for y in [0.000937, 0.0009375] {
+            let mut sk = Sketch::new();
+            for h in [0.0025, 0.002502] {
+                cubic(&mut sk, [(0., 0.), (1., h), (2., 0.), (3., 0.)]);
+            }
+            sk.add_line(Vec2::new(1.5, y), Vec2::new(1.5, 1.), None, None, None).unwrap();
+            let found = find_profiles_checked(&sk);
+            assert!(!found.incomplete && found.unresolved_curves.is_empty());
+            assert_eq!(found.profiles.len(), 2);
+            // Integrate the gap 0.000002 x (3 - x)² / 9 on either side of x = 1.5.
+            for area in [1.03125e-6, 4.6875e-7] {
+                assert!(found.profiles.iter().any(|p| (p.area - area).abs() < 1e-14));
+            }
         }
     }
 
