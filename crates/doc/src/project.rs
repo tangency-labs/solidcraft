@@ -5281,6 +5281,9 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
                     )?
                 } else {
                     let projected = solidcraft_kernel::projection::project_points(from, to, &source);
+                    if projected.len() != source.len() {
+                        return Err(DocError::Invalid("exact projected spline points are unavailable without a kernel".into()));
+                    }
                     if projected.iter().any(|p| {
                         !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
                     }) {
