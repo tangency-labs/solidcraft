@@ -1,0 +1,1 @@
+blend: a round at the foot of a boss exactly as wide as the flat between two rounded or chamfered edges is refused again, as in 0.74.0, instead of being built 4 to 13 % off (#42380)
