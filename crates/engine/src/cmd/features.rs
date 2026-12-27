@@ -1678,6 +1678,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
     let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        // A patch whose loop is sent as it was saved keeps that loop (#41739).
+        Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
+            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+        }
         Some(old) => super::edit::sheet_pick_names(old, &kind, names),
         None => names,
     };
