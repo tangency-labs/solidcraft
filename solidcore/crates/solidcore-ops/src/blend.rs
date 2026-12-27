@@ -8065,6 +8065,7 @@ fn rims_before_feet(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(Blended {
+        narrow_kept_face: None,
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
