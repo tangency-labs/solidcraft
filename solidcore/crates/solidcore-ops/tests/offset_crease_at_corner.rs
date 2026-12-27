@@ -216,59 +216,102 @@ fn a_crease_stays_where_a_steep_face_would_pass_the_corner_s_other_end() {
     assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
 }
 
-/// The first wall drafted 3 degrees each way about z = 0 at an inside corner where both end faces
-/// change slope.
+/// The volume of [`part`] with its first wall drafted by `angle` about z = 0.
 ///
 /// With `t` the angle's tangent the wall is y = t z, so at (x, z) the front is the lower of `t z`
-/// and the other wall's `w = -(x - 20) / 2`; they cross at `z = w / t`. Over the height at x the
+/// and the other wall's `w = slope (x - 20)`; they cross at `z = w / t`. Over the height at x the
 /// front adds up in closed form, a square in x between the crease and where that crossing passes
 /// an end face, so Simpson's rule on each piece is exact.
+fn by_hand_drafted(slope: f64, lower: [f64; 2], upper: [f64; 2], angle: f64) -> f64 {
+    let t = angle.tan();
+    let section = |x: f64| {
+        let (low, high) = (height(0.0, lower, x), height(40.0, upper, x));
+        let w = slope * (x - S);
+        let c = (w / t).clamp(low, high);
+        let front = if t > 0.0 {
+            t * (c * c - low * low) / 2.0 + w * (high - c)
+        } else {
+            w * (c - low) + t * (high * high - c * c) / 2.0
+        };
+        BACK * (high - low) - front
+    };
+    let mut ends = vec![0.0, S, END];
+    for (base, slopes) in [(0.0, lower), (40.0, upper)] {
+        for (k, half) in slopes.into_iter().zip([0.0..S, S..END]) {
+            // slope (x - 20) = t (base + k (x - 20))
+            let x = S + t * base / (slope - t * k);
+            if half.contains(&x) {
+                ends.push(x);
+            }
+        }
+    }
+    ends.sort_by(f64::total_cmp);
+    let piece =
+        |p: f64, q: f64| (q - p) / 6.0 * (section(p) + 4.0 * section((p + q) / 2.0) + section(q));
+    ends.windows(2).map(|e| piece(e[0], e[1])).sum()
+}
+
+/// The first wall of [`part`] drafted by `angle` about z = 0: the volume, or what is wrong.
+fn drafted(slope: f64, lower: [f64; 2], upper: [f64; 2], angle: f64) -> Result<f64, String> {
+    let up = [0.0, 0.0, 1.0];
+    let b = part(slope, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+    let wall = [f.expect("a wall")];
+    draft(&b, &order, &wall, [0.0; 3], up, up, angle).map_err(|e| e.to_string())?;
+    let report = b.check(CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok(b.volume(1e-10).unwrap())
+}
+
+/// The first wall drafted 3 degrees each way about z = 0 at an inside corner where both end faces
+/// change slope.
 #[test]
 fn a_crease_at_a_corner_stays_when_a_wall_beside_it_is_drafted() {
     let (slope, lower, upper) = (-0.5, [0.4, -0.2], [-0.2, 0.7]);
-    let up = [0.0, 0.0, 1.0];
     for angle in [3.0_f64.to_radians(), -3.0_f64.to_radians()] {
-        let b = part(slope, lower, upper);
-        let order = b.to_record().unwrap().1;
-        let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
-        draft(&b, &order, &[f.expect("a wall")], [0.0; 3], up, up, angle).unwrap();
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{}", report.text);
-
-        let t = angle.tan();
-        let section = |x: f64| {
-            let (low, high) = (height(0.0, lower, x), height(40.0, upper, x));
-            let w = slope * (x - S);
-            let c = (w / t).clamp(low, high);
-            let front = if t > 0.0 {
-                t * (c * c - low * low) / 2.0 + w * (high - c)
-            } else {
-                w * (c - low) + t * (high * high - c * c) / 2.0
-            };
-            BACK * (high - low) - front
-        };
-        let mut ends = vec![0.0, S, END];
-        for (base, slopes) in [(0.0, lower), (40.0, upper)] {
-            for (k, half) in slopes.into_iter().zip([0.0..S, S..END]) {
-                // slope (x - 20) = t (base + k (x - 20))
-                let x = S + t * base / (slope - t * k);
-                if half.contains(&x) {
-                    ends.push(x);
-                }
-            }
-        }
-        ends.sort_by(f64::total_cmp);
-        let mut want = 0.0;
-        for piece in ends.windows(2) {
-            let (p, q) = (piece[0], piece[1]);
-            want += (q - p) / 6.0 * (section(p) + 4.0 * section((p + q) / 2.0) + section(q));
-        }
-        let got = b.volume(1e-10).unwrap();
+        let got = drafted(slope, lower, upper, angle).unwrap();
+        let want = by_hand_drafted(slope, lower, upper, angle);
         assert!(
             (got - want).abs() < 1e-8 * want,
             "{angle}: {got}, not {want}"
         );
     }
+}
+
+/// The first wall drafted beside the folds of `a_steep_fold_beside_a_corner_stays_whichever_wall_moves`:
+/// it leans, so at the fold it moves by the height there times the angle's tangent.
+#[test]
+fn a_steep_fold_stays_when_a_wall_beside_it_is_drafted() {
+    let tan = |degrees: f64| degrees.to_radians().tan();
+    let flat = [0.0, 0.0];
+    let folds = [
+        [-35.0, 35.0],
+        [-56.0, 56.0],
+        [-70.0, 70.0],
+        [0.0, 68.0],
+        [-68.0, 0.0],
+        [20.0, 60.0],
+        [-60.0, -20.0],
+    ];
+    let mut wrong = Vec::new();
+    for turn in [15.0, 26.565] {
+        for fold in folds {
+            for degrees in [-3.0_f64, -0.5, 0.5, 3.0] {
+                let (slope, upper, angle) = (-tan(turn), fold.map(tan), degrees.to_radians());
+                let want = by_hand_drafted(slope, flat, upper, angle);
+                match drafted(slope, flat, upper, angle) {
+                    Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                    other => wrong.push(format!(
+                        "turn {turn}, fold {fold:?}, {degrees} degrees: {other:?}, not {want}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The same corners as a pocket's: the part of [`part`] cut out of a block and open behind, each
