@@ -51,8 +51,8 @@ pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     let mut pool: Vec<usize> = Vec::new();
     // Each picked edge's number in the pick (from 1, its first pick), for a refusal to name it.
     let mut number: Vec<usize> = Vec::new();
-    for (k, p) in at.iter().enumerate() {
-        let e = crate::surfaces::edge_near(body, *p).ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
+    for (k, e) in crate::surfaces::edges_picked(body, at).into_iter().enumerate() {
+        let e = e.ok_or_else(|| KernelError::Invalid("no edge near a picked point".to_string()))?;
         picked.push(e);
         if !pool.contains(&e) {
             pool.push(e);

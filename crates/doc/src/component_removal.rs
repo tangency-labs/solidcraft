@@ -61,6 +61,7 @@ trait Kept: PartialEq {
 }
 
 impl Kept for String {}
+impl Kept for f64 {}
 impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
 impl Kept for crate::component_color::Tint {}
@@ -133,6 +134,7 @@ const BODY_RECORDS: &[BodyRecord] = &[
     BodyRecord { what: "edge lines", get: |d| &d.edgeless_bodies, get_mut: |d| &mut d.edgeless_bodies },
     BodyRecord { what: "triangle edges", get: |d| &d.triangle_edge_bodies, get_mut: |d| &mut d.triangle_edge_bodies },
     BodyRecord { what: "left out of the mass", get: |d| &d.massless_bodies, get_mut: |d| &mut d.massless_bodies },
+    BodyRecord { what: "given mass", get: |d| &d.body_masses, get_mut: |d| &mut d.body_masses },
     BodyRecord { what: "print face", get: |d| &d.print_faces, get_mut: |d| &mut d.print_faces },
     BodyRecord { what: "plastic rule", get: |d| &d.plastic.assigned, get_mut: |d| &mut d.plastic.assigned },
 ];
