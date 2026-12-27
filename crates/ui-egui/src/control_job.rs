@@ -2487,10 +2487,7 @@ impl SolveApp {
         }
         // A file opening meanwhile: the request waits for it as any design change does.
         if (self.file_load_holds() || self.file_picker.is_some()) && job.req.ticket.wait_again() {
-            match target {
-                JobTarget::App => self.control_held.push_front(job.req),
-                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
-            }
+            self.hold_for_its_design(job, target);
             return;
         }
         // Cancelled by its client while it computed (requests behind it go on).
@@ -2527,16 +2524,30 @@ impl SolveApp {
         self.forward_agent_replies();
     }
 
+    /// `job`, computed for the design in the window, waits for a file: it still goes to that design
+    /// when the file comes to the front, also when its request named none.
+    fn hold_for_its_design(&mut self, job: ControlJob, target: JobTarget) {
+        let ControlJob { mut req, work, .. } = job;
+        if let Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } = &work
+            && target == JobTarget::App
+            && req.design.is_none()
+            && shows_design(&self.session, doc)
+        {
+            req.design = Some(self.session.document_id.clone());
+        }
+        match target {
+            JobTarget::App => self.control_held.push_front(req),
+            JobTarget::Chat => self.chat_jobs.held.push_front(req),
+        }
+    }
+
     /// Apply a completed foreground `Work::BreakLink` job via `accept_commands`, or retry / fall
     /// back cleanly when the design moved concurrently while the worker ran (#35347).
     fn finish_break_link_job(&mut self, ctx: &egui::Context, job: ControlJob, target: JobTarget, notify_operations: bool) {
         if (self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self))
             && job.req.ticket.wait_again()
         {
-            match target {
-                JobTarget::App => self.control_held.push_front(job.req),
-                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
-            }
+            self.hold_for_its_design(job, target);
             return;
         }
         if !job.req.ticket.back() {
@@ -5438,53 +5449,59 @@ mod tests {
         assert_eq!(off_thread_undo_len, twin.app.session.undo.len(), "off-thread undo depth matches synchronous run");
     }
 
-    /// Break Link for the design it names, computed while the person opens a file: it waits for the
-    /// file and then runs in its own design, not in the one just opened (#42338).
+    /// Break Link for the design it names, or the one in front when it names none, computed while the
+    /// person opens a file: it waits for the file and then runs in its own design, not in the one
+    /// just opened (#42338).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn break_link_goes_back_to_the_design_it_names_after_a_file_opened() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        let (asm_path, comp) = save_relative_linked_assembly(&h.dir);
-        let copy = asm_path.with_file_name("copy.sc");
-        std::fs::copy(&asm_path, &copy).unwrap();
-        h.app.run("doc.open", json!({"path": asm_path})).unwrap();
-        h.app.session.settle_feature_checks(true);
-        h.app.preferences.file_operations_wait = true;
-        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
-        h.app.preferences.agent_off_thread = true;
-        let (tx, rx) = std::sync::mpsc::channel();
-        h.app.control_rx = Some(rx);
-        let request = json!({"command": "component.break_link", "params": {"component": comp}, "document": h.app.session.document_id});
-        let (req, reply) = ControlRequest::new("engine.execute", request);
-        tx.send(req).unwrap();
-        h.frames(1);
-        assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { .. })));
-        crate::file_load::begin(&mut h.app, copy.to_str().unwrap(), false);
-        worker_done(&mut h.app);
-        h.app.poll_control_jobs(&h.ctx);
-        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        let got = loop {
-            h.frames(1);
-            if let Ok(v) = reply.try_recv() {
-                break v;
+    fn break_link_goes_back_to_its_design_after_a_file_opened() {
+        for names_it in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let (asm_path, comp) = save_relative_linked_assembly(&h.dir);
+            let copy = asm_path.with_file_name("copy.sc");
+            std::fs::copy(&asm_path, &copy).unwrap();
+            h.app.run("doc.open", json!({"path": asm_path})).unwrap();
+            h.app.session.settle_feature_checks(true);
+            h.app.preferences.file_operations_wait = true;
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let mut request = json!({"command": "component.break_link", "params": {"component": comp}});
+            if names_it {
+                request["document"] = json!(h.app.session.document_id);
             }
-            assert!(std::time::Instant::now() < deadline, "no answer once the file is open");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        assert_eq!(got["ok"], true, "{got}");
-        let links = |path: &std::path::Path| {
-            let sessions = crate::documents::open_sessions(&h.app);
-            sessions
-                .into_iter()
-                .find(|s| s.path.as_deref().is_some_and(|p| p.ends_with(path.file_name().unwrap().to_str().unwrap())))
-                .unwrap()
-                .doc
-                .links
-                .len()
-        };
-        assert_eq!((links(&asm_path), links(&copy)), (0, 1), "only the named design lost its link: {got}");
+            let (req, reply) = ControlRequest::new("engine.execute", request);
+            tx.send(req).unwrap();
+            h.frames(1);
+            assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { .. })));
+            crate::file_load::begin(&mut h.app, copy.to_str().unwrap(), false);
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let got = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer once the file is open");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(got["ok"], true, "{got}");
+            let links = |path: &std::path::Path| {
+                let sessions = crate::documents::open_sessions(&h.app);
+                sessions
+                    .into_iter()
+                    .find(|s| s.path.as_deref().is_some_and(|p| p.ends_with(path.file_name().unwrap().to_str().unwrap())))
+                    .unwrap()
+                    .doc
+                    .links
+                    .len()
+            };
+            assert_eq!((links(&asm_path), links(&copy)), (0, 1), "names it {names_it}: only its own design lost the link: {got}");
+        }
     }
 
     /// #35347: `component.break_link` targeting a background tab runs on a worker without switching

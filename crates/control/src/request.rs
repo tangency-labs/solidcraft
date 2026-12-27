@@ -31,7 +31,8 @@ pub struct ControlRequest {
     /// This is set by the host after approval, never taken from wire parameters.
     pub design_guard: Option<DesignGuard>,
     /// The `document_id` of the design it named in `document`, set as the app takes that out of
-    /// `params` to run it. One that has to wait again still goes to that design.
+    /// `params` to run it, or of the one it was computed for when it named none. One that has to
+    /// wait again still goes to that design.
     pub design: Option<String>,
     /// Sent for a model that reaches files only through the app (an endpoint's model in the agent
     /// chat, not an agent program or an MCP client, which have the machine already): a design it
