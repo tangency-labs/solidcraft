@@ -9919,3 +9919,52 @@ fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as
         assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
     }
 }
+
+/// #41738: projecting a closed control-point spline onto another sketch plane preserves its closed
+/// mode so the target sketch has a closed profile that extrudes to the same volume.
+#[test]
+fn projected_closed_control_point_spline_stays_closed_and_extrudes() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "body_name": "Direct"}));
+
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Projected"}));
+
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1);
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let projected_id = sk.curves[0].id.clone();
+    let v = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies = v["bodies"].as_array().unwrap();
+    let direct_vol = bodies.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol = bodies.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!((direct_vol - 2571.04).abs() < 0.1, "unexpected direct volume {direct_vol}");
+    assert!((proj_vol - direct_vol).abs() < 1e-6 * direct_vol, "projected volume {proj_vol} != direct {direct_vol}");
+
+    // Moving a source control point updates the projection in place and keeps it closed.
+    run(&mut s, "sketch.edit", json!({"sketch": source}));
+    let first_pt = s.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut s, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves[0].id, projected_id, "projected curve keeps its id on source edit");
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let v2 = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies2 = v2["bodies"].as_array().unwrap();
+    let direct_vol2 = bodies2.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol2 = bodies2.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!(direct_vol2 > direct_vol, "widening control point increases volume: {direct_vol} -> {direct_vol2}");
+    assert!((proj_vol2 - direct_vol2).abs() < 1e-6 * direct_vol2, "updated projected volume {proj_vol2} != direct {direct_vol2}");
+}

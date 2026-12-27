@@ -5250,7 +5250,45 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
         Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
             let source: Vec<Vec2> =
                 pts.iter().map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline point".into()))).collect::<Result<_>>()?;
-            if *control {
+            if *control && *periodic {
+                if edge_on {
+                    let Some(segs) = sk.exact_segs(ci) else {
+                        return Ok(sampled());
+                    };
+                    let pieces: Vec<solidcraft_kernel::projection::PlanarPiece> = segs
+                        .into_iter()
+                        .map(|seg| {
+                            solidcraft_kernel::projection::PlanarPiece::Seg(match seg {
+                                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
+                                Seg2::Bezier { n, mut p } => {
+                                    for q in p.iter_mut().take(usize::from(n) + 1) {
+                                        *q = map(*q);
+                                    }
+                                    Seg2::Bezier { n, p }
+                                }
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    projection_links(
+                        solidcraft_kernel::projection::classify_pieces(
+                            to,
+                            &pieces,
+                            solidcraft_sketch::MAX_SPLINE_POINTS,
+                            solidcraft_sketch::MAX_COORD,
+                        )
+                        .map_err(|e| DocError::Invalid(e.to_string()))?,
+                    )?
+                } else {
+                    let projected = solidcraft_kernel::projection::project_points(from, to, &source);
+                    if projected.iter().any(|p| {
+                        !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
+                    }) {
+                        return Err(DocError::Invalid("exact projected spline coordinates exceed sketch limits".into()));
+                    }
+                    vec![LinkGeom::Spline { pts: projected, control: true, degree: *degree, periodic: true, nurbs: None }]
+                }
+            } else if *control {
                 let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
                 projection_links(
                     solidcraft_kernel::projection::project_control(

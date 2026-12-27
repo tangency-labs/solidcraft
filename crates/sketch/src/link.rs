@@ -746,7 +746,12 @@ impl LinkGeom {
             LinkGeom::Conic { a, apex, b, rho } => ok(a) && ok(apex) && ok(b) && a.dist(*b) > MERGE_TOL && *rho > 1e-6 && *rho < 1.0 - 1e-6,
             LinkGeom::Ellipse { c, major, minor } => ok(c) && ok(major) && c.dist(*major) > 1e-9 && radius_in_range(*minor),
             LinkGeom::Spline { pts, control, degree, periodic, nurbs } => {
-                (!*periodic || (!*control && *degree == 3 && crate::periodic_beziers(pts).is_ok()))
+                (!*periodic
+                    || if *control {
+                        crate::validate_closed_control(pts.len(), *degree).is_ok()
+                    } else {
+                        *degree == 3 && crate::periodic_beziers(pts).is_ok()
+                    })
                     && nurbs.as_ref().is_none_or(|k| *control && !*periodic && k.check(pts.len(), *degree).is_ok())
                     && (2..=crate::curves::MAX_SPLINE_POINTS).contains(&pts.len())
                     && pts.iter().all(ok)
@@ -1436,8 +1441,8 @@ fn named_point_map(cur: &[LCurve], old_pos: &[Vec2], fresh: &[LCurve], fresh_pos
     };
     for (a, b) in cur.iter().zip(fresh) {
         match (a, b) {
-            (&LCurve::Spline(a0, a1, ..), &LCurve::Spline(b0, b1, ..)) => {
-                let closed = a0 == a1 && b0 == b1;
+            (&LCurve::Spline(a0, a1, _, _, _, _, pa, _), &LCurve::Spline(b0, b1, _, _, _, _, pb, _)) => {
+                let closed = (a0 == a1 && b0 == b1) || (pa && pb);
                 if closed {
                     let turn_ok = rebuild::spline_turn(a, old_pos).zip(rebuild::spline_turn(b, fresh_pos)).is_some_and(|(w, n)| w * n > 0.0);
                     if !turn_ok {
