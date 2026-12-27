@@ -80,11 +80,11 @@ pub(crate) struct Draft {
 
 pub(crate) use imp::first_sound;
 pub(crate) use imp::{
-    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
-    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
-    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
-    project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
-    sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops,
+    extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
+    loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
+    path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
+    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -136,6 +136,7 @@ mod imp {
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
+    use solidcore_ops::sweep::LoftWalls;
     use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, SpaceRailSection as SkinSection};
     use solidcraft_smlib::Brep;
     use solidcraft_smlib::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
@@ -519,6 +520,13 @@ mod imp {
                 _ => Err(failed(what, "a curve SMLib made is not a B-spline")),
             })
             .collect()
+    }
+
+    /// The closed `loops` of a flat face (the curves of each in order) carried `distance` along
+    /// `way`, the face's unit normal: a line sweeps a plane and an arc a cylinder. The body has no
+    /// history: the caller names its faces.
+    pub(crate) fn extrude_loops(loops: &[Curve], way: Vec3, distance: f64) -> Result<Body> {
+        body_of(Brep::extrude(loops, p(way), distance, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?, "extrude")
     }
 
     /// Cylinder built via `Brep::extrude` of the single circle arc on `plane` spanning `[lo, hi]`
@@ -3155,6 +3163,11 @@ mod imp {
     /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
     /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
     /// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
+    ///
+    /// A loft spaced by points on its sections that is not sound gives way to the older spacing's
+    /// where that one is ([`first_sound`]). A wall that runs through itself is made again (#38194)
+    /// only where the loft was given with that wall before, or neither spacing's is sound: a sound
+    /// loft of either spacing is never replaced by one made again.
     fn loft_through(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -3164,9 +3177,9 @@ mod imp {
         connected: bool,
         homogeneous_spacing: bool,
     ) -> Result<Body> {
-        let build = |homogeneous| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous);
+        let build = |homogeneous, walls| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous, walls);
         if homogeneous_spacing || !curves_spacing_matters(curves) {
-            return build(homogeneous_spacing);
+            return Ok(build(homogeneous_spacing, LoftWalls::MadeAgain)?);
         }
         // The check does not see a solid that is inside out. Of every loft that is asked by a
         // ray first, which costs little; one taken instead always has its volume measured. Nor
@@ -3174,7 +3187,42 @@ mod imp {
         // and not cross itself.
         let surely =
             |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b, sections));
-        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
+        let sound = |b: &Body| Ok(passes_its_check(b)? && !b.is_inside_out());
+        let unless_wall_folds = |homogeneous| match build(homogeneous, LoftWalls::Refused) {
+            Err(LoftFailed::Other(e @ KernelError::Stopped(_))) => Err(e),
+            Err(LoftFailed::WallsCross(_)) => Ok(None),
+            made => Ok(Some(made.map_err(KernelError::from))),
+        };
+        let natural = match unless_wall_folds(false)? {
+            Some(Ok(b)) if unless_stopped(sound(&b))? => return Ok(b),
+            natural => natural,
+        };
+        // The older spacing's, unless the first was given with its wall through itself: that one is
+        // made again before the spacing is changed.
+        let given = || match build(false, LoftWalls::AsTheyAre) {
+            Err(LoftFailed::Other(e @ KernelError::Stopped(_))) => Err(e),
+            Ok(folded) => unless_stopped(sound(&folded)),
+            Err(_) => Ok(false),
+        };
+        let other = match unless_wall_folds(true)? {
+            Some(Ok(b)) if !(natural.is_none() && given()?) && unless_stopped(surely(&b))? => return Ok(b),
+            other => other,
+        };
+        // Neither will do as it is: a wall that runs through itself is made again.
+        let (natural_made, other_made) = (std::cell::Cell::new(natural), std::cell::Cell::new(other));
+        let again = |homogeneous| {
+            let made = if homogeneous { &other_made } else { &natural_made };
+            made.take().unwrap_or_else(|| build(homogeneous, LoftWalls::MadeAgain).map_err(KernelError::from))
+        };
+        first_sound(again, sound, surely)
+    }
+
+    /// `answer`, with an error as no; a stop is no answer.
+    fn unless_stopped(answer: Result<bool>) -> Result<bool> {
+        match answer {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            answer => Ok(answer.unwrap_or(false)),
+        }
     }
 
     /// Whether `body`, a loft through `sections`, has its material where they are: a point inside
@@ -3235,18 +3283,14 @@ mod imp {
         sound: impl Fn(&T) -> Result<bool>,
         surely: impl Fn(&T) -> Result<bool>,
     ) -> Result<T> {
-        let said = |answer: Result<bool>| match answer {
-            Err(e @ KernelError::Stopped(_)) => Err(e),
-            answer => Ok(answer.unwrap_or(false)),
-        };
         let made = match build(false) {
             Err(e @ KernelError::Stopped(_)) => return Err(e),
-            Ok(made) if said(sound(&made))? => return Ok(made),
+            Ok(made) if unless_stopped(sound(&made))? => return Ok(made),
             made => made,
         };
         match build(true) {
             Err(e @ KernelError::Stopped(_)) => Err(e),
-            Ok(other) if said(surely(&other))? => Ok(other),
+            Ok(other) if unless_stopped(surely(&other))? => Ok(other),
             _ => made,
         }
     }
@@ -3257,7 +3301,36 @@ mod imp {
         Ok(!matches!(crate::validation::failing_check(body)?, solidcraft_kernel_api::Checked::Failed(_)))
     }
 
-    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says.
+    /// Why [`loft_through_spaced`] made no loft.
+    enum LoftFailed {
+        /// Its walls run through each other or themselves.
+        WallsCross(KernelError),
+        Other(KernelError),
+    }
+
+    impl LoftFailed {
+        fn of(walls_cross: bool, said: KernelError) -> Self {
+            if walls_cross { Self::WallsCross(said) } else { Self::Other(said) }
+        }
+    }
+
+    impl From<KernelError> for LoftFailed {
+        fn from(e: KernelError) -> Self {
+            Self::Other(e)
+        }
+    }
+
+    impl From<LoftFailed> for KernelError {
+        fn from(e: LoftFailed) -> Self {
+            match e {
+                LoftFailed::WallsCross(e) | LoftFailed::Other(e) => e,
+            }
+        }
+    }
+
+    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says, and what becomes of
+    /// a wall that runs through itself as `walls` says.
+    #[allow(clippy::too_many_arguments)]
     fn loft_through_spaced(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -3266,27 +3339,37 @@ mod imp {
         (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
         connected: bool,
         homogeneous_spacing: bool,
-    ) -> Result<Body> {
+        walls: LoftWalls,
+    ) -> std::result::Result<Body, LoftFailed> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made =
-                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, homogeneous_spacing)).map_err(|e| match e {
+            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, homogeneous_spacing)).map_err(|e| {
+                let cross = solidcore_ops::sweep::is_walls_cross(&e);
+                let said = match e {
                     solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
                     e => KernelError::Failed(format!("loft: {e}")),
-                })?;
+                };
+                LoftFailed::of(cross, said)
+            })?;
             let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
-            return loft_roles(body_from_record(&record, "loft")?, sections, first);
+            return Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?);
         }
         if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
-            let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
-            let brep = Brep::loft_with(curves, degree, true, options).map_err(|e| failed("loft", e))?;
-            return loft_roles(body_of(brep, "loft")?, sections, first);
+            let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, walls, ..Default::default() };
+            let brep = Brep::loft_with(curves, degree, true, options).map_err(|e| {
+                let cross = matches!(&e, solidcraft_smlib::Error::Rejected { reason, .. } if *reason == solidcore_ops::sweep::WALLS_CROSS);
+                LoftFailed::of(cross, failed("loft", e))
+            })?;
+            return Ok(loft_roles(body_of(brep, "loft")?, sections, first)?);
         }
         // (under the job's stop: a dialog's preview left behind stops in the check that the walls
         // do not fold, which can take seconds to refuse them, #28187)
-        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves, homogeneous_spacing))
-            .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
+        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving_with(curves, degree, true, leaves, homogeneous_spacing, walls))
+            .map_err(|e| {
+                let said = crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}")));
+                LoftFailed::of(solidcore_ops::sweep::is_walls_cross(&e), said)
+            })?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
-        loft_roles(body_from_record(&record, "loft")?, sections, first)
+        Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?)
     }
 
     /// The section curves [`loft`] skins (each piece a curve of its own), section by section:
@@ -3374,21 +3457,20 @@ mod imp {
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
-    /// ([`railed_skin`]), capped into a solid. With `runs`, each run of one drawn curve is one
-    /// curve of the skin ([`rail_sections`]), as along one or two rails.
+    /// ([`railed_skin_with_ends`]), capped into a solid, leaving its ends as `ends` say (in the
+    /// order of `sections`; both free, as it always did). With `runs`, each run of one drawn
+    /// curve is one curve of the skin ([`rail_sections`]), as along one or two rails.
     pub(crate) fn loft_many_rails(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
-        loft_roles(
-            body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true, homogeneous_spacing)?, "loft")?,
-            sections,
-            first,
-        )
+        let skin = railed_skin_with_ends(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true, ends, homogeneous_spacing)?;
+        loft_roles(body_from_record(&skin, "loft")?, sections, first)
     }
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
@@ -3433,6 +3515,20 @@ mod imp {
         cap: bool,
         homogeneous_spacing: bool,
     ) -> Result<solidcore_record::brep::Brep> {
+        railed_skin_with_ends(sections, rails, fit, cap, [solidcore_ops::sweep::LoftEnd::Free; 2], homogeneous_spacing)
+    }
+
+    /// [`railed_skin`] leaving its first section and arriving at its last as `ends` say
+    /// (`solidcore_ops::sweep::railed::RailLoft::ends`): square or drafted ends need planar end
+    /// sections, and the guided edges are certified as without them.
+    pub(crate) fn railed_skin_with_ends(
+        sections: &[SkinSection],
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        cap: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<solidcore_record::brep::Brep> {
         check_rail_count(rails.len())?;
         let rail_curves: Vec<SkinCurve> = rails
             .iter()
@@ -3447,6 +3543,7 @@ mod imp {
                 crate::RailFit::Stretch => SkinFit::Stretch,
             },
             cap,
+            ends,
             leaning_warp: fit == crate::RailFit::LeaningWarp,
             homogeneous_spacing,
             ..RailLoft::relative(1e-4)
