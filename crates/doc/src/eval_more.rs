@@ -1831,7 +1831,8 @@ fn refuse_unlike(
         };
         if found.more + found.less <= was.volume.abs() * SAME_VOLUME {
             let sure = found.more + found.less + found.unsure <= was.volume.abs() * SAME_BUT_FACES;
-            let note = "a flange set back from a corner may meet its neighbour there, too near a skipped face or a sharp edge to tell: check that corner";
+            let note =
+                "a flange set back from a corner may meet its neighbour there, too near a skipped face or a sharp edge to tell: check that corner";
             return Ok((!sure).then(|| note.to_string()));
         }
         more = found.more - found.less;
@@ -2055,7 +2056,10 @@ fn convert_to_sheet(
                     (true, true) => ", its sharp edges apart",
                     (false, true) => ", the skipped faces and its sharp edges apart",
                 };
-                append_warning(warning, format!("the sheet has {} than the body{but}: check its corners and where its walls touch", more_or_less(more)));
+                append_warning(
+                    warning,
+                    format!("the sheet has {} than the body{but}: check its corners and where its walls touch", more_or_less(more)),
+                );
             }
             Ok(_) => {}
             Err(note) => append_warning(warning, note),

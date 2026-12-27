@@ -1,0 +1,1 @@
+sketch: an area closed by a side drawn twice with nearly the same curve is found, where only the slivers between the two curves were (#38165)

@@ -88,7 +88,11 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
+static and dynamic friction, restitution) has them bound to its collider as a physics material. They
+come along when a design is inserted into another or pasted there; a built-in material keeps the
+values this design gives it, if any.
+An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
 drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
@@ -453,6 +457,10 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+**Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
+it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
+the mesh shows: a placement of the mesh is built into the new solid.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
@@ -474,9 +482,14 @@ creases sharper than 30° stay in place. The reduced body inherits the source bo
 and placement and preserves per-corner normal seams. Reduction does not repair the source.
 Smaller targets can remove more detail: the triangle count is not a geometric tolerance.
 The reduced body can be selected for Convert Mesh, which still requires a closed mesh within its
-triangle limit. The reported count describes the body in the design: mesh exporters that weld
+triangle limit. Tick **Replace source mesh** (`replace_source: true`) to have the reduced mesh
+take the source body's place and name instead of sitting beside it, keeping its placement and
+component: the browser then lists one body, the reduced one, the full mesh stays in the timeline,
+and undo or rolling back brings it back. The reported count describes the body in the design: mesh exporters that weld
 nearby vertices can write a different count. Scripts can call `mesh.reduce` with `body` and
-exactly one of `percentage` or `triangle_count`; an optional `name` names the history feature.
+exactly one of `percentage` or `triangle_count`, an optional `replace_source`, and an optional
+`name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
+mesh keeps the source's name.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
