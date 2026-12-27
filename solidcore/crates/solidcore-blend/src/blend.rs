@@ -52,6 +52,7 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod open_holes;
 pub mod paired_riser;
 pub mod past_opening;
 pub mod pinched_wall;
