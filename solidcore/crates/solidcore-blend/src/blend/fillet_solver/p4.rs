@@ -3057,8 +3057,9 @@ fn c4_trace(
                 return stat;
             }
             // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces
-            // at the edge
-            if args.extend_before || args.extend_after {
+            // at the edge. On the first pass only: a later one goes on from a point the pass
+            // before did not reach, inside the edge, and always runs back past its start
+            if loop_count == 1 && (args.extend_before || args.extend_after) {
                 crate::blend::fillet_executive::session::note_trace_past_the_edge();
             }
         }
