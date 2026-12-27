@@ -21545,8 +21545,8 @@ fn blend_raw(
             let d2 = val(vals, distance2, Kind::Length)?;
             (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
         }
-        // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
-        // own corner patch is only tangent to its rounds.
+        // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
+        // G2 corners refuse a corner rather than leave one only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {
@@ -35563,6 +35563,9 @@ fn replay_planned(
                 apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             }
         }
+        if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
+            more::round_rib_roots(vals, st, src, inputs.named_from)?;
+        }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
             // (#18396: asking the kernel about every copy was half of a design's rebuild). The
@@ -35694,7 +35697,13 @@ fn replay_planned(
     // starting on the boss) names, though the later source means the original's (#11792).
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
-    let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
+    // A rib's root fillet also needs to tell the original wall's faces from the supporting part.
+    let named_from = plan
+        .iter()
+        .any(|(src, _, _)| {
+            matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
+        })
+        .then(|| st.clone());
     // The copies of one hole source are cut before the next source's are placed, and the bodies cut
     // so far have no face names until this feature ends: a bore is known by the model before it.
     let uncopied = (plan.len() > 1 && plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Hole { .. }))).then(|| st.clone());
