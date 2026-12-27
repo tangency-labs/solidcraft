@@ -1493,6 +1493,23 @@ struct WorkedOn {
     known: bool,
 }
 
+/// `f` and the steps it repeats: a Pattern or Mirror changes the bodies those work on.
+fn with_sources<'a>(doc: &'a Document, f: &'a solidcraft_doc::Feature) -> Vec<&'a solidcraft_doc::Feature> {
+    let mut steps = vec![f];
+    let mut at = 0;
+    while let Some(step) = steps.get(at).copied() {
+        if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &step.kind {
+            for source in features.iter().filter_map(|id| doc.feature(id.0)) {
+                if !steps.iter().any(|s| s.id == source.id) {
+                    steps.push(source);
+                }
+            }
+        }
+        at += 1;
+    }
+    steps
+}
+
 /// The steps of `opened` that `built` records, with the bodies each worked on whose work is missing in
 /// `model`, the rebuild. Of a step that fails now those are the bodies it takes by name and those it
 /// changed, made or used up. Of one that still builds they are those it changed, made or used up then
@@ -1534,8 +1551,14 @@ fn worked_on(
             if let Some(&(_, state)) = following.get(&f.id) {
                 // Without either record an unscoped boolean may have changed
                 // any saved body, even one the rebuild has already used up.
-                if !records_changes && f.has_implicit_boolean_targets() {
-                    possible.extend(state.bodies.iter().map(|b| b.name.clone()));
+                if !records_changes {
+                    for step in with_sources(opened, f) {
+                        possible.extend(step.kind.input_bodies());
+                        possible.extend(step.participants.iter().cloned());
+                        if step.has_implicit_boolean_targets() {
+                            possible.extend(state.bodies.iter().map(|b| b.name.clone()));
+                        }
+                    }
                 }
                 let modified = state.feature_body_names(f.id).into_iter().filter(|name| state.body(name).is_some_and(|b| b.feature != f.id));
                 possible.extend(modified.map(str::to_string));

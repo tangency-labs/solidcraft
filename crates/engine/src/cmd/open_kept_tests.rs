@@ -2831,3 +2831,57 @@ fn open_saved_model_thinned_untargeted_cut_keeps_the_local_body_in_an_older_file
         assert_eq!(placed(&mut s), rebuilt, "{said}");
     }
 }
+
+/// #41946. In an older file without `feature_bodies` or intermediate states, a
+/// part-scoped cut or a pattern/mirror repeating a cut still keeps the cut
+/// local body with Undo when Combine absorbs it on rebuild.
+#[test]
+fn open_saved_model_thinned_pattern_mirror_and_part_scoped_cut_keep_local_body_in_older_file() {
+    for mode in ["part_scoped", "pattern", "mirror"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = block_to_split(dir.path(), true);
+        let local = json!({"body_name": "L", "operation": "new", "corner": [45, 0, 0], "length": 10, "width": 10, "height": 10});
+        s.execute("solid.box", &local).unwrap();
+        s.execute("solid.combine", &json!({"name": "Join", "target": "B", "tools": ["L"], "operation": "join"})).unwrap();
+        let e = json!({"body_name": "E", "operation": "new", "corner": [54, 15, 0], "length": 10, "width": 10, "height": 10});
+        s.execute("solid.box", &e).unwrap();
+        match mode {
+            "part_scoped" => {
+                let cut = json!({"operation": "cut", "corner": [54, 0, 0], "length": 1, "width": 25, "height": 10});
+                s.execute("solid.box", &cut).unwrap();
+                let mut doc = (*s.doc).clone();
+                doc.features.last_mut().unwrap().participants = vec![format!("{}0", solidcraft_doc::PART_SCOPE)];
+                s.set_doc(doc);
+                s.refresh();
+            }
+            "pattern" => {
+                let cut = json!({"name": "NotchCut", "operation": "cut", "corner": [63, 0, 0], "length": 1, "width": 25, "height": 10});
+                s.execute("solid.box", &cut).unwrap();
+                s.execute("solid.pattern.rectangular", &json!({"features": ["NotchCut"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 9})).unwrap();
+            }
+            "mirror" => {
+                let cut = json!({"name": "NotchCut", "operation": "cut", "corner": [63, 0, 0], "length": 1, "width": 25, "height": 10});
+                s.execute("solid.box", &cut).unwrap();
+                s.execute("solid.mirror", &json!({"features": ["NotchCut"], "plane": {"origin": [59, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        s.execute("solid.move", &json!({"bodies": ["E"], "translate": [0, 10, 0]})).unwrap();
+        let rebuilt = placed(&mut s);
+        let mut then = Session::new((*s.doc).clone());
+        refuse_combine(&mut then, "Join");
+        assert!(then.model.results.iter().all(|r| r.name == "Join" || r.error.is_none()), "{mode}: {:?}", then.model.results);
+        assert!((volume(&then, "L") - 900.0).abs() < 1e-6, "{mode}");
+        let mut saved = final_state_only(&then.model.saved(&then.doc).unwrap());
+        for state in saved.records["states"].as_array_mut().unwrap() {
+            state.as_object_mut().unwrap().remove("feature_bodies");
+        }
+        let steps = s.undo.len();
+        let said = super::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
+        assert_eq!(s.undo.len(), steps + 1, "{mode}: {said}");
+        assert!((volume(&s, "L") - 900.0).abs() < 1e-6, "{mode}: {said}");
+        assert!(said.contains("intermediate states") && !said.contains("not kept as saved: L"), "{mode}: {said}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(placed(&mut s), rebuilt, "{mode}: {said}");
+    }
+}

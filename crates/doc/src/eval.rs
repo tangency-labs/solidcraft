@@ -8956,7 +8956,7 @@ impl Feature {
             _ => feature_op(self),
         };
         let scope = if targets.is_empty() { &self.participants } else { &targets };
-        op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*"))
+        op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE)))
     }
 
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
