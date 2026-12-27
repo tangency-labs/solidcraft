@@ -378,6 +378,8 @@ pub enum CornerEnds {
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    /// ([`Self::crossing_short_lines`])
+    short_lines: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -810,6 +812,44 @@ impl ContactReadings {
     }
 }
 
+/// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
+/// whole of it lies within that reach, and so counts as running along it (not upstream,
+/// tangency-labs/solidcraft#29806), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line crossing the edge. They note into the same record.
+    #[must_use]
+    pub fn crossing_short_lines(&self) -> Self {
+        Self {
+            short_lines: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line crosses the edge ([`Self::crossing_short_lines`]).
+    #[must_use]
+    pub const fn crosses_short_lines(&self) -> bool {
+        self.short_lines
+    }
+
+    /// Notes that such a line was taken as running along its edge.
+    pub fn note_short_line(&self) {
+        self.keep(Note::ShortLine);
+    }
+
+    /// Forgets such lines, for the next operation that notes into the same record.
+    pub fn forget_short_lines(&self) {
+        self.given
+            .fetch_and(!(Note::ShortLine as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such a line was taken as running along its edge, so an operation that failed
+    /// may succeed with it crossing the edge.
+    #[must_use]
+    pub fn had_short_line(&self) -> bool {
+        self.has(Note::ShortLine)
+    }
+}
+
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
@@ -1018,6 +1058,13 @@ pub struct Caches {
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38194): whether a loft's wall was made again because
+    /// it ran through itself ([`Kernel::with_loft_walls_noted`]). A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) loft_walls_remade: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38194): what becomes of a loft whose wall runs
+    /// through itself ([`Kernel::with_loft_walls_noted`]).
+    pub(crate) loft_walls: Cell<crate::sweep::skin_through_stack::LoftWalls>,
     /// Not upstream (tangency-labs/solidcraft#36057): whether a trace is closed onto the boundary
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
@@ -1057,6 +1104,8 @@ impl Default for Caches {
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
+            loft_walls_remade: Cell::new(false),
+            loft_walls: Cell::default(),
             trace_ends: TraceEnds::default(),
             closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
@@ -3451,9 +3500,8 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     #[must_use]
     pub fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
@@ -4242,6 +4290,27 @@ impl Kernel {
         let out = f(self);
         self.caches.no_rim_reach.set(held);
         (out, self.caches.took_rim_reach.replace(taken))
+    }
+
+    /// Runs `f`, with `walls` saying what becomes of a loft whose wall runs through itself, and
+    /// gives with its result whether it made a loft whose wall had to be made again
+    /// (tangency-labs/solidcraft#38194): where the body of such a loft then fails, its sections are
+    /// the reason.
+    pub fn with_loft_walls_noted<T>(
+        &mut self,
+        walls: crate::sweep::skin_through_stack::LoftWalls,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let held = self.caches.loft_walls_remade.replace(false);
+        let before = self.caches.loft_walls.replace(walls);
+        let out = f(self);
+        self.caches.loft_walls.set(before);
+        (out, self.caches.loft_walls_remade.replace(held))
+    }
+
+    /// Notes that a loft's wall was made again ([`Self::with_loft_walls_noted`]).
+    pub(crate) fn note_loft_walls_remade(&self) {
+        self.caches.loft_walls_remade.set(true);
     }
 
     /// Whether rounds are run on past an end where a curved side comes back
