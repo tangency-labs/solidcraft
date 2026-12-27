@@ -27,14 +27,36 @@ fn distance_squared([px, py, pz]: [f64; 3], [qx, qy, qz]: [f64; 3]) -> f64 {
     (px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz)
 }
 
+/// How many pairs [`groups_within`] measures for the same points, distance and split, so that a
+/// caller can turn down a distance far too large for them. Counted by cubes, without measuring.
+pub fn pairs_measured(points: &[[f64; 3]], distance: f64, split: Option<usize>) -> usize {
+    let mut cells = HashMap::<_, usize>::new();
+    let mut pairs = 0_usize;
+    for (i, &p) in points.iter().enumerate() {
+        let here = cell(p, distance);
+        if split.is_none_or(|n| i >= n) {
+            let near = around(here).filter_map(|c| cells.get(&c)).sum();
+            pairs = pairs.saturating_add(near);
+        }
+        if split.is_none_or(|n| i < n) {
+            *cells.entry(here).or_default() += 1;
+        }
+    }
+    pairs
+}
+
 /// For each point, the first point of its group: points at most `distance` apart join when `joins`
 /// takes them (the lower index first), and so do points that chain through such pairs. These
 /// representatives describe connectivity; they do not move the points. `distance` is a positive
 /// finite number; a point that is not finite joins nothing. Two points whose distance comes out
 /// exactly `distance` after one rounding step can lie two cubes apart and then do not join.
+///
+/// With `split`, only a point before that index and one from it on can join, and only such pairs
+/// are measured. [`pairs_measured`] tells beforehand how many.
 pub fn groups_within(
     points: &[[f64; 3]],
     distance: f64,
+    split: Option<usize>,
     mut joins: impl FnMut(usize, usize) -> bool,
 ) -> Vec<usize> {
     fn root(parent: &mut HashMap<usize, usize>, mut at: usize) -> usize {
@@ -49,7 +71,7 @@ pub fn groups_within(
     let mut parent = HashMap::new();
     for (i, p) in points.iter().copied().enumerate() {
         let here = cell(p, distance);
-        for near in around(here) {
+        for near in around(here).filter(|_| split.is_none_or(|n| i >= n)) {
             for &(j, q) in cells.get(&near).into_iter().flatten() {
                 if distance_squared(p, q) <= distance * distance && joins(j, i) {
                     let a = root(&mut parent, i);
@@ -60,7 +82,9 @@ pub fn groups_within(
                 }
             }
         }
-        cells.entry(here).or_default().push((i, p));
+        if split.is_none_or(|n| i < n) {
+            cells.entry(here).or_default().push((i, p));
+        }
     }
     (0..points.len()).map(|i| root(&mut parent, i)).collect()
 }
@@ -98,11 +122,11 @@ mod tests {
             [-99.9, -99.8, -99.8],
         ];
         let all = |_, _| true;
-        assert_eq!(groups_within(&points, 0.5, all), [0, 0, 0, 3, 4, 4]);
+        assert_eq!(groups_within(&points, 0.5, None, all), [0, 0, 0, 3, 4, 4]);
         // Just under 0.5, the two pairs exactly 0.5 apart no longer join.
-        assert_eq!(groups_within(&points, 0.499, all), [0, 1, 2, 3, 4, 4]);
+        assert_eq!(groups_within(&points, 0.499, None, all), [0, 1, 2, 3, 4, 4]);
         // 0.6 adds 1 and 3, so 3 joins 0 through 1 although they are 1.05 apart.
-        assert_eq!(groups_within(&points, 0.6, all), [0, 0, 0, 0, 4, 4]);
+        assert_eq!(groups_within(&points, 0.6, None, all), [0, 0, 0, 0, 4, 4]);
     }
 
     #[test]
@@ -115,7 +139,7 @@ mod tests {
             [3.0, 0.0, 0.0],
         ];
         let mut asked = Vec::new();
-        let roots = groups_within(&points, 1.5, |a, b| {
+        let roots = groups_within(&points, 1.5, None, |a, b| {
             asked.push([a, b]);
             true
         });
@@ -125,7 +149,18 @@ mod tests {
         assert_eq!(asked, [[0, 1], [1, 2], [2, 3]]);
         // Without 1 and 2 the line falls in two; 0 and 3 reach each other only through them.
         let cut = |a, b| [a, b] != [1, 2];
-        assert_eq!(groups_within(&points, 1.5, cut), [0, 0, 2, 2]);
+        assert_eq!(groups_within(&points, 1.5, None, cut), [0, 0, 2, 2]);
+        // Split before 2, only pairs across the split are offered: 1 and 2.
+        let mut asked = Vec::new();
+        let roots = groups_within(&points, 1.5, Some(2), |a, b| {
+            asked.push([a, b]);
+            true
+        });
+        assert_eq!((roots, asked), (vec![0, 1, 1, 3], vec![[1, 2]]));
+        // The points lie in cubes 0, 0, 1 and 2 along x. Measured are the pairs in one cube or in
+        // neighbouring ones: 01, 02, 12 and 23; across the split 02 and 12.
+        assert_eq!(pairs_measured(&points, 1.5, None), 4);
+        assert_eq!(pairs_measured(&points, 1.5, Some(2)), 2);
         // Coincident points, with the lowest index as the root, whatever the order.
         let points = [
             [5.0, 5.0, 5.0],
@@ -133,7 +168,10 @@ mod tests {
             [1.0, 2.0, 3.0],
             [5.0, 5.0, 5.0],
         ];
-        assert_eq!(groups_within(&points, 1e-9, |_, _| true), [0, 1, 1, 0]);
+        assert_eq!(
+            groups_within(&points, 1e-9, None, |_, _| true),
+            [0, 1, 1, 0]
+        );
     }
 
     #[test]
@@ -144,7 +182,7 @@ mod tests {
             [f64::INFINITY, 0.0, 0.0],
             [0.0, 0.0, 0.0],
         ];
-        assert_eq!(groups_within(&points, 1.0, |_, _| true), [0, 1, 2, 1]);
-        assert!(groups_within(&[], 1.0, |_, _| true).is_empty());
+        assert_eq!(groups_within(&points, 1.0, None, |_, _| true), [0, 1, 2, 1]);
+        assert!(groups_within(&[], 1.0, None, |_, _| true).is_empty());
     }
 }

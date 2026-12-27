@@ -8,7 +8,7 @@ use std::collections::HashMap;
 /// The first corner in each transitive group of points at most `tolerance` apart.
 /// These representatives describe connectivity; they do not move the source vertices.
 pub fn coincident_vertices(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
-    groups_within(points, tolerance, |_, _| true)
+    groups_within(points, tolerance, None, |_, _| true)
 }
 
 #[derive(Clone, Copy)]

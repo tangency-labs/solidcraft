@@ -827,7 +827,7 @@ fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
             _ => None,
         });
-        if let Some(count) = weld_report(state) {
+        if let Some(count) = weld_report(app, state) {
             ui.add(egui::Label::new(count).wrap());
         }
         show_symmetry_off(app, ui);
@@ -864,8 +864,9 @@ fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
 }
 /// What the applied Weld by distance joins, for the panel: "Welds 16 points into 8."
-fn weld_report(state: &State) -> Option<String> {
-    let report = state.report.as_ref().filter(|_| can_apply(state))?;
+fn weld_report(app: &SolveApp, state: &State) -> Option<String> {
+    // `desired` is still the last frame's here, so the fields are read again.
+    let report = shown_report(state).filter(|_| params(app, state).ok() == state.applied)?;
     let [points, into] = ["points", "into"].map(|key| report.get(key).and_then(serde_json::Value::as_u64).map(|n| n.to_string()));
     Some(tr!("forms.weld.within_report", points = &points?, into = &into?))
 }
@@ -1309,7 +1310,7 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
     }
 }
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
-/// Interpolate, Make symmetric and Make circular.
+/// Interpolate, Weld, Make symmetric and Make circular.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
     ["pull", "interpolate", "weld", "make_symmetric", "make_circular"].into_iter().find_map(|key| reply.get(key).cloned())
 }
@@ -1633,10 +1634,14 @@ mod tests {
         let given = params(&app, &state).unwrap();
         assert_eq!(given, json!({"topology":{"tool":"weld","vertices":[],"within":0.01}}));
         update_request(&mut state, Ok(given.clone()), 0.0);
-        assert_eq!(weld_report(&state), None, "nothing is reported before the preview");
+        assert_eq!(weld_report(&app, &state), None, "nothing is reported before the preview");
         compute_sync(&mut app, &mut state, given);
         assert!(can_apply(&state));
-        assert_eq!(weld_report(&state).as_deref(), Some("Welds 8 points into 4."));
+        assert_eq!(weld_report(&app, &state).as_deref(), Some("Welds 8 points into 4."));
+        // Gone as soon as a field changes, before the next preview.
+        state.weld_distance = "0.02".into();
+        assert_eq!(weld_report(&app, &state), None);
+        state.weld_distance = "0.01".into();
         // By openings there is no other Form to choose.
         state.weld_within = false;
         assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.weld_openings_required"));

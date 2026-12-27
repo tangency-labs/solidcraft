@@ -702,11 +702,14 @@ picked along, in the same Undo step, or say why they cannot:
   Form lies is refused, since partners are found by position; so is, around an
   axis, one that would leave several welded points in one place on it.
 
-With symmetry on, **Weld** of another Form keeps it when the joined cage still
-has it, as when the other Form continues both sides alike. **Unweld** keeps it
-when the seam leaves two separate Forms that each have it, as a ring around a
-fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
-symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+With symmetry on, **Weld by → Distance** with **This Form** welds the copies of
+the selected points too, and rim points that join their own copies land on the
+plane or the axis. It is refused where the result would not have the symmetry
+or would leave two points in one place. **Weld** of another Form keeps the
+symmetry when the joined cage still has it, as when the other Form continues
+both sides alike. **Unweld** keeps it when the seam leaves two separate Forms
+that each have it, as a ring around a fuselage does that crosses the mirror
+plane. Any other Unweld or Weld of another Form turns symmetry off: a cut along the mirror plane, or one that leaves both parts in one
 Form, where the seam points lie in the same places twice. The tool says so
 before and after Apply, the command replies `symmetry_off: true`, and one Undo
 brings the symmetry back.
