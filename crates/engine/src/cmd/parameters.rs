@@ -620,7 +620,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
-            let hold = Hold { points, radii: Vec::new() };
+            let hold = Hold { points: points.clone(), radii: Vec::new() };
             solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
@@ -635,16 +635,21 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if !solved {
             continue;
         }
-        // Holding the start can turn a corner over (a bevel beside the line, #41635) that the
-        // solve without it keeps: then that one places the sketch, when the design evaluates.
+        // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
+        // does, which walks to the new value, with the same points held.
         if turns_a_corner(&trial, &reference) {
-            let mut free = stored.clone();
+            let mut walked = stored.clone();
+            for &i in &points {
+                if let Some(p) = walked.points.get_mut(i) {
+                    p.fixed = true;
+                }
+            }
             let keeps = s
                 .doc
-                .solve_sketch_with_analysis(&vals, &mut free, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
                 .is_ok_and(|report| report.keeps_orientation());
-            if keeps && !turns_a_corner(&free, &reference) {
-                continue;
+            if keeps && !turns_a_corner(&walked, &reference) {
+                trial = walked;
             }
         }
         if stored.points.len() == trial.points.len() {

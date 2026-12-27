@@ -681,6 +681,24 @@ fn a_dimensioned_bevel_at_each_end_keeps_its_side_when_the_line_between_changes(
     }
 }
 
+/// #41635: the same with the bevels made longer as well, which moves the top line along a curve: the
+/// bevels are 8 wide and 17 long, so 15 high (8, 15, 17), on sides 32 high.
+#[test]
+fn longer_bevels_beside_a_shorter_line_keep_their_side() {
+    let (mut sk, old) = beveled(40.0, 8.0, 80.0, 40.0, false);
+    for c in &mut sk.constraints {
+        if matches!(c.kind, ConstraintKind::Length { value, .. } if (value - 128f64.sqrt()).abs() < 1e-9) {
+            c.kind.set_value(17.0);
+        }
+    }
+    let report = solve_after_value_edit(&mut sk, &old);
+    assert!(report.keeps_orientation() && report.fully_constrained(), "{report:?}");
+    for (i, (x, y)) in [(0.0, 0.0), (0.0, 32.0), (8.0, 47.0), (48.0, 47.0), (56.0, 32.0), (56.0, 0.0)].into_iter().enumerate() {
+        let at = sk.points[i + 1].pos;
+        assert!(at.dist(Vec2::new(x, y)) < 1e-6, "corner {i} at {at:?}, not ({x}, {y})");
+    }
+}
+
 /// An edit that has to turn a corner still does: a step down in a profile whose right side grows
 /// past the left one becomes a step up.
 #[test]

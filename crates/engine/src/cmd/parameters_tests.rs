@@ -3930,3 +3930,25 @@ fn a_shorter_line_keeps_the_bevels_at_its_ends() {
         }
     }
 }
+
+/// #6070 with a corner that has to turn (#41635): the side of a stepped contour that nothing ties down
+/// goes from 20 to 8 mm, below the step beside it at 12. Its first point stays where it is.
+#[test]
+fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    let points = json!([[5, 5], [35, 5], [35, 25], [15, 25], [15, 17], [5, 17]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    for (line, mode) in [("l1", "horizontal"), ("l2", "vertical"), ("l3", "horizontal"), ("l4", "vertical"), ("l5", "horizontal"), ("l6", "vertical")]
+    {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+    }
+    let side = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": side, "expression": "8 mm"}));
+    let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("the sketch") };
+    let (a, b) = sketch.curves[sketch.curve_index("l2").unwrap()].kind.ends().unwrap();
+    let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
+    assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
+    assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
+}

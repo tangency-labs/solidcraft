@@ -12,23 +12,24 @@
 //! for an edit that has to turn a corner.
 use std::collections::BTreeMap;
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::{Analysis, Budget, DrivingValues, Hold, SolveReport, Turned, Walked, flips, solve_from, solved_for, steppable, value_at, walked};
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 use crate::union_find::{find, union};
 
-/// The sine of the angle between a corner's lines must be over this for the corner to have a
-/// turn: nearer to straight, which way it bends is noise.
-const CLEAR: f64 = 1e-3;
+/// A corner that bends by less than twice this (radians), or folds back to within as much of its own
+/// line, has no turn: which way it goes is noise.
+const CLEAR: f64 = 5e-4;
 /// Where more line ends meet than this, no corners are read.
 const MOST_ENDS: usize = 8;
 /// The walk's first step, as a part of the whole way: small enough to stay on the stored
 /// solution's side; the secant of it predicts the rest.
 const FIRST_STEP: f64 = 1.0 / 1024.0;
-/// Most solves one walk may spend.
-const MOST_SOLVES: usize = 12;
+/// Most solves one walk may spend, the first step included: an edit that has to turn a corner spends
+/// them all.
+const MOST_SOLVES: usize = 8;
 
 /// Two lines that meet, each as its end there and its far end.
 type Corner = [(usize, usize); 2];
@@ -66,9 +67,12 @@ fn corners(sk: &Sketch) -> Vec<Corner> {
 /// Which way a corner turns with the points at `at`; `None` where its lines are nearly straight
 /// or one has no length.
 fn turn(corner: &Corner, at: &[Vec2]) -> Option<bool> {
-    let [d, e] = corner.map(|(p, far)| at.get(p).zip(at.get(far)).and_then(|(p, far)| (*far - *p).normalized()));
-    let sine = d?.cross(e?);
-    (sine.abs() > CLEAR).then_some(sine > 0.0)
+    let [(p, a), (_, b)] = *corner;
+    let (p, a, b) = (*at.get(p)?, *at.get(a)?, *at.get(b)?);
+    let flat = |p: Vec2| Vec3::new(p.x, p.y, 0.0);
+    // The tangent of half the angle the corner turns by.
+    let bend = cad_geom::arc_fit::corner_setback(flat(a), flat(p), flat(b))?;
+    (bend > CLEAR && bend * CLEAR < 1.0).then(|| cad_geom::polyline::segment_side(b, a, p) > 0.0)
 }
 
 fn any_turned(corners: &[Corner], now: &[Vec2], before: &[Vec2]) -> bool {
@@ -127,20 +131,20 @@ pub(super) fn keep_corners(sk: &mut Sketch, start: &Sketch, old: &DrivingValues,
         step
     };
     let stored = at(0.0, &before);
-    let mut solve = |t: f64, from: &Walked| -> Option<(Sketch, SolveReport)> {
+    // Solved from `from`, its sides and turns those of the last step's points `last`.
+    let mut solve = |t: f64, from: &Walked, last: &Walked, step_analysis: Analysis| -> Option<(Sketch, SolveReport)> {
         if budget.numeric_exhausted() {
             return None;
         }
         let mut step = at(t, from);
-        let step_analysis = if t >= 1.0 { analysis } else { Analysis::StatusOnly };
         let left = budget.numeric_left().unwrap_or(0);
         let mut own = Budget::full().for_edit(left);
-        let report = solve_from(&mut step, &Hold::default(), None, step_analysis, None, &mut own);
+        let report = solve_from(&mut step, &Hold::default(), Some(&last.0), step_analysis, None, &mut own);
         budget.charge_numeric(left.saturating_sub(own.numeric_left().unwrap_or(0)));
         let kept = report.ok() && !any_turned(&corners, &walked(&step).0, &before.0) && flips(&step, &stored, Turned::Both, 0.0).is_empty();
         kept.then_some((step, report))
     };
-    let (first, _) = solve(FIRST_STEP, &before)?;
+    let (first, _) = solve(FIRST_STEP, &before, &before, Analysis::StatusOnly)?;
     let (mut last, mut here) = ((0.0, before.clone()), (FIRST_STEP, walked(&first)));
     let mut next = 1.0;
     for _ in 1..MOST_SOLVES {
@@ -150,8 +154,11 @@ pub(super) fn keep_corners(sk: &mut Sketch, start: &Sketch, old: &DrivingValues,
             now.0.iter().zip(&then.0).map(|(s, p)| *s + (*s - *p) * k).collect(),
             now.1.iter().zip(&then.1).map(|(s, p)| s.zip(*p).map(|(s, p)| s + (s - p) * k).or(*s)).collect(),
         );
-        match solve(next, &ahead) {
+        match solve(next, &ahead, now, Analysis::StatusOnly) {
             Some((done, report)) if next >= 1.0 => {
+                // There: what else the caller asks of the solve is worked out for this one only.
+                let there = walked(&done);
+                let (done, report) = if analysis == Analysis::StatusOnly { (done, report) } else { solve(1.0, &there, &there, analysis)? };
                 *sk = done;
                 return Some(report);
             }
