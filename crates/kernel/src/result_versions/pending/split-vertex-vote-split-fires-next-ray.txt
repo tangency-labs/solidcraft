@@ -1,1 +1,0 @@
-split: a point whose classifying ray passes through a vertex whose edges vote for different regions is classified by the next ray, not by the first region named (#36299)

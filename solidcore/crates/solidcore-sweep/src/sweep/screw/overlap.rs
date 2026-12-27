@@ -75,6 +75,10 @@ pub(super) struct Section {
     /// Each arc's span in section coordinates: max of chord length and start-to-midpoint distance
     /// (so a closed arc keeps its diameter rather than zero).
     spans: Vec<f64>,
+    /// Whether the section is tall enough to meet copies more turns away than the sweep makes.
+    /// The cuts those copies would make are missing, so the stretches the first and last turn
+    /// share at the cap half-plane may be cut at different points.
+    fewer_turns: bool,
 }
 
 /// Section coordinates: `z` along the axis and `r` along `e` from the axis.
@@ -314,7 +318,8 @@ pub(super) fn arrange(
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), f| {
             (l.min(f.0), h.max(f.1))
         });
-    let by_pitch = ((hi - lo + tol) / pitch.abs()).floor().min(turns.floor());
+    let by_height = ((hi - lo + tol) / pitch.abs()).floor();
+    let by_pitch = by_height.min(turns.floor());
     if !(by_pitch >= 1.0) {
         return Ok(None);
     }
@@ -484,6 +489,7 @@ pub(super) fn arrange(
         arcs,
         ends,
         spans,
+        fewer_turns: by_height > turns.floor(),
     }))
 }
 
@@ -583,6 +589,12 @@ impl Section {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the stitch has to split edges at vertices: the sweep makes fewer turns than the
+    /// section's height spans, so two walls on one stretch may end at different points.
+    pub(super) fn needs_edge_splits(&self) -> bool {
+        self.fewer_turns
     }
 
     /// The shortest span among the section's arcs in `(z, r)` space.

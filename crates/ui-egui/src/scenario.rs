@@ -96,6 +96,9 @@ const PAGE_CHROME: &[&str] = &[
     "dialog:ok",
     "dialog:apply",
     "dialog:cancel",
+    "dialog:sheet_from:convert",
+    "dialog:sheet_from:thicken",
+    "dialog:sheet_from:recognize",
     "sketch_palette:finish",
     "sketch_palette:cancel",
     "sketch_palette:look_at",
@@ -848,13 +851,11 @@ impl Harness {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
                 let [x, y] = self.reveal_dialog_handle(at)?;
-                // Hover first, as a hand does.
+                // Hover first, as a hand does. A line that came into a form meanwhile moved its buttons.
                 self.call("ui.move", json!({"x": x, "y": y}));
-                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
-                    self.reveal_dialog_handle(at).unwrap_or([x, y])
-                } else {
-                    [x, y]
-                };
+                let form = |name: &str| name.starts_with("dialog:") || name.starts_with("plugin_dialog:");
+                let [x, y] =
+                    if at.get("handle").and_then(Value::as_str).is_some_and(form) { self.reveal_dialog_handle(at).unwrap_or([x, y]) } else { [x, y] };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();

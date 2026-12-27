@@ -471,3 +471,25 @@ mod point_inside_tests {
         assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
     }
 }
+
+impl Body {
+    /// An authored vertex on a mesh facet group, avoiding a rounded area centroid
+    /// when choosing the group's attachment plane origin.
+    pub fn mesh_facet_point(&self, face: usize, tol: f64) -> Result<Option<Vec3>> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet point requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::point(&mesh, face))
+    }
+
+    /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
+    /// B-rep callers must use the exact face queries instead.
+    pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::distance(&mesh, face, at))
+    }
+}

@@ -4,7 +4,7 @@ use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
-use crate::dialogs::{apply_commands, for_feature as edit_dialog};
+use crate::dialogs::{apply_commands, edge_sel, for_feature as edit_dialog};
 
 /// The corner window's two buttons make the three corner kinds: Rip, the one a new corner starts
 /// on, and Overlap, which is the whole thickness until a length is typed.
@@ -2092,6 +2092,96 @@ fn two_blocks() -> Session {
     s
 }
 
+/// `First`, 100 x 60 x 30, and `Second`, 80 x 60 x 30, touching it along x = 100: the shared face
+/// and its edges lie on both. Edit Feature on a sheet made from `Second` finds each saved pick on
+/// `Second`, and OK with nothing changed leaves both bodies as they were: `First` 180000, and the
+/// shared face 2 mm thick, 60 x 30 x 2 = 3600. It took them on `First`, whose body it then made
+/// into the sheet.
+#[test]
+fn editing_a_sheet_made_from_one_of_two_touching_bodies_stays_on_that_body() {
+    let volumes = |app: &mut SolveApp| {
+        let m = app.session.execute("inspect.measure", &json!({})).unwrap();
+        let of = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!(name)).and_then(|b| b["volume_mm3"].as_f64());
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 2, "{m}");
+        (of("First").unwrap(), of("Second").unwrap())
+    };
+    for params in [
+        json!({"body": "Second", "face": [100, 30, 15]}),
+        json!({"body": "Second", "face": [100, 30, 15], "bends": [[100, 30, 0]]}),
+        json!({"body": "Second", "skip": [[100, 30, 15]], "bends": [[140, 0, 0], [180, 30, 0], [140, 60, 0]]}),
+        json!({"body": "Second", "skip": [[140, 30, 30]], "bends": [[100, 30, 0], [140, 0, 0], [180, 30, 0], [140, 60, 0]]}),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let s = &mut h.app.session;
+        s.execute("sheet.manage_rules", &json!({"name": "Two", "thickness": 2, "bend_radius": 2, "k_factor": 0.44, "active": true})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "First"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 80, "width": 60, "height": 30, "operation": "new", "body_name": "Second"}))
+            .unwrap();
+        s.execute("sheet.convert", &params).unwrap();
+        let before = volumes(&mut h.app);
+        assert!((before.0 - 180_000.0).abs() < 1e-6, "{params}: {before:?}");
+        if params.get("bends").is_none() {
+            assert!((before.1 - 3_600.0).abs() < 1e-6, "{params}: {before:?}");
+        }
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        h.settle();
+        let e = h.app.dialog.clone().unwrap();
+        let picks: usize =
+            ["face", "skip", "bends"].iter().map(|k| params[*k].as_array().map_or(0, |a| if *k == "face" { 1 } else { a.len() })).sum();
+        let on: Vec<&str> = e
+            .inputs
+            .iter()
+            .flat_map(|i| &i.items)
+            .filter_map(|x| match x {
+                Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(on, vec!["Second"; picks], "{params}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{params}: {:?}", h.app.dialog);
+        let after = volumes(&mut h.app);
+        assert!((after.0 - before.0).abs() < 1e-6 && (after.1 - before.1).abs() < 1e-6, "{params}: {before:?} became {after:?}");
+    }
+}
+
+/// The three mode buttons stay where they are while the form under them scrolls: a tray picked
+/// under Convert says to use Recognize above, with the refusal under it, in a window too low for
+/// the whole form.
+#[test]
+fn the_modes_of_a_sheet_from_a_body_stay_in_view_over_a_form_that_scrolls() {
+    use crate::scenario::{count_of, rect_of};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
+    h.app.run("solid.shell", json!({"faces": [[50, 30, 30]], "thickness": 2, "direction": "inside"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.resize", json!({"width": 1280, "height": 520}));
+    h.app.start("sheet.convert");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Tray".into() }];
+    h.settle();
+    h.frames(30);
+    let modes = || FROM_BODY.map(|(.., target)| rect_of(target).unwrap_or_else(|| panic!("no {target}")));
+    let body = || rect_of("dialog:body:viewport").unwrap();
+    let before = modes();
+    assert!(count_of("dialog:body:content_height").unwrap() > f64::from(body().height()) + 1.0, "the form scrolls");
+    let over = |h: &crate::scenario::Harness| {
+        let card = h.app.viewport.dialog_rect.unwrap();
+        modes().iter().all(|m| card.contains_rect(*m) && m.bottom() <= body().top())
+    };
+    assert!(over(&h), "{:?} over {:?}", modes(), body());
+    for turn in [-2000.0, 2000.0] {
+        let at = body().center();
+        h.call("ui.scroll", json!({"x": at.x, "y": at.y, "delta": turn}));
+        h.frames(30);
+        assert!(over(&h) && modes() == before, "{:?} over {:?}, before {before:?}", modes(), body());
+    }
+    h.step(&json!({"click": {"handle": "dialog:sheet_from:recognize"}})).unwrap();
+    h.settle();
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Sheet(Sm::Recognize { .. })));
+}
+
 /// Two faces selected before the command are the two faces to thicken. They went to Skip Faces,
 /// so the sheet was every face of the block but those two. With a body selected it is Convert, of
 /// that body.
@@ -2486,8 +2576,8 @@ fn flat_app(preset: &str, mode: crate::ui_kit::LayoutMode) -> SolveApp {
     app.start("sheet.flat_pattern");
     let Some(Kind::Sheet(Sm::FlatPattern { data, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("flat dialog") };
     *data = Some(Ok(flat));
-    app.preferences.nav = preset.into();
-    app.preferences.zoom_to_cursor = true;
+    app.preferences.navigation.nav = preset.into();
+    app.preferences.navigation.zoom_to_cursor = true;
     app
 }
 
@@ -2530,8 +2620,8 @@ fn flat_pattern_pans_and_zooms_like_the_design_viewport() {
                 let mut design = flat_app(preset, mode);
                 design.dialog = None;
                 for app in [&mut flat, &mut design] {
-                    app.preferences.zoom_reverse = reverse;
-                    app.preferences.zoom_to_cursor = to_cursor;
+                    app.preferences.navigation.zoom_reverse = reverse;
+                    app.preferences.navigation.zoom_to_cursor = to_cursor;
                 }
                 let (mut ft, mut dt) = (0.0, 0.0);
                 frame(&mut flat, &flat_ctx, &mut ft, none, vec![]);
@@ -3162,6 +3252,21 @@ fn an_edge_flange_can_be_split_into_segments() {
         "{:?}",
         c[0].1
     );
+    // Fractions typed with a decimal comma are the same stretches (#1347), and splitting or
+    // removing one reads them too instead of falling back to equal stretches.
+    let mut typed = d.clone();
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut typed.kind {
+        let list = &mut segments[0].1;
+        (list[0].to, list[1].from) = ("0,25".into(), "0,25".into());
+        list.iter_mut().for_each(|row| row.equal = false);
+        let mut split = list.clone();
+        split[1].to = "0,75".into();
+        add_segment(&mut split);
+        assert_eq!((split[1].to.as_str(), split[2].to.as_str()), ("0.5", "0.75"));
+    }
+    let comma = apply_commands(&app, &typed).unwrap();
+    let ends = |i: usize| (&comma[0].1["edges"][0]["segments"][i]["from"], &comma[0].1["edges"][0]["segments"][i]["to"]);
+    assert_eq!((ends(0), ends(1)), ((&json!(0.0), &json!(0.25)), (&json!(0.25), &json!(1.0))));
     run_all(&mut app, c);
     let bends = app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].clone();
     assert_eq!(bends.as_array().map(Vec::len), Some(2), "{bends}");
@@ -4328,6 +4433,42 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
         3,
         "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
     );
+}
+
+/// #24409: a line on two sheets that lie on each other bends the one whose face is picked as the
+/// side that stays. With no face picked, OK is refused and says to pick it.
+#[test]
+fn fold_and_jog_dialogs_bend_the_sheet_whose_face_is_picked() {
+    for (id, row) in [("sheet.fold", "Fixed Face"), ("sheet.jog", "Stationary Side")] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.home.open = false;
+        app.run("sheet.manage_rules", json!({"name": "Two", "thickness": 2, "bend_radius": 2, "active": true})).unwrap();
+        for (body, z) in [("Lower", 0), ("Upper", 2)] {
+            app.run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("{body}Sk")})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("sheet.flange", json!({"type": "base", "sketch": format!("{body}Sk"), "body_name": body})).unwrap();
+        }
+        app.run("sketch.create", json!({"plane": "XY", "offset": 2, "name": "LineSk"})).unwrap();
+        app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["bend"]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("LineSk").unwrap().id;
+        app.start(id);
+        app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::SketchCurve { id: "bend".into(), sketch: Some(sketch) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1.get("body"), None, "{id}: {}", cmds[0].1);
+        let refused = app.session.execute(id, &cmds[0].1).unwrap_err().to_string();
+        assert!(refused.contains("Lower and Upper") && refused.contains(&format!("pick the {row}")), "{id}: {refused}");
+
+        app.dialog.as_mut().unwrap().inputs[1].items.push(Sel::Face { body: "Upper".into(), index: 0, point: Vec3::new(20.0, 30.0, 4.0) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1["body"], "Upper", "{id}: {}", cmds[0].1);
+        run_all(&mut app, cmds);
+        let st = app.session.model.state();
+        let panels = |body: &str| st.surface_sheets.iter().find(|sh| sh.body == body).unwrap().sheet.panels.len();
+        assert_eq!(panels("Lower"), 1, "{id}");
+        assert!(panels("Upper") > 1, "{id}");
+    }
 }
 
 /// A stretch's relief describes the junction at its own far end, so splitting the stretch in two

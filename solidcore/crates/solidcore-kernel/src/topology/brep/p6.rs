@@ -2553,6 +2553,242 @@ pub(crate) fn every_shell_closed(brep: &Brep) -> Result<bool> {
     Ok(true)
 }
 
+/// For each of `skins` (the region inside a closed skin, its shell on that side, and the one on the
+/// other side), the places in `skins` of those it lies inside: a ray from a point of its outside
+/// shell, fired at another's inside shell, tells ([`fire_at_skin`]: not where that point is on the
+/// other).
+fn skin_containers(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    query: &qbrep::BrepQuery<'_>,
+    skins: &[(RegionId, ShellId, ShellId)],
+) -> Result<Vec<Vec<usize>>> {
+    let brep_radius = nest_radius(k, brep)?;
+    let brep_zone_tol = brep.tolerance();
+    let ray = Vec3::new(1.0, 1.0, 1.0);
+    let ray = ray.unitize().unwrap_or(ray);
+    let mut targets: Vec<shell::ShellRayTarget> = Vec::new();
+    for &(_, inner, _) in skins {
+        targets.push(shell::ShellRayTarget::new(
+            k,
+            brep,
+            query.identity().brep_id,
+            inner,
+        )?);
+    }
+    let mut containers: Vec<Vec<usize>> = Vec::new();
+    for (i, &(_, _, outer)) in skins.iter().enumerate() {
+        let point = shell_point(k, brep, outer)?;
+        let cull_margin = nest_cull_margin(point, brep_zone_tol);
+        let mut inside = Vec::new();
+        for (j, &(region, _, _)) in skins.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let Some(target) = targets.get_mut(j) else {
+                continue;
+            };
+            if !target.may_contain(point, cull_margin) {
+                continue;
+            }
+            let hit = fire_at_skin(k, brep, query, target, point, ray, brep_radius)?;
+            if hit == Some(region) {
+                inside.push(j);
+            }
+        }
+        containers.push(inside);
+    }
+    Ok(containers)
+}
+
+/// Not upstream (tangency-labs/solidcraft#38145): the closed skins of `brep`, each by the region
+/// inside it, its shell on that side and the one on the other. `depth` counts the skins between the
+/// infinite region and each other. `None` where a skin is not closed or does not part two regions.
+///
+/// # Errors
+///
+/// Those of the shell and region queries.
+pub fn closed_skins(
+    k: &mut Kernel,
+    brep: &Brep,
+    depth: &std::collections::BTreeMap<RegionId, usize>,
+) -> Result<Option<Vec<(RegionId, ShellId, ShellId)>>> {
+    if !every_shell_closed(brep)? {
+        return Ok(None);
+    }
+    let mut skins: Vec<(RegionId, ShellId, ShellId)> = Vec::new();
+    for region in super::p1::regions(brep, None)? {
+        for inner in brep.region(region)?.shells.clone() {
+            let mated = brep.shell(inner)?.mated_shells(k, brep)?;
+            let [outer] = mated.as_slice() else {
+                return Ok(None);
+            };
+            let beyond = split_link(brep.shell(*outer)?.region)?;
+            let (Some(here), Some(there)) = (depth.get(&region), depth.get(&beyond)) else {
+                return Ok(None);
+            };
+            match here.cmp(there) {
+                std::cmp::Ordering::Greater => skins.push((region, inner, *outer)),
+                std::cmp::Ordering::Equal => return Ok(None),
+                std::cmp::Ordering::Less => {}
+            }
+        }
+    }
+    Ok(Some(skins))
+}
+
+/// Not upstream (tangency-labs/solidcraft#38145): whether each of `points`, none of them on it, lies
+/// inside the closed skin `inner` around `region` ([`closed_skins`]), told by a ray as
+/// [`skin_containers`] fires it. `None` for a point whose ray does not tell.
+///
+/// # Errors
+///
+/// Cancellation, unported dependencies, and those of the box queries.
+pub fn points_in_skin(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    (region, inner): (RegionId, ShellId),
+    points: &[Point3],
+) -> Result<Vec<Option<bool>>> {
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let radius = nest_radius(k, brep)?;
+    let ray = Vec3::new(1.0, 1.0, 1.0);
+    let ray = ray.unitize().unwrap_or(ray);
+    let mut target = shell::ShellRayTarget::new(k, brep, query.identity().brep_id, inner)?;
+    let mut inside = Vec::new();
+    for &point in points {
+        k.check_cancelled("topology::brep::p6::points_in_skin")?;
+        if !target.may_contain(point, nest_cull_margin(point, brep.tolerance())) {
+            inside.push(Some(false));
+            continue;
+        }
+        let hit = fire_at_skin(k, brep, &query, &mut target, point, ray, radius);
+        inside.push(crate::error::ignored(hit)?.map(|hit| hit == Some(region)));
+    }
+    Ok(inside)
+}
+
+/// The radius of the ball around `brep` a nesting ray runs through.
+fn nest_radius(k: &mut Kernel, brep: &mut Brep) -> Result<f64> {
+    let options = BoundingBoxOptions {
+        approx: true,
+        tight: false,
+        expand_by_zone_tol_3d: true,
+    };
+    let bbox = qbrep::calculate_bounding_box(k, brep, options)?;
+    Ok(bbox.sphere_bound().radius)
+}
+
+/// The region `target` has on the side a nesting ray from `point` first meets it from, `None` where
+/// it meets none. A point on `target` itself has no side: that is an error
+/// ([`TopologyFailure::HitAtRayStart`]), not the answer of a ray the other way.
+fn fire_at_skin(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    query: &qbrep::BrepQuery<'_>,
+    target: &mut shell::ShellRayTarget,
+    point: Point3,
+    ray: Vec3,
+    radius: f64,
+) -> Result<Option<RegionId>> {
+    let zone_tolerance = brep.tolerance();
+    let editing = brep.editing_enabled();
+    brep.set_editing_enabled(false);
+    let input = ShellRayInput {
+        start: point,
+        direction: ray,
+        zone_tolerance,
+        sphere_bound: Some(radius),
+        state: ShellRayState {
+            region: None,
+            classification: PointClassification::<CacheObject>::new(zone_tolerance),
+        },
+    };
+    let attempt = target.ray_fire(k, brep, query, input);
+    brep.set_editing_enabled(editing);
+    attempt.status?;
+    Ok(attempt.state.region)
+}
+
+/// Not upstream (tangency-labs/solidcraft#37378): the closed skins of `brep` that are not in the
+/// region they lie in, each by its shell on the outside, with that region. A face that closes on
+/// itself (a whole sphere, a torus) bounds its region as soon as it is made, and a skin made after
+/// it inside it, or it inside one made before, is left in the region it was made in; a skin whose
+/// faces are stitched is nested then. `depth` counts the skins between the infinite region and each
+/// other, as the regions are now: a skin's outside is on its side nearer to the infinite one.
+///
+/// `None` where it cannot be told: a skin is not closed, or does not part two regions, or lies in two
+/// others neither of which is in the other.
+///
+/// # Errors
+///
+/// Those of the shell, region and ray queries.
+pub fn misplaced_skins(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    depth: &std::collections::BTreeMap<RegionId, usize>,
+) -> Result<Option<Vec<(ShellId, RegionId)>>> {
+    if brep.infinite_region().is_none() {
+        return Ok(None);
+    }
+    let Some(skins) = closed_skins(k, brep, depth)? else {
+        return Ok(None);
+    };
+    let containers = {
+        let query = qbrep::BrepQuery::of_brep(brep);
+        skin_containers(k, brep, &query, &skins)?
+    };
+    skins_to_move(brep, &skins, &containers)
+}
+
+/// The skins of `skins` ([`closed_skins`]) that are not in the region they lie in, each by its shell
+/// on the outside, with that region; `containers` has the places of those each lies inside. `None`
+/// where a skin lies in two others neither of which is in the other.
+///
+/// # Errors
+///
+/// Those of the shell query.
+pub fn skins_to_move(
+    brep: &Brep,
+    skins: &[(RegionId, ShellId, ShellId)],
+    containers: &[Vec<usize>],
+) -> Result<Option<Vec<(ShellId, RegionId)>>> {
+    let Some(infinite) = brep.infinite_region() else {
+        return Ok(None);
+    };
+    let mut moves = Vec::new();
+    for (&(_, _, outer), inside) in skins.iter().zip(containers) {
+        // the skin right around it is the one that lies in all the others it lies in
+        let levels = |j: &usize| containers.get(*j).map_or(0, Vec::len);
+        let around = inside.iter().max_by_key(|j| levels(j));
+        if around.is_some_and(|j| levels(j) + 1 != inside.len()) {
+            return Ok(None);
+        }
+        let lies_in = around
+            .and_then(|&j| skins.get(j))
+            .map_or(infinite, |&(region, _, _)| region);
+        if brep.shell(outer)?.region != Some(lies_in) {
+            moves.push((outer, lies_in));
+        }
+    }
+    Ok(Some(moves))
+}
+
+/// Puts each skin of `moves` ([`misplaced_skins`]) in the region it lies in.
+///
+/// # Errors
+///
+/// Those of the region and shell edits.
+pub fn place_skins(k: &mut Kernel, brep: &mut Brep, moves: &[(ShellId, RegionId)]) -> Result<()> {
+    for &(outer, lies_in) in moves {
+        let old = split_link(brep.shell(outer)?.region)?;
+        region_remove(brep, old, outer)?;
+        shell::region_post_insert_shell(brep, lies_in, outer)?;
+        shell::order_region_shells(k, brep, old)?;
+    }
+    Ok(())
+}
+
 /// Not upstream (WR-442, tangency-labs/solidcore#478): makes a closed solid lying
 /// inside another one that solid's cavity, for builders that make every closed shell
 /// its own solid (the full-turn rotational sweep). A candidate is a solid region with
@@ -2606,18 +2842,7 @@ pub(crate) fn nest_closed_shells_as_cavities(
     }
 
     // containers[i]: the candidates candidate i lies inside
-    let mut containers: Vec<Vec<usize>> = Vec::new();
-    {
-        let brep_bbox = qbrep::calculate_bounding_box(
-            k,
-            &mut *brep,
-            BoundingBoxOptions {
-                approx: true,
-                tight: false,
-                expand_by_zone_tol_3d: true,
-            },
-        )?;
-        let brep_radius = brep_bbox.sphere_bound().radius;
+    let containers = {
         let key_of = env.key_of;
         let keys = |object| brep_p2::caller_cache_key(key_of, object);
         let query = qbrep::BrepQuery::with_proven_owners(
@@ -2628,57 +2853,8 @@ pub(crate) fn nest_closed_shells_as_cavities(
             },
             brep,
         );
-        let brep_zone_tol = brep.tolerance();
-        let ray = Vec3::new(1.0, 1.0, 1.0);
-        let ray = ray.unitize().unwrap_or(ray);
-        let mut targets: Vec<shell::ShellRayTarget> = Vec::new();
-        for &(_, inner, _) in &solids {
-            targets.push(shell::ShellRayTarget::new(
-                k,
-                brep,
-                query.identity().brep_id,
-                inner,
-            )?);
-        }
-        for (i, &(_, _, outer)) in solids.iter().enumerate() {
-            let point = shell_point(k, brep, outer)?;
-            let cull_margin = nest_cull_margin(point, brep_zone_tol);
-            let mut inside = Vec::new();
-            for (j, &(region, _, _)) in solids.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let Some(target) = targets.get_mut(j) else {
-                    continue;
-                };
-                if !target.may_contain(point, cull_margin) {
-                    continue;
-                }
-                let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
-                    let editing = brep.editing_enabled();
-                    brep.set_editing_enabled(false);
-                    let attempt = target.ray_fire(
-                        k,
-                        brep,
-                        &query,
-                        ShellRayInput {
-                            start: point,
-                            direction: dir,
-                            zone_tolerance: brep_zone_tol,
-                            sphere_bound: Some(brep_radius),
-                            state,
-                        },
-                    );
-                    brep.set_editing_enabled(editing);
-                    attempt
-                })?;
-                if hit == Some(region) {
-                    inside.push(j);
-                }
-            }
-            containers.push(inside);
-        }
-    }
+        skin_containers(k, brep, &query, &solids)?
+    };
 
     let moves: Vec<(usize, usize)> = containers
         .iter()

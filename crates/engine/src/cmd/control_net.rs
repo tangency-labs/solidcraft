@@ -204,7 +204,9 @@ fn refused(cmd: &str, r: &NetRefused) -> EngineError {
 fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
     bodies
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -391,9 +393,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
     if add {
         // A face picked again is shown once, as this call says.
         let again = |k: &NetPick| {
-            picks
-                .iter()
-                .any(|(f, n)| n.body == k.body && st.body(&k.body).and_then(|b| solidcraft_doc::appearance::face_index_at(b, k.at)) == Some(*f))
+            picks.iter().any(|(f, n)| {
+                n.body == k.body && st.body(&k.body).and_then(|b| face_near(std::iter::once(b), k.at)).map(|(_, face)| face) == Some(*f)
+            })
         };
         s.control_nets.retain(|k| !again(k));
     } else {
@@ -413,7 +415,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
 /// is hidden, not drawn, gone, or its face no longer has a net.
 fn pick_net<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, k: &NetPick) -> Option<(&'a solidcraft_doc::ModelBody, usize, FaceNet)> {
     let b = st.body(&k.body).filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)?;
-    let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
+    // The face as `show_nets` found it, by exact distance, not by the display mesh: near a planar
+    // cap the mesh can put a point on a curved wall nearer the cap.
+    let (_, face) = face_near(std::iter::once(b), k.at)?;
     let net = crate::kernel::nets::face_net(&b.body, face, MAX_NET_POINTS).ok()?;
     Some((b, face, net))
 }
