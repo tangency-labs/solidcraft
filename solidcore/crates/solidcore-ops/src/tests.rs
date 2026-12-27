@@ -252,6 +252,152 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     );
 }
 
+/// A 10 x 20 x 30 box's record whose first face's first use has its pcurve moved off its edge by
+/// `bulge` s (1 - s)^2 mm, `s` running from 0 to 1 along the edge: the face is a plane and the edge
+/// a line, so the use's pcurve is a straight line in (u, v), and it is written again as the cubic
+/// whose control points are that line's points at thirds (the same curve at the same parameters),
+/// the second moved by `bulge` / 3 along u, whose axis is 1 mm long. A cubic's second control
+/// point carries the weight 3 s (1 - s)^2, and the plane is affine in (u, v), so the use's pcurve
+/// lifts onto its face that far from its edge at each parameter. The record, the edge and its
+/// tolerance.
+fn box_with_a_pcurve_off_its_edge(bulge: f64) -> (solidcore_record::brep::Brep, usize, f64) {
+    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    let (mut record, _) = make_box([0.0; 3], [10.0, 20.0, 30.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let Surface::Plane { u_axis, .. } = record.faces[0].surface else {
+        panic!("a box's face is a plane: {:?}", record.faces[0].surface)
+    };
+    let length = u_axis.iter().map(|x| x * x).sum::<f64>();
+    assert_eq!(length, 1.0, "a box's plane has a unit u axis: {u_axis:?}");
+    let Loop::Edges { edges } = &mut record.faces[0].loops[0] else {
+        panic!("a box's face has an edge loop")
+    };
+    let used = &mut edges[0];
+    let edge = used.edge as usize;
+    assert!(matches!(record.edges[edge].curve, Curve::Line { .. }));
+    let [t0, t1] = record.edges[edge].interval;
+    let Curve2::Spline { knots, points } = &used.pcurve else {
+        panic!("a box's pcurve is a spline: {:?}", used.pcurve)
+    };
+    assert_eq!(
+        knots,
+        &[t0, t0, t1, t1],
+        "a straight pcurve on its edge's interval"
+    );
+    let (a, b) = (points[0], points[1]);
+    let at = |s: f64| [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])];
+    let moved = at(1.0 / 3.0);
+    used.pcurve = Curve2::Spline {
+        knots: vec![t0, t0, t0, t0, t1, t1, t1, t1],
+        points: vec![a, [moved[0] + bulge / 3.0, moved[1]], at(2.0 / 3.0), b],
+    };
+    let tolerance = record.edges[edge].tolerance;
+    (record, edge, tolerance)
+}
+
+/// A record whose pcurve lies off its edge states the gap as the edge's tolerance, a proved bound
+/// of it over the whole edge, though the gap is largest where the record check does not look
+/// (#40487). The pcurve of [`box_with_a_pcurve_off_its_edge`] lifts `c` s (1 - s)^2 off its edge:
+/// 0 at both ends and c / 8 at the middle, the three places the check looks at, but c 4 / 27 at
+/// s = 1 / 3, where the derivative (1 - s)(1 - 3 s) is 0. The old raise to a hundredth over the
+/// largest sample, 1.01 c / 8, left the edge 15 % short of its gap. The bound covers the gap and is
+/// within the hundredth the old raise added over what it found. With at most 1.1 c / 8 asked,
+/// which holds the middle but not the gap, nothing is raised.
+#[test]
+fn a_gap_between_the_places_the_record_check_looks_at_is_stated_as_its_edge_s_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    use crate::record_check::{agreement, Problem, Record};
+    let c = 8e-3;
+    let (record, edge, before) = box_with_a_pcurve_off_its_edge(c);
+    let (middle, peak) = (c / 8.0, 4.0 * c / 27.0);
+    assert!(
+        before < middle,
+        "the box's edge holds less than the middle's gap: {before}"
+    );
+    let off = agreement(&record).unwrap_err();
+    assert_eq!(
+        off.record,
+        Record::Use {
+            face: 0,
+            r#loop: 0,
+            position: 0
+        }
+    );
+    let Problem::Off { gap, .. } = off.problem else {
+        panic!("{off}")
+    };
+    assert!(
+        (gap - middle).abs() < 1e-12,
+        "the check sees the middle: {gap}"
+    );
+
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    assert!(
+        (peak..1.01 * peak).contains(&tolerance),
+        "the edge holds its gap {peak}: {tolerance}"
+    );
+    agreement(&stated).unwrap();
+    // Only the edge and its vertices are raised.
+    let mut back = stated.clone();
+    back.edges[edge].tolerance = before;
+    for v in record.edges[edge].vertices {
+        back.vertices[v as usize].tolerance = record.vertices[v as usize].tolerance;
+    }
+    assert_eq!(back, record);
+
+    let mut short = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut short, 1.1 * middle), Ok(None));
+    assert_eq!(
+        short, record,
+        "a record that cannot state its gap is left as it was"
+    );
+}
+
+/// The vertices of an edge raised to state its gap hold at least its new tolerance (#40487),
+/// within their limit: a thousand times the least tolerance the record states, at which the
+/// kernel's check takes a vertex only where it proves its ball clear. The edge of
+/// [`box_with_a_pcurve_off_its_edge`] lifts c 4 / 27 = 1.19e-3 mm off its edge at most, with
+/// c = 8e-3: the box's own tolerances leave its vertices room for it, a body tolerance of 2e-6 mm
+/// (a limit of 2e-3 mm) does too, and one of 1e-6 mm (1e-3 mm) does not, so the record is left
+/// as it was.
+#[test]
+fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
+    use crate::curve_gap::state_pcurve_gaps;
+    let (record, edge, _) = box_with_a_pcurve_off_its_edge(8e-3);
+    let ends = record.edges[edge].vertices;
+    let mut stated = record.clone();
+    assert_eq!(state_pcurve_gaps(&mut stated, 0.01), Ok(Some(1)));
+    let tolerance = stated.edges[edge].tolerance;
+    for v in ends {
+        let (was, now) = (
+            record.vertices[v as usize].tolerance,
+            stated.vertices[v as usize].tolerance,
+        );
+        assert!(was < tolerance, "vertex {v} held {was}");
+        assert_eq!(now, tolerance, "vertex {v}");
+    }
+
+    for (body, raised) in [(2e-6, true), (1e-6, false)] {
+        let mut small = record.clone();
+        small.tolerance = body;
+        let before = small.clone();
+        let answer = state_pcurve_gaps(&mut small, 0.01);
+        if raised {
+            assert_eq!(answer, Ok(Some(1)), "body tolerance {body}");
+            for v in ends {
+                assert_eq!(small.vertices[v as usize].tolerance, tolerance);
+            }
+        } else {
+            assert_eq!(answer, Ok(None), "body tolerance {body}");
+            assert_eq!(small, before, "body tolerance {body}: left as it was");
+        }
+    }
+}
+
 /// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
 /// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
 /// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
