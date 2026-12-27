@@ -506,8 +506,10 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        let Some((turned, _, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
+            .filter(|&(_, by, width)| {
+                by.min(360.0 - by) > k.tolerances.ang_tol_deg && is_wide_gap(k, width)
+            })
         else {
             continue;
         };
@@ -647,12 +649,7 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
     }
 }
 
-/// The surface of face `f` (a cylinder, cone, sphere, torus or other surface of revolution
-/// closed about its axis) turned about its axis so that its seam lies in the middle of the
-/// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
-/// back a closed boundary whose window is the arc's own, its points within `tol` of the
-/// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
-/// leave no gap, or `f` has no surface.
+/// Whether a gap `width` degrees wide ([`analytic_seam_in_gap`]) is one to put a seam in.
 ///
 /// A gap no wider than twice the kernel's angular tolerance is none, as for the gaps between
 /// vertices ([`crate::topology::brep::seam_turn::cone_seam_in_vertex_gap`]): two arcs that meet
@@ -660,6 +657,19 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// would put the seam on that vertex. A post as wide as the bar it stands on, all of its foot
 /// blended with the bar's rims, had its seam put on the point where a rim runs tangentially
 /// into the foot, five edges meeting there, and the round was refused (solidcraft#36264).
+#[must_use]
+pub fn is_wide_gap(k: &Kernel, width: f64) -> bool {
+    width > 2.0 * k.tolerances.ang_tol_deg
+}
+
+/// The surface of face `f` (a cylinder, cone, sphere, torus or other surface of revolution
+/// closed about its axis) turned about its axis so that its seam lies in the middle of the
+/// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
+/// back a closed boundary whose window is the arc's own, its points within `tol` of the
+/// surface), with the turn in degrees, in `[0, 360)` from the input's seam, and the gap's width
+/// in degrees. `None` where they leave no gap, or `f` has no surface.
+///
+/// A gap can be one of rounding alone ([`is_wide_gap`]).
 ///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
@@ -669,7 +679,7 @@ pub fn analytic_seam_in_gap(
     f: FaceId,
     arcs: &[EdgeId],
     tol: f64,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     seam_in_gap(k, b, f, arcs, tol, step_arc)
 }
 
@@ -684,7 +694,7 @@ fn seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
     read: ArcReader,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -706,11 +716,8 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    let least = 2.0 * k.tolerances.ang_tol_deg;
-    Ok(match (placed.u.angle, placed.u.gap) {
-        (Some(by), Some(gap)) if gap.length() > least => Some((placed.surface, by)),
-        _ => None,
-    })
+    let width = placed.u.gap.map_or(0.0, |gap| gap.length());
+    Ok(placed.u.angle.map(|by| (placed.surface, by, width)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
