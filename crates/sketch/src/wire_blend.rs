@@ -46,16 +46,6 @@ pub enum WireEnd {
     End,
 }
 
-impl WireEnd {
-    /// The end that this one is once the curve runs the other way.
-    pub fn other(self) -> WireEnd {
-        match self {
-            WireEnd::Start => WireEnd::End,
-            WireEnd::End => WireEnd::Start,
-        }
-    }
-}
-
 /// What a 3D blend curve was made on and keeps to (#34066): end `a_end` of curve `a`, where it
 /// starts, end `b_end` of curve `b`, where it ends, and its continuity with them, 1 to
 /// [`MAX_BLEND_ORDER`] (G1 to G4). Saved with the blend ([`Wire::blend`]); a design saved before

@@ -6774,27 +6774,22 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
 /// end order and orientation (a signed sweep can swap them) and the constraints' values. Nothing
 /// else: what evaluation derives for its own copy (an offset's upgraded topology, refreshed links)
 /// stays out of the stored sketch. A `solved` that does not match `stored` entity for entity is not
-/// adopted, but for the way the links run and the drawn 3D curves.
+/// adopted, but for the drawn 3D curves.
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
-    // A projection that was turned when its source was read has its points in the other order, and
-    // what is held on a 3D copy names its other end: the stored one is turned the same way first.
+    // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
+    adopt_wires(stored, solved);
+    // A projection that was turned when its source was read has its points in the other order: the
+    // stored one is turned by the same function first, and then the two pair up.
     let turned = solved.links_turned_since(stored);
     if !turned.is_empty() {
         let mut updated = stored.clone();
-        let all = turned.iter().all(|link| crate::project::turn_stored_copy(&mut updated, link));
-        if !all || !solved.links_turned_since(&updated).is_empty() {
-            // The solved 3D constraints fit the stored 3D copies only if none of those was turned.
-            if turned.iter().all(|link| solved.link_wires(link).is_empty()) {
-                adopt_wires(stored, solved);
-            }
+        let all = turned.iter().all(|link| updated.turn_link_curves(link));
+        if !all || !solved.links_turned_since(&updated).is_empty() || !adopt_solution(&mut updated, solved) {
             return false;
         }
-        let whole = adopt_solution(&mut updated, solved);
         *stored = updated;
-        return whole;
+        return true;
     }
-    // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
-    adopt_wires(stored, solved);
     if stored.patterns != solved.patterns {
         // Rebuild authored copies without storing topology derived from links or offsets.
         let mut updated = stored.clone();

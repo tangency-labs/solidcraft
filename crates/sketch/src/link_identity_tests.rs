@@ -3099,7 +3099,7 @@ fn a_mirrored_arch_is_known_from_a_reversed_one_by_the_points_of_its_source() {
             "replaced" => sk.source_now.0.as_mut().unwrap().replaced = 1,
             _ => {
                 let made = sk.links[0].made_from.as_mut().unwrap();
-                made.ends = Some([right, left]);
+                made.ends = [right, left];
                 assert!(sk.made_from(&link).is_none());
             }
         }
@@ -3673,90 +3673,39 @@ fn a_moved_copy_still_says_what_it_was_made_from() {
     assert!(solved.links_turned_since(&stored).is_empty());
 }
 
-/// A 3D curve of a link that names points of a spline, straight through three points.
-fn included(x: f64) -> Vec<Vec3> {
-    vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 3.0, 0.0), Vec3::new(x + 10.0, 0.0, 4.0)]
-}
-
-/// The 3D curves of a link run the other way when their source is reversed: what is held on an end of
-/// one names its other end from then on, in every kind of 3D constraint and in a blend, and the pieces
-/// of one cut in two keep their ids where they are. The stored copy ([`Sketch::turn_link_wires`]) and
-/// the one that a reading replaces hold the same. What is held on another curve, or by a direction
-/// that has two ways, stays as it was, and so does all of it where the source runs as it did.
+/// A 3D copy is taken start to start and piece by piece as it is read, whichever way its source runs:
+/// what is held on it, and the ids of its pieces, go by the reading, as in 0.74.0. It keeps no record of
+/// what it was made from, as its points have no ids and nothing could tell whether that still holds, and
+/// the points of its source don't stay behind for the next link.
 #[test]
-fn what_is_held_on_a_3d_copy_keeps_its_place_when_the_source_is_reversed() {
-    use crate::{Axis, WireBlend, WireConstraint, WireConstraintKind, WireEnd, WirePoint};
+fn a_3d_copy_is_taken_as_it_is_read_and_keeps_no_record() {
+    use crate::{WireBlend, WireConstraint, WireConstraintKind, WireEnd, WirePoint};
+    let piece = |x: f64| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 3.0, 0.0), Vec3::new(x + 10.0, 0.0, 4.0)];
+    let back = |x: f64| piece(x).into_iter().rev().collect::<Vec<_>>();
     let mut stored = Sketch::new();
     stored.source_now = points_now(&["p1", "p2", "p3"], false);
-    let link = stored.add_link_with_wires(LinkKind::Include, sketch_curve("s1"), &[], &[included(0.0), included(20.0)]).unwrap();
+    let link = stored.add_link_with_wires(LinkKind::Include, sketch_curve("s1"), &[], &[piece(0.0), piece(20.0)]).unwrap();
+    assert!(stored.link(&link).unwrap().noted_source().is_none() && stored.source_now.0.is_none());
     let copies: Vec<String> = stored.link_wires(&link).iter().map(|w| stored.wires[*w].id.clone()).collect();
-    let [first, second] = copies.as_slice() else { panic!("{copies:?}") };
+    assert_eq!(copies.iter().map(|w| stored.source_points(w)).collect::<Vec<_>>(), [None, None]);
     let own = stored.add_drawn_wire(&[Vec3::new(0.0, 0.0, 30.0), Vec3::new(0.0, 9.0, 9.0)]).unwrap();
     let at = |wire: &String, index: usize| WirePoint { wire: wire.clone(), index };
-    // Each kind as it is made, and once `first` and `second` run the other way.
-    let held = |turned: bool| {
-        let (start, end) = if turned { (1, 0) } else { (0, 1) };
-        let [a, b] = [first.clone(), own.clone()];
-        [
-            WireConstraintKind::Coincident { a: at(&own, 1), b: at(first, start) },
-            WireConstraintKind::Coincident { a: at(second, end), b: at(&own, 0) },
-            WireConstraintKind::Distance { a: at(first, start), b: at(second, end), value: 5.0 },
-            WireConstraintKind::AxisDistance { a: at(&own, 0), b: at(first, end), axis: Axis::X, reversed: true, value: 5.0 },
-            WireConstraintKind::PointOnLine { p: at(first, start), line: own.clone() },
-            WireConstraintKind::Midpoint { p: at(second, end), line: own.clone() },
-            WireConstraintKind::PointOnCurve { p: at(first, end), curve: own.clone() },
-            WireConstraintKind::Angle { a: a.clone(), b: b.clone(), a_reversed: turned, b_reversed: true, value: 1.0 },
-            WireConstraintKind::Angle { a: b.clone(), b: a.clone(), a_reversed: false, b_reversed: !turned, value: 1.0 },
-            WireConstraintKind::Tangent { line: a.clone(), arc: b.clone(), line_end: end, arc_end: 0 },
-            WireConstraintKind::Tangent { line: b.clone(), arc: a.clone(), line_end: 0, arc_end: 2 },
-            WireConstraintKind::Parallel { a: a.clone(), b: b.clone() },
-            WireConstraintKind::TangentCurve { curve: b, target: a, end: Some(1), curve_is_arc: false },
-        ]
-    };
-    stored.wire_constraints = held(false)
-        .into_iter()
-        .enumerate()
-        .map(|(i, kind)| WireConstraint { id: format!("k{i}"), kind, param: None, driven: false, driven_param: None })
-        .collect();
-    let blend = |turned: bool| {
-        let (start, end) = if turned { (WireEnd::End, WireEnd::Start) } else { (WireEnd::Start, WireEnd::End) };
-        [
-            WireBlend { wire: own.clone(), a: first.clone(), a_end: end, b: second.clone(), b_end: start, order: 2 },
-            WireBlend { wire: own.clone(), a: own.clone(), a_end: WireEnd::Start, b: first.clone(), b_end: start, order: 2 },
-        ]
-    };
-    let back = |x: f64| included(x).into_iter().rev().collect::<Vec<_>>();
-    for record in blend(false).into_iter().zip(blend(true)) {
-        let own = stored.wire_index(&own).unwrap();
-        stored.wires[own].blend = Some(record.0.clone());
-        let held_in = |sk: &Sketch| {
-            let blend = sk.wires.iter().find_map(|w| w.blend.clone()).unwrap();
-            (sk.wire_constraints.iter().map(|k| k.kind.clone()).collect::<Vec<_>>(), blend)
-        };
-        let ids = |sk: &Sketch| sk.link_wires(&link).iter().map(|w| sk.wires[*w].id.clone()).collect::<Vec<_>>();
+    let kind = WireConstraintKind::Coincident { a: at(&own, 1), b: at(&copies[0], 0) };
+    stored.wire_constraints = vec![WireConstraint { id: "k1".into(), kind, param: None, driven: false, driven_param: None }];
+    let i = stored.wire_index(&own).unwrap();
+    stored.wires[i].blend =
+        Some(WireBlend { wire: own.clone(), a: copies[0].clone(), a_end: WireEnd::Start, b: copies[1].clone(), b_end: WireEnd::End, order: 2 });
 
-        let mut same = stored.clone();
-        same.source_now = points_now(&["p1", "p2", "p3"], false);
-        same.set_link_wires(&link, &[included(0.0), included(20.0)]).unwrap();
-        assert_eq!((held_in(&same), ids(&same)), (held_in(&stored), copies.clone()), "the source runs as it did");
-
-        let mut read = stored.clone();
-        read.source_now = points_now(&["p3", "p2", "p1"], false);
-        read.set_link_wires(&link, &[back(20.0), back(0.0)]).unwrap();
-        assert_eq!(held_in(&read), (held(true).to_vec(), record.1), "read from the reversed source");
-        assert_eq!(ids(&read), [second.clone(), first.clone()]);
-        assert_eq!(read.wires[read.wire_index(first).unwrap()].pts, back(0.0), "each piece is where it was");
-        // The rest of the update finds nothing more to turn.
-        read.update_link_detail(&link, &[]).unwrap();
-        assert_eq!(read.made_from(&link).unwrap().source.points, ["p3", "p2", "p1"]);
-
-        let mut turned = stored.clone();
-        turned.turn_link_wires(&link);
-        assert_eq!((held_in(&turned), ids(&turned)), (held_in(&read), ids(&read)), "stored as it is read");
-        assert_eq!(turned.made_from(&link), read.made_from(&link));
-        turned.turn_link_wires(&link);
-        assert_eq!(turned, stored, "turned twice");
+    let mut read = stored.clone();
+    read.source_now = points_now(&["p3", "p2", "p1"], false);
+    read.set_link_wires(&link, &[back(20.0), back(0.0)]).unwrap();
+    read.update_link_detail(&link, &[]).unwrap();
+    assert_eq!((&read.wire_constraints, &read.wires[read.wire_index(&own).unwrap()]), (&stored.wire_constraints, &stored.wires[i]));
+    for (id, pts) in copies.iter().zip([back(20.0), back(0.0)]) {
+        assert_eq!(read.wires[read.wire_index(id).unwrap()].pts, pts, "{id}");
     }
+    assert!(read.link(&link).unwrap().noted_source().is_none() && read.links_turned_since(&stored).is_empty());
+    assert!(!read.turn_link_curves(&link), "nothing in the plane to turn");
 }
 
 /// An offset taken from a projected spline stays on its side when the source is reversed. (Its

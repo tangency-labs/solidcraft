@@ -113,29 +113,20 @@ pub(crate) fn told_by<'a>(doc: &Document, sketch: &'a Sketch) -> Vec<(&'a str, O
 }
 
 /// The points that evaluating `doc` gives the curve which `source` follows while nothing changes, and
-/// the curve's own shape. `None` where the stored sketches don't tell: for an offset, and for a copy
-/// that is itself out of step with its source, unless it is frozen.
+/// the curve's own shape. `None` where the stored sketches don't tell: for an offset, for a copy that is
+/// itself out of step with its source, unless it is frozen, and for a 3D curve.
 fn stored_source(doc: &Document, source: &LinkSource) -> Option<(SourcePoints, Shape)> {
-    let mut source = source;
-    for _ in 0..=doc.features.len() {
-        let (from, curve) = followed_curve(source)?;
-        let sketch = doc.sketch(from).ok()?;
-        if let Some(ci) = sketch.curve_index(curve) {
-            let c = sketch.curves.get(ci)?;
-            let known = match &c.link {
-                Some(link) => sketch.link(link)?.frozen || sketch.made_from(link).is_some(),
-                None => sketch.offsets.is_empty() && sketch.freeform_offsets.is_empty() && sketch.freeform_chain_offsets.is_empty(),
-            };
-            return known.then_some((sketch.source_points(curve)?, shape(&c.kind)?));
-        }
-        // A 3D curve is made anew from its source each time.
-        let link = sketch.link(sketch.wires.get(sketch.wire_index(curve)?)?.link.as_ref()?)?;
-        if link.frozen {
-            return None;
-        }
-        source = &link.source;
+    let (from, curve) = followed_curve(source)?;
+    let sketch = doc.sketch(from).ok()?;
+    let c = sketch.curves.get(sketch.curve_index(curve)?)?;
+    let known = match &c.link {
+        Some(link) => sketch.link(link)?.frozen || sketch.made_from(link).is_some(),
+        None => sketch.offsets.is_empty() && sketch.freeform_offsets.is_empty() && sketch.freeform_chain_offsets.is_empty(),
+    };
+    if !known {
+        return None;
     }
-    None
+    Some((sketch.source_points(curve)?, shape(&c.kind)?))
 }
 
 /// Say of each copy of a spline of another sketch in `doc` that doesn't, or no longer, keep what it was

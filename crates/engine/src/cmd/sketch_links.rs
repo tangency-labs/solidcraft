@@ -804,7 +804,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if sk != before {
-            let turned = sk.turned_since(&before, &held);
+            let turned = turned_while_frozen(&before, &sk, &held);
             sketch_store::write(&mut doc, *id, sk)?;
             turn_followers(&mut doc, *id, &turned);
             s.set_doc(doc);
@@ -854,6 +854,15 @@ fn turn_followers(doc: &mut solidcraft_doc::Document, id: u64, turned: &[String]
     }
 }
 
+/// The curves of `links`, frozen in `before` and read again in `sk`, whose source was reversed in the
+/// meantime. The reversal left what is taken from them alone, as they stayed as they were: it can only
+/// do that where they say what they were made from ([`solidcraft_doc::project::turn_followers`]), so
+/// the others don't count.
+fn turned_while_frozen(before: &Sketch, sk: &Sketch, links: &[String]) -> Vec<String> {
+    let left = |l: &&String| before.link(l).is_some_and(|link| link.frozen) && before.made_from(l).is_some();
+    sk.turned_since(before, &links.iter().filter(left).cloned().collect::<Vec<_>>())
+}
+
 fn resume_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.resume_link";
     let id = sketch_store::target(s, p, cmd)?;
@@ -866,7 +875,7 @@ fn resume_link(s: &mut Session, p: &Value) -> Result<Value> {
         sk.set_link_frozen(l, false)?;
     }
     let warnings = super::sketch_project::refresh(s, &doc, id, &mut sk);
-    let turned = sk.turned_since(&before, &links);
+    let turned = turned_while_frozen(&before, &sk, &links);
     sketch_store::write(&mut doc, id, sk)?;
     turn_followers(&mut doc, id, &turned);
     s.set_doc(doc);
@@ -918,7 +927,6 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    // Another curve, so its 3D copy is taken start to start: its points say nothing of the old one's.
     sk.set_link_wires(&link, &wires)?;
     sk.source_now.0 = scratch.made_from(&fresh).map(|made| made.source.clone());
     sk.named_outside = doc.named_outside(id);
