@@ -1375,12 +1375,7 @@ jobs:
       - name: Watch the memory
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: |
-          p=0
-          while sleep 5; do
-            u=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d", (t-a)/1048576}' /proc/meminfo)
-            if [ "$u" -gt "$p" ]; then p=$u; echo "$p" > "$RUNNER_TEMP/peak-memory"; fi
-          done > /dev/null 2>&1 &
+        run: python3 -I scripts/ci/memory_peak.py "$RUNNER_TEMP/peak-memory" > /dev/null 2>&1 &
       - uses: dtolnay/rust-toolchain@1.99.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
@@ -1568,7 +1563,7 @@ jobs:
         continue-on-error: true
         run: |
           full=${{ needs.changes.outputs.full }}
-          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown) of $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB on $(nproc) vCPU, whole workspace: ${full:-false}"
+          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown). The runner: $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB, $(nproc) vCPU; whole workspace: ${full:-false}"
 
   gpu-path-tests:
     name: GPU path tests (${{ matrix.shard }}/4)
