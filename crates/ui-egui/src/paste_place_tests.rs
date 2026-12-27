@@ -119,6 +119,47 @@ fn paste_new_places_independent_copies_and_paste_stays_in_place() {
     assert!((corner(&h, &path) - corner(&h, &originals[..1])).len() < 1e-9, "Paste puts it on the original");
 }
 
+/// While copies are in hand a drag over a part in Assemble moves nothing and draws no box, and one
+/// Esc puts the copies down though joint handles are open.
+#[test]
+fn a_drag_moves_no_part_while_copies_are_in_hand() {
+    let (mut h, originals) = two_copied();
+    crate::test_support::run_around_assemble(&mut h.app, "assemble.begin", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.frames(2);
+    let before = corner(&h, &originals[..1]);
+    assert!(begin(&mut h.app, false, None));
+    let from = point_at(&mut h, [0.0, 0.0, 10.0]);
+    let to = from + egui::vec2(80.0, 40.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.app.synthetic.push(button(from, true));
+    for step in 1..=4 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 4.0)));
+    }
+    while !h.app.synthetic.is_empty() {
+        h.frame();
+        assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "nothing is dragged");
+    }
+    h.app.synthetic.push(button(to, false));
+    play(&mut h);
+    assert!((corner(&h, &originals[..1]) - before).len() < 1e-9, "the part stays");
+    assert_eq!(h.app.session.doc.occurrences.len(), 2, "a drag pastes nothing");
+    assert!(h.app.placing_paste.is_some(), "and the copies are still in hand");
+    assert!(crate::toolbar::cancel_unfinished(&mut h.app) && h.app.placing_paste.is_none());
+}
+
+/// With a tool or a dialog open neither item can be taken, and nothing is pasted unseen.
+#[test]
+fn an_open_dialog_leaves_the_copies_alone() {
+    let (mut h, _) = two_copied();
+    assert!(menu_items(&h.app, None, true).iter().all(|item| item.enabled));
+    h.call("ui.start", json!({"command": "solid.box"}));
+    assert!(h.app.dialog.is_some() || h.app.tool.is_some());
+    assert!(menu_items(&h.app, None, true).iter().all(|item| !item.enabled));
+    assert!(!begin(&mut h.app, false, None));
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+}
+
 /// A design changed meanwhile ends it: what is in hand may be gone.
 #[test]
 fn an_undo_meanwhile_ends_it() {

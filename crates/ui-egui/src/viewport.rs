@@ -13959,6 +13959,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if ink_drag || placing_paste {
         app.viewport.hover = None;
     }
+    // Nor does a drag move a part or draw a box: the pointer holds the copies, as a held press does.
+    let held = held || placing_paste;
     let still = inside
         && !navigating
         && !hover_frozen

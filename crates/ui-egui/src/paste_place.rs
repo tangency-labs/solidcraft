@@ -43,7 +43,7 @@ pub(crate) fn menu_items(app: &SolveApp, into: Option<&Value>, enabled: bool) ->
     }
     [(PLACE, tr!(app, "ui.paste_and_place")), (PLACE_NEW, tr!(app, "ui.paste_new_and_place"))]
         .map(|(id, label)| {
-            let item = crate::context_menu::act(id, label, "paste").on(enabled);
+            let item = crate::context_menu::act(id, label, "paste").on(enabled && free(app));
             match into {
                 Some(into) => item.with(into.clone()),
                 None => item,
@@ -52,11 +52,17 @@ pub(crate) fn menu_items(app: &SolveApp, into: Option<&Value>, enabled: bool) ->
         .into()
 }
 
+/// Whether copies can be taken in hand: an open tool or dialog has the clicks in the view.
+fn free(app: &SolveApp) -> bool {
+    app.dialog.is_none() && app.tool.is_none()
+}
+
 /// Take the copied components in hand, to paste into `into` (the active component when none is
-/// given). Without a body to show they are pasted where the originals are, as Paste does.
+/// given). Without a body to show they are pasted where the originals are, as Paste does. Nothing
+/// happens while a tool or a dialog is open.
 pub(crate) fn begin(app: &mut SolveApp, new_copy: bool, into: Option<(u64, Vec<u64>)>) -> bool {
     app.placing_paste = None;
-    if !crate::edit_clipboard::placeable(app) {
+    if !crate::edit_clipboard::placeable(app) || !free(app) {
         return false;
     }
     let into = into.unwrap_or_else(|| crate::edit_clipboard::active_target(app));
@@ -66,7 +72,7 @@ pub(crate) fn begin(app: &mut SolveApp, new_copy: bool, into: Option<(u64, Vec<u
         let names = copied.iter().filter_map(|path| app.session.occurrence_bodies(path, true).ok()).flatten();
         names.filter_map(|name| world.body(&name)).fold(solidcraft_engine::geom::Aabb3::EMPTY, |all, body| all.union(&body.mesh().bounds()))
     };
-    if middle.is_empty() || app.dialog.is_some() || app.tool.is_some() {
+    if middle.is_empty() {
         return crate::edit_clipboard::paste_into(app, None, new_copy, Some(into));
     }
     let (middle, revision) = (middle.center(), app.session.revision);
@@ -92,7 +98,7 @@ pub(crate) fn preview(app: &SolveApp) -> Option<Vec<(String, Value)>> {
 pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Response, available: bool) -> bool {
     let Some(placing) = app.placing_paste.as_ref() else { return false };
     // Another command, or a change of the design (Undo, another tab), ends it.
-    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() || placing.revision != app.session.revision {
+    if !free(app) || app.session.active_sketch.is_some() || placing.revision != app.session.revision {
         app.placing_paste = None;
         return false;
     }
@@ -102,7 +108,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Respons
     }
     if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()).filter(|p| response.contains_pointer() && proj.rect.contains(*p)) {
         let (origin, direction) = proj.ray(pointer);
-        let by = cad_geom::view_plane::on_facing_plane(origin, direction, middle).map(|point| point - middle);
+        let by = cad_geom::view_plane::on_facing_plane(origin, direction, middle, proj.cam.back()).map(|point| point - middle);
         if let Some(placing) = app.placing_paste.as_mut()
             && by.is_some()
             && placing.by != by

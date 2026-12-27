@@ -3568,8 +3568,9 @@ fn close_report_window(app: &mut SolveApp) -> bool {
 /// a drag, the Select Other list, or the active tool's points and then the tool. The view's
 /// corner Cancel (#6709) takes this step first too. Returns whether anything was cancelled.
 pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
-    if crate::joint_handles::cancel(app)
-        || crate::paste_place::cancel(app)
+    // What the pointer holds goes first: open joint handles stay for the next Esc.
+    if crate::paste_place::cancel(app)
+        || crate::joint_handles::cancel(app)
         || crate::sketch_text_move::cancel_drag(app)
         || crate::occurrence_drag::cancel(app)
         || crate::occurrence_rotate::cancel(app)

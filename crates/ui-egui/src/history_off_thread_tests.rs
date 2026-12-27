@@ -4129,6 +4129,22 @@ fn a_cancelled_paste_new_changes_nothing() {
     assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
 }
 
+/// The first of two pastes cancelled in the operations panel: the second goes on, and the message
+/// names it alone.
+#[test]
+fn a_paste_new_cancelled_in_part_names_what_was_pasted() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let row = crate::operations::current(&h.app).into_iter().find(|row| row.key.starts_with("history")).expect("the first copy computes");
+    crate::operations::cancel(&mut h.app, &row.key).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Right:1".into(), false)));
+    assert_eq!(h.app.session.selection.len(), 1);
+    assert!(h.app.pastes.is_empty());
+}
+
 /// Bodies copied in another design come in beside the window too, are selected, and go into the
 /// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
 #[test]
@@ -4151,4 +4167,16 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert_eq!(h.app.session.selection, [Sel::Body { name: "Alpha".into() }]);
     let said = status(&h).expect("a message");
     assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
+
+    // A group deleted while the paste computes: the bodies are in, and the message says where not.
+    let release = hold_work(&mut h);
+    let before = crate::paste_job::latest(&h.app);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copied("Beta"), params, Vec::new()));
+    assert!(crate::paste_job::then_group(&mut h.app, before, json!({"group": 999, "folder": "bodies"})));
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(h.app.session.model.state().bodies.len(), 2, "{:?}", status(&h));
+    let said = status(&h).expect("a message");
+    assert!(said.0.contains("They are not in the group: "), "{said:?}");
 }
