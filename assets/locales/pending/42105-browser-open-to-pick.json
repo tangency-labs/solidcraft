@@ -1,0 +1,11 @@
+{
+  "en": {
+    "prefs.browser_open_to_pick": "Open rows to what is picked in the view"
+  },
+  "pl": {
+    "prefs.browser_open_to_pick": "Rozwijaj wiersze do elementu wybranego w widoku"
+  },
+  "de": {
+    "prefs.browser_open_to_pick": "Zeilen bis zum in der Ansicht gewählten Element öffnen"
+  }
+}
