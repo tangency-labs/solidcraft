@@ -338,20 +338,44 @@ fn editing_a_patch_in_a_moved_component_leaves_it_in_place() {
 /// parameter has moved both: OK without a change keeps the patch, on the edges where they are.
 #[test]
 fn editing_a_patch_after_a_parameter_change_keeps_an_edges_own_continuity() {
+    for all in ["g0", "g1"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "C", "expression": "3 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "R"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"})).unwrap();
+        let edges = json!([[10, 0, 3], [20, 5, 3], [10, 10, 3], [0, 5, 3]]);
+        let own = json!({"all": all, "edges": [{"edge": [20, 2, 3], "g": "g0"}]});
+        let params = json!({"edges": edges, "body": "Walls", "continuity": own, "body_name": "Fill", "name": "Fill"});
+        let id = h.app.run("surface.patch", params).unwrap()["feature"].as_u64().unwrap();
+        let made = saved(&h, id);
+        h.app.run("parameters.change", json!({"name": "C", "expression": "8 mm"})).unwrap();
+        edit_and_confirm(&mut h, id, all, |_| {});
+        assert_eq!(saved(&h, id), made, "{all}");
+        let low = h.app.session.model.state().body("Fill").unwrap().body.exact_bounds().unwrap().min.z;
+        assert!((low - 8.0).abs() < 1e-6, "{all}: {low}");
+    }
+}
+
+/// A patch on Second, which a Stitch put in before the patch has joined into First: the form finds
+/// its edges on First, and OK puts it there.
+#[test]
+fn editing_a_patch_whose_body_was_stitched_into_another_moves_it_there() {
     let mut h = Harness::new();
-    h.app.run("parameters.add", json!({"name": "C", "expression": "3 mm"})).unwrap();
-    h.app.run("sketch.create", json!({"plane": "XY", "name": "R"})).unwrap();
-    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
-    h.app.run("sketch.finish", json!({})).unwrap();
-    h.app.run("surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"})).unwrap();
-    let edges = json!([[10, 0, 3], [20, 5, 3], [10, 10, 3], [0, 5, 3]]);
-    let own = json!({"all": "g0", "edges": [{"edge": [20, 2, 3], "g": "g0"}]});
-    let params = json!({"edges": edges, "body": "Walls", "continuity": own, "body_name": "Fill", "name": "Fill"});
-    let id = h.app.run("surface.patch", params).unwrap()["feature"].as_u64().unwrap();
-    let made = saved(&h, id);
-    h.app.run("parameters.change", json!({"name": "C", "expression": "8 mm"})).unwrap();
-    edit_and_confirm(&mut h, id, "no change", |_| {});
-    assert_eq!(saved(&h, id), made);
-    let bounds = h.app.session.model.state().body("Fill").unwrap().body.exact_bounds().unwrap();
-    assert!((bounds.min.z - 8.0).abs() < 1e-6 && (bounds.max.z - 8.0).abs() < 1e-6, "{bounds:?}");
+    for (body, x) in [("First", 0), ("Second", 20)] {
+        h.app.run("sketch.create", json!({"plane": "XY", "name": body})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": body, "body_name": body})).unwrap();
+    }
+    let edges = json!([[30, 0, 0], [40, 5, 0], [30, 10, 0], [20, 5, 0]]);
+    let id = h.app.run("surface.patch", json!({"edges": edges, "body": "Second", "body_name": "Fill"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 4})).unwrap();
+    h.app.run("surface.stitch", json!({"bodies": ["First", "Second"], "allow_open": true})).unwrap();
+    h.app.run("timeline.roll_to", json!({})).unwrap();
+    edit_and_confirm(&mut h, id, "stitched", |_| {});
+    let FeatureKind::Patch { body, .. } = saved(&h, id) else { panic!("a patch") };
+    assert_eq!(body.map(|b| b.0), Some("First".to_string()));
+    fill_lies(&h, [20.0, 0.0], [40.0, 10.0], "stitched");
 }

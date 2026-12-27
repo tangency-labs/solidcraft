@@ -1884,6 +1884,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     .collect();
                 if !own.is_empty() {
                     p["continuity"] = json!({"all": continuity.as_str(), "edges": own});
+                } else if let Some(kept) = extra.get("continuity") {
+                    // Sent as it is kept, unless the row was changed since.
+                    let kept: Option<solidcraft_engine::doc::PatchContinuity> = serde_json::from_value(kept.clone()).ok();
+                    if kept.is_none_or(|kept| kept.all != *continuity) {
+                        p["continuity"] = json!(continuity.as_str());
+                    }
                 } else if *continuity != Continuity::G0 {
                     p["continuity"] = json!(continuity.as_str());
                 }
@@ -2677,7 +2683,11 @@ pub fn for_feature(
                     _ => lost = true,
                 }
             }
-            let saved = (!edges.is_empty() && sels.len() == edges.len()).then(|| {
+            // A body that is gone (stitched into another since) is not sent again: the body its edges
+            // are found on now is.
+            let st = s.model.state();
+            let there = on.is_none_or(|name| st.bodies.iter().any(|b| b.name == name || b.split_from.as_deref() == Some(name)));
+            let saved = (there && !edges.is_empty() && sels.len() == edges.len()).then(|| {
                 let world = |points: &[solidcraft_engine::doc::Position]| points.iter().map(in_world).collect();
                 Box::new(SavedPatch {
                     shown: [sels.clone(), through.clone()],
