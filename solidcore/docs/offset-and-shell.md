@@ -620,6 +620,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`a_post_barely_proud_of_a_blocks_side_shells`, `solidcore-ops/src/offset/tests.rs`). Under a
   sloping top the touch lies the distance times the tangent of the slope along the curve from the
   drop; past 45 degrees the end is found as without a touch (`a_post_barely_proud_of_a_side_under_a_sloping_top_shells`).
+  A neighbour one of the edge's own faces runs into smoothly at the vertex is no touch
+  (`runs_on_smoothly`): two lofts tangent at the end of the crease between them have offsets that
+  part there too, and the corner is where the three offsets meet
+  (`hood_corner_thickened_out_is_a_checked_solid_of_its_volume`,
+  `solidcore/tests/issue_1502_thicken_rim_halves.rs`).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
   Both faces then take the one curve lifted on the first face's offset: a face keeps its own
