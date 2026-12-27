@@ -1050,6 +1050,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
                 }
                 .map_err(said)?,
             );
+            doc.follow_joined_curve(id, [std::slice::from_ref(a), std::slice::from_ref(b)], &[], &made.arc);
             arcs.push(made.arc);
             corners.extend(made.corner);
             // A constraint that held two of the corners (the length of the line between them)
@@ -1221,6 +1222,41 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
     let constraint = ids.into_iter().next().ok_or_else(|| bad(cmd, "no 3D constraint was added"))?;
     Ok(Some(Constrained { constraint, sketch: info, redundant: None, determined_by: None }))
+}
+
+/// `sketch.constraint.symmetry` on 3D refs: two points or two curves mirror images across the
+/// plane `line` names. `None` when neither `a` nor `b` is 3D, for the planar command.
+pub(super) fn symmetry_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    let Ok(id) = sketch_store::target(s, p, cmd) else { return Ok(None) };
+    let Ok(sk) = sketch_store::read(&s.doc, id) else { return Ok(None) };
+    if !["a", "b"].iter().any(|k| p.get(*k).and_then(Value::as_str).is_some_and(|r| is_3d(sk, r))) {
+        return Ok(None);
+    }
+    // `point`, given at all, stands instead of `line`; `lines` leaves the ends free to slide.
+    if p.get("point").is_some() {
+        return Err(bad(cmd, "3D points and curves are symmetric across a plane, not about a point: leave out `point` and give the plane as `line`"));
+    }
+    if p.get("mode").and_then(Value::as_str) == Some("lines") {
+        return Err(bad(cmd, "3D lines mirror by their ends: leave out `mode`, or give `endpoints`"));
+    }
+    let plane = plane_target(s, id, p.get("line").unwrap_or(&Value::Null), cmd)?.ok_or_else(|| {
+        bad(cmd, "3D points and curves are symmetric across a plane: `line` must be xy, yz or xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face")
+    })?;
+    let p = &super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
+    let operand = |key: &str| p.get(key).and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("`{key}` must be a point or curve")));
+    let (a, b) = (operand("a")?, operand("b")?);
+    let mut sk = sketch_store::read(&s.doc, id)?.clone();
+    if sk.frame.0.is_none() {
+        sk.frame = solidcraft_sketch::SketchFrame(super::sketch_project::wire_context(s, id, &[]).map(|(_, _, plane, _)| plane));
+    }
+    let kinds = sk
+        .symmetric_kinds(a, b, &plane)
+        .ok_or_else(|| bad(cmd, "3D symmetry takes two points, two straight lines, or two 3D arcs or splines of one kind with as many points"))?;
+    let (constraints, sketch) = add_3d(s, p, cmd, kinds)?;
+    Ok(Some(json!({"constraints": constraints, "sketch": sketch})))
 }
 
 fn on_plane(s: &mut Session, p: &Value) -> Result<Value> {
