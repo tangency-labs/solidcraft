@@ -10,6 +10,9 @@ use std::f64::consts::TAU;
 /// The places read on the way from the edge to the point.
 const PATH_SAMPLES: u32 = 64;
 
+/// The rounding of the cosine of an angle between the way and the plane's normal.
+const ROUNDING: f64 = 1e-14;
+
 /// Halvings of one step of that way to the place where it meets the plane.
 const HALVINGS: u32 = 48;
 
@@ -58,8 +61,9 @@ impl SurfaceEval {
     /// Only a surface round an axis (a cylinder, a cone, a sphere, a torus) turns back so by its
     /// form; `None` for any other, for a `to` off the surface by more than `within`, and where a
     /// point cannot be evaluated. The way is straight in the surface's parameters, the shorter
-    /// way round. It has met the plane before `to` where it comes to `to` from past the plane,
-    /// by the derivatives there (exact, however near `to` the meeting is), or where a place read
+    /// way round. It has met the plane before `to` where it comes to `to` from past the plane and
+    /// does so from more than `within` before it (told by the derivatives at `to` and half that
+    /// before it: the way turns back half way from the meeting to `to`), or where a place read
     /// between lies past the plane by more than `within`: then the meeting itself is given.
     #[must_use]
     pub fn meets_plane_before(
@@ -113,7 +117,13 @@ impl SurfaceEval {
             }
         }
         let onward = su * du + sv * dv;
-        (onward.dot(normal) < -1e-9 * onward.len()).then_some(before)
+        let turned = |onward: Vec3| onward.dot(normal) < -ROUNDING * onward.len();
+        let back = 0.5 * within / onward.len();
+        if !turned(onward) || !back.is_finite() || back >= 1.0 {
+            return None;
+        }
+        let (_, su, sv) = self.derivs(u1 - back * du, v1 - back * dv)?;
+        turned(su * du + sv * dv).then_some(before)
     }
 }
 

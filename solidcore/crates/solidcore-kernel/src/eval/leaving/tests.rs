@@ -13,9 +13,14 @@ fn world() -> Frame {
 
 /// The cylinder of radius 10 about +z.
 fn cylinder() -> SurfaceEval {
+    cylinder_of(10.0)
+}
+
+/// The cylinder of radius `radius` about +z.
+fn cylinder_of(radius: f64) -> SurfaceEval {
     SurfaceEval::new(&Surface::Cylinder {
         frame: world(),
-        radius: 10.0,
+        radius,
     })
     .unwrap()
 }
@@ -93,4 +98,25 @@ fn a_cylinder_turns_back_through_the_plane_past_a_quarter_turn() {
         flat.meets_plane_before(Vec3::ZERO, ahead, normal, 1e-6),
         None
     );
+}
+
+/// How far before the point the meeting lies says whether there is one, not the angle the way comes
+/// to the plane at. On a cylinder of radius 1e6 the point 5e-4 round past the turn has its meeting
+/// 1e-3 before it, at 5e-10 radians: found. 2e-7 past it the meeting is 4e-7 before: within 1e-6 of
+/// the point, so none. The same two lengths on the cylinder of radius 10.
+#[test]
+fn a_meeting_is_told_by_its_distance_from_the_point_at_any_radius() {
+    let normal = Vec3::new(-1.0, 0.0, 0.0);
+    for radius in [10.0, 1e6] {
+        let c = cylinder_of(radius);
+        let at = |u: f64| {
+            let (s, c) = det::sin_cos(u);
+            Vec3::new(radius * c, radius * s, 5.0)
+        };
+        for (past, met) in [(5e-4, true), (2e-7, false)] {
+            let to = at(PI + past / radius);
+            let before = c.meets_plane_before(at(FRAC_PI_2), to, normal, 1e-6);
+            assert_eq!(before.is_some(), met, "{radius} {past}: {before:?}");
+        }
+    }
 }

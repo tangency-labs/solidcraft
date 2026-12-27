@@ -11,7 +11,8 @@
 //! point of the curve is nearest its far edge, so it lies under all of the curve that it can. Where the
 //! sweep meets the sheet or its extension a second time (the far side of a tube open along one side) it
 //! is kept to half way there. A curve that goes round a sheet, closed (a tube's end) or more than half
-//! way, has no one normal: its tool is the plane it lies in.
+//! way, has no one normal: its tool is the plane it lies in. A closed one that turns out to lie beside the
+//! extension on that plane, going round none of it ([`solidcore_ops::curve_spread::ring_apart`]), is refused.
 //!
 //! A curve that crosses the sheet as it was is told by splitting that sheet with the same tool
 //! ([`crosses_the_sheet`]). One that crosses the picked edge itself is taken: the sheet ends on it,
@@ -52,8 +53,9 @@ use crate::{KernelError, PathSeg, Result, SplitTool};
 /// # Errors
 /// [`KernelError::Invalid`] for no curve, pieces that don't join into one, an Angle extension (not
 /// supported yet), a curve the extension never comes to lie under, one that crosses the sheet anywhere
-/// but across a picked edge, and one round the sheet that lies in no plane; [`KernelError::Failed`] where
-/// the new edge could not be measured against the curve; and [`super::extend_surface`]'s, up to that tool.
+/// but across a picked edge, one round the sheet that lies in no plane, and a closed one that goes round
+/// none of the extension; [`KernelError::Failed`] where the new edge could not be measured against the curve;
+/// and [`super::extend_surface`]'s, up to that tool.
 pub fn extend_up_to_curve(
     body: &Body,
     at: &[Vec3],
@@ -384,6 +386,7 @@ fn plane_round(chain: &[PathSeg], middles: &[Vec3], on: f64) -> Result<Round> {
 /// lie on the extension: there, where it is more than that.
 ///
 /// # Errors
+/// [`KernelError::Invalid`] where the curve is closed and the new edge, on its plane, lies beside it;
 /// [`KernelError::Failed`] where the new edge is not found or can't be measured.
 fn off_the_curve(body: &Body, out: &Body, tool: &SplitTool, chain: &[PathSeg]) -> Result<Vec<ExtendNote>> {
     let on = (10.0 * out.tolerance().max(body.tolerance())).max(out.size() * 1e-6);
@@ -391,13 +394,24 @@ fn off_the_curve(body: &Body, out: &Body, tool: &SplitTool, chain: &[PathSeg]) -
     if new.is_empty() {
         return Err(KernelError::Failed("extend: the extension's new edge could not be found to measure it against the curve".into()));
     }
+    let curve = crate::point_path::record_curves_of_path(chain)?;
+    if closes(chain)
+        && let SplitTool::Plane(plane) = tool
+        && solidcore_ops::curve_spread::ring_apart(&new, &curve, plane.normal().into(), on)
+            .map_err(|e| failed("whether the curve goes round the extension", e.to_string()))?
+            == Some(true)
+    {
+        return Err(KernelError::Invalid(
+            "the closed curve goes round none of the extension: where the extension meets the curve's plane, it lies beside the curve".into(),
+        ));
+    }
     let told = (0.5 * crate::surfaces::stitch_reach(out.size())).max(WORKING);
     let sweep = match tool {
         SplitTool::Curves3d { wires } => wires.first().map(|w| [w.along.x, w.along.y, w.along.z]),
         _ => None,
     };
     let how = Reading { closed: closes(chain), sweep, on, within: 0.1 * told };
-    let spread = solidcore_ops::curve_spread::spread(&new, &crate::point_path::record_curves_of_path(chain)?, &how)
+    let spread = solidcore_ops::curve_spread::spread(&new, &curve, &how)
         .map_err(|e| failed("the new edge's distance from the curve", e.to_string()))?
         .ok_or_else(|| KernelError::Failed("extend: the new edge's distance from the curve could not be measured".into()))?;
     let beside = spread.beside.filter(|s| s.distance + spread.within > told);

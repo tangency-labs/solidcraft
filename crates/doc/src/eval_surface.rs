@@ -3499,15 +3499,25 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
 
 /// The curves of `ss` a Surface Extend goes up to, each as its exact segments end to end: those
 /// named by `ids`, planar or in space; none named, its 3D curves with `in_space`, else every planar
-/// curve that is not construction geometry. A curve known only as points is refused: the new edge
-/// would not be the curve's.
+/// curve that is not construction geometry. A curve known only as points, or a spline the sketch
+/// gives only the lines between points on it of ([`solidcraft_sketch::Sketch::exact_segs`]), is
+/// refused: the new edge would not be the curve's.
 fn curves_to_extend_to(ss: &SolvedSketch, ids: &[String], in_space: bool) -> Result<Vec<Vec<kernel::PathSeg>>> {
     if ids.len() > MAX_CHAIN_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
     }
-    let planar = |i: usize| -> Vec<kernel::PathSeg> {
-        let segs = ss.sketch.exact_segs(i).unwrap_or_else(|| ss.sketch.segs(i));
-        segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect()
+    let planar = |i: usize| -> Result<Vec<kernel::PathSeg>> {
+        let segs = match (ss.sketch.exact_segs(i), ss.sketch.curves.get(i)) {
+            (Some(segs), _) => segs,
+            (None, Some(c)) if c.kind.is_freeform() => {
+                return Err(DocError::Invalid(format!(
+                    "not supported yet: extending up to curve `{}`, a rational spline or one of high degree the sketch has only as lines between points on it",
+                    c.id
+                )));
+            }
+            (None, _) => ss.sketch.segs(i),
+        };
+        Ok(segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect())
     };
     let space = |w: &solidcraft_sketch::Wire| -> Result<Vec<kernel::PathSeg>> {
         crate::eval::wire_path(w)?.ok_or_else(|| {
@@ -3520,7 +3530,7 @@ fn curves_to_extend_to(ss: &SolvedSketch, ids: &[String], in_space: bool) -> Res
     let curves: Vec<Vec<kernel::PathSeg>> = if !ids.is_empty() {
         ids.iter()
             .map(|id| match (ss.sketch.curve_index(id), ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
-                (Some(i), _) => Ok(planar(i)),
+                (Some(i), _) => planar(i),
                 (None, Some(w)) => space(w),
                 (None, None) => Err(DocError::Unknown(format!("curve `{id}` in sketch `{}`", ss.name))),
             })
@@ -3528,7 +3538,7 @@ fn curves_to_extend_to(ss: &SolvedSketch, ids: &[String], in_space: bool) -> Res
     } else if in_space {
         ss.sketch.wires.iter().map(space).collect::<Result<_>>()?
     } else {
-        ss.sketch.curves.iter().enumerate().filter(|(_, c)| !c.construction).map(|(i, _)| planar(i)).collect()
+        ss.sketch.curves.iter().enumerate().filter(|(_, c)| !c.construction).map(|(i, _)| planar(i)).collect::<Result<_>>()?
     };
     let curves: Vec<_> = curves.into_iter().filter(|segs| !segs.is_empty()).collect();
     if curves.is_empty() {
@@ -4520,6 +4530,47 @@ mod tests {
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();
+    }
+
+    /// Extend up to a sketch curve takes a line, an arc or a spline as its exact pieces. A weighted cubic that is
+    /// no conic has none, only lines between points on it: refused, by its id and among all the sketch's curves,
+    /// and not taken where it is construction geometry.
+    #[test]
+    fn a_curve_a_sketch_has_no_exact_pieces_of_is_not_extended_up_to() {
+        use solidcraft_sketch::{CurveKind, Nurbs};
+        let made = |weights: Option<Vec<f64>>, construction: bool| {
+            let mut sketch = solidcraft_sketch::Sketch::default();
+            let mut at = |x: f64, y: f64| sketch.add_point(Vec2::new(x, y), None).unwrap();
+            let pts = vec![at(0.0, 0.0), at(10.0, 5.0), at(20.0, 5.0), at(30.0, 0.0)];
+            let (from, to) = (at(0.0, -9.0), at(30.0, -9.0));
+            let nurbs = weights.map(|weights| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights });
+            let kind = CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() };
+            let spline = sketch.add_curve(kind, Some("spline")).unwrap();
+            sketch.curves[spline].construction = construction;
+            sketch.add_line_pts(from, to, Some("line")).unwrap();
+            SolvedSketch {
+                feature: 1,
+                name: "S".into(),
+                plane: Plane::XY,
+                report: solidcraft_sketch::solve(&mut sketch.clone()),
+                profiles: Vec::new(),
+                sketch,
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let taken = |ss: &SolvedSketch, ids: &[&str]| {
+            curves_to_extend_to(ss, &ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(), false).map_err(|e| e.to_string())
+        };
+        let weighted = made(Some(vec![1.0, 2.0, 0.5, 1.0]), false);
+        for ids in [&["spline"][..], &[]] {
+            let e = taken(&weighted, ids).unwrap_err();
+            assert!(e.contains("not supported yet: extending up to curve `spline`"), "{e}");
+        }
+        assert_eq!(taken(&weighted, &["line"]).unwrap().len(), 1);
+        assert_eq!(taken(&made(Some(vec![1.0, 2.0, 0.5, 1.0]), true), &[]).unwrap().len(), 1);
+        let plain = taken(&made(None, false), &["spline"]).unwrap();
+        assert!(matches!(plain[0][..], [kernel::PathSeg::Curve { seg: Seg2::Cubic { .. }, .. }]), "{plain:?}");
     }
 
     /// Lines drawn over two chords of a spline known only by points keep their corner: the spline

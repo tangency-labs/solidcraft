@@ -293,6 +293,23 @@ fn a_curve_drawn_over_the_other_arm_of_a_u_is_refused() {
     }
 }
 
+/// A curve's sheet spans its heights from the curve's straight run-on, which climbs with it. The line over the left
+/// arm from 4 below the U to 2 below comes to it at the right arm's edge, 20 on, so a sheet of 1 either way
+/// meets that edge there and is stopped half way, though the edge is 2 above the line's end. Level with that end
+/// the run-on would pass the edge by 2 and not be stopped.
+#[test]
+fn a_run_on_that_climbs_is_stopped_where_it_meets_the_other_arm() {
+    let over_the_arm = |from: f64, to: f64| {
+        let segs = vec![solidcraft_kernel_api::SpaceSeg::Line { a: at(0.0, 30.0, from), b: at(20.0, 30.0, to) }];
+        let wires = vec![crate::splitface::SweptCurve { segs, along: Vec3::Z, span: Some([-1.0, 1.0]), run_on: [None; 2] }];
+        run_on_to_gaps(&a_u(), &[0], &[0], &SplitTool::Curves3d { wires }, 1e-5).unwrap()
+    };
+    let Some(SplitTool::Curves3d { wires }) = over_the_arm(-4.0, -2.0) else { panic!("not stopped") };
+    let [crate::splitface::SweptCurve { run_on: [None, Some(room)], .. }] = wires.as_slice() else { panic!("{wires:?}") };
+    assert!((room - 10.0).abs() < 1e-9, "{room}");
+    assert!(over_the_arm(-2.0, -2.0).is_none());
+}
+
 /// Both arms of a U picked at once: the line y = 50 is past the left one's edge and 10 short of the right one's.
 /// The right arm would have to be cut back from 60 to 50, no part of it past its edge: refused, whether the line is
 /// drawn over both arms or over the left one alone.
@@ -394,6 +411,35 @@ fn a_cylinder_of_270_degrees_keeps_its_other_edge() {
             assert_eq!((out.face_count(), out.edge_count()), (1, 4), "{what}");
         }
     }
+}
+
+/// A closed curve that goes round none of the extension: the square's extension meets the plane x = 27 along
+/// y = 0 to 20, far from a circle of radius 1 there at y = 100, and beside one at z = 8. The circle round all of
+/// that line ends the sheet at its plane, 27 · 20. A tube's rim lies beside a circle to its side, and outside one
+/// a little smaller than itself, which it goes round.
+#[test]
+fn a_closed_curve_beside_the_extension_is_refused() {
+    let ring = |c: Vec3, r: f64, axis: Vec3, out: Vec3| {
+        let half = |a: Vec3| PathSeg::Arc { a, center: c, axis, angle: PI };
+        vec![vec![half(c + out * r), half(c - out * r)]]
+    };
+    let upright = |y: f64, z: f64, r: f64| ring(at(27.0, y, z), r, Vec3::X, Vec3::Y);
+    let level = |x: f64, r: f64| ring(at(x, 0.0, 26.0), r, Vec3::Z, Vec3::X);
+    let rim = [at(0.0, 10.0, 20.0)];
+    let told = [
+        up_to(&sheet(), &EDGE, &upright(100.0, 0.0, 1.0), ExtendMode::Natural),
+        up_to(&sheet(), &EDGE, &upright(10.0, 8.0, 5.0), ExtendMode::Natural),
+        up_to(&cylinder(TAU), &rim, &level(40.0, 10.0), ExtendMode::Natural),
+    ];
+    for refused in told {
+        let refused = refused.map(|(b, n)| (area(&b), n));
+        assert!(matches!(&refused, Err(KernelError::Invalid(m)) if m.contains("goes round none of the extension")), "{refused:?}");
+    }
+    let (out, _) = up_to(&sheet(), &EDGE, &upright(10.0, 0.0, 30.0), ExtendMode::Natural).unwrap();
+    assert!(rel(area(&out), 540.0) < 1e-9, "{}", area(&out));
+    let (out, notes) = up_to(&cylinder(TAU), &rim, &level(0.0, 9.0), ExtendMode::Natural).unwrap();
+    assert!(rel(area(&out), 520.0 * PI) < 1e-3, "{}", area(&out)); // (measured on meshes)
+    assert!(matches!(notes.as_slice(), [ExtendNote::PassesCurveBy { distance, .. }] if (distance - 1.0).abs() < 1e-3), "{notes:?}");
 }
 
 /// A closed tube, 20 high, up to the slanted ellipse z = 26 + 0.3 x round it: 6 higher in the mean, 20 π · 26, up

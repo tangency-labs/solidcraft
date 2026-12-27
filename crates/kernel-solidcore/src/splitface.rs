@@ -258,8 +258,10 @@ pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool
         let ends = [first.along(0.0).map(|(p, t)| (p, -t)), last.along(1.0)];
         let [low, high] = w.span.unwrap_or(ALL);
         for (end, room) in ends.into_iter().zip(&mut w.run_on) {
-            let Some((p, way)) = end.and_then(|(p, t)| Some((p, v3(cs::way_across(a3(t), a3(w.along))?)))) else { continue };
-            // The run-on's plane: how far on from the end, and how high along the sweep.
+            let Some((p, (way, climb))) = end.and_then(|(p, t)| Some((p, cs::way_across(a3(t), a3(w.along))?))) else { continue };
+            let way = v3(way);
+            // The run-on's plane: how far on from the end, and how high along the sweep. The sheet spans its
+            // heights from the run-on itself, which climbs with the curve's tangent.
             let plane = Plane { origin: p, x: way, y: w.along };
             let mut met: Vec<f64> = Vec::new();
             for e in &rim {
@@ -275,7 +277,8 @@ pub(crate) fn run_on_to_gaps(body: &Body, faces: &[usize], sheet: &[usize], tool
                     let [far, up] = cs::on_and_up(a3(p), a3(way), a3(w.along), a3(q));
                     Vec2::new(far, up)
                 });
-                met.extend(points.into_iter().chain(along).filter(|q| q.x >= -on && q.y >= low - on && q.y <= high + on).map(|q| q.x));
+                let over = |q: &Vec2| cs::over_run_on([q.x, q.y], climb);
+                met.extend(points.into_iter().chain(along).filter(|q| q.x >= -on && over(q) >= low - on && over(q) <= high + on).map(|q| q.x));
             }
             met.sort_by(f64::total_cmp);
             // Where the run-on has left the part the curve is over: at once where its end is on the edge of it,

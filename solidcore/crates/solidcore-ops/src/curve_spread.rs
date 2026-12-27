@@ -3,7 +3,9 @@
 //! kernel measures and bounds.
 
 use solidcore::curve::from_parameters::{from_parameters, EdgeCurve};
+use solidcore::eval::Curve as KernelRecord;
 use solidcore::geom::vector3d::Vec3;
+use solidcore::kernel::Kernel;
 use solidcore::query::curve_spread as k;
 use solidcore_record::brep::{check_curve, check_interval, Budget, Curve};
 
@@ -61,21 +63,9 @@ pub fn spread(curves: &[Piece], chain: &[Piece], how: &Reading) -> Result<Option
     if curves.is_empty() || chain.is_empty() || !finite {
         return Err(Error::Argument);
     }
-    let traced = |(c, _): &Piece| matches!(c, Curve::SurfaceIntersection { .. });
     if curves.iter().chain(chain).any(traced) {
         return Ok(None);
     }
-    let records = |pieces: &[Piece]| {
-        pieces
-            .iter()
-            .map(|(c, over)| {
-                check_curve(c, &mut Budget::input()).map_err(|_| Error::Argument)?;
-                check_interval(over, c.natural()).map_err(|_| Error::Argument)?;
-                let record = solidcore_convert::curve(c).map_err(|_| Error::Argument)?;
-                Ok((record, *over))
-            })
-            .collect::<Result<Vec<_>>>()
-    };
     let (curves, chain) = (records(curves)?, records(chain)?);
     let how = k::Reading {
         closed: how.closed,
@@ -88,13 +78,7 @@ pub fn spread(curves: &[Piece], chain: &[Piece], how: &Reading) -> Result<Option
         at: [s.at.x, s.at.y, s.at.z],
     };
     run("curve_spread::spread", |kernel| {
-        let made = |pieces: &[(_, [f64; 2])]| {
-            pieces
-                .iter()
-                .map(|(record, over)| from_parameters(kernel, record, *over))
-                .collect::<solidcore::Result<Vec<EdgeCurve>>>()
-        };
-        let (curves, chain) = (made(&curves)?, made(&chain)?);
+        let (curves, chain) = (made(kernel, &curves)?, made(kernel, &chain)?);
         let found = k::spread(kernel, &curves, &chain, &how)?;
         Ok(found.map(|s| Spread {
             beside: s.beside.map(stray),
@@ -102,6 +86,61 @@ pub fn spread(curves: &[Piece], chain: &[Piece], how: &Reading) -> Result<Option
             within: s.within,
         }))
     })
+}
+
+/// Whether the curves `curves` all lie apart from the closed curve `ring` (its curves end to end)
+/// on the plane square to the unit `normal` that both lie on: neither comes within `on` of the
+/// other or goes round any of it ([`solidcore::query::ring_apart`]). `None` as [`spread`]'s.
+///
+/// # Errors
+/// As [`spread`]'s.
+pub fn ring_apart(
+    curves: &[Piece],
+    ring: &[Piece],
+    normal: [f64; 3],
+    on: f64,
+) -> Result<Option<bool>> {
+    if curves.is_empty() || ring.is_empty() || !normal.iter().chain([&on]).all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    if curves.iter().chain(ring).any(traced) {
+        return Ok(None);
+    }
+    let (curves, ring) = (records(curves)?, records(ring)?);
+    let [x, y, z] = normal;
+    run("curve_spread::ring_apart", |kernel| {
+        let (curves, ring) = (made(kernel, &curves)?, made(kernel, &ring)?);
+        solidcore::query::ring_apart::ring_apart(kernel, &curves, &ring, Vec3::new(x, y, z), on)
+    })
+}
+
+/// Whether a curve is a traced intersection, which has no form to read it by.
+fn traced((c, _): &Piece) -> bool {
+    matches!(c, Curve::SurfaceIntersection { .. })
+}
+
+/// A checked record curve in the kernel's form, and its interval.
+type Checked = (KernelRecord, [f64; 2]);
+
+/// `pieces` checked, in the kernel's form.
+fn records(pieces: &[Piece]) -> Result<Vec<Checked>> {
+    pieces
+        .iter()
+        .map(|(c, over)| {
+            check_curve(c, &mut Budget::input()).map_err(|_| Error::Argument)?;
+            check_interval(over, c.natural()).map_err(|_| Error::Argument)?;
+            let record = solidcore_convert::curve(c).map_err(|_| Error::Argument)?;
+            Ok((record, *over))
+        })
+        .collect()
+}
+
+/// The kernel's curves of `pieces`.
+fn made(kernel: &Kernel, pieces: &[Checked]) -> solidcore::Result<Vec<EdgeCurve>> {
+    pieces
+        .iter()
+        .map(|(record, over)| from_parameters(kernel, record, *over))
+        .collect()
 }
 
 #[cfg(test)]

@@ -200,11 +200,19 @@ pub fn run_on_across(at: [f64; 3], along: [f64; 3], dir: [f64; 3], far: f64) -> 
     k::run_on_across(vec(at), vec(along), vec(dir), far).map(arr)
 }
 
-/// The unit direction the run-on past a tangent `along` goes in across the sweep `dir`
-/// ([`k::way_across`]); `None` for a tangent along `dir`.
+/// The unit direction the run-on past a tangent `along` goes in across the sweep `dir`, and how
+/// much it climbs along `dir` for each unit that way ([`k::way_across`]); `None` for a tangent
+/// along `dir`.
 #[must_use]
-pub fn way_across(along: [f64; 3], dir: [f64; 3]) -> Option<[f64; 3]> {
-    k::way_across(vec(along), vec(dir)).map(arr)
+pub fn way_across(along: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], f64)> {
+    k::way_across(vec(along), vec(dir)).map(|(way, climb)| (arr(way), climb))
+}
+
+/// How high along the sweep over a run-on that climbs `climb` for each unit on a place `far` on and
+/// `up` from the curve's end lies ([`k::over_run_on`]).
+#[must_use]
+pub fn over_run_on(far_up: [f64; 2], climb: f64) -> f64 {
+    k::over_run_on(far_up, climb)
 }
 
 /// How far on from `at` along `way`, and how high along the sweep `dir`, `p` lies
