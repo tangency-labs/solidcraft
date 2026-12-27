@@ -1,4 +1,5 @@
-//! Software-Vulkan witness for straight compatibility beams crossing 32 mesh occurrences.
+//! Vulkan witnesses for dielectric scattering and straight beams crossing 32 mesh occurrences.
+//! Defaults to software Vulkan. Pass --hardware to require a GPU.
 //! Uploads boundary triangles directly to exercise the production WGSL trace, not scene admission.
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
@@ -22,6 +23,17 @@ fn crossing_witness() {
     let v=straight_shadow_visibility(vec3(0.23,0.37,0.0),vec3(0.0,0.0,1.0),99.0,MISS);
     witness[0]=vec4(v.transmission,f32(v.error));
     witness[1]=vec4(f32(witness_crossings),0.0,0.0,0.0);
+}
+
+// Each invocation owns both vec4s of its case, including the input.
+@compute @workgroup_size(1)
+fn angle_witness(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = 2u * id.x;
+    let c = witness[i];
+    let d = vec3(sqrt(max(0.0, 1.0-c.z*c.z)), 0.0, -c.z);
+    let s = smooth_interface(d, vec3(0.0,0.0,1.0), c.x, c.y, c.w);
+    witness[i] = vec4(s.direction, s.weight);
+    witness[i+1u] = vec4(s.reflectance, select(0.0,1.0,s.transmitted), 0.0, 0.0);
 }
 "#
 );
@@ -92,23 +104,34 @@ fn capture(
     let triangles = upload(device, &triangles, wgpu::BufferUsages::STORAGE);
     let node = upload(device, &node, wgpu::BufferUsages::STORAGE);
     let output = upload(device, &[0; 8], wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let entries = [(0, &camera), (1, &triangles), (2, &node), (8, &output)]
+        .map(|(binding, buffer)| wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() });
+    let values = dispatch(device, queue, pipeline, &entries, &output)?;
+    Ok(([values[0], values[1], values[2], values[3]], values[4] as u32))
+}
+
+fn dispatch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::ComputePipeline,
+    entries: &[wgpu::BindGroupEntry<'_>],
+    output: &wgpu::Buffer,
+) -> Result<Vec<f32>> {
     let readout = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 32,
+        size: output.size(),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let entries = [(0, &camera), (1, &triangles), (2, &node), (8, &output)]
-        .map(|(binding, buffer)| wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
+        pass.dispatch_workgroups((output.size() / 32).try_into()?, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&output, 0, &readout, 0, 32);
+    encoder.copy_buffer_to_buffer(output, 0, &readout, 0, output.size());
     let index = queue.submit([encoder.finish()]);
     let (tx, rx) = mpsc::channel();
     let slice = readout.slice(..);
@@ -118,19 +141,87 @@ fn capture(
     device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(10)) })?;
     rx.recv_timeout(Duration::from_secs(5))??;
     let bytes = slice.get_mapped_range()?;
-    let read = |i: usize| {
-        let j = i * 4;
-        f32::from_le_bytes([bytes[j], bytes[j + 1], bytes[j + 2], bytes[j + 3]])
-    };
-    Ok((std::array::from_fn(read), read(4) as u32))
+    Ok(bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect())
+}
+
+// Snell and unpolarized Fresnel in f64, independently of the shader's f32 arithmetic.
+fn reference(case: [f32; 4]) -> [f64; 6] {
+    let [ni, nt, ci, u] = case.map(f64::from);
+    let si = (1.0 - ci * ci).sqrt();
+    if ni == nt {
+        return [si, 0., -ci, 1., 0., 1.];
+    }
+    let st = ni * si / nt;
+    if st >= 1.0 {
+        return [si, 0., ci, 1., 1., 0.];
+    }
+    let ct = (1. - st * st).sqrt();
+    let r = |a: f64, b: f64| ((a - b) / (a + b)).powi(2);
+    let f = (r(ni * ci, nt * ct) + r(nt * ci, ni * ct)) / 2.;
+    if u < f { [si, 0., ci, 1., f, 0.] } else { [st, 0., -ct, (ni / nt).powi(2), f, 1.] }
+}
+
+fn check_angles(device: &wgpu::Device, queue: &wgpu::Queue, shader: &wgpu::ShaderModule) -> Result<()> {
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: shader,
+        entry_point: Some("angle_witness"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let mut cases = Vec::new();
+    for (ni, nt) in [(1_f32, 1.52_f32), (1.52, 1.), (1.52, 1.33), (1.33, 1.52), (1.33, 1.33)] {
+        let mut cosines = vec![1., 0.9, 0.5, 0.1, 0.];
+        if ni > nt {
+            let critical = (1. - (nt / ni).powi(2)).sqrt();
+            // Stay clear of the f32 branch ambiguity at exactly the critical angle.
+            cosines.extend([critical - 0.001, critical + 0.001]);
+        }
+        for ci in cosines {
+            for u in [0., 0.5, 0.99999] {
+                cases.push([ni, nt, ci, u]);
+            }
+        }
+    }
+    let mut words = Vec::new();
+    for case in &cases {
+        words.extend(case.map(f32::to_bits));
+        words.extend([0; 4]);
+    }
+    let output = upload(device, &words, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let entries = [wgpu::BindGroupEntry { binding: 8, resource: output.as_entire_binding() }];
+    let values = dispatch(device, queue, &pipeline, &entries, &output)?;
+    let mut worst = 0_f64;
+    for (i, &case) in cases.iter().enumerate() {
+        for (j, expected) in reference(case).into_iter().enumerate() {
+            let got = f64::from(values[8 * i + j]);
+            let error = (expected - got).abs();
+            if !expected.is_finite() || !got.is_finite() || error > 0.00002 || (j == 5 && error != 0.) {
+                return Err(format!("case {case:?} channel {j}: expected {expected}, got {got}").into());
+            }
+            worst = worst.max(error);
+        }
+    }
+    println!("{} dielectric cases passed, maximum absolute error {worst:e}", cases.len());
+    Ok(())
 }
 
 fn main() -> Result<()> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() }))?;
-    assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let hardware = std::env::args().any(|arg| arg == "--hardware");
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: !hardware, ..Default::default() }))?;
+    let info = adapter.get_info();
+    println!("{} {:?}", info.name, info.device_type);
+    if !matches!(
+        (hardware, info.device_type),
+        (false, wgpu::DeviceType::Cpu) | (true, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu)
+    ) {
+        return Err("unexpected Vulkan adapter".into());
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
     let (aging, _) = include_str!("../src/path/aging.wgsl").split_once("fn aged_surface(").ok_or("missing legacy aging mask boundary")?;
     // Count only real trace invocations in the production compatibility
@@ -148,6 +239,7 @@ fn main() -> Result<()> {
         compilation_options: Default::default(),
         cache: None,
     });
+    check_angles(&device, &queue, &shader)?;
     let f0 = ((1.52_f32 - 1.0) / (1.52 + 1.0)).powi(2);
     let regular = capture(&device, &queue, &pipeline, false, false, false)?;
     let nonconvex = capture(&device, &queue, &pipeline, true, false, false)?;
