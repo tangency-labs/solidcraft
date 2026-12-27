@@ -963,7 +963,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 append_warning(
                     warning,
                     format!(
-                        "Match keeps only the face it rebuilds, as matches saved by earlier versions do: `{body}` loses its other faces ({gone}). To keep them, make the match again, or edit it with `keep_other_faces: true` in a script."
+                        "Match keeps only the face it rebuilds, as matches saved by earlier versions do: `{body}` loses its other faces ({gone}). To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again."
                     ),
                 );
             }

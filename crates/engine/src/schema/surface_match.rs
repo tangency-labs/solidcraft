@@ -37,7 +37,9 @@ pub struct MatchSurfaceParams {
     /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
     /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
     /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
-    /// matches saved before the others were kept do.
+    /// matches saved before the others were kept do. With the others kept, a face whose curved far
+    /// side one of them shares can have more control points: an Edit Face made on it before then keeps
+    /// its shape on the new net and says so, or is refused and asks to be edited again.
     #[serde(default)]
     pub keep_other_faces: Option<bool>,
     // Not `FeatureCommon`: a match makes no body, so `body_name` and `body_names` would do

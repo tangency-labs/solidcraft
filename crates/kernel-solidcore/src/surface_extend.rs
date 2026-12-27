@@ -1310,34 +1310,43 @@ pub(crate) fn runs_on(body: &Body, shared: &[usize], e: &brep::Edge, tol: f64) -
 /// An edge's curve, read for its distance from points ([`runs_on`]).
 pub(crate) struct EdgeSearch {
     curve: ExactCurve,
-    interval: [f64; 2],
-    /// Its two ends.
-    ends: [Vec3; 2],
-    /// How many even samples the nearest is looked for from: eight to each knot span, as a curve
-    /// of many spans needs ([`crate::surfaces::nearest_parameter_in`]), and 64 at least.
+    /// The knot spans of its interval, each searched on its own: however narrow a span is beside
+    /// the others, it can hold as much of the curve.
+    spans: Vec<[f64; 2]>,
+    /// The curve's points at the ends of the spans.
+    ends: Vec<Vec3>,
+    /// How many even samples of a span the nearest is looked for from
+    /// ([`crate::surfaces::nearest_parameter_in`]): eight, and 64 at least along the edge.
     samples: usize,
 }
 
 impl EdgeSearch {
     /// `None` where the curve, or its point at one of the samples, can't be read: what is nearest
     /// may then be the part that is missing.
-    pub(crate) fn of(curve: &brep::Curve, interval: [f64; 2]) -> Option<EdgeSearch> {
-        let spans = match curve {
-            brep::Curve::Spline { knots, .. } | brep::Curve::RationalSpline { knots, .. } => knots.windows(2).filter(|w| w[1] > w[0]).count(),
-            _ => 1,
+    pub(crate) fn of(curve: &brep::Curve, [a, b]: [f64; 2]) -> Option<EdgeSearch> {
+        let knots = match curve {
+            brep::Curve::Spline { knots, .. } | brep::Curve::RationalSpline { knots, .. } => knots.as_slice(),
+            _ => &[],
         };
-        let samples = (8 * spans).max(64);
+        let mut breaks = vec![a];
+        breaks.extend(knots.iter().copied().filter(|k| a < *k && *k < b));
+        breaks.push(b);
+        breaks.dedup();
+        let spans: Vec<[f64; 2]> = breaks.iter().copied().zip(breaks.iter().copied().skip(1)).map(|(a, b)| [a, b]).collect();
+        let samples = 64_usize.div_ceil(spans.len().max(1)).max(8);
         let curve = ExactCurve::read(curve).ok()?;
-        let [a, b] = interval;
-        let read = (0..=samples).all(|k| curve.point(a + (b - a) * k as f64 / samples as f64).is_some());
-        let ends = [curve.point(a)?, curve.point(b)?];
-        read.then_some(EdgeSearch { curve, interval, ends, samples })
+        let read = |[a, b]: &[f64; 2]| (0..=samples).all(|k| curve.point(a + (b - a) * k as f64 / samples as f64).is_some());
+        if !spans.iter().all(read) {
+            return None;
+        }
+        let ends = breaks.iter().map(|t| curve.point(*t)).collect::<Option<Vec<_>>>()?;
+        Some(EdgeSearch { curve, spans, ends, samples })
     }
 
     /// How far `p` is from the edge.
     pub(crate) fn distance(&self, p: Vec3) -> f64 {
-        let ends = self.ends.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min);
-        crate::surfaces::nearest_parameter_in(&self.curve, self.interval, p, self.samples).map_or(ends, |(_, d)| d.min(ends))
+        let inside = self.spans.iter().filter_map(|s| crate::surfaces::nearest_parameter_in(&self.curve, *s, p, self.samples)).map(|(_, d)| d);
+        self.ends.iter().map(|q| q.dist(p)).chain(inside).fold(f64::INFINITY, f64::min)
     }
 }
 

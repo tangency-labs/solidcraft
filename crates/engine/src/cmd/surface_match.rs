@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -554,7 +554,7 @@ mod tests {
 
     #[cfg(feature = "solidcore")]
     /// What a match saved without the other faces says to get them back.
-    const TO_KEEP: &str = "To keep them, make the match again, or edit it with `keep_other_faces: true` in a script.";
+    const TO_KEEP: &str = "To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again.";
 
     #[cfg(feature = "solidcore")]
     /// #36287's design saved by 0.69.0 (its release CLI, the issue's repro), whose match kept
@@ -733,6 +733,23 @@ mod tests {
         assert!((thick - 460.0).abs() < 1e-3 || (thick - 540.0).abs() < 1e-3, "both faces are thickened: {thick} mm³");
         run(&mut s, "edit.undo", json!({}));
         as_saved(&mut s, "the edit of D undone");
+
+        // `C`'s kept side is curved and shared, so it may be built closer, on more control points:
+        // its Edit Face then says so, in its warning or its refusal, and only then.
+        let net = |s: &mut Session| {
+            let on = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+            run(s, "model.control_net", json!({"body": "C", "face": [100.0 - on, on, 7]}))["count"].clone()
+        };
+        let was = net(&mut s);
+        keep_others(&mut s, "Match C");
+        let now = net(&mut s);
+        let edit = s.model.result(s.doc.find_feature("Edit C").unwrap().id).cloned().unwrap();
+        let said = edit.error.or(edit.warning).unwrap_or_default();
+        println!("C's net {was} -> {now}, Edit C: {said:?}");
+        assert!(was.is_array() || was.is_object(), "{was}");
+        assert_eq!(said.contains("its control net changed from"), was != now, "{was} -> {now}: {said}");
+        run(&mut s, "edit.undo", json!({}));
+        as_saved(&mut s, "the edit of C undone");
     }
 
     #[cfg(feature = "solidcore")]

@@ -614,6 +614,22 @@ fn a_point_on_an_edge_of_many_spans_is_found_there() {
     }
 }
 
+/// A polyline through (0, 0), (10, 0), (0, 1) and (9, 0) whose first two legs take a thousandth of its
+/// parameter interval each. A point on either leg, or at a corner, is found there; (5, 3) is
+/// 25/√101 = 2.4876 mm from the second leg (on x + 10y = 10, the foot at (4.752, 0.525)), 2.5399 from
+/// the third and 3 from the first. Even samples over the whole interval missed both legs, and gave 1 mm for
+/// the corner (10, 0).
+#[test]
+fn a_point_on_a_narrow_span_is_found_there() {
+    let knots = vec![0.0, 0.0, 0.001, 0.002, 1.0, 1.0];
+    let points = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0], [9.0, 0.0, 0.0]];
+    let edge = crate::surface_extend::EdgeSearch::of(&b::Curve::Spline { knots, points }, [0.0, 1.0]).unwrap();
+    for (x, y, want) in [(10.0, 0.0, 0.0), (3.3, 0.0, 0.0), (8.0, 0.2, 0.0), (9.0, 0.0, 0.0), (5.0, 3.0, 2.487_592_975_5)] {
+        let d = edge.distance(v(x, y, 0.0));
+        assert!((d - want).abs() < 1e-6, "({x}, {y}): {d} for {want}");
+    }
+}
+
 /// The two ends of an edge.
 fn edge_ends(e: &b::Edge) -> [Vec3; 2] {
     let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
