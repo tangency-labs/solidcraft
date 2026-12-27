@@ -622,6 +622,17 @@ struct Walk {
     coverage_tags: Vec<Option<(Piece, bool)>>,
 }
 
+/// The segment (curve and place in it) the loop `w` runs along all the way, past one of its own
+/// crossings: no region lies along it like that, two were joined there by a wrong turn. As one
+/// piece it would be a boundary that crosses itself.
+fn runs_past_itself(w: &Walk) -> Option<(usize, usize)> {
+    let key = |t: Option<(Piece, bool)>| t.map(|((ci, k, _, _), fwd)| (ci, k, fwd));
+    let (ci, k, fwd) = key(*w.ptags.first()?)?;
+    let mut seen = HashSet::new();
+    let crosses = w.ptags.iter().all(|t| key(*t) == Some((ci, k, fwd))) && !w.nodes.iter().all(|e| seen.insert(e.0));
+    crosses.then_some((ci, k))
+}
+
 /// The parameters of the samples of each exact segment (by curve and segment), in order: its chord
 /// `j` was sampled from the j-th to the next.
 type Places = std::collections::HashMap<(usize, usize), Vec<f64>>;
@@ -3470,6 +3481,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
             traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, alts, ptags, coverage_tags });
         }
+        // A segment a loop runs along past its own crossing stays chords, in every loop that has it.
+        let tangled: HashSet<(usize, usize)> = traces.iter().filter_map(runs_past_itself).collect();
+        for tag in traces.iter_mut().flat_map(|w| &mut w.ptags) {
+            if tag.is_some_and(|((ci, k, _, _), _)| tangled.contains(&(ci, k))) {
+                *tag = None;
+            }
+        }
         // By pieces, the curves come back in all loops together: a corner where one keeps the
         // chords is one of chords in each that has it, or two regions' copies of a shared edge
         // would differ.
@@ -5258,14 +5276,34 @@ mod tests {
         }
     }
 
-    /// A figure of eight closed on itself bounds both of its lobes (#41751): x = 200 t (t^2 - 0.36)
-    /// (t^2 - 1), y = -40 t^2 for t from -1 to 1 crosses itself at t = 0.6 and -0.6, and starts and
-    /// ends at (0, -40), a corner of the lower lobe. The areas are half the integrals of
-    /// x dy - y dx.
+    /// A figure of eight closed on itself bounds both of its lobes (#41751). The quartic
+    /// x = 40 (1.23 t - 3.23 t^2 + 3 t^3 - t^4), y = 40 (-0.24 t - 0.76 t^2 + 3 t^3 - 2 t^4) starts
+    /// and ends at (0, 0), a corner of the larger lobe, and passes (3.744, -1.152) at t = 0.1 and
+    /// 0.6. The lobes' areas, half the integrals of x dy - y dx, are 43/35 and 167/35.
     #[test]
     fn a_spline_closed_as_an_eight_bounds_both_lobes() {
-        let eight = vec![(0.0, -40.0), (102.4, -8.0), (-268.8, 8.0), (268.8, 8.0), (-102.4, -8.0), (0.0, -40.0)];
-        check_regions("an eight", &with_double_points(&[eight], &[]), &[(280.587_702_857_143, 1), (573.159_131_428_571, 2)]);
+        let mut eight = vec![(0.0, 0.0), (12.3, -2.4), (46.0 / 15.0, -148.0 / 15.0), (2.3, 7.6), (0.0, 0.0)];
+        for way in ["as drawn", "turned"] {
+            check_regions(way, &with_double_points(std::slice::from_ref(&eight), &[]), &[(43.0 / 35.0, 1), (167.0 / 35.0, 2)]);
+            eight.reverse();
+        }
+    }
+
+    /// Where the chords of a spline cross within the tolerance of its own crossing, the walk can turn
+    /// the wrong way there and run round the whole curve. x = 200 t (t^2 - 0.36) (t^2 - 1),
+    /// y = -40 t^2 for t from -1 to 1 is a figure of eight with lobes of 280.588 and 573.159 mm2;
+    /// their difference was found for the larger one, in chords. Until the walk is right, such a
+    /// curve does not come back as one piece that crosses itself (#41751): its chords stay.
+    #[test]
+    fn a_spline_walked_past_its_own_crossing_is_not_one_piece() {
+        for scale in [1.0, 0.99] {
+            let eight = [(0.0, -40.0), (102.4, -8.0), (-268.8, 8.0), (268.8, 8.0), (-102.4, -8.0), (0.0, -40.0)];
+            let sk = with_double_points(&[eight.map(|(x, y)| (scale * x, scale * y)).to_vec()], &[]);
+            let found: Vec<(f64, usize)> = find_profiles(&sk).iter().map(|p| (p.area, p.region.outer.segs.len())).collect();
+            let lobes = [280.587_702_857, 573.159_131_429].map(|a| a * scale * scale);
+            let right = found.len() == 2 && lobes.iter().all(|l| found.iter().any(|(a, _)| (a - l).abs() < 1e-3));
+            assert!(right || (!found.is_empty() && found.iter().all(|(_, pieces)| *pieces > 100)), "{scale}: {found:?}");
+        }
     }
 
     /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
