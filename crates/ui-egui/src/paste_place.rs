@@ -10,6 +10,7 @@
 use cad_values::Vec3;
 use egui::{Key, PointerButton, Response, Ui};
 use serde_json::{Value, json};
+use solidcraft_engine::solidcraft_geom::MeshGeom as _;
 
 use crate::SolveApp;
 use crate::ui_kit::Item;
