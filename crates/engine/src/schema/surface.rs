@@ -393,7 +393,7 @@ impl JsonSchema for OffsetDistance {
         let one = generator.subschema_for::<LengthExpr>();
         let varying = sizes_schema(
             generator,
-            "A distance that varies across the face: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. Flat faces only for now.",
+            "A distance that varies across the face: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. The places are kept on the sheet with the picks. Flat faces only for now.",
         );
         json_schema!({
             "description": "How far each face moves along its normal: one length for every face, or a list, one per point of `faces` in its order. Either may vary across the face.",

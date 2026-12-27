@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | [expr, …] (signed, along the faces' normals; 0 copies the faces; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} | [expr or {sizes}, …] (signed, along the faces' normals; 0 copies the faces; {sizes}: a distance that varies across a flat face, a size at each of two different places, changing evenly along the line through them and on at that rate past them, the places in world coordinates, where the sheet is shown; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -10961,6 +10961,290 @@ mod tests {
             let reply = edit(&mut s);
             on_part(&s, "edited again");
             assert!(!reply.to_string().contains("another point"), "{reply}");
+        }
+    }
+
+    /// `square_sheet_20` in Part, which is then moved 7 mm along x, or turned a quarter about z as
+    /// well; and, made in the root, its offset: by 1 at the edge drawn at x = 0 rising to 3 at the one
+    /// drawn at x = 20, picked and placed where Part shows it. With the offset's id.
+    #[cfg(feature = "solidcore")]
+    fn leaning_on_a_moved_part(turned: bool) -> (Session, u64) {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        square_sheet_20(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        move_part(&mut s, [7.0, 0.0, 0.0], turned);
+        let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+        let p = json!({"body": "Sheet", "faces": faces, "distance": rising_where_shown(&s, 3), "name": "Off", "body_name": "Lean"});
+        let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+        (s, id)
+    }
+
+    /// Asserts `made` is a 20 × 20 sheet in `frame`, from its origin along x and y, moved along its
+    /// normal by `first` at x = 0 and by `last` at x = 20: of area 20·√(20² + (last − first)²), with
+    /// (x, y, first + x·(last − first)/20) on it near three corners, which a slope the other way or at
+    /// another place hasn't.
+    #[cfg(feature = "solidcore")]
+    fn leans_by(s: &Session, what: &str, made: &str, frame: &solidcraft_doc::Mat, [first, last]: [f64; 2]) {
+        let st = s.world_state().unwrap();
+        let body = st.body(made).unwrap_or_else(|| panic!("{what}: no {made}: {:?}", s.model.results.iter().find_map(|r| r.error.as_ref())));
+        let area = solidcraft_kernel::measure(&body.body).unwrap().area;
+        let want = 20.0 * cad_geom::det::hypot(20.0, last - first);
+        assert!((area - want).abs() < 1e-6, "{what}: area {area}, not {want}");
+        for (x, y) in [(1.0, 1.0), (19.0, 1.0), (1.0, 19.0)] {
+            let at = solidcraft_doc::apply_point(frame, cad_values::Vec3::new(x, y, first + x * (last - first) / 20.0));
+            assert!(body.body.face_at(at, 1e-6).is_some(), "{what}: {at} is not on it");
+        }
+    }
+
+    /// The two places an offset's one varying distance is saved at.
+    #[cfg(feature = "solidcore")]
+    fn saved_offset_places(s: &Session, id: u64) -> Vec<cad_values::Vec3> {
+        let FeatureKind::SurfaceOffset { varying, .. } = &s.doc.feature(id).unwrap().kind else { panic!("an offset") };
+        let [one] = varying.as_slice() else { panic!("one varies: {varying:?}") };
+        one.places.points()
+    }
+
+    /// Whether the offset's places are saved at `first` and `last` along x.
+    #[cfg(feature = "solidcore")]
+    fn places_along_x(s: &Session, id: u64, first: f64, last: f64) -> bool {
+        let want = [first, last].map(|x| cad_values::Vec3::new(x, 0.0, 0.0));
+        let saved = saved_offset_places(s, id);
+        saved.len() == 2 && saved.iter().zip(want).all(|(at, want)| at.dist(want) < 1e-9)
+    }
+
+    /// A varying distance made in the root on a sheet of a moved part stays on the sheet when the part
+    /// moves again, as a varying thickness does: its places are saved as the sheet has them, 0 and 20
+    /// along x. (Kept in the root they would stay at the root's x = 7 and 27 under a sheet moved on.)
+    /// The same in the file opened again; after an edit that changes nothing, and one that gives the
+    /// places where the sheet is shown by then; and undone and redone.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_stays_on_its_sheet_when_the_sheets_part_moves() {
+        for turned in [false, true] {
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            let what = |when: &str| format!("turned {turned}, {when}");
+            let check = |s: &Session, when: &str| {
+                leans_by(s, &what(when), "Lean", &part_frame(s), [1.0, 3.0]);
+                assert!(places_along_x(s, id, 0.0, 20.0), "{}: {:?}", what(when), saved_offset_places(s, id));
+            };
+            check(&s, "made");
+            for (by, turn) in [([-7.0, 0.0, 0.0], false), ([10.0, 7.0, -4.0], false), ([3.0, 0.0, 0.0], true)] {
+                move_part(&mut s, by, turn);
+                check(&s, "moved");
+                check(&reopened(&s), "opened again");
+                run(&mut s, "edit.undo", json!({}));
+                check(&s, "the move undone");
+                run(&mut s, "edit.redo", json!({}));
+                check(&s, "the move redone");
+                for (distance, when) in [(json!(1), "edited with nothing changed"), (rising_where_shown(&s, 3), "given where it is shown")] {
+                    let faces = [shown_at(&part_frame(&s), [10.0, 10.0, 0.0])];
+                    let params = json!({"body": "Sheet", "faces": faces, "distance": distance, "body_name": "Lean"});
+                    let reply = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params}));
+                    check(&s, when);
+                    assert!(reply.get("note").is_none(), "{}: {reply}", what(when));
+                }
+            }
+        }
+    }
+
+    /// The places stay on the sheet when the feature goes to another component, when the sheet does,
+    /// and in a pasted copy: of the feature alone, on the same sheet, and of the sheet with it, on its
+    /// own copy, also once the originals are deleted.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_stays_on_its_sheet_in_another_component_and_pasted() {
+        for turned in [false, true] {
+            let leans = |s: &Session, when: &str, made: &str, frame: &solidcraft_doc::Mat| {
+                leans_by(s, &format!("turned {turned}, {when}"), made, frame, [1.0, 3.0]);
+            };
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            let part = s.doc.occurrences.first().unwrap().component;
+            let of_part = |f: &&solidcraft_doc::Feature| f.component == part && !matches!(f.kind, FeatureKind::CapturePosition { .. });
+            let sheets: Vec<u64> = s.doc.features.iter().filter(of_part).map(|f| f.id).collect();
+            run(&mut s, "component.move_features", json!({"features": [id], "component": part}));
+            leans(&s, "feature moved into the part", "Lean", &part_frame(&s));
+            move_part(&mut s, [-25.0, 3.0, 0.0], false);
+            leans(&s, "and the part moved", "Lean", &part_frame(&s));
+
+            let (mut s, _) = leaning_on_a_moved_part(turned);
+            run(&mut s, "component.move_features", json!({"features": sheets, "component": 0}));
+            leans(&s, "sheet moved into the root", "Lean", &part_frame(&s));
+
+            let copy = |s: &Session, r: &Value| {
+                assert_eq!(r["errors"].as_array().map_or(0, Vec::len), 0, "{r}");
+                let pasted = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+                s.model.state().feature_body_names(pasted).first().unwrap().to_string()
+            };
+            let (mut s, id) = leaning_on_a_moved_part(turned);
+            run(&mut s, "timeline.copy", json!({"features": [id]}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let r = run(&mut s, "timeline.paste", json!({}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let pasted = copy(&s, &r);
+            leans(&s, "pasted into the part", &pasted, &part_frame(&s));
+
+            let all: Vec<u64> = sheets.iter().copied().chain([id]).collect();
+            for deleted in [false, true] {
+                let (mut s, _) = leaning_on_a_moved_part(turned);
+                run(&mut s, "timeline.copy", json!({"features": all}));
+                if deleted {
+                    run(&mut s, "timeline.delete", json!({"features": all}));
+                }
+                let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+                let pasted = copy(&s, &r);
+                let on = solidcraft_doc::rigid(cad_values::Vec3::new(50.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+                let frame = solidcraft_doc::mat_mul(&on, &part_frame(&s));
+                leans(&s, &format!("pasted with its sheet, the originals deleted: {deleted}"), &pasted, &frame);
+            }
+        }
+    }
+
+    /// Two 20 × 20 sheets, `Sheet` in Part shown at x 10…30 and `Next` in Other shown at 40…60, both
+    /// drawn at 0…20. `Sheet` is offset by 1 at x = 10 rising to 4 at x = 40, which is the edge of
+    /// `Next`: 1 to 3 over it. Both places are on `Sheet`, at 0 and 30 as drawn: moving Other leaves
+    /// them, and they go with Part, to −10 and 20 when it moves by −20. An edit that picks `Next`
+    /// instead leaves them where they are shown, 1 + (x + 10)/10: 6 to 8 over `Next`, which they then
+    /// go with when Other moves by −10. Back on `Sheet`, at −10…10, they are shown at −20 and 10,
+    /// 1 + (x + 20)/10: 2 to 4 over it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_placed_on_the_sheet_that_is_offset() {
+        let mut s = Session::default();
+        for (part, name) in [("Part", "Sheet"), ("Other", "Next")] {
+            run(&mut s, "component.create", json!({"name": part, "grounded": false}));
+            sheet(&mut s, "XY", name, [0.0, 0.0], [20.0, 20.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let shift = |s: &mut Session, part: &str, x: f64| {
+            run(s, "occurrence.move", json!({"occurrence": part, "space": "world", "translate": [x, 0, 0]}));
+        };
+        shift(&mut s, "Part:1", 10.0);
+        shift(&mut s, "Other:1", 40.0);
+        let p = json!({"body": "Sheet", "faces": [[20, 10, 0]], "distance": along_x(10.0, 1.0, 40.0, 4.0), "body_name": "Lean"});
+        let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+        // as it is where `Sheet` (0) or `Next` (1) is shown, also opened again, and the places saved
+        let holds = |s: &Session, what: &str, on: usize, by: [f64; 2], [first, last]: [f64; 2]| {
+            for s in [s, &reopened(s)] {
+                let part = s.doc.occurrences.get(on).unwrap().component;
+                leans_by(s, what, "Lean", &s.placed_document().component_transform(part), by);
+                assert!(places_along_x(s, id, first, last), "{what}: {:?}", saved_offset_places(s, id));
+            }
+        };
+        let redefine = |s: &mut Session, body: &str, x: f64| {
+            let params = json!({"body": body, "faces": [[x, 10, 0]], "distance": 1, "body_name": "Lean"});
+            run(s, "timeline.redefine", json!({"feature": id, "command": "surface.offset", "params": params}));
+        };
+        holds(&s, "made", 0, [1.0, 3.0], [0.0, 30.0]);
+        redefine(&mut s, "Sheet", 20.0);
+        holds(&s, "edited with nothing changed", 0, [1.0, 3.0], [0.0, 30.0]);
+        for (part, x) in [("Other:1", 20.0), ("Other:1", -20.0), ("Part:1", -20.0)] {
+            shift(&mut s, part, x);
+            holds(&s, &format!("{part} moved by {x}"), 0, [1.0, 3.0], [0.0, 30.0]);
+        }
+        redefine(&mut s, "Next", 50.0);
+        holds(&s, "the other sheet", 1, [6.0, 8.0], [-50.0, -20.0]);
+        shift(&mut s, "Other:1", -10.0);
+        holds(&s, "and its part moved", 1, [6.0, 8.0], [-50.0, -20.0]);
+        redefine(&mut s, "Sheet", 0.0);
+        holds(&s, "the first sheet again", 0, [2.0, 4.0], [-10.0, 20.0]);
+    }
+
+    /// The sheet a varying distance is placed on is suppressed, or its part's one placement is, and an
+    /// edit offsets `Next` instead, at the same x in the root. With the distance left as it is, that is
+    /// refused and nothing changes: the places can't be told without their sheet (read in the root they
+    /// would be 7 off where the part is moved by 7). With it given again, 1 to 3 across `Next`, that
+    /// leans by 1 to 3, also where the part is not moved and the places given are the numbers saved. An
+    /// edit that changes nothing is refused as well; with the sheet brought back it is as it was.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_whose_sheet_is_gone_is_given_again() {
+        for (hidden, x) in [(false, 7.0), (false, 0.0), (true, 7.0)] {
+            let what = format!("placement suppressed {hidden}, moved by {x}");
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if x != 0.0 {
+                move_part(&mut s, [x, 0.0, 0.0], false);
+            }
+            sheet(&mut s, "XY", "Next", [x, 40.0], [x + 20.0, 60.0]);
+            let maker = s.model.state().body("Sheet").unwrap().feature;
+            let across = along_x(x, 1.0, x + 20.0, 3.0);
+            let p = json!({"body": "Sheet", "faces": [[x + 10.0, 10, 0]], "distance": across, "body_name": "Lean"});
+            let id = run(&mut s, "surface.offset", p)["feature"].as_u64().unwrap();
+            let placement = s.doc.occurrences.first().unwrap().id;
+            let suppress = |s: &mut Session, out: bool| {
+                if hidden {
+                    run(s, "config.activate", json!({"row": if out { "Out" } else { "In" }}));
+                } else {
+                    run(s, "timeline.suppress", json!({"feature": maker, "suppressed": out}));
+                }
+            };
+            if hidden {
+                run(&mut s, "config.configure", json!({"occurrences": [placement]}));
+                for (row, out) in [("In", false), ("Out", true)] {
+                    run(&mut s, "config.row", json!({"name": row, "values": {format!("suppress_occurrence:{placement}"): out}}));
+                }
+            }
+            suppress(&mut s, true);
+            assert!(hidden || s.model.result(id).unwrap().error.is_some(), "{what}: built without its sheet");
+            let edit = |body: &str, y: f64, distance: Value| {
+                let params = json!({"body": body, "faces": [[x + 10.0, y, 0]], "distance": distance, "body_name": "Lean"});
+                json!({"feature": id, "command": "surface.offset", "params": params})
+            };
+            let before = s.doc.to_json();
+            let said = s.execute("timeline.redefine", &edit("Next", 50.0, json!(1))).unwrap_err().to_string();
+            assert!(said.contains("Offset: its varying distance is placed on the sheet `Sheet`, which is not there"), "{what}: {said}");
+            assert!(said.contains("give the distance again"), "{what}: {said}");
+            assert!(s.execute("timeline.redefine", &edit("Sheet", 10.0, json!(1))).is_err(), "{what}: edited with nothing changed");
+            assert_eq!(s.doc.to_json(), before, "{what}: refused, so nothing changes");
+            suppress(&mut s, false);
+            leans_by(&s, &format!("{what}, brought back"), "Lean", &part_frame(&s), [1.0, 3.0]);
+            suppress(&mut s, true);
+            run(&mut s, "timeline.redefine", edit("Next", 50.0, across.clone()));
+            let next = solidcraft_doc::rigid(cad_values::Vec3::new(x, 40.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+            leans_by(&s, &format!("{what}, given again"), "Lean", &next, [1.0, 3.0]);
+            assert!(places_along_x(&s, id, x, x + 20.0), "{what}: {:?}", saved_offset_places(&s, id));
+        }
+    }
+
+    /// A copy of the part that holds the sheet and its offset, made in the same design as a part of its
+    /// own or in another design: the offset leans by 1 to 3 across the copied sheet and stays so when
+    /// the copy moves.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_offset_distance_is_copied_with_its_part() {
+        for other_design in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            square_sheet_20(&mut s);
+            let p = json!({"body": "Sheet", "faces": [[10, 10, 0]], "distance": along_x(0.0, 1.0, 20.0, 3.0), "body_name": "Lean"});
+            run(&mut s, "surface.offset", p);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            move_part(&mut s, [7.0, 0.0, 0.0], true);
+            leans_by(&s, "the part itself", "Lean", &part_frame(&s), [1.0, 3.0]);
+            let (part, first) = s.doc.occurrences.first().map(|o| (o.component, o.id)).unwrap();
+            let copied = if other_design {
+                s = Session {
+                    foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![first]]).unwrap())),
+                    ..Session::default()
+                };
+                run(&mut s, "component.paste_from_design", json!({"translate": [0, 80, 0]}))["paths"][0][0].as_u64().unwrap()
+            } else {
+                let made = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 80, 0]}))["component"].as_u64().unwrap();
+                s.doc.occurrence_of(made).unwrap().id
+            };
+            let component = s.doc.occurrences.iter().find(|o| o.id == copied).unwrap().component;
+            let offset = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, FeatureKind::SurfaceOffset { .. })).unwrap().id;
+            for moved in [false, true] {
+                if moved {
+                    run(&mut s, "occurrence.move", json!({"occurrence": copied, "space": "world", "translate": [3, 5, 0]}));
+                }
+                let made = s.model.state().feature_body_names(offset).first().unwrap().to_string();
+                let frame = s.occurrence_placement(&[copied]).unwrap().world;
+                leans_by(&s, &format!("in another design: {other_design}, moved: {moved}"), &made, &frame, [1.0, 3.0]);
+            }
         }
     }
 

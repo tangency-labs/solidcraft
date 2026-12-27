@@ -6361,6 +6361,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             // the one for every pick goes for the new ones too
             let given_back = varies_on_every_pick(face_distances, varying)
                 .map_or_else(|| Value::Array(kept.from.iter().map(own).collect()), |v| varies(distance, v));
+            if given_back.is_object() || given_back.as_array().is_some_and(|each| each.iter().any(Value::is_object)) {
+                places_left_on = solidcraft_doc::sheet_of_places(&old.kind);
+            }
             parameters.insert("distance".into(), given_back);
         }
         offset_picks = Some((given, kept));
@@ -6710,10 +6713,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let model_before = trial.model.state();
     // Places left as they are saved are where their sheet is shown. With it suppressed or deleted that
     // is nowhere, and another sheet can't take them: refused as the feature is, until it is given again.
-    if let Some(sheet) = places_left_on
-        && super::surface::sheet_now(&model_before, sheet).is_none()
-    {
-        return Err(bad(cmd, solidcraft_doc::sheet_of_places_gone(sheet)));
+    // A Surface Offset's are read with the picks kept on its sheet, where that is shown: with every
+    // placement of its part suppressed that is nowhere as well.
+    if let Some(sheet) = places_left_on {
+        let on_shown_sheet = matches!(&old.kind, FeatureKind::SurfaceOffset { picks_on_bodies: true, .. });
+        let shown = |own: &str| trial.body_frames().iter().any(|(_, name, _)| name == own);
+        if super::surface::sheet_now(&model_before, sheet).is_none_or(|now| on_shown_sheet && !shown(now.definition_name())) {
+            return Err(bad(cmd, solidcraft_doc::sheet_of_places_gone(&old.kind, sheet)));
+        }
     }
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their

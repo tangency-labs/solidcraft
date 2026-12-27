@@ -247,7 +247,7 @@ fn distances_that_vary_go_with_their_picks_too() {
         let mut file = saved(&d);
         let picks = json!([[10.0, 0.0, 5.0], [20.0, 10.0, 5.0]]);
         let distances = if of_one_pick { json!(["5", "10"]) } else { json!(["5"]) };
-        assert_eq!(file["features"][0]["varying_saved_with"], json!({"distances": distances, "picks": picks}));
+        assert_eq!(file["features"][0]["varying_saved_with"], json!({"distances": distances, "picks": picks, "settings": {"body": "L"}}));
         let note = of_one_pick.then(|| json!({"distance": "5", "picks": picks}));
         assert_eq!(file["features"][0].get("distances_saved_with"), note.as_ref());
         let opened = Document::from_json(&file.to_string()).unwrap();
@@ -346,4 +346,61 @@ fn distances_that_vary_given_on_their_own_are_kept_or_said_to_be_dropped() {
         let FeatureKind::SurfaceOffset { varying, .. } = &feature.kind else { panic!("an offset") };
         assert_eq!(!varying.is_empty(), kept, "{distance}, {note}");
     }
+}
+
+/// The places of a distance that varies are in the frame of its sheet, and the file says which that is
+/// by its maker, with the part it is in, as for a varying thickness. An older build that moves the
+/// sheet to another part changes that frame, and one that gives the feature another sheet leaves the
+/// places on none: they are dropped with a warning, and the distances per face stay. A new name for the
+/// sheet leaves it the same one.
+#[test]
+fn distances_that_vary_are_saved_with_the_sheet_they_are_on() {
+    let mut d = Document::new("Shells");
+    let sheet = d.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+    d.feature_mut(sheet).unwrap().body_names = vec!["L".into()];
+    d.add_feature(varying(true).features[0].kind.clone(), Some("Each")).unwrap();
+    let mut file = saved(&d);
+    file["components"] = json!([{"id": 1, "name": "Part"}]);
+    assert_eq!(file["features"][1]["varying_saved_with"]["settings"], json!({"body": [sheet, 0]}));
+    let edits: [(&str, fn(&mut Value), usize); 4] = [
+        ("nothing", |_| {}, 1),
+        (
+            "a new name",
+            |f| {
+                f[0]["body_names"] = json!(["Top"]);
+                f[1]["body"] = json!("Top");
+            },
+            1,
+        ),
+        ("the sheet in another part", |f| f[0]["component"] = json!(1), 0),
+        ("another sheet", |f| f[1]["body"] = json!("Other"), 0),
+    ];
+    for (what, edit, left) in edits {
+        let mut file = file.clone();
+        edit(&mut file["features"]);
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        let FeatureKind::SurfaceOffset { face_distances, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+        assert_eq!((face_distances.len(), varying.len()), (2, left), "{what}");
+        assert_eq!(opened.load_warnings.len(), 1 - left, "{what}: {:?}", opened.load_warnings);
+    }
+}
+
+/// With its picks kept on the sheet, an offset's places move with them, by what the sheet moves and
+/// not by what the feature does; kept in the feature's component they move with that. Its sheet is the
+/// one its places are on, and one distance has none.
+#[test]
+fn the_places_of_a_distance_move_with_the_picks() {
+    let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    for (on_sheet, sheet_moves, by) in [(true, true, 7.0), (true, false, 0.0), (false, true, 1000.0)] {
+        let mut kind = varying(true).features[0].kind.clone();
+        if let FeatureKind::SurfaceOffset { picks_on_bodies, .. } = &mut kind {
+            *picks_on_bodies = on_sheet;
+        }
+        assert_eq!(crate::sheet_of_places(&kind).map(|sheet| &**sheet), Some("L"));
+        kind.transform_geometry_with_bodies(&shift(1000.0), &|sheet| (sheet_moves && sheet == "L").then(|| shift(7.0)));
+        let FeatureKind::SurfaceOffset { faces, varying, .. } = &kind else { panic!("an offset") };
+        let points = faces.iter().map(|p| p.0.x).chain(varying[0].places.points().iter().map(|p| p.x)).collect::<Vec<_>>();
+        assert_eq!(points, [10.0 + by, 20.0 + by, 20.0 + by, 20.0 + by], "{on_sheet}, {sheet_moves}");
+    }
+    assert_eq!(crate::sheet_of_places(&each().features[0].kind), None);
 }

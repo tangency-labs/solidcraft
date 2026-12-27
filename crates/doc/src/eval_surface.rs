@@ -298,7 +298,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // when a feature that makes some is suppressed, but the places are nowhere without theirs.
             let placed = match crate::sheet_of_places(&f.kind) {
                 Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
-                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(sheet)),
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(&f.kind, sheet)),
                     why => why,
                 })?),
                 None => None,

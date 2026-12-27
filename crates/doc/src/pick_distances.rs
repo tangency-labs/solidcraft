@@ -19,8 +19,8 @@
 //! Distances per face and those that vary across a face came in different versions, so a Surface
 //! Offset's that vary say on their own what they go with ([`VaryingSavedWith`]): every face's
 //! distance as well, which a build that reads those and not these may change, writing a new note of
-//! its own for them. They are dropped where that isn't said, too: a build wrote the feature that
-//! read them away.
+//! its own for them, and the sheet their places are on. They are dropped where that isn't said, too:
+//! a build wrote the feature that read them away.
 //!
 //! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
 //! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
@@ -29,7 +29,9 @@
 //! The places of a size that varies are picks as well, and are kept as the picks of the surface
 //! tools are ([`FeatureKind::keeps_picks_on_bodies`]): in the own frame of a sheet, so that they stay
 //! on it when its part moves. All are in the frame of one sheet, also where the feature has more:
-//! the distance between two places then means something. [`sheet_of_places`] says which.
+//! the distance between two places then means something. [`sheet_of_places`] says which. A Surface
+//! Offset has one sheet, and its places move with its picks
+//! ([`FeatureKind::transform_geometry_with_bodies`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,6 +78,8 @@ impl crate::walk::Walk for VaryingSavedWith {}
 const NOTE: &str = "distances_saved_with";
 /// The field a [`VaryingSavedWith`] is saved in.
 const VARYING_NOTE: &str = "varying_saved_with";
+/// The setting of a [`VaryingSavedWith`] that says which sheet the places are on ([`sheet_id`]).
+const SHEET: &str = "body";
 /// The field that names the sheet of a varying size's places ([`sheet_of_places`]).
 const PLACES_ON: &str = "places_on";
 /// The distances this build reads beside a feature's one: the kind of feature, by the name a file
@@ -140,20 +144,27 @@ fn offset_settings(chain: bool, corners: Option<OffsetCorners>) -> BTreeMap<Stri
 }
 
 /// What the distances of a Surface Offset that vary go with, as it stands; `None` where none does.
-fn varying_with(kind: &FeatureKind) -> Option<VaryingSavedWith> {
+/// Their places are in the frame of its sheet, so they go with that too, as a Thicken's do ([`own`]).
+/// `earlier`: the features before it in the design.
+fn varying_with(kind: &FeatureKind, earlier: &[Feature]) -> Option<VaryingSavedWith> {
     let FeatureKind::SurfaceOffset { faces, distance, face_distances, varying, chain, corners, .. } = kind else { return None };
-    (!varying.is_empty()).then(|| VaryingSavedWith {
+    if varying.is_empty() {
+        return None;
+    }
+    let mut settings = offset_settings(*chain, *corners);
+    settings.extend(sheet_of_places(kind).map(|sheet| (SHEET.to_owned(), sheet_id(&sheet.0, earlier))));
+    Some(VaryingSavedWith {
         distances: if face_distances.is_empty() { vec![distance.clone()] } else { face_distances.clone() },
         picks: crate::plain(faces).into_iter().map(Position).collect(),
-        settings: offset_settings(*chain, *corners),
+        settings,
     })
 }
 
 /// Whether a Surface Offset has distances that vary and they are not surely the feature's: what
 /// they were saved with isn't said, or isn't what the feature has.
-fn varying_is_stale(kind: &FeatureKind) -> bool {
+fn varying_is_stale(kind: &FeatureKind, earlier: &[Feature]) -> bool {
     let FeatureKind::SurfaceOffset { varying_saved_with, .. } = kind else { return false };
-    varying_with(kind).is_some_and(|now| {
+    varying_with(kind, earlier).is_some_and(|now| {
         !varying_saved_with.as_ref().is_some_and(|was| {
             was.settings == now.settings && was.distances.iter().map(shown).eq(now.distances.iter().map(shown)) && same_picks(&was.picks, &now.picks)
         })
@@ -174,24 +185,33 @@ fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
 }
 
 /// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
-/// of its sheets: the one it names for them (`places_on`), else the first of its `bodies`.
+/// of its sheets: a Thicken's on the one it names for them (`places_on`), else the first of its
+/// `bodies`; a Surface Offset's on the one its faces are picked on.
 pub fn sheet_of_places(kind: &FeatureKind) -> Option<&BodyName> {
-    let FeatureKind::Thicken { bodies, varying: Some(_), places_on, .. } = kind else { return None };
-    places_on.as_ref().or_else(|| bodies.first())
+    match kind {
+        FeatureKind::Thicken { bodies, varying: Some(_), places_on, .. } => places_on.as_ref().or_else(|| bodies.first()),
+        FeatureKind::SurfaceOffset { body, varying, .. } if !varying.is_empty() => body.as_ref(),
+        _ => None,
+    }
 }
 
 /// What a feature or an edit of one says when the sheet its places are on ([`sheet_of_places`]) is not
 /// in the design at that step: the places are in that sheet's frame, so without it they are nowhere.
-pub fn sheet_of_places_gone(sheet: &str) -> String {
+pub fn sheet_of_places_gone(kind: &FeatureKind, sheet: &str) -> String {
+    let (tool, size) = if matches!(kind, FeatureKind::SurfaceOffset { .. }) { ("Offset", "distance") } else { ("Thicken", "thickness") };
     format!(
-        "Thicken: its varying thickness is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
-         bring it back, or give the thickness again"
+        "{tool}: its varying {size} is placed on the sheet `{sheet}`, which is not there (suppressed or deleted): \
+         bring it back, or give the {size} again"
     )
 }
 
 /// Move the places of a size that varies with the sheet they are kept on, by `moved(sheet)`; they
-/// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so.
+/// stay where it doesn't move. `false`, and nothing moved, for a feature that keeps none so; a
+/// Surface Offset's go with its picks ([`FeatureKind::source_picks_mut`]).
 pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option<Mat>) -> bool {
+    if !matches!(kind, FeatureKind::Thicken { varying: Some(_), .. }) {
+        return false;
+    }
     let by = sheet_of_places(kind).and_then(|sheet| moved(sheet));
     let FeatureKind::Thicken { varying: Some(places), .. } = kind else { return false };
     if let Some(by) = by {
@@ -309,7 +329,7 @@ pub(crate) fn settle(features: &mut [Feature]) -> Vec<String> {
 /// [`settle`] one feature, `earlier` the features before it.
 fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
     let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
-    if !stale && varying_is_stale(&feature.kind) {
+    if !stale && varying_is_stale(&feature.kind, earlier) {
         let sizes = sizes_it_had(&feature.kind);
         take(&mut feature.kind, false);
         if let FeatureKind::SurfaceOffset { varying, .. } = &mut feature.kind {
@@ -350,10 +370,14 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: Option<SavedWith>, var
     if saved_with.is_none() && varying_saved_with.is_none() {
         return None;
     }
+    // A Surface Offset's picks and places are points on its sheet, which goes by its name in any design.
+    let sheet = sheet_of_places(&feature.kind).map(|sheet| sheet_id(&sheet.0, &[]));
     if let FeatureKind::SurfaceOffset { distances_saved_with, varying_saved_with: with, .. } = &mut feature.kind {
         *distances_saved_with = saved_with;
         *with = varying_saved_with;
-        // (its picks are points, the same in any design)
+        if let (Some(with), Some(sheet)) = (with, sheet) {
+            with.settings.insert(SHEET.to_owned(), sheet);
+        }
         return settle_one(feature, &[]);
     }
     let saved_with = saved_with?;
@@ -374,7 +398,7 @@ pub fn take_varying_note(raw: &mut Map<String, Value>) -> Result<Option<VaryingS
     let said = raw.remove(VARYING_NOTE).map(serde_json::from_value::<Option<VaryingSavedWith>>).transpose()?.flatten();
     // (what isn't a feature is refused with the design)
     let kind: Option<FeatureKind> = if raw.contains_key("varying") { serde_json::from_value(Value::Object(raw.clone())).ok() } else { None };
-    if let Some(note) = kind.as_ref().and_then(varying_with) {
+    if let Some(note) = kind.as_ref().and_then(|kind| varying_with(kind, &[])) {
         raw.insert(VARYING_NOTE.into(), serde_json::to_value(note)?);
     }
     Ok(said)
@@ -419,7 +443,7 @@ pub struct FeatureInFile<'a> {
 impl Serialize for FeatureInFile<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let note = own(self.feature, self.earlier).map(|own| own.note());
-        let varying_note = varying_with(&self.feature.kind);
+        let varying_note = varying_with(&self.feature.kind, self.earlier);
         if note.is_none() && varying_note.is_none() {
             return self.feature.serialize(serializer);
         }

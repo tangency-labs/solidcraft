@@ -6164,7 +6164,8 @@ mod tests {
             let picks = json!([[20.0, 0.0, 20.0], [60.0, 0.0, 20.0]]);
             let feature = &file["features"][0];
             assert_eq!(feature["distances_saved_with"], json!({"distance": "3", "picks": picks}), "{what}");
-            assert_eq!(feature["varying_saved_with"], json!({"distances": ["3", "3"], "picks": picks}), "{what}");
+            let varying = json!({"distances": ["3", "3"], "picks": picks, "settings": {"body": "W"}});
+            assert_eq!(feature["varying_saved_with"], varying, "{what}");
             for distance in ["3", "2"] {
                 let opened = crate::read_design(&changed(&saved, &|file| file["features"][0]["distance"] = json!(distance))).unwrap();
                 let FeatureKind::SurfaceOffset { distance: one, face_distances, varying, .. } = &opened.features[0].kind else { panic!("{what}") };
