@@ -187,9 +187,9 @@ impl Sketch {
     /// own end points (a closed spline's closing point), which stay where they are; where the
     /// spline passes through none (a closed control spline), a new point is added at `ctrl`'s
     /// first. The other control points are new points. The old points and tangent handles that
-    /// no other curve uses are removed, with the constraints on them (coincident points they
-    /// joined stay tied: [`Sketch::keep_ties_through`]; refused when the sketch has no room
-    /// for those ties). Nothing changes on a refusal. Returns what was removed.
+    /// no other curve uses are removed, with the constraints on them, planar and 3D (coincident
+    /// points they joined stay tied: [`Sketch::keep_ties_through`]; refused when the sketch has
+    /// no room for those ties). Nothing changes on a refusal. Returns what was removed.
     pub fn replace_with_control_spline(&mut self, ci: usize, ctrl: &[Vec2], degree: u8, knots: Vec<f64>) -> Result<Replaced> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
         let CurveKind::Spline { pts, control, periodic, handles, .. } = &curve.kind else {
@@ -219,7 +219,7 @@ impl Sketch {
             (false, true, Some(e)) => *e,
             _ => sk.add_point(last_ctrl, None)?,
         };
-        let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+        let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).chain(sk.wire_constraints.iter().map(|c| c.id.clone())).collect();
         // the curve on its two ends only (a straight control spline) while the old points go
         if let Some(c) = sk.curves.get_mut(ci) {
             c.kind = CurveKind::Spline { pts: vec![start, end], control: true, degree: 1, periodic: false, nurbs: None, handles: Vec::new() };
@@ -227,6 +227,7 @@ impl Sketch {
         // the tangent handle lines (#6502) are part of the old spline
         let lines: Vec<usize> =
             sk.curves.iter().enumerate().filter(|(_, c)| c.spline_handle_of.as_deref() == Some(id.as_str())).map(|(i, _)| i).collect();
+        let line_ids: Vec<String> = lines.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
         sk.drop_curves(&lines);
         let mut gone: Vec<usize> = old.iter().chain(&old_handles).copied().filter(|p| *p != 0 && *p != start && *p != end).collect();
         gone.sort_unstable();
@@ -237,6 +238,10 @@ impl Sketch {
             return invalid("the sketch has no room for the constraints that keep the removed points' coincident neighbours together");
         }
         sk.remove_points(&gone);
+        // a 3D constraint held to one of them would name nothing, and the sketch not evaluate
+        for id in point_ids.iter().chain(&line_ids) {
+            sk.drop_wire_constraints_on(id);
+        }
         // the two ends, renumbered by the removal
         let ci = sk.curve_index(&id).ok_or_else(|| SketchError::Unknown(id.clone()))?;
         let Some(CurveKind::Spline { pts: ends, .. }) = sk.curves.get(ci).map(|c| &c.kind) else {
@@ -260,7 +265,8 @@ impl Sketch {
                 handles: Vec::new(),
             };
         }
-        let constraints = before.into_iter().filter(|c| !sk.constraints.iter().any(|k| &k.id == c)).collect();
+        let constraints =
+            before.into_iter().filter(|c| !sk.constraints.iter().any(|k| &k.id == c) && !sk.wire_constraints.iter().any(|k| &k.id == c)).collect();
         *self = sk;
         Ok(Replaced { points: point_ids, constraints })
     }
