@@ -813,6 +813,100 @@ fn a_bosss_top_moved_onto_the_block_or_through_a_plate() {
     }
 }
 
+/// #40942: a blind hole's floor moved past the hole's mouth stands on the block as a boss, as Press
+/// Pull makes it. A 40 x 40 x 20 block with a hole of radius 6, 10 deep: the hole is gone and the
+/// boss's side and top are all that is left of it. The same for a square pocket, for a hole with a
+/// wider one above it (past the small one's end its floor is a boss in the wide one), for a hole
+/// open at the block's side (the boss's flat side is one face with the block's), and for the block
+/// turned and far from the origin. By hand: the space the floor swept, and the boss's side.
+#[test]
+fn a_blind_holes_floor_moved_past_its_mouth_is_a_boss() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let floor = Vec3::new(20.0, 20.0, 10.0);
+    let hole = cut(&block, &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
+    let square = cut(&block, &box_solid(Vec3::new(14.0, 14.0, 10.0), Vec3::new(26.0, 26.0, 20.0)).unwrap());
+    let stepped = cut(&hole, &cylinder(Vec3::new(20.0, 20.0, 15.0), Vec3::Z, 9.0, 5.0).unwrap());
+    // the hole's axis 3 inside the side at y = 17: a third of the round is outside
+    let open = cut(&box_solid(Vec3::new(0.0, 17.0, 0.0), Vec3::new(40.0, 57.0, 20.0)).unwrap(), &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
+    let (disc, round) = (std::f64::consts::PI * 36.0, std::f64::consts::TAU * 6.0);
+    let (half, chord) = (std::f64::consts::PI * 2.0 / 3.0, 2.0 * 27f64.sqrt());
+    let area = |b: &Body| (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).sum::<f64>();
+    let (axis, way) = (Vec3::new(2.0, 3.0, 5.0), Vec3::new(20_000.0, -5_000.0, 7_000.0));
+    let far = |b: &Body| crate::transform(b, way, floor, axis, 0.7).unwrap();
+    // the depth, the floor, its outline, the area without the hole and the faces: as many as before
+    // the move (the kernel's cut leaves the open hole's wall in two, so the boss has two there too)
+    for (what, b, deep, base, rim, without, faces) in [
+        ("a round hole", &hole, 10.0, disc, round, 6400.0, 8),
+        ("a square pocket", &square, 10.0, 144.0, 48.0, 6400.0, 11),
+        ("a hole under a wider one", &stepped, 5.0, disc, round, 6400.0 + std::f64::consts::TAU * 9.0 * 5.0, 10),
+        ("a hole open at the side", &open, 10.0, 36.0 * half + 1.5 * chord, 12.0 * half + chord, 6400.0, 9),
+    ] {
+        for by in [deep + 0.001, deep + 0.5, 12.0, 13.0, 40.0] {
+            for (b, at) in [(b.clone(), floor), (far(b), floor + way)] {
+                let r = crate::offset_faces(&b, &[at], by).unwrap_or_else(|e| panic!("{what} by {by}: {e}"));
+                let want = b.measured_volume().unwrap() + base * by;
+                let got = r.measured_volume().unwrap();
+                assert!((got - want).abs() < 1e-6, "{what} by {by}: {got} not {want}");
+                let want = without + rim * (by - deep);
+                assert!((area(&r) - want).abs() < 1e-6, "{what} by {by}: area {} not {want}", area(&r));
+                assert_eq!((b.face_count(), r.face_count(), r.material_region_count()), (faces, faces, 1), "{what} by {by}");
+                assert!(r.validity().is_empty(), "{what} by {by}: {:?}", r.validity());
+                r.history().unwrap().check(&r, &[&b]).unwrap();
+            }
+        }
+    }
+}
+
+/// #40942 review: a hole's wall split into faces is one wall of the boss its floor becomes, and that
+/// wall descends from all of them.
+#[test]
+fn a_boss_past_a_split_wall_descends_from_each_piece() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let floor = Vec3::new(20.0, 20.0, 10.0);
+    let hole = boolean(&block, &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let round = |b: &Body| -> Vec<usize> { (0..b.face_count()).filter(|&f| b.planar_face(f).is_none()).collect() };
+    let middle = Plane { origin: floor, ..Plane::YZ };
+    let split = crate::split_faces(&hole, &round(&hole), &crate::SplitTool::Plane(middle)).unwrap();
+    let walls = round(&split);
+    // (three pieces: one half holds the cylinder's seam)
+    assert_eq!(walls.len(), 3);
+    let r = crate::offset_faces(&split, &[floor], 12.0).unwrap();
+    let want = 32000.0 + std::f64::consts::PI * 36.0 * 2.0;
+    assert!((r.measured_volume().unwrap() - want).abs() < 1e-6);
+    let history = r.history().unwrap();
+    history.check(&r, &[&split]).unwrap();
+    let mut named: Vec<usize> = round(&r)
+        .into_iter()
+        .flat_map(|f| history.faces[f].origins.clone())
+        .filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(face) } else { None })
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    assert_eq!(named, walls);
+}
+
+/// #40942: with a leaning wall beside it (a chamfer at the foot of the hole), or a chamfer at the
+/// mouth, the space the floor sweeps past the mouth is not its own shape: refused, and no limit is
+/// named that is more than the distance asked for.
+#[test]
+fn a_floor_with_a_chamfer_on_its_way_out_is_refused_with_no_false_limit() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let floor = Vec3::new(20.0, 20.0, 10.0);
+    let cut = |tool: &Body| boolean(&block, tool, BoolOp::Cut).unwrap().unwrap();
+    let hole = cut(&cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
+    let square = cut(&box_solid(Vec3::new(14.0, 14.0, 10.0), Vec3::new(26.0, 26.0, 20.0)).unwrap());
+    let slot = cut(&box_solid(Vec3::new(-1.0, 14.0, 10.0), Vec3::new(41.0, 26.0, 20.0)).unwrap());
+    for (b, z) in [&hole, &square, &slot].into_iter().flat_map(|b| [(b, 10.0), (b, 20.0)]) {
+        let side = if std::ptr::eq(b, &slot) { Vec3::new(20.0, 26.0, z) } else { Vec3::new(26.0, 20.0, z) };
+        let b = crate::chamfer(b, &[side], 1.0).unwrap();
+        for by in [11.5, 14.0] {
+            let e = crate::offset_faces(&b, &[floor], by).map(|r| r.measured_volume()).unwrap_err().to_string();
+            assert!(!e.contains("less than"), "{z} {by}: {e}");
+        }
+    }
+}
+
 /// #36367: where the pocket's walls are drafted, or the floor turns, the space the floor sweeps is
 /// not its own shape, so a floor all through the underside is refused in words; short of it, it
 /// moves. A turned floor that only partly passes the underside is cut there by the kernel itself.
@@ -1055,6 +1149,109 @@ fn a_tiny_piece_lost_by_a_large_move_is_missed() {
     assert_eq!((whole.material_region_count(), whole.face_count()), (2, 12));
     assert!((volume(&whole) - 120_000.001).abs() < 1e-6, "{}", volume(&whole));
     whole.history().unwrap().check(&whole, &[&b]).unwrap();
+}
+
+/// #41711: a 40 x 20 x 10 block with a 40 x 10 x 5 rib along its whole side, the rib's underside 0.5
+/// above the block's. Either underside goes past the other one, by Offset Face and by Move Face: the
+/// wall between them turns round, and the volume changes by the face's area times the distance.
+#[test]
+fn a_flat_face_moves_past_the_parallel_one_along_its_whole_edge() {
+    let ribbed = |sides: &[(f64, f64)]| {
+        let mut b = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        for &(y, z) in sides {
+            let rib = box_solid(Vec3::new(0.0, y, z), Vec3::new(40.0, y + 10.0, z + 5.0)).unwrap();
+            b = boolean(&b, &rib, BoolOp::Union).unwrap().unwrap();
+        }
+        b
+    };
+    let (block, rib) = (Vec3::new(5.0, 5.0, 0.0), Vec3::new(5.0, 25.0, 0.5));
+    let one: &[(f64, f64)] = &[(20.0, 0.5)];
+    let two: &[(f64, f64)] = &[(20.0, 0.5), (-10.0, 2.0)];
+    let mut wrong = Vec::new();
+    for (sides, at, area, moves) in [
+        (one, block, 800.0, &[-0.25, -0.5, -1.0, -4.5, 1.0][..]),
+        (one, rib, 400.0, &[0.25, 0.5, 1.0, 7.0, -1.0][..]),
+        // past the first rib only, level with the second one, and past both
+        (two, block, 800.0, &[-0.25, -1.0, -2.0, -3.0][..]),
+    ] {
+        let b = ribbed(sides);
+        let before = volume(&b);
+        for &d in moves {
+            let offset = crate::offset_faces(&b, &[at], d);
+            let moved = crate::transform_face(&b, at, Vec3::Z * -d, at, Vec3::Z, 0.0);
+            for (how, r) in [("offset", offset), ("move", moved)] {
+                match r {
+                    Err(e) => wrong.push(format!("{how} {at:?} by {d}: {e}")),
+                    Ok(r) => {
+                        let got = volume(&r);
+                        if (got - before - area * d).abs() > 1e-6 {
+                            wrong.push(format!("{how} {at:?} by {d}: {got}, not {}", before + area * d));
+                        }
+                        r.history().unwrap().check(&r, &[&b]).unwrap();
+                        assert_eq!((r.material_region_count(), r.shell_count()), (1, 1), "{how} {at:?} by {d}");
+                        assert_eq!(r.planar_face(r.face_at_point(at - Vec3::Z * d).unwrap().unwrap()).unwrap().normal(), -Vec3::Z);
+                    }
+                }
+            }
+        }
+        // up past the rib's top the rib would hang free
+        if at == block && sides.len() == 1 {
+            assert!(crate::offset_faces(&b, &[at], -6.0).is_err());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #41723: a part 40 long and 30 deep under a V-shaped top, its front y = 0 up to x = 20 and coming
+/// 4 forward from there on. The first front wall goes out past the whole of the second: the part is
+/// then 30 + d deep under the V's 1400 mm2, whether its bottom is drawn as one line or as two. In
+/// and out of a chamfer too, whose block is a plain one once its top has gone below it.
+#[test]
+fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
+    let drawn = |plane: &Plane, points: &[[f64; 2]], to: f64| {
+        let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        extrude(plane, &[Region2 { outer: Loop2::polygon(&points), holes: vec![] }], -to, to).unwrap().remove(0)
+    };
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let plan = [[0.0, 0.0], [20.0, 0.0], [40.0, -4.0], [40.0, 30.0], [0.0, 30.0]];
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, b: &Body, at: Vec3, out: Vec3, d: f64, want: f64, faces: usize| {
+        let offset = crate::offset_faces(b, &[at], d);
+        let moved = crate::transform_face(b, at, out * d, at, Vec3::Z, 0.0);
+        for (how, r) in [("offset", offset), ("move", moved)] {
+            match r {
+                Err(e) => wrong.push(format!("{name}, {how} by {d}: {e}")),
+                Ok(r) => {
+                    let got = volume(&r);
+                    if (got - want).abs() > 1e-9 * want || r.face_count() > faces {
+                        wrong.push(format!("{name}, {how} by {d}: {got} with {} faces, not {want} with {faces}", r.face_count()));
+                    }
+                    r.history().unwrap().check(&r, &[b]).unwrap();
+                }
+            }
+        }
+    };
+    for halves in [true, false] {
+        for start in 0..5 {
+            let mut side = vec![[-6.0, 0.0], [20.0, 0.0], [46.0, 0.0], [46.0, 43.0], [20.0, 30.0], [-6.0, 43.0]];
+            if !halves {
+                side.remove(1);
+            }
+            side.rotate_left(start);
+            let b = boolean(&drawn(&Plane::XY, &plan, 200.0), &drawn(&upright, &side, 150.0), BoolOp::Intersect).unwrap().unwrap();
+            for d in [4.0, 4.5, 12.0] {
+                // (the kernel builds some of these itself, with a fold left on the V's crease)
+                check(&format!("halves {halves} from {start}"), &b, Vec3::new(10.0, 0.0, 17.5), -Vec3::Y, d, 1400.0 * (30.0 + d), 10);
+            }
+        }
+    }
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let b = crate::chamfer(&block, &[Vec3::new(20.0, 0.0, 20.0)], 3.0).unwrap();
+    check("chamfer", &b, Vec3::new(20.0, 15.0, 20.0), Vec3::Z, -5.0, 40.0 * 30.0 * 15.0, 6);
+    let round = [[20.0, 0.0], [20.0, 30.0], [0.0, 15.0], [40.0, 15.0]].map(|[x, y]| Vec3::new(x, y, 20.0));
+    let b = crate::chamfer(&block, &round, 3.0).unwrap();
+    check("chamfers all round", &b, Vec3::new(20.0, 15.0, 20.0), Vec3::Z, -5.0, 40.0 * 30.0 * 15.0, 6);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
