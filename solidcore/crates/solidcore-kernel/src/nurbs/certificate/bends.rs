@@ -286,16 +286,19 @@ pub fn leaves(
     Ok(end[0] > tol - slack)
 }
 
-/// How much of the end of its line, in tolerances, [`keeps_off`] leaves out.
-const LEFT_OUT: f64 = 10.0;
+/// A piece [`keeps_off`] has still to settle: its lengths along the line and in the two directions
+/// square to it, times its weight, and that weight; how fast the last two change, for the piece that
+/// holds the end at `to`; and how often it was halved.
+type PieceLeft = ([Bounded; 4], Option<[Bounded; 2]>, usize);
 
 /// Whether `nurb` over `interval` is proved to stay more than `tol` off the straight line `from` to
-/// `to`, but for the last [`LEFT_OUT`] tolerances of it: a curve that ends at `to` keeps off it too,
-/// unless it runs up to it nearly along the line. `false` where it does not stay off, and where
-/// [`MAX_PIECES`] and [`MAX_HALVINGS`] do not show that it does.
+/// `to`. With `ending`, the curve ends at `to`, at the upper end of `interval` where it is `true`:
+/// the piece there is held only not to meet the line before its end. `false` where the curve does
+/// come so near, and where [`MAX_PIECES`] and [`MAX_HALVINGS`] do not show that it does not.
 ///
 /// A piece is off the line where it lies past either end of it, or on one side of it in one of two
-/// directions square to it.
+/// directions square to it. The piece that ends at `to` meets the line there, and nowhere else where
+/// it goes one way all along in one of those directions: `C' = (H' W - H W') / W^2` has one sign in it.
 ///
 /// # Errors
 ///
@@ -306,6 +309,7 @@ pub fn keeps_off(
     nurb: &NurbCurve,
     interval: [f64; 2],
     [from, to]: [Point3; 2],
+    ending: Option<bool>,
     tol: f64,
 ) -> Result<bool> {
     let bi = Binomials::new();
@@ -326,22 +330,39 @@ pub fn keeps_off(
         return Ok(false);
     };
     let other = on.cross(side);
-    let mut pieces = Vec::new();
-    for (h, w, stretch) in RailSpans::about(nurb, from)?.within(interval) {
+    let mut spans = RailSpans::about(nurb, from)?.within(interval);
+    if ending == Some(false) {
+        spans.reverse();
+    }
+    // (taken from the end at `to`)
+    let mut pieces: Vec<PieceLeft> = Vec::new();
+    let last = spans.len();
+    for (i, (h, w, stretch)) in spans.into_iter().enumerate() {
+        let rates = if ending.is_some() && i + 1 == last {
+            let n = sub3_bounded(
+                &mul3_bounded(&deriv_u3_bounded(&h), &w, &bi)?,
+                &mul3_bounded(&h, &w.deriv_u(), &bi)?,
+                &bi,
+            )?;
+            let rates = [along(&n, side, &bi)?, along(&n, other, &bi)?];
+            Some(rates.map(|f| over_stretch(&f, stretch)))
+        } else {
+            None
+        };
         let forms = [
             along(&h, on, &bi)?,
             along(&h, side, &bi)?,
             along(&h, other, &bi)?,
             w,
         ];
-        pieces.push((forms.map(|f| over_stretch(&f, stretch)), 0));
+        pieces.push((forms.map(|f| over_stretch(&f, stretch)), rates, 0));
     }
     // (an interval that reaches into no span proves nothing)
     if pieces.is_empty() {
         return Ok(false);
     }
     let mut taken = 0;
-    while let Some((forms, depth)) = pieces.pop() {
+    while let Some((forms, rates, depth)) = pieces.pop() {
         k.check_cancelled(OP)?;
         taken += 1;
         let [far, side, other, w] = &forms;
@@ -351,9 +372,14 @@ pub fn keeps_off(
                 let at = over(range(f), w);
                 at[1] < lo || at[0] > hi
             };
-            if off(far, [-tol, length - LEFT_OUT * tol])
+            let one_way = |f: &Bounded| {
+                let rate = range(f);
+                rate[0] > 0.0 || rate[1] < 0.0
+            };
+            if off(far, [-tol, length + tol])
                 || off(side, [-tol, tol])
                 || off(other, [-tol, tol])
+                || rates.as_ref().is_some_and(|r| r.iter().any(one_way))
             {
                 continue;
             }
@@ -362,8 +388,15 @@ pub fn keeps_off(
             return Ok(false);
         }
         let halves = forms.each_ref().map(|f| f.halves(true));
-        pieces.push((halves.clone().map(|(_, b)| b), depth + 1));
-        pieces.push((halves.map(|(a, _)| a), depth + 1));
+        let (low, high) = (halves.clone().map(|(a, _)| a), halves.map(|(_, b)| b));
+        // (only the half at `to` still holds the end)
+        let (rates_low, rates_high) = match (rates, ending) {
+            (Some(r), Some(true)) => (None, Some(r.map(|f| f.halves(true).1))),
+            (Some(r), _) => (Some(r.map(|f| f.halves(true).0)), None),
+            (None, _) => (None, None),
+        };
+        pieces.push((high, rates_high, depth + 1));
+        pieces.push((low, rates_low, depth + 1));
     }
     Ok(true)
 }
@@ -475,23 +508,63 @@ mod tests {
     }
 
     /// The quarter circle of radius 5 from (5, 0) to (0, 5) and straight lines about it: one across it,
-    /// one that ends 5 - 3 sqrt 2 = 0.757 short of it, one up to its end, square to it, and one past
-    /// that end, one beside it, and one that starts past it.
+    /// one that ends 5 - 3 sqrt 2 = 0.757 short of it, one up to its end, square to it, which meets it
+    /// there unless it is said to end there, one past that end, one beside it, and one that starts
+    /// past it.
     #[test]
     fn an_arc_keeps_off_the_lines_that_do_not_reach_it() {
         let w = 0.5_f64.sqrt();
         let arc = bezier(&[([5.0, 0.0], 1.0), ([5.0, 5.0], w), ([0.0, 5.0], 1.0)]);
-        for (from, to, off) in [
-            ([1.0, 1.0], [6.0, 6.0], false),
-            ([1.0, 1.0], [3.0, 3.0], true),
-            ([1.0, 0.0], [5.0, 0.0], true),
-            ([1.0, 0.0], [7.0, 0.0], false),
-            ([-3.0, 1.0], [-3.0, 5.0], true),
-            ([4.0, 4.0], [6.0, 6.0], true),
+        for (from, to, ending, off) in [
+            ([1.0, 1.0], [6.0, 6.0], None, false),
+            ([1.0, 1.0], [3.0, 3.0], None, true),
+            ([1.0, 0.0], [5.0, 0.0], Some(false), true),
+            ([1.0, 0.0], [5.0, 0.0], None, false),
+            ([0.0, 1.0], [0.0, 5.0], Some(true), true),
+            ([1.0, 0.0], [7.0, 0.0], None, false),
+            ([-3.0, 1.0], [-3.0, 5.0], None, true),
+            ([4.0, 4.0], [6.0, 6.0], None, true),
         ] {
             let line = [from, to].map(|[x, y]| Point3::new(x, y, 0.0));
-            let got = keeps_off(&Kernel::default(), &arc, WHOLE, line, 1e-6);
-            assert_eq!(got.expect("read"), off, "{from:?} {to:?}");
+            let got = keeps_off(&Kernel::default(), &arc, WHOLE, line, ending, 1e-6);
+            assert_eq!(got.expect("read"), off, "{from:?} {to:?} {ending:?}");
+        }
+    }
+
+    /// Lines five tolerances long: one along the radius through (3, 4), from 3e-6 within the quarter
+    /// circle of radius 5 to 2e-6 past it, crosses it; the same 1e-3 farther in doesn't.
+    #[test]
+    fn a_line_a_few_tolerances_long_is_not_off_what_it_crosses() {
+        let w = 0.5_f64.sqrt();
+        let arc = bezier(&[([5.0, 0.0], 1.0), ([5.0, 5.0], w), ([0.0, 5.0], 1.0)]);
+        let at = |r: f64| Point3::new(0.6 * r, 0.8 * r, 0.0);
+        for (within, off) in [(0.0, false), (1e-3, true)] {
+            let line = [at(5.0 - within - 3e-6), at(5.0 - within + 2e-6)];
+            let got = keeps_off(&Kernel::default(), &arc, WHOLE, line, None, 1e-6);
+            assert_eq!(got.expect("read"), off, "{within}");
+        }
+    }
+
+    /// `(-1e-5 t, 1e-4 t (1 - 2 t))` ends at the origin and crosses y = 0 at `t` = 1/2 too, five
+    /// tolerances before it: the line along y = 0 up to the origin meets it there first. Without its
+    /// other half, up to `t` = 1/4, where its height still rises, it meets the line only at its end.
+    /// Both run either way.
+    #[test]
+    fn a_curve_that_ends_on_the_line_meets_it_only_there() {
+        let line = [Point3::new(-2e-5, 0.0, 0.0), Point3::ZERO];
+        let net = [
+            ([0.0, 0.0], 1.0),
+            ([-5e-6, 5e-5], 1.0),
+            ([-1e-5, -1e-4], 1.0),
+        ];
+        let mut back = net;
+        back.reverse();
+        let k = Kernel::default();
+        for (to, off) in [(1.0, false), (0.25, true)] {
+            for (net, over, ending) in [(net, [0.0, to], false), (back, [1.0 - to, 1.0], true)] {
+                let got = keeps_off(&k, &bezier(&net), over, line, Some(ending), 1e-6);
+                assert_eq!(got.expect("read"), off, "{to} {ending}");
+            }
         }
     }
 
@@ -508,7 +581,7 @@ mod tests {
                 ([20.0 / 3.0, -1e-6], 1.0),
                 ([10.0, -1e-6], 1.0),
             ];
-            let got = keeps_off(&Kernel::default(), &bezier(&net), WHOLE, line, 1e-7);
+            let got = keeps_off(&Kernel::default(), &bezier(&net), WHOLE, line, None, 1e-7);
             assert_eq!(got.expect("read"), off, "{a}");
         }
     }
@@ -531,7 +604,7 @@ mod tests {
             matches!(left, Err(SolidError::Cancelled { .. })),
             "{left:?}"
         );
-        let off = keeps_off(&k, &curve, WHOLE, [Point3::ZERO, Vec3::Y], 1e-6);
+        let off = keeps_off(&k, &curve, WHOLE, [Point3::ZERO, Vec3::Y], None, 1e-6);
         assert!(matches!(off, Err(SolidError::Cancelled { .. })), "{off:?}");
     }
 

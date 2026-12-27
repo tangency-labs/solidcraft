@@ -531,6 +531,59 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
     }
 }
 
+/// The ruling `s` = 9 drawn up to 10 - 5e-4 on the cylinder up to 30: the circle at height 10 passes
+/// just beside its end. Where its geodesic there fails (asked to run on square to the surface, along
+/// which there is none), a parameter line's corner is refused with that failure, not told as none, so
+/// that no other way is tried; a neighbour on its geodesic has its corner at the near miss. With the
+/// geodesic up the ruling the line makes its corner on it, 5e-4 on.
+#[test]
+fn a_failed_continuation_beside_a_near_miss_is_passed_on() {
+    let k = Kernel::default();
+    let on = every(&k).swap_remove(0);
+    let dom = on.surface.natural_uv_domain_with_nurb(&k).expect("a box");
+    let moved = on.line([9.0, 0.0], [9.0, 10.0 - 5e-4]);
+    let end = (on.at)(9.0, 10.0 - 5e-4);
+    let curve = circle(20.0, 10.0, 7.0, 12.0);
+    let from = curve.natural_interval().min();
+    let speed = curve.evaluate(&k, from, 1, false, true).expect("read");
+    let rate = speed.get(1).expect("a tangent").length();
+    let square = Vec3::new(end.x, end.y, 0.0).unitize().expect("a radius");
+    let at = (on.at)(7.0, 10.0);
+    let met = |line: bool, away: Vec3| {
+        let carry = Carry {
+            curve: curve.clone(),
+            from,
+            rate,
+            line,
+        };
+        let tip = Tip {
+            moved: &moved,
+            end,
+            t: moved.natural_interval().max(),
+            away: Some(away),
+        };
+        let [met, beside] = meeting(&k, &carry, &moved, at, 1e-6).expect("read");
+        assert!(met.is_none() && beside.is_some());
+        let lines = KnotLines::Met;
+        corner(&k, &on.surface, &dom, lines, at, &carry, tip, 4.0, 1e-6)
+    };
+    let failure = geodesic(
+        &k,
+        &on.surface,
+        &dom,
+        KnotLines::Met,
+        end,
+        square,
+        4.0,
+        1e-6,
+    );
+    let failure = failure.map(|_| ()).expect_err("no way along the surface");
+    assert_eq!(met(true, square).map(|met| met.is_some()), Err(failure));
+    assert!(met(false, square).expect("its near miss").is_some());
+    let on_it = met(true, Vec3::Z).expect("read").expect("a corner");
+    assert!((on_it.point - (on.at)(9.0, 10.0)).length() < 2e-6);
+}
+
 /// A curve of the outline that stops half a thousandth short of the moved edge, which the
 /// intersector takes for meeting it, does not cross it; one that runs through it does.
 #[test]

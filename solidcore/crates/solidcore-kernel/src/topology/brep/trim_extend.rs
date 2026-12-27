@@ -280,7 +280,11 @@ fn never() -> SolidError {
 
 /// The point where the ray from `from` along `along` (unit) for `reach` first meets `curve`,
 /// past `tol` from `from`, and the parameter on `curve` there ([`first_crossing`]); `None` where
-/// they do not meet. A search the intersector fails is refused.
+/// they do not meet.
+///
+/// # Errors
+///
+/// Those of the intersector, as they are.
 fn hit(
     k: &Kernel,
     from: Point3,
@@ -290,12 +294,7 @@ fn hit(
     tol: f64,
 ) -> Result<Option<(Point3, f64)>> {
     let ray = Curve::from(create_line_segment(from, from + along * reach)?);
-    // the intersector's own failures refuse the extension; a stop (a cancellation, fuel run
-    // out) or a port defect is passed on ([`native_failure`])
-    match native_failure(first_crossing(k, &ray, curve, from, tol))? {
-        Some(met) => Ok(met.map(|(p, t, _)| (p, t))),
-        None => Err(never()),
-    }
+    Ok(first_crossing(k, &ray, curve, from, tol)?.map(|(p, t, _)| (p, t)))
 }
 
 /// Where the neighbour leaving `from` along `along` meets the moved edge, run as the picked one.
@@ -370,7 +369,8 @@ fn meet(
 /// [`meet`] where the search of the moved curve, `searched`, found no meeting: past its end
 /// ([`meet_past`]). A search that failed does not say that the neighbour misses the curve: past the
 /// end is then taken only where the curve is proved to keep off the way there ([`keeps_off`]), else
-/// the failure stands.
+/// the failure stands as it is. A stop (a cancellation, fuel run out) or a port defect is passed on at
+/// once ([`native_failure`]).
 fn unmet(
     k: &Kernel,
     searched: Result<()>,
@@ -379,8 +379,8 @@ fn unmet(
     at_end: bool,
     tol: f64,
 ) -> Result<Option<Meeting>> {
-    let failed = matches!(searched, Err(SolidError::Unsupported { .. }));
-    if moved.straight || !(failed || searched.is_ok()) {
+    let failed = native_failure(searched.clone())?.is_none();
+    if moved.straight {
         return searched.map(|()| None);
     }
     let Some(met) = meet_past(k, ray, moved, at_end, tol)? else {
@@ -389,7 +389,13 @@ fn unmet(
     if failed {
         let over = [moved.run.interval.min(), moved.run.interval.max()];
         let curve = ends::spline_of(&moved.run.curve)?;
-        let off = native_failure(keeps_off(k, curve, over, [ray.0, met.point], tol))?;
+        // (met at the curve's own end, or on the straight way on from there)
+        let ending = met
+            .carried_from
+            .is_none()
+            .then_some(moved.run.same == at_end);
+        let way = [ray.0, met.point];
+        let off = native_failure(keeps_off(k, curve, over, way, ending, tol))?;
         if off != Some(true) {
             return searched.map(|()| None);
         }
@@ -1491,12 +1497,17 @@ mod tests {
     /// (-3, 1) straight up it is met at (-3, 5) whether the search of the circle found nothing or
     /// failed: the way there keeps off it. From (5, 3) towards (-3, 5) the way runs into the circle
     /// first (it is 5.83 from the centre at its start and 4.12 at (1, 4)): a search that failed is not
-    /// taken for a miss, and is passed on. Run the other way round it is the same.
+    /// taken for a miss, and is passed on as it is. Up to the circle's own end, from (0, 1), the way
+    /// meets it only there. Run the other way round it is the same.
     #[test]
     fn a_search_that_failed_is_no_miss() {
         let k = Kernel::default();
         let arc = Curve::from(create_arc(Point3::ZERO, 5.0, 0.0, 90.0).expect("arc"));
         let past = Point3::new(-3.0, 5.0, 0.0);
+        let failed = || SolidError::NotConverged {
+            operation: OP,
+            iterations: 7,
+        };
         for same in [true, false] {
             let run = Use {
                 edge: EdgeId::from_index(0),
@@ -1513,13 +1524,18 @@ mod tests {
                 unmet(&k, searched, (from, along, 100.0), &moved, same, 1e-6)
             };
             let (clear, across) = (Point3::new(-3.0, 1.0, 0.0), Point3::new(5.0, 3.0, 0.0));
-            for searched in [Ok(()), Err(never())] {
+            for searched in [Ok(()), Err(failed())] {
                 let met = met(clear, searched).expect("met").expect("a meeting");
                 assert!((met.point - past).length() <= 1e-6, "{:?}", met.point);
                 assert!(met.carried_from.is_some());
             }
-            let got = met(across, Err(never())).map(|met| met.is_some());
-            assert_eq!(got, Err(never()));
+            let got = met(across, Err(failed())).map(|met| met.is_some());
+            assert_eq!(got, Err(failed()));
+            let up = (Point3::new(0.0, 1.0, 0.0), Vec3::Y, 100.0);
+            let end = unmet(&k, Err(failed()), up, &moved, same, 1e-6);
+            let end = end.expect("met").expect("a meeting");
+            assert!((end.point - Point3::new(0.0, 5.0, 0.0)).length() <= 1e-6);
+            assert!(end.carried_from.is_none());
             // (searched, the circle is what it meets)
             let along = (past - across).unitize().expect("a direction");
             let on = meet(&k, (across, along, 100.0), &moved, same, 1e-6);
