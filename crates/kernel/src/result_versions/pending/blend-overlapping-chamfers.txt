@@ -1,0 +1,1 @@
+blend: two equal chamfers on separate edges of a convex polyhedron remove their common material once and report when nothing remains (#40597)

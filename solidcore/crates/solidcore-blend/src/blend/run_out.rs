@@ -3150,6 +3150,179 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     }
 }
 
+/// Two chamfers remove a common volume of a convex polyhedron.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChamferOverlap {
+    /// Material remains and both chamfers bound it.
+    Material,
+    /// The first cut leaves material strictly inside the second kept half-space.
+    FirstOnly,
+    /// The second cut leaves material strictly inside the first kept half-space.
+    SecondOnly,
+    /// The kept half-spaces have no common point in the part.
+    Empty,
+}
+
+/// Maximum of the lesser of two affine signed distances along an edge.
+/// Between the ends only a change of which distance is lesser can give a maximum.
+fn common_margin((u, v): (f64, f64), (x, y): (f64, f64)) -> Option<f64> {
+    let (p, q) = (u - v, x - y);
+    if !(p.is_finite() && q.is_finite()) {
+        return None;
+    }
+    let mut best = u.min(v).max(x.min(y));
+    if (p < 0.0 && q > 0.0) || (p > 0.0 && q < 0.0) {
+        let t = p / (p - q);
+        let first = u + t * (x - u);
+        let second = v + t * (y - v);
+        if !(first.is_finite() && second.is_finite() && (p - q).is_finite()) {
+            return None;
+        }
+        best = best.max(first.min(second));
+    }
+    Some(best)
+}
+
+/// Whether two equal chamfers on separate edges of one convex polyhedron remove a
+/// common volume. Shared faces and corners have their own room and mitre rules.
+/// Return `None` also for contact alone or a sign undecided within the run-out tolerance.
+///
+/// A chamfer's signed distance is positive on the kept side. The minimum of the two
+/// distances is positive somewhere iff material remains. Negate both distances
+/// for common removal. Negate just one to find material removed by that cut alone:
+/// with retained interior, a segment to such material crosses that cut's plane
+/// strictly inside the other kept side. A strictly negative maximum instead proves
+/// that the other cut removes the entire face. For each sign pair the minimum is
+/// affine on either side of the plane where the signed distances agree. All vertices
+/// of those clipped polyhedra lie on original edges, including their endpoints.
+///
+/// # Errors
+/// Cancellation or the kernel's errors reading the body's geometry and topology.
+pub fn chamfer_overlap(
+    k: &Kernel,
+    b: &mut Brep,
+    [first, second]: [EdgeId; 2],
+    distance: f64,
+) -> Result<Option<ChamferOverlap>> {
+    use crate::geom::context::MarkType;
+    use crate::topology::topology_traverser::{collect_faces, Entity, Marks};
+
+    const OP: &str = "blend::run_out::chamfer_overlap";
+    // The inside and outside uses of a single closed boundary.
+    if b.shells().len() != 2 || !crate::topology::brep::is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tol = (size * 1e-9).max(1e-9);
+    // A near-planar fit is insufficient for a half-space decision. Check
+    // the whole surface, including the control net for a spline plane.
+    for &f in b.face_list() {
+        k.check_cancelled(OP)?;
+        if crate::blend::band_room::plane_normal(k, b, f)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let (Some(a), Some(c)) = (
+        straight_wedge(k, b, first, tol)?,
+        straight_wedge(k, b, second, tol)?,
+    ) else {
+        return Ok(None);
+    };
+    if a.concave
+        || c.concave
+        || a.faces.iter().any(|f| c.faces.contains(f))
+        || a.vertices.iter().any(|v| c.vertices.contains(v))
+        // Each triangular cut lies within its setback of its edge's line.
+        || line_distance(a.start, a.along, c.start, c.along) > 2.0 * distance + tol
+    {
+        return Ok(None);
+    }
+    // The middle side of the triangle joins the two points at the requested
+    // distance. Its outward normal points from the prism into the material left.
+    let plane = |w: &StraightWedge| {
+        // Work relative to the picked edge so that a large translation does
+        // not round the requested setback when forming the plane point.
+        let mut plan = one(w, RunOutKind::Chamfer, distance, size, tol)?;
+        plan.origin = Point3::ZERO;
+        let Trough([_, cut, _]) = Trough::of(&plan)?;
+        Some(cut)
+    };
+    let (Some((na, pa)), Some((nc, pc))) = (plane(&a), plane(&c)) else {
+        return Ok(None);
+    };
+    // Shell records can list disconnected pieces. The two cuts must apply to
+    // one component, even for an empty result where there is no body to check.
+    let mut marks = Marks::default();
+    let mut connected = Vec::new();
+    collect_faces(
+        k,
+        b,
+        &mut marks,
+        Some(a.faces[0]),
+        MarkType::Mark,
+        &mut connected,
+        None,
+        None,
+    )?;
+    if connected.len() != b.face_list().len()
+        || b.face_list()
+            .iter()
+            .any(|&f| !marks.is_marked(k, Entity::Face(f), MarkType::Mark))
+    {
+        return Ok(None);
+    }
+    let signed = |p: Point3| ((p - a.start - pa).dot(na), (p - c.start - pc).dot(nc));
+    let mut removed = f64::NEG_INFINITY;
+    let mut kept = f64::NEG_INFINITY;
+    let mut first_only = f64::NEG_INFINITY;
+    let mut second_only = f64::NEG_INFINITY;
+    // A closed polyhedron with a single boundary and a convex dihedral at
+    // every edge is convex. Exclude even tangent splits of a support plane.
+    for e in b.edge_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let Some(w) = flat_wedge(k, b, e, tol)? else {
+            return Ok(None);
+        };
+        if w.concave {
+            return Ok(None);
+        }
+        let (u, v) = signed(w.start);
+        let (x, y) = signed(w.end);
+        let (Some(both), Some(neither), Some(first), Some(second)) = (
+            common_margin((u, v), (x, y)),
+            common_margin((-u, -v), (-x, -y)),
+            common_margin((-u, v), (-x, y)),
+            common_margin((u, -v), (x, -y)),
+        ) else {
+            return Ok(None);
+        };
+        kept = kept.max(both);
+        removed = removed.max(neither);
+        first_only = first_only.max(first);
+        second_only = second_only.max(second);
+    }
+    Ok(if removed <= tol {
+        None
+    } else if kept < -tol {
+        Some(ChamferOverlap::Empty)
+    } else if kept <= tol {
+        None
+    } else if first_only > tol && second_only > tol {
+        Some(ChamferOverlap::Material)
+    } else if first_only > tol && second_only < -tol {
+        Some(ChamferOverlap::FirstOnly)
+    } else if second_only > tol && first_only < -tol {
+        Some(ChamferOverlap::SecondOnly)
+    } else {
+        None
+    })
+}
+
 /// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
 /// where the part is convex wherever the cut reaches: `None` where that is not the case.
 ///
@@ -4639,6 +4812,47 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    /// The top front and bottom right cuts first touch at (18, 0, 5).
+    /// Chamfers of the opposite uprights instead meet at x + y = 14,
+    /// where there is no common removal yet and no strip left either.
+    #[test]
+    fn overlapping_chamfers_require_volume_and_separate_supports() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0., 0., 0.), 18., 10., 10.)?;
+        let at = |p: Point3| -> Result<EdgeId> {
+            for &e in b.edge_list() {
+                if edge_midpoint(&k, &b, e)?.is_some_and(|q| (p - q).length() < 1e-9) {
+                    return Ok(e);
+                }
+            }
+            Err(SolidError::invalid_input("test", "no edge at midpoint"))
+        };
+        let front = at(Point3::new(9., 0., 10.))?;
+        let right = at(Point3::new(18., 5., 0.))?;
+        let back = at(Point3::new(9., 10., 10.))?;
+        let left = at(Point3::new(0., 5., 10.))?;
+        let near = at(Point3::new(0., 0., 5.))?;
+        let far = at(Point3::new(18., 10., 5.))?;
+        for edges in [[front, right], [right, front]] {
+            for d in [5.0 - 1e-5, 5.0] {
+                assert_eq!(chamfer_overlap(&k, &mut b, edges, d)?, None);
+            }
+            assert_eq!(
+                chamfer_overlap(&k, &mut b, edges, 5.0 + 1e-5)?,
+                Some(ChamferOverlap::Material)
+            );
+        }
+        for e in [back, left] {
+            assert_eq!(chamfer_overlap(&k, &mut b, [front, e], 6.)?, None);
+        }
+        assert_eq!(chamfer_overlap(&k, &mut b, [near, far], 14.)?, None);
+        assert_eq!(
+            chamfer_overlap(&k, &mut b, [near, far], 14.1)?,
+            Some(ChamferOverlap::Empty)
+        );
+        Ok(())
     }
 
     /// A short excursion between the samples of `is_linear` does not cover the line.

@@ -5171,6 +5171,24 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    // On separate supports the joint session has no corner at which to trim
+    // the two bands to one another. Test their actual cuts before that pass.
+    if kind == Blend::Chamfer
+        && in_turn == InTurn::No
+        && corners == Corners::Filled
+        && edge_turns.is_empty()
+        && edges.len() == 2
+    {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.overlapping_chamfers", || {
+            taken_whole::overlapping_chamfers(body, order, edges, &each, options)
+        })? {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
+        }
+    }
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()

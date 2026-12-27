@@ -5687,3 +5687,342 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
 }
+
+/// #40597. At height z the chamfers keep x >= d + z - H and y <= W + z - d.
+/// Integrate clamp(L + H - d - z, 0, L) * clamp(W + z - d, 0, W) from 0 to H:
+/// between the breaks H-d, L+H-d, d-W and d the product is at most quadratic.
+/// The common cut counts once, even when a whole side goes.
+#[test]
+fn overlapping_chamfers_keep_the_intersection_of_both_half_spaces() {
+    use solidcore::topology::{brep::validation::soundness, edge};
+    all_fixes();
+    for (dims, d, want) in [
+        (
+            [8.381257916254212, 4.295635576592742, 5.389496438210969],
+            4.850861365972431,
+            59.54443339503133,
+        ),
+        ([12.0, 5.0, 6.0], 5.5, 3005.0 / 24.0),
+        ([10.0, 6.0, 7.0], 6.5, 477.0 / 4.0),
+        ([12.0, 9.0, 8.0], 5.0, 3617.0 / 6.0),
+        ([14.0, 12.0, 8.0], 10.0, 1024.0 / 3.0),
+        ([12.18, 7.569, 11.245], 10.17, 181.3686694065),
+    ] {
+        for contract in [Contract::Closed, Contract::Proved] {
+            for reverse in [false, true] {
+                let b = make_box([0.0; 3], dims).unwrap();
+                let [l, w, h] = dims;
+                let mut edges = [[0.0, w / 2.0, h], [l / 2.0, w, 0.0]].map(|p| edge_at(&b, p));
+                if reverse {
+                    edges.reverse();
+                }
+                let case = format!("{dims:?}, d={d}, {contract:?}, reverse={reverse}");
+                let result = blend_with(
+                    &b,
+                    Blend::Chamfer,
+                    &edges,
+                    &[d, d],
+                    &[],
+                    Corners::Filled,
+                    BlendOptions {
+                        contract,
+                        ..BlendOptions::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let got = b.volume(1e-12).unwrap();
+                assert!((got - want).abs() < 1e-9, "{case}: {got} vs {want}");
+                assert_eq!(result.dropped, [false, false], "{case}");
+                assert!(result.holes.is_empty());
+                assert_eq!(result.made.len(), 2, "{case}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let (record, order) = b.to_record().unwrap();
+                assert!(b.first_crossing(&order).unwrap().is_none(), "{case}");
+                for v in record.vertices {
+                    let [x, y, z] = v.point;
+                    assert!(
+                        x + h - z >= d - 1e-9 && w + z - y >= d - 1e-9,
+                        "{case}: {:?}",
+                        v.point
+                    );
+                }
+                // The two new faces share precisely the clipped intersection line.
+                let crease = |z| [d + z - h, w + z - d, z];
+                let lo = 0.0_f64.max(h - d).max(d - w);
+                let hi = h.min(d).min(l + h - d);
+                let ends = [lo, hi].map(|z| vertex_at(&b, crease(z)));
+                let i = edge_at(&b, crease((lo + hi) / 2.0));
+                let (mut k, mut solid) = kernel_copy(&b);
+                let e = solid.edge_list()[i];
+                let faces = edge::faces(&solid, e, None).unwrap();
+                assert_eq!(faces.len(), 2);
+                assert!(result
+                    .made
+                    .iter()
+                    .all(|&f| faces.contains(&solid.face_list()[f])));
+                // One surviving rail on an original support per chamfer.
+                // The first reaches the top at x=d. The second reaches the
+                // back at z=d, or (D) only the bottom at y=W-d.
+                let top = [d, w.min(w + h - d) / 2.0, h];
+                let other = if d < h {
+                    [(l + 2.0 * d - h) / 2.0, w, d]
+                } else {
+                    [(l + d - h) / 2.0, w - d, 0.0]
+                };
+                let rails = [top, other].map(|point| {
+                    let rail = solid.edge_list()[edge_at(&b, point)];
+                    let adjacent = edge::faces(&solid, rail, None).unwrap();
+                    *faces.iter().find(|f| adjacent.contains(f)).unwrap()
+                });
+                assert_ne!(rails[0], rails[1], "{case}");
+                let vertices = edge::vertices(&solid, e, None).unwrap();
+                assert!(ends
+                    .iter()
+                    .all(|&v| vertices.contains(&Some(solid.vertex_list()[v]))));
+                assert!(soundness(&mut k, &mut solid).unwrap().sound(true), "{case}");
+            }
+        }
+    }
+}
+
+/// The two opposite uprights require 7.138 <= x+y <= 5.603+8.250-7.138 = 6.715.
+/// An inverted strip of width 0.423 in x+y is not a solid left by the chamfers.
+#[test]
+fn overlapping_chamfers_that_leave_nothing_preserve_the_body() {
+    all_fixes();
+    for contract in [Contract::Closed, Contract::Proved] {
+        for reverse in [false, true] {
+            let b = make_box([0.0; 3], [5.603, 8.25, 8.817]).unwrap();
+            let mut edges = [[0.0, 0.0, 4.4085], [5.603, 8.25, 4.4085]].map(|p| edge_at(&b, p));
+            if reverse {
+                edges.reverse();
+            }
+            let before = b.to_record().unwrap().0;
+            let refused = blend_with(
+                &b,
+                Blend::Chamfer,
+                &edges,
+                &[7.138],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    contract,
+                    ..BlendOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(refused, Error::ChamfersRemoveSolid);
+            assert!(
+                refused.to_string().contains("remove the entire solid"),
+                "{refused:?}"
+            );
+            assert_eq!(b.to_record().unwrap().0, before);
+        }
+    }
+}
+
+/// Case C with a 1 x 1 triangle cut off the far, front corner for all 8 mm.
+/// Neither chamfer reaches that corner, so the volume falls by exactly 4.
+#[test]
+fn overlapping_chamfers_on_a_moved_pentagonal_prism() {
+    all_fixes();
+    let b = prism(&[(0., 0.), (11., 0.), (12., 1.), (12., 9.), (0., 9.)], 8.);
+    b.transform(&[
+        [0.8, 0.6, 0.0, 0.0],
+        [-0.6, 0.8, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [17.0, -23.0, 4.0, 1.0],
+    ])
+    .unwrap();
+    // (0, 4.5, 8) and (6, 9, 0) in the prism's own frame.
+    let edges = [[14.3, -19.4, 12.0], [16.4, -12.2, 4.0]].map(|p| edge_at(&b, p));
+    let made = blend(&b, Blend::Chamfer, &edges, &[5.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 2);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!((b.volume(1e-12).unwrap() - (3617.0 / 6.0 - 4.0)).abs() < 1e-9);
+}
+
+/// Case C retains all six original faces. Permute the input edge order so the
+/// construction has to carry that order through both copies and the intersection.
+#[test]
+fn overlapping_chamfers_keep_operand_face_history() {
+    all_fixes();
+    let b = make_box([0.0; 3], [12.0, 9.0, 8.0]).unwrap();
+    let (_, mut order) = b.to_record().unwrap();
+    order.edges.reverse();
+    let native = b.own_order();
+    let picks = [[0.0, 4.5, 8.0], [6.0, 9.0, 0.0]].map(|p| {
+        let id = native.edges[edge_at(&b, p)];
+        order.edges.iter().position(|&e| e == id).unwrap()
+    });
+    let result = history::recorded(&b, &order, history::Made::Plain, || {
+        blend_ordered(
+            &b,
+            &order,
+            Blend::Chamfer,
+            &picks,
+            &[5.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .map(|_| ())
+    })
+    .unwrap();
+    assert_eq!(result.faces.len(), 8);
+    assert_eq!(
+        result
+            .faces
+            .iter()
+            .filter(|f| f.change == history::Change::Generated)
+            .count(),
+        2
+    );
+    for i in 0..6 {
+        assert!(result
+            .faces
+            .iter()
+            .any(|f| f.origins == [history::FaceOrigin::Face(i)]));
+    }
+    assert!((b.volume(1e-12).unwrap() - 3617.0 / 6.0).abs() < 1e-9);
+}
+
+/// The original corner between the cuts is still present just short of contact.
+/// They take disjoint triangular prisms of lengths 9 and 12.
+#[test]
+fn overlapping_chamfers_are_avoided_just_short_of_contact() {
+    all_fixes();
+    let b = make_box([0.0; 3], [12.0, 9.0, 8.0]).unwrap();
+    let picks = [[0.0, 4.5, 8.0], [6.0, 9.0, 0.0]].map(|p| edge_at(&b, p));
+    let d = 3.999;
+    let made = blend(&b, Blend::Chamfer, &picks, &[d], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 2);
+    b.check_solid().unwrap();
+    let want = 864.0 - 21.0 * d * d / 2.0;
+    assert!((b.volume(1e-12).unwrap() - want).abs() < 1e-9);
+    vertex_at(&b, [0.0, 9.0, d]);
+    vertex_at(&b, [0.0, 9.0, 8.0 - d]);
+}
+
+#[test]
+fn overlapping_chamfers_leave_no_partial_result_when_stopped() {
+    all_fixes();
+    let b = make_box([0.0; 3], [12.0, 9.0, 8.0]).unwrap();
+    let picks = [[0.0, 4.5, 8.0], [6.0, 9.0, 0.0]].map(|p| edge_at(&b, p));
+    let before = b.to_record().unwrap().0;
+    let apply = |target: &Body| blend(target, Blend::Chamfer, &picks, &[5.0], &[], Corners::Filled);
+    let counted = cancel::CancelToken::after_polls(u64::MAX);
+    let copy = b.copy().unwrap();
+    cancel::within(&counted, || apply(&copy)).unwrap();
+    let stop = cancel::CancelToken::after_polls(counted.polls().unwrap() / 2);
+    assert_eq!(cancel::within(&stop, || apply(&b)), Err(Error::Cancelled));
+    assert_eq!(b.to_record().unwrap().0, before);
+    let result = fuel::within(fuel::Fuel::Limit(0), || apply(&b));
+    assert!(matches!(result, Err(Error::OutOfFuel { .. })), "{result:?}");
+    assert_eq!(b.to_record().unwrap().0, before);
+}
+
+/// A notch far from either edge makes the otherwise identical stock concave.
+/// Their local wedges alone cannot justify extending both planes through it.
+#[test]
+fn overlapping_chamfers_require_convex_stock() {
+    all_fixes();
+    let b = prism(
+        &[
+            (0., 0.),
+            (8., 0.),
+            (8., 1.),
+            (9., 1.),
+            (9., 0.),
+            (12., 0.),
+            (12., 9.),
+            (0., 9.),
+        ],
+        8.,
+    );
+    let (k, mut solid) = kernel_copy(&b);
+    let picks = [[0.0, 4.5, 8.0], [6.0, 9.0, 0.0]].map(|p| solid.edge_list()[edge_at(&b, p)]);
+    assert_eq!(
+        solidcore::blend::run_out::chamfer_overlap(&k, &mut solid, picks, 5.0).unwrap(),
+        None
+    );
+}
+
+/// The upright cuts keep x + 1.5 y >= d and x <= 10 - d/sqrt(2).
+/// The first plane cuts the long diagonal at x = 42 - 2d, the rightmost
+/// point left for d > 16. At 25 the second cut misses that triangle entirely.
+/// Probe only the geometry here, independently of either single blend.
+#[test]
+fn overlapping_chamfers_certify_which_planes_survive() {
+    use solidcore::blend::run_out::{chamfer_overlap, ChamferOverlap};
+    all_fixes();
+    let b = prism(&[(0., 0.), (6., 0.), (10., 4.), (-10., 24.)], 13.);
+    let (k, mut solid) = kernel_copy(&b);
+    let [a, c] = [[0., 0., 6.5], [10., 4., 6.5]].map(|p| solid.edge_list()[edge_at(&b, p)]);
+    let contact = 32.0 / (2.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for (edges, only) in [
+        ([a, c], ChamferOverlap::FirstOnly),
+        ([c, a], ChamferOverlap::SecondOnly),
+    ] {
+        assert_eq!(
+            chamfer_overlap(&k, &mut solid, edges, 24.).unwrap(),
+            Some(ChamferOverlap::Material)
+        );
+        assert_eq!(
+            chamfer_overlap(&k, &mut solid, edges, contact).unwrap(),
+            None
+        );
+        assert_eq!(
+            chamfer_overlap(&k, &mut solid, edges, 25.).unwrap(),
+            Some(only)
+        );
+    }
+}
+
+/// Two disjoint cubes, with their shell lists incorrectly combined. Cutting
+/// opposite uprights on different cubes leaves 9 * 9 * 10 / 2 on each.
+/// Applying both planes globally would instead require 11 <= x + y <= 9.
+#[test]
+fn overlapping_chamfers_cannot_certify_a_disconnected_shell_empty() {
+    use solidcore::blend::run_out::{chamfer_overlap, ChamferOverlap};
+    use solidcore::topology::{brep::is_manifold_solid, shell};
+    all_fixes();
+    let lower = make_box([0.; 3], [10.; 3]).unwrap();
+    // The very same planes do certify emptiness on a single cube.
+    let (k, mut cube) = kernel_copy(&lower);
+    let corners = [[0., 0., 5.], [10., 10., 5.]].map(|p| cube.edge_list()[edge_at(&lower, p)]);
+    assert_eq!(
+        chamfer_overlap(&k, &mut cube, corners, 11.).unwrap(),
+        Some(ChamferOverlap::Empty)
+    );
+    let upper = make_box([0., 0., 20.], [10.; 3]).unwrap();
+    let b = boolean::boolean(lower, upper, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (mut k, mut solid) = kernel_copy(&b);
+    let picks = [[0., 0., 5.], [10., 10., 25.]].map(|p| solid.edge_list()[edge_at(&b, p)]);
+    let (outside, inside): (Vec<_>, Vec<_>) = solid
+        .shells()
+        .ids()
+        .partition(|&s| solid.shell(s).unwrap().region == solid.infinite_region());
+    for pair in [outside, inside] {
+        assert_eq!(pair.len(), 2);
+        let (keep, remove) = (pair[0], pair[1]);
+        let region = solid.shell(remove).unwrap().region.unwrap();
+        shell::transfer_children(&mut k, &mut solid, remove, keep, None).unwrap();
+        shell::region_remove_shell(&mut solid, region, remove).unwrap();
+        solid.remove_shell_record(remove).unwrap();
+        if solid.region(region).unwrap().shells.is_empty() {
+            solid.remove_region_record(region).unwrap();
+        }
+    }
+    solid.refresh_cached_topology();
+    assert_eq!(solid.shells().len(), 2);
+    assert_eq!(solid.face_list().len(), 12);
+    for (_, shell) in solid.shells().iter() {
+        assert_eq!(shell.get_faceuses().unwrap().len(), 12);
+    }
+    assert!(is_manifold_solid(&solid).unwrap());
+    assert_eq!(chamfer_overlap(&k, &mut solid, picks, 11.).unwrap(), None);
+}
