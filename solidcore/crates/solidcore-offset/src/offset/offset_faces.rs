@@ -248,6 +248,8 @@ const MOVED_SURFACE_NOT_STORED: &str = "the face move's store does not hold the 
 const MOVED_FACE_WITHOUT_SURFACE: &str = "a face to move onto a given surface carries no \
      mark naming the surface, though every face marked to move was marked with its surface and \
      the marks are copied to every piece of a face";
+/// Why a move that takes a boss's foot along is refused though it was made.
+const HOLE_GONE: &str = "a hole or a pin of the part could be gone after the move";
 /// Why a removal names no sharp edge ([`OffsetFacesExecutive::take_off`]).
 const REMOVAL_WITHOUT_SHARP_EDGE: &str = "a blend's removal reported success without the sharp \
      edge it replaced the blend with, which every removal that succeeds makes";
@@ -831,6 +833,23 @@ fn foot_chamfer(
     }))
 }
 
+/// Whether the face `f` can be a foot's round (`false`: a torus, or a round of a circle class kept
+/// by its definition) or its chamfer (`true`: a cone); `None` for a face on any other surface.
+///
+/// # Errors
+///
+/// Those of reading the round's arc.
+fn foot_like(b: &Brep, f: FaceId) -> Result<Option<bool>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    Ok(match surface.kind() {
+        SurfaceKind::Cone(c) if !c.is_cylinder() => Some(true),
+        SurfaceKind::Torus(_) => Some(false),
+        _ => crate::surface::procedural_blend::exact::circle_round_torus(surface)?.map(|_| false),
+    })
+}
+
 /// (not in the fork, tangency-labs/solidcraft#39443) How many feet of bosses hang over an edge of
 /// the plate they stand on: a round or a chamfer round the foot, a torus or a cone beside a
 /// cylinder, with the plate's face beside it and, on the same plane, a face that looks the other
@@ -843,10 +862,8 @@ fn hanging_feet(k: &Kernel, b: &Brep) -> Result<usize> {
     let tol: f64 = b.tolerance();
     let mut hanging = 0;
     for f in crate::topology::brep::p1::faces(b, None)? {
-        let chamfer = match crate::topology::face::p2::surface(b, f)?.map(Surface::kind) {
-            Some(SurfaceKind::Cone(c)) if !c.is_cylinder() => true,
-            Some(SurfaceKind::Torus(_)) => false,
-            _ => continue,
+        let Some(chamfer) = foot_like(b, f)? else {
+            continue;
         };
         let mut planes = Vec::new();
         let mut on_boss = !chamfer;
@@ -869,6 +886,38 @@ fn hanging_feet(k: &Kernel, b: &Brep) -> Result<usize> {
         }
     }
     Ok(hanging)
+}
+
+/// (not in the fork, tangency-labs/solidcraft#41187) Whether the round `corner` ends on the foot of
+/// a boss: a round or a chamfer, a torus or a cone, between a plane and a cylinder that stands on it
+/// square. The rim of a lug's tip is no such foot: the cylinder beside it is the tip itself.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+fn ends_on_foot(k: &Kernel, b: &Brep, corner: FaceId) -> Result<bool> {
+    for f in neighbours(b, corner)? {
+        if foot_like(b, f)?.is_none() {
+            continue;
+        }
+        let (mut planes, mut bosses) = (Vec::new(), Vec::new());
+        for g in neighbours(b, f)?.into_iter().filter(|&g| g != corner) {
+            match level(k, b, g)? {
+                Some(Level::Plane(p)) => planes.push(p.normal),
+                Some(Level::Cylinder { axis, sign, .. }) if sign > 0.0 => bosses.push(axis),
+                _ => {}
+            }
+        }
+        let stands = |axis: &crate::math::Vec3| {
+            planes
+                .iter()
+                .any(|normal| normal.cross(*axis).length() <= 1.0e-9)
+        };
+        if bosses.iter().any(stands) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): [`identify_fillet`], asked again of a face it
@@ -1121,6 +1170,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#41009) Whether one of those rounds a corner
     /// ([`Followed::at_corner`]).
     met_corner: bool,
+    /// (not in the fork, tangency-labs/solidcraft#41187) Those rounds that stand out, corners or
+    /// tips.
+    met: Vec<FaceId>,
     /// (not in the fork, tangency-labs/solidcraft#41009) Whether a try at the move took off a round
     /// or a chamfer at the end of a blend with it ([`Self::follow_with_rounds_over_ends`]).
     foot_at_end: bool,
@@ -1380,6 +1432,7 @@ impl OffsetFacesExecutive {
             }
             self.trimmed = TrimmedRounds::Met;
             self.met_corner |= at_corner;
+            self.met.push(f);
         }
         Ok(Some((round, id)))
     }
@@ -2411,6 +2464,44 @@ fn planar_face_beyond_plane(
     Ok(true)
 }
 
+/// Whether face `f`, a cone or cylinder about the axis of `surface`, also one, lies wholly past
+/// it on `outward`'s side (tangency-labs/solidcraft#40939; [`reach::coaxial_face_beyond`]): the
+/// chamfer at the mouth of a hole drafted wider than the chamfer. `false` where an edge of `f`
+/// has no certain hull.
+///
+/// [`reach::coaxial_face_beyond`]: crate::offset::offset_executive::reach::coaxial_face_beyond
+fn round_face_beyond_round(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: crate::math::Vec3,
+    outward: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::offset::offset_executive::reach;
+    let Some(own) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(own.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let mut boundary = Vec::new();
+    let mut tolerance = tol;
+    for e in face_edges(b, f)? {
+        let hull = edge::curve(b, e)?.and_then(|c| match edge::interval(b, e) {
+            Ok(iv) => c.piece_hull_points(&iv),
+            Err(_) => None,
+        });
+        let Some(hull) = hull else {
+            return Ok(false);
+        };
+        boundary.extend(hull);
+        tolerance = tolerance.max(edge::tolerance(b, e)?);
+    }
+    reach::coaxial_face_beyond(k, surface, at, outward, own, &boundary, tolerance)
+}
+
 /// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
 /// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
 /// parameterisation over `target`'s natural domain while extending past its ends) everywhere
@@ -2850,6 +2941,7 @@ fn passed_features(
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
             if reach::beyond_surface(k, surface, at, outward, &extent, tol)?
                 || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
+                || round_face_beyond_round(k, b, f, surface, at, outward, tol)?
             {
                 beyond.push(f);
                 beyond_set.insert(f);
@@ -6509,7 +6601,20 @@ impl OffsetFacesExecutive {
             // clamp the lifted loop back to the pre-defeature boundary (#33411).
             let surface = match surface.procedural_blend() {
                 Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
-                    match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
+                    // (tangency-labs/solidcraft#40939) The take-off runs a wall's surface on far
+                    // past the face it leaves, and a round wall drafted over all of that closes
+                    // to a point that the face never reaches: over the face alone, then.
+                    let mut drafted = crate::offset::draft::draft_surface(k, b, f, draft.draft())?;
+                    if matches!(drafted, Err(crate::offset::draft::DraftRefusal::ConeCloses)) {
+                        let naming = b.naming();
+                        let recorded = b.geometry_owner_keys().clone();
+                        let keys = |e: EntityRef| {
+                            crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e)
+                        };
+                        crate::topology::face::p1::shrink_geometry_exactly(k, b, f, &keys)?;
+                        drafted = crate::offset::draft::draft_surface(k, b, f, draft.draft())?;
+                    }
+                    match drafted {
                         Ok(redrafted) => redrafted,
                         Err(why) => {
                             FollowedBlendMark::remove_from_topology(b)?;
@@ -6614,8 +6719,11 @@ impl OffsetFacesExecutive {
     /// the part ([`Holes::lost_in`]): that is no answer, and the second's refusal is given (#39074).
     /// A plate's round corner is no such tip: left behind, it is a wrong part with nothing said. Where
     /// it could not come off or go back for a face at its end, or a boss's foot was left hanging over it
-    /// ([`hanging_feet`]), the first refusal stands
-    /// (tangency-labs/solidcraft#41009).
+    /// ([`hanging_feet`]), the first refusal stands (tangency-labs/solidcraft#41009). So it does at a
+    /// round that ends on a boss's foot, however narrow its corner ([`ends_on_foot`]). A move that took
+    /// a foot along with a corner is kept with every hole of the part there, though one opens over the
+    /// corner now. It is refused with one gone, or with fewer outlines where a wall on no plane, cone
+    /// or cylinder leaves that open (tangency-labs/solidcraft#41187).
     ///
     /// # Errors
     ///
@@ -6630,6 +6738,7 @@ impl OffsetFacesExecutive {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
         self.met_corner = false;
+        self.met.clear();
         self.hung_over = false;
         self.foot_at_end = false;
         let outlines = inner_outlines(b)?;
@@ -6648,7 +6757,15 @@ impl OffsetFacesExecutive {
                 }
                 let lost = holes.lost_in(k, b)?;
                 sound = !lost && holes.others_in(k, b)?;
-                Ok(lost || inner_outlines(b)? < outlines)
+                let fewer = inner_outlines(b)? < outlines;
+                if !self.foot_at_end {
+                    return Ok(lost || fewer);
+                }
+                // (the corner went along with a boss's foot: it is no tip to leave behind)
+                if lost || (fewer && !sound) {
+                    return Err(self.refuse(OffsetFacesRefusal::NotPutBack, HOLE_GONE, None));
+                }
+                Ok(false)
             },
             |r| matches!(r, Ok(false)),
         );
@@ -6663,6 +6780,12 @@ impl OffsetFacesExecutive {
                 return Err(e)
             }
             Err(e) if self.trimmed == TrimmedRounds::Met && !e.is_unported_or_cancelled() => {
+                let all = crate::topology::brep::p1::faces(b, None)?;
+                for &corner in self.met.iter().filter(|f| all.contains(f)) {
+                    if ends_on_foot(k, b, corner)? {
+                        return Err(e);
+                    }
+                }
                 Some(e)
             }
             r => return r.map(|_| ()),
