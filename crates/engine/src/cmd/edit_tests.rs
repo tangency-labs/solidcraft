@@ -1497,6 +1497,58 @@ fn folder_names(s: &Session, id: ObjectId) -> Vec<String> {
     folder.features.iter().map(|feature| s.doc.feature(*feature).unwrap().name.clone()).collect()
 }
 
+/// #33865: features moved into a folder they are not next to go to its end, or to its start when
+/// they stand before it, in one undo step; a folder moves with what it holds. Where the end would
+/// break a feature they go to the start, and where both would, the command refuses.
+#[test]
+fn features_moved_into_a_folder_go_next_to_what_it_holds() {
+    let mut s = boxes(&["A", "B", "C", "D", "E"]);
+    let folder = new_folder(&mut s, json!({"name": "Mid", "features": ["B", "C"]}));
+    let before = s.doc.clone();
+    run(&mut s, "timeline.move_to_group", json!({"features": ["E"], "group": folder}));
+    assert_eq!(feature_names(&s), ["A", "B", "C", "E", "D"]);
+    assert_eq!(folder_names(&s, folder), ["B", "C", "E"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before, "one undo step");
+
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let folder = new_folder(&mut s, json!({"name": "Last", "features": ["C", "D"]}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["A"], "group": folder}));
+    assert_eq!(feature_names(&s), ["B", "A", "C", "D"], "from before the folder: to its start");
+    assert_eq!(folder_names(&s, folder), ["A", "C", "D"]);
+
+    // An empty folder: the features go next to each other. A folder goes with what it holds.
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["A", "C"], "group": empty}));
+    assert_eq!(feature_names(&s), ["B", "A", "C", "D"]);
+    let first = new_folder(&mut s, json!({"name": "First", "features": ["B"]}));
+    let last = new_folder(&mut s, json!({"name": "End", "features": ["D"]}));
+    run(&mut s, "timeline.move_to_group", json!({"groups": [last], "group": first}));
+    assert_eq!(feature_names(&s), ["B", "D", "A", "C"]);
+    assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == last).unwrap().parent, Some(first));
+
+    // Behind the history marker, a feature that joins an active folder becomes active with it.
+    let mut s = boxes(&["A", "B", "C", "D"]);
+    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    run(&mut s, "timeline.move_to_group", json!({"features": ["D"], "group": folder}));
+    assert_eq!(feature_names(&s), ["A", "D", "B", "C"]);
+    assert_eq!(s.doc.marker, Some(3), "B stays active and C stays rolled back");
+}
+
+/// #33865: a fillet can't join a folder that stands before its box, and nothing changes.
+#[test]
+fn a_feature_moved_into_a_folder_before_what_it_needs_is_refused() {
+    let mut s = boxes(&["A", "B", "C"]);
+    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[50, 5, 10]], "radius": 1, "name": "Round"}));
+    let before = s.doc.clone();
+    let error = s.execute("timeline.move_to_group", &json!({"features": ["Round"], "group": folder})).unwrap_err().to_string();
+    assert!(error.contains("Round"), "{error}");
+    assert_eq!(s.doc, before);
+}
+
 /// #36205: features taken out of the middle of a folder go right after it, as `timeline.move_many`
 /// with `after` puts them, instead of being refused because the folder would be in two pieces.
 #[test]
@@ -1876,6 +1928,55 @@ fn component_delete_names_the_features_it_leaves_failing() {
     let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
     assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
     assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
+}
+
+/// `component.delete` takes a list: the components go together with one evaluation of the design,
+/// as one does, and leave it as deleting them one at a time does; one undo brings them all back.
+/// A call for each evaluated a large design again every time. A list with an entry that can't go
+/// deletes nothing.
+#[test]
+fn component_delete_takes_a_list_and_evaluates_the_design_once() {
+    // Four parts with a box each, the last one inside the third.
+    let design = || {
+        let mut s = Session::default();
+        let mut parts = Vec::new();
+        for i in 0..4 {
+            if i < 3 {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            parts.push(run(&mut s, "component.create", json!({"name": format!("Part {i}")}))["component"].as_u64().unwrap());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [i * 10, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        (s, parts)
+    };
+    let (mut one, parts) = design();
+    let before = one.evaluation_count();
+    run(&mut one, "component.delete", json!({"component": parts[0]}));
+    let for_one = one.evaluation_count() - before;
+
+    let (mut together, parts) = design();
+    let (whole, undo) = (together.doc.clone(), together.undo.len());
+    for refused in [json!({"components": [parts[0], "Nope"]}), json!({"components": [parts[0], 0]}), json!({"components": []})] {
+        assert!(together.execute("component.delete", &refused).is_err(), "{refused}");
+        assert!(*together.doc == *whole && together.undo.len() == undo, "{refused}: a refused delete changes nothing");
+    }
+    let before = together.evaluation_count();
+    let reply = run(&mut together, "component.delete", json!({"components": [parts[0], "Part 2", parts[3], parts[0]]}));
+    assert_eq!(together.evaluation_count() - before, for_one, "three components, one evaluation");
+    let mut deleted: Vec<u64> = reply["deleted"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, [parts[0], parts[2], parts[3]], "{reply}");
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
+
+    let (mut apart, parts) = design();
+    for c in [parts[0], parts[2]] {
+        run(&mut apart, "component.delete", json!({"component": c}));
+    }
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    assert_eq!(together.undo.len(), undo + 1, "one undo step");
+    run(&mut together, "edit.undo", json!({}));
+    assert!(*together.doc == *whole, "one undo brings them all back");
 }
 
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
