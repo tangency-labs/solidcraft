@@ -1103,6 +1103,27 @@ pub struct JointDynamics {
     pub damping: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint, seen through its gearing: kg m² (a turning
+    /// value) or kg (a sliding one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature: Option<f64>,
+    /// A position drive: a motor holding the value at its target, its output limited by `effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<JointDrive>,
+}
+
+/// A position drive on one joint value, in SI: its output is `stiffness · (target − value) −
+/// damping · speed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JointDrive {
+    /// N m/rad or N/m.
+    pub stiffness: f64,
+    /// N m s/rad or N s/m.
+    #[serde(default)]
+    pub damping: f64,
+    /// rad or m.
+    #[serde(default)]
+    pub target: f64,
 }
 
 impl JointDynamics {
@@ -1115,6 +1136,10 @@ impl JointDynamics {
             velocity: self.velocity.filter(positive),
             damping: self.damping.filter(not_negative),
             friction: self.friction.filter(not_negative),
+            armature: self.armature.filter(not_negative),
+            drive: self
+                .drive
+                .filter(|d| not_negative(&d.stiffness) && not_negative(&d.damping) && d.target.is_finite() && d.target.abs() <= MAX_DYNAMICS),
         }
     }
 }
