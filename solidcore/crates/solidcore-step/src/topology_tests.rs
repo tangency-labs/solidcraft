@@ -509,7 +509,7 @@ fn edge_partners_are_indexed_once_for_multiple_bodies() {
     let mut first = None;
     for item in items {
         let mut reader = Reader::new(&ex, context.units);
-        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners).unwrap();
+        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners, None).unwrap();
         assert!(!solid.sheet);
         assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
         solidcore_ops::record_check::validate(&solid.brep).unwrap();
@@ -5366,6 +5366,142 @@ fn a_solid_with_five_voids_is_oriented_without_an_enclosure() {
     }
 }
 
+/// #35840: an inside-out void in a `BREP_WITH_VOIDS` must still be turned inward even when the
+/// outer shell's sign cannot be settled (for example because a spline lid has > 4096 control
+/// points along `v`, exceeding both the quadrature and enclosure work budgets). The outer shell
+/// stays as read (`enclosing_shell_first == false`), while the void is turned inward so its
+/// volume is subtracted instead of added, the kernel check passes with zero failures, and a
+/// boolean cut through the cavity succeeds.
+#[test]
+fn an_inside_out_void_is_still_turned_when_the_outer_shell_exceeds_the_work_budget() {
+    use solidcore_ops::body::make_box;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+
+    let mut w = W::default();
+    let poles = 4_097usize;
+    let degree = 3usize;
+    let spans = poles - degree;
+    let length = 40.96_f64;
+    let width = 10.0_f64;
+
+    // Clamped uniform knot vector of length poles + degree + 1 over [0, spans].
+    let mut knot_vec = Vec::with_capacity(poles + degree + 1);
+    knot_vec.extend(std::iter::repeat_n(0.0_f64, degree + 1));
+    for i in 1..spans {
+        knot_vec.push(i as f64);
+    }
+    knot_vec.extend(std::iter::repeat_n(spans as f64, degree + 1));
+
+    // Exact Marsden blossom for y(u) = length * (u / spans) and z(u) = 10 + 4 t (1 - t), t = u / spans.
+    let s = spans as f64;
+    let yz = |i: usize| -> (f64, f64) {
+        let (k1, k2, k3) = (knot_vec[i + 1], knot_vec[i + 2], knot_vec[i + 3]);
+        let lin = (k1 + k2 + k3) / (3.0 * s);
+        let quad = (k1 * k2 + k2 * k3 + k3 * k1) / (3.0 * s * s);
+        (length * lin, 10.0 + 4.0 * (lin - quad))
+    };
+
+    let mults = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect::<Vec<_>>().join(",");
+    let knots = (0..=spans).map(|i| format!("{i}.")).collect::<Vec<_>>().join(",");
+
+    // Two u-rows (x = 0 and x = width), each with 4097 v-control points along y.
+    let rows: Vec<Vec<u64>> = [0.0_f64, width]
+        .iter()
+        .map(|&x| {
+            (0..poles)
+                .map(|i| {
+                    let (y, z) = yz(i);
+                    w.pt([x, y, z])
+                })
+                .collect()
+        })
+        .collect();
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (left_c, right_c) = (curve(&mut w, &rows[0]), curve(&mut w, &rows[1]));
+
+    let corners: [V; 4] = [[0.0, 0.0, 0.0], [width, 0.0, 0.0], [width, length, 0.0], [0.0, length, 0.0]];
+    let lids: [V; 4] = [[0.0, 0.0, 10.0], [width, 0.0, 10.0], [width, length, 10.0], [0.0, length, 10.0]];
+    let low: Vec<(u64, V)> = corners.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let high: Vec<(u64, V)> = lids.iter().map(|p| (w.vertex(*p), *p)).collect();
+
+    let top_left = w.add(format!("EDGE_CURVE('',#{},#{},#{left_c},.T.)", high[0].0, high[3].0));
+    let top_right = w.add(format!("EDGE_CURVE('',#{},#{},#{right_c},.T.)", high[1].0, high[2].0));
+    let mut line = |a: (u64, V), z: (u64, V)| {
+        let d = sub3(z.1, a.1);
+        w.line_edge(a, z, true, len3(d))
+    };
+    let (ab, bc, dc, da) = (line(low[0], low[1]), line(low[1], low[2]), line(low[3], low[2]), line(low[3], low[0]));
+    let (a_up, b_up, c_up, d_up) = (line(low[0], high[0]), line(low[1], high[1]), line(low[2], high[2]), line(low[3], high[3]));
+    let (top_front, top_back) = (line(high[0], high[1]), line(high[3], high[2]));
+
+    // B-spline surface: degree 1 in u (2 poles along x), degree 3 in v (4097 poles along y).
+    // Natural normal ∂u × ∂v points along +z (outward).
+    let net = rows.iter().map(|row| format!("({})", list(row))).collect::<Vec<_>>().join(",");
+    let lid = w
+        .add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,{degree},({net}),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),({mults}),(0.,1.),({knots}),.UNSPECIFIED.)"));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut outer_faces = vec![face(&mut w, &[(top_front, true), (top_right, true), (top_back, false), (top_left, false)], lid)];
+    let planes: [(V, V, V, [(u64, bool); 4]); 5] = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [(da, false), (dc, true), (bc, false), (ab, false)]),
+        ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [(ab, true), (b_up, true), (top_front, false), (a_up, false)]),
+        ([0.0, length, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [(d_up, true), (top_back, true), (c_up, false), (dc, false)]),
+        ([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(a_up, true), (top_left, true), (d_up, false), (da, true)]),
+        ([width, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(bc, true), (c_up, true), (top_right, false), (b_up, false)]),
+    ];
+    for (o, z, x, uses) in planes {
+        let p = w.plane(o, z, x);
+        outer_faces.push(face(&mut w, &uses, p));
+    }
+    let outer = closed_shell(&mut w, &outer_faces);
+
+    // Inside-out 4×4×4 box void centred at (5, 20, 5): faces point outward (+volume) instead of
+    // into the cavity, as exporters that flip ORIENTED_CLOSED_SHELL over inward faces produce.
+    let inner_faces = box_faces(&mut w, [3.0, 18.0, 3.0], [7.0, 22.0, 7.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner_faces);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.T.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('lid block',#{outer},(#{void}))"));
+
+    let s = one_solid(&w.file(&[solid]));
+    assert!(!s.sheet);
+    assert_eq!(s.brep.shells.len(), 2);
+    assert_eq!(s.brep.faces.len(), 12);
+    // Outer shell exceeds both quadrature and enclosure budgets, so enclosing_shell_first is false.
+    assert!(crate::kernel::shell_volume_estimate(&s.brep, 0).is_none());
+    let err = crate::kernel::shell_volume_positive(&s.brep, 0).unwrap_err();
+    assert!(err.contains("work budget"), "{err}");
+    assert!(!s.enclosing_shell_first);
+
+    // Every void face must now point inward toward the cavity centre (5, 20, 5).
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0, 20.0, 5.0], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "void face still points outward: {p:?} {n:?}");
+        }
+    }
+
+    // Exact volume = outer - void (not outer + void), zero check failures, and box cut succeeds.
+    let outer_vol = width * length * (10.0 + 2.0 / 3.0);
+    let expected_vol = outer_vol - 64.0;
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, s.enclosing_shell_first).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    let vol = body.volume(1e-7).unwrap();
+    assert!((vol - expected_vol).abs() < 1e-6 * expected_vol, "volume {vol} vs expected {expected_vol} (outer+void={})", outer_vol + 64.0);
+
+    let cutter = make_box([-5.0, 10.0, 5.0], [20.0, 10.0, 20.0]).unwrap();
+    let cut = boolean(body, cutter, BooleanOp::Subtract).unwrap().expect("cut through void should produce a solid");
+    let cut_check = cut.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(cut_check.failures, 0, "{cut_check:?}");
+    let cut_vol = cut.volume(1e-7).unwrap();
+    assert!(cut_vol > 0.0 && cut_vol < vol, "cut volume {cut_vol} vs {vol}");
+}
+
 /// A void written facing out, as the outer shell faces: the volume estimate does not support
 /// the side its place gives it, so the certified enclosure still runs and turns it into the
 /// cavity.
@@ -6721,6 +6857,115 @@ fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_w
     assert!(turned_is_ball([0.6, 0.8, 0.0], [6.0, 8.0, 0.0]), "about its ends, slanted");
     assert!(!turned_is_ball([0.6, 0.8, 0.0], [18_000_000_000.0, 24_000_000_000.000_004, 0.0]), "beside them, slanted and far off");
     assert!(!is_ball(3e10, 0.0), "too far off to tell");
+
+    // #39493: a half circle whose axis passes 6e-9 mm off its ends (within 0.5 * tol = 5e-8, as
+    // happens when coordinates and directions are rounded to nine decimals) is still a ball, while
+    // a circle lying flat across the axis is never a ball even under a coarse file tolerance.
+    assert!(is_ball(0.0, 6e-9), "6e-9 beside ends is within half of 1e-7 tol");
+    let flat_circle =
+        Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] }, radius: 0.005 };
+    let flat_half = Curve::Trimmed {
+        basis: std::sync::Arc::new(flat_circle),
+        trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+        trim_2: vec![crate::geom::Trim::Parameter(PI)],
+        sense: true,
+        preference: crate::geom::TrimPreference::Parameter,
+    };
+    let flat_turned = crate::geom::Surface::Revolution {
+        profile: std::sync::Arc::new(flat_half),
+        axis: crate::geom::Axis1 { origin: [0.0; 3], direction: [0.0, 0.0, 1.0] },
+    };
+    assert!(swept::turned_ball(&flat_turned, &swept::Extent::default(), 0.02).is_none(), "flat circle across axis is no ball");
+}
+
+/// #39493: a ball of radius 5.477 with one flat opening written as a turned half circle, slanted
+/// and away from the origin, with every coordinate and direction rounded to nine decimals, is still
+/// read as the ball less its cap (not off by a whole ball or refused).
+#[test]
+fn a_turned_half_circle_rounded_to_nine_decimals_is_still_the_ball() {
+    let round9 = |x: f64| (x * 1e9).round() / 1e9;
+    let r9 = |v: V| [round9(v[0]), round9(v[1]), round9(v[2])];
+    let add = |a: V, b: V| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let scale = |a: V, s: f64| [a[0] * s, a[1] * s, a[2] * s];
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |a: V| scale(a, 1.0 / len3(a));
+
+    let r = 5.477_f64;
+    let h = 4.0_f64;
+    let rim = (r * r - h * h).sqrt();
+    let cap_h = r - h;
+    let expected = 4.0 / 3.0 * PI * r * r * r - PI * cap_h * cap_h * (3.0 * r - cap_h) / 3.0;
+
+    // Slanted frames away from the origin where 9-decimal rounding of the orthonormal frame moves
+    // the half-circle ends past 1e-9 * r (5.48e-9 mm) off the axis, yet well within 0.5 * tol.
+    let k3 = unit([-0.71, 0.37, 0.59]);
+    let n3 = unit(cross(k3, [0.23, 0.89, -0.39]));
+    let cases: [(V, V, V, f64); 3] = [
+        // Exact orthonormal frame whose 9-decimal rounding yields end_off = 5.80e-9 mm (> 5.48e-9).
+        (
+            [37.123_456_789, -19.876_543_210, 52.345_678_912],
+            [-0.720_569_799, 0.463_815_128, -0.515_417_008],
+            [0.647_525_374, 0.184_286_876, -0.739_424_937],
+            0.0,
+        ),
+        // Same with the axis origin written 2 mm along the axis (and rounded to 9 decimals).
+        (
+            [-14.285_714_286, 83.333_333_333, -27.777_777_778],
+            [-0.720_569_799, 0.463_815_128, -0.515_417_008],
+            [0.647_525_374, 0.184_286_876, -0.739_424_937],
+            2.0,
+        ),
+        ([123.456_789_012, 45.678_901_234, -67.890_123_456], k3, n3, 0.0),
+    ];
+
+    let mut saw_past_billionth = false;
+    for (centre, raw_k, raw_n, axis_shift) in cases {
+        let k = unit(raw_k);
+        let n = unit(raw_n);
+        let open_dir = unit(cross(n, k));
+        let (c9, k9, n9, open9) = (r9(centre), r9(raw_k), r9(raw_n), r9(open_dir));
+        let o9 = r9(add(centre, scale(k, axis_shift)));
+        // Gram-Schmidt shift of `k9` made orthogonal to `n9` (as STEP's Placement does).
+        let nu = unit(n9);
+        let kn = k9[0] * nu[0] + k9[1] * nu[1] + k9[2] * nu[2];
+        let x_perp = unit(sub3(k9, scale(nu, kn)));
+        let ku = unit(k9);
+        let end_off = len3(cross(scale(x_perp, r), ku));
+        if end_off > 1e-9 * r {
+            saw_past_billionth = true;
+        }
+
+        let mut w = W::default();
+        let rim_c = r9(add(centre, scale(open_dir, h)));
+        let v_pos = r9(add(rim_c, scale(k, rim)));
+        let v = w.vertex(v_pos);
+        let rim_circle = w.circle(rim_c, open9, k9, round9(rim));
+        let rim_edge = w.add(format!("EDGE_CURVE('',#{v},#{v},#{rim_circle},.T.)"));
+
+        let prof_circle = w.circle(c9, n9, k9, round9(r));
+        let half = w.add(format!("TRIMMED_CURVE('',#{prof_circle},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", round9(PI)));
+        let (o, d) = (w.pt(o9), w.dir(k9));
+        let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+        let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{half},#{about})"));
+
+        let ball_u = w.oe(rim_edge, false);
+        let ball_bound = w.bound(&[ball_u], false, true);
+        let ball = w.face(&[ball_bound], surface, false);
+
+        let flat_u = w.oe(rim_edge, true);
+        let flat_bound = w.bound(&[flat_u], true, true);
+        let plane = w.plane(rim_c, open9, k9);
+        let flat = w.face(&[flat_bound], plane, true);
+
+        let shell = closed_shell(&mut w, &[flat, ball]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball9',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        let (volume, report) = volume_and_check(&s);
+        assert!((volume - expected).abs() < 1e-5 * expected, "end_off={end_off:.3e}: {volume}, {expected} expected");
+        assert!(report.is_valid(), "end_off={end_off:.3e}: {report}");
+        assert!(!s.notes.iter().any(|note| note.contains("turned")), "end_off={end_off:.3e}: {:?}", s.notes);
+    }
+    assert!(saw_past_billionth, "test must cover a 9-decimal case with end offset past 1e-9 * radius");
 }
 
 #[test]
@@ -12291,6 +12536,93 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// Runs `there` and each of `each`'s workers on threads of their own, catching a panic there as
+/// the kernel's threads do (`kernel-solidcore`'s `join_beside` and `map_on_threads`).
+struct Threads;
+
+impl Beside for Threads {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(there));
+            });
+            here();
+        });
+    }
+
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        std::thread::scope(|s| {
+            for i in 0..count {
+                s.spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(i)));
+                });
+            }
+        });
+    }
+}
+
+/// The file's one solid item and the context it is read in, as [`read_solids`] finds them.
+fn the_item(ex: &p21::Exchange) -> (u64, units::Context) {
+    let item = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).min().unwrap();
+    let context = Index::new(ex).context.get(&item).map(|&c| units::context(ex, c)).unwrap_or_default();
+    (item, context)
+}
+
+/// A solid's record, notes and face origins, bit for bit, or why it was refused.
+fn read_as_text(read: R<Solid>) -> String {
+    match read {
+        Ok(s) => format!("{:?}\n{:?}\n{:?}", s.brep, s.notes, s.face_origin),
+        Err(why) => format!("refused: {why}"),
+    }
+}
+
+/// A solid read with its faces' pcurves and its finer read made ahead, on threads, is the solid
+/// read one face and one read after the other: the hair step read finer for its riser (the
+/// finer read made beside the stated one and taken), the cube whose top edges lie off its PLANE,
+/// and the block whose patch's edges stand 0.5 mm off it (its pcurves made by the kernel, here
+/// [`OnPatch`], for each face ahead).
+#[test]
+fn a_solid_read_with_work_made_ahead_is_the_solid_read_in_order() {
+    let files = [hair_step(3e-4, 0.0, 4e-4, 1e-3), cube_with_its_top_plane_lifted(1e-3, 1e-5), block_with_a_twisted_patch(0.5)];
+    for ex in &files {
+        let (item, context) = the_item(ex);
+        let in_order = OnPatch(Default::default());
+        let alone = read_as_text(read_solid_with(ex, item, context, &in_order));
+        assert!(!alone.starts_with("refused"), "{alone}");
+        for _ in 0..3 {
+            let ahead = OnPatch(Default::default());
+            assert_eq!(read_as_text(read_solid_with_beside(ex, item, context, &ahead, &Threads)), alone);
+        }
+    }
+    let (item, context) = the_item(&files[0]);
+    let s = read_solid_with_beside(&files[0], item, context, &OnPatch(Default::default()), &Threads).unwrap();
+    assert!(s.notes.iter().any(|n| n.ends_with("read at 7.500e-5 mm")), "{:?}", s.notes);
+}
+
+/// [`OnPatch`], panicking the first time it is asked on a thread other than the test's own.
+struct PanicsAhead(OnPatch, std::sync::atomic::AtomicBool);
+
+impl Trims for PanicsAhead {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        if std::thread::current().name().is_none() && !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            panic!("a face made ahead panics");
+        }
+        self.0.trims(face)
+    }
+}
+
+/// A face whose making ahead panics is made again in order: the read neither waits on it for
+/// ever nor differs from the read made in order.
+#[test]
+fn a_face_whose_making_ahead_panics_is_made_again_in_order() {
+    let ex = block_with_a_twisted_patch(0.5);
+    let (item, context) = the_item(&ex);
+    let alone = read_as_text(read_solid_with(&ex, item, context, &OnPatch(Default::default())));
+    let panics = PanicsAhead(OnPatch(Default::default()), Default::default());
+    assert_eq!(read_as_text(read_solid_with_beside(&ex, item, context, &panics, &Threads)), alone);
+    assert!(panics.1.load(std::sync::atomic::Ordering::Relaxed), "the kernel was asked ahead");
 }
 
 /// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back
