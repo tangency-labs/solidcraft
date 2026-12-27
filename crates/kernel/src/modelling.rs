@@ -666,6 +666,21 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch (#41893): where two of its faces lie on each other, a point names either. As
+/// with [`draft_faces`], a body another kernel holds is solidcore's here too. `None` where
+/// solidcore's order of the body's faces is not known.
+///
+/// # Errors
+/// A face number past the body's faces; the kernel's refusal (neighbours that cannot follow).
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    match which(OpKind::OffsetFaces) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_faces_numbered(b, faces, distance))
+        }
+    }
+}
+
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
 /// it. The neighbouring faces extend or trim to meet it.
 ///
