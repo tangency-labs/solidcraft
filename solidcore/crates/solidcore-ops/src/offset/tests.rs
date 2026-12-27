@@ -26683,3 +26683,62 @@ fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way()
         assert!(rel(got, want) < 1e-9, "moved {d}: {got} not {want}");
     }
 }
+
+/// The kernel can fail the clip itself. The projection then stands, with
+/// its own failure details if it too refused the wall.
+#[test]
+fn shell_keeps_the_projection_when_clipping_errors() {
+    use solidcore::kernel::WallTrims;
+    use solidcore::SolidError;
+    use solidcore_record::brep::Curve;
+
+    all_fixes();
+    // Keep one straight edge straight with two control points within
+    // the check's tolerance. This makes a built wall fail its record check.
+    let (mut record, _) = block().to_record().unwrap();
+    let edge = &mut record.edges[0];
+    let [start, end] = edge.vertices.map(|v| record.vertices[v as usize].point);
+    let [a, b] = edge.interval;
+    let mid = a.midpoint(b);
+    let near = mid + (b - a) * 1e-9;
+    edge.curve = Curve::Spline {
+        knots: vec![a, a, mid, near, b, b],
+        points: [0.0, 0.5, 0.5 + 1e-9, 1.0]
+            .map(|t| std::array::from_fn(|i| start[i] + t * (end[i] - start[i])))
+            .to_vec(),
+    };
+    let (body, _) = Body::from_record(&record, true).unwrap();
+    for built in [true, false] {
+        let mut attempts = Vec::new();
+        let words = SolidError::sm_err("projection").to_string();
+        let result = super::with_wall("shell", &body, Contract::Closed, |k, _, _, _| {
+            let mode = k.wall_trims.get();
+            attempts.push(mode);
+            if mode == Some(WallTrims::Project) {
+                k.wall_trims.set(Some(WallTrims::Extended));
+                return if built {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err(super::status(
+                        SolidError::sm_err("projection"),
+                        &|_| None,
+                    )))
+                };
+            }
+            Err(SolidError::invalid_input("clip", "failed trim"))
+        });
+        if built {
+            result.unwrap();
+            assert_eq!(attempts.len(), 3);
+            assert_eq!(attempts.last(), Some(&Some(WallTrims::Project)));
+        } else {
+            assert!(result.unwrap_err().is_generic_kernel_failure());
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(session::take_failure_detail(), Some(words));
+            assert_eq!(
+                session::take_failure_code().unwrap().operation,
+                "projection"
+            );
+        }
+    }
+}
