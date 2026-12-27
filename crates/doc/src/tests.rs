@@ -63,6 +63,28 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
     }
 }
 
+/// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
+/// the outside lie nearer the exact inside than the outside, and still name the side clicked.
+#[test]
+fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
+    let outside = solidcraft_kernel::sphere(Vec3::ZERO, 200.0).unwrap();
+    let inside = solidcraft_kernel::sphere(Vec3::ZERO, 199.8).unwrap();
+    let shell = solidcraft_kernel::boolean(&outside, &inside, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let shell = ModelBody::new("Shell".into(), shell, 1);
+    let mesh = shell.mesh();
+    let mut nearer_the_other_side = 0;
+    for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = mesh.tri(triangle).unwrap();
+        let middle = (a + b + c) / 3.0;
+        assert_eq!(crate::appearance::face_index_at(&shell, middle), Some(*face as usize), "at {middle}");
+        nearer_the_other_side += usize::from(shell.body.nearest_face(middle).unwrap().1 != *face as usize);
+    }
+    assert!(nearer_the_other_side > 0, "no triangle is nearer the other side: the wall is too thick for this test");
+    for (face, spot) in crate::naming::face_spots(&shell).iter().enumerate() {
+        assert_eq!(crate::appearance::face_index_at(&shell, spot.unwrap().point), Some(face));
+    }
+}
+
 #[cfg(test)]
 mod weld_tests {
     use super::*;
