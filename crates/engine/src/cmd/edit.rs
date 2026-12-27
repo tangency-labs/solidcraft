@@ -1994,6 +1994,18 @@ fn invalid_feature_message(before: &Value, set: &Value, err: &serde_json::Error)
     }
 }
 
+/// `value`, given at `path` in `set`, with its numbers for expression fields as text. In the edit
+/// itself a refused field beside them stops [`numbers_as_expressions`], so each field takes them by
+/// itself here; else a plain `"diameter": 5` would be named instead of the refused one.
+fn field_as_expressions(before: &Value, path: &[Step], value: &Value) -> Option<Value> {
+    let mut set = value.clone();
+    for step in path.iter().rev() {
+        let Step::Key(k) = step else { return None };
+        set = Value::Object([(k.clone(), set)].into_iter().collect());
+    }
+    at_path(&numbers_as_expressions(set, before), path).cloned()
+}
+
 /// Applies `value` at `path` inside a clone of `before` (merging objects as [`merge`] does) and
 /// returns the deserialization error if `Feature` rejects it.
 fn trial_feature_error(before: &Value, path: &[Step], value: &Value, probes: &mut usize) -> Option<serde_json::Error> {
@@ -2002,6 +2014,8 @@ fn trial_feature_error(before: &Value, path: &[Step], value: &Value, probes: &mu
         return None;
     }
     *probes += 1;
+    let read = field_as_expressions(before, path, value);
+    let value = read.as_ref().unwrap_or(value);
     let mut trial = before.clone();
     let (last, parent) = path.split_last()?;
     let slot = at_path_mut(&mut trial, parent)?;

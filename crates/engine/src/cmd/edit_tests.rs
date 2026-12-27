@@ -2552,6 +2552,8 @@ fn edit_takes_dotted_keys_and_numbers_for_expressions() {
         (json!({"plane.wobble": "1"}), "unknown field `plane.wobble`"),
         (json!({"plane.distance.x": "1"}), "set.plane.distance"),
         (json!({"plane.base.name": 5}), "set.plane.base"),
+        // The number beside it is fine as given.
+        (json!({"plane": {"distance": 7, "base": {"name": 5}}}), "set.plane.base"),
     ] {
         let e = s.execute("timeline.edit", &json!({"feature": "S", "set": set})).unwrap_err().to_string();
         assert!(e.contains(says) && (!says.starts_with("set.") || e.contains("invalid feature")), "{set}: {e}");
@@ -7754,12 +7756,22 @@ fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
     assert!(dotted_err.contains("set.to") && dotted_err.contains("timeline.redefine"), "{dotted_err}");
     assert_eq!(*s.doc, before);
 
+    // A number for an expression is fine as given: beside the refused field it is not the one named.
+    for set in [
+        json!({"diameter": 5, "to": {"plane": "PLAN_PAROI_INT"}}),
+        json!({"hole": {"type": "counterbore", "cb_diameter": 8, "cb_depth": 4}, "to": 1}),
+    ] {
+        let err = s.execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": set})).unwrap_err().to_string();
+        assert!(err.contains("`set.to`:") && err.contains("timeline.redefine"), "{set}: {err}");
+        assert_eq!(*s.doc, before);
+    }
+
     // Switching a tagged nested object with a malformed sibling names `set.hole`, not `set.hole.type`.
     let variant_err = s
         .execute("timeline.edit", &json!({"feature": "TROUS_D4_x6", "set": {"hole": {"type": "counterbore", "cb_diameter": {}, "cb_depth": "4"}}}))
         .unwrap_err()
         .to_string();
-    assert!(variant_err.contains("set.hole") && !variant_err.contains("set.hole.type") && variant_err.contains("timeline.redefine"), "{variant_err}");
+    assert!(variant_err.contains("`set.hole`:") && variant_err.contains("timeline.redefine"), "{variant_err}");
     assert_eq!(*s.doc, before);
 
     // Valid stored-form edits and `timeline.redefine` with `solid.hole`'s `to: {plane}` both succeed.
