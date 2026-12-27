@@ -11,7 +11,9 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
+use solidcraft_kernel_api::{
+    FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, TouchingFace, WallLimits,
+};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -534,6 +536,14 @@ impl Body {
     /// Always, in the stub build: it reads no face.
     pub fn faces_flush_with(&self, _face: usize, _among: &[usize]) -> Result<Vec<usize>> {
         refused("the faces flush with a face")
+    }
+
+    /// Each face against the faces of the body's other solids.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn touching_faces(&self) -> Result<Option<Vec<TouchingFace>>> {
+        refused("the faces of touching solids")
     }
 
     /// The surface and trims of face `face`, read once for `measure`.
