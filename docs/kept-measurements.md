@@ -22,7 +22,7 @@ A measurement of a whole body comes from the command: Measure picks no bodies, s
 
 Open **Measurements** to see each saved name, quantity and current value or state with Measure closed. Click a row to highlight its references. The Browser and **Kept** select the same measurement, even when two placements have measurements with the same name.
 
-Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu.
+Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu. When both lists are closed, the selection and highlight clear and measurements stop updating until you open either list again.
 
 ## Commands
 

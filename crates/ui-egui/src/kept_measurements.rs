@@ -27,6 +27,7 @@ use crate::dialogs::{Dialog, Kind, measured_design};
 /// as the results above the list are measured (an exploded view, a motion being previewed).
 #[derive(Clone, PartialEq)]
 struct Design {
+    session: u64,
     model: (String, usize, u64),
     moves: BTreeMap<u64, Mat>,
     dragged: BTreeMap<u64, Mat>,
@@ -35,7 +36,13 @@ struct Design {
 
 impl Design {
     fn shown(s: &Session) -> Self {
-        Design { model: measured_design(s), moves: s.pending_moves.clone(), dragged: s.drag_moves().clone(), poses: s.pending_poses.clone() }
+        Design {
+            session: s.uid,
+            model: measured_design(s),
+            moves: s.pending_moves.clone(),
+            dragged: s.drag_moves().clone(),
+            poses: s.pending_poses.clone(),
+        }
     }
 }
 
@@ -84,8 +91,8 @@ pub(crate) struct Draft {
 #[derive(Clone, Debug)]
 struct Chosen {
     id: ObjectId,
-    /// The name being typed.
-    name: String,
+    /// Only unsaved typing belongs to the editor. The saved name follows undo and redo.
+    name: Option<String>,
     /// The window's picks when it was chosen: another pick is about something else. While it is
     /// picked again, the picks as they were in the last frame.
     beside: Vec<Sel>,
@@ -98,7 +105,7 @@ struct Chosen {
 
 impl Chosen {
     fn new(kept: &KeptMeasurement, picks: &[Sel]) -> Self {
-        Self { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false, shown: None }
+        Self { id: kept.id, name: None, beside: picks.to_vec(), picking: false, shown: None }
     }
 }
 
@@ -182,17 +189,20 @@ fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, Str
     let before = Design::shown(&app.session);
     let reply = app.run(command, params).map_err(|e| crate::friendly_error(command, &e))?;
     let now = Design::shown(&app.session);
+    let deleted = reply.get("deleted").and_then(ObjectId::from_json);
     if let Some(Measured { design, rows: Ok(rows) }) = &mut app.kept_measurements.measured
         && *design == before
     {
         if let Some(id) = id_of(&reply) {
             app.kept_measurements.lit = None;
             rows.insert(id, reply.clone());
+        } else if let Some(id) = deleted {
+            rows.remove(&id);
         }
         *design = now;
     }
-    if let Some(deleted) = reply.get("deleted").and_then(ObjectId::from_json)
-        && app.tree.picked_measurement == Some((app.session.uid, deleted))
+    if let Some(id) = deleted
+        && app.tree.picked_measurement == Some((app.session.uid, id))
     {
         app.tree.picked_measurement = None;
     }
@@ -232,8 +242,10 @@ fn update_light(app: &mut SolveApp) -> bool {
 pub(crate) fn tick(app: &mut SolveApp) {
     if !std::mem::take(&mut app.kept_measurements.requested) {
         app.kept_measurements.job = None;
-    }
-    if app.tree.picked_measurement.is_some() && picked(app).is_none() {
+        // A pick hidden in both views must not stay highlighted or receive Delete.
+        app.tree.picked_measurement = None;
+        app.kept_measurements.lit = None;
+    } else if app.tree.picked_measurement.is_some() && picked(app).is_none() {
         app.tree.picked_measurement = None;
     }
 }
@@ -446,9 +458,17 @@ fn select(app: &mut SolveApp, id: ObjectId) {
     app.tree.picked_measurement = Some((app.session.uid, id));
 }
 
-/// F2 and Delete apply to an independent Browser pick, never to a tool's inputs.
+const FOLDER: &str = "measurements";
+
+/// F2 and Delete apply to a visible Browser pick, never to a tool's inputs.
 pub(crate) fn editable(app: &SolveApp) -> Option<ObjectId> {
-    picked(app).filter(|_| app.dialog.is_none() && app.tool.is_none() && !crate::drawing_workspace::active(app))
+    picked(app).filter(|_| {
+        app.dialog.is_none()
+            && app.tool.is_none()
+            && !crate::drawing_workspace::active(app)
+            && !app.tree.search.on()
+            && crate::browser::fold_open(app, FOLDER, false)
+    })
 }
 
 pub(crate) fn delete_picked(app: &mut SolveApp) -> bool {
@@ -508,7 +528,7 @@ pub(crate) fn browser_rows(
     if doc.measurements.is_empty() {
         return None;
     }
-    let key = "measurements";
+    let key = FOLDER;
     let open = is_open(app, key, false);
     let hit = node_row(
         rows,
@@ -604,8 +624,6 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     };
     if open {
         list(app, d, host, &mut draft, &picks);
-    } else if draft.chosen.take().is_some() {
-        app.tree.picked_measurement = None;
     }
     if update_light(app) {
         host.request_repaint();
@@ -711,11 +729,10 @@ fn chosen_rows(
     } else {
         // Measure picks no whole bodies.
         let body = kept.items.iter().any(|item| item.kind == "body");
-        let name = chosen.name.trim();
-        let renames = name != kept.name && KeptMeasurement::name_is_valid(name);
+        let mut name = chosen.name.take().unwrap_or_else(|| kept.name.clone());
         let (mut rename, mut again) = (false, false);
-        let enter =
-            host.show([Field::text("measure_kept_name", solidcraft_ui_text::tr_label("Name"), &mut chosen.name, "").target("measure:kept_name")]);
+        let enter = host.show([Field::text("measure_kept_name", solidcraft_ui_text::tr_label("Name"), &mut name, "").target("measure:kept_name")]);
+        let renames = name.trim() != kept.name && KeptMeasurement::name_is_valid(name.trim());
         if body {
             host.show([Field::content("measure_kept_body", Content::Note(tr!("measure.kept_whole_body")))]);
         }
@@ -724,9 +741,10 @@ fn chosen_rows(
             ("measure:kept_pick_again", tr!("measure.kept_pick_again"), !body, &mut again),
         ];
         host.show_in_view([Field::control("measure_kept_actions", Control::Actions { buttons })], &mut chosen.shown);
-        if rename || (enter && renames) {
-            act = Some(json!({"measurement": kept.id, "name": chosen.name.trim()}));
+        if (rename || enter) && renames {
+            act = Some(json!({"measurement": kept.id, "name": name.trim()}));
         }
+        chosen.name = (name != kept.name).then_some(name);
         if again {
             (chosen.picking, chosen.shown) = (true, None);
             draft.error.clear();
@@ -748,8 +766,9 @@ fn chosen_rows(
                 draft.error.clear();
                 if chosen.picking {
                     (chosen.picking, chosen.shown) = (false, None);
+                } else {
+                    chosen.name = None;
                 }
-                chosen.name = chosen.name.trim().to_owned();
                 chosen.beside = picks.to_vec();
             }
             Err(e) => draft.error = e,

@@ -1421,6 +1421,12 @@ fn browser_kept_measurements_share_the_editor_and_delete_only_the_record() {
     h.step(&json!({"text": "Clearance"})).unwrap();
     press(&mut h, "measure:kept_rename");
     assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Pin gap"], &["Clearance"]);
+    h.app.run("edit.redo", json!({})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Clearance"], &["Pin gap"]);
     h.app.dialog = None;
     crate::kept_measurements::settle(&mut h);
     assert_painted(&mut h, &["Clearance"], &["Pin gap"]);
@@ -1522,4 +1528,117 @@ fn browser_kept_measurements_menu_acts_on_its_own_row() {
     run_item(&mut h.app, action("ui.editMeasurement"), egui::Pos2::ZERO);
     h.frames(5);
     assert_eq!(crate::kept_measurements::chosen(&h), Some(ids[1]));
+}
+
+/// Closing the last view must not leave a hidden Delete target or keep measuring.
+#[test]
+fn browser_kept_measurements_folded_rows_cannot_be_deleted_by_accident() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let id = h.app.session.doc.measurements[0].id;
+    press(&mut h, "fold:measurements");
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    h.app.dialog = None;
+    h.frames(3);
+    assert_eq!(crate::kept_measurements::editable(&h.app), Some(id));
+    press(&mut h, "fold:measurements");
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.measurements.len(), 3);
+    assert!(h.app.highlighted().is_empty());
+    let held = crate::kept_measurements::hold(&h);
+    let _wait = held.lock().unwrap();
+    h.app.run("timeline.edit", json!({"feature":"Pin","set":{"radius":"4.8"}})).unwrap();
+    h.frames(6);
+    assert!(!crate::kept_measurements::measuring(&h));
+}
+
+#[test]
+fn browser_kept_measurements_follow_the_second_pin_in_both_views() {
+    let mut h = plate_pin_and_stop();
+    h.app.dialog = None;
+    let made = h.app.run("component.from_bodies", json!({"bodies":["Plate","Pin"]})).unwrap();
+    for component in made["components"].as_array().unwrap() {
+        h.app.run("occurrence.copy", json!({"component":component["component"],"translate":[100,0,0]})).unwrap();
+    }
+    let world = h.app.session.world_state().unwrap();
+    let at = |x: f64| world.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x - x).abs() < 1e-6).unwrap().name.clone();
+    let face = |body: &str, x: f64| json!({"type":"face","body":body,"at":[x,20.,5.]});
+    for x in [0., 100.] {
+        let items = [face(&at(x + 15.1), x + 24.9), face(&at(x), x + 25.)];
+        h.app.run("measurement.add", json!({"name":"Pin gap","value":"distance","items":items})).unwrap();
+    }
+    let ids: Vec<_> = h.app.session.doc.measurements.iter().map(|m| m.id).collect();
+    let file = h.dir.join("two-pins.sc");
+    h.app.run("file.save", json!({"path":file})).unwrap();
+    h.app.run("doc.open", json!({"path":file})).unwrap();
+    h.frames(5);
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    let row = format!("row:measurement:{}", ids[1]);
+    h.step(&json!({"click":{"handle":row},"double":true})).unwrap();
+    h.frames(30);
+    let check = |h: &mut Harness, value: &str, found: bool| {
+        crate::kept_measurements::settle(h);
+        assert_eq!(h.app.session.doc.measurements.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+        assert_eq!(crate::kept_measurements::chosen(h), Some(ids[1]));
+        assert_eq!(h.app.tree.picked_measurement, Some((h.app.session.uid, ids[1])));
+        let text = painted_text(h);
+        assert_eq!(text.iter().filter(|s| s.as_str() == value).count(), 4, "{text:?}");
+        if !found {
+            assert!(!text.iter().any(|s| s == "0.200 mm"));
+        }
+        let lit = h.app.highlighted();
+        assert!(lit.iter().all(|s| matches!(s, Sel::Face{point,..} if point.x>100.)), "{lit:?}");
+        assert_eq!(lit.len(), if found { 2 } else { 1 });
+    };
+    check(&mut h, "0.100 mm", true);
+    for (command, params, value, found) in [
+        ("timeline.edit", json!({"feature":"Pin","set":{"radius":"4.8"}}), "0.200 mm", true),
+        ("timeline.suppress", json!({"features":["Pin"],"suppressed":true}), "Not now", false),
+        ("timeline.suppress", json!({"features":["Pin"],"suppressed":false}), "0.200 mm", true),
+        ("timeline.delete", json!({"features":["Pin"]}), "Lost", false),
+        ("edit.undo", json!({}), "0.200 mm", true),
+    ] {
+        h.app.run(command, params).unwrap();
+        check(&mut h, value, found);
+    }
+}
+
+/// Repair from the Browser uses the surviving wall, and updates the same record in both views.
+#[test]
+fn browser_kept_measurements_pick_again_and_undo() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    h.app.dialog = None;
+    let id = h.app.session.doc.measurements[0].id;
+    h.app.run("timeline.delete", json!({"features":["Pin"]})).unwrap();
+    h.frames(4);
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    press(&mut h, &format!("row:measurement:{id}"));
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(30);
+    assert_eq!(crate::kept_measurements::chosen(&h), Some(id));
+    press(&mut h, "measure:kept_pick_again");
+    assert_eq!(measure_picks(&h), 1);
+    pick_face(&mut h, "Stop", [60.3, 20., 5.]);
+    // The live result for the two picks is independent of the two saved rows.
+    let readings = |h: &mut Harness| painted_text(h).iter().filter(|s| s.as_str() == "35.300 mm").count();
+    assert_eq!(readings(&mut h), 1);
+    let undo = h.app.session.undo.len();
+    press(&mut h, "measure:kept_use");
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.doc.measurements.len(), 3);
+    assert_eq!(h.app.session.doc.measurements[0].id, id);
+    assert_eq!(h.app.tree.picked_measurement, Some((h.app.session.uid, id)));
+    assert_eq!(readings(&mut h), 3);
+    assert!(h.app.highlighted().iter().any(|s| matches!(s, Sel::Face{body,..} if body=="Stop")));
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(crate::kept_measurements::chosen(&h), Some(id));
+    assert_eq!(readings(&mut h), 1);
+    assert_eq!(painted_text(&mut h).iter().filter(|s| s.as_str() == "Lost").count(), 4);
+    assert!(!h.app.highlighted().iter().any(|s| matches!(s, Sel::Face{body,..} if body=="Stop")));
 }
