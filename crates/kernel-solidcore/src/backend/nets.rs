@@ -724,7 +724,7 @@ mod tests {
             weights: None,
         };
         let (wall, _) = Solidcore.sheet_from_net(&net).unwrap();
-        let level = solidcore_record::Plane::new(Vec3::new(0.0, 0.0, 4.0), Vec3::X, Vec3::Y).unwrap();
+        let level = <solidcore_record::Plane as solidcraft_geom::PlaneGeom>::new(Vec3::new(0.0, 0.0, 4.0), Vec3::X, Vec3::Y).unwrap();
         let split = crate::split_faces(&wall, &[0], &crate::SplitTool::Plane(level)).unwrap();
         assert_eq!(split.face_count(), 2);
         split
