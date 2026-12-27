@@ -103,7 +103,11 @@ pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body
         return Ok(out);
     }
     Ok(match picked.as_slice() {
-        [e] => over_body_alone(out, body, *e),
+        // One edge, one fill: the last union is of the body and the added material.
+        [_] => {
+            let union = out.history().cloned();
+            over_body_alone(out, union, body, &picked)
+        }
         _ => out.without_history(),
     })
 }
