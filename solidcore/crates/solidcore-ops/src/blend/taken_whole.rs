@@ -40,6 +40,7 @@
 //! rounded at `r = W / 2`, `L W (H − r) + π r² (L − W) / 2 + 8 r³ / 3` (at height `t` over the
 //! rounds' axes the section is `2a × (L − W + 2a)`, `a = √(r² − t²)`).
 
+use solidcore::blend::open_limit::{open_limit, OpenLimit};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
@@ -78,6 +79,73 @@ pub(super) fn at_limit_apart(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    apart(body, order, kind, edges, each, options, OpenEnds::No)
+}
+
+/// Whether [`apart`] also takes blends with an end where no other picked edge meets them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenEnds {
+    /// No: each end is a mitre of two, at a convex corner.
+    No,
+    /// Yes. The blend ends there as it does alone, on whatever stands there: the rib's end face, or
+    /// the wall it runs into.
+    Yes,
+}
+
+/// [`at_limit_apart`] for blends that take a face whole though some of its sides stay sharp
+/// (tangency-labs/solidcraft#41982): a rib's two long top edges and the edge at its end, chamfered at
+/// half its width. The executive sizes no such face, so its limit is read off the face here
+/// ([`open_limit`]); `too_large` where the blends were refused for their size, which says what to
+/// change unless they are at the limit itself. A round within the tolerance of the limit is built at
+/// it, as [`at_limit_apart`]'s caller asks for one. `None` too where no such face is at its limit.
+///
+/// # Errors
+/// As [`at_limit_apart`].
+pub(super) fn at_open_limit(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    too_large: bool,
+) -> Result<Option<Vec<usize>>> {
+    let Some(&size) = each.first() else {
+        return Ok(None);
+    };
+    if each.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let limit = with_body("taken_whole_open_limit", body, |k, b| {
+        let list = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let picked: Option<Vec<_>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        match picked {
+            Some(picked) if picked.iter().all(|e| b.edge_list().contains(e)) => {
+                open_limit(k, b, &picked, size, kind == Blend::Chamfer)
+            }
+            _ => Ok(None),
+        }
+    })?;
+    let size = match (limit, kind) {
+        (Some(OpenLimit::At(limit)), Blend::Round) => limit,
+        (Some(OpenLimit::At(_)), _) => size,
+        (Some(OpenLimit::Near), _) if !too_large => size,
+        _ => return Ok(None),
+    };
+    let each = vec![size; edges.len()];
+    apart(body, order, kind, edges, &each, options, OpenEnds::Yes)
+}
+
+/// [`at_limit_apart`], with blends of open ends too as `open` says.
+fn apart(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    open: OpenEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -137,6 +205,9 @@ pub(super) fn at_limit_apart(
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
+                if open == OpenEnds::Yes && picks == 1 {
+                    continue;
+                }
                 if mitres && (at.len() != 3 || picks != 2) {
                     return Ok(Ok(None));
                 }

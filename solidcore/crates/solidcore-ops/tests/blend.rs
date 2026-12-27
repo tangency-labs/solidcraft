@@ -42802,6 +42802,107 @@ fn two_chamfers_meeting_on_one_line_build_a_hair_over_that_size() {
     }
 }
 
+/// tangency-labs/solidcraft#41982: a rib 15 x 2 x 10, alone or standing out of a block 5 x 10 of 13,
+/// 10 or 7.5 high, blended along its two long top edges and the one at its free end at half its
+/// width. The rib's top goes, as it does with two or four of its edges picked, and the blends meet
+/// in a ridge; just short of that size a strip of the top is left. Main refused all three together.
+///
+/// Volume: at the inset `o` the top's section is `(15 - o)(2 - 2 o)`, so a chamfer of `s` takes
+/// `16 s^2 - 2 s^3 / 3` of the rib and a round `32 s^2 (1 - pi / 4) - 2 s^3 (5 / 3 - pi / 2)`:
+/// 284.6667 and 293.3245 are left of 300 at 1. A size within the tolerance past 1 is 1.
+#[test]
+fn blends_of_three_edges_of_a_rib_s_top_at_half_its_width_meet_in_a_ridge() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let quarter = std::f64::consts::FRAC_PI_4;
+    for wall in [None, Some(13.0), Some(10.0), Some(7.5)] {
+        let part = || {
+            let rib = make_box([0.0; 3], [15.0, 2.0, 10.0]).unwrap();
+            let Some(high) = wall else { return rib };
+            let block = make_box([-5.0, -4.0, 0.0], [5.0, 10.0, high]).unwrap();
+            boolean(rib, block, BooleanOp::Union).unwrap().unwrap()
+        };
+        for (kind, size) in [Blend::Chamfer, Blend::Round].into_iter().flat_map(|k| {
+            [0.9, 0.99998, 1.0 - 1e-9, 1.0, 1.0 + 1e-9]
+                .into_iter()
+                .map(move |s| (k, s))
+        }) {
+            let case = format!("{kind:?} {size} at {wall:?}");
+            let b = part();
+            let top =
+                [[7.0, 0.0, 10.0], [7.0, 2.0, 10.0], [15.0, 1.0, 10.0]].map(|p| edge_at(&b, p));
+            blend(&b, kind, &top, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (sq, cube) = (size * size, size * size * size);
+            let taken = if matches!(kind, Blend::Chamfer) {
+                16.0 * sq - 2.0 * cube / 3.0
+            } else {
+                32.0 * sq * (1.0 - quarter) - 2.0 * cube * (5.0 / 3.0 - 2.0 * quarter)
+            };
+            let want = 300.0 + wall.map_or(0.0, |high| 50.0 * high) - taken;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{case}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// Past the size where they meet the three blends of the rib above are refused as before, and the
+/// rib is as it was.
+#[test]
+fn blends_of_three_edges_of_a_rib_s_top_past_half_its_width_are_refused() {
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for size in [1.0001, 1.2] {
+            let b = make_box([0.0; 3], [15.0, 2.0, 10.0]).unwrap();
+            let top =
+                [[7.0, 0.0, 10.0], [7.0, 2.0, 10.0], [15.0, 1.0, 10.0]].map(|p| edge_at(&b, p));
+            let made = blend(&b, kind, &top, &[size], &[], Corners::Filled);
+            assert!(made.is_err(), "{kind:?} {size}: {made:?}");
+            assert_eq!(b.counts().unwrap(), [6, 12, 8], "{kind:?} {size}");
+            assert!(rel(volume(&b), 300.0) < 1e-12, "{kind:?} {size}");
+        }
+    }
+}
+
+/// A block with a corner cut off, rounded along one long side and the cut, at the size where the two
+/// rounds meet at the far side. The cut's round alone ends past the far end of the short sides
+/// beside it, where it does not take all its surface does, so made alone and intersected the two
+/// left 3.5 mm^3 too much. It is refused, as on main, and the block is as it was.
+///
+/// The size `d`: the cut's line `a x + b y = a l + b w - a b`, moved in by `d`, meets `y = d` at
+/// `x = 0`.
+#[test]
+fn rounds_past_the_short_sides_of_a_cut_corner_are_refused_and_never_too_large() {
+    let (l, w, h) = (36.901_458_542_6, 2.115_487_464_7, 2.640_8);
+    let (a, c) = (1.494_900_920_9, 15.984_130_601_8);
+    let ring = [[0.0, 0.0], [l, 0.0], [l, w - a], [l - c, w], [0.0, w]];
+    let profile: Vec<Curve> = (0..ring.len())
+        .map(|i| {
+            let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+            Curve::Line {
+                start: [p[0], p[1], 0.0],
+                end: [q[0], q[1], 0.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let b = extrude(&profile, up, h, 0.0, DraftCorner::default(), true).unwrap();
+    let block = (l * w - a * c / 2.0) * h;
+    assert!(rel(volume(&b), block) < 1e-9);
+    let size = (a * l + c * w - a * c) / (c + (a * a + c * c).sqrt());
+    assert!((size - 2.0314).abs() < 1e-4, "{size}");
+    let picked = [
+        edge_at(&b, [l / 2.0, 0.0, h]),
+        edge_at(&b, [l - c / 2.0, w - a / 2.0, h]),
+    ];
+    let made = blend(&b, Blend::Round, &picked, &[size], &[], Corners::Filled);
+    assert!(made.is_err(), "{made:?}: {}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    assert!(rel(volume(&b), block) < 1e-9);
+}
+
 /// tangency-labs/solidcraft#34666: a box 40 x 30 x 20, its four upright edges rounded 5, a ball
 /// taken out wholly inside it (a void), then its top rim rounded 2. Where the ball reaches past
 /// the round's surface, the round opens into the void: the material it takes is the clear

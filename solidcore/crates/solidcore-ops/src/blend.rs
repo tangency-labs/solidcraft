@@ -7074,6 +7074,43 @@ fn blend_routes(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#41982) blends that take a polygon face whole at
+        // its limit, or nearly, though some of its sides stay sharp (a rib's long top edges and the
+        // one at its end, at half its width): each blend alone, the bodies intersected
+        // ([`taken_whole::at_open_limit`]). After every route above, so whatever one of them builds
+        // keeps its result
+        Err(refused)
+            if in_turn == InTurn::No
+                && edges.len() >= 2
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !ends_the_work(&refused) =>
+        {
+            let too_large = matches!(refused, Error::TooLarge { .. } | Error::NoRoom);
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.taken_whole_at_open_limit", || {
+                taken_whole::at_open_limit(body, order, kind, edges, &each, options, too_large)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e) if ends_the_work(&e) => Err(e),
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
     match (blended, under_a_wall) {
         // refused as too large, so that a caller that reduces the size looks for one that fits
         (Err(refused), Some(under))
