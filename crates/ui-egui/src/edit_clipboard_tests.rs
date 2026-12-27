@@ -1114,7 +1114,10 @@ fn what_the_sketch_clipboard_did_is_translated() {
     assert!(copied.starts_with("Skizzenelemente kopiert: ") && copied.contains(", Abhängigkeiten und Maße: "), "{copied}");
     assert!(super::paste(&mut h.app, None));
     let pasted = said(&h);
-    assert!(pasted.starts_with("Skizzenelemente eingefügt: ") && pasted.ends_with(" (ausgewählt: ziehen oder mit M verschieben)"), "{pasted}");
+    assert!(
+        pasted.starts_with("Skizzenelemente eingefügt: ") && pasted.ends_with(" (sie sind ausgewählt: ziehen oder mit M verschieben)"),
+        "{pasted}"
+    );
     assert!(super::cut(&mut h.app));
     assert!(said(&h).starts_with("Skizzenelemente ausgeschnitten: "), "{}", said(&h));
 }

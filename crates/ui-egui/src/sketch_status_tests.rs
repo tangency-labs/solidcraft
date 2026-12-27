@@ -43,7 +43,7 @@ fn construction_and_line_type_say_what_they_need_in_the_interface_language() {
     assert_eq!(status(&h).0, "Zuerst Skizzenkurven auswählen");
     h.app.run("sketch.finish", json!({})).unwrap();
     toggle_construction(&mut h.app);
-    assert_eq!(status(&h).0, "Der Konstruktionsmodus gilt beim Zeichnen in einer Skizze: Zuerst eine Skizze bearbeiten");
+    assert_eq!(status(&h).0, "Der Konstruktionsmodus gilt nur beim Zeichnen in einer Skizze. Zuerst eine Skizze zum Bearbeiten öffnen");
 }
 
 #[test]
