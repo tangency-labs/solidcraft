@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 fn plane_param(pl: &Value) -> Value {
     let r = pl.get("ref").and_then(Value::as_str).unwrap_or("");
-    let origin_zero = pl.get("origin").and_then(Value::as_array).is_none_or(|o| o.iter().all(|x| x.as_f64().unwrap_or(0.0).abs() < 1e-12));
+    let origin_zero = pl.get("origin").and_then(Value::as_array).is_none_or(|o| o.iter().all(|x| x.as_f64().is_some_and(|v| v.abs() < 1e-12)));
     let std = match r.to_ascii_uppercase().as_str() {
         "XY" => Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
         "XZ" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
@@ -460,10 +460,22 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
                 let np = f.get("neutral_plane").cloned().unwrap_or(Value::Null);
                 let n = np.get("plane_normal_outward").or(np.get("normal_at_point_on_face")).cloned().unwrap_or(json!([0, 0, 1]));
                 let neutral = json!({"origin": np.get("point").or(np.get("centroid")).cloned().unwrap_or(json!([0, 0, 0])), "normal": n.clone()});
-                let mut angle = f.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
-                if f.get("flipped").and_then(Value::as_bool).unwrap_or(false) {
-                    angle = -angle;
-                }
+                let flipped = f.get("flipped").and_then(Value::as_bool).unwrap_or(false);
+                let angle = match f.get("angle") {
+                    Some(Value::Number(n)) => {
+                        let v = n.as_f64().ok_or("recipe: draft `angle` is not a finite number")?;
+                        json!(if flipped { -v } else { v })
+                    }
+                    Some(Value::String(s)) => {
+                        if flipped {
+                            json!(format!("-({s})"))
+                        } else {
+                            json!(s)
+                        }
+                    }
+                    None => return Err("recipe: draft is missing `angle`".into()),
+                    Some(other) => return Err(format!("recipe: draft `angle` must be a number or expression, got {other}")),
+                };
                 out.push(json!({"command": "solid.draft", "params": {"faces": faces, "angle": angle, "neutral": neutral, "pull": n, "name": name}}));
             }
             Some("thread") => {
@@ -478,7 +490,18 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
             }
             Some("hole") => {
                 let n = f.get("face").and_then(|fc| fc.get("plane_normal_outward").or(fc.get("normal_at_point_on_face"))).cloned();
-                let mut dir = n.and_then(|n| n.as_array().map(|a| a.iter().map(|x| -x.as_f64().unwrap_or(0.0)).collect::<Vec<f64>>()));
+                let mut dir = match n {
+                    Some(n) => {
+                        let a = n.as_array().ok_or("recipe: hole face normal must be a 3-element array")?;
+                        let mut v = Vec::with_capacity(a.len());
+                        for x in a {
+                            let c = x.as_f64().ok_or_else(|| format!("recipe: hole face normal component must be a number, got {x}"))?;
+                            v.push(-c);
+                        }
+                        Some(v)
+                    }
+                    None => None,
+                };
                 // On a cylinder the normal given is at the face's sample point: drill toward the axis.
                 let v3 = |v: Option<&Value>| -> Option<[f64; 3]> {
                     let a = v?.as_array()?;
