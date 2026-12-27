@@ -17,7 +17,14 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
         r::BlendDefinition::Procedural(d) => {
             kb::FaceDefinition::Procedural(Box::new(definition(d)))
         }
-        r::BlendDefinition::Offset(o) => kb::FaceDefinition::Offset(Box::new(offset(o))),
+        r::BlendDefinition::Offset(o) => {
+            kb::FaceDefinition::Offset(Box::new(kb::OffsetDefinitionRecord {
+                base: surface(&o.base),
+                distance: o.distance,
+                bound: o.bound,
+                map: map(&o.map),
+            }))
+        }
         r::BlendDefinition::BlendOffset(o) => {
             kb::FaceDefinition::BlendOffset(Box::new(kb::BlendOffsetRecord {
                 blend: procedural_blend(&o.blend),
@@ -49,17 +56,6 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
                 net_kind: net_kind(d.net_kind),
             }))
         }
-    }
-}
-
-/// The record's definition of a certified offset sheet as the kernel's.
-#[must_use]
-pub fn offset(o: &r::OffsetDefinitionRecord) -> kb::OffsetDefinitionRecord {
-    kb::OffsetDefinitionRecord {
-        base: surface(&o.base),
-        distance: o.distance,
-        bound: o.bound,
-        map: map(&o.map),
     }
 }
 

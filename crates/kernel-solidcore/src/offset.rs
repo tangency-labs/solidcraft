@@ -32,31 +32,6 @@ pub(crate) fn record_face_sense(b: &Brep, face: usize) -> Option<bool> {
 /// The record edges each face of `b` uses: kernel-api's, under the path its callers always used.
 pub use solidcraft_kernel_api::brep_values::face_edges;
 
-/// Whether two faces, each given by its surface and its NURBS form, lie on one surface of
-/// revolution within `tol` and face the same way (`sides`, asked only of two faces that may).
-/// `false` where either way is not known.
-///
-/// Two faces that keep their offsets ([`Surface::kept_offset`]) are asked by their definitions:
-/// one turned face moved by one distance to one side. Their nets can't say it: the kernel turns
-/// them on circles of degree 3, which the recognition of a revolution doesn't read, so an offset
-/// held as its net alone is one of its own, as it always was. Any other face is asked by the
-/// surface it counts as ([`Surface::modelled_on`]).
-pub(crate) fn one_turned_surface(
-    (a, a_form): (&Surface, Option<&Surface>),
-    (c, c_form): (&Surface, Option<&Surface>),
-    sides: impl FnOnce() -> Option<(bool, bool)>,
-    tol: f64,
-) -> bool {
-    if let (Some(x), Some(y)) = (a.kept_offset(a_form), c.kept_offset(c_form)) {
-        return sides().is_some_and(|(x_out, y_out)| solidcore_ops::face_surface::same_offset_revolution(x, x_out, y, y_out, tol).unwrap_or(false));
-    }
-    let (a, c) = (a.modelled_on(a_form), c.modelled_on(c_form));
-    let turned = |s: &Surface| matches!(s, Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. });
-    turned(a)
-        && turned(c)
-        && sides().is_some_and(|(a_out, c_out)| solidcore_ops::face_surface::same_revolution(a, a_out, c, c_out, tol).unwrap_or(false))
-}
-
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
 /// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.
 pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
@@ -93,14 +68,36 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
             return si.same(sj, tol);
         }
         if b.held_body().is_some() {
-            let (Some(a), Some(c)) = (b.face_exact(i), b.face_exact(j)) else { return false };
-            let sides = || b.face_sense(i).zip(b.face_sense(j));
-            one_turned_surface((&a.surface, a.form.as_ref()), (&c.surface, c.form.as_ref()), sides, tol)
+            match (b.face_exact(i), b.face_exact(j), b.face_sense(i), b.face_sense(j)) {
+                (Some(a), Some(c), Some(sa), Some(sb))
+                    if matches!(
+                        (&a.surface, &c.surface),
+                        (
+                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
+                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
+                        )
+                    ) =>
+                {
+                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
+                }
+                _ => false,
+            }
         } else {
             let record = b.record();
-            let (Some(a), Some(c)) = (record.faces.get(i), record.faces.get(j)) else { return false };
-            let sides = || record_face_sense(record, i).zip(record_face_sense(record, j));
-            one_turned_surface((&a.surface, a.nurbs.as_ref()), (&c.surface, c.nurbs.as_ref()), sides, tol)
+            match (record.faces.get(i), record.faces.get(j), record_face_sense(record, i), record_face_sense(record, j)) {
+                (Some(a), Some(c), Some(sa), Some(sb))
+                    if matches!(
+                        (&a.surface, &c.surface),
+                        (
+                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
+                            Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. },
+                        )
+                    ) =>
+                {
+                    solidcore_ops::face_surface::same_revolution(&a.surface, sa, &c.surface, sb, tol).unwrap_or(false)
+                }
+                _ => false,
+            }
         }
     };
     let mut out: Vec<usize> = chosen.to_vec();

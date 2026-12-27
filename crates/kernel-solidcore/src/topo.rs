@@ -287,8 +287,7 @@ impl<'a> Faces<'a> {
     }
 
     /// Do faces `a` and `b` lie on one surface: the same analytic surface, the same surface of
-    /// revolution (the kept offsets of one too, [`crate::offset::one_turned_surface`]), or the
-    /// very same free-form surface record (pieces cut from one surface)?
+    /// revolution, or the very same free-form surface record (pieces cut from one surface)?
     /// Worked out once per pair ([`Faces::same_uncached`]).
     fn same(&self, a: usize, b: usize) -> bool {
         #[cfg(test)]
@@ -309,16 +308,37 @@ impl<'a> Faces<'a> {
             (None, None) => match &self.shape {
                 Shape::Record(r) => match (r.faces.get(a), r.faces.get(b)) {
                     (Some(x), Some(y)) => {
-                        let sides = || crate::offset::record_face_sense(r, a).zip(crate::offset::record_face_sense(r, b));
-                        let (on_x, on_y) = ((&x.surface, x.nurbs.as_ref()), (&y.surface, y.nurbs.as_ref()));
-                        x.surface == y.surface || crate::offset::one_turned_surface(on_x, on_y, sides, self.tol)
+                        x.surface == y.surface
+                            || matches!(
+                                (&x.surface, &y.surface),
+                                (
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                )
+                            ) && match (crate::offset::record_face_sense(r, a), crate::offset::record_face_sense(r, b)) {
+                                (Some(sa), Some(sb)) => {
+                                    solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
+                                }
+                                _ => false,
+                            }
                     }
                     _ => false,
                 },
                 Shape::Held(h) => match (h.exact(a), h.exact(b)) {
                     (Some(x), Some(y)) => {
-                        let (on_x, on_y) = ((&x.surface, x.form.as_ref()), (&y.surface, y.form.as_ref()));
-                        x.surface == y.surface || crate::offset::one_turned_surface(on_x, on_y, || h.sense(a).zip(h.sense(b)), self.tol)
+                        x.surface == y.surface
+                            || matches!(
+                                (&x.surface, &y.surface),
+                                (
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                    solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
+                                )
+                            ) && match (h.sense(a), h.sense(b)) {
+                                (Some(sa), Some(sb)) => {
+                                    solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
+                                }
+                                _ => false,
+                            }
                     }
                     _ => false,
                 },

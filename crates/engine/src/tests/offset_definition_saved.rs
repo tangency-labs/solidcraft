@@ -744,9 +744,8 @@ fn cuts_0_74_0_saved_take_a_new_offset_as_a_new_cut_does() {
 /// from the features alone.
 ///
 /// "Half" is one half of the offset by 0.5 of a turned face made in two halves, "Turned", the other
-/// deleted. It was a fitted net a half, each a face of its own, and stays as it was. On a new offset
-/// the two are one turned surface, as on Turned itself and on its Thicken in 0.73.0: a pick of
-/// one takes both, which Delete Face refuses, as it would leave nothing.
+/// deleted. It stays as it was. A new offset of Turned, which keeps its definition, is a face a half
+/// too: 2 faces and 3 edges, and Delete Face takes one of them, as 0.75.0 gives by the same steps.
 #[test]
 fn cuts_through_two_faces_0_73_0_saved_on_an_offset_stay_as_they_were() {
     following_designs(|| {
@@ -774,23 +773,26 @@ fn cuts_through_two_faces_0_73_0_saved_on_an_offset_stay_as_they_were() {
         run(&mut s, "surface.offset", json!({"body": "Turned", "faces": faces, "distance": 0.5, "body_name": "New"}));
         let measured = run(&mut s, "inspect.measure", json!({}));
         let new = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("New")).unwrap().clone();
-        assert_eq!((new["faces"].as_u64(), new["edges"].as_u64()), (Some(1), Some(1)), "one turned face: {new}");
+        assert_eq!((new["faces"].as_u64(), new["edges"].as_u64()), (Some(2), Some(3)), "a face a half: {new}");
         assert!(rel(new["area_mm2"].as_f64().unwrap(), 2.0 * half) < NEAR, "{new}");
-        let f = 4.625 * std::f64::consts::FRAC_1_SQRT_2;
-        let refused = s.execute("face.delete", &json!({"body": "New", "faces": [[0, f, 60.0 + f]], "heal": false})).unwrap_err().to_string();
-        assert!(refused.contains("every face of the body") && refused.contains("on the same surface"), "{refused}");
 
-        // Converted to NURBS, a half gives up its offset. A net whose circles are not written as
-        // such is no turned surface to the count, so from the first half on they are two faces, and
-        // both converted have three edges, as 0.74.0 counts its own offset of Turned, the net alone.
-        for (y, edges) in [(f, None), (-f, Some(3))] {
+        // Converted to NURBS, a half gives up its offset, and is a face of its own as before.
+        let f = 4.625 * std::f64::consts::FRAC_1_SQRT_2;
+        for y in [f, -f] {
             let made = run(&mut s, "surface.convert_to_nurbs", json!({"body": "New", "faces": [[0, y, 60.0 + f]]}));
             assert_eq!((&made["faces"][0]["was"], &made["faces"][0]["already"]), (&json!("offset"), &json!(false)), "{made}");
             let measured = run(&mut s, "inspect.measure", json!({}));
             let new = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("New")).unwrap().clone();
-            assert_eq!(new["faces"], json!(2), "each half its own: {new}");
-            assert!(edges.is_none_or(|edges| new["edges"] == json!(edges)), "{new}");
+            assert_eq!((new["faces"].as_u64(), new["edges"].as_u64()), (Some(2), Some(3)), "each half its own: {new}");
             assert!(rel(new["area_mm2"].as_f64().unwrap(), 253.61226002370438) < NEAR, "{new}");
+        }
+
+        // One half deleted leaves the other, whether the halves keep their offset or not.
+        run(&mut s, "surface.offset", json!({"body": "Turned", "faces": faces, "distance": 0.5, "body_name": "Kept"}));
+        for body in ["New", "Kept"] {
+            run(&mut s, "face.delete", json!({"body": body, "faces": [[0, f, 60.0 + f]], "heal": false}));
+            let left = areas(&mut s, body);
+            assert!(are(&left, &[half]), "{body}: {left:?}");
         }
         builds(&s);
     });

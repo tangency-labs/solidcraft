@@ -894,21 +894,14 @@ fn a_kept_offsets_seam_gives_way_to_its_rims() {
     }
 }
 
-/// The two halves of a turned face, offset, are one surface still: the profile of
+/// The two halves of a turned face, offset, are two faces, as in every release: the profile of
 /// [`a_turned_spline_keeps_its_offset_as_its_definition`] turned 0-90 and 90-180 degrees about x,
-/// sewn along the edge they share and moved 0.5, each half kept as its offset. Their definitions
-/// are the one turned face moved by the one distance, so a pick of one half takes both and the
-/// edge between them is a seam that doesn't show, the ends of the halves one rim on each side of
-/// it: as on the face they were offset from, and as on the far side Thicken gives it (both also in
-/// 0.73.0, where Delete Face on one half takes the two). The same offset saved before it kept its
-/// definition is a net for each half, whose circles are of degree 3 and aren't read as a turned
-/// face's: there one half is picked alone and the edge shows, as in 0.73.0.
-///
-/// Another distance, the other side, or the half of a face that only looks like this one (its
-/// profile's two middle points 1e-4 further out, which is one surface with it within 1e-3) is
-/// not the same surface.
+/// sewn along the edge they share and moved 0.5, each half kept as its offset. A pick of one half
+/// takes that half alone, so Delete Face can take it, and the edge between them shows, as on the
+/// same offset held as a net for each half (0.75.0's). The face they were offset from is one, as is
+/// each side Thicken gives it, there too.
 #[test]
-fn the_offset_halves_of_a_turned_face_are_one_surface() {
+fn the_offset_halves_of_a_turned_face_stay_two_faces() {
     use solidcore_record::{Plane, Seg2, Vec2};
     let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
     for (at, (x, y)) in p.iter_mut().zip([(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)]) {
@@ -923,7 +916,7 @@ fn the_offset_halves_of_a_turned_face_are_one_surface() {
     assert!(kept.record().faces.len() == 2 && kept.record().faces.iter().all(|f| f.keeps_offset()));
     let plain = plain_offset(&halves, &[0, 1], 0.5, 0.01).unwrap();
     let mesh = solidcraft_geom::Mesh::default();
-    for (what, body, one) in [("source", &halves, true), ("kept", &kept, true), ("plain", &plain, false)] {
+    for (what, body, one) in [("source", &halves, true), ("kept", &kept, false), ("plain", &plain, false)] {
         let mut same = crate::with_same_surface(body, &[0]);
         same.sort_unstable();
         assert_eq!(same, if one { vec![0, 1] } else { vec![0] }, "{what}: the faces a pick of one half takes");
@@ -942,27 +935,8 @@ fn the_offset_halves_of_a_turned_face_are_one_surface() {
         }
         assert_eq!(measure(body).unwrap().merged.faces, if one { 1 } else { 2 }, "{what}: the faces counted");
     }
-    let apart = |y: f64, d: f64| {
-        let mut p = p;
-        (p[2].y, p[3].y) = (y, y);
-        let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
-        let half = crate::surfaces::revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), quarter, quarter).unwrap();
-        let off = if d == 0.0 { half } else { offset_surface(&half, &[0], d, 0.01).unwrap() };
-        assert_eq!(off.record().faces[0].keeps_offset(), d != 0.0, "{y}, {d}");
-        off
-    };
-    let one = |x: &Body, y: &Body| {
-        let (x, y) = (x.record(), y.record());
-        let (a, c) = (&x.faces[0], &y.faces[0]);
-        let sides = || crate::offset::record_face_sense(x, 0).zip(crate::offset::record_face_sense(y, 0));
-        crate::offset::one_turned_surface((&a.surface, a.nurbs.as_ref()), (&c.surface, c.nurbs.as_ref()), sides, 1e-3)
-    };
-    assert!(one(&kept, &apart(6.0, 0.5)), "the other half offset on its own");
-    for d in [0.7, -0.5] {
-        assert!(!one(&kept, &apart(6.0, d)), "moved {d}");
-    }
-    assert!(one(&halves, &apart(6.0001, 0.0)), "alike within 1e-3");
-    assert!(!one(&kept, &apart(6.0001, 0.5)), "only alike");
+    let left = crate::surfaces::remove_faces(&kept, &[0]).unwrap();
+    assert!(left.face_count() == 1 && left.record().faces[0].keeps_offset(), "the other half is left, with its offset");
     let slab = crate::thicken(&halves, 0.5, false).unwrap();
     let splines: Vec<usize> = (0..slab.face_count()).filter(|&f| crate::surface_kind::face_label(&slab, f) == crate::FaceLabel::Spline).collect();
     assert_eq!(splines.len(), 4, "two halves on each side");

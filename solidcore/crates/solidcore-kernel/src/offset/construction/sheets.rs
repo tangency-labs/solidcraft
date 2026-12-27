@@ -97,8 +97,6 @@ const OP: &str = "offset::construction::sheets";
 
 mod revolution;
 
-pub(crate) use revolution::turn_tolerance;
-
 /// The most rounds of knot insertion [`certified_offset`] makes.
 pub const MAX_ROUNDS: usize = 14;
 /// The most spans that refinement may add to either direction of a certified offset (`extra_u`,
