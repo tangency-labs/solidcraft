@@ -69,6 +69,9 @@ fn a_join_is_the_same_whether_or_not_the_part_was_measured_before() {
 /// The part first, as a Combine's target: cut by the box, joined with it and kept inside it, the
 /// same whether the part was measured before, the box, or neither. Unmeasured, the part's bowed
 /// edges have no trims yet, and the raise those bring was past the result's own tolerance.
+///
+/// Test change: main also ran these with the part's kernel form let go first. A body here holds
+/// its scx B-rep for as long as it lives (`Body::holds_kernel_form`), so there is no such state.
 #[test]
 fn a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before() {
     // The block's base and its two ends; the box ends at 40 between them.
@@ -77,14 +80,9 @@ fn a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before() {
     let side = base * (high - 40.0);
     for (op, expected) in [(BoolOp::Cut, side), (BoolOp::Intersect, base * (40.0 - low)), (BoolOp::Union, 64_000.0 + side)] {
         for rigor in [Rigor::Certified, Rigor::Fast] {
-            for (released, part_measured, box_measured) in
-                [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (true, false, true)]
-            {
-                let what = format!("{op:?} {rigor:?}, released {released}, part measured {part_measured}, box measured {box_measured}");
+            for (part_measured, box_measured) in [(false, false), (true, false), (false, true)] {
+                let what = format!("{op:?} {rigor:?}, part measured {part_measured}, box measured {box_measured}");
                 let part = step_import(BLOCK).unwrap().bodies.into_iter().next().unwrap().body;
-                if released {
-                    part.release_kernel_form();
-                }
                 let tool = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 40.0)).unwrap();
                 for (body, measured) in [(&part, part_measured), (&tool, box_measured)] {
                     if measured {

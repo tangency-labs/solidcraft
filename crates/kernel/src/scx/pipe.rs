@@ -32,7 +32,7 @@ fn shape_ends(swept: &mut SweptCage, radius: f64, density: usize, ends: [PipeEnd
     let lost = || PipeRefused("pipe cap lost a grid vertex".into());
     // scx appends each closed end's inner grid points after the rings, row by row, the first end's
     // before the last's; the middle one is halfway through.
-    let inner = (2 * density - 1).pow(2);
+    let inner = (2 * density - 1) * (2 * density - 1);
     let caps = ends.iter().filter(|end| **end != PipeEnd::Open).count();
     let mut from = swept.cage.points.len().checked_sub(caps * inner).ok_or_else(lost)?;
     for (at_start, (end, ring)) in [true, false].into_iter().zip(ends.into_iter().zip(&swept.ends)) {
@@ -152,7 +152,7 @@ mod tests {
     fn a_pipes_ends_take_their_shapes() {
         for density in [1, 2, 3] {
             let rings = 3 * 8 * density;
-            let inner = (2 * density - 1).pow(2);
+            let inner = (2 * density - 1) * (2 * density - 1);
             let soft = straight([PipeEnd::Soft; 2], density);
             assert_eq!(soft.cage.points.len(), rings + 2 * inner);
             assert!(soft.sharp_edges.is_empty() && soft.sharp_points.is_empty());

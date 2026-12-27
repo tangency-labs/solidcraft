@@ -14506,7 +14506,7 @@ fn combine_cut_offset_of_a_side_extruded_from_a_spline() {
         // the block's 6 faces, 12 edges and 8 vertices, and the cavity's 4, 6 and 4 in a shell of its own
         let counts = (block.face_count(), block.edge_count(), block.vertex_count(), block.shell_count());
         assert_eq!(counts, (10, 18, 12, 2), "offset {d}");
-        assert!(block.is_manifold_solid().unwrap(), "offset {d}");
+        assert!(block.view().unwrap().is_manifold_solid(), "offset {d}");
         let key = solidcraft_kernel::measure(&state.body("Key").unwrap().body).unwrap().volume;
         assert!(rel(key, 16_000.0) < 1e-9, "the tool is not grown: {key}");
     }
