@@ -13,4 +13,5 @@ pub mod offset_geometry_creation;
 pub mod screw_reach;
 pub mod shell_seams;
 pub mod thin_features;
+mod thread_in_place;
 pub mod wall_room;

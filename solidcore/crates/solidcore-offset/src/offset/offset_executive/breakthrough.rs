@@ -111,6 +111,7 @@ fn detect_breakthrough(
 
     let all_built = bp1::faces(built, None)?;
     let tol = original.tolerance().max(built.tolerance());
+    let thread = certified_thread(exec, original, &orig_of, &moved_adjacent)?;
     for &m in &moved_offset {
         kernel.check_cancelled(OP_DETECT)?;
         let Some(&bm) = bboxes.get(&m) else { continue };
@@ -129,7 +130,7 @@ fn detect_breakthrough(
                     .get(&om)
                     .is_some_and(|nbrs| orig_us.iter().any(|ou| nbrs.contains(ou)))
             });
-            if is_neighbour {
+            if is_neighbour || (thread.contains(&m) && thread.contains(&u)) {
                 continue;
             }
             let Some(s2) = built.face(u)?.surface.as_ref() else {
@@ -173,6 +174,65 @@ fn detect_breakthrough(
         }
     }
     Ok(false)
+}
+
+/// The offset faces of the flanks and lands of a thread moved under a certified reach: that
+/// certificate proves the flanks' order through every turn and the lands' radii apart over the
+/// whole move (`section_order::Band`), so no two of these faces cross, and each pair needs no
+/// intersection. Empty for any other move. The thread's faces are still looked at against
+/// every other face.
+fn certified_thread(
+    exec: &OffsetExecutive,
+    original: &Brep,
+    orig_of: &BTreeMap<FaceId, Vec<FaceId>>,
+    moved_adjacent: &BTreeMap<FaceId, BTreeSet<FaceId>>,
+) -> Result<BTreeSet<FaceId>> {
+    let mut thread = BTreeSet::new();
+    if !exec.has_thread_reach() {
+        return Ok(thread);
+    }
+    let motion = |f: FaceId| -> Result<_> {
+        Ok(original
+            .face(f)?
+            .surface
+            .as_ref()
+            .and_then(Surface::kept_sweep)
+            .and_then(crate::surface::procedural_sweep::ProceduralSweep::screw)
+            .and_then(crate::surface::procedural_sweep::ScrewMotion::invariant_motion))
+    };
+    // the certificate is of the one motion of the moved flanks
+    let mut edited = None;
+    let mut lands = BTreeSet::new();
+    for (&face, beside) in moved_adjacent {
+        let Some(screw) = motion(face)? else {
+            continue;
+        };
+        if edited.get_or_insert_with(|| screw.clone()) != &screw {
+            return Ok(thread);
+        }
+        for &f in beside {
+            let cylinder =
+                original.face(f)?.surface.as_ref().is_some_and(
+                    |s| matches!(s.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder()),
+                );
+            if cylinder {
+                lands.insert(f);
+            }
+        }
+    }
+    let Some(edited) = edited else {
+        return Ok(thread);
+    };
+    for (&face, sources) in orig_of {
+        let mut of_thread = !sources.is_empty();
+        for &f in sources {
+            of_thread &= lands.contains(&f) || motion(f)?.as_ref() == Some(&edited);
+        }
+        if of_thread {
+            thread.insert(face);
+        }
+    }
+    Ok(thread)
 }
 
 fn valid_box(a: &Extent3d) -> Option<(Point3, Point3)> {

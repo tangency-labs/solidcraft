@@ -1016,6 +1016,41 @@ pub fn screw_meridian(origin: Vec3, axis: Vec3, points: &[Vec3]) -> Option<(Vec3
     None
 }
 
+/// [`screw_meridian`], or the half-plane through the first point where rounding left the
+/// sections off a coordinate plane: a hole away from the origin, a groove started at any
+/// angle. Every point lies within `tolerance` of the half-plane, on its open side. The
+/// directions enclose an orthonormal frame, and nothing is moved onto it: a flank's bounds
+/// carry each point's own phase out of the half-plane
+/// ([`ScrewOffsetSection::meridian_family_chart_bounds`]).
+pub fn near_screw_meridian(
+    origin: Vec3,
+    axis: Vec3,
+    points: &[Vec3],
+    tolerance: f64,
+) -> Option<(Vec3, [Box3; 2])> {
+    if let Some(exact) = screw_meridian(origin, axis, points) {
+        return Some(exact);
+    }
+    let from_origin = *points.first()? - origin;
+    let radial = from_origin - axis * (from_origin.dot(axis) / axis.length_squared());
+    let unit_axis = unit_screw_axis(axis).ok()?;
+    let reference = boxed(radial.to_array());
+    let reference = subtract(reference, scale_box(unit_axis, dot(reference, unit_axis)));
+    let length = norm(reference);
+    if !length.is_finite() || length.lo <= 0.0 {
+        return None;
+    }
+    let e = scale_box(reference, Ivl::from(1.0) / length);
+    let f = cross(unit_axis, e);
+    points
+        .iter()
+        .all(|p| {
+            let q = subtract(boxed(p.to_array()), boxed(origin.to_array()));
+            dot(q, e).lo > 0.0 && dot(q, f).mag() <= tolerance
+        })
+        .then_some((radial, [e, f]))
+}
+
 /// Enclose the common point of a normal-offset flank, a cylinder and a
 /// transverse cap. The height slab and pitch bound the unwrapped turn.
 /// The cylinder's radius envelope and its axial drift bound the section radius.
@@ -1029,6 +1064,20 @@ pub fn thread_cap_corner(
     cap: &crate::geom::axis2_placement::Axis2Placement,
     tolerance: f64,
 ) -> Result<Option<Vec3>> {
+    Ok(thread_cap_corner_at(k, wall, cylinder, cap, tolerance)?.map(|(point, _)| point))
+}
+
+/// [`thread_cap_corner`], with the definition's profile and turn parameters there.
+///
+/// # Errors
+/// As [`thread_cap_corner`].
+pub fn thread_cap_corner_at(
+    k: &crate::kernel::Kernel,
+    wall: &super::ProceduralSweep,
+    cylinder: &crate::surface::cone::Cone,
+    cap: &crate::geom::axis2_placement::Axis2Placement,
+    tolerance: f64,
+) -> Result<Option<(Vec3, [f64; 2])>> {
     use crate::blend::fillet_section::interval::sin_cos_certified;
     let (Some(source), Some(motion)) = (wall.normal_offset_source(), wall.screw()) else {
         return Ok(None);
@@ -1065,7 +1114,8 @@ pub fn thread_cap_corner(
             (band.radius, band.radius_by_angle, band.radius_by_height)
         };
     let [start, end] = source.points;
-    let Some((radial, [e, normal])) = screw_meridian(origin, axis, &source.points) else {
+    let Some((radial, [e, normal])) = near_screw_meridian(origin, axis, &source.points, tolerance)
+    else {
         return Ok(None);
     };
     let k_axis = unit_screw_axis(axis)?;
@@ -1137,7 +1187,8 @@ pub fn thread_cap_corner(
         })
         .hi;
     let [x, y, z] = point;
-    Ok((enclosure.is_finite() && enclosure <= tolerance).then_some(Vec3::new(x, y, z)))
+    let at = [(w0 + profile * (w1 - w0)).mid(), turn.mid()];
+    Ok((enclosure.is_finite() && enclosure <= tolerance).then_some((Vec3::new(x, y, z), at)))
 }
 
 /// Prove that an unchanged non-neighbouring plane misses the whole thread band.

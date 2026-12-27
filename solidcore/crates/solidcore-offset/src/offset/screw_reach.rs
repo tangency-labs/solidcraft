@@ -1,6 +1,8 @@
 //! B-rep recognition for the interval certificate of a finite screw thread.
 
 mod cell;
+mod chamfer_slide;
+mod cone_end;
 mod family;
 mod radial_end;
 mod round_end;
@@ -9,14 +11,18 @@ pub(super) mod rounded_seam;
 pub(super) mod thread_core;
 mod thread_extent;
 
+pub(super) use chamfer_slide::ChamferSlides;
+use chamfer_slide::Slide;
+
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::surface::cone::Cone;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_sweep::section_order::{
-    cap_axial_motion, cap_box_parameters, cap_disk_parameters, cap_slab, parallel_cylinder_band,
-    plane_clears_thread, screw_meridian, slab_cylinder_band, unit_screw_axis, Affine, Band, Flank,
+    cap_axial_motion, cap_box_parameters, cap_disk_parameters, cap_slab, near_screw_meridian,
+    parallel_cylinder_band, plane_clears_thread, slab_cylinder_band, unit_screw_axis, Affine, Band,
+    Flank,
 };
 use crate::surface::procedural_sweep::ScrewAxialLift;
 use crate::surface::procedural_sweep::{
@@ -74,13 +80,15 @@ impl ThreadReach {
 
 /// A prepared exact offset of screw flanks. Rebuild the companion flank's
 /// support on its original section so both sides of a shared land have
-/// compatible edge geometry through the operation.
-pub(crate) fn prepare_offset(
+/// compatible edge geometry through the operation. `None` with `slides` not empty where only
+/// what a chamfer's corners slide past stands in the way.
+pub(super) fn prepare_offset(
     k: &Kernel,
     body: &Brep,
     selected: &[FaceId],
     distance: f64,
     ordinary_offset: impl Fn(FaceId) -> Result<Surface>,
+    slides: &mut ChamferSlides,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
     // Inspect the rest of the body only after finding a selected screw family.
     let Some(motion) = family::edited_motion(body, selected)? else {
@@ -98,8 +106,9 @@ pub(crate) fn prepare_offset(
         if surface.kept_sweep().is_none() {
             if moves {
                 match surface.kind_with_nurb(k)? {
-                    SurfaceKind::Plane(_) => {}
-                    SurfaceKind::Cone(c) if c.canonical().semi_angle_deg == 0.0 => {}
+                    // (a cone that is no land is a chamfer at an end, or no part of the
+                    // thread: [`thread_extension_reach`] tells)
+                    SurfaceKind::Plane(_) | SurfaceKind::Cone(_) => {}
                     _ => {
                         if crate::surface::procedural_blend::exact::circle_round_torus(surface)?
                             .is_none()
@@ -173,19 +182,20 @@ pub(crate) fn prepare_offset(
         }
     }
     let fit_flanks = |lift| {
-        sources
-            .iter()
-            .map(|&(id, definition, signed)| {
-                let fitted = crate::sweep::screw::offset_screw_support_with_lift(
-                    k,
-                    definition,
-                    signed,
-                    body.tolerance() * 0.5,
-                    lift,
-                )?;
-                Ok((id, fitted))
-            })
-            .collect::<Result<Vec<_>>>()
+        let fitted = super::thread_in_place::each_beside(k, sources.len(), |k, i| {
+            let Some(&(id, definition, signed)) = sources.get(i) else {
+                return Ok(None);
+            };
+            let fitted = crate::sweep::screw::offset_screw_support_with_lift(
+                k,
+                definition,
+                signed,
+                body.tolerance() * 0.5,
+                lift,
+            )?;
+            Ok(Some((id, fitted)))
+        });
+        fitted.map(|made| made.into_iter().flatten().collect::<Vec<_>>())
     };
     let mut replacements = match fit_flanks(lift) {
         Err(err)
@@ -263,7 +273,12 @@ pub(crate) fn prepare_offset(
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    if thread_extension_reach(k, body, &all, &all_surfaces, selected)?.is_none() {
+    let mut passed = ChamferSlides::default();
+    if reach_noting_slides(k, body, &all, &all_surfaces, selected, &mut passed)?.is_none() {
+        return Ok(None);
+    }
+    if !passed.is_empty() {
+        *slides = passed;
         return Ok(None);
     }
     Ok(Some(replacements))
@@ -347,6 +362,13 @@ impl CylinderSupport<'_> {
     }
 }
 
+/// What ends a thread: a transverse plane, or the chamfer cone it runs out on.
+enum End<'a> {
+    /// The cap as it stands and as it moves.
+    Plane(&'a Plane, &'a Plane),
+    Cone(cone_end::ConeMotion),
+}
+
 /// A trial radial disk defines a finite height window between both moving
 /// caps. A slanted support is admissible only if its enclosed intersection
 /// stays inside that same disk throughout the window and the entire move.
@@ -358,11 +380,11 @@ struct CylinderWindow {
 impl CylinderWindow {
     fn between_caps(
         cylinders: &[CylinderSupport<'_>],
-        planes: &[(&Plane, &Plane)],
+        ends: &[End<'_>],
         round: Option<&round_end::RoundMotion>,
         motion: &ScrewMotion,
     ) -> Option<Self> {
-        let [(a0, a1), (b0, b1)] = planes else {
+        let [a, b] = ends else {
             return None;
         };
         let largest_land = cylinders
@@ -385,10 +407,11 @@ impl CylinderWindow {
             )
             .ok()
         };
-        let height = range(a0)?
-            .hull(range(a1)?)
-            .hull(range(b0)?)
-            .hull(range(b1)?);
+        let range = |end: &End<'_>| match end {
+            End::Plane(old, new) => Some(range(old)?.hull(range(new)?)),
+            End::Cone(cone) => Some(cone.height(Ivl::new(0.0, radius))),
+        };
+        let height = range(a)?.hull(range(b)?);
         let height = round.map_or(height, |round| height.hull(round.slab()));
         Some(Self { radius, height })
     }
@@ -481,9 +504,12 @@ fn section_band(
 
 /// A common periodic thread operation supplies its geometric reach, rather than
 /// interpreting the body's bounding sphere as a displacement. The class consists
-/// of two retained affine screw sections, their cylindrical lands, and
-/// two transverse end planes. Segmented land faces are grouped by their
+/// of two retained affine screw sections, their cylindrical lands, and at each
+/// end a transverse plane or a coaxial chamfer cone. Segmented land faces are grouped by their
 /// literal canonical radius; all their actual placement scales are enclosed.
+///
+/// `None` too where a corner on an end slides past the end of a thread piece it bounds: the
+/// piece's edge would close, or cross a seam it has no vertex on ([`ChamferSlides`]).
 ///
 /// # Errors
 /// Invalid B-rep data or a recognized thread whose reach cannot be certified.
@@ -493,6 +519,20 @@ pub fn thread_extension_reach(
     faces: &[FaceId],
     replacements: &[Surface],
     moved: &[FaceId],
+) -> Result<Option<ThreadReach>> {
+    let mut slides = ChamferSlides::default();
+    let reach = reach_noting_slides(k, body, faces, replacements, moved, &mut slides)?;
+    Ok(reach.filter(|_| slides.is_empty()))
+}
+
+/// [`thread_extension_reach`] whatever the corners on the chamfers slide past, noted in `slides`.
+fn reach_noting_slides(
+    k: &Kernel,
+    body: &Brep,
+    faces: &[FaceId],
+    replacements: &[Surface],
+    moved: &[FaceId],
+    slides: &mut ChamferSlides,
 ) -> Result<Option<ThreadReach>> {
     if faces.len() != replacements.len() {
         return Err(bad("thread replacement count does not match its face list"));
@@ -522,7 +562,9 @@ pub fn thread_extension_reach(
     let axial = unit_screw_axis(axis)?;
     let [a, b] = first.2 .0;
     let [c, d] = second.2 .0;
-    let Some((radial, transverse)) = screw_meridian(origin, axis, &[a, b, c, d]) else {
+    let Some((radial, transverse)) =
+        near_screw_meridian(origin, axis, &[a, b, c, d], body.tolerance() * 1e-3)
+    else {
         return Ok(None);
     };
     let mut adjoining = BTreeSet::new();
@@ -576,7 +618,8 @@ pub fn thread_extension_reach(
         round = Some((terminal.cap, terminal.members.into_iter().collect(), motion));
     }
     let mut cylinders = Vec::new();
-    let mut planes = Vec::new();
+    let mut ends = Vec::new();
+    let mut chamfers = Vec::new();
     let mut outside_planes = Vec::new();
     let mut cap_ids = Vec::new();
     let mut outside_faces = Vec::new();
@@ -598,6 +641,38 @@ pub fn thread_extension_reach(
         let adjacent = face_edges(body, id)?.iter().any(|e| adjoining.contains(e));
         let fixed_outside = !adjacent && !moved.contains(&id);
         match (old.kind_with_nurb(k)?, new.kind_with_nurb(k)?) {
+            (SurfaceKind::Cone(a), SurfaceKind::Cone(b))
+                if adjacent && !(a.is_cylinder() && b.is_cylinder()) =>
+            {
+                let Some(cone) = cone_end::ConeMotion::from_surfaces(
+                    k,
+                    old,
+                    new,
+                    origin,
+                    axis,
+                    body.tolerance(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                // (the chamfer as it stands and where it ends)
+                let state = |surface: &Surface| {
+                    cone_end::ConeMotion::from_surfaces(
+                        k,
+                        surface,
+                        surface,
+                        origin,
+                        axis,
+                        body.tolerance(),
+                    )
+                };
+                let (Some(before), Some(after)) = (state(old)?, state(new)?) else {
+                    return Ok(None);
+                };
+                chamfers.push((id, [before, after]));
+                ends.push(End::Cone(cone));
+                cap_ids.push(id);
+            }
             (SurfaceKind::Cone(old), SurfaceKind::Cone(new)) => {
                 let a = old.canonical();
                 let b = new.canonical();
@@ -633,7 +708,7 @@ pub fn thread_extension_reach(
                     return Ok(None);
                 }
                 if adjacent || round.as_ref().is_some_and(|(cap, _, _)| *cap == id) {
-                    planes.push((old, new));
+                    ends.push(End::Plane(old, new));
                     cap_ids.push(id);
                 } else {
                     if old_position != new_position {
@@ -688,7 +763,7 @@ pub fn thread_extension_reach(
                 if window.is_none() {
                     window = CylinderWindow::between_caps(
                         &cylinders,
-                        &planes,
+                        &ends,
                         round.as_ref().map(|(_, _, round)| round),
                         motion,
                     );
@@ -721,7 +796,7 @@ pub fn thread_extension_reach(
         return Ok(None);
     };
     let (lower, upper) = (inner.radius, outer.radius);
-    let [(old_cap_a, cap_a), (old_cap_b, cap_b)] = planes.as_slice() else {
+    let [end_a, end_b] = ends.as_slice() else {
         return Ok(None);
     };
     let &[cap_a_id, cap_b_id] = cap_ids.as_slice() else {
@@ -767,22 +842,19 @@ pub fn thread_extension_reach(
 
     let rise = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
     // The cap translates linearly. The endpoint slabs enclose its full path.
-    let radial_a = radial_end::fixed_radial_slab(
-        k,
-        body,
-        cap_a_id,
-        [old_cap_a.position(), cap_a.position()],
-        origin,
-        axis,
-    )?;
-    let radial_b = radial_end::fixed_radial_slab(
-        k,
-        body,
-        cap_b_id,
-        [old_cap_b.position(), cap_b.position()],
-        origin,
-        axis,
-    )?;
+    let radial_slab = |end: &End<'_>, id| match end {
+        End::Plane(old, new) => radial_end::fixed_radial_slab(
+            k,
+            body,
+            id,
+            [old.position(), new.position()],
+            origin,
+            axis,
+        ),
+        End::Cone(_) => Ok(None),
+    };
+    let radial_a = radial_slab(end_a, cap_a_id)?;
+    let radial_b = radial_slab(end_b, cap_b_id)?;
     if radial_a.is_some() && radial_b.is_some() {
         return Ok(None);
     }
@@ -813,15 +885,36 @@ pub fn thread_extension_reach(
     } else {
         0.0
     };
-    let cap_height = |old: &_, moved: &_, radial: Option<radial_end::RadialEnd>| -> Result<Ivl> {
+    let radial_band = Ivl::new(lower.at(family).lo, upper.at(family).hi);
+    let cap_height = |end: &End<'_>,
+                      id: FaceId,
+                      radial: Option<radial_end::RadialEnd>|
+     -> Result<Ivl> {
         if let Some(radial) = radial {
             return Ok(radial.height + Ivl::new(-radial_travel, radial_travel));
         }
-        Ok(cap_slab(old, origin, axis, rise, radius_max)?
-            .hull(cap_slab(moved, origin, axis, rise, radius_max)?))
+        match end {
+            End::Plane(old, new) => Ok(cap_slab(old.position(), origin, axis, rise, radius_max)?
+                .hull(cap_slab(new.position(), origin, axis, rise, radius_max)?)),
+            // The thread meets its chamfer only between the lands. They and the cone move evenly,
+            // so the heights at the start and at the end hold those in between; the largest land
+            // on the cone as it started would be a meeting that never happens.
+            End::Cone(cone) => Ok(chamfers
+                .iter()
+                .find(|(chamfer, _)| *chamfer == id)
+                .map_or_else(
+                    || cone.height(radial_band),
+                    |(_, [before, after])| {
+                        let between = |at: Ivl| Ivl::new(lower.at(at).lo, upper.at(at).hi);
+                        before
+                            .height(between(Ivl::from(0.0)))
+                            .hull(after.height(between(Ivl::from(1.0))))
+                    },
+                )),
+        }
     };
-    let ca = cap_height(old_cap_a.position(), cap_a.position(), radial_a)?;
-    let cb = cap_height(old_cap_b.position(), cap_b.position(), radial_b)?;
+    let ca = cap_height(end_a, cap_a_id, radial_a)?;
+    let cb = cap_height(end_b, cap_b_id, radial_b)?;
     let round_slab = |cap_id, plane: Ivl| {
         round
             .as_ref()
@@ -830,13 +923,25 @@ pub fn thread_extension_reach(
     };
     let left = round_slab(cap_a_id, ca);
     let right = round_slab(cap_b_id, cb);
-    let caps = if left.hi < right.lo || right.hi < left.lo {
+    // Two faces nearer each other than their tolerances are one to what follows, so the ends,
+    // and below the flats, stay that far apart.
+    let walls = families.iter().flat_map(|family| &family.members);
+    let mut face_width = body.tolerance();
+    let mut edge_width = body.tolerance();
+    for id in walls.map(|wall| wall.0).chain(labels.keys().copied()) {
+        face_width = face_width.max(crate::topology::face::p2::tolerance(body, id)?);
+        for edge in face_edges(body, id)? {
+            edge_width = edge_width.max(crate::topology::edge::tolerance(body, edge)?);
+        }
+    }
+    let apart = (Ivl::from(2.0) * (Ivl::from(face_width) + Ivl::from(edge_width))).hi;
+    let caps = if left.hi + apart < right.lo || right.hi + apart < left.lo {
         left.hull(right)
     } else {
         return Err(bad("thread endcaps are not proved disjoint"));
     };
     let gap = Ivl::from(body.tolerance());
-    let envelope = thread_extent::ThreadExtent {
+    let mut envelope = thread_extent::ThreadExtent {
         origin,
         axis,
         axial,
@@ -844,6 +949,67 @@ pub fn thread_extension_reach(
         radius: (Ivl::from(upper.at(family).hi) + gap).hi,
         height: caps + Ivl::new(-gap.hi, gap.hi),
     };
+    // A chamfer runs on past the thread to its mouth in an end plane, and a moved one takes
+    // the mouth with it: what stays clear of the thread stays clear of that too.
+    let mut mouth_travel = 0.0_f64;
+    let mut mouth_least = lower.at(family).lo;
+    let mut mouths = Vec::new();
+    for (end, id) in [(end_a, cap_a_id), (end_b, cap_b_id)] {
+        let End::Cone(cone) = end else {
+            continue;
+        };
+        let Some((plane_id, plane)) = chamfer_end_plane(body, id, &labels, &outside_planes)? else {
+            return Ok(None);
+        };
+        let height = cap_slab(plane.position(), origin, axis, rise, upper.at(family).hi)?;
+        let mouth = cone.radius_at(height);
+        // the lands end on the cone, short of its mouth, throughout the move
+        let margin = (gap + gap).hi;
+        // The mouth and the lands move evenly, so a mouth clear of them on one side at the
+        // move's start and at its end is so in between, also where it ends beyond where they
+        // started.
+        let Some((_, states)) = chamfers.iter().find(|(chamfer, _)| *chamfer == id) else {
+            return Ok(None);
+        };
+        let sides = [(&states[0], 0.0), (&states[1], 1.0)].map(|(cone, at)| {
+            let (mouth, at) = (cone.radius_at(height), Ivl::from(at));
+            [
+                mouth.lo > upper.at(at).hi + margin,
+                mouth.hi < lower.at(at).lo - margin,
+            ]
+        });
+        // (a radius not proved positive would leave open whether the cone gets there)
+        if !mouth.is_finite()
+            || mouth.lo <= 0.0
+            || !(sides.iter().all(|side| side[0]) || sides.iter().all(|side| side[1]))
+        {
+            return Ok(None);
+        }
+        // (the slab over the mouth's own disk, for a plane a hair off square)
+        let height = cap_slab(plane.position(), origin, axis, rise, mouth.hi)?;
+        envelope.radius = envelope.radius.max((Ivl::from(mouth.hi) + gap).hi);
+        envelope.height = envelope.height.hull(height + Ivl::new(-gap.hi, gap.hi));
+        mouth_travel = mouth_travel.max((Ivl::from(mouth.hi) - Ivl::from(mouth.lo)).hi);
+        mouth_least = mouth_least.min(mouth.lo);
+        mouths.push((plane_id, id));
+    }
+    // The cylinders about the same axis were told apart from the lands only. They clear the
+    // chamfers' mouths too, wherever both are during the move.
+    if !mouths.is_empty() {
+        for (id, radius) in &outside {
+            let radius = radius.at(family);
+            let clear =
+                radius.lo > envelope.radius || (Ivl::from(radius.hi) + gap + gap).hi < mouth_least;
+            if !clear && !outside_faces.contains(id) {
+                return Ok(None);
+            }
+        }
+    }
+    for &(plane, cone) in &mouths {
+        if !envelope.surrounded_by_rest_of(k, body, plane, cone)? {
+            return Ok(None);
+        }
+    }
     let mut scratch = None;
     for id in outside_faces {
         if !envelope.clears_face(k, body, id, &mut scratch)? {
@@ -851,32 +1017,91 @@ pub fn thread_extension_reach(
         }
     }
     for (id, plane) in outside_planes {
+        // (an end plane bounds the chamfer, not the thread)
+        let (height, radius) = if mouths.iter().any(|(mouth, _)| *mouth == id) {
+            (caps, upper.at(family).hi)
+        } else {
+            (caps.hull(envelope.height), envelope.radius)
+        };
         if !plane_clears_thread(
             plane.position(),
             origin,
             axis,
-            caps,
-            upper.at(family).hi,
+            height,
+            radius,
             body.tolerance(),
         ) && !envelope.clears_face(k, body, id, &mut scratch)?
         {
             return Ok(None);
         }
     }
-    let mut reach = radial_travel;
+    let mut reach = radial_travel.max(mouth_travel);
     let mut turns = 0.0_f64;
     let mut displacement = 0.0_f64;
     let mut round_turns = 0.0_f64;
+    // (a point of a flank moves by no more than the offset, so it turns by no more than this)
+    let sway = (Ivl::from(pad) / Ivl::from(lower.at(family).lo)).hi;
     // A full circular cylinder has no angular support end. At fixed world
     // azimuth, each boundary helix's height changes by G_lambda, so this bound
     // covers every segmented land's axial continuation, including its cap ends.
-    for flank in &band.flanks {
+    for (flank, walls) in band.flanks.iter().zip(&families) {
         let domain = flank.domain(radii, family, pad)?;
         if let Some((_, _, round)) = &round {
             let (axial, angular) = round.crossing_travel(flank, rise, pad)?;
             reach = reach.max(axial);
             round_turns = round_turns.max(angular);
         }
+        for (end, &cap_id) in ends.iter().zip(&cap_ids) {
+            let End::Cone(cone) = end else {
+                continue;
+            };
+            // The cone's bound takes each land's radius as the same all round. A land a few
+            // roundings off the axis changes by its derivatives in angle and height as the
+            // corner moves: allow that rate `drift`, and accept the travel only where it
+            // causes less. The corner's motion solves linear equations that then take the
+            // rates within `drift` strictly into themselves, so theirs is the one solution.
+            let drift = body.tolerance() * 1e-3;
+            let followed = radii.map(|radius| Affine {
+                origin: radius.origin,
+                rate: radius.rate + Ivl::new(-drift, drift),
+            });
+            let (axial, angular) = cone.crossing_travel(flank, followed, rise, pad)?;
+            let caused = |group: &LandGroup| {
+                (Ivl::from(group.radius_by_angle) * Ivl::from(angular)
+                    + Ivl::from(group.radius_by_height) * Ivl::from(axial))
+                .hi
+            };
+            if !groups.iter().all(|group| caused(group) < drift) {
+                return Ok(None);
+            }
+            // How far along its helix each corner on this chamfer slides, and past what
+            let Some((_, [before, after])) = chamfers.iter().find(|(id, _)| *id == cap_id) else {
+                return Ok(None);
+            };
+            let mut corners = Vec::with_capacity(2);
+            for group in &groups {
+                let turn = |cone: &cone_end::ConeMotion, at: Ivl| -> Result<Ivl> {
+                    let root = flank.inverse(domain, group.radius, at)?;
+                    Ok((cone.height(group.radius.at(at)) - root.height) / rise)
+                };
+                let across = turn(after, Ivl::from(1.0))? - turn(before, Ivl::from(0.0))?;
+                corners.push(Slide::new(across, angular));
+            }
+            let pieces: Vec<_> = walls.members.iter().map(|wall| wall.0).collect();
+            slides.note(
+                body,
+                &pieces,
+                cap_id,
+                &labels,
+                [origin, axis],
+                [rise.mid(), sway],
+                &corners,
+            )?;
+            reach = reach.max(axial);
+            round_turns = round_turns.max(angular);
+        }
+        // (the same for the corners on an end plane)
+        let mut on_planes = [Vec::with_capacity(2), Vec::with_capacity(2)];
         for group in &groups {
             let radius = group.radius;
             let (root, rate, azimuth) = flank.inverse(domain, radius, family)?.follow_cylinder(
@@ -886,14 +1111,18 @@ pub fn thread_extension_reach(
                 rise,
             )?;
             reach = reach.max(root.height_rate.mag());
-            for (cap_id, old, plane, radial) in [
-                (cap_a_id, old_cap_a, cap_a, radial_a),
-                (cap_b_id, old_cap_b, cap_b, radial_b),
-            ] {
+            for ((cap_id, end, radial), corners) in
+                [(cap_a_id, end_a, radial_a), (cap_b_id, end_b, radial_b)]
+                    .into_iter()
+                    .zip(&mut on_planes)
+            {
+                let End::Plane(old, plane) = end else {
+                    continue;
+                };
                 if radial.is_some() || round.as_ref().is_some_and(|(cap, _, _)| *cap == cap_id) {
                     continue;
                 }
-                reach = reach.max(cap_axial_motion(
+                let axial = cap_axial_motion(
                     [old.position(), plane.position()],
                     axis,
                     rise,
@@ -901,8 +1130,44 @@ pub fn thread_extension_reach(
                     &root,
                     rate,
                     azimuth,
-                )?);
+                )?;
+                reach = reach.max(axial);
+                let turn = |cap: &Plane, at: Ivl| -> Result<Ivl> {
+                    let land = radius.at(family).hi;
+                    let height = cap_slab(cap.position(), origin, axis, rise, land)?;
+                    Ok((height - flank.inverse(domain, radius, at)?.height) / rise)
+                };
+                let across = turn(plane, Ivl::from(1.0))? - turn(old, Ivl::from(0.0))?;
+                let travel =
+                    (Ivl::from(axial) + Ivl::from(root.height_rate.mag())) / Ivl::from(rise.mig());
+                corners.push(Slide::new(across, travel.hi));
             }
+        }
+        let pieces: Vec<_> = walls.members.iter().map(|wall| wall.0).collect();
+        for (cap_id, corners) in [cap_a_id, cap_b_id].into_iter().zip(&on_planes) {
+            if !corners.is_empty() {
+                slides.note(
+                    body,
+                    &pieces,
+                    cap_id,
+                    &labels,
+                    [origin, axis],
+                    [rise.mid(), sway],
+                    corners,
+                )?;
+            }
+        }
+    }
+    // A land's end on a chamfer runs along the cone as far as the land and the cone take it.
+    for end in &ends {
+        let End::Cone(cone) = end else {
+            continue;
+        };
+        for radius in radii {
+            let height = cone.height(radius.at(family));
+            let travel =
+                (Ivl::from(height.hi) - Ivl::from(height.lo) + Ivl::from(radius.rate.mag())).hi;
+            reach = reach.max(travel);
         }
     }
     // The caps must cover the entire radial disk. Invert the literal
@@ -913,11 +1178,14 @@ pub fn thread_extension_reach(
     // face's box) is extended over it: by its overshoot past each side, at the
     // plane's speed along that axis, as that cap's own margin.
     let mut cap_needs = Vec::new();
-    let radial_band = Ivl::new(lower.at(family).lo, upper.at(family).hi);
-    for ((plane, height, radial), id) in [
-        ((*cap_a, ca, radial_a), cap_a_id),
-        ((*cap_b, cb, radial_b), cap_b_id),
+    for (end, height, radial, id) in [
+        (end_a, ca, radial_a, cap_a_id),
+        (end_b, cb, radial_b, cap_b_id),
     ] {
+        // (a cone continues exactly too, by the common reach)
+        let End::Plane(_, plane) = end else {
+            continue;
+        };
         let scale = plane.uv_scale();
         let [u, v] = if let Some(radial) = radial {
             // The one-sided radial trim meets the thread only along its own ray.
@@ -988,6 +1256,9 @@ pub fn thread_extension_reach(
         .into_error());
     }
     let roots = band.certify()?;
+    if !flats_stay_open(&band, pad, apart)? {
+        return Ok(None);
+    }
     for (((wall, family), flank), root) in [first, second]
         .into_iter()
         .zip(&families)
@@ -1074,9 +1345,106 @@ pub fn thread_extension_reach(
     Ok(Some(ThreadReach { reach, caps, turns }))
 }
 
+/// Whether both flats of the thread stay wider than `apart` throughout the move: at each land
+/// the second flank stays that far above the first, and that far below its next turn. The move
+/// is halved until each part tells.
+fn flats_stay_open(band: &Band, pad: f64, apart: f64) -> Result<bool> {
+    let whole = Ivl::new(0.0, 1.0);
+    let [first, second] = &band.flanks;
+    let domains = [
+        first.domain(band.radii, whole, pad)?,
+        second.domain(band.radii, whole, pad)?,
+    ];
+    let pitch = Ivl::from(band.pitch);
+    for radius in band.radii {
+        let mut parts = vec![(whole, 0_u32)];
+        while let Some((part, depth)) = parts.pop() {
+            let low = first.inverse(domains[0], radius, part)?.height;
+            let high = second.inverse(domains[1], radius, part)?.height;
+            let gap = high - low + pitch * Ivl::from(band.winding as f64);
+            if gap.lo > apart && (pitch - gap).lo > apart {
+                continue;
+            }
+            let middle = part.mid();
+            if depth >= 12 || !(part.lo < middle && middle < part.hi) {
+                return Ok(false);
+            }
+            parts.push((Ivl::new(part.lo, middle), depth + 1));
+            parts.push((Ivl::new(middle, part.hi), depth + 1));
+        }
+    }
+    Ok(true)
+}
+
+/// The one plane, of those the thread itself does not touch, that the chamfer `cone` ends in:
+/// every other neighbour of the cone is a wall, a land or a piece of one of them, all in
+/// `labels` or a screw wall. `None` where the cone has another neighbour, or not one plane.
+fn chamfer_end_plane<'a>(
+    body: &Brep,
+    cone: FaceId,
+    labels: &BTreeMap<FaceId, usize>,
+    planes: &[(FaceId, &'a Plane)],
+) -> Result<Option<(FaceId, &'a Plane)>> {
+    let mut found: Option<(FaceId, &'a Plane)> = None;
+    for edge in face_edges(body, cone)? {
+        for face in crate::topology::edge::faces(body, edge, None)? {
+            if labels.contains_key(&face) {
+                continue;
+            }
+            if let Some(&plane) = planes.iter().find(|(id, _)| *id == face) {
+                if found.is_some_and(|(id, _)| id != face) {
+                    return Ok(None);
+                }
+                found = Some(plane);
+                continue;
+            }
+            let wall = body
+                .face(face)?
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.kept_sweep().is_some());
+            if !wall {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::procedural_sweep::section_order::screw_meridian;
+
+    /// Sections a few roundings off their common half-plane, as a hole beside the origin has
+    /// them, share the meridian that holds them within the tolerance; a section farther off it,
+    /// or across the axis, has none.
+    #[test]
+    fn sections_written_with_rounding_share_a_near_meridian() {
+        let origin = Vec3::new(15.0, 15.0, -1.5);
+        let axis = Vec3::Z;
+        let off = 15.0 + 2.0 * f64::EPSILON * 8.0;
+        let points = [
+            Vec3::new(off, 20.0, -1.40625),
+            Vec3::new(off, 19.0381, -0.8509),
+            Vec3::new(15.0, 19.0381, -2.1491),
+            Vec3::new(off, 20.0, -1.59375),
+        ];
+        assert!(off > 15.0);
+        assert!(screw_meridian(origin, axis, &points).is_none());
+        let (_, [e, f]) = near_screw_meridian(origin, axis, &points, 1e-9).unwrap();
+        for (direction, along) in [(e, Vec3::Y), (f, Vec3::X)] {
+            let along = dot(direction, boxed(along.to_array()));
+            assert!(along.mig() > 1.0 - 1e-12 && along.mag() < 1.0 + 1e-12);
+        }
+        let [a, b, c, _] = points;
+        for stray in [
+            Vec3::new(15.0 + 1e-6, 20.0, 0.0),
+            Vec3::new(15.0, 10.0, 0.0),
+        ] {
+            assert!(near_screw_meridian(origin, axis, &[a, b, c, stray], 1e-9).is_none());
+        }
+    }
 
     #[test]
     fn sections_on_a_tilted_axis_keep_their_common_meridian() {

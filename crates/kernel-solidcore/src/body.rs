@@ -418,6 +418,21 @@ pub(crate) struct RayKept {
     /// Each edge's faces and polyline points ([`Body::edge_faces_and_points`]): weld picks read
     /// them many times a build (item 20: most of a weld's time on the part-37 frame).
     edges: std::sync::OnceLock<std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>>,
+    /// The points clear of a face's edges found so far ([`Body::face_point_clear_of_edges`]): a
+    /// feature on picked faces asks for the same ones at every edit of its other values.
+    clear_points: std::sync::Mutex<std::collections::BTreeMap<ClearAsk, Vec3>>,
+    /// For tests: how many of those the kernel was asked for.
+    #[cfg(test)]
+    pub(crate) clear_points_made: std::sync::atomic::AtomicUsize,
+}
+
+/// What [`Body::face_point_clear_of_edges`] is asked: the face, the bits of the point and the
+/// reach, and whether the work certifies.
+type ClearAsk = (usize, [u64; 4], bool);
+
+fn clear_ask(face: usize, near: Vec3, reach: f64) -> ClearAsk {
+    let bits = [near.x, near.y, near.z, reach].map(f64::to_bits);
+    (face, bits, crate::rigor::rigor() == crate::rigor::Rigor::Certified)
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -553,6 +568,8 @@ pub(crate) struct HeldKernelForms {
 pub struct KernelForms {
     smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
+    /// Holds the body's heal ([`crate::validation::healed_once`]), which has forms of its own.
+    known: std::sync::Weak<std::sync::Mutex<crate::validation::Known>>,
 }
 
 impl KernelForms {
@@ -564,11 +581,16 @@ impl KernelForms {
         if let Some(cell) = self.ops.upgrade() {
             cell.release();
         }
+        if let Some(known) = self.known.upgrade() {
+            drop(crate::validation::take_healed(&known));
+        }
     }
 
-    /// Whether a form is kept now.
+    /// Whether a form is kept now, the body's or its heal's.
     pub fn held(&self) -> bool {
-        self.smlib.upgrade().is_some_and(|cell| cell.holds()) || self.ops.upgrade().is_some_and(|cell| cell.holds())
+        self.smlib.upgrade().is_some_and(|cell| cell.holds())
+            || self.ops.upgrade().is_some_and(|cell| cell.holds())
+            || self.known.upgrade().is_some_and(|known| crate::validation::keeps_healed(&known))
     }
 
     /// Whether the body, with every clone of it, is gone: nothing is left to let go.
@@ -2112,6 +2134,7 @@ impl Body {
     pub fn release_kernel_form(&self) {
         self.smlib.release();
         self.ops.release();
+        drop(crate::validation::take_healed(&self.known));
     }
 
     /// [`Body::release_kernel_form`], the forms handed to `out` instead of freed here: freeing
@@ -2119,6 +2142,7 @@ impl Body {
     pub fn take_kernel_form(&self, out: &mut Vec<LetGoForm>) {
         out.extend(self.smlib.take().map(|form| form as LetGoForm));
         out.extend(self.ops.take().map(|form| form as LetGoForm));
+        out.extend(crate::validation::take_healed(&self.known).map(|healed| std::sync::Arc::new(healed) as LetGoForm));
     }
 
     /// Snapshot of which kernel forms (`smlib`, `ops`) this body currently holds, for pairing with
@@ -2157,7 +2181,11 @@ impl Body {
 
     /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
     pub fn kernel_forms(&self) -> KernelForms {
-        KernelForms { smlib: std::sync::Arc::downgrade(&self.smlib), ops: std::sync::Arc::downgrade(&self.ops) }
+        KernelForms {
+            smlib: std::sync::Arc::downgrade(&self.smlib),
+            ops: std::sync::Arc::downgrade(&self.ops),
+            known: std::sync::Arc::downgrade(&self.known),
+        }
     }
 
     /// For tests: whether the body keeps a kernel form now, made by a use ([`Body::smlib`],
@@ -5175,8 +5203,83 @@ impl Body {
     /// that ([`solidcore_ops::Body::face_point_clear_of_edges`]),
     /// decided exactly on the face's surface, trims and edges, no mesh. `None` for a mesh body, an
     /// index out of range, a point or reach that is not usable, and a face with no point clear
-    /// of its edges; `Err` for the kernel's failure.
+    /// of its edges; `Err` for the kernel's failure. A point found is kept with the record.
     pub fn face_point_clear_of_edges(&self, face_index: usize, near: Vec3, reach: f64) -> Result<Option<Vec3>> {
+        let ask = clear_ask(face_index, near, reach);
+        // Stopped work says so, and counted work is done to be counted: neither takes a kept answer.
+        if !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+            && !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+            && let Some(kept) = self.kept_clear_point(&ask)
+        {
+            return Ok(Some(kept));
+        }
+        let found = self.clear_point_made(face_index, near, reach)?;
+        self.keep_clear_point(ask, found);
+        Ok(found)
+    }
+
+    /// Finds the points [`Body::face_point_clear_of_edges`] will be asked for (`asks`: a face and
+    /// the point near it) beside each other and keeps them, so asking for many takes about as long
+    /// as the slowest. Each thread works on its own form of the body, made from the record as the
+    /// body's is: a kernel call holds the form it runs on, so on one form they would take turns.
+    /// Nothing here is an answer: one not found is left to the call that asks for it.
+    pub fn warm_face_points_clear_of_edges(&self, asks: &[(usize, Vec3)], reach: f64) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Fewer cost less in turn than the forms the threads would make.
+        const FEWEST: usize = 8;
+        // The kernel's own bodies only; and counted work runs in turn, so its count stays the same.
+        if self.is_mesh() || self.own().is_some() || self.held_body().is_some() || solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+            return;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let missing: Vec<(usize, Vec3)> = asks
+            .iter()
+            .copied()
+            .filter(|&(face, near)| {
+                let ask = clear_ask(face, near, reach);
+                self.kept_clear_point(&ask).is_none() && seen.insert(ask)
+            })
+            .collect();
+        let threads = solidcore_par::threads().min(missing.len() / 2).min(8);
+        if missing.len() < FEWEST || threads < 2 {
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let lanes: Vec<usize> = (0..threads).collect();
+        // Making a lane's form can't be stopped, so stopped work must not start it.
+        let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+        crate::par::for_each_on_threads(&lanes, threads, |_| {
+            let lane = Body { ops: std::sync::Arc::default(), ..self.clone() };
+            while !stopped()
+                && let Some(&(face, near)) = missing.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                if let Ok(found) = lane.clear_point_made(face, near, reach) {
+                    self.keep_clear_point(clear_ask(face, near, reach), found);
+                }
+            }
+        });
+    }
+
+    fn kept_clear_point(&self, ask: &ClearAsk) -> Option<Vec3> {
+        self.ray_kept.clear_points.lock().ok()?.get(ask).copied()
+    }
+
+    /// Only a point found is kept: no point can also mean the body had no form just then.
+    fn keep_clear_point(&self, ask: ClearAsk, found: Option<Vec3>) {
+        /// More than a face list holds (1000), so one feature's picks all stay.
+        const MOST: usize = 4096;
+        if let Some(point) = found
+            && let Ok(mut kept) = self.ray_kept.clear_points.lock()
+            && kept.len() < MOST
+        {
+            kept.insert(ask, point);
+        }
+    }
+
+    /// [`Body::face_point_clear_of_edges`], asked of the kernel.
+    fn clear_point_made(&self, face_index: usize, near: Vec3, reach: f64) -> Result<Option<Vec3>> {
+        #[cfg(test)]
+        self.ray_kept.clear_points_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.face_count() {

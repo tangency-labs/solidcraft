@@ -7245,33 +7245,34 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
     }
 }
 
-/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, only when the thread
-/// runs along a world axis and its groove starts in a world plane. An M10 rod turned 30° about its
-/// axis and then threaded (its groove started on the rod's own frame), or threaded and then
-/// turned, has its flank moved as a spline fitted to the offset, with a warning saying so. It takes
-/// the exact offset's volume within 1e-4 of it. Unturned, or turned and threaded with the older
-/// start (`start_on_face: false`), the flank stays exact and nothing is said.
+/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, however the thread
+/// lies: an M10 rod unturned, turned 30° about its axis and then threaded (its groove started on
+/// the rod's own frame, or with the older start, `start_on_face: false`), threaded and then turned,
+/// or threaded and then tilted off the world axes. Each loses the volume the unturned one loses,
+/// within 1e-4 of it, and no warning says the flank was moved approximately.
 #[cfg(feature = "solidcore")]
 #[test]
-fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
+fn offset_face_moves_a_turned_or_tilted_threads_flank_exactly() {
     use solidcraft_kernel::api::record::brep::Surface;
-    // (what, turned before the thread, turned after it, start_on_face, moved exactly)
+    // (what, turned before the thread, the axis it is turned about after it, start_on_face)
     let cases = [
-        ("unturned", false, false, None, true),
-        ("turned 30° and then threaded", true, false, None, false),
-        ("turned 30° and then threaded with the older start", true, false, Some(false), true),
-        ("threaded and then turned 30°", false, true, None, false),
+        ("unturned", false, None, None),
+        ("turned 30° and then threaded", true, None, None),
+        ("turned 30° and then threaded with the older start", true, None, Some(false)),
+        ("threaded and then turned 30°", false, Some([0.0, 0.0, 1.0]), None),
+        ("threaded and then tilted 30° about X", false, Some([1.0, 0.0, 0.0]), None),
+        ("threaded and then tilted 30° about a skew axis", false, Some([1.0, 2.0, 0.5]), None),
     ];
     let mut exact_lost = None;
-    for (what, before, after, start_on_face, exact) in cases {
+    for (what, before, after, start_on_face) in cases {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
-        let turn = |s: &mut Session| {
-            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": [0, 0, 1], "angle": "30 deg"}));
+        let turn = |s: &mut Session, axis: [f64; 3]| {
+            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": axis, "angle": "30 deg"}));
         };
         let mut p = json!({"face": [5, 0, 3], "designation": "M10", "modeled": true});
         if before {
-            turn(&mut s);
+            turn(&mut s, [0.0, 0.0, 1.0]);
             let a = 30f64.to_radians();
             p["face"] = json!([5.0 * a.det_cos(), 5.0 * a.det_sin(), 3.0]);
         }
@@ -7279,8 +7280,8 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
             p["start_on_face"] = json!(on);
         }
         run(&mut s, "solid.thread", p);
-        if after {
-            turn(&mut s);
+        if let Some(axis) = after {
+            turn(&mut s, axis);
         }
         // The rod's first flank, by its name.
         let flank = {
@@ -7294,7 +7295,7 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
         let lost = volume - exact_volume(&s, "Rod");
         let warned =
             s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("such as a thread's flank, was moved approximately"));
-        assert_eq!(warned, !exact, "{what}: warned {warned}");
+        assert!(!warned, "{what}: warned");
         let state = s.model.state();
         let kept = state
             .body("Rod")
@@ -7304,7 +7305,7 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
             .faces
             .iter()
             .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
-        assert_eq!(kept, exact, "{what}: the moved flank kept its exact definition: {kept}");
+        assert!(kept, "{what}: the moved flank lost its exact definition");
         let exact_lost = *exact_lost.get_or_insert(lost);
         assert!((lost - exact_lost).abs() <= 1e-4 * exact_lost, "{what}: lost {lost} mm³, exactly {exact_lost} mm³");
     }
@@ -7314,8 +7315,8 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
 /// and a second pattern, the same as the first, repeats the Offset Face on the copy's flank. Turned
-/// 30° about an axis beside the rod, the copy's groove starts off the world planes, its flank is
-/// moved as a spline, and the second pattern warns. Whatever the copy, the second pattern warns
+/// 30° about an axis beside the rod, the copy's groove starts off the world planes, and its flank
+/// is moved exactly all the same. Whatever the copy, the second pattern warns
 /// exactly when the copy's flank lost its sweep, and takes the copy the volume the first took.
 #[cfg(feature = "solidcore")]
 #[test]
@@ -7327,7 +7328,7 @@ fn a_pattern_of_an_offset_face_warns_when_it_moves_a_copied_flank_approximately(
             "turned 30° about an axis beside the rod",
             "solid.pattern.circular",
             json!({"axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "30 deg"}),
-            Some(true),
+            Some(false),
         ),
         ("moved 20 mm along x", "solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 20}), None),
     ];

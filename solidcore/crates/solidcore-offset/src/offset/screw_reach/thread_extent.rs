@@ -179,27 +179,8 @@ impl ThreadExtent {
         if radial_range(rx, ry).hi >= self.radius {
             return Ok(false);
         }
-        for &id in edges {
-            let Some(curve) = edge::curve(body, id)? else {
-                return Ok(false);
-            };
-            let mut cells = vec![(edge::interval(body, id)?, 0)];
-            while let Some((cell, depth)) = cells.pop() {
-                k.check_cancelled("thread_extent::clears_planar_face")?;
-                let Some(bounds) = curve.certified_bounding_box(k, &cell)? else {
-                    return Ok(false);
-                };
-                let [x, y] = self.transverse(self.coordinates(&bounds, zone));
-                if radial_range(x, y).lo > self.radius {
-                    continue;
-                }
-                let mid = cell.mid();
-                if depth >= 8 || !(cell.min() < mid && mid < cell.max()) {
-                    return Ok(false);
-                }
-                cells.push((Extent1d::from_min_max(cell.min(), mid), depth + 1));
-                cells.push((Extent1d::from_min_max(mid, cell.max()), depth + 1));
-            }
+        if !self.surrounded_by(k, body, edges, zone)? {
+            return Ok(false);
         }
         if scratch.is_none() {
             *scratch = Some(body.clone_for_trial()?);
@@ -217,6 +198,60 @@ impl ThreadExtent {
             PointClassifyOptions::default(),
         )?;
         Ok(classification.point_class() == PointClassType::Unknown)
+    }
+
+    /// Whether every point of `edges` is farther from the axis than the thread, with `zone`
+    /// about each edge.
+    fn surrounded_by(
+        &self,
+        k: &Kernel,
+        body: &Brep,
+        edges: &[crate::topology::EdgeId],
+        zone: f64,
+    ) -> Result<bool> {
+        for &id in edges {
+            let Some(curve) = edge::curve(body, id)? else {
+                return Ok(false);
+            };
+            let mut cells = vec![(edge::interval(body, id)?, 0)];
+            while let Some((cell, depth)) = cells.pop() {
+                k.check_cancelled("thread_extent::surrounded_by")?;
+                let Some(bounds) = curve.certified_bounding_box(k, &cell)? else {
+                    return Ok(false);
+                };
+                let [x, y] = self.transverse(self.coordinates(&bounds, zone));
+                if radial_range(x, y).lo > self.radius {
+                    continue;
+                }
+                let mid = cell.mid();
+                if depth >= 8 || !(cell.min() < mid && mid < cell.max()) {
+                    return Ok(false);
+                }
+                cells.push((Extent1d::from_min_max(cell.min(), mid), depth + 1));
+                cells.push((Extent1d::from_min_max(mid, cell.max()), depth + 1));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the end plane `face` meets the thread's chamfer `cone` and nothing else within
+    /// the extent: all its other edges run outside it, so the mouth moves over plain material.
+    pub(super) fn surrounded_by_rest_of(
+        &self,
+        k: &Kernel,
+        body: &Brep,
+        face: FaceId,
+        cone: FaceId,
+    ) -> Result<bool> {
+        let mouth = topology_traverser::face_edges(body, cone)?;
+        let mut edges = topology_traverser::face_edges(body, face)?;
+        edges.retain(|edge| !mouth.contains(edge));
+        let mut tolerance = body.tolerance().max(face_query::tolerance(body, face)?);
+        for &id in &edges {
+            tolerance = tolerance.max(edge::tolerance(body, id)?);
+        }
+        let zone = crate::geom::tol::zone_tol3d(k, 2.0 * tolerance);
+        self.surrounded_by(k, body, &edges, zone)
     }
 
     fn clears_surface(&self, k: &Kernel, surface: &Surface, zone: f64) -> Result<bool> {

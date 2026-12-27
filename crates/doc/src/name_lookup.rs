@@ -2375,8 +2375,7 @@ impl FaceHit {
     /// [`point`](Self::point) when the exact query finds none, or the body is gone.
     pub fn pick_point(&self, st: &ModelState, p: Vec3) -> Vec3 {
         let Some(b) = st.bodies.get(self.body) else { return self.point };
-        let reach = 4.0 * (b.body.size() * 1e-3).max(1e-3);
-        match b.body.face_point_clear_of_edges(self.face, p, reach) {
+        match b.body.face_point_clear_of_edges(self.face, p, pick_clearance(b)) {
             Ok(Some(point)) => point,
             _ => self.point,
         }
@@ -2392,6 +2391,11 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         exact_pick_on(st.bodies.get(self.body)?, self.face, p)
     }
+}
+
+/// How far from a face's edges [`FaceHit::pick_point`] looks for its point.
+fn pick_clearance(b: &ModelBody) -> f64 {
+    4.0 * (b.body.size() * 1e-3).max(1e-3)
 }
 
 /// [`FaceHit::exact_pick`] for face `face` of body `b`.
@@ -4010,6 +4014,40 @@ pub(crate) fn whole_split_face_points(
         .collect()
 }
 
+/// The body and pieces of the split face `name` is the own name of.
+fn whole_split_face(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)> {
+    if split_face_own_name(name) != name {
+        return None;
+    }
+    split_face_pieces(st, name)
+}
+
+/// Has the kernel find, beside each other, the points a face list's saved picks (`picks`: each
+/// pick and its stored name, on `body` when the feature names one) are about to be moved to
+/// ([`FaceHit::pick_point`], and with `whole` [`whole_split_face_points`]). The bodies keep them,
+/// so moving the picks one after another then only reads them; it changes no answer.
+pub(crate) fn warm_pick_points(st: &ModelState, body: Option<&str>, picks: &[(Vec3, &str)], whole: bool) {
+    let mut asks: std::collections::BTreeMap<usize, Vec<(usize, Vec3)>> = std::collections::BTreeMap::new();
+    let mut wholes = std::collections::BTreeSet::new();
+    for &(p, name) in picks {
+        // The pieces of a whole face are looked up once, for its first pick.
+        if name.is_empty() || wholes.contains(name) {
+            continue;
+        }
+        if whole && let Some((bi, pieces)) = whole_split_face(st, name) {
+            wholes.insert(name);
+            asks.entry(bi).or_default().extend(pieces.into_iter().map(|face| (face, p)));
+        } else if let Some(hit) = locate_face_on_body(st, body, name, p) {
+            asks.entry(hit.body).or_default().push((hit.face, p));
+        }
+    }
+    for (bi, asks) in asks {
+        if let Some(b) = st.bodies.get(bi) {
+            b.body.warm_face_points_clear_of_edges(&asks, pick_clearance(b));
+        }
+    }
+}
+
 /// The piece of a split face nearest `p`, `(body index, face index)`, for a point that lies on none
 /// of them: an extrude's To face stands for its surface, which every piece lies on, and a pattern's
 /// copy keeps the pick where the seed's cut has since taken the face away (#23612).
@@ -5438,6 +5476,47 @@ mod tests {
         assert_eq!(hit.face, along[0]);
         assert!(moved_sheet_note(&st, &name, far, &hit).unwrap().contains("check that this is still on the right sheet"));
         assert_eq!(at, hit.body);
+    }
+
+    /// The points a face list's picks move to are the same, to the bit, whether they were found
+    /// ahead beside each other ([`warm_pick_points`]) or one after another.
+    #[test]
+    fn picks_found_ahead_move_to_the_points_found_in_turn() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        let mut doc = Document::default();
+        let size = |v: f64| v.to_string().into();
+        let block = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: size(60.),
+            width: size(40.),
+            height: size(10.),
+            centred: false,
+            turn: None,
+            operation: Operation::NewBody,
+        };
+        doc.add_feature(block, None).unwrap();
+        for x in [15., 45.] {
+            let base = point_expr(Vec3::new(x, 20., 10.));
+            let (radius, height) = (size(5.), size(8.));
+            let boss = FeatureKind::Cylinder { base, axis: dir_expr(Vec3::Z), radius, height, operation: Operation::Join, references: Vec::new() };
+            doc.add_feature(boss, None).unwrap();
+        }
+        let moved = |ahead: bool| -> Vec<[u64; 3]> {
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let st = model.state();
+            let (body, names) = (st.bodies[0].name.clone(), naming::face_names(&st.bodies[0]));
+            assert!(names.len() >= 10 && names.iter().all(|n| !n.is_empty()), "{names:?}");
+            // A corner of the block: no pick is clear of its face's edges, so each is searched for.
+            let p = Vec3::new(0., 0., 10.);
+            let picks: Vec<(Vec3, &str)> = names.iter().map(|n| (p, n.as_str())).collect();
+            if ahead {
+                warm_pick_points(&st, Some(&body), &picks, true);
+            }
+            let point = |n: &String| locate_face_on_body(&st, Some(&body), n, p).unwrap().pick_point(&st, p);
+            names.iter().map(point).map(|q| [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).collect()
+        };
+        assert_eq!(moved(true), moved(false));
     }
 
     #[test]

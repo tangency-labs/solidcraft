@@ -2632,6 +2632,21 @@ fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
 fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+    refuse_unsound_facing(k, b, input, false)
+}
+
+/// [`refuse_unsound`], where the caller may have shown that `b` faces out (`faces_out`): its volume
+/// is then not measured, if it is a manifold solid.
+///
+/// # Errors
+///
+/// Those of [`refuse_unsound`].
+pub(crate) fn refuse_unsound_facing(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+    faces_out: bool,
+) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
@@ -2659,7 +2674,7 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
         validation::lost_manifold(found.manifold, || Ok(input.standing(k)?.manifold))?
     {
         lost
-    } else if found.manifold {
+    } else if found.manifold && !faces_out {
         match validation::volume_sign(k, &mut copy)? {
             VolumeSign::Positive(_) => return Ok(()),
             VolumeSign::Negative(_) => Unsoundness::VolumeNotPositive,
@@ -2684,6 +2699,20 @@ type MeasuredResult = (Brep, validation::Standing, Vec<(FailureClass, usize)>);
 /// Those of the copy and the measurements.
 fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<MeasuredResult> {
     let mut copy = b.clone_standing_for_self()?;
+    // The check reads its edge/face gap samples from the memo: taken beside each other first. One
+    // that fails is left to the check.
+    if !solidcore_kernel::works_alone(k) {
+        let level = validation::CheckLevel::Level2.code();
+        let samples = crate::topology::edgeuse::p1::blend_gap_samples(k, &copy, level, false);
+        if let Some(samples) = crate::error::ignored(samples)? {
+            let taken = solidcore_kernel::work_out_beside(k, samples.len(), |k, i| {
+                samples.get(i).map_or(Ok(()), |sample| sample.take(k))
+            });
+            for sample in taken.into_iter().flatten() {
+                crate::error::ignored(sample.take(k))?;
+            }
+        }
+    }
     let found = validation::standing(k, &mut copy)?;
     // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
     // input is measured only where the body fails something
@@ -2839,7 +2868,7 @@ impl Meridian {
     }
 
     /// Where two meridians cross, `None` where they are parallel.
-    fn meet(self, other: Self) -> Option<(f64, f64)> {
+    pub(crate) fn meet(self, other: Self) -> Option<(f64, f64)> {
         let det = self.n.0 * other.n.1 - self.n.1 * other.n.0;
         if det.abs() <= EFF_ZERO {
             return None;

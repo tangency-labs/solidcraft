@@ -31840,18 +31840,21 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
             b.edgeuse_mut(eu)?.max_edge_face_gap = solidcore::heal::gap::EdgeFaceGap::new();
         }
         let samples = eu1::blend_gap_samples(k, b, 2, false)?;
-        // every edge use on a round: its two rails and the edges across it
+        // every edge use on a round (its two rails and the edges across it) and on a spline wall
         let mut uses = Vec::new();
         for &f in b.face_list() {
-            let on_round = b
-                .face(f)?
-                .surface
-                .as_ref()
-                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)));
+            let on_sampled = b.face(f)?.surface.as_ref().is_some_and(|s| {
+                matches!(
+                    s.kind(),
+                    SurfaceKind::ProceduralBlend(_)
+                        | SurfaceKind::BSpline(_)
+                        | SurfaceKind::OffsetSurface(_)
+                )
+            });
             let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
                 continue;
             };
-            if on_round {
+            if on_sampled {
                 for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
                     if eu1::has_edge_face_gap(b, eu)? && eu1::face(b, eu)? == Some(f) {
                         uses.push(eu);

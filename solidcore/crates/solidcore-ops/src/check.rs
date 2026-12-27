@@ -582,7 +582,7 @@ const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {
 }
 
 /// Takes the edge/face gap samples a check of `b` would take of the edges on its procedural
-/// blend faces ([`blend_gap_samples`]) side by side, on the session's kernels, into the memos `k`
+/// blend, spline and offset faces ([`blend_gap_samples`]) side by side, on the session's kernels, into the memos `k`
 /// reads; the check then reads each one from there instead of taking them one after another.
 ///
 /// Each sample drops every point of a round's rail onto the round's exact definition, a station

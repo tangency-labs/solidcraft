@@ -126,8 +126,14 @@ pub(super) fn brep(
     }
 
     // Check that the infinite region is actually the correct one.
-    let query = BrepQuery::of_brep(b);
-    let found = crate::error::ignored(p9::find_infinite_region(k, b, &query, None, None))?;
+    // (not upstream: a flat end the whole body lies behind shows it without a ray)
+    let shown = crate::error::ignored(p9::infinite_region_by_flat_end(k, b))?.flatten();
+    let found = if shown.is_some() {
+        Some(shown)
+    } else {
+        let query = BrepQuery::of_brep(b);
+        crate::error::ignored(p9::find_infinite_region(k, b, &query, None, None))?
+    };
     rtn &= found.is_some();
     let found = found.flatten();
     let ok = !cx.rep.need(0) || found == b.infinite_region();

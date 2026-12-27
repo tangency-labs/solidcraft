@@ -818,6 +818,12 @@ pub fn continue_screw_support(
     )
 }
 
+/// The share of an offset's approximation tolerance a continued support's net takes when explicit
+/// sections are cut from it. That tolerance is half the body's and a section must fit a quarter
+/// of the body's, the net's error included: at the whole tolerance the net's axial lift alone may
+/// use that quarter up. At a quarter of it the net uses at most an eighth of the body's tolerance.
+pub const SECTION_NET_SHARE: f64 = 0.25;
+
 /// Continue a normal screw support using the chart of the original surface.
 ///
 /// # Errors
@@ -2675,6 +2681,274 @@ mod tests {
                 tolerance,
                 true,
             )
+            .unwrap()
+            .is_none());
+    }
+
+    /// Whatever the width of a thread's spans, its continued flank meets a land in one explicit
+    /// section within the mate's quarter of the body's tolerance, so no land edge is marched. The
+    /// helix is the one the coarser net gives, within the two enclosed deviations.
+    #[test]
+    fn a_continued_flank_meets_its_land_explicitly_at_every_span_width() {
+        use crate::surface::cone::Cone;
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+
+        let k = Kernel::default();
+        let body_tolerance = 1e-5;
+        let approximation = 0.5 * body_tolerance;
+        let allowance = 0.25 * body_tolerance;
+        let points = [Vec3::new(4.0, 0.0, -0.5), Vec3::new(6.0, 0.0, 0.5)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let pitch = 1.5;
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, pitch, None).unwrap();
+        let source = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -1.0),
+            -Vec3::X,
+            -Vec3::Y,
+            5.0,
+            0.0,
+            360.0,
+            2.0,
+            false,
+            false,
+            false,
+        ));
+        let extension = source
+            .extended_sides_keeping_parameters(&k, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        let cylinder_domain = extension.natural_uv_domain_with_nurb(&k).unwrap();
+
+        // two radians in equal spans, away from the cylinder's seam
+        let counts = [6_u32, 8, 9, 10, 14, 19];
+        let mut explicit = 0;
+        for count in counts {
+            let width = 2.0 / f64::from(count);
+            let stations: Vec<f64> = (0..=count).map(|i| f64::from(i) * width - 1.0).collect();
+            let halves = vec![0.5 * width; count as usize];
+            let definition =
+                ProceduralSweep::create(&profile, motion.clone(), &stations, &halves).unwrap();
+            let offset = offset_screw_support(&k, &definition, -0.05, approximation).unwrap();
+            // each section's helix as its height at angle zero, with its deviation
+            let helix = |tolerance: f64| {
+                let wall =
+                    continue_screw_support(&k, offset.kept_sweep().unwrap(), 0.2, 0.02, tolerance)
+                        .unwrap();
+                let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+                let section = wall
+                    .offset_screw_cylinder_section(
+                        &k,
+                        &domain,
+                        &source,
+                        &extension,
+                        &cylinder_domain,
+                        allowance,
+                        true,
+                    )
+                    .unwrap()?;
+                let ([curve], [deviation]) =
+                    (section.curves_3d.as_slice(), section.deviations.as_slice())
+                else {
+                    panic!("expected one section inside the cylinder's seam and ends");
+                };
+                assert!(*deviation <= allowance);
+                let interval = curve.natural_interval();
+                let heights = [0.0, 0.3, 0.5, 0.8, 1.0].map(|fraction| {
+                    let p = curve
+                        .evaluate_point(&k, interval.evaluate(fraction))
+                        .unwrap();
+                    p.z - pitch / TAU * det::atan2(p.y, p.x)
+                });
+                Some((heights, *deviation))
+            };
+            let Some((fine, fine_deviation)) = helix(approximation * SECTION_NET_SHARE) else {
+                continue;
+            };
+            explicit += 1;
+            let coarse = helix(approximation);
+            let (reference, slack) = coarse.map_or((fine[0], fine_deviation), |(h, d)| (h[0], d));
+            for height in fine {
+                // a point moved by d changes its height at angle zero by less than 1.1 d here
+                assert!((height - reference).abs() <= 1.1 * (fine_deviation + slack) + 1e-12);
+            }
+        }
+        assert_eq!(explicit, counts.len(), "every land edge is explicit");
+    }
+
+    /// A flank meets a cone or plane at its end in one explicit curve. Its stored spans lie on
+    /// both surfaces, and each trim lifts onto it at its own parameter, within the enclosed
+    /// deviation, on the flank's net and on its definition; a curve moved two tolerances off its
+    /// trim fails the bound. Where the net's own error uses the whole allowance up there is none.
+    #[test]
+    fn a_screw_meets_its_end_within_the_bound_of_both_trims() {
+        use crate::geom::vector2d::Vec2;
+        use crate::math::Point2;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::exact_pieces::certified_lift;
+
+        let k = Kernel::default();
+        let tolerance = 2.5e-6;
+        let points = [Vec3::new(4.0, 0.0, -0.5), Vec3::new(6.0, 0.0, 0.5)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        // 32 equal spans over 8 radians, so the curve crosses many of the net's knot lines
+        let stations: Vec<f64> = (0..=32).map(|i| f64::from(i) * 0.25 - 4.0).collect();
+        let definition =
+            ProceduralSweep::create(&profile, motion, &stations, &[0.125; 32]).unwrap();
+        let wall = offset_screw_support(&k, &definition, -0.2, tolerance).unwrap();
+        let wall_domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+        let SurfaceKind::BSpline(net) = wall.kind() else {
+            panic!("the wall is a net");
+        };
+        let chart = Surface::from(net.copy());
+        let sweep = wall.kept_sweep().unwrap();
+        let (origin, rate, swapped) = sweep.definition_map();
+        let within = [tolerance, 2.0 * tolerance];
+
+        // the cone r = 5 - z over |z| <= 2, its seam opposite the screw's start, and z = 0
+        let cone = Surface::from(Cone::new_bounded(
+            Vec3::new(0.0, 0.0, -2.0),
+            -Vec3::X,
+            -Vec3::Y,
+            7.0,
+            3.0,
+            0.0,
+            360.0,
+            4.0,
+            false,
+            false,
+            false,
+        ));
+        let plane = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-9.0, -9.0, 9.0, 9.0),
+        ));
+        let radius_of = |p: Vec3| det::hypot(p.x, p.y);
+        let off_cone = |p: Vec3| (radius_of(p) + p.z - 5.0).abs();
+        let off_plane = |p: Vec3| p.z.abs();
+        let ends: [(&Surface, &dyn Fn(Vec3) -> f64); 2] =
+            [(&cone, &off_cone), (&plane, &off_plane)];
+        for (end, off) in ends {
+            let end_domain = end.natural_uv_domain_with_nurb(&k).unwrap();
+            for wall_first in [true, false] {
+                let section = wall
+                    .offset_screw_end_section(
+                        &k,
+                        &wall_domain,
+                        end,
+                        end,
+                        &end_domain,
+                        within,
+                        wall_first,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let (on_wall, on_end) = if wall_first {
+                    (&section.surface1_uv_curves, &section.surface2_uv_curves)
+                } else {
+                    (&section.surface2_uv_curves, &section.surface1_uv_curves)
+                };
+                let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
+                assert_eq!(section.deviations.len(), section.curves_3d.len());
+                for (((curve, wall_trim), end_trim), &deviation) in section
+                    .curves_3d
+                    .iter()
+                    .zip(on_wall)
+                    .zip(on_end)
+                    .zip(&section.deviations)
+                {
+                    assert!(sweep.bound() < deviation && deviation <= within[1]);
+                    let trims = [
+                        (&chart, wall_trim.as_ref().unwrap()),
+                        (end, end_trim.as_ref().unwrap()),
+                    ];
+                    let interval = curve.natural_interval();
+                    for (_, trim) in trims {
+                        assert_eq!(trim.natural_interval(), interval);
+                    }
+                    for i in 0..=1000 {
+                        let t = interval.evaluate(f64::from(i) / 1000.0);
+                        let p = curve.evaluate_point(&k, t).unwrap();
+                        assert!(off(p) <= 2.0 * deviation + 1e-12, "{p:?}");
+                        for (surface, trim) in trims {
+                            let uv = trim.evaluate_point(&k, t).unwrap();
+                            let q = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                            assert!(p.distance(q) <= deviation + 1e-12, "{p:?} is not {q:?}");
+                        }
+                        // the flank itself, not its net, at the same parameter
+                        let uv = trims[0].1.evaluate_point(&k, t).unwrap();
+                        let (p0, q0) = if swapped { (uv.y, uv.x) } else { (uv.x, uv.y) };
+                        let at = Point2::new(origin[0] + rate[0] * p0, origin[1] + rate[1] * q0);
+                        let q = sweep.evaluate_definition_point(at).unwrap();
+                        assert!(p.distance(q) <= deviation + 1e-12, "{p:?} is not {q:?}");
+                        least = least.min(radius_of(p));
+                        most = most.max(radius_of(p));
+                    }
+                    // its trims are no trims of the same curve two tolerances off
+                    let mut moved = curve.clone();
+                    let shift = Vec3::Z * (2.0 * tolerance);
+                    moved
+                        .transform(&k, &Axis2Placement::new(shift, Vec3::X, Vec3::Y), None)
+                        .unwrap();
+                    for (surface, trim) in trims {
+                        assert!(
+                            certified_lift(&k, surface, trim, &moved, interval, tolerance).is_err()
+                        );
+                    }
+                }
+                // it runs the whole way between the profile's ends
+                assert!(least < 4.3 && most > 5.7, "{least} to {most}");
+            }
+            let used_up = [tolerance, sweep.bound()];
+            assert!(wall
+                .offset_screw_end_section(&k, &wall_domain, end, end, &end_domain, used_up, true)
+                .unwrap()
+                .is_none());
+        }
+
+        // a cone beside the axis is left to the general intersection
+        let beside = Surface::from(Cone::new_bounded(
+            Vec3::new(0.01, 0.0, -2.0),
+            -Vec3::X,
+            -Vec3::Y,
+            7.0,
+            3.0,
+            0.0,
+            360.0,
+            4.0,
+            false,
+            false,
+            false,
+        ));
+        let domain = beside.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!(wall
+            .offset_screw_end_section(&k, &wall_domain, &beside, &beside, &domain, within, true)
             .unwrap()
             .is_none());
     }

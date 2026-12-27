@@ -1311,7 +1311,7 @@ fn max_gap_sample_at(
 }
 
 /// Not upstream: a largest-gap sample [`calc_max_edge_face_gap`] takes of an edge on a
-/// procedural blend's face, detached from its B-rep so another kernel can take it
+/// procedural blend's or a spline's face, detached from its B-rep so another kernel can take it
 /// ([`blend_gap_samples`]). It holds evaluation copies of the edge's curve and the face's
 /// surface ([`Curve::clone_for_evaluation`], [`Surface::clone_for_evaluation`] keeping the
 /// surface's definition): the exact geometry, owners and tolerances the sample and its memo key
@@ -1361,17 +1361,26 @@ impl BlendGapSample {
     }
 }
 
+/// About how many samples [`blend_gap_samples`] hands out for one check (it stops at the first
+/// face past it): well under what the memo they are kept in holds, so none is evicted before the
+/// check reads it.
+const MOST_GAP_SAMPLES: usize = 2048;
+
 /// Not upstream: the largest-gap samples [`calc_max_edge_face_gap`] would take, in a check of
 /// `b` at `level` (`stitched`: a stitch's body's scope), of the edges on its procedural blend
-/// faces: one per memo key, in the order of `b`'s faces and their edge uses. Each sample drops
-/// every point of an edge onto the blend's exact definition, so a round's long rails cost a check
-/// most of its time; the samples are independent of one another and of the B-rep, so a caller may
+/// faces and on its spline and offset faces (a modelled thread's flanks): one per memo key, in the
+/// order of `b`'s faces and their edge uses. Each sample drops every point of an edge onto the
+/// face, two per knot span of the edge, so a round's long rails or a flank's long helices cost a
+/// check most of its time (within one edge each drop starts from the one before, so an edge is one
+/// sample); the samples are independent of one another and of the B-rep, so a caller may
 /// take them side by side on other kernels sharing `k`'s memos ([`BlendGapSample::take`]) before
 /// the check, which then reads each one from the memo. Left out, as the check leaves them: a
 /// sample `k`'s memo holds, an edge use whose gap the B-rep already stores
 /// ([`is_max_edge_face_gap_init`]), and a face the check's memo would find clean
-/// ([`crate::geom::check_memo`]). Edges on other faces are left to the check: their samples are
-/// cheap.
+/// ([`crate::geom::check_memo`]). So is an edge on a swept wall whose certified net bound is within
+/// the edge's tolerance, which the check bounds on the net first, and every sample past
+/// [`MOST_GAP_SAMPLES`]. Edges on planes and other analytic faces are left to the check: their
+/// samples are cheap.
 ///
 /// # Errors
 ///
@@ -1383,7 +1392,8 @@ pub fn blend_gap_samples(
     level: u8,
     stitched: bool,
 ) -> Result<Vec<BlendGapSample>> {
-    let blends: Vec<FaceId> = b
+    use crate::surface::surface::SurfaceKind;
+    let sampled: Vec<FaceId> = b
         .face_list()
         .iter()
         .copied()
@@ -1394,21 +1404,32 @@ pub fn blend_gap_samples(
                 .is_some_and(|s| {
                     matches!(
                         s.kind(),
-                        crate::surface::surface::SurfaceKind::ProceduralBlend(_)
+                        SurfaceKind::ProceduralBlend(_)
+                            | SurfaceKind::BSpline(_)
+                            | SurfaceKind::OffsetSurface(_)
                     )
                 })
         })
         .collect();
-    if blends.is_empty() {
+    if sampled.is_empty() {
         return Ok(Vec::new());
     }
-    let clean = crate::geom::check_memo::clean_faces_before_check(k, b, &blends, level, stitched);
+    let clean = crate::geom::check_memo::clean_faces_before_check(k, b, &sampled, level, stitched);
     // the samples to take, by face, before anything is copied
     let mut wanted: Vec<(FaceId, Vec<EdgeId>)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for &f in blends.iter().filter(|f| !clean.contains(f)) {
+    for &f in sampled.iter().filter(|f| !clean.contains(f)) {
+        if seen.len() >= MOST_GAP_SAMPLES {
+            break;
+        }
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
+        };
+        // a swept wall's edges the check bounds on the certified net, without this sample
+        let net_bound = if matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+            None
+        } else {
+            crate::heal::gap::certified_net_bound(k, surface)
         };
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             continue;
@@ -1430,7 +1451,9 @@ pub fn blend_gap_samples(
             let Some(curve) = record.curve.as_ref() else {
                 continue;
             };
-            if interval.min() == interval.max() {
+            if interval.min() == interval.max()
+                || net_bound.is_some_and(|bound| bound <= record.tolerance)
+            {
                 continue;
             }
             let Some(key) =
@@ -1456,7 +1479,7 @@ pub fn blend_gap_samples(
     if wanted.iter().map(|(_, edges)| edges.len()).sum::<usize>() < 2 {
         return Ok(Vec::new());
     }
-    // one copy of each round's surface, shared by its samples
+    // one copy of each face's surface, shared by its samples
     let mut out = Vec::new();
     for (f, edges) in wanted {
         let Some(surface) = b.face(f)?.surface.as_ref() else {
