@@ -1906,6 +1906,67 @@ fn path_sketch(s: &mut Session, points: Value) {
     run(s, "sketch.finish", json!({}));
 }
 
+/// A contour flange is one part in whatever order its curves are picked. The metal lies on a side of
+/// the chain, and the chain used to run from the first curve picked that has a free end: of the six
+/// orders of these three lines, three put the metal on the other side (the walls 0..21 across, not
+/// -1..20), and an L's volume changed with the pick. It runs from the end on the curve drawn first
+/// now, so every order is the first one's part: the profile (0, 10) (0, 0) (20, 0) (20, -15) with
+/// its 1 mm on the right of the travel, outside x = 0 and above y = 0.
+#[test]
+fn a_contour_flange_is_the_same_part_in_whatever_order_its_curves_are_picked() {
+    let made = |order: [&str; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [20, 0], [20, -15]], "ids": ["a", "b", "c"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": order, "distance": 30}));
+        let at = bbox(&mut s);
+        let at = [&at["min"][0], &at["min"][1], &at["max"][0], &at["max"][1]].map(|x| x.as_f64().unwrap());
+        (at, volume(&mut s))
+    };
+    let (_, drawn) = made(["a", "b", "c"]);
+    for order in [["a", "b", "c"], ["a", "c", "b"], ["b", "a", "c"], ["b", "c", "a"], ["c", "a", "b"], ["c", "b", "a"]] {
+        let (at, v) = made(order);
+        assert!(at.iter().zip([-1.0, -15.0, 20.0, 10.0]).all(|(x, want)| (x - want).abs() < 1e-6), "{order:?}: {at:?}");
+        assert!(rel(v, drawn) < 1e-9, "{order:?}: {v} vs {drawn}");
+    }
+}
+
+/// Curves whose ends lie a few millionths of a millimetre apart, as a DXF's rounded coordinates can
+/// leave them, are one chain, whichever end the first is drawn from. The first curve here is drawn
+/// from the joint: 0.69.1 refused the two picked in this order, and built them picked in the other.
+#[test]
+fn a_contour_flange_of_curves_a_hair_apart_builds_in_either_order() {
+    let made = |gap: f64, order: [&str; 2]| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.5, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [gap, 0]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": order, "distance": 30}));
+        volume(&mut s)
+    };
+    let joined = made(0.0, ["a", "b"]);
+    for (gap, order) in [(5e-6, ["a", "b"]), (5e-6, ["b", "a"]), (9e-6, ["a", "b"]), (9e-6, ["b", "a"])] {
+        let v = made(gap, order);
+        assert!(rel(v, joined) < 1e-6, "{gap}, {order:?}: {v} vs {joined}");
+    }
+}
+
+/// A contour flange 0.69.1 saved with its curves picked from the other end, so with its metal on
+/// the other side of the line, opens as the chain now runs and says it came out differently.
+#[test]
+fn a_contour_flange_saved_with_its_curves_picked_backwards_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pick-order.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-contour-pick-order-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+}
+
 /// A path flange makes the flanges its path's lines draw, each line one flange as long as the
 /// line and each corner one bend: the same part as the edge flange with further bends, in one
 /// feature and one body.
@@ -12520,6 +12581,39 @@ fn a_mirror_or_a_join_into_a_sheet_refuses_its_flat_pattern_naming_the_feature()
     run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 2.5, "operation": "join"}));
     assert!(flat_exports(&mut s).into_iter().all(|r| r.is_ok()));
     assert!((flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(0.0) - 75.0).abs() < 1e-9);
+}
+
+/// A pad on one sheet must neither prevent a flange on another nor disappear from the
+/// export checks when that flange builds. A flange on the padded sheet would still lose it.
+#[test]
+fn a_flange_on_another_sheet_keeps_the_padded_sheets_export_warning() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Other", [160.0, 0.0], [260.0, 60.0]);
+    run(&mut s, "sheet.flange", json!({"sketch": "Other"}));
+    rectangle_tool(&mut s, "Block", [10.0, 10.0], [20.0, 20.0]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "targets": ["Body1"]}));
+    run(&mut s, "sheet.flange", json!({"body": "Body2", "edges": [[260, 30, 2.5]], "height": 20}));
+
+    let check = |s: &mut Session| {
+        assert!(contains(s, [15.0, 15.0, 6.0]), "the pad stays on the first sheet");
+        for command in ["sheet.flat_pattern", "sheet.export_dxf", "sheet.export_bend_table"] {
+            let error = s.execute(command, &json!({"body": "Body1"})).unwrap_err().to_string();
+            assert!(error.contains("can't include Extrude1"), "{error}");
+            run(s, command, json!({"body": "Body2"}));
+        }
+        let error = s.execute("sheet.export_dxf", &json!({"per_body": true})).unwrap_err().to_string();
+        assert!(error.contains("can't include Extrude1"), "{error}");
+    };
+    check(&mut s);
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut reopened = Session::opened((*s.doc).clone(), Some(&saved));
+    check(&mut reopened);
+    let features = reopened.doc.features.len();
+    let error = reopened.execute("sheet.flange", &json!({"body": "Body1", "edges": [[100, 30, 2.5]], "height": 20})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Extrude1 changed"), "{error}");
+    assert_eq!(reopened.doc.features.len(), features);
+    check(&mut reopened);
 }
 
 /// A fillet on a sheet's corner, a round through the thickness, is an arc of its outline, as

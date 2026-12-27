@@ -6338,8 +6338,8 @@ fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
     use crate::viewport::NavMode;
     let (mut h, front) = plate_sheet();
     let (cam, doc, undo) = (h.app.cam, h.app.session.doc.to_json(), h.app.session.undo.len());
-    h.app.preferences.nav = "solidworks".into();
-    h.app.preferences.nav_button_map.clear();
+    h.app.preferences.navigation.nav = "solidworks".into();
+    h.app.preferences.navigation.nav_button_map.clear();
     assert_eq!(nav_mode(&h.app, NavButton::Middle, egui::Modifiers::NONE), Some(NavMode::Orbit));
     for (button, binding, shift, expect) in [
         ("middle", None, false, "pan"),
@@ -6351,9 +6351,9 @@ fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
         ("left", Some("zoom"), false, "zoom"),
         ("middle", Some("zoom"), false, "zoom"),
     ] {
-        h.app.preferences.nav_button_map.clear();
+        h.app.preferences.navigation.nav_button_map.clear();
         if let Some(binding) = binding {
-            h.app.preferences.nav_button_map.insert(button.to_owned(), binding.to_owned());
+            h.app.preferences.navigation.nav_button_map.insert(button.to_owned(), binding.to_owned());
         }
         h.call("ui.view", json!({"view": "fit"}));
         h.frames(4);
@@ -6380,7 +6380,7 @@ fn drawing_middle_drag_uses_the_preset_and_custom_mouse_bindings() {
 #[test]
 fn fit_sheet_stops_the_last_wheel_gesture_and_accepts_the_next_one() {
     let (mut h, _) = plate_sheet();
-    h.app.preferences.smooth_wheel_zoom = true;
+    h.app.preferences.navigation.smooth_wheel_zoom = true;
     let paper = || crate::scenario::rect_of("sheet:paper").unwrap();
     let fitted = paper();
     // Zoom away from the centre so residual scroll would shift the origin as well as the scale.
@@ -6409,7 +6409,7 @@ fn fit_sheet_stops_the_last_wheel_gesture_and_accepts_the_next_one() {
     h.app.run("view.home", json!({})).unwrap();
     h.frames(60);
     assert_eq!(paper(), fitted);
-    assert!(h.app.preferences.smooth_wheel_zoom);
+    assert!(h.app.preferences.navigation.smooth_wheel_zoom);
     assert!(!h.app.viewport.wheel_zoom_raw_until_idle);
 }
 
@@ -6648,7 +6648,7 @@ fn navigation_allows_drawing_drags_with_orbit_latched_in_design() {
         assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Orbit), "Orbit stayed latched after entering Drawing");
         assert_eq!(h.app.session.selection, selected, "the drawing's selection, including its group, was restored");
         if let Some(binding) = binding {
-            h.app.preferences.nav_button_map.insert("left".into(), binding.into());
+            h.app.preferences.navigation.nav_button_map.insert("left".into(), binding.into());
         }
         let from = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(point);
         let (doc, undo, cam, sheet_cam) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.cam, h.app.drawing_workspace.page.cam);
