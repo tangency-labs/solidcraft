@@ -1339,7 +1339,7 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
@@ -1419,7 +1419,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -4200,6 +4200,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -10562,6 +10563,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }
