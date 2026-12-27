@@ -414,6 +414,7 @@ pub(crate) mod ui_surfaces;
 pub use solidcraft_ui_kit::prefs_window;
 #[cfg(test)]
 mod preselect_tests;
+pub(crate) mod press_pull;
 pub mod preview;
 #[cfg(test)]
 mod preview_placement_tests;
@@ -4488,7 +4489,7 @@ impl SolveApp {
         }
         // Press Pull: edges get a fillet, a fillet's round face or a chamfer's flat one reopens
         // its feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
-        // faces an offset, planar faces and profiles an extrude.
+        // faces an offset, flat faces an offset or an extrude (#20226), profiles an extrude.
         if id == "solid.press_pull" {
             if let Some(pending) = &mut self.pending_feature_edit {
                 pending.then_start(id);
@@ -4512,22 +4513,7 @@ impl SolveApp {
             if curved {
                 return self.start("solid.offset_face");
             }
-            let empty = sel.is_empty();
-            self.start("solid.extrude");
-            let mut press_pull_panel = false;
-            if let Some(d) = &mut self.dialog {
-                // Opened by Press Pull, so the dialog says so, whatever was picked (#11705).
-                d.press_pull = true;
-                if empty && let Some(input) = d.inputs.first_mut() {
-                    input.accept |= selection::FACES | selection::EDGES;
-                }
-                press_pull_panel = true;
-            }
-            // The panel is the Extrude one, but Press Pull is the command that runs: the ribbon
-            // shows Press Pull as the running command, and Repeat repeats it (#14359).
-            if press_pull_panel && let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
-                self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
-            }
+            press_pull::open(self);
             return;
         }
         let interactive = self.interactive(id);
@@ -7792,7 +7778,7 @@ impl SolveApp {
     fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
-                documents::strip_document_param(&req.method, &mut req.params);
+                documents::keep_named_design(&self.session, &mut req);
                 self.dispatch_control_request(ctx, req, target);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
@@ -7855,6 +7841,9 @@ impl SolveApp {
                     && (self.control_checks_waiting || !self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
                 {
                     if self.control_held.len() < MAX_HELD {
+                        if let Some(slot) = self.docs.slot_for_tab(tab_id) {
+                            documents::keep_named_design(&slot.session, &mut req);
+                        }
                         self.control_held.push_back(req);
                     } else {
                         let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
@@ -7864,6 +7853,7 @@ impl SolveApp {
                 self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
                 continue;
             }
+            documents::keep_named_design(&self.session, &mut req);
             // While requests wait held for the checks, a newer one that reads the active design
             // waits behind them; `document.list` reads none and is answered now.
             if self.control_checks_waiting && !control_job::lists_designs(&req) {
@@ -7896,7 +7886,6 @@ impl SolveApp {
                 self.control_checks_waiting = true;
                 continue;
             }
-            documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;

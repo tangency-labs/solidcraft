@@ -335,6 +335,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000, "description": "Stop the script after this many milliseconds, the time in its commands included; a command that is running then finishes first (default 120000)"},
                 }),
                 &["source"],
             ),
@@ -620,6 +621,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
                     "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
+                    "sketch_curves": {"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]}}], "description": "step and iges, SolidCraft's own writer: also write the curves of sketches, each sketch one named set at its place in the assembly: true for every sketch the view shows, or one sketch by name or a list of them by name or id, shown or not (default false). A design with no bodies then exports too"},
+                    "sketch_curves_only": {"type": "boolean", "description": "With sketch_curves: write the curves alone, without a body; refused with bodies (default false)"},
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
@@ -1346,7 +1349,48 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
+    /// The design each request names: the one the call named, or the id it got since.
     document: Value,
+    /// What the call named.
+    named: Value,
+}
+
+/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
+/// tab. The design then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+}
+
+impl DocumentScopedBackend<'_> {
+    /// After command `id` was answered with `reply`: what follows names the design by the id it has
+    /// now. Going back to a checkpoint made before a revert gives the design its old id again.
+    fn follow(&mut self, id: &str, reply: &Value) {
+        if rereads_design(id) {
+            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+                self.document = json!(design);
+            }
+        } else if self.document != self.named
+            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+            && self.inner.call("document.revision", json!({"document": self.document})).is_err()
+        {
+            self.document = self.named.clone();
+        }
+    }
+
+    /// Say in `result` which id the design has now, when the call left it with another one.
+    fn say_design(&self, result: &mut Value, opts: Options) {
+        if self.document == self.named {
+            return;
+        }
+        let Some(text) = result.pointer_mut("/content/0/text") else { return };
+        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
+        if let Some(o) = reply.as_object_mut()
+            && !o.contains_key("document_id")
+        {
+            o.insert("document_id".into(), self.document.clone());
+            *text = json!(opts.json_text(&reply));
+        }
+    }
 }
 
 impl Backend for DocumentScopedBackend<'_> {
@@ -1369,14 +1413,33 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call(method, params)
+        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let reply = self.inner.call(method, params)?;
+        if let Some(id) = command {
+            self.follow(&id, &reply);
+        }
+        Ok(reply)
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
         if let Some(o) = params.as_object_mut() {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call_batch(params)
+        let commands: Vec<Option<String>> = params["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let reply = self.inner.call_batch(params)?;
+        if reply["rolled_back"] != true {
+            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
+                    self.follow(id, result);
+                }
+            }
+        }
+        Ok(reply)
     }
 
     fn supports_plugin_tools(&mut self) -> bool {
@@ -1503,8 +1566,10 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
     }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
@@ -2554,6 +2619,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "velocity",
                     "hierarchy",
                     "instance_suffix",
+                    "sketch_curves",
+                    "sketch_curves_only",
                     "mimic",
                     "images",
                     "physics",
@@ -2986,6 +3053,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "velocity",
                     "hierarchy",
                     "instance_suffix",
+                    "sketch_curves",
+                    "sketch_curves_only",
                     "mimic",
                     "images",
                     "physics",
@@ -3400,6 +3469,33 @@ pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Re
     }
 }
 
+/// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
+/// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
+/// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
+/// goes back, where they are known.
+fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
+    let mut taken = exec(b, "edit.checkpoint", json!({"internal": true, "held": true}));
+    // An older app that checks parameters strictly refuses a key it does not know and took none: it
+    // is asked for an internal one, then for an ordinary one.
+    for params in [json!({"internal": true}), json!({})] {
+        if taken.as_ref().is_err_and(|e| e.contains("`held`") || e.contains("`internal`")) {
+            taken = exec(b, "edit.checkpoint", params);
+        }
+    }
+    let taken = taken?;
+    // An older app keeps it among the internal ones, 16 of them: with enough steps that take one to
+    // push it out, or the one Conjure took before it, an ordinary one, as such a batch always took.
+    let internal = |step: &&Value| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
+        id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
+    };
+    if taken["held"] != json!(true) && steps.iter().filter(internal).count() >= 15 {
+        forget_checkpoint(b, taken["checkpoint"].as_u64());
+        return exec(b, "edit.checkpoint", json!({}));
+    }
+    Ok(taken)
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3411,8 +3507,9 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> (Undo, OwnSteps) {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+    /// `steps`: those of the batch, where they are known before it runs.
+    pub(crate) fn begin(b: &mut dyn Backend, steps: &[Value]) -> (Undo, OwnSteps) {
+        match own_checkpoint(b, steps).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => (Undo::Checkpoint(id), OwnSteps::begin(b)),
             None => (undo_depth(b).map_or(Undo::None, Undo::Depth), OwnSteps::default()),
         }
@@ -4013,7 +4110,7 @@ fn batch_run(
     // What the steps leave, for a rollback that takes back no one else's change.
     let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b, steps) {
             Ok(v) => match v["checkpoint"].as_u64() {
                 Some(id) => {
                     own = OwnSteps::begin(b);
@@ -4152,7 +4249,7 @@ fn batch_run(
     }
     // From here the steps go one by one, so someone else can change the design between them.
     let start = if dry_checkpoint.is_none() && rollback {
-        let (start, from) = Undo::begin(b);
+        let (start, from) = Undo::begin(b, steps);
         own = from;
         start
     } else {
@@ -4734,13 +4831,12 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     if let Err(e) = known_parameters(b, &changes) {
         return text_result(&Value::String(e), true, opts);
     }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
     let outcome = try_parameters(b, &changes, &reports, &narrow);
-    let restore = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id}));
-    match (outcome, restore) {
+    match (outcome, restore(b, id, None)) {
         (Ok(mut reply), Ok(_)) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)

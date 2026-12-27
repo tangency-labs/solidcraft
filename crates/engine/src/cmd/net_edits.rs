@@ -157,8 +157,13 @@ pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::Mod
 /// `at` is; `None` where it took it to none, or to another than the `body` named. A name stands for
 /// one placement of a part placed more than once, and only `frames` knows which: the command is
 /// given the part's own name for each of them.
-pub(super) fn taken_to(body: Option<&str>, at: Vec3, nth: usize) -> Option<String> {
-    crate::frames::picked_nth(at, nth)?.into_iter().next().filter(|own| body.is_none_or(|n| n == own))
+pub(super) fn taken_to(body: &str, at: Vec3, nth: usize) -> Option<String> {
+    crate::frames::picked_nth(at, nth)?.into_iter().next().filter(|own| own == body)
+}
+
+/// Where the placed body `shown` (its world name) stands; `None` for a body with no frame.
+pub(super) fn placed_frame(s: &Session, shown: &str) -> Option<solidcraft_doc::Mat> {
+    s.body_frames().iter().find(|(w, _, _)| w == shown).map(|(_, _, m)| *m)
 }
 
 /// The placed body a pick is on ([`picked_body`]).
@@ -190,7 +195,7 @@ pub(super) fn picked_body(
     at: Vec3,
     nth: usize,
 ) -> Result<PickedBody> {
-    let named = body.and_then(|_| taken_to(body, at, nth));
+    let named = body.and_then(|name| taken_to(name, at, nth));
     if let Some(own) = named.filter(|own| face_near(model.body(own).into_iter(), at).is_some()) {
         return Ok(PickedBody { shown: own.clone(), model_name: own, at, frame: crate::frames::picked_frame_nth(at, nth) });
     }
@@ -208,8 +213,7 @@ pub(super) fn picked_body(
         (None, None) => return Err(no_face_near(cmd, shown(), None, seen)),
     };
     let own = picked.and_then(|seen| crate::frames::in_body_frame(s, &b.name, seen)).unwrap_or(at);
-    let frame = s.body_frames().iter().find(|(w, _, _)| *w == b.name).map(|(_, _, m)| *m);
-    Ok(PickedBody { shown: b.name.clone(), model_name: b.definition_name().to_owned(), at: own, frame })
+    Ok(PickedBody { shown: b.name.clone(), model_name: b.definition_name().to_owned(), at: own, frame: placed_frame(s, &b.name) })
 }
 
 /// Why no face of `bodies` was found at `at` ([`face_near`]): a mesh body is there, which has no
@@ -303,6 +307,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             RebuildContinuity::Keep => NetContinuity::Keep,
             RebuildContinuity::G0 => NetContinuity::G0,
         },
+        keeps_directions: true,
     };
     // The feature as it will be evaluated: its picks in the active component's frame, its bare
     // lengths in the design's unit.

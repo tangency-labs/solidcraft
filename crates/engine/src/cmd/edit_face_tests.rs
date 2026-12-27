@@ -44,9 +44,8 @@ fn panel(s: &mut Session) {
 const ON_PANEL: [f64; 3] = [0.0, 0.0, 0.0];
 
 /// The panel's net: its counts and its points, row i holding u index i, read with the loft's
-/// sections along v. The body a feature makes can come back with its face's u and v the other
-/// way round (the kernel's body is rebuilt from its record), so a net read with the sections
-/// along u is turned over: the net is the same points either way.
+/// sections along v. The loft's face has its sections along u, so the net read is turned over: it
+/// is the same points either way.
 fn net(s: &mut Session) -> ((usize, usize), Vec<Vec<[f64; 3]>>) {
     let r = run(s, "model.control_net", json!({"body": "Panel", "face": {"index": 0}}));
     let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
@@ -523,6 +522,99 @@ fn a_face_of_a_hidden_body_given_by_name_is_edited() {
     }
 }
 
+/// A hidden placement takes a pick by its name and never without one, side by side. A box 10 x 20
+/// centred on the Z axis is placed twice, the copy turned 90 degrees about Z: the middle of the top,
+/// (0, 0, 10), is on both and is the same point in either frame, so only the frame the cage is drawn in
+/// tells them apart: its lowest x is -5 on the first and -10 on the copy. Named, each is taken
+/// whichever is hidden. Without a name it is the shown one, and with both hidden the pick is refused.
+#[test]
+fn a_hidden_placement_takes_a_pick_only_by_its_name() {
+    let (first, copy) = ("Box", "Box (Part:2)");
+    let (on_first, on_copy) = (Some(-5.0), Some(-10.0));
+    type Case<'a> = (&'a [&'a str], Option<&'a str>, Option<f64>);
+    let cases: [Case; 9] = [
+        (&[first], None, on_copy),
+        (&[first], Some(first), on_first),
+        (&[first], Some(copy), on_copy),
+        (&[copy], None, on_first),
+        (&[copy], Some(first), on_first),
+        (&[copy], Some(copy), on_copy),
+        (&[first, copy], None, None),
+        (&[first, copy], Some(first), on_first),
+        (&[first, copy], Some(copy), on_copy),
+    ];
+    for (hidden, named, lowest) in cases {
+        let why = format!("{hidden:?} hidden, {named:?} named");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [-5, -10, 0], "length": 10, "width": 20, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        let mut asked = json!({"face": [0, 0, 10], "freeform": true});
+        if let Some(named) = named {
+            asked["body"] = json!(named);
+        }
+        let Some(lowest) = lowest else {
+            let e = s.execute("form.edit_face", &asked).expect_err(&why).to_string();
+            assert!(e.contains("no face of a shown body"), "{why}: {e}");
+            assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+            continue;
+        };
+        let opened = run(&mut s, "form.edit_face", asked);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        let low = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        assert!((low - lowest).abs() < 1e-9, "{why}: the cage starts at x = {low}, not {lowest}");
+    }
+}
+
+/// #41753: without `body` a pick takes a face of a shown body, also where the part is placed more
+/// than once. The panel and its copy, 10 mm lower, both have a face through (0, 0, 5): the one shown
+/// is picked, at (0, 0, 5) of the panel's own frame on the first placement and (0, 0, 15) on the
+/// copy, on the model and in Form mode. With both hidden, or the only one there, nothing is picked.
+#[test]
+fn a_hidden_occurrence_does_not_take_a_pick_that_names_no_body() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let placed = |hidden: &[&str]| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        panel(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        s
+    };
+    let edit = json!({"face": [0, 0, 5], "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]});
+    for (hidden, own) in [(first, 15.0), (copy, 5.0)] {
+        let mut s = placed(&[hidden]);
+        run(&mut s, "form.edit_face", json!({"face": [0, 0, 5]}));
+        let source = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap();
+        assert!(near(source.face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {:?}", source.face);
+        // The cage is placed where the shown one is.
+        let at = source.frame.origin;
+        assert!(near([at.x, at.y, at.z], [0.0, 0.0, 5.0 - own]), "Form mode, {hidden} hidden: the cage at {at:?}");
+        run(&mut s, "form.prototype.close", json!({}));
+        run(&mut s, "surface.edit_face", edit.clone());
+        let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+            _ => None,
+        });
+        let pick = pick.expect("the Edit Face");
+        assert!(near(pick, [0.0, 0.0, own]), "{hidden} hidden: {pick:?}");
+    }
+    // (0, 0, 15) is on the first placement alone, (0, 0, -5) on the copy alone.
+    for (hidden, at) in [(vec![first, copy], [0, 0, 5]), (vec![first], [0, 0, 15]), (vec![copy], [0, 0, -5])] {
+        let mut s = placed(&hidden);
+        for (command, params) in [("surface.edit_face", edit.clone()), ("form.edit_face", json!({}))] {
+            let mut params = params;
+            params["face"] = json!(at);
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains("no face of a shown body"), "{command}, {hidden:?} hidden: {e}");
+        }
+    }
+}
+
 fn volume(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
 }
@@ -937,6 +1029,114 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
 
+/// A sheet lofted between two control-point cubics, `Skin`: the first at z = 0, the second at
+/// z = 30, so its net is the two splines' points as given, 2 (u, the sections) x 4 (v).
+fn skin(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let a = cubic(s, "XY", "S1");
+    run(s, "sketch.create", json!({"plane": "Up", "name": "S2"}));
+    let b = run(s, "sketch.spline.control_point", json!({"points": [[0, 5], [10, -3], [20, 7], [30, 0]]}))["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [a]}, {"sketch": "S2", "curves": [b]}], "body_name": "Skin"}));
+}
+
+/// `Skin`'s net is `want`, point for point and in that order, its face's sense `same_sense`.
+fn skin_is(s: &mut Session, want: &[Vec<[f64; 3]>], same_sense: bool) {
+    let r = run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(rows.len(), want.len(), "{r}");
+    for (row, wanted) in rows.iter().zip(want) {
+        assert_eq!(row.len(), wanted.len(), "{r}");
+        assert!(row.iter().zip(wanted).all(|(&p, &w)| near(p, w)), "{row:?}, want {wanted:?}");
+    }
+    assert_eq!(r["same_sense"], json!(same_sense), "{r}");
+}
+
+/// #36719: an Edit Face leaves its face's u, v, and sense as they were, so a later one still
+/// follows its face with the earlier one suppressed. The loft's net is the two splines; First
+/// moves point (1, 1), (10, -3, 30), by 4 in y, Second point (0, 2), (20, -10, 0), by 1 in y.
+#[test]
+fn an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
+    let mut s = Session::default();
+    skin(&mut s);
+    let mut low = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, -10.0, 0.0], [30.0, 0.0, 0.0]];
+    let mut high = vec![[0.0, 5.0, 30.0], [10.0, -3.0, 30.0], [20.0, 7.0, 30.0], [30.0, 0.0, 30.0]];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [1, 1], "by": [0, 4, 0]}], "name": "First"}));
+    high[1] = [10.0, 1.0, 30.0];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [0, 2], "by": [0, 1, 0]}], "name": "Second"}));
+    low[2] = [20.0, -9.0, 0.0];
+    skin_is(&mut s, &[low.clone(), high.clone()], false);
+    run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+    high[1] = [10.0, -3.0, 30.0];
+    skin_is(&mut s, &[low, high], false);
+}
+
+/// #36719: a move given as an expression keeps its lofted face's u, v, and sense too, as it is made
+/// and as its parameter changes: point (1, 1), (10, -3, 30), goes 2 x `lift` along y.
+#[test]
+fn a_move_given_as_an_expression_keeps_a_lofted_face_s_directions() {
+    let mut s = Session::default();
+    skin(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "2 mm"}));
+    let low = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, -10.0, 0.0], [30.0, 0.0, 0.0]];
+    let high = |y: f64| vec![[0.0, 5.0, 30.0], [10.0, y, 30.0], [20.0, 7.0, 30.0], [30.0, 0.0, 30.0]];
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 0], "body": "Skin", "moves": [{"at": [1, 1], "by": [0, "lift * 2", 0]}]}));
+    skin_is(&mut s, &[low.clone(), high(1.0)], false);
+    set_lift(&mut s, "3 mm");
+    skin_is(&mut s, &[low, high(3.0)], false);
+}
+
+/// SolidCraft 0.69.0 saved `net-edits-lofted-0.69.0.sc` from [`skin`] with two Edit Faces and a
+/// Rebuild Surface, made as its edits were: the first Edit Face handed the face back with u along
+/// the splines, so the second moved point (2, 0), (20, -10, 0), by 1 in y, and the rebuild asked
+/// for 2 cubic spans along u, the splines. None says it keeps the directions, so each rebuilds as
+/// saved. One knot at 0.5 in a cubic with points P0..P3 makes P0, (P0 + P1) / 2, (P1 + P2) / 2,
+/// (P2 + P3) / 2, P3: of (0, 0), (10, 10), (20, -9), (30, 0) at z = 0, and of (0, 5), (10, 1),
+/// (20, 7), (30, 0) on the upper section.
+#[test]
+fn net_edits_saved_by_0_69_0_rebuild_in_the_directions_they_were_made_in() {
+    let at = |z: f64| {
+        [([0.0, 0.0], [0.0, 5.0]), ([5.0, 5.0], [5.0, 3.0]), ([15.0, 0.5], [15.0, 4.0]), ([25.0, -4.5], [25.0, 3.5]), ([30.0, 0.0], [30.0, 0.0])]
+            .iter()
+            .map(|(low, high)| vec![[low[0], low[1], 0.0], [high[0], high[1], z]])
+            .collect::<Vec<_>>()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/net-edits-lofted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    skin_is(&mut s, &at(30.0), true);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // the upper section raised: the loft and the three edits are all built again
+    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"plane.distance": "35"}}));
+    skin_is(&mut s, &at(35.0), true);
+}
+
+/// SolidCraft 0.69.0 saved `rebuild-then-edit-lofted-0.69.0.sc`: [`skin`], a Rebuild Surface to 2
+/// cubic spans along the splines, which handed the face back with u along them, and an Edit Face
+/// made on that face, moving point (2, 0), (15, 0, 0), by 1 in y. A redefine of the rebuild's
+/// tolerance keeps the way it hands the face back, so the Edit Face still follows it.
+/// One knot at 0.5 makes (0, 0), (5, 5), (15, 0), (25, -5), (30, 0) of the
+/// lower spline and (0, 5), (5, 1), (15, 2), (25, 3.5), (30, 0) of the upper.
+#[test]
+fn a_rebuild_saved_by_0_69_0_keeps_its_directions_when_it_is_redefined() {
+    let net: Vec<_> =
+        [([0.0, 0.0], [0.0, 5.0]), ([5.0, 5.0], [5.0, 1.0]), ([15.0, 1.0], [15.0, 2.0]), ([25.0, -5.0], [25.0, 3.5]), ([30.0, 0.0], [30.0, 0.0])]
+            .iter()
+            .map(|(low, high)| vec![[low[0], low[1], 0.0], [high[0], high[1], 30.0]])
+            .collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rebuild-then-edit-lofted-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    skin_is(&mut s, &net, true);
+    let rebuild = json!({"body": "Skin", "faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 2}, "tolerance": 0.02});
+    run(&mut s, "timeline.redefine", json!({"feature": "Rebuild", "command": "surface.rebuild", "params": rebuild}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    skin_is(&mut s, &net, true);
+}
+
 /// The net points of `body`'s face at `at`, sorted, to compare nets as sets of points.
 fn sorted_points(s: &mut Session, body: &str, at: [f64; 3]) -> Vec<[f64; 3]> {
     let mut points: Vec<[f64; 3]> = edit_points(s, body, at).into_iter().map(|(_, p)| p).collect();
@@ -1054,6 +1254,121 @@ fn a_box_wall_corner_moved_square_to_the_wall_adds_its_bilinear_bulge() {
     run(&mut s, "surface.edit_face", json!({"body": "Box", "face": front, "moves": [{"at": at, "by": [0, -1, 0]}], "freeform": true}));
     let v = volume(&s, "Box");
     assert!((v - 1025.0).abs() <= 1e-6 * 1025.0, "{v}");
+}
+
+/// A prism 40 high on the triangle (0, 0), (60, 0), (0, 60), as body `P`.
+fn triangular_prism(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [0, 60]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "P"}));
+}
+
+/// The moves of the net points at `corner` (every one of them) of `P`'s face at `on` by `by` up.
+fn corner_raised(s: &mut Session, on: [f64; 3], corner: [f64; 3], by: f64) -> Vec<Value> {
+    edit_points(s, "P", on).into_iter().filter(|(_, p)| near(*p, corner)).map(|(at, _)| json!({"at": at, "by": [0, 0, by]})).collect()
+}
+
+/// The length of the edge of `P` that stands on the origin.
+fn upright_at_origin(s: &mut Session) -> f64 {
+    let r = run(s, "model.edges", json!({"body": "P"}));
+    let on_axis = |p: &Value| p[0].as_f64().is_some_and(|x| x.abs() < 1e-9) && p[1].as_f64().is_some_and(|y| y.abs() < 1e-9);
+    let edge = r["edges"].as_array().and_then(|e| e.iter().find(|e| on_axis(&e["start"]) && on_axis(&e["end"])));
+    edge.and_then(|e| e["length"].as_f64()).unwrap_or_else(|| panic!("no upright edge at the origin: {r}"))
+}
+
+/// #39640: each corner of a prism's flat triangular end moved 1 up or down, and the whole end. Two
+/// of the net's four points lie on one corner, and moving it was refused as no closed solid. The
+/// end stays flat, so one corner changes the volume, 1800 x 40, by a third of the area, 600, and
+/// the whole end by 1800.
+#[test]
+fn each_corner_of_a_flat_triangle_and_the_whole_of_it_can_be_moved() {
+    for z in [0.0, 40.0] {
+        let on = [20.0, 20.0, z];
+        let corners = [[0.0, 0.0, z], [60.0, 0.0, z], [0.0, 60.0, z]];
+        for by in [1.0, -1.0] {
+            for picked in [&corners[..1], &corners[1..2], &corners[2..], &corners[..]] {
+                let mut s = Session::default();
+                triangular_prism(&mut s);
+                let mut moves = Vec::new();
+                for c in picked {
+                    moves.extend(corner_raised(&mut s, on, *c, by));
+                }
+                run(&mut s, "surface.edit_face", json!({"body": "P", "face": on, "moves": moves, "freeform": true}));
+                let added = 600.0 * picked.len() as f64 * if z > 0.0 { by } else { -by };
+                let v = volume(&s, "P");
+                assert!((v - 72000.0 - added).abs() <= 1e-6 * 72000.0, "{picked:?} by {by}: {v}");
+            }
+        }
+    }
+}
+
+/// The same corner on an open surface body, the prism with its wall on y = 0 taken off: no solid
+/// is checked there, and the edge standing on the corner kept its old end, 40 long, while the
+/// corner had moved up to z = 1. It is 39 long.
+#[test]
+fn a_flat_triangle_s_corner_takes_its_upright_edge_along_on_an_open_body() {
+    let mut s = Session::default();
+    triangular_prism(&mut s);
+    run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[30, 0, 20]]}));
+    let bottom = [20.0, 20.0, 0.0];
+    let moves = corner_raised(&mut s, bottom, [0.0; 3], 1.0);
+    run(&mut s, "surface.edit_face", json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+    let length = upright_at_origin(&mut s);
+    assert!((length - 39.0).abs() <= 1e-9, "{length}");
+}
+
+/// A flat triangle stitched along y = 0 to a flat wall under it, whose other edge at the origin,
+/// the corner two of the triangle's net points lie on, is an arc. The triangle's other corners
+/// move, as they did before #39640, the wall's upright edge at (60, 0), 40 long, with the first
+/// of them: the arc's corner stays. That corner itself cannot move: the arc cannot follow it.
+#[test]
+fn an_arc_on_a_flat_triangle_s_still_corner_does_not_hold_the_other_corners() {
+    let bottom = [20.0, 20.0, 0.0];
+    let on_the_arc = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [0, 60]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40]]}));
+        run(s, "sketch.arc.three_point", json!({"start": [60, 40], "end": [0, 0], "through": [20, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+        run(s, "surface.stitch", json!({"bodies": ["P", "Wall"]}));
+    };
+    // the wall stands below the triangle (the XZ sketch's y is -Z), so a rise makes the upright longer
+    for (corner, upright) in [([60.0, 0.0, 0.0], 41.0), ([0.0, 60.0, 0.0], 40.0)] {
+        let mut s = Session::default();
+        on_the_arc(&mut s);
+        let moves = corner_raised(&mut s, bottom, corner, 1.0);
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        run(&mut s, "surface.edit_face", json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+        let r = run(&mut s, "model.edges", json!({"body": "P"}));
+        let at_60 = |p: &Value| p[0].as_f64().is_some_and(|x| (x - 60.0).abs() < 1e-9) && p[1].as_f64().is_some_and(|y| y.abs() < 1e-9);
+        let edge = r["edges"].as_array().and_then(|e| e.iter().find(|e| at_60(&e["start"]) && at_60(&e["end"])));
+        let length = edge.and_then(|e| e["length"].as_f64()).unwrap_or_else(|| panic!("no upright edge at (60, 0): {r}"));
+        assert!((length - upright).abs() <= 1e-9, "{corner:?}: {length}");
+    }
+    let mut s = Session::default();
+    on_the_arc(&mut s);
+    let moves = corner_raised(&mut s, bottom, [0.0; 3], 1.0);
+    assert_eq!(moves.len(), 2, "{moves:?}");
+    let why = refused(&mut s, json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+    assert!(why.contains("cannot follow its moved end"), "{why}");
+}
+
+/// SolidCraft 0.72.0 saved `edit-face-triangle-corner-open-0.72.0.sc` from the open body above, its
+/// upright edge at the moved corner left 40 long. It opens, and built again the edge is 39 long.
+#[test]
+fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-triangle-corner-open-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+    let length = upright_at_origin(&mut s);
+    assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
 /// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with

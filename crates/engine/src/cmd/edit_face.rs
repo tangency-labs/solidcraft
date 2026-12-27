@@ -226,6 +226,7 @@ fn edit_picked(
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
         freeform,
+        keeps_directions: true,
         driven,
     };
     let mut out = add_feature(s, p, kind)?;
@@ -458,11 +459,25 @@ pub(super) fn picked_face(
     }
     // A pick the viewport mapping took into the frame of the body under it (the one `body`
     // names, an occurrence included) is already on that body: it is never looked for again among
-    // the placed bodies, where another occurrence can have a face at the same point.
+    // the placed bodies, where another occurrence can have a face at the same point. With no `body`
+    // named, the placement it was taken into the frame of must be shown: the pick is on what is
+    // shown, so a hidden one is passed over (#41753).
     let under = match face {
-        RebuildFace::Point(at) => super::net_edits::taken_to(body, *at, 0).and_then(|under| world.bodies.iter().find(|b| b.name == under)).map(|b| {
-            PickedBody { shown: b.name.clone(), model_name: b.definition_name().to_owned(), at: *at, frame: crate::frames::picked_frame_nth(*at, 0) }
-        }),
+        RebuildFace::Point(at) => match body {
+            Some(name) => super::net_edits::taken_to(name, *at, 0)
+                .and_then(|under| world.bodies.iter().find(|b| b.name == under))
+                .map(|b| (b, crate::frames::picked_frame_nth(*at, 0))),
+            None => crate::frames::picked_nth(*at, 0).and_then(|bodies| bodies.into_iter().next()).and_then(|under| {
+                // `under` is the body's name in its part, the same for every placement of it. The
+                // frame is the shown one's: the one the pick was taken into can be a hidden one's,
+                // turned about the point picked.
+                let seen = crate::frames::picked_world(*at, 0)?;
+                let on = |b: &&solidcraft_doc::ModelBody| crate::frames::in_body_frame(s, &b.name, seen) == Some(*at);
+                let b = world.bodies.iter().filter(|b| b.definition_name() == under && s.body_visible(&b.name)).find(on)?;
+                Some((b, super::net_edits::placed_frame(s, &b.name)))
+            }),
+        }
+        .map(|(b, frame)| PickedBody { shown: b.name.clone(), model_name: b.definition_name().to_owned(), at: *at, frame }),
         RebuildFace::Name(_) => None,
     };
     let PickedBody { shown, model_name, at, frame } = if let Some(under) = under {
