@@ -144,7 +144,7 @@ fn a_ball_or_a_rod_a_hair_off_level_with_a_loft_combines_with_it() {
     let rod = transform(&rod, Vec3::new(0.0, 12.62, 2.82999), Vec3::ZERO, Vec3::Z, 13.696082420642668f64.to_radians()).unwrap();
     let volume = |b: &Body| measure(b).unwrap().volume;
     for (what, a, b, own) in [
-        ("ball", loft(slot(5.49, 4.58), round(11.47), 8.09), ball, 4.0 / 3.0 * PI * 6.82f64.powi(3)),
+        ("ball", loft(slot(5.49, 4.58), round(11.47), 8.09), ball, 4.0 / 3.0 * PI * 6.82 * 6.82 * 6.82),
         ("rod", loft(round(12.62), slot(5.87, 5.91), 13.72), rod, PI * 2.83 * 2.83 * 90.0),
     ] {
         let made = |a: &Body, b: &Body, op| {
