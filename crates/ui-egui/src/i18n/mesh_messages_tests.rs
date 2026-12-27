@@ -206,7 +206,7 @@ fn reduce_mesh_counts_the_edges_at_fault_in_the_interface_language() {
 #[test]
 fn a_cut_that_meets_a_mesh_names_convert_mesh_in_the_interface_language() {
     install();
-    for name in ["Mesh", "Teil 1: \"links\" is a mesh body, and"] {
+    for name in ["Mesh", "Teil 1: \"links\" is a mesh body, and", "triangle_count must be a positive integer"] {
         for (operation, need) in [("cut", "Zum Ausschneiden"), ("intersect", "Für eine Schnittmenge")] {
             let mut s = mesh_design(name, &box_facets([0.; 3], [10.; 3]));
             let tool = json!({"corner": [2, 2, 2], "length": 3, "width": 3, "height": 20, "operation": operation});
@@ -267,6 +267,16 @@ fn the_messages_of_rarer_meshes_are_in_the_interface_language() {
 #[test]
 fn names_and_other_texts_keep_their_words() {
     install();
+    let hint = "the mesh is not closed: 4 edges have one facet (holes, or T-junctions where facets meet mid-edge); Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+    for name in ["triangle_count must be a positive integer", "`A` is a solid body, not a mesh body", hint] {
+        assert_german(&format!("`{name}` is a solid body, not a mesh body"), &format!("„{name}“ ist ein Volumenkörper, kein Netzkörper"));
+        for (verb, need) in [("a cut", "Zum Ausschneiden"), ("an intersect", "Für eine Schnittmenge")] {
+            assert_german(
+                &format!("{name} is a mesh body, and {verb} needs a solid: use Convert Mesh to make it a solid first"),
+                &format!("„{name}“ ist ein Netzkörper. {need} wird ein Volumenkörper gebraucht: zuerst „Netz umwandeln“ verwenden"),
+            );
+        }
+    }
     assert_german(
         "`A` is a solid body, not a mesh body` is a solid body, not a mesh body",
         "„A` is a solid body, not a mesh body“ ist ein Volumenkörper, kein Netzkörper",
@@ -287,6 +297,35 @@ fn names_and_other_texts_keep_their_words() {
     }
 }
 
+/// A body and a component are named as the browser names them: a default name in the interface
+/// language, and a right-to-left name in the order egui draws (`LocaleNames::given_name`).
+#[test]
+fn names_are_shown_as_the_browser_shows_them() {
+    install();
+    let hebrew = "מכסה עליון";
+    let drawn = solidcraft_ui_text::bidi::visual(hebrew);
+    assert_ne!(drawn, hebrew, "the words change places");
+    for language in ["de", "he", "ar"] {
+        let locale = Locale::for_language(language);
+        for name in ["Body1", hebrew] {
+            let shown = locale.given_name(name);
+            for (english, id, value) in [
+                (format!("`{name}` is a solid body, not a mesh body"), "diagnostic.mesh_is_solid", "body"),
+                (
+                    format!("{name} is a mesh body, and a cut needs a solid: use Convert Mesh to make it a solid first"),
+                    "diagnostic.mesh_cut_needs_solid",
+                    "body",
+                ),
+                (format!("activate component '{name}' first"), "diagnostic.mesh_activate_component", "component"),
+            ] {
+                assert_eq!(locale.diagnostic(&english), locale.format(id, &[(value, &shown)]), "{language}");
+            }
+        }
+        assert_eq!(locale.given_name(hebrew), drawn, "{language}");
+    }
+    assert_german("`Body1` is a solid body, not a mesh body", "„Körper 1“ ist ein Volumenkörper, kein Netzkörper");
+}
+
 /// Every language of the app shows each message, the right-to-left ones too, with the values in it.
 #[test]
 fn every_message_is_found_and_shown_in_every_language() {
@@ -298,7 +337,8 @@ fn every_message_is_found_and_shown_in_every_language() {
     let values: Vec<_> = values.collect();
     for catalog in locales().iter().filter(|catalog| !catalog.id.starts_with("en")) {
         let (language, locale) = (catalog.id, Locale::new(catalog));
-        for id in ALONE.iter().chain(WITHIN) {
+        // The hint is checked below, with a refusal in it.
+        for id in ALONE.iter().chain(WITHIN).filter(|id| **id != "diagnostic.mesh_repair_first") {
             let (said, expected) = (english.format(id, &values), locale.format(id, &values));
             assert_ne!(said, expected, "{language} has no {id}");
             assert_eq!(locale.diagnostic(&said), expected, "{language} {id}");

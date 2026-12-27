@@ -5,13 +5,15 @@
 
 use solidcraft_ui_text::Locale;
 
-use super::ENGLISH;
+use super::{ENGLISH, LocaleNames};
 
 /// Messages that could be part of another sentence: translated only where they are the whole text.
 const ALONE: &[&str] = &["diagnostic.mesh_select_body", "diagnostic.mesh_select_one_body", "diagnostic.mesh_activate_component"];
 
-/// Messages found wherever they stand in a text. One that holds another comes before it.
+/// Messages found wherever they stand in a text. One that starts before another and ends with it
+/// comes first.
 const WITHIN: &[&str] = &[
+    "diagnostic.mesh_repair_first",
     "diagnostic.mesh_already_solid",
     "diagnostic.mesh_already_surface",
     "diagnostic.mesh_activate_to_convert",
@@ -47,25 +49,26 @@ const LEAD_INS: &[&str] = &["mesh conversion: ", "invalid input: "];
 /// `text` with the mesh message in it in the interface language; `None` when it holds none, or none
 /// this language has.
 pub(super) fn translate(locale: Locale, text: &str) -> Option<String> {
-    repair_first(locale, text).or_else(|| known(locale, text)).or_else(|| bad_edges(locale, text))
+    known(locale, text).or_else(|| bad_edges(locale, text))
 }
 
 fn known(locale: Locale, text: &str) -> Option<String> {
-    let alone =
-        ALONE.iter().filter_map(|id| Some((*id, find(own_words(locale, id)?, text)?))).find(|(_, m)| m.before.is_empty() && m.after.is_empty());
-    let (id, found) = alone.or_else(|| WITHIN.iter().find_map(|id| Some((*id, find(own_words(locale, id)?, text)?))))?;
-    Some(format!("{}{}{}", without_lead_in(found.before), locale.format(id, &found.values), found.after))
-}
-
-/// A refusal over the mesh's edges that ends by naming the option that closes the mesh.
-fn repair_first(locale: Locale, text: &str) -> Option<String> {
-    const ID: &str = "diagnostic.mesh_repair_first";
-    let found = find(own_words(locale, ID)?, text)?;
-    let &[(name, refusal)] = found.values.as_slice() else { return None };
-    let refusal = known(locale, refusal)?;
-    // The hint carries on from the refusal, so a full stop of its own would stand twice.
-    let refusal = refusal.strip_suffix('.').unwrap_or(&refusal);
-    Some(format!("{}{}", locale.format(ID, &[(name, refusal)]), found.after))
+    let matches = |ids: &'static [&'static str]| ids.iter().filter_map(move |id| Some((*id, find(own_words(locale, id)?, text)?)));
+    // A body's name, or the refusal a hint follows, can be another message. The one around it ends last.
+    let (id, found) =
+        matches(ALONE).find(|(_, m)| m.before.is_empty() && m.after.is_empty()).or_else(|| matches(WITHIN).min_by_key(|(_, m)| m.after.len()))?;
+    let mut values = Vec::new();
+    for &(name, value) in &found.values {
+        let shown = match name {
+            "body" | "component" => locale.given_name(value),
+            // The hint carries on from the refusal, so a full stop of its own would stand twice.
+            "message" => known(locale, value)?.trim_end_matches('.').to_string(),
+            _ => value.to_string(),
+        };
+        values.push((name, shown));
+    }
+    let values: Vec<_> = values.iter().map(|(name, shown)| (*name, shown.as_str())).collect();
+    Some(format!("{}{}{}", without_lead_in(found.before), locale.format(id, &values), found.after))
 }
 
 /// Reduce Mesh's refusal that counts the edges at fault (`BadEdges`). The engine writes one edge and
