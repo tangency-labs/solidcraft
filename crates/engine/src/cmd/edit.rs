@@ -3493,7 +3493,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
-        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
+        super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
     }
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
