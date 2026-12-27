@@ -396,21 +396,23 @@ impl PathObjReader {
     }
 
     #[inline(never)]
-    fn take_opt_val(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Option<(&'static str, Value)> {
-        if let Some(v) = self.map.remove(key) {
-            return Some((key, v));
-        }
+    fn take_opt_val(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<Option<(&'static str, Value)>, Error> {
+        let mut found: Option<(&'static str, Value)> = self.map.remove(key).map(|v| (key, v));
         for &alias in aliases {
             if let Some(v) = self.map.remove(alias) {
-                return Some((alias, v));
+                if found.is_some() {
+                    record_path_with_key(alias);
+                    return Err(de::Error::duplicate_field(key));
+                }
+                found = Some((alias, v));
             }
         }
-        None
+        Ok(found)
     }
 
     #[inline(never)]
     fn take_req_val(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<(&'static str, Value), Error> {
-        self.take_opt_val(key, aliases).ok_or_else(|| Self::missing(key))
+        self.take_opt_val(key, aliases)?.ok_or_else(|| Self::missing(key))
     }
 
     #[inline(never)]
@@ -422,35 +424,39 @@ impl PathObjReader {
     }
 
     #[inline(never)]
-    fn enter_opt(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Option<&Value> {
-        let (k, v) = self.take_opt_val(key, aliases)?;
+    fn enter_opt(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<Option<&Value>, Error> {
+        let Some((k, v)) = self.take_opt_val(key, aliases)? else {
+            return Ok(None);
+        };
         self.scratch = v;
         push_key(k);
-        Some(&self.scratch)
+        Ok(Some(&self.scratch))
     }
 
     #[inline(never)]
-    fn enter_opt_non_null(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Option<&Value> {
-        let (k, v) = self.take_opt_val(key, aliases)?;
-        if v.is_null() {
-            return None;
-        }
-        self.scratch = v;
-        push_key(k);
-        Some(&self.scratch)
-    }
-
-    #[inline(never)]
-    fn enter_read_opt_null(&mut self, key: &'static str, aliases: &'static [&'static str]) -> OptNullState<'_> {
-        let Some((k, v)) = self.take_opt_val(key, aliases) else {
-            return OptNullState::Absent;
+    fn enter_opt_non_null(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<Option<&Value>, Error> {
+        let Some((k, v)) = self.take_opt_val(key, aliases)? else {
+            return Ok(None);
         };
         if v.is_null() {
-            return OptNullState::Null;
+            return Ok(None);
         }
         self.scratch = v;
         push_key(k);
-        OptNullState::Present(&self.scratch)
+        Ok(Some(&self.scratch))
+    }
+
+    #[inline(never)]
+    fn enter_read_opt_null(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<OptNullState<'_>, Error> {
+        let Some((k, v)) = self.take_opt_val(key, aliases)? else {
+            return Ok(OptNullState::Absent);
+        };
+        if v.is_null() {
+            return Ok(OptNullState::Null);
+        }
+        self.scratch = v;
+        push_key(k);
+        Ok(OptNullState::Present(&self.scratch))
     }
 
     #[inline(never)]
@@ -469,7 +475,7 @@ impl PathObjReader {
 
     #[inline(never)]
     fn enter_vec_opt(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<Option<Vec<Value>>, Error> {
-        let Some((k, v)) = self.take_opt_val(key, aliases) else {
+        let Some((k, v)) = self.take_opt_val(key, aliases)? else {
             return Ok(None);
         };
         push_key(k);
@@ -485,7 +491,7 @@ impl PathObjReader {
 
     #[inline(never)]
     fn enter_vec_opt_null(&mut self, key: &'static str, aliases: &'static [&'static str]) -> Result<VecNullState, Error> {
-        let Some((k, v)) = self.take_opt_val(key, aliases) else {
+        let Some((k, v)) = self.take_opt_val(key, aliases)? else {
             return Ok(VecNullState::Absent);
         };
         if v.is_null() {
@@ -546,7 +552,7 @@ impl PathObjReader {
 
     #[inline(never)]
     pub fn def_fn_with<T>(&mut self, key: &'static str, aliases: &'static [&'static str], f: ValueDeFn<T>, def: fn() -> T) -> Result<T, Error> {
-        let Some(val) = self.enter_opt(key, aliases) else {
+        let Some(val) = self.enter_opt(key, aliases)? else {
             return Ok(def());
         };
         let res = f(ValuePathDeserializer { value: val });
@@ -561,7 +567,7 @@ impl PathObjReader {
 
     #[inline(never)]
     pub fn opt_with<T>(&mut self, key: &'static str, aliases: &'static [&'static str], f: ValueDeFn<T>) -> Result<Option<T>, Error> {
-        let Some(val) = self.enter_opt(key, aliases) else {
+        let Some(val) = self.enter_opt(key, aliases)? else {
             return Ok(None);
         };
         let res = f(ValuePathDeserializer { value: val });
@@ -578,7 +584,7 @@ impl PathObjReader {
     /// monomorphizing `ValuePathDeserializer::deserialize_option` / `OptionVisitor<T>`.
     #[inline(never)]
     pub fn opt_null_with<T>(&mut self, key: &'static str, aliases: &'static [&'static str], f: ValueDeFn<T>) -> Result<Option<T>, Error> {
-        let Some(val) = self.enter_opt_non_null(key, aliases) else {
+        let Some(val) = self.enter_opt_non_null(key, aliases)? else {
             return Ok(None);
         };
         let res = f(ValuePathDeserializer { value: val });
@@ -604,7 +610,7 @@ impl PathObjReader {
         dst: &mut Option<T>,
         f: ValueDeFn<T>,
     ) -> Result<(), Error> {
-        match self.enter_read_opt_null(key, aliases) {
+        match self.enter_read_opt_null(key, aliases)? {
             OptNullState::Absent => Ok(()),
             OptNullState::Null => {
                 *dst = None;
@@ -777,7 +783,7 @@ impl PathObjReader {
 
     #[inline(never)]
     pub fn read_into_with<T>(&mut self, key: &'static str, aliases: &'static [&'static str], dst: &mut T, f: ValueDeFn<T>) -> Result<(), Error> {
-        let Some(val) = self.enter_opt(key, aliases) else {
+        let Some(val) = self.enter_opt(key, aliases)? else {
             return Ok(());
         };
         let res = f(ValuePathDeserializer { value: val });
@@ -874,7 +880,7 @@ impl PathObjReader {
         dst: &mut Option<T>,
         f: ValueDeFn<T>,
     ) -> Result<(), Error> {
-        let Some(val) = self.enter_opt(key, aliases) else {
+        let Some(val) = self.enter_opt(key, aliases)? else {
             return Ok(());
         };
         let res = f(ValuePathDeserializer { value: val });

@@ -60,10 +60,14 @@ fn charge<E: de::Error>(remaining: &mut usize, bytes: usize) -> std::result::Res
 
 /// Deserialize a `serde_json::Value` from `s`, aborting before heap usage can exceed `budget`.
 pub fn from_str_bounded(s: &str, budget: usize) -> std::result::Result<Value, serde_json::Error> {
+    from_str_bounded_opts(s, budget, false)
+}
+
+fn from_str_bounded_opts(s: &str, budget: usize, reject_duplicate_keys: bool) -> std::result::Result<Value, serde_json::Error> {
     let mut remaining = budget;
     charge::<serde_json::Error>(&mut remaining, VALUE_SIZE)?;
     let mut de = serde_json::Deserializer::from_str(s);
-    let value = BoundedValueSeed(&mut remaining).deserialize(&mut de)?;
+    let value = BoundedValueSeed { remaining: &mut remaining, reject_duplicate_keys }.deserialize(&mut de)?;
     de.end()?;
     Ok(value)
 }
@@ -73,7 +77,7 @@ pub fn from_slice_bounded(bytes: &[u8], budget: usize) -> std::result::Result<Va
     let mut remaining = budget;
     charge::<serde_json::Error>(&mut remaining, VALUE_SIZE)?;
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let value = BoundedValueSeed(&mut remaining).deserialize(&mut de)?;
+    let value = BoundedValueSeed { remaining: &mut remaining, reject_duplicate_keys: false }.deserialize(&mut de)?;
     de.end()?;
     Ok(value)
 }
@@ -82,13 +86,13 @@ pub fn from_slice_bounded(bytes: &[u8], budget: usize) -> std::result::Result<Va
 pub fn deserialize_bounded_value<'de, D: Deserializer<'de>>(deserializer: D, budget: usize) -> std::result::Result<Value, D::Error> {
     let mut remaining = budget;
     charge::<D::Error>(&mut remaining, VALUE_SIZE)?;
-    BoundedValueSeed(&mut remaining).deserialize(deserializer)
+    BoundedValueSeed { remaining: &mut remaining, reject_duplicate_keys: false }.deserialize(deserializer)
 }
 
 /// Deserialize a `serde_json::Map<String, Value>` with an explicit estimated heap byte budget.
 pub fn deserialize_bounded_map<'de, D: Deserializer<'de>>(deserializer: D, budget: usize) -> std::result::Result<Map<String, Value>, D::Error> {
     let mut remaining = budget;
-    deserializer.deserialize_map(BoundedMapVisitor(&mut remaining))
+    deserializer.deserialize_map(BoundedMapVisitor { remaining: &mut remaining, reject_duplicate_keys: false })
 }
 
 /// Deserialize a typed value directly from JSON text while bounding any untyped `deserialize_any`
@@ -108,7 +112,7 @@ pub fn from_str_bounded_streaming<'de, T: de::Deserialize<'de>>(s: &'de str, bud
 /// workspace's shared [`solidcraft_geom::path_de::ValuePathDeserializer`] so document types do
 /// not monomorphize `BudgetedDeserializer` or `serde_json::de::Deserializer<StrRead>`.
 pub fn from_str_bounded_typed<T: de::DeserializeOwned>(s: &str, budget: usize) -> std::result::Result<T, serde_json::Error> {
-    let value = from_str_bounded(s, budget)?;
+    let value = from_str_bounded_opts(s, budget, true)?;
     solidcraft_geom::path_de::from_value_ref(&value)
 }
 
@@ -128,7 +132,10 @@ pub(crate) fn deserialize_options_value<'de, D: Deserializer<'de>>(deserializer:
     deserialize_bounded_value(deserializer, MAX_OPTIONS_VALUE_BYTES)
 }
 
-struct BoundedValueSeed<'a>(&'a mut usize);
+struct BoundedValueSeed<'a> {
+    remaining: &'a mut usize,
+    reject_duplicate_keys: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
     type Value = Value;
@@ -162,12 +169,12 @@ impl<'de> Visitor<'de> for BoundedValueSeed<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Value, E> {
-        charge(self.0, value.len())?;
+        charge(self.remaining, value.len())?;
         Ok(Value::String(value.to_owned()))
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> std::result::Result<Value, E> {
-        charge(self.0, value.len())?;
+        charge(self.remaining, value.len())?;
         Ok(Value::String(value))
     }
 
@@ -186,17 +193,19 @@ impl<'de> Visitor<'de> for BoundedValueSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
         let mut vec = Vec::new();
         let mut accounted_cap = 0usize;
-        while let Some(elem) = seq.next_element_seed(BoundedValueSeed(&mut *self.0))? {
+        while let Some(elem) =
+            seq.next_element_seed(BoundedValueSeed { remaining: &mut *self.remaining, reject_duplicate_keys: self.reject_duplicate_keys })?
+        {
             if vec.len() == vec.capacity() {
                 let next_cap = if vec.capacity() == 0 { 4 } else { vec.capacity().saturating_mul(2) };
                 let delta = next_cap.saturating_sub(accounted_cap).saturating_mul(VALUE_SIZE);
-                charge(self.0, delta)?;
+                charge(self.remaining, delta)?;
                 accounted_cap = next_cap;
             }
             vec.push(elem);
             if vec.capacity() > accounted_cap {
                 let delta = (vec.capacity() - accounted_cap).saturating_mul(VALUE_SIZE);
-                charge(self.0, delta)?;
+                charge(self.remaining, delta)?;
                 accounted_cap = vec.capacity();
             }
         }
@@ -204,7 +213,7 @@ impl<'de> Visitor<'de> for BoundedValueSeed<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Value, A::Error> {
-        BoundedMapVisitor(self.0).visit_map(map).map(Value::Object)
+        BoundedMapVisitor { remaining: self.remaining, reject_duplicate_keys: self.reject_duplicate_keys }.visit_map(map).map(Value::Object)
     }
 }
 
@@ -239,7 +248,10 @@ impl Visitor<'_> for BoundedKeySeed<'_> {
     }
 }
 
-struct BoundedMapVisitor<'a>(&'a mut usize);
+struct BoundedMapVisitor<'a> {
+    remaining: &'a mut usize,
+    reject_duplicate_keys: bool,
+}
 
 impl<'de> Visitor<'de> for BoundedMapVisitor<'_> {
     type Value = Map<String, Value>;
@@ -253,9 +265,13 @@ impl<'de> Visitor<'de> for BoundedMapVisitor<'_> {
         let mut first = true;
         loop {
             let overhead = if first { MAP_FIRST_ENTRY_OVERHEAD } else { MAP_EXTRA_ENTRY_OVERHEAD };
-            let Some(key) = access.next_key_seed(BoundedKeySeed { remaining: &mut *self.0, overhead })? else { break };
+            let Some(key) = access.next_key_seed(BoundedKeySeed { remaining: &mut *self.remaining, overhead })? else { break };
             first = false;
-            let value = access.next_value_seed(BoundedValueSeed(&mut *self.0))?;
+            if self.reject_duplicate_keys && map.contains_key(&key) {
+                return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
+            }
+            let value =
+                access.next_value_seed(BoundedValueSeed { remaining: &mut *self.remaining, reject_duplicate_keys: self.reject_duplicate_keys })?;
             map.insert(key, value);
         }
         Ok(map)
@@ -482,7 +498,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'_, D
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
         charge::<D::Error>(self.remaining, VALUE_SIZE)?;
-        let value = BoundedValueSeed(&mut *self.remaining).deserialize(self.inner)?;
+        let value = BoundedValueSeed { remaining: &mut *self.remaining, reject_duplicate_keys: false }.deserialize(self.inner)?;
         value.deserialize_any(visitor).map_err(de::Error::custom)
     }
 
@@ -1774,5 +1790,29 @@ mod tests {
         assert_eq!(rec, DocRecord { id: 9, cmd: TaggedCmd::Ping { v: 42 } });
         let rec_empty: DocRecord = from_str_bounded_typed(r#"{"id":10,"type":"empty"}"#, 1 << 20).unwrap();
         assert_eq!(rec_empty, DocRecord { id: 10, cmd: TaggedCmd::Empty });
+
+        // Duplicate canonical + alias spellings must be rejected.
+        let dup_alias = serde_json::json!({
+            "kind": "fast",
+            "mode": "best",
+            "shape": "empty"
+        });
+        assert!(solidcraft_geom::path_de::deserialize_value::<Params>(&dup_alias).is_err());
+
+        // Typed JSON reads must reject duplicate object keys.
+        let dup_key = from_str_bounded_typed::<DocRecord>(r#"{"id":1,"id":2,"type":"empty"}"#, 1 << 20);
+        assert!(dup_key.is_err());
+
+        // Adjacently tagged unit variants accept absent or null content and reject non-null content.
+        #[derive(Debug, PartialEq, DeserializePath)]
+        #[serde(tag = "t", content = "c", deny_unknown_fields)]
+        enum Adj {
+            Unit,
+            Val(u32),
+        }
+        assert_eq!(solidcraft_geom::path_de::deserialize_value::<Adj>(&serde_json::json!({"t": "Unit"})).unwrap(), Adj::Unit);
+        assert_eq!(solidcraft_geom::path_de::deserialize_value::<Adj>(&serde_json::json!({"t": "Unit", "c": null})).unwrap(), Adj::Unit);
+        assert!(solidcraft_geom::path_de::deserialize_value::<Adj>(&serde_json::json!({"t": "Unit", "c": 5})).is_err());
+        assert_eq!(solidcraft_geom::path_de::deserialize_value::<Adj>(&serde_json::json!({"t": "Val", "c": 9})).unwrap(), Adj::Val(9));
     }
 }

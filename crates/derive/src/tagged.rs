@@ -600,11 +600,15 @@ fn expand_tagged(input: &DeriveInput, backend: Backend) -> syn::Result<Tokens> {
                 Fields::Unit => {
                     if deny {
                         quote! {
-                            __r.deny_unknown(&[])?;
+                            let _: ::core::option::Option<()> = __r.opt_key(#content_field)?;
+                            __r.deny_unknown(&[#content_field])?;
                             Ok(Self::#v_ident)
                         }
                     } else {
-                        quote!(Ok(Self::#v_ident))
+                        quote! {
+                            let _: ::core::option::Option<()> = __r.opt_key(#content_field)?;
+                            Ok(Self::#v_ident)
+                        }
                     }
                 }
                 Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
