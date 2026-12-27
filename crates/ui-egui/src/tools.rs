@@ -13,7 +13,14 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.library.add", reason: "stores a profile in the design from its parameters; the Frame Member dialog calls it with a chosen file" }),
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.library.edit", reason: "changes a stored profile from its parameters" }),
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.library.list", reason: "only reads the design's profiles" }),
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.library.remove", reason: "removes a stored profile named by its parameters" }),
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.library.replace", reason: "moves members from one named profile to another" }),
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "frame.profile.points", reason: "only reads a profile's placement points" }),
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
