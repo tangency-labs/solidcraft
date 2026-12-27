@@ -1472,7 +1472,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 items: Some(list.clone()),
             }));
         }
-        serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

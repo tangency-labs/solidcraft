@@ -334,13 +334,13 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             && !path.and_then(Value::as_str).is_some_and(crate::cmd::usable_path)
         {
             let only = json!({"path": path.cloned().unwrap_or(Value::Null)});
-            return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
+            return super::path_de::deserialize_value::<InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
         if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(whole("give either matrix or translate, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

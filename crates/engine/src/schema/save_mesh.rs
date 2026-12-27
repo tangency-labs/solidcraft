@@ -106,7 +106,7 @@ fn leave_unread(value: &mut Value) {
 fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<SaveMeshKeys, D::Error> {
     let mut value = Value::deserialize(d)?;
     leave_unread(&mut value);
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
+    super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
 /// Save bodies as a mesh file: binary or ASCII STL, 3MF, or 3MF with a face tag on each triangle.

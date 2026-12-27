@@ -735,7 +735,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -1011,7 +1011,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1588,7 +1588,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

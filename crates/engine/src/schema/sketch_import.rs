@@ -174,7 +174,7 @@ fn leave_unread(value: &mut Value) {
 fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Error> {
     let mut value = Value::deserialize(d)?;
     leave_unread(&mut value);
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
+    super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
 /// Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is
@@ -499,7 +499,7 @@ impl<'de> Deserialize<'de> for InsertAirfoilParams {
         {
             keys.remove("path");
         }
-        serde_path_to_error::deserialize(&value).map(InsertAirfoilParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertAirfoilParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
