@@ -1153,7 +1153,9 @@ const THINNER: f64 = 1e-3;
 ///   inset and the other's meet at an edge or not: that they meet says nothing of a second place
 ///   where one passes the other. The face it is the inset of is no exception, nor one that runs on
 ///   smoothly from that.
-/// - A face proved so up to its edges and with them leaves nothing to ask of its edges.
+/// - A face proved so up to its edges and with them leaves nothing to ask of its edges, but for one
+///   whose curve may lie farther from it than [`THINNER`] of the wall, as a seam that was mended:
+///   that one is proved by itself.
 ///
 /// The wall is proved to [`THINNER`], and less `body`, the tolerance of the body the cavity was made
 /// in. No more is allowed for, however much more an edge of the cavity states for itself: its
@@ -1233,10 +1235,12 @@ pub(super) fn keeps_wall(
             }
         }
         for (e, curve, part) in &edges {
-            // (one face it bounds proved with its edges is proof for it too)
-            if edge::faces(cavity, *e, None)?
-                .iter()
-                .any(|f| wholes.contains(f))
+            // (one face it bounds proved with its edges is proof for it too, where its curve lies on
+            // that face to what a wall may be thinner by: one off it by more is proved itself)
+            if edge::tolerance(cavity, *e)? <= wall * THINNER
+                && edge::faces(cavity, *e, None)?
+                    .iter()
+                    .any(|f| wholes.contains(f))
             {
                 continue;
             }

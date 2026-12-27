@@ -261,7 +261,12 @@ impl Lines {
 
 /// The condition of the module docs: whether no point the base `all` has over the parameters of `s` is
 /// nearer to the inset over `a`, `above` it on its `side`, than `above`.
+///
+/// # Errors
+///
+/// Those of the arithmetic; a cancellation.
 pub(super) fn keeps_off(
+    k: &Kernel,
     all: &Rc<Part>,
     lines: &Lines,
     (a, above, side): (&Part, f64, f64),
@@ -288,6 +293,7 @@ pub(super) fn keeps_off(
     };
     let mut work = vec![Rc::clone(all)];
     while let Some(part) = work.pop() {
+        k.check_cancelled(super::clearance::OP)?;
         if !meets(part.uv, rect) {
             continue;
         }

@@ -128,9 +128,13 @@ impl Trims {
 
     /// Whether one of them may cross the rectangle `uv`. Each is halved until its hull lies
     /// beside the rectangle or is no larger than it, so the answer gets as fine as the pieces do.
-    fn cross(&self, uv: [f64; 4]) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    fn cross(&self, k: &Kernel, uv: [f64; 4]) -> Result<bool> {
         let Some(segments) = &self.0 else {
-            return true;
+            return Ok(true);
         };
         let [u0, u1, v0, v1] = uv;
         for segment in segments {
@@ -141,6 +145,7 @@ impl Trims {
             let least = segment.iter().fold(f64::INFINITY, |m, [_, _, w]| m.min(*w));
             let mut work = vec![(segment.clone(), 0_usize)];
             while let Some((part, level)) = work.pop() {
+                k.check_cancelled(OP)?;
                 let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
                 for [x, y, w] in &part {
                     let at = [x / w, y / w];
@@ -154,21 +159,21 @@ impl Trims {
                 let err = gamma(3 * part.len() * level + 3) * size;
                 let widen = err * (1.0 + size / least) / (least - err) + gamma(2) * size / least;
                 if widen.is_nan() || least <= err {
-                    return true;
+                    return Ok(true);
                 }
                 let ([ul, vl], [uh, vh]) = (lo.map(|x| x - widen), hi.map(|x| x + widen));
                 if uh < u0 || ul > u1 || vh < v0 || vl > v1 {
                     continue;
                 }
                 if (uh - ul <= u1 - u0 && vh - vl <= v1 - v0) || level == TRIM_HALVINGS {
-                    return true;
+                    return Ok(true);
                 }
                 let (low, high) = halves(&part);
                 work.push((low, level + 1));
                 work.push((high, level + 1));
             }
         }
-        false
+        Ok(false)
     }
 }
 
@@ -197,7 +202,7 @@ impl Grouped {
         if let Some(known) = part.on.get() {
             return Ok(*known);
         }
-        let on = if self.face.crossed(part.uv) && self.trims.cross(part.uv) {
+        let on = if self.face.crossed(part.uv) && self.trims.cross(k, part.uv)? {
             None
         } else {
             uv_classified(k, b, &self.face, part.uv, false)?
@@ -444,7 +449,7 @@ impl FaceClearance {
                 continue;
             }
             if let Some(lines) = own_base {
-                if keeps_off(from, lines, (&a, *above, *side), &s, binomials)? {
+                if keeps_off(k, from, lines, (&a, *above, *side), &s, binomials)? {
                     continue;
                 }
             }

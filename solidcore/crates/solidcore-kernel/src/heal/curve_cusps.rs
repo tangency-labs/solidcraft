@@ -120,7 +120,10 @@ pub struct HealedTrim {
     pub edge: EdgeId,
     /// Face owning the edge use.
     pub face: FaceId,
-    /// Certified upper bound on `|C(t) - S(W(t))|` across the edge interval, mm.
+    /// Certified upper bound on `|C(t) - S(W(t))|` across the edge interval, mm. For a trim whose
+    /// sharp stretch was bridged (`bridges`), `S` is the net the face is evaluated by: where that
+    /// net is fitted to an offset, how far it is from the offset is the face's own bound and is not
+    /// in here.
     pub certified_gap: f64,
 }
 
