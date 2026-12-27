@@ -13300,7 +13300,7 @@ fn note_over(h: &mut Harness, p: Vec2) -> u64 {
 /// beside the note the line is still the section's.
 #[test]
 fn a_note_over_a_cutting_line_is_clicked_and_dragged_itself() {
-    let (mut h, _, section) = plate_section(json!({"kind": "full", "points": [[50.0, -60.0], [50.0, 80.0]], "arrows": "right"}));
+    let (mut h, front, section) = plate_section(json!({"kind": "full", "points": [[50.0, -60.0], [50.0, 80.0]], "arrows": "right"}));
     // The line runs up x 140 from 145 to 215 on the sheet, its grips at both ends and at 180.
     let cut = section_kept(&h, section).0;
     let note = note_over(&mut h, Vec2::new(140.0, 160.0));
@@ -13323,6 +13323,28 @@ fn a_note_over_a_cutting_line_is_clicked_and_dragged_itself() {
         h.app.run("edit.undo", json!({})).unwrap();
         settle(&mut h);
     }
+
+    // So does a weld symbol, by its text over the line.
+    let known = cut_now(&mut h, section).over;
+    let text = |h: &mut Harness| {
+        let over = cut_now(h, section).over;
+        let corners = over.iter().find(|one| !known.contains(one)).expect("the weld symbol's text on the sheet");
+        (corners[0] + corners[2]) * 0.5
+    };
+    let weld = add_weld_symbol(&mut h, &solidcraft_engine::doc::ids::encode(front), [0.0, 25.0]);
+    settle(&mut h);
+    let over_line = json!([140.0 - text(&mut h).x, 25.0]);
+    h.app.run("drawing.manual_weld.edit", json!({"weld": solidcraft_engine::doc::ids::encode(weld), "set": {"at": over_line}})).unwrap();
+    settle(&mut h);
+    let grab = text(&mut h);
+    assert!((grab.x - 140.0).abs() < 0.5 && grab.y < 214.0, "its text is over the line: {grab:?}");
+    let at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().weld_annotation(weld).unwrap().at);
+    let (from, undo) = (at(&h), h.app.session.undo.len());
+    h.app.session.selection.clear();
+    h.step(&json!({"drag": [on_screen(grab.x, grab.y), on_screen(grab.x + 20.0, grab.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    assert!((at(&h) - from - Vec2::new(20.0, 0.0)).len() < 0.5, "the weld symbol moved: {from:?} -> {:?}", at(&h));
+    assert_eq!((section_kept(&h, section).0, h.app.session.undo.len()), (cut, undo + 1), "the cut stays, in one undo step");
 }
 
 /// A double-click on a note that lies over a section's arrow edits the note's text (#32741): the section
