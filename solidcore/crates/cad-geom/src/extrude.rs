@@ -3,8 +3,50 @@
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
+use crate::vec_geom::Vec3Geom;
 use cad_values::{Plane, Vec2, Vec3};
 use std::f64::consts::FRAC_PI_4;
+
+/// A bounded curve's extrusion end. Entirely on one side it begins at the
+/// nearest level; across the start it ends on the side of the pick, positive at zero.
+#[must_use]
+pub fn reference_curve_end(plane: &Plane, range: [f64; 2], pick: Vec3) -> Option<Vec3> {
+    let [lo, hi] = range;
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || !pick.is_finite() {
+        return None;
+    }
+    let n = plane.normal();
+    let h = if lo > 0.0 {
+        lo
+    } else if hi < 0.0 {
+        hi
+    } else if (pick - plane.origin).dot(n) < 0.0 {
+        lo
+    } else {
+        hi
+    };
+    Some(plane.origin + n * h)
+}
+
+/// An infinite axis has an extrusion end only when it stays at one height.
+#[must_use]
+pub fn reference_axis_end(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
+    if !origin.is_finite() {
+        return None;
+    }
+    let direction = direction.normalized()?;
+    (direction.dot(plane.normal()).abs() <= 1e-12).then_some(origin)
+}
+
+/// The nearest exact vertex among the supplied topological points.
+pub fn reference_vertex_at(points: impl Iterator<Item = Vec3>, pick: Vec3) -> Option<Vec3> {
+    if !pick.is_finite() {
+        return None;
+    }
+    points
+        .filter(|p| p.is_finite())
+        .min_by(|a, b| a.dist(pick).total_cmp(&b.dist(pick)))
+}
 
 /// The neutral section of a wall, on the profile or through the midpoint
 /// of the drawn path. The default pull points out of the extrusion.
@@ -108,6 +150,45 @@ pub fn draft_over(offset: f64, height: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_curve_ends_at_the_near_side_or_the_picked_side_of_the_start() {
+        for (range, pick, want) in [
+            ([5.0, 20.0], 10.0, 5.0),
+            ([-20.0, -5.0], -10.0, -5.0),
+            ([-5.0, 20.0], 10.0, 20.0),
+            ([-5.0, 20.0], -1.0, -5.0),
+            ([0.0, 20.0], 0.0, 20.0),
+            ([12.0, 12.0], 0.0, 12.0),
+        ] {
+            assert_eq!(
+                reference_curve_end(&Plane::XY, range, Vec3::new(40.0, 0.0, pick)),
+                Some(Vec3::new(0.0, 0.0, want))
+            );
+        }
+        assert!(reference_curve_end(&Plane::XY, [f64::NAN, 1.0], Vec3::ZERO).is_none());
+        assert!(reference_curve_end(&Plane::XY, [2.0, 1.0], Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn only_an_axis_at_one_height_gives_an_end() {
+        let origin = Vec3::new(10.0, 0.0, 25.0);
+        assert_eq!(
+            reference_axis_end(&Plane::XY, origin, Vec3::X),
+            Some(origin)
+        );
+        assert!(reference_axis_end(&Plane::XY, origin, Vec3::Z).is_none());
+        assert!(reference_axis_end(&Plane::XY, origin, Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_vertex_is_selected_from_exact_topological_points() {
+        let points = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 20.0)];
+        assert_eq!(
+            reference_vertex_at(points.into_iter(), Vec3::new(0.0, 0.0, 19.0)),
+            Some(points[1])
+        );
+    }
 
     /// A wall leaning 45 degrees moves as far across as along; the lean is found again from
     /// where the wall ends, whichever way it leans and runs.

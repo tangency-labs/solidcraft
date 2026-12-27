@@ -40,6 +40,9 @@ fn rim_error(error: rational_rim::SplineError) -> RimError {
 }
 
 impl Curves for Solidcore {
+    fn axis_range(&self, source: &Curve, interval: [f64; 2], origin: Vec3, axis: Vec3) -> Result<[f64; 2], CurveRefused> {
+        curve::axis_range(source, interval, origin.into(), axis.into()).map_err(refused)
+    }
     fn rational_rim_gap(
         &self,
         first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,

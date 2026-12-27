@@ -25137,8 +25137,8 @@ fn feature_tools_with_constructor(
             // To / From Object on a construction plane or point is found where it is now (#8527):
             // its point stands for the level through it, and a slanted plane for the end itself.
             let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
-            let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
-            let from_at = extent.from_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
+            let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions, extent.to.map(|p| p.0))).transpose()?;
+            let from_at = extent.from_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions, extent.from.map(|p| p.0))).transpose()?;
             let from_face = extent.from.filter(|_| extent.from_ref.is_none()).and_then(|p| object_face_at_level(&tst, from_name, p.0, &ss.plane));
             let from = match (&from_at, extent.from) {
                 (Some(ReferenceEnd::Level(h)), _) => *h,
@@ -25365,7 +25365,7 @@ fn feature_tools_with_constructor(
                     let h = match &extent.to2_ref {
                         // A construction plane or point is found where it is now (#8527), as for the
                         // first side. It has no face, so no body joins for it.
-                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
+                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions, Some(p.0))? {
                             ReferenceEnd::Level(h) => h,
                             ReferenceEnd::Slanted(_) => {
                                 return Err(DocError::Invalid(
@@ -37155,8 +37155,15 @@ impl ReferenceEnd {
 /// [`ReferenceEnd`] of `r` for profiles `regions` around `centre` on `plane` (#8527). A plane
 /// that keeps one level over the profiles is parallel to the sketch. A plane the extrusion runs
 /// along never meets the profiles, so it is refused.
-fn reference_end(ctx: &crate::construct::Ctx, r: &crate::ObjectRef, plane: &Plane, centre: Vec3, regions: &[Region2]) -> Result<ReferenceEnd> {
-    Ok(match crate::construct::object_at(ctx, r)? {
+fn reference_end(
+    ctx: &crate::construct::Ctx,
+    r: &crate::ObjectRef,
+    plane: &Plane,
+    centre: Vec3,
+    regions: &[Region2],
+    pick: Option<Vec3>,
+) -> Result<ReferenceEnd> {
+    Ok(match crate::construct::extrude_reference_at(ctx, r, plane, pick)? {
         crate::construct::ObjectAt::Point(q) => ReferenceEnd::Level(level_along(plane, q)),
         crate::construct::ObjectAt::Plane(pl) => {
             let Ok(level) = level_on(plane, centre, &pl) else {

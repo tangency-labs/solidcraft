@@ -24,6 +24,21 @@ use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
+/// Exact extrema of the curve along `axis`, measured from `origin`.
+pub fn axis_range(
+    curve: &Curve,
+    interval: [f64; 2],
+    origin: solidcraft_kernel_api::record::Vec3,
+    axis: solidcraft_kernel_api::record::Vec3,
+) -> Result<[f64; 2], CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.axis_range(curve, interval, origin, axis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// A certified upper bound on the gap between two complete fitted rims, each its pieces in order:
 /// a rational restriction and the interval of the rim it covers. Each flag reverses the
 /// corresponding rim. `None` means the tolerance could not be certified.

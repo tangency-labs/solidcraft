@@ -10527,6 +10527,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         }
     }
     crate::dialogs::section::note_point(app, &mut d, hit, &sel);
+    crate::dialogs::note_extrude_object_pick(&mut d, target, hit, &sel);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {

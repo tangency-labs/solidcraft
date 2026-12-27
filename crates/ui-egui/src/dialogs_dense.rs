@@ -1213,7 +1213,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.extra.remove("to_next");
             }
-            d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, TO_OBJECT, EXTRUDE_OBJECT_ACCEPT, extent == 1);
             if picked_extent
                 && extent == 1
                 && let Some(at) = d.inputs.iter().position(|i| i.label == TO_OBJECT)
@@ -1251,7 +1251,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if two_sided(*direction) {
                 if mode != new_mode && d.mode_drafts.second_to_object {
-                    d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
+                    d.mode_drafts.pick(&mut d.inputs, &mut d.active, TO_OBJECT2, EXTRUDE_OBJECT_ACCEPT, true);
                 }
                 let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
                 render(
@@ -1259,14 +1259,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"]).reveals(&[TO_OBJECT2])],
                 );
                 *all2 = extent2 == 2;
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
+                d.mode_drafts.pick(&mut d.inputs, &mut d.active, TO_OBJECT2, EXTRUDE_OBJECT_ACCEPT, extent2 == 1);
                 match extent2 {
                     0 => enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]),
                     1 => enter |= render(host, [Field::expr("to_offset2", "ui.extrude_to_offset_2", to_offset2, "")]),
                     _ => {}
                 }
             } else {
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
+                d.mode_drafts.pick(&mut d.inputs, &mut d.active, TO_OBJECT2, EXTRUDE_OBJECT_ACCEPT, false);
             }
             if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
@@ -1376,7 +1376,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
+                d.mode_drafts.pick(&mut d.inputs, &mut d.active, FROM_OBJECT, EXTRUDE_OBJECT_ACCEPT, start_mode == 2);
                 // Offset and From Object both show the Offset row: a switch between them keeps
                 // the offset typed there. Profile Plane hides it and gets it back on return.
                 if (old_start == 0) != (start_mode == 0) {

@@ -15,10 +15,13 @@
 //! | [`Curve::global_curve_self_intersect`]            | `SmCurve::GlobalCurveSelfIntersect`              |
 //! | [`Curve::calculate_tight_bounding_box`]           | `CalculateTightBoundingBox` (virtual: `SmCurve`, the `SmLine` override) |
 //! | [`Curve::calculate_tight_pseudo_box`], [`Curve::calculate_tight_pseudo_box_into`] | `SmCurve::CalculateTightPseudoBox` |
+//! | [`Curve::axis_range`]                          | Kernel's directional extrema query               |
 //! | [`Curve::is_on_plane`], [`is_on_plane_base`]      | `IsOnPlane` (virtual: `SmCurve`, the `SmBSplineCurve` override) |
 //! | [`Curve::is_on_positive_side_of_planes`]          | `SmCurve::IsOnPositiveSideOfPlanes`              |
 //!
 //! Deviations:
+//! - **Directional extrema.** `axis_range` places a copy in the requested frame and
+//!   uses the existing tight-box construction, so the full curve sets its range.
 //! - **Projected Single maxima (#13698).** Definition enclosures and feasible
 //!   witnesses replace the incomplete stationary search; subdivision is bounded
 //!   to 32,768 boxes and depth 128 in `projected_pair`. Proof failures propagate.
@@ -1772,6 +1775,31 @@ impl Curve {
             add(*pt);
         }
         Ok(())
+    }
+
+    /// The extrema of `(point - origin) · axis` over a finite interval. The curve is
+    /// rigidly placed with that axis as Z, then the existing tight-box construction
+    /// includes its ends, discontinuities and all coordinate turning points.
+    pub fn axis_range(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        origin: Point3,
+        axis: Vec3,
+    ) -> Result<[f64; 2]> {
+        let [unit, _, _] = axis.make_unit_ortho_vectors(None)?;
+        let mut frame = crate::geom::axis2_placement::Axis2Placement::from_plane(unit, 0.0);
+        frame.set_origin(origin);
+        let mut local = self.clone();
+        local.transform(k, &frame.invert(), None)?;
+        let bounds = local.calculate_tight_bounding_box(k, interval)?;
+        if !bounds.is_defined() {
+            return Err(SolidError::InvalidInput {
+                operation: "curve::axis_range",
+                reason: "the curve has no finite directional range",
+            });
+        }
+        Ok([bounds.min().z, bounds.max().z])
     }
 
     /// `CalculateTightBoundingBox`: the axis aligned box of the curve over `interval`

@@ -2479,3 +2479,46 @@ fn extrude_to2_a_plane_or_a_construction_point_passes_the_strict_check() {
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
     }
 }
+
+/// The public Extrude schema and its reader describe the same reference vocabulary for all
+/// three object rows. Hole and Revolve retain their narrower target types.
+#[test]
+fn extrude_object_schema_accepts_geometry_references_and_checks_the_side_pick() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for target in [
+        json!([50, 0, 25]),
+        json!({"point": [50, 0, 25]}),
+        json!({"vertex": [50, 0, 25]}),
+        json!({"edge": [55, 0, 25]}),
+        json!({"face": [55, 5, 25]}),
+        json!({"plane": "Target"}),
+        json!("Target"),
+        json!({"construct_point": "Point1"}),
+        json!({"axis": "X"}),
+        json!({"sketch": "Guide", "point": "p1"}),
+        json!({"sketch": "Guide", "curve": "l1", "at": [50, 0, 20]}),
+        json!({"type": "sketch_curve", "sketch": 1, "curve": "l1", "at": [50, 0, -5]}),
+        json!({"type": "origin"}),
+    ] {
+        for key in ["to", "from", "to2"] {
+            let mut params = json!({"sketch": "Base", "distance": 10});
+            params[key] = target.clone();
+            assert!(conforms(schema, schema, &params), "{params}");
+            assert!(serde_json::from_value::<ExtrudeParams>(params.clone()).is_ok(), "{params}");
+        }
+    }
+    for target in [
+        json!({"sketch": "Guide", "curve": "l1", "at": true}),
+        json!({"sketch": "Guide", "curve": "l1", "at": [0, 0]}),
+        json!({"axis": "X", "at": [0, 0, 1e10]}),
+    ] {
+        let params = json!({"sketch": "Base", "to": target});
+        assert!(!conforms(schema, schema, &params), "{params}");
+        assert!(serde_json::from_value::<ExtrudeParams>(params).is_err());
+    }
+    for target in [json!({"axis": "X"}), json!({"edge": [50, 0, 25]}), json!({"sketch": "Guide", "curve": "l1"})] {
+        assert!(serde_json::from_value::<crate::schema::types::HoleToObject>(target.clone()).is_err());
+        assert!(serde_json::from_value::<crate::schema::types::RevolveToObject>(target).is_err());
+    }
+}

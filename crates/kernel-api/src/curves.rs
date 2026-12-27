@@ -131,6 +131,8 @@ impl CurveAt {
 
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
+    /// Exact extrema along the unit `axis`, relative to `origin`, over `interval`.
+    fn axis_range(&self, curve: &Curve, interval: [f64; 2], origin: Vec3, axis: Vec3) -> Result<[f64; 2], CurveRefused>;
     /// Certify the maximum gap across both complete fitted rims. Each flag reverses the
     /// corresponding rim. `None` means the given tolerance could not be certified.
     fn rational_rim_gap(

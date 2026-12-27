@@ -733,6 +733,26 @@ impl Mapper<'_> {
         Some(self.make_in(&q, false).unwrap_or(q))
     }
 
+    /// Extrude's geometry references keep their ids and names; only their coordinate picks
+    /// move into the active component, as a bare To / From Object point does.
+    fn extrude_object(&mut self, v: &Value, face: bool) -> Option<Value> {
+        let Some(object) = v.as_object().filter(|_| xyz_array(v).is_none()) else {
+            return self.object_point(v, face);
+        };
+        if object.contains_key("plane") {
+            return self.object_point(v, face);
+        }
+        let mut out = object.clone();
+        for key in ["point", "face", "edge", "vertex", "at", "p"] {
+            if let Some(point) = object.get(key).filter(|point| vec3(point).is_some())
+                && let Some(local) = self.object_point(point, face)
+            {
+                out.insert(key.into(), local);
+            }
+        }
+        Some(Value::Object(out))
+    }
+
     fn make(&mut self, v: &Value) -> Option<Value> {
         self.make_in(v, true)
     }
@@ -2621,6 +2641,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Object if id == "solid.extrude" => m.extrude_object(v, face_profile(obj)),
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),

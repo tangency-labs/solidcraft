@@ -203,10 +203,8 @@ pub struct ExtrudeParams {
     /// Two Sides: the second side runs through everything in the way instead of `distance2`.
     #[serde(default)]
     pub through_all2: Option<bool>,
-    /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
-    /// sketch (To Object for the second side), or up to a plane parallel to the sketch or a
-    /// construction point, followed when it moves, instead of `distance2`. A curved or slanted
-    /// face or plane is not supported yet and is refused.
+    /// Two Sides: the second side uses the same target references as `to`, instead of
+    /// `distance2`. A curved or slanted face or plane is not supported here and is refused.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToObject2")]
     pub to2: Option<ToObject2>,
@@ -224,8 +222,9 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ConventionParam")]
     pub convention: Option<ConventionParam>,
-    /// Extrude up to this face, vertex or point (To Object), or up to a plane or a construction
-    /// point, followed when it moves.
+    /// Extrude to a fixed point or a geometry reference (To Object): a face, vertex, edge,
+    /// sketch point or curve, origin/construction plane, axis or point. References follow their
+    /// geometry on every rebuild. Optional `at` on a curve reference selects the picked side.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToObject")]
     pub to: Option<ToObject>,
@@ -252,9 +251,9 @@ pub struct ExtrudeParams {
     /// over a bore in it, ends on it instead of being refused. Default: false.
     #[serde(default)]
     pub extend_to_face: Option<bool>,
-    /// Start at this face or point (From Object), or at a plane or a construction point,
-    /// followed when it moves. On a flat face or a plane at a slant the start follows its slope,
-    /// and a distance moves it along the extrusion.
+    /// Start at a fixed point or the same geometry references as `to` (From Object), followed
+    /// when they move. On a flat face or a plane at a slant the start follows its slope, and a
+    /// distance moves it along the extrusion.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FromObject")]
     pub from: Option<FromObject>,
