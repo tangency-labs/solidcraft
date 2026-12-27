@@ -438,7 +438,9 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
         })
         .collect();
 
-    // a single row of another length on a round's own circle, bending the same way, is of it
+    // a single row of another length on a round's own circle, bending the same way, is of it when
+    // it is no longer than the round's own rows (its last row, cut short), never a longer straight
+    // band whose two circles happen to sit on the arc
     let same_way = |j: usize, k: usize| {
         turns
             .get(j)
@@ -451,6 +453,17 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
             && let Some((centre, radius)) = arc_of(run.circles(circles))
         {
             let (start, end) = (run.rows.start, run.rows.end);
+            let round_step = run
+                .rows
+                .clone()
+                .filter_map(|row| steps.get(row).copied().map(length))
+                .fold(0.0_f64, f64::max);
+            let shorter = |row: usize| {
+                steps
+                    .get(row)
+                    .copied()
+                    .is_some_and(|s| length(s) <= round_step + 2.0 * tol)
+            };
             let on = |r: Option<&Run>, circle: usize| {
                 r.is_some_and(|r| r.kind == RunKind::Straight && r.rows.len() == 1)
                     && circles
@@ -460,6 +473,7 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
             if let Some(before) = i.checked_sub(1)
                 && start > 0
                 && on(out.get(before), start - 1)
+                && shorter(start - 1)
                 && same_way(start - 1, start)
             {
                 out.remove(before);
@@ -469,7 +483,8 @@ pub fn runs(circles: &[Circle], tol: f64) -> Option<Vec<Run>> {
                 }
                 continue;
             }
-            if on(out.get(i + 1), end + 1) && end > 1 && same_way(end - 1, end - 2) {
+            if on(out.get(i + 1), end + 1) && end > 1 && shorter(end) && same_way(end - 1, end - 2)
+            {
                 out.remove(i + 1);
                 if let Some(r) = out.get_mut(i) {
                     r.rows.end = end + 1;
@@ -752,6 +767,24 @@ mod tests {
             [(0..3, RunKind::Round)]
         );
         assert_eq!(kinds(&on(&[60.0, 75.0, 90.0])), [(0..2, RunKind::Round)]);
+        // A single row longer than the round's own rows whose far circle happens to lie on the
+        // arc (e.g. a straight foot whose ball centre sits half-way up it) is a face of its own,
+        // not a cut-short end row of the round.
+        let low = 9.0_f64.to_radians();
+        let mut foot_and_ball = vec![(-23.595 * det::sin(low), 23.595 * det::cos(low))];
+        for k in 0..=9 {
+            let a = (9.0 + 34.0 * f64::from(k) / 9.0).to_radians();
+            foot_and_ball.push((23.595 * det::sin(a), 23.595 * det::cos(a)));
+        }
+        assert_eq!(
+            kinds(&foot_and_ball),
+            [(0..1, RunKind::Straight), (1..10, RunKind::Round)]
+        );
+        foot_and_ball.reverse();
+        assert_eq!(
+            kinds(&foot_and_ball),
+            [(0..9, RunKind::Round), (9..10, RunKind::Straight)]
+        );
     }
 
     /// Two rows of facets up z, given out of order: circles (0, 2), (3, 2), (5, 1). A facet with

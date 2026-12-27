@@ -1227,6 +1227,18 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         Ok(eu3::evaluate_binormal(k, b, u, middle, false, &options)?.binormal)
     }
 
+    fn edgeuse_end_binormal(&mut self, k: &Kernel, u: Handle, vertex: Handle) -> Result<Vec3> {
+        let (arena, u) = u.edgeuse()?;
+        let (of, vertex) = vertex.vertex()?;
+        let b = self.brep_mut(arena);
+        let e = eu::edge(b, u)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
+        let at_start = of == arena && edge::start_vertex(b, e)? == Some(vertex);
+        let end = edge::interval(b, e)?.evaluate(if at_start { 0.0 } else { 1.0 });
+        let options = eu3::BinormalOptions::default();
+        Ok(eu3::evaluate_binormal(k, b, u, end, false, &options)?.binormal)
+    }
+
     fn edgeuse_normalized_evaluate(
         &mut self,
         k: &Kernel,
@@ -1640,6 +1652,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         ) = (original.object, vertex.object)
         {
             self.inner.dropped_ends.insert((u, v));
+        }
+    }
+
+    fn note_creases(&mut self, vertex: Handle, convex: bool) {
+        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
+            self.inner.creases_at.insert(v, convex);
         }
     }
 
