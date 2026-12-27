@@ -2187,7 +2187,7 @@ fn a_round_over_two_foot_chamfers_saved_by_0_73_0_says_it_came_out_differently()
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = valid_volume(&mut s, "Ring");
-    assert!((saved - 1023.579_277_686).abs() < 1e-6, "shown as saved: {saved}");
+    assert!((saved - 1_023.579_277_686).abs() < 1e-6, "shown as saved: {saved}");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("Ring came out differently"), "{said}");
     let kept = valid_volume(&mut s, "Ring");
