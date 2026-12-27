@@ -465,8 +465,26 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
-        let first = by(t, ShellRules::Usual);
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
+    let attempt = |t: f64, further: bool| {
+        let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
+        let mut first = by(t, ShellRules::Usual);
+        let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
+        if further && pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+                return first;
+            }
+            let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+            first = solidcore_ops::session::settling_by(first, || once(t, ShellRules::ClosingHairs), stands).map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((crate::failure::remember(error, code), failure))
+            });
+        }
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
             return first;
@@ -481,7 +499,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -510,13 +528,13 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
+                    gap_refusal(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                    thinner_shell_hint(thickness, &f, first, |t| attempt(t, false).is_ok())
                 }
                 _ => first,
             };

@@ -3065,6 +3065,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Radius where the sides of each wall meet the part. Zero or omitted keeps the root sharp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Root fillet")]
+        fillet: Option<Expr>,
         /// Draft both wall faces. A positive angle narrows the wall along the pull.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Draft angle")]
@@ -4297,6 +4301,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -4520,6 +4528,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -4592,6 +4604,10 @@ pub enum FeatureKind {
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
+        /// With `shown_pick`: the picks are kept in the source body's own frame, so they stay on it
+        /// when its part moves (#41126). Features saved before keep them in this feature's component.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -5046,19 +5062,28 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Keep the mesh body beside the solid instead of the solid taking its place
+        /// (`format/pending/mesh-replace-source.rs`). Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_mesh: bool,
         /// Parts of the mesh that run through each other keep their own faces instead of being
         /// united: the conversion of designs from before format 101, whose features name those
         /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         parts_apart: bool,
     },
-    /// Derive a reduced mesh without changing its upstream source.
+    /// A reduced mesh. The source's own feature is never changed.
     MeshReduce {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         triangle_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
+        /// The reduced mesh takes the source body's place and name, the source left in the timeline
+        /// only; otherwise it is a copy beside the source (`format/pending/mesh-replace-source.rs`).
+        /// Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_source: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
@@ -6767,7 +6792,7 @@ impl FeatureKind {
         }
     }
 
-    /// Short type name (timeline tooltip, `inspect`).
+    /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
             FeatureKind::NewerFileFeature { .. } => "NewerFileFeature",
@@ -7780,6 +7805,12 @@ impl Feature {
         !self.participant_features.is_empty() || self.kind.has_feature_body_inputs()
     }
 
+    /// Whether this is a Move with Copy that picks features: only an evaluation tells which bodies it
+    /// copies ([`Document::copied_bodies`]).
+    pub fn copies_by_feature(&self) -> bool {
+        matches!(&self.kind, FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty())
+    }
+
     /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
     /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
     pub fn all_target_features(&self) -> Vec<FeatureId> {
@@ -8400,6 +8431,15 @@ impl LinkedBodyProperties {
         let bytes = serde_json::to_vec(material).map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
+
+    /// [`Self::fingerprint`] of a material with its contact properties (`material.contact`). One
+    /// without any keeps the fingerprint of its definition alone, as links saved before have it.
+    pub fn fingerprint_with_contact(material: &UserMaterial, contact: Option<ContactProperties>) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let Some(contact) = contact else { return Self::fingerprint(material) };
+        let bytes = serde_json::to_vec(&(material, contact)).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
 }
 
 /// A name the design's counter hands out (`Body1`).
@@ -8501,6 +8541,12 @@ pub struct Document {
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
     #[serde(skip)]
     pub weld_touches: crate::joints::WeldTouches,
+    /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
+    /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
+    /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
+    /// the session notes it after each evaluation, on opening too.
+    #[serde(skip)]
+    pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -8659,6 +8705,11 @@ pub struct Document {
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
+    /// How each material touches others in a simulation (`material.contact`), by material name,
+    /// built-in or this design's: its friction and restitution. A material not here has none,
+    /// and the simulator uses its own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub material_contacts: std::collections::BTreeMap<String, ContactProperties>,
     /// Appearance colour per body (by body name, sRGB); it overrides the material's look.
     #[serde(default, skip_serializing_if = "crate::appearance::Appearances::is_empty")]
     pub appearances: crate::appearance::Appearances,
@@ -9347,6 +9398,7 @@ impl Document {
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
+            copied_bodies: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -9388,6 +9440,7 @@ impl Document {
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
+            material_contacts: Default::default(),
             appearances: Default::default(),
             identification: Default::default(),
             favorites: Default::default(),
@@ -9521,6 +9574,14 @@ impl Document {
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        // A rename need not evaluate the design again: the copies' sources have their new names at once.
+        if self.copied_bodies.values().flatten().any(|name| renames.contains_key(name.as_str())) {
+            for name in std::sync::Arc::make_mut(&mut self.copied_bodies).values_mut().flatten() {
+                if let Some(&new) = renames.get(name.as_str()) {
+                    *name = new.to_string();
+                }
+            }
+        }
         let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
         for f in &mut self.appearances.faces {
             if let Some(&new) = renames.get(f.body.as_str()) {
@@ -9848,6 +9909,8 @@ impl Document {
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
+            // read from the evaluation, never an edit
+            copied_bodies: _,
             body_name_log: _,
             newer_file,
             container_generator,
@@ -9894,6 +9957,7 @@ impl Document {
             triangle_edge_bodies,
             massless_bodies,
             user_materials,
+            material_contacts,
             appearances,
             identification,
             body_components,
@@ -9989,6 +10053,7 @@ impl Document {
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
             && *user_materials == other.user_materials
+            && *material_contacts == other.material_contacts
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
             && *cable_routes == other.cable_routes
@@ -10471,6 +10536,44 @@ impl Document {
     /// false for one left out with `body.mass` ([`Self::massless_bodies`]).
     pub fn adds_mass(&self, body: &str) -> bool {
         !self.massless_bodies.contains(body)
+    }
+
+    /// The contact properties of the material `body` is made of, with that material's name, when
+    /// it has usable ones (`material.contact`).
+    pub fn body_contact(&self, body: &str) -> Option<(String, ContactProperties)> {
+        let material = self.body_material(body);
+        self.material_contact(&material).map(|contact| (material, contact))
+    }
+
+    /// The contact properties of `material`, built-in or this design's (case-insensitive), when
+    /// it has usable ones.
+    pub fn material_contact(&self, material: &str) -> Option<ContactProperties> {
+        let material = material.trim();
+        self.material_contacts.iter().find(|(name, _)| name.eq_ignore_ascii_case(material)).map(|(_, c)| *c).filter(ContactProperties::is_sane)
+    }
+
+    /// Give `material` these contact properties, or none, in place of any it has.
+    pub fn set_material_contact(&mut self, material: &str, contact: Option<ContactProperties>) {
+        self.material_contacts.retain(|name, _| !name.eq_ignore_ascii_case(material));
+        if let Some(contact) = contact {
+            self.material_contacts.insert(material.to_string(), contact);
+        }
+    }
+
+    /// Give the built-in `material` the contact properties it has in `source`, when this design
+    /// has none of its own for it: what a body copied from `source` brings along. Returns
+    /// whether it did. A material `source` defines brings its own with its definition.
+    pub fn take_built_in_contact(&mut self, source: &Document, material: &str) -> bool {
+        self.fill_built_in_contact(material, source.material_contact(material))
+    }
+
+    /// [`Self::take_built_in_contact`] with the values already read from the source design.
+    pub fn fill_built_in_contact(&mut self, material: &str, contact: Option<ContactProperties>) -> bool {
+        if contact.is_none() || material_density(material).is_none() || self.material_contact(material).is_some() {
+            return false;
+        }
+        self.set_material_contact(material, contact);
+        true
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {
@@ -12123,6 +12226,8 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
     features: &'a [Feature],
+    /// [`Document::copied_bodies`].
+    copied_bodies: &'a std::collections::BTreeMap<u64, Vec<String>>,
     has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,
@@ -12131,12 +12236,17 @@ pub(crate) struct BodyCreators<'a> {
 impl<'a> BodyCreators<'a> {
     /// For a single lookup: the timeline is searched.
     pub(crate) fn search(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: None }
+        BodyCreators {
+            features: doc.lineage_features(),
+            copied_bodies: &doc.copied_bodies,
+            has_occurrences: !doc.occurrences.is_empty(),
+            index: None,
+        }
     }
 
     /// For many lookups: the timeline is indexed on the first one.
     pub(crate) fn indexed(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: Some(std::cell::OnceCell::new()) }
+        BodyCreators { index: Some(std::cell::OnceCell::new()), ..Self::search(doc) }
     }
 
     /// The last active feature whose `body_names` holds `body`, and the first slot it has there.
@@ -12214,12 +12324,16 @@ impl<'a> BodyCreators<'a> {
                 if body_features.is_empty() {
                     bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
                 } else {
-                    let seeds = self.move_copy_seeds(f.id, bodies, body_features);
-                    seeds
-                        .filter(|seeds| seeds.len() <= f.body_names.len())
-                        .and_then(|seeds| seeds.get(idx).copied())
-                        .filter(|s| *s != body)
-                        .map(CopyMaterialSources::Single)
+                    let seed = match self.copied_bodies.get(&f.id) {
+                        Some(copied) => copied.get(idx).map(String::as_str),
+                        // Not evaluated: what the timeline tells holds only while it has a source for
+                        // each copy. A body it misses would shift the ones after it.
+                        None => self
+                            .move_copy_seeds(f.id, bodies, body_features)
+                            .filter(|seeds| seeds.len() == f.body_names.len())
+                            .and_then(|seeds| seeds.get(idx).copied()),
+                    };
+                    seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
             }
             _ => None,
@@ -12227,8 +12341,11 @@ impl<'a> BodyCreators<'a> {
         sources.unwrap_or(CopyMaterialSources::None)
     }
 
-    /// Ordered live seed body names for a `Move` copy that references `body_features`, matching
-    /// `resolve_body_inputs` order so each copied output inherits its source body's material even
+    /// What the timeline tells of the bodies a `Move` copy that references `body_features` copied, for a
+    /// design no evaluation has noted them for ([`Document::copied_bodies`]). It misses the bodies a
+    /// join or cut only changed, and the pieces a join left apart.
+    ///
+    /// The names are in the order of `resolve_body_inputs`, so each copy has its source body's material even
     /// when an earlier static or feature seed is suppressed, removed, or consumed. Returns `None`
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.
@@ -12391,6 +12508,29 @@ pub struct UserMaterial {
     /// Candidate engineering data; independent of assigned mass density and optics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_card: Option<crate::physical_material::ValidatedCard>,
+}
+
+/// How a material touches others in a simulation (`material.contact`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContactProperties {
+    /// The friction coefficient before sliding starts.
+    pub static_friction: f64,
+    /// The friction coefficient while sliding.
+    pub dynamic_friction: f64,
+    /// The share of the approach speed a bounce keeps, 0 to 1.
+    #[serde(default)]
+    pub restitution: f64,
+}
+
+impl ContactProperties {
+    /// The largest friction coefficient one can hold.
+    pub const MAX_FRICTION: f64 = 100.0;
+
+    /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    pub fn is_sane(&self) -> bool {
+        let friction = |f: f64| f.is_finite() && (0.0..=Self::MAX_FRICTION).contains(&f);
+        friction(self.static_friction) && friction(self.dynamic_friction) && (0.0..=1.0).contains(&self.restitution)
+    }
 }
 
 /// Bound design-owned definitions consistently in commands and normal file loading.

@@ -30,6 +30,7 @@ use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::heal::curve_cusps::heal_short_ended_trims;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::{
@@ -65,6 +66,7 @@ use solidcore::topology::brep::local_events::{
 };
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
@@ -756,7 +758,7 @@ fn replace_wall(
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
     // (a failed heal is no change)
-    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+    match edit_brep(k, &mut made, |k, b, scope| {
         solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
     }) {
         Err(e) if e.is_cancelled() => return Err(e),
@@ -805,9 +807,12 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
-/// A shell refused by the usual rules on a body with a curved wall at a corner of four faces is
-/// made once more by the rules for such a wall ([`ShellRules::TouchingWalls`],
-/// solidcore#3776). Where that is refused too, the first refusal is the answer.
+/// A shell the validity check refuses that left a hair of an offset closing to a point is made once
+/// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
+/// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
+/// refused shell of a body with a curved wall at a corner of four faces is made once more by the
+/// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
+/// too, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -820,11 +825,29 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    crate::session::settling_by(
-        by(ShellRules::Usual),
-        || by(ShellRules::TouchingWalls),
-        |r| matches!(r, Ok(()) | Err(Error::Cancelled)),
-    )
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let left = shells_leaving_a_closing_hair();
+    let mut first = by(ShellRules::Usual);
+    let invalid = matches!(
+        first,
+        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+    );
+    if invalid && shells_leaving_a_closing_hair() != left {
+        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    }
+    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+}
+
+std::thread_local! {
+    static LEFT_A_CLOSING_HAIR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many shells this thread has asked for so far that left a hair of an offset closing to a
+/// point: the only ones [`ShellRules::ClosingHairs`] makes otherwise. Compared before and after a
+/// call, it says whether that call was one.
+#[must_use]
+pub fn shells_leaving_a_closing_hair() -> u64 {
+    LEFT_A_CLOSING_HAIR.with(std::cell::Cell::get)
 }
 
 /// The rules a shell's offset is made by.
@@ -836,6 +859,12 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// With each hair of a trimmed offset that closes to a point carried on until it does not
+    /// ([`Kernel::with_closing_hairs`], solidcraft#40953). That moves where the walls beside it
+    /// meet, and some shells the usual rules build are refused with it, so it is for a shell
+    /// [`Self::Usual`] refused, and only one that left such a hair
+    /// ([`shells_leaving_a_closing_hair`]).
+    ClosingHairs,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -856,8 +885,9 @@ pub fn shell_with_walls(
         return Err(Error::Argument);
     }
     let mut thick = Vec::new();
+    let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
-    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
+    let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
@@ -908,7 +938,11 @@ pub fn shell_with_walls(
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
-            shell_brep_full_with_walls(k, b, thickness, &open)
+            let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
+                shell_brep_full_with_walls(k, b, thickness, &open)
+            });
+            left = hair_left;
+            made
         };
         match made {
             Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
@@ -916,7 +950,8 @@ pub fn shell_with_walls(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok(s) => {
+            Ok(mut s) => {
+                short_ended_trims_healed(k, &mut s.made)?;
                 thick = s.walls;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
@@ -931,8 +966,26 @@ pub fn shell_with_walls(
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
-    })??;
+    });
+    if left {
+        LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    done??;
     Ok(thick)
+}
+
+/// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
+/// than their edge's tolerance ([`heal_short_ended_trims`], solidcraft#40953): the walls cut each
+/// other along traces, and one can end a hair short of its corner. A trim that passes is left as
+/// it is, and one that cannot be healed is left to the check.
+///
+/// # Errors
+/// Cancellation.
+fn short_ended_trims_healed(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    match edit_brep(k, b, |k, b, scope| heal_short_ended_trims(k, b, scope.env)) {
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Whether four faces or more meet at a vertex of `b`, one of them curved: where the rules of
@@ -1854,7 +1907,7 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
 /// # Errors
 /// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
 /// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
-/// ([`Body::faces_touch_at_edge_end`]).
+/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`], which are a shell's.
 pub fn thicken_with(
     body: &Body,
     thickness: f64,
@@ -1872,6 +1925,9 @@ pub fn thicken_with(
         }
         ShellRules::TouchingWalls => Ok(Err(Error::Unsupported(
             "the rules for touching walls, on a sheet with no faces that touch at an edge's end",
+        ))),
+        ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
+            "the rules for closing hairs, on a sheet: they are a shell's",
         ))),
     })?
 }

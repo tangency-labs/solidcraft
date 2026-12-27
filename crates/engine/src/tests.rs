@@ -2737,13 +2737,16 @@ mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
 mod ball_seam_on_loose_edge;
+mod ball_trim_saved;
 mod balls_off_their_seam_saved;
+mod barrel_axis_off_its_circles_saved;
 mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_past_a_split_wall_saved;
 mod blend_surface_seam_saved;
+mod bore_rim_box_side;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
@@ -2763,10 +2766,12 @@ mod component_frames;
 mod cone_past_apex_import_saved;
 mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
+mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
+mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
@@ -2778,6 +2783,7 @@ mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
@@ -2786,6 +2792,7 @@ mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
+mod fillet_rim_touching_a_foot_saved;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
@@ -2819,6 +2826,7 @@ pub(crate) mod large_step_import;
 mod leaning_common_saved;
 mod leaning_loft_shell_saved;
 mod leg_foot_cut_saved;
+mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
@@ -2838,6 +2846,7 @@ mod native_cad_import;
 mod near_crossings_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
+mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
@@ -2867,6 +2876,7 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
+mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod ring_lost_saved;
@@ -2895,6 +2905,7 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_one_face_round;
 mod shell_post_with_a_side_boss;
 mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;
@@ -2928,6 +2939,7 @@ mod thin_slab_kept_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod torus_seam_touched_saved;
+mod touching_holes_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
@@ -9891,6 +9903,39 @@ fn components_export_as_step_assembly() {
 }
 
 #[cfg(feature = "solidcore")]
+/// #37706: `.stpx` names STEP's XML encoding, which SolidCraft does not write. A STEP export to such
+/// a path is refused before anything is written, rather than holding Part 21 text under an XML name.
+#[test]
+fn a_step_export_to_an_stpx_path_is_refused_and_writes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["new.stpx", "UPPER.STPX"] {
+        let path = dir.path().join(name);
+        for (cmd, params) in [
+            ("file.export_step", json!({"path": path})),
+            ("file.export", json!({"path": path, "format": "step"})),
+            ("file.export", json!({"path": path, "format": "step", "writer": "cadmpeg"})),
+        ] {
+            let err = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(err.contains(".stpx") && err.contains(".step"), "{cmd} {params}: {err}");
+            assert!(!path.exists(), "{cmd} {params} wrote a file");
+        }
+    }
+    // A file already there is left as it was.
+    let kept = dir.path().join("kept.stpx");
+    std::fs::write(&kept, b"keep").unwrap();
+    s.execute("file.export_step", &json!({"path": kept})).unwrap_err();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+    // Any other ending still writes STEP, as the command's help says.
+    for name in ["part.step", "part.stp", "part.txt", "part"] {
+        let path = dir.path().join(name);
+        run(&mut s, "file.export_step", json!({"path": path}));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"ISO-10303-21;"), "{name}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
 /// #31153: `instance_suffix: false` omits the `:1`, `:2` occurrence index suffix on exported STEP
 /// assembly occurrence names while preserving clean base names (including component names that
 /// themselves contain `:n`), keeping `:n` as the default.
@@ -14563,6 +14608,40 @@ fn combine_placement_round_trips_as_saved() {
     assert!(rel(vol(&s), before) < 1e-9, "{} vs {before}", vol(&s));
     let now = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
     assert_eq!(now["placement"], saved["placement"]);
+}
+
+/// A placement sent back as saved carries a point (the `pick` and `x` of its snap) that is not read
+/// as the picks are, so one past what a design file holds (1e9) was taken, saved with the feature,
+/// and the design then did not open again: "damaged design: the number 10000000000 is out of
+/// range". It is refused, naming the reference and the number.
+#[test]
+fn combine_placement_refuses_a_saved_reference_with_a_number_the_file_cannot_hold() {
+    let mut s = plate_and_far_pin();
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap()["placement"].clone();
+    run(&mut s, "edit.undo", json!({}));
+    let before = s.doc.to_json();
+    let combine = |placement: &Value| json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    assert!(
+        saved[0]["target"]["snap"]["pick"].is_array() && saved[0]["tool"]["snap"]["pick"].is_array(),
+        "the first rule's snaps have a pick: {saved}"
+    );
+    for (key, number, said) in [("target", json!(1e10), "1e10"), ("tool", json!(-1e300), "-1e300")] {
+        let mut far = saved.clone();
+        far[0][key]["snap"]["pick"][0] = number;
+        let e = s.execute("solid.combine", &combine(&far)).unwrap_err().to_string();
+        assert!(
+            e.contains("placement 1") && e.contains(&format!("`{key}`")) && e.contains("snap.pick[0]") && e.contains(said) && e.contains("1e9"),
+            "{e}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{key}: the refused combine changed the design");
+    }
+    // What the walk leaves: the limit itself, and whole numbers (ids, paths) of any size.
+    let held = json!({"occurrence": 18446744073709551615_u64, "snap": {"pick": [1e9, -1e9, 0.5]}});
+    assert_eq!(crate::params::real_beyond_the_file(&held), None);
+    let far = json!({"snap": {"x": {"dir": [0, 1.000_000_001e9, 0]}}});
+    assert!(crate::params::real_beyond_the_file(&far).is_some_and(|why| why.contains("`snap.x.dir[1]` is 1.000000001e9")));
 }
 
 /// A placement reference on a face must be on the body it is given for: the target's on the
