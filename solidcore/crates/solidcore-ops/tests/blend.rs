@@ -2992,6 +2992,103 @@ fn blends_turn_round_a_shallow_sharp_corner() {
     }
 }
 
+/// A round or a chamfer of an upright inside corner of a plate adds material, so the blend carries
+/// the plate's top and bottom on past the corner (tangency-labs/solidcore#3771). Each end face is
+/// still the plate's own plane and keeps the plate's tolerance, 1e-5, also where two corners
+/// carry it on: one of the two took the tolerance the blend is fitted at, 4e-5, and an
+/// application that reads every edge at its faces' tolerance then found two edges far from the
+/// blend, 6.6e-5 apart, on each other.
+///
+/// The plate is a T 10 thick, its inside corners at (20, 20) and (40, 20). In a right-angled one a
+/// round of radius r fills r^2 (1 - pi/4), a chamfer d the triangle d^2 / 2, each 10 high. A blend
+/// trades its corner's edge for a face, two edges along it and one at each end.
+#[test]
+fn a_blend_of_an_inside_corner_keeps_its_end_faces_tolerance() {
+    all_fixes();
+    let outline = [
+        [0.0, 0.0],
+        [60.0, 0.0],
+        [60.0, 20.0],
+        [40.0, 20.0],
+        [40.0, 40.0],
+        [20.0, 40.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let profile: Vec<Curve> = (0..outline.len())
+        .map(|i| {
+            let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    for corners in [&[20.0][..], &[20.0, 40.0]] {
+        for (kind, size, fills) in [
+            (Blend::Round, 0.5, 0.25 * (1.0 - PI / 4.0)),
+            (Blend::Round, 5.0, 25.0 * (1.0 - PI / 4.0)),
+            (Blend::Chamfer, 1.0, 0.5),
+        ] {
+            let what = format!("{kind:?} {size} of the corners at x {corners:?}");
+            let b = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+            let edges: Vec<usize> = corners
+                .iter()
+                .map(|&x| edge_at(&b, [x, 20.0, 5.0]))
+                .collect();
+            blend(&b, kind, &edges, &[size], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let n = corners.len();
+            assert_eq!(
+                b.counts().unwrap(),
+                [10 + n, 24 + 3 * n, 16 + 2 * n],
+                "{what}"
+            );
+            let want = 16000.0 + 10.0 * fills * n as f64;
+            assert!(
+                rel(volume(&b), want) < 1e-12,
+                "{what}: {} against {want}",
+                volume(&b)
+            );
+            let (k, brep) = kernel_copy(&b);
+            // a round's faces are cylinders, a chamfer's planes
+            let cylinders = brep
+                .face_list()
+                .iter()
+                .filter(|&&f| {
+                    let face = brep.face(f).unwrap();
+                    match face.surface.as_ref().unwrap().kind() {
+                        SurfaceKind::Cone(c) => c.is_cylinder(),
+                        SurfaceKind::Plane(_) => false,
+                        _ => panic!("{what}: a face neither plane nor cylinder"),
+                    }
+                })
+                .count();
+            let round = matches!(kind, Blend::Round);
+            assert_eq!(cylinders, if round { n } else { 0 }, "{what}");
+            let ends: Vec<f64> = brep
+                .face_list()
+                .iter()
+                .filter(|&&f| {
+                    let at = face_bounding_box(&k, &brep, f, true).unwrap();
+                    at.max().z - at.min().z < 1.0
+                })
+                .map(|&f| brep.face(f).unwrap().tolerance)
+                .collect();
+            assert_eq!(ends, [brep.tolerance(); 2], "{what}");
+        }
+    }
+}
+
 /// A plate `t` thick whose top face, through the origin, is tilted `tilt` degrees about y,
 /// bounded outside by two upright walls that meet in a shallow concave crease: the plane
 /// y = -46 for x < 0, and that plane turned `crease` degrees about the upright line through
@@ -12527,6 +12624,29 @@ fn plate_and_wall(profile: &[(f64, f64)]) -> Body {
     solidcore_ops::boolean::boolean(plate, wall, solidcore_ops::BooleanOp::Union)
         .unwrap()
         .unwrap()
+}
+
+/// The round below, whose end carries the slanted wall face W on over its cap: the clean-up after
+/// the round merges the two, and W keeps the body's tolerance, as every flat face does (one kept
+/// the cap's, the tolerance the round is fitted at, 4e-5; tangency-labs/solidcore#3771).
+#[test]
+fn a_wall_face_a_round_s_end_carries_on_keeps_its_tolerance() {
+    rig_fixes();
+    for z in [5.0, 0.0] {
+        let b = plate_and_wall(&[(29.5, -4.0), (129.5, -4.0), (129.5, -40.0), (10.0, -40.0)]);
+        let e = nearest_edge(&b, [80.0, -4.0, z]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        assert_eq!(b.counts().unwrap(), [12, 28, 18], "z = {z}");
+        let (_, brep) = kernel_copy(&b);
+        let flat: Vec<f64> = brep
+            .face_list()
+            .iter()
+            .map(|&f| brep.face(f).unwrap())
+            .filter(|f| matches!(f.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .map(|f| f.tolerance)
+            .collect();
+        assert_eq!(flat, [brep.tolerance(); 11], "z = {z}");
+    }
 }
 
 /// A round of 2 on the concave edge E between the plate's face y = -4 and the wall's face
