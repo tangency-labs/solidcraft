@@ -369,6 +369,68 @@ fn a_wall_moved_past_the_whole_of_the_wall_beside_it_leaves_one_front() {
     }
 }
 
+/// A wall drafted so far back at its top that the wall beside it, carried on, lies before it there
+/// loses its whole edge with the top: that draft is refused, naming the edge, or right. It built a
+/// body up to 620 mm³ too small without a word (#39608).
+#[test]
+fn a_wall_drafted_behind_the_whole_of_the_wall_beside_it_is_refused_or_right() {
+    let level = [Half(0.0, 0.0, 0.0); 2];
+    // the last two keep a piece of the edge, and have to build
+    let parts: [(f64, [Half; 2], [Half; 2], f64, f64, bool); 5] = [
+        (-0.19994, [Half(23.1115, -0.933, -320.6), Half(23.1115, 0.317, -368.1)], level, 5.86, 13.93, true),
+        (-0.263, [Half(16.17, -0.344, 211.3), Half(16.17, 0.087, -154.5)], level, 6.49, 21.61, true),
+        (-0.22366, [Half(44.443, 0.118, 391.1), Half(44.443, -0.153, 283.6)], [Half(0.0, 0.109, -250.1), Half(0.0, 0.072, 0.0)], 7.67, 7.88, true),
+        (-0.377, [Half(22.97, -0.349, 0.0), Half(22.97, 0.323, -319.5)], level, 6.84, 5.91, false),
+        (-0.334, [Half(38.79, 0.064, 0.0), Half(38.79, 0.207, -378.8)], [Half(0.0, -0.566, 156.9), Half(0.0, -0.376, 0.0)], 10.53, 13.44, false),
+    ];
+    for (i, (m, up, down, neutral, angle, gone)) in parts.into_iter().enumerate() {
+        let mut s = folded(m, up, down);
+        let slope = angle.to_radians().det_tan();
+        // the front is the nearer of the drafted wall and the other one, y = `w`, which cross at `z`
+        let section = |x: f64| {
+            let half = usize::from(x > 20.0);
+            let (lo, hi, w) = (down[half].at(x), up[half].at(x), m * (x - 20.0));
+            let z = (neutral + w / slope).clamp(lo, hi);
+            let drafted = slope * ((z - neutral) * (z - neutral) - (lo - neutral) * (lo - neutral)) / 2.0;
+            30.0 * (hi - lo) - drafted - w * (hi - z)
+        };
+        let want: f64 = (0..160).map(|k| integral(f64::from(k) / 4.0, f64::from(k + 1) / 4.0, section)).sum();
+        let pick = [10.0, 0.0, (up[0].at(10.0) + down[0].at(10.0)) / 2.0];
+        let draft = json!({"faces": [pick], "neutral": {"origin": [0, 0, neutral], "normal": [0, 0, 1]}, "angle": angle});
+        match s.execute("solid.draft", &draft) {
+            Ok(_) => {
+                let got = volume(&mut s);
+                assert!((got - want).abs() < 2e-3, "part {i}, {angle}: {got}, not {want}");
+            }
+            Err(e) => assert!(gone && e.to_string().contains("closes to nothing"), "part {i}, {angle}: {e}"),
+        }
+    }
+}
+
+/// A wall moved beside a bottom that folds by less than half a degree, under a top with a clear
+/// fold: refused or right. The two ends of the edge between the walls were cut by different rules,
+/// which built a body 0.59 mm³ too small without a word (#41176).
+#[test]
+fn a_wall_beside_a_fold_that_is_all_but_flat_is_refused_or_right() {
+    let (m, d) = (-3.9763029021029066 / 20.0, -2.567);
+    let up = [Half(44.32812031296116, 4.136452254403045 / 26.0, 0.0), Half(44.32812031296116, 26.92904644140214 / 26.0, 0.0)];
+    let down = [Half(0.0, 9.621244742847669 / 26.0, 0.0), Half(0.0, 9.406889101018589 / 26.0, 0.0)];
+    let mut s = folded(m, up, down);
+    let pick = [10.0, 0.0, (up[0].at(10.0) + down[0].at(10.0)) / 2.0];
+    // the walls y = 2.567 and y = `m` (x - 20) meet at `corner`
+    let corner = 20.0 - d / m;
+    let section = |x: f64| {
+        let half = usize::from(x > 20.0);
+        (30.0 - f64::min(-d, m * (x - 20.0))) * (up[half].at(x) - down[half].at(x))
+    };
+    let want = integral(0.0, corner, section) + integral(corner, 20.0, section) + integral(20.0, 40.0, section);
+    assert!((want - 58_988.497_981).abs() < 1e-5, "{want}");
+    if s.execute("solid.offset_face", &json!({"faces": [pick], "distance": d})).is_ok() {
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-7, "{got}, not {want}");
+    }
+}
+
 /// A moved wall's edge along a round face ends where the face beyond the corner cuts it, not on the
 /// fold of the round faces past that: a wall that was refused moves, and a drafted one is refused
 /// or right, where it kept a stray corner on the fold (0.017 mm³ too large). Half of a top raised

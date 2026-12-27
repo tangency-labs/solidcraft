@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RENAME_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineRenameResult>)
         .params("feature: id|name, name (references to it follow)"),
-    CommandSpec::new("timeline.group", "New Feature Folder", crate::checked!("timeline.group", group))
+    CommandSpec::new("timeline.group", "New Folder", crate::checked!("timeline.group", group))
         .icon("folder")
         .doc_only()
         .contract(&GROUP_CONTRACT)
@@ -176,11 +176,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RENAME_GROUP_CONTRACT)
         .output(output_schema_for::<TimelineGroupRenamed>)
         .params("group: id, name (renames the folder holding features and joints)"),
-    CommandSpec::new("timeline.move_to_group", "Move Features to Folder", crate::checked!("timeline.move_to_group", move_to_group))
+    CommandSpec::new("timeline.move_to_group", "Move to Folder", crate::checked!("timeline.move_to_group", move_to_group))
         .icon("folder")
         .contract(&MOVE_TO_GROUP_CONTRACT)
         .output(output_schema_for::<TimelineMovedToGroup>)
-        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (omit or null to move to the timeline root; features from the middle of a folder then go right after that folder, refused when a feature that worked would fail, or when an active feature would end up behind the history marker)"),
+        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (features that are not next to that folder move to its end, or to its start when they stand before it, when nothing breaks there, and are active or rolled back as the features there; omit or null to move to the timeline root; features from the middle of a folder then go right after that folder, refused when a feature that worked would fail, or when an active feature would end up behind the history marker)"),
     CommandSpec::new("timeline.move_many", "Move Timeline Items", crate::checked!("timeline.move_many", move_many))
         .icon("reorder")
         .contract(&MOVE_MANY_CONTRACT)
@@ -1216,11 +1216,16 @@ impl Session {
     /// `parent` (`None` at the history's root), in words for a menu's tooltip; `None` when it
     /// would make it.
     pub fn group_refusal(&self, features: &[u64], parent: Option<ObjectId>) -> Option<String> {
-        if features.is_empty() {
+        self.folder_refusal(features, &[], parent)
+    }
+
+    /// [`Session::group_refusal`] for a new folder that also holds the folders `groups`.
+    pub fn folder_refusal(&self, features: &[u64], groups: &[ObjectId], parent: Option<ObjectId>) -> Option<String> {
+        if features.is_empty() && groups.is_empty() {
             return Some("No features are selected".into());
         }
         let trial = solidcraft_doc::TimelineGroup { id: TRIAL_FOLDER, name: String::new(), parent, features: features.to_vec(), joints: Vec::new() };
-        let (folders, broken) = folders_with(&self.doc, trial, &[]);
+        let (folders, broken) = folders_with(&self.doc, trial, groups);
         let broken = broken?;
         Some(match split_folder(&folders, TRIAL_FOLDER, broken) {
             Some(name) => format!("Grouping these features would split folder {name}"),
@@ -1371,7 +1376,19 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
         next
     };
     let mut next = regrouped(&s.doc);
-    if target.is_none() && solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_some() {
+    let split = solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_some();
+    if let Some(target) = target.filter(|_| split) {
+        // Not next to the folder, the features go there (#33865).
+        s.pin_timeline_body_names();
+        next = regrouped(&s.doc);
+        let mut moving = group_feature_ids(&s.doc, &groups);
+        moving.extend(features.iter().copied());
+        let (moved, model) = move_beside_folder(s, &next, target, &moving, cmd)?;
+        next = moved;
+        if let Some(model) = model {
+            s.model = model;
+        }
+    } else if split {
         // Left where they are, the features would split the folder: they go right after it (#36205).
         s.pin_timeline_body_names();
         next = regrouped(&s.doc);
@@ -1388,6 +1405,48 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
     require_contiguous_groups(&next, cmd)?;
     *s.doc_mut() = next;
     reply(cmd, TimelineMovedToGroup { features, joints, groups, group: target, param_warnings: Vec::new() })
+}
+
+/// `next`, the design with the features `moving` already listed in the folder `target`, with them
+/// moved next to what the folder holds besides them, or, when it holds nothing, next to what the
+/// nearest folder around it holds, or to each other. They go after it when one of them stands
+/// after its first feature, else before it, and to its other side when that would break a feature.
+/// They are active or rolled back as the feature they land next to. Returns the design and the
+/// model the move was checked on.
+fn move_beside_folder(
+    s: &Session,
+    next: &Document,
+    target: ObjectId,
+    moving: &std::collections::BTreeSet<u64>,
+    cmd: &str,
+) -> Result<(Document, Option<solidcraft_doc::Model>)> {
+    let mut beside = std::collections::BTreeSet::new();
+    let mut folder = Some(target);
+    for _ in 0..=s.doc.timeline_groups.len() {
+        let Some(id) = folder.filter(|_| beside.is_empty()) else { break };
+        beside = group_feature_ids(&s.doc, &[id]);
+        beside.retain(|feature| !moving.contains(feature));
+        folder = s.doc.timeline_groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
+    }
+    if beside.is_empty() {
+        beside.clone_from(moving);
+    }
+    let features = &s.doc.features;
+    let place = |ids: &std::collections::BTreeSet<u64>| {
+        let first = features.iter().position(|feature| ids.contains(&feature.id));
+        first.zip(features.iter().rposition(|feature| ids.contains(&feature.id)))
+    };
+    let (Some((first, last)), Some((_, moving_last))) = (place(&beside), place(moving)) else {
+        return Err(bad(cmd, "the features to move are not in the timeline"));
+    };
+    let marker = s.doc.marker.unwrap_or(features.len());
+    let ids: Vec<u64> = moving.iter().copied().collect();
+    let go = |slot: usize, neighbour: usize| {
+        reorder_features(s, next.clone(), &ids, slot, Some(neighbour < marker), false, cmd).map(|(doc, _, _, model)| (doc, model))
+    };
+    let (after, before) = ((last.saturating_add(1), last), (first, first));
+    let (one, other) = if moving_last < first { (before, after) } else { (after, before) };
+    go(one.0, one.1).or_else(|refusal| go(other.0, other.1).map_err(|_| refusal))
 }
 
 /// Moves each feature of `leaving` (those that just left their folder for the top level) that still
@@ -2941,8 +3000,46 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
-        nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
-        nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        let points = solidcraft_doc::plain(a);
+        let mut refs = solidcraft_doc::edge_refs(&before, body, &points);
+        let mut names = solidcraft_doc::edge_names_for(&before, body, &points);
+        // A point sent as it was saved means the pick's own edge while that edge is there, as for
+        // the window (#31498): another edge, or none, may lie at the point by now. An edge that is
+        // gone is picked again by the point (#16661).
+        if body == was {
+            let old: Vec<cad_values::Vec3> = solidcraft_doc::plain(b);
+            let kept: Vec<Option<usize>> = points
+                .iter()
+                .map(|point| {
+                    old.iter().position(|w| w.dist(*point) < 1e-9).filter(|&k| {
+                        let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+                        // A name the build does not trust (an older design's, of another body's edge) is made anew.
+                        solidcraft_doc::trusted_edge_name(&f, k, *point)
+                            .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
+                    })
+                })
+                .collect();
+            if kept.iter().any(Option::is_some) {
+                names.resize(points.len(), String::new());
+                for (name, k) in names.iter_mut().zip(&kept) {
+                    if let Some(saved) = k.and_then(|k| f.edge_names.get(k)) {
+                        *name = saved.clone();
+                    }
+                }
+                let saved: Vec<_> = kept.iter().map(|k| k.and_then(|k| f.edge_refs.get(k)).cloned()).collect();
+                if refs.len() == points.len() {
+                    for (slot, saved) in refs.iter_mut().zip(saved) {
+                        if let Some(saved) = saved {
+                            *slot = saved;
+                        }
+                    }
+                } else if let Some(saved) = saved.into_iter().collect() {
+                    refs = saved;
+                }
+            }
+        }
+        nf.edge_refs = refs;
+        nf.edge_names = names;
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -7144,6 +7241,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
+        doc.body_masses = s.doc.body_masses.clone();
     }
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).

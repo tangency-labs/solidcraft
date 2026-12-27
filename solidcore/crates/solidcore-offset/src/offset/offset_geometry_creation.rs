@@ -343,6 +343,7 @@ const OP_LOCAL: &str =
     "offset::offset_geometry_creation::LocalOperationGeometryCreation::faceuse_offset";
 const OP_FACEUSE: &str = "offset::offset_geometry_creation::faceuse_offset";
 const OP_VERTEX: &str = "offset::offset_geometry_creation::vertex_offset";
+const OP_CREASES: &str = "offset::offset_geometry_creation::creases_told";
 const OP_UPDATE: &str = "offset::offset_geometry_creation::update_face_surface_domain";
 const OP_EXTEND: &str = "offset::offset_geometry_creation::extend_trim_edges";
 const OP_MATE: &str = "offset::offset_geometry_creation::mate_edges";
@@ -688,7 +689,8 @@ fn ignore_soft<T>(r: Result<T>) -> Result<Option<T>> {
 }
 
 /// A trim miss can leave an edge for the later merge. A failed proof of which
-/// branch to retain cannot: preserve its reason before the unmated-edge path. Nor can a
+/// branch to retain cannot: preserve its reason before the unmated-edge path. Nor can an edge
+/// taken over whole by the face beside it ([`OffsetFailure::EdgeVanishes`]), nor a
 /// defect (the kernel's fault, [`SolidError::is_defect`]): it is passed on with its reason,
 /// never read as an edge that does not mate.
 fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
@@ -702,6 +704,7 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
                         | OffsetFailure::PeriodicBranchAmbiguous
                 ))
             ) || is_tangent_end_off_curve(&e)
+                || is_edge_vanishing(&e)
                 || e.is_defect() =>
         {
             Err(e)
@@ -716,6 +719,15 @@ fn is_tangent_end_off_curve(e: &SolidError) -> bool {
     matches!(
         e.failure().map(|f| &f.reason),
         Some(Reason::Offset(OffsetFailure::TangentEndOffCurve))
+    )
+}
+
+/// Whether `e` is the refusal of an edge of which the move leaves nothing
+/// ([`OffsetFailure::EdgeVanishes`]).
+fn is_edge_vanishing(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::EdgeVanishes { .. }))
     )
 }
 
@@ -2034,6 +2046,40 @@ fn curve_of<O: ClassObject>(geometry: &impl ClassGeometry<O>, h: O) -> Result<&C
     geometry
         .curve(h)
         .ok_or(dangling("curve handle cannot be resolved"))
+}
+
+/// Not upstream: how far `p` lies from `surface` over `domain` along its normal, and the normal,
+/// at the point's foot. `None` where no foot is found.
+///
+/// # Errors
+///
+/// Those of the point solve and of the normal there.
+fn distance_along_normal<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<(f64, Vec3)>> {
+    let feet: SolutionArray<O> = surface.global_point_solve(
+        k,
+        None,
+        domain,
+        SolverOperation::Minimize,
+        p,
+        tol,
+        None,
+        SolutionRequested::Single,
+    )?;
+    let Some(foot) = feet.get(0) else {
+        return Ok(None);
+    };
+    let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    Ok(Some((
+        (p - surface.evaluate_point(k, uv)?).dot(normal),
+        normal,
+    )))
 }
 
 /// The other parameter of the point at `t` on `curve` when the curve is closed
@@ -4615,6 +4661,10 @@ struct FacePlane {
     /// Whether the face lies on it, and does not only touch it at the corner.
     flat: bool,
 }
+
+/// How many of Newton's steps look for where a moved face meets the edge its corner slides along
+/// ([`OffsetGeometryCreation::taken_over`]). A plane and a straight edge take one.
+const TAKEN_OVER_STEPS: usize = 20;
 
 /// Not upstream: an edge's two faces, each with the direction from the edge into it at one of the
 /// edge's ends.
@@ -8701,7 +8751,9 @@ impl OffsetGeometryCreation {
     ///
     /// # Errors
     ///
-    /// Those of [`Self::edge_sides`] and [`Self::by_turns`].
+    /// [`OffsetFailure::EdgeVanishes`] where, there or at another end of the edges, nothing is
+    /// left of an edge of a moved face that is itself still there ([`Self::edge_taken_over`]);
+    /// those of [`Self::edge_sides`] and [`Self::by_turns`].
     fn creases_told<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -8723,22 +8775,73 @@ impl OffsetGeometryCreation {
         else {
             return Ok(None);
         };
+        // the edges that end at the first cut they reach, of which one face is enough to leave
+        // nothing; the creases end at the last
+        let mut first = vec![(vertex, Self::of_kind(&edges, &sides, !convex))];
         for &e in &edges {
             let Some(other) = brep.edge_other_vertex(e, vertex)?.filter(|&v| v != vertex) else {
                 continue;
             };
             let edges = brep.vertex_edges(other)?;
+            if edges.len() == 3 {
+                first.push((other, edges));
+                continue;
+            }
             if edges.len() != 4 {
                 continue;
             }
-            if let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? {
-                if Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? == ByTurns::Untold
-                {
-                    return Ok(None);
+            // a fold there that is all but flat is not told as a crease, so that corner is cut as
+            // upstream cuts it: this one has to be too, or the edge between them ends by both
+            let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? else {
+                return Ok(None);
+            };
+            match Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? {
+                ByTurns::Untold => return Ok(None),
+                ByTurns::Creases(convex) => {
+                    first.push((other, Self::of_kind(&edges, &ends, !convex)));
+                }
+                ByTurns::Other => {
+                    // of one edge unlike the three others, the one across from it ends last
+                    let count = ends.iter().filter(|&&(convex, _)| convex).count();
+                    let odd = match count {
+                        1 | 3 => Self::of_kind(&edges, &ends, count == 1).first().copied(),
+                        _ => None,
+                    };
+                    if let Some(odd) = odd {
+                        let faces = brep.edge_faces(odd)?;
+                        let mut beside = vec![odd];
+                        for &e in edges.iter().filter(|&&e| e != odd) {
+                            if brep.edge_faces(e)?.iter().any(|f| faces.contains(f)) {
+                                beside.push(e);
+                            }
+                        }
+                        first.push((other, beside));
+                    }
                 }
             }
         }
+        for (corner, edges) in &first {
+            if let Some(edge) = Self::edge_taken_over(k, brep, executive, *corner, edges, tol)? {
+                return Err(failed(
+                    OP_CREASES,
+                    OffsetFailure::EdgeVanishes {
+                        edge: input_edge(brep, edge),
+                        face: None,
+                    },
+                ));
+            }
+        }
         Ok(Some(convex))
+    }
+
+    /// Not upstream: those of `edges` that are convex (`true`) or concave, by their `sides`
+    /// ([`Self::edge_sides`]).
+    fn of_kind<O: Copy>(edges: &[O], sides: &[(bool, O)], convex: bool) -> Vec<O> {
+        let kinds = edges.iter().zip(sides);
+        kinds
+            .filter(|&(_, &(kind, _))| kind == convex)
+            .map(|(&e, _)| e)
+            .collect()
     }
 
     /// Not upstream: whether four edges meet at `vertex` and its creases are told, or those at
@@ -9146,28 +9249,7 @@ impl OffsetGeometryCreation {
         for (face, surface) in moved {
             let (extended, domain) = executive.get_create_extended_surface(k, brep, surface)?;
             let surface = surface_of(brep, extended)?;
-            // how far a point lies along the surface's normal, and the normal
-            let off = |p: Point3| -> Result<Option<(f64, Vec3)>> {
-                let feet: SolutionArray<O> = surface.global_point_solve(
-                    k,
-                    None,
-                    &domain,
-                    SolverOperation::Minimize,
-                    p,
-                    tol,
-                    None,
-                    SolutionRequested::Single,
-                )?;
-                let Some(foot) = feet.get(0) else {
-                    return Ok(None);
-                };
-                let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
-                let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
-                Ok(Some((
-                    (p - surface.evaluate_point(k, uv)?).dot(normal),
-                    normal,
-                )))
-            };
+            let off = |p| distance_along_normal::<O>(k, surface, &domain, p, tol);
             let Some((from, normal)) = off(at)? else {
                 continue;
             };
@@ -9185,6 +9267,194 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(false)
+    }
+
+    /// Not upstream: one of `edges`, those at `vertex` that end at the first cut they reach there, of
+    /// which nothing is left although its moved face still has some: the face beside it there,
+    /// which stays, carried on reaches past the place the edge's other end moves to (a wall
+    /// drafted at its top by more than the wall beside it, carried on, lies behind it). The corner
+    /// would have to go on to the edge's other end, a change of topology the offset does not make.
+    /// `None` where every edge keeps a piece, or the whole face goes.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::taken_over`].
+    fn edge_taken_over<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        edges: &[O],
+        tol: f64,
+    ) -> Result<Option<O>> {
+        for &e in edges {
+            for face in brep.edge_faces(e)? {
+                if !executive.moves_face_surface(face) {
+                    continue;
+                }
+                // the face's other edge at the corner, and the face across that
+                let Some(crease) = Self::other_edge_of(brep, vertex, face, e)? else {
+                    continue;
+                };
+                let Some(beside) = brep.edge_faces(crease)?.into_iter().find(|&f| f != face) else {
+                    continue;
+                };
+                if executive.moves_face_surface(beside)
+                    || !Self::taken_over(k, brep, executive, vertex, e, face, beside, tol)?
+                {
+                    continue;
+                }
+                // the same at the other end of the edge between the two: the whole face goes
+                let whole = match brep.edge_other_vertex(crease, vertex)? {
+                    Some(far) if far != vertex => {
+                        match Self::other_edge_of(brep, far, face, crease)? {
+                            Some(next) => {
+                                Self::taken_over(k, brep, executive, far, next, face, beside, tol)?
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if !whole {
+                    return Ok(Some(e));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Not upstream: the one edge of `face` at `vertex` beside `edge`. `None` where there is none
+    /// or more than one.
+    ///
+    /// # Errors
+    ///
+    /// Those of the walk's reads.
+    fn other_edge_of<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        vertex: O,
+        face: O,
+        edge: O,
+    ) -> Result<Option<O>> {
+        let mut found = None;
+        for e in brep.vertex_edges(vertex)? {
+            if e == edge || !brep.edge_faces(e)?.contains(&face) {
+                continue;
+            }
+            if found.replace(e).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Not upstream: whether `beside`, a face that stays, carried on, passes the end of `edge` that
+    /// is not `vertex` once `face`, which moves and has the edge, has moved it. That end goes along
+    /// the edge there between the face across `edge` and the next, straight on past its own end;
+    /// where more than three edges meet it would go on along another one, and is not followed.
+    ///
+    /// # Errors
+    ///
+    /// Those of the walk's reads, of the surfaces' extension, and of the point solves and
+    /// normals on them.
+    #[allow(clippy::too_many_arguments)]
+    fn taken_over<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        edge: O,
+        face: O,
+        beside: O,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(end) = brep
+            .edge_other_vertex(edge, vertex)?
+            .filter(|&v| v != vertex)
+        else {
+            return Ok(false);
+        };
+        let Some(across) = brep.edge_faces(edge)?.into_iter().find(|&f| f != face) else {
+            return Ok(false);
+        };
+        let Some(rail) = Self::other_edge_of(brep, end, across, edge)? else {
+            return Ok(false);
+        };
+        if brep.edge_faces(rail)?.contains(&face) || across == beside {
+            return Ok(false);
+        }
+        let mut new = None;
+        for eu in brep.edge_edgeuses(edge)? {
+            if brep.edgeuse_face(eu)? != Some(face) {
+                continue;
+            }
+            if let Some(offset) = executive.offset_edgeuse(eu) {
+                if let Some(moved) = brep.edgeuse_face(offset)? {
+                    new = brep.face_surface(moved)?;
+                }
+            }
+        }
+        let (Some(new), Some(stays), Some(curve)) =
+            (new, brep.face_surface(beside)?, brep.edge_curve(rail)?)
+        else {
+            return Ok(false);
+        };
+        let (new, new_domain) = executive.get_create_extended_surface(k, brep, new)?;
+        let (stays, stays_domain) = executive.get_create_extended_surface(k, brep, stays)?;
+        let from = brep.vertex_point(end)?;
+        let interval = brep.edge_interval(rail)?;
+        let curve = curve_of(brep, curve)?;
+        let (new, stays) = (surface_of(brep, new)?, surface_of(brep, stays)?);
+        // the rail's point at `t`, and its direction: past an end of the edge, straight on
+        let at = |t: f64| -> Result<Option<(Point3, Vec3)>> {
+            let inside = t.max(interval.min()).min(interval.max());
+            let d = curve.evaluate(k, inside, 1, false, true)?;
+            Ok(match (d.first(), d.get(1)) {
+                (Some(&p), Some(&along)) => Some((p + along * (t - inside), along)),
+                _ => None,
+            })
+        };
+        let ends = [interval.min(), interval.max()];
+        let mut t = ends[0];
+        if (curve.evaluate_point(k, ends[1])? - from).length()
+            < (curve.evaluate_point(k, ends[0])? - from).length()
+        {
+            t = ends[1];
+        }
+        // where the moved face's new surface meets the rail: Newton's steps from the old end
+        let mut to = None;
+        for _ in 0..TAKEN_OVER_STEPS {
+            let Some((p, along)) = at(t)? else {
+                return Ok(false);
+            };
+            let Some((left, normal)) = distance_along_normal::<O>(k, new, &new_domain, p, tol)?
+            else {
+                return Ok(false);
+            };
+            if left.abs() <= tol {
+                to = Some(p);
+                break;
+            }
+            let rate = along.dot(normal);
+            if rate.abs() <= along.length() * det::sin(1.0_f64.to_radians()) {
+                return Ok(false);
+            }
+            t -= left / rate;
+        }
+        let Some(to) = to else {
+            return Ok(false);
+        };
+        if (t < interval.min() || t > interval.max()) && brep.vertex_edges(end)?.len() != 3 {
+            return Ok(false);
+        }
+        let before = distance_along_normal::<O>(k, stays, &stays_domain, from, tol)?;
+        let after = distance_along_normal::<O>(k, stays, &stays_domain, to, tol)?;
+        Ok(match (before, after) {
+            (Some((a, _)), Some((b, _))) => {
+                a.abs() > tol && b.abs() > tol && (a < 0.0) != (b < 0.0)
+            }
+            _ => false,
+        })
     }
 
     /// Not upstream: for each edge at `vertex`, by its edge use in `sides`, its two faces, each
@@ -12334,7 +12604,7 @@ impl OffsetGeometryCreation {
                 // step that would close the gap: it fails. Any other problem is only
                 // reported, as upstream's
                 match extended {
-                    Err(e) if is_loose_tangent_edge(&e) => return Err(e),
+                    Err(e) if is_loose_tangent_edge(&e) || is_edge_vanishing(&e) => return Err(e),
                     r => {
                         let _ = ignore_soft(r)?;
                     }

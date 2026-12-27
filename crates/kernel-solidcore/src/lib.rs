@@ -58,7 +58,6 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
-pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -259,6 +258,7 @@ mod step_in;
 mod step_out;
 mod stitch_split;
 mod surface_extend;
+mod surface_extend_beside;
 mod surface_kind;
 mod surface_offset;
 mod surface_replace;
@@ -415,6 +415,7 @@ pub use build::offset_loop;
 pub use build::path_nearest;
 pub use build::path_plane_normal;
 pub use build::path_polyline;
+pub use build::path_polyline_at_planes;
 pub use build::planar_face_record;
 pub use build::plane_gap;
 pub use build::plane_raised;
@@ -464,6 +465,7 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::penetration_at;
 pub use distance::point_closest;
+pub use distance::point_farthest;
 pub use distance::segment_closest;
 pub use distance::solid_gap_at;
 pub use dome::dome;
@@ -536,15 +538,17 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
+pub use loft_blend::closed_loft;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
-pub use matchsurf::match_surface;
+pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
@@ -615,6 +619,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
+pub use point_path::point_path_points_at_planes;
 pub use point_path::project_onto_face;
 pub use point_path::project_onto_face_with_turns;
 pub use point_path::project_past_face;
@@ -712,6 +717,7 @@ pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
+pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -823,6 +829,7 @@ pub use surface_extend::TANGENT_FOLLOWS_THE_SURFACE;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
 pub use surface_extend::extend_surface_noted;
+pub use surface_extend_beside::side_parted;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -874,6 +881,7 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
@@ -916,6 +924,7 @@ pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
 pub use surfaces::space_loft_curve_point;
 pub use surfaces::space_loft_section_closed;
+pub use surfaces::space_loft_section_meets;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;

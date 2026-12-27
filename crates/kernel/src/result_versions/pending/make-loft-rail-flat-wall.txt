@@ -1,0 +1,1 @@
+make: a loft along guide rails beside a flat wall adds stations until the curved walls hold the rails (#41707)
