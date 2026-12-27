@@ -88,7 +88,11 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
+static and dynamic friction, restitution) has them bound to its collider as a physics material. They
+come along when a design is inserted into another or pasted there; a built-in material keeps the
+values this design gives it, if any.
+An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
 drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
@@ -128,6 +132,10 @@ A STEP file says which edition of AP242 it follows, and SolidCraft writes Editio
 receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+
+A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
+holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
+printing, export the body as 3MF.
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -449,6 +457,10 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+**Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
+it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
+the mesh shows: a placement of the mesh is built into the new solid.
+
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
 converts each mesh body using the same rules as `mesh.convert`, then writes a STEP solid.
@@ -470,9 +482,14 @@ creases sharper than 30° stay in place. The reduced body inherits the source bo
 and placement and preserves per-corner normal seams. Reduction does not repair the source.
 Smaller targets can remove more detail: the triangle count is not a geometric tolerance.
 The reduced body can be selected for Convert Mesh, which still requires a closed mesh within its
-triangle limit. The reported count describes the body in the design: mesh exporters that weld
+triangle limit. Tick **Replace source mesh** (`replace_source: true`) to have the reduced mesh
+take the source body's place and name instead of sitting beside it, keeping its placement and
+component: the browser then lists one body, the reduced one, the full mesh stays in the timeline,
+and undo or rolling back brings it back. The reported count describes the body in the design: mesh exporters that weld
 nearby vertices can write a different count. Scripts can call `mesh.reduce` with `body` and
-exactly one of `percentage` or `triangle_count`; an optional `name` names the history feature.
+exactly one of `percentage` or `triangle_count`, an optional `replace_source`, and an optional
+`name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
+mesh keeps the source's name.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
@@ -512,6 +529,12 @@ link points to, so the link stays. Unsaved changes in every open tab are autosav
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
+
+Some shared folders on Windows let you change a file but not delete it, so a new file can't take the
+old one's place. There SolidCraft copies the old version to `<file>.bak`, then writes the design in
+place. A crash during that write can leave the design incomplete. To recover the previous version,
+copy `<file>.bak` to a new name ending in `.sc`. An export has no backup, so SolidCraft does not
+replace an existing export in such a folder: export under another name.
 
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
@@ -730,8 +753,10 @@ this option existed open with them off.
 With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
 also exports the whole design in that format to the same folder with the same name: saving
 `Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
-Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
-**Export STEP and IGES with cadmpeg** is on.
+Export** writes with nothing selected and its default options, with two exceptions. STEP uses the
+cadmpeg writer while **Export STEP and IGES with cadmpeg** is on. STL and 3MF follow the **Flat
+faces** choice last used in **Save As Mesh**: **Shaped** (the default) or **Compact**, which writes
+far fewer triangles for flat faces.
 
 - **A file already there with that name is overwritten.** Each is written to a temporary file
   first and then replaces the old one in one step, so a failed export never leaves a half-written
@@ -747,7 +772,8 @@ Export** writes with nothing selected and its default options; STEP uses the cad
 Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
 ["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
 `also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
-and any error.
+and any error. A save that names its own `also_export`, or runs without the window, writes shaped
+flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
