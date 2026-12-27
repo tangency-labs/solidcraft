@@ -2809,6 +2809,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
         }
     }
+    // An empty list of holes makes the part free at the origin, where an offset would be lost without a word.
+    if offset.is_some() && seats.is_empty() {
+        return Err(bad(cmd, "`offset` is along the hole a part is seated in: `at` or `picks` has no hole"));
+    }
     // `auto_length`: the length the holes' stacks ask for, where no `length` is given.
     let (mut auto_length, mut warnings) = (None, Vec::new());
     if auto.auto && explicit.is_some() {
@@ -5839,6 +5843,8 @@ mod tests {
         for wrong in [
             json!({"offset": 2}),
             json!({"offset": 2, "point": [0, 0, 0]}),
+            json!({"offset": 2, "at": []}),
+            json!({"offset": 2, "picks": []}),
             json!({"offset": "nothing * 2", "at": at}),
             json!({"offset": true, "at": at}),
         ] {
@@ -6852,6 +6858,8 @@ mod tests {
         assert_eq!(screw(json!({"auto_length": true})).0, Some(16.0));
         // A washer under the head is clamped too: 5 + 3 + 12 = 20 mm.
         assert_eq!(screw(json!({"auto_length": true, "min_engagement_d": 2, "washer_thickness_mm": 3})).0, Some(20.0));
+        // Sunk 10 mm, past the plate into the thread: 9 mm engage from where the screw starts, not from the plate (#31199).
+        assert_eq!(screw(json!({"auto_length": true, "offset": -10})).0, Some(10.0));
         // Without it, and with an explicit length, nothing changes.
         let (length, r) = screw(json!({"min_engagement_d": 3}));
         assert_eq!((length, r.get("length_mm"), r.get("warnings")), (Some(16.0), None, None), "{r}");

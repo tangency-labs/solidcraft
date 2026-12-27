@@ -223,7 +223,7 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     }
     // Along the hole, so only where there is one. Nothing typed, or a plain zero, leaves the part on its face.
     let offset = k.offset.trim();
-    if p.get("picks").is_some() && !offset.is_empty() && !matches!(offset, "0" | "0 mm" | "0 in") {
+    if p.get("picks").is_some() && !offset.is_empty() && offset.trim_end_matches(char::is_alphabetic).trim_end() != "0" {
         p["offset"] = json!(offset);
     }
     if !k.name.trim().is_empty() {
@@ -910,12 +910,23 @@ mod tests {
         let l = lib();
         let hole = [Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) }];
         let mut app = SolveApp::new(Default::default(), Default::default());
-        let Some((Kind::Part(mut k), _)) = start(&app, "parts.fastener") else { panic!("Insert Fastener opens") };
+        let Some((Kind::Part(mut k), inputs)) = start(&app, "parts.fastener") else { panic!("Insert Fastener opens") };
         app.parts_pick = None;
         for (typed, sent) in [("0 mm", None), ("", None), (" -2.5 mm ", Some("-2.5 mm")), ("gap - 8 mm", Some("gap - 8 mm"))] {
             k.offset = typed.into();
             assert_eq!(insert_params(&l, &k, &hole, 1.0).unwrap().get("offset"), sent.map(|t| json!(t)).as_ref(), "{typed:?}");
             assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("offset").is_none(), "{typed:?} with no hole");
+        }
+
+        // A bare number is in the design's unit, as in every other length field; a zero of any unit is none.
+        app.session.execute("document.units", &json!({"units": "in"})).unwrap();
+        for (typed, mm) in [("1", Some(25.4)), ("-0.5", Some(-12.7)), ("2 mm", Some(2.0)), ("0", None), ("0 cm", None), ("", None)] {
+            k.offset = typed.into();
+            let d = crate::dialogs::Dialog::new(Kind::Part(k.clone()), vec![SelInput { items: hole.to_vec(), ..inputs[0].clone() }]);
+            let (_, params) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+            let sent = params["offset"].as_str().map(|t| app.session.doc.eval(t, solidcraft_engine::doc::expr::Kind::Length).unwrap());
+            assert_eq!(sent.is_some(), mm.is_some(), "{typed:?}: {params}");
+            assert!(sent.zip(mm).is_none_or(|(a, b)| (a - b).abs() < 1e-9), "{typed:?}: {sent:?}, not {mm:?}");
         }
     }
 
