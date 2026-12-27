@@ -4348,8 +4348,8 @@ mod tests {
         let foot = tangent_chain(&body, &[Vec3::new(30.0, 65.0, 20.0)]).unwrap();
         let round = |after: usize| {
             let watch = std::sync::Arc::new(After(AtomicUsize::new(0), after));
-            let made = crate::watch::watching(watch.clone(), || fillet(&body, &foot, 2.0));
-            (made.map(|b| b.face_count()), watch.0.load(Ordering::Relaxed))
+            let made = crate::watch::watching(watch.clone(), || fillet_removing(&body, &foot, 2.0, FilletTurn::Mitre));
+            (made.map(|(b, _)| b.face_count()), watch.0.load(Ordering::Relaxed))
         };
         let (whole, asked) = round(usize::MAX);
         assert!(whole.is_ok() && asked > 0, "{whole:?}, asked {asked} times");
