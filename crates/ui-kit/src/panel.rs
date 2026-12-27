@@ -1048,7 +1048,7 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, collapsed, None::<fn(&mut Ui)>, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -1062,7 +1062,7 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left), None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, None, None::<fn(&mut Ui)>, (body, Some(left), None::<(f32, fn(&mut Ui))>))
     }
 
     /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
@@ -1074,9 +1074,24 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         diagram: (f32, impl FnOnce(&mut Ui)),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, state.0, state.1, None, (body, None::<fn(&mut Ui)>, Some(diagram)))
+        self.feature_contents(ui, heading, state.0, state.1, None, None::<fn(&mut Ui)>, (body, None::<fn(&mut Ui)>, Some(diagram)))
     }
 
+    /// Standard feature chrome with `head`, such as a choice between whole forms, between the title
+    /// and the scrolling form: it stays in view however far the form scrolls.
+    pub fn feature_with_head(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        state: (bool, bool),
+        head: impl FnOnce(&mut Ui),
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+    ) -> (bool, super::Action) {
+        let contents = (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>);
+        self.feature_contents(ui, heading, state.0, state.1, None, Some(head), contents)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn feature_contents(
         &self,
         ui: &mut Ui,
@@ -1084,6 +1099,7 @@ impl<'a> Panel<'a> {
         disabled: bool,
         valid: bool,
         mut collapsed: Option<&mut bool>,
+        head: Option<impl FnOnce(&mut Ui)>,
         contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>, Option<(f32, impl FnOnce(&mut Ui))>),
     ) -> (bool, super::Action) {
         let (body, left, diagram) = contents;
@@ -1108,6 +1124,15 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
+            if let Some(head) = head {
+                let side = t.space_12 as i8;
+                egui::Frame::NONE.inner_margin(egui::Margin { left: side, right: side, top: side, bottom: 0 }).show(ui, |ui| {
+                    if disabled {
+                        ui.disable();
+                    }
+                    head(ui);
+                });
+            }
             let bottom = self.height_limit(ui.ctx())
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()

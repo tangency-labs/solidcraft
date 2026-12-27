@@ -2729,13 +2729,15 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
-    /// too, so a face pick goes on to the next face, not to the snap (#29708).
+    /// too, so a face pick goes on to the next face, not to the snap (#29708). Thicken takes face
+    /// after face: its other picks wait until their box is clicked.
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
+                || (index > 0 && matches!(self.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Convert { thicken: true, .. })))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -5858,12 +5860,67 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     }
 }
 
-/// Rows above the selection inputs: the pattern type and object type, the Hole placement (one
-/// face point, or sketch points).
+/// Which of Convert to Sheet Metal's three modes the dialog is on, if it is that dialog.
+fn sheet_from_body(d: &Dialog) -> Option<usize> {
+    let Kind::Sheet(k) = &d.kind else { return None };
+    crate::dialogs_sheet::from_body_mode(k)
+}
+
+/// Convert to Sheet Metal's three modes, above the part of its dialog that scrolls: a hint or a
+/// refusal further down that names a mode has its button in view.
+fn sheet_from_body_modes(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::dialogs_sheet::FROM_BODY;
+    let Some(cur) = sheet_from_body(d) else { return };
+    let mut mode = cur;
+    let labels = FROM_BODY.map(|(label, ..)| label);
+    let targets = FROM_BODY.map(|(.., target)| target);
+    tool_body::render(host, [crate::tool_form::Field::segments("sm_from_body", "", &mut mode, &labels, &targets)]);
+    if mode != cur {
+        show_sheet_from_body(d, cur, mode);
+    }
+}
+
+/// What the mode shown does, and what Recognize reads of the body picked.
+fn sheet_from_body_row(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    let Some(mode) = sheet_from_body(d) else { return };
+    let what = crate::dialogs_sheet::FROM_BODY.get(mode).map_or("", |(_, hint, _)| *hint);
+    host.show([crate::tool_form::Field::hint("sm_from_body_hint", tr(what))]);
+    if let Kind::Sheet(k) = &mut d.kind {
+        crate::dialogs_sheet::read_recognized(app, k, &mut d.inputs, &mut d.active);
+    }
+}
+
+/// Shows mode `mode` of the sheet from a body in place of `cur`, each with its own inputs as they
+/// were left.
+fn show_sheet_from_body(d: &mut Dialog, cur: usize, mode: usize) {
+    let mut next = d.pattern_drafts.remove(&mode).unwrap_or_else(|| {
+        let (kind, inputs) = crate::dialogs_sheet::from_body_form(mode);
+        PatternDraft { kind: Kind::Sheet(kind), inputs, extra: d.extra.clone() }
+    });
+    if let (Kind::Sheet(from), Kind::Sheet(to)) = (&d.kind, &mut next.kind) {
+        crate::dialogs_sheet::carry_from_body(from, &d.inputs, to, &mut next.inputs);
+    }
+    let last = PatternDraft {
+        kind: std::mem::replace(&mut d.kind, next.kind),
+        inputs: std::mem::replace(&mut d.inputs, next.inputs),
+        extra: std::mem::replace(&mut d.extra, next.extra),
+    };
+    d.pattern_drafts.insert(cur, last);
+    d.active = 0;
+    d.error = None;
+    d.advance();
+}
+
+/// Rows above the selection inputs: the pattern type and object type, what Convert to Sheet
+/// Metal's mode does, the Hole placement (one face point, or sketch points).
 fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &SolveApp) {
     let session = &app.session;
     if let Kind::Appearance(k) = &mut d.kind {
         crate::dialogs_appearance::apply_to_row(host, k, &mut d.inputs, &mut d.mode_drafts);
+        return;
+    }
+    if matches!(d.kind, Kind::Sheet(_)) {
+        sheet_from_body_row(app, d, host);
         return;
     }
     if matches!(d.kind, Kind::Mirror) {
@@ -9126,7 +9183,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         dense::command(&d.kind).and_then(solidcraft_engine::find_command)
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
-    let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
+    let thicken = matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Convert { thicken: true, .. }));
+    // Thicken is a mode of Convert to Sheet Metal's command, under its own name.
+    let label = spec.as_ref().map_or(heading.as_str(), |s| tr(if thicken { crate::dialogs_sheet::THICKEN_TITLE } else { s.label }));
     // `file.export` writes every format, so the command's name does not say this is IGES.
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
@@ -9198,6 +9257,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
                         }
                     }),
+                )
+            } else if sheet_from_body(&d).is_some() {
+                let dialog = std::cell::RefCell::new(&mut d);
+                host.with_head(
+                    ui,
+                    |ui| tool_body::desktop_fields(ui, |host| sheet_from_body_modes(&mut dialog.borrow_mut(), host)),
+                    |ui| body(ui, &mut dialog.borrow_mut()),
                 )
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))

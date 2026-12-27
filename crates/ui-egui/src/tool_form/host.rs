@@ -59,6 +59,16 @@ impl<'a> ToolHost<'a> {
         self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body)
     }
 
+    /// [`Self::show`] with `head` between the title and the body, where it doesn't scroll.
+    pub fn with_head(
+        &self,
+        ui: &mut egui::Ui,
+        head: impl FnOnce(&mut egui::Ui),
+        body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
+    ) -> (bool, ui_kit::Action) {
+        self.panel.feature_with_head(ui, self.heading(), (self.actions.applying, self.actions.valid), head, body)
+    }
+
     pub fn with_diagram(
         &self,
         ui: &mut egui::Ui,

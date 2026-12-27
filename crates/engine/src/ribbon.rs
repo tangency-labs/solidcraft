@@ -28,6 +28,10 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 pub const AGENT_ONLY: &[&str] =
     &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
 
+/// Commands that are a mode of another command's dialog, with that command: one button opens the
+/// dialog, so these have none. The command search still finds them, and opens the dialog on them.
+pub const MODES: &[(&str, &str)] = &[("sheet.recognize", "sheet.convert")];
+
 pub const SECTIONS: &[Section] = &[
     Section {
         tab: "DRAWING LAYOUT",
@@ -458,7 +462,6 @@ pub const SECTIONS: &[Section] = &[
             "sheet.hardware",
             "sheet.jog",
             "sheet.convert",
-            "sheet.recognize",
         ],
     },
     Section { tab: "SHEET METAL", panel: "MODIFY", promoted: 2, ids: &["solid.fillet", "solid.chamfer"] },
@@ -772,6 +775,7 @@ pub fn layout_for<'a>(tab: &str, panel: &str, specs: &[&'a CommandSpec], legacy_
     let mut out: Vec<_> = section.ids.iter().filter_map(|id| specs.iter().find(|c| c.id == *id).copied()).collect();
     for c in specs.iter().filter(|c| {
         destination(c) == Some((section.tab, section.panel))
+            && !MODES.iter().any(|(mode, _)| *mode == c.id)
             && !(legacy_surface && tab == "SURFACE" && panel == "CREATE" && c.id == "surface.thicken")
     }) {
         if !out.iter().any(|o| o.id == c.id) {
