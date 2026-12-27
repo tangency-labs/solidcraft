@@ -1244,6 +1244,70 @@ fn covered_edge() -> (Harness, egui::Pos2) {
     (h, egui::pos2(at[0] as f32, at[1] as f32))
 }
 
+/// #42042: Selection distance is how near the pointer must be to an edge or a sketch curve, and corners, points and
+/// axes follow it in proportion. The highlight under the pointer and the click agree at every setting, a change of the
+/// setting counts at once, with the pointer where it was, and of two lines in reach the nearer one is taken.
+#[test]
+fn the_selection_distance_decides_how_near_a_pick_must_be() {
+    use crate::viewport::{Hit, pick, pick_cached, projection};
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Left"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[10.5,0,0],"body_name":"Right"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |x: f64, y: f64, z: f64| proj.to_screen(cad_values::Vec3::new(x, y, z)).unwrap();
+    // Away from the model: left of the Left box, beside the middle of its side, and off its corner.
+    let (side, corner) = (screen(0.0, 5.0, 10.0), screen(0.0, 0.0, 10.0));
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        let hover = pick_cached(&mut h.app, &proj, at);
+        assert_eq!(format!("{hover:?}"), format!("{:?}", pick(&h.app, &proj, at)), "the highlight is what a click takes, at {distance}");
+        hover
+    };
+    assert_eq!(crate::prefs::Prefs::default().selection_distance, 6.0);
+    let edge = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Edge { .. }));
+    let vertex = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Vertex { .. }));
+    for distance in [1.0, 2.0, 6.0, 12.0, 20.0_f32] {
+        let mut off = |pixels: f32| edge(&hits(&mut h, distance, side - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(distance - 0.4), off(distance + 0.4)), (true, false), "an edge at {distance} pixels");
+        // A corner reaches 7 pixels where an edge reaches 6.
+        let reach = distance * 7.0 / 6.0;
+        let mut off = |pixels: f32| vertex(&hits(&mut h, distance, corner - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a corner at {distance} pixels");
+    }
+    // The pointer stays, the setting changes: 6 reaches the edge 5 pixels off, 2 does not.
+    let near = side - egui::vec2(5.0, 0.0);
+    assert!(edge(&hits(&mut h, 6.0, near)) && !edge(&hits(&mut h, 2.0, near)) && edge(&hits(&mut h, 6.0, near)));
+
+    // Between the two boxes, nearer the Right one: that one, however far the setting reaches.
+    let (left, right) = (screen(10.0, 5.0, 10.0), screen(10.5, 5.0, 10.0));
+    let between = left + (right - left) * 0.7;
+    for distance in [6.0, 20.0] {
+        let first = hits(&mut h, distance, between).into_iter().find(|hit| matches!(hit, Hit::Edge { .. }));
+        assert!(matches!(&first, Some(Hit::Edge { body, .. }) if body == "Right"), "{distance}: {first:?}");
+    }
+
+    // A line and a point of the open sketch: what is being edited reaches 2 further at 6, as before.
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-30,-20],[-10,-20]],"infer":false,"connect":false})).unwrap();
+    let line = screen(-20.0, -20.0, 0.0);
+    let curve = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. }));
+    for (distance, reach) in [(1.5, 2.0), (6.0, 8.0), (12.0, 16.0_f32)] {
+        let mut off = |pixels: f32| curve(&hits(&mut h, distance, line + egui::vec2(0.0, pixels)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a sketch line at {distance} pixels");
+    }
+
+    // The setting is kept, and one out of range is refused or, in a saved file, the usual one.
+    assert_eq!(h.call("ui.prefs", json!({"selection_distance": 3.0}))["ok"], true);
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
+    for wrong in [0.0, 0.5, 21.0, -6.0] {
+        assert_eq!(h.call("ui.prefs", json!({"selection_distance": wrong}))["ok"], false, "{wrong}");
+    }
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
+}
+
 #[test]
 fn hidden_edge_mode_is_scoped_and_invalidates_hover_without_pointer_motion() {
     use crate::viewport::{Hit, pick_all, pick_cached, projection};

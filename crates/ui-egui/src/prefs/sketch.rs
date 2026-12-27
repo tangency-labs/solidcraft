@@ -536,6 +536,7 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
         );
         check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points)
             .backing_on_hover_text(tr!(app, "prefs.sketch.prefer_free_points_tip"));
+        setting::selection_distance(app, ui).backing_on_hover_text(tr!(app, "prefs.selection_distance_help"));
         check(
             ui,
             "select_hidden_edges",

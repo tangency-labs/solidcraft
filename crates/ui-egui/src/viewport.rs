@@ -7660,6 +7660,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.ui.pick_off.hash(&mut h);
     app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
+    pick_scale(app).to_bits().hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     dialog_accepts_3d_curve_points(app).hash(&mut h);
@@ -8137,6 +8138,13 @@ fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>)
     pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, crate::tools::circles_whole(app, tool, hits)))
 }
 
+/// How far from the pointer things are picked, as a multiple of the usual distances (Preferences › Sketch › Selection
+/// distance, #42042): 1 at the default. The setting is the distance to an edge; points reach a little further than
+/// edges and axes a little less, in the same proportion at every setting.
+fn pick_scale(app: &SolveApp) -> f32 {
+    crate::prefs::selection_distance(&app.preferences) / crate::prefs::SELECTION_DISTANCE_DEFAULT
+}
+
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
     let other_sketch_points = options.other_sketch_points;
@@ -8158,6 +8166,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if crate::snap_wake::pivot_face(app).is_some() {
         return Some(crate::snap_wake::hits(app, proj, pos).into_iter().map(|(_, hit, _)| hit).collect());
     }
+    // Every distance to the pointer below is measured in these: the reaches are written for the usual
+    // selection distance, and all of them grow and shrink together with the one that is set (#42042).
+    let scale = pick_scale(app);
+    let apart = |pixels: f32| pixels / scale;
     // One preview session for the construction points, axes and planes picked below.
     let shown_session = ShownSession::new(app);
     let s = &app.session;
@@ -8209,7 +8221,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if let Some(at) = crate::selection::line_midpoint(&ss.sketch, i)
                 && let Some(screen) = proj.to_screen(ss.plane.to_world(at))
             {
-                let distance = screen.distance(pos);
+                let distance = apart(screen.distance(pos));
                 if distance < 8.0 {
                     mids.offer(distance, Hit::SketchMidpoint { sketch: ss.feature, id: curve.id.clone(), at });
                 }
@@ -8258,7 +8270,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         if let Hit::MemberEnd { point, .. } = &h
             && let Some(sp) = proj.to_screen(*point)
         {
-            let dd = sp.distance(pos);
+            let dd = apart(sp.distance(pos));
             let rank = (dd, prefer_free);
             if dd < 8.0 && best.wants(rank) {
                 best.offer(rank, h);
@@ -8280,7 +8292,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
-                            let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                            let dd = apart(sp.distance(pos)) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                             let rank = (dd, false);
                             if dd < 8.0 && best.wants(rank) {
                                 best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
@@ -8295,7 +8307,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     && let Some(&at) = wire.pts.first()
                     && let Some(sp) = proj.to_screen(at)
                 {
-                    let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                    let dd = apart(sp.distance(pos)) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                     let rank = (dd, false);
                     if dd < 8.0 && best.wants(rank) {
                         best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:0", wire.id), at });
@@ -8320,7 +8332,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
                 let ahead = if drawn.get(index) == Some(&true) { 0.01 } else { 0.0 };
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { ahead };
+                let dd = apart(sp.distance(pos)) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { ahead };
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
@@ -8344,7 +8356,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(mirror)) {
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                let dd = apart(sp.distance(pos)) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
                 let rank = (dd, prefer_free && locked_points.get(index).copied().unwrap_or(false));
                 if dd < 8.0 && best.wants(rank) {
                     best.offer(rank, Hit::SketchPoint { sketch: sid, id: point.id.clone(), at: mirror });
@@ -8366,7 +8378,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 for copy in &copies {
                     let at = solidcraft_engine::doc::apply_point(&copy.delta, world);
                     let Some(sp) = proj.to_screen(at) else { continue };
-                    let dd = sp.distance(pos);
+                    let dd = apart(sp.distance(pos));
                     let rank = (dd, false);
                     if dd < 8.0 && best.wants(rank) {
                         best.offer(rank, Hit::PlacedSketchPoint { sketch: ss.feature, id: p.id.clone(), path: copy.path.clone(), at });
@@ -8392,7 +8404,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 // A ring the selection filter turns off (Sketch points or Sketch curves) is left
                 // out here, not after the pick: nearer than a construction point, it would take
                 // that point's place and then be dropped, so neither could be picked.
-                crate::pick_policy::idle_takes(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
+                crate::pick_policy::idle_takes(app, &hit).then_some((hit, source.at, (LOST_SOURCE_RING + 3.0) / scale))
             })
             .collect(),
         _ => Vec::new(),
@@ -8401,7 +8413,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         construction_points_in(&shown_session).into_iter().map(|(name, feature, point)| (Hit::ConstructionPoint { name, feature }, point, 8.0));
     for (hit, point, reach) in construction.chain(rings) {
         if let Some(sp) = proj.to_screen(point) {
-            let dd = sp.distance(pos);
+            let dd = apart(sp.distance(pos));
             let rank = (dd, prefer_free);
             if dd < reach && best.wants(rank) {
                 best.offer(rank, hit);
@@ -8470,7 +8482,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             for part in &parts {
                 let pts: Vec<(Pos2, Vec3)> = part.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
                 for w in pts.windows(2) {
-                    let dd = seg_dist(pos, w[0].0, w[1].0) - bonus + helper + linked_penalty;
+                    let dd = apart(seg_dist(pos, w[0].0, w[1].0)) - bonus + helper + linked_penalty;
                     if dd < 6.0 {
                         curve_near = curve_near.min(dd);
                         let wants_c = bestc.wants((tier, dd));
@@ -8499,7 +8511,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let tier = (tier(w.link.is_none()), u8::from(line_only && !straight));
             let pts: Vec<(Pos2, Vec3)> = w.pts.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
             for seg in pts.windows(2) {
-                let dd = seg_dist(pos, seg[0].0, seg[1].0) - bonus;
+                let dd = apart(seg_dist(pos, seg[0].0, seg[1].0)) - bonus;
                 if dd < 6.0 {
                     curve_near = curve_near.min(dd);
                     let wants_c = bestc.wants((tier, dd));
@@ -8680,14 +8692,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
-            let ink = crate::brush_3d::nearby_inks(app, &st, proj, pos, 4.0, visible);
+            let ink = crate::brush_3d::nearby_inks(app, &st, proj, pos, 4.0 * scale, visible);
             hits.splice(before_curves..before_curves, ink);
-        } else if let Some(ink) = crate::brush_3d::nearby_ink(app, &st, proj, pos, 4.0, None, visible) {
+        } else if let Some(ink) = crate::brush_3d::nearby_ink(app, &st, proj, pos, 4.0 * scale, None, visible) {
             hits.insert(before_curves, ink);
         }
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
-    let reach = crate::pick_index::reach(proj, pos, 8.0);
+    let reach = crate::pick_index::reach(proj, pos, 8.0 * scale);
     // A joint origin takes an edge only right under the pointer: inside a face the face is meant (#18255).
     let edge_reach = if app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps) { JOINT_EDGE_REACH } else { 6.0 };
     #[cfg(test)]
@@ -8697,7 +8709,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
     // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
     let edge_bodies = match &tree {
-        Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, 8.01).is_none_or(|r| r.contains(pos))).into_iter()),
+        Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| screen_box(proj, bb, 8.01 * scale).is_none_or(|r| r.contains(pos))).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),
     };
     for i in edge_bodies {
@@ -8717,7 +8729,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
-            if screen_box(proj, &bb, 8.0).is_some_and(|r| !r.contains(pos)) {
+            if screen_box(proj, &bb, 8.0 * scale).is_some_and(|r| !r.contains(pos)) {
                 continue;
             }
             body_slack = pick_slack(bb.diagonal());
@@ -8745,7 +8757,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 for (end, p) in [e.first(), e.last()].into_iter().enumerate() {
                     let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
-                        let dd = sp.distance(pos);
+                        let dd = apart(sp.distance(pos));
                         if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
                             bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
                         }
@@ -8757,7 +8769,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             let (Some(p0), Some(p1)) = (e.get(si).map(|p| at(*p)), e.get(si + 1).map(|p| at(*p))) else { continue };
             let (Some(a), Some(c)) = (proj.to_screen(p0), proj.to_screen(p1)) else { continue };
-            let dd = seg_dist(pos, a, c);
+            let dd = apart(seg_dist(pos, a, c));
             // Visible where the cursor is: the edge's point under the cursor, not an end or
             // the middle, which can lie deeper than the face the cursor is on.
             let point = ray_segment_closest(o, d, p0, p1);
@@ -8777,7 +8789,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && origin_point_shown(app)
         && let Some(sp) = proj.to_screen(Vec3::ZERO)
     {
-        let dd = sp.distance(pos);
+        let dd = apart(sp.distance(pos));
         if dd < 7.0 && bestv.wants(dd) {
             bestv.offer(dd, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
@@ -8807,8 +8819,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .fold(f32::INFINITY, f32::min);
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
+        .map(|(dd, h, kind)| (apart(dd), h, kind))
         .filter(|(dd, h, kind)| {
-            *dd < other_vertex
+            *dd < crate::snap_wake::REACH
+                && *dd < other_vertex
                 && (*dd < crate::snap_wake::ON || *dd < edge_near)
                 && matches!(h, Hit::Vertex { body, point } if visible(*point, point_slack(body))
                     || (kept(*point) && own_face_in_front && *kind == solidcraft_engine::snap::SnapKind::Centre))
@@ -8931,7 +8945,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
         let placed = crate::point_clouds::previewed(app, raw_cloud);
         let cloud = crate::point_clouds::as_drawn(&placed, playing);
-        let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
+        let px = ((cloud.point_size as f32) * 0.5 + 2.0 * scale).max(6.0 * scale);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
             solidcraft_engine::point_cloud_pick::pick_cloud_screen(&cloud, index.as_deref(), o, d, a, b, cloud_max, &section, |w| {
@@ -8949,7 +8963,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The short axis from the origin is picked as it always was, ahead of the surfaces.
     for (name, dir) in origin_axes(app) {
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
-            let dd = seg_dist(pos, a, b);
+            let dd = apart(seg_dist(pos, a, b));
             if dd < 5.0 && besta.wants(dd) {
                 besta.offer(dd, Hit::Axis { name: name.into(), feature: None });
             }
@@ -8970,7 +8984,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let (Some(a), Some(b)) = (proj.to_screen(dir * t0), proj.to_screen(dir * t1)) {
-                let dd = seg_dist(pos, a, b);
+                let dd = apart(seg_dist(pos, a, b));
                 if dd < 5.0 && far_axes.wants(dd) {
                     far_axes.offer(dd, Hit::Axis { name: name.into(), feature: None });
                 }
@@ -8980,7 +8994,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Construction axes, picked like the origin axes.
     for (name, feature, a, b) in construction_axis_segments_in(&shown_session) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
-            let dd = seg_dist(pos, a, b);
+            let dd = apart(seg_dist(pos, a, b));
             if dd < 5.0 && besta.wants(dd) {
                 besta.offer(dd, Hit::Axis { name, feature });
             }

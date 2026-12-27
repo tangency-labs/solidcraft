@@ -94,6 +94,9 @@ macro_rules! sketch_preferences {
             /// Allow ordinary edge picks through faces in Shaded with hidden edges.
             /// Off preserves the visible-only picking used in v0.30.1.
             select_hidden_edges: bool = false, PAGE_SKETCH;
+            /// How near the pointer must be to an edge or a sketch curve to pick it, in pixels at 100%
+            /// scaling (#42042). Points reach a little further and axes a little less, in proportion.
+            selection_distance: f32 = SELECTION_DISTANCE_DEFAULT, PAGE_SKETCH, accept(SELECTION_DISTANCE) => slider("prefs.selection_distance", SELECTION_DISTANCE, 1.0, |v| format!("{v:.0} px"), "prefs:selection_distance");
             /// Include hidden geometry and a small pointer neighbourhood in Select Other.
             select_other_hidden: bool = true, PAGE_SKETCH;
             /// When true: Shift+click adds without removing; Primary toggles.
