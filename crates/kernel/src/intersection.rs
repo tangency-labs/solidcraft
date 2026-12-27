@@ -73,13 +73,13 @@ fn sampled(curve: &scx_curve::Curve, [t0, t1]: [f64; 2], chord: f64) -> Vec<Vec3
     out
 }
 
-/// Whether the piece `iv` of `curve` lies along edges of `body`: its points a quarter, half and three
+/// Whether the piece of `curve` over `[t0, t1]` lies along edges of `body`: its points a quarter, half and three
 /// quarters of the way are on them, within a billionth of the body's size.
-fn along_edges(body: &Body, curve: &scx_curve::Curve, iv: [f64; 2]) -> Result<bool> {
+fn along_edges(body: &Body, curve: &scx_curve::Curve, [t0, t1]: [f64; 2]) -> Result<bool> {
     let edges: Vec<usize> = (0..body.edge_count()).collect();
     let near = body.size() * 1e-9 + 1e-9;
     for f in [0.25, 0.5, 0.75] {
-        let p = curve.point(iv[0] + (iv[1] - iv[0]) * f);
+        let p = curve.point(t0 + (t1 - t0) * f);
         match body.closest_to_point(&[], &edges, p.to_array())? {
             Some(at) if at.distance <= near => {}
             _ => return Ok(false),
