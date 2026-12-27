@@ -2267,8 +2267,8 @@ fn end_on_far_edge(
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
 /// lies on that face, and that face's offset by the ball does not fold there ([`offset_folds`]).
 /// A trial that fails is not carried ([`probe`]). The solver is as before after. `slight`:
-/// whether a ball may hang past a coaxial ledge by as little as the angle tolerance
-/// ([`rolls_off_coaxial_ledge`]), not the tangency tolerance.
+/// whether a ball rolled onto one sharp edge, its other side not, may hang past the face by as
+/// little as the angle tolerance, not the tangency tolerance.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -2480,20 +2480,18 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
-    // How far inside the fan the ball must lie (#24374). For a round the closed form leaves
-    // unrolled, one side rolled onto a sharp edge and the other on its own face, that side's
-    // contact lies off its face at every section: the ball rolls on the edge at any direction
-    // of the fan. The tangency tolerance (10 degrees by default) as the margin only refused a
-    // ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at r 6.1),
-    // which nothing else builds; there it is the kernel's angle tolerance (`SM_ANG_TOL_RAD`,
-    // 0.5 degrees), as the solver's angle tests take. The same holds on a flat ledge about a
-    // coaxial wall, the circular case of the straight step (#22150: a ledge 2.5 wide at r 3,
-    // 9.6 degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as
-    // before.
+    // How far inside the fan the ball must lie (#24374). For a round with one side rolled onto a
+    // sharp edge and the other on its own face, that side's contact lies off its face at every
+    // section: the ball rolls on the edge at any direction of the fan. The tangency tolerance (10
+    // degrees by default) as the margin only refused a ball a few degrees past the face (the L
+    // wall's 6.4 degrees, the lobes' 1.0 at r 6.1), which nothing else builds; there it is the
+    // kernel's angle tolerance (`SM_ANG_TOL_RAD`, 0.5 degrees), as the solver's angle tests take:
+    // along a lone edge, on a flat ledge about a coaxial wall (#22150: a ledge 2.5 wide at r 3,
+    // 9.6 degrees past), and along each edge of a chain, whose straight pieces hang past their
+    // ledge as its arcs do (#41649: a wall's foot round a corner, the ledge 4 wide at r 4.5, 6.4
+    // degrees past). A ball rolled onto two edges at once keeps the tangency tolerance, as before.
     let one_edge = rollovers.iter().flatten().count() == 1;
-    let fan_margin = if one_edge
-        && (sides.onto_edge_only || slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?)
-    {
+    let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
