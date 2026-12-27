@@ -853,11 +853,13 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
 fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps, cx: &Cx<'_>) -> Result<[usize; 2]> {
     let onto_edge = rolled_onto_edge(ops, 0) && !rolled_onto_edge(ops, 1);
     let onto_face = ops.solver().rolled_faces.map(|f| f.is_some()) == [true, false];
-    Ok(if onto_edge || (onto_face && !c1_edge_is_closed(ops, cx)?) {
-        [1, 0]
-    } else {
-        [0, 1]
-    })
+    Ok(
+        if onto_edge || (onto_face && !c1_edge_is_closed(ops, cx)?) {
+            [1, 0]
+        } else {
+            [0, 1]
+        },
+    )
 }
 
 /// Whether the side `rail` is rolled onto an edge ([`FilletSolver::rolled_edges`]).

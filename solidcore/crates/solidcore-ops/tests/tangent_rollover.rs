@@ -37,7 +37,7 @@ use solidcore_ops::{
     CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Plane, Region2, Vec2, Vec3};
 
 const LENGTH: f64 = 10.0;
 
@@ -271,7 +271,7 @@ fn a_round_past_a_narrow_floor_s_flat_ends_on_its_sharp_edge() {
         };
         let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let profile = Region2 {
-            outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+            outer: solidcore_record::Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
             holes: vec![],
         };
         extrude_planar_regions(&plane, &[profile], z0, z1).unwrap()
@@ -5008,7 +5008,7 @@ fn a_tangent_chain_round_rolls_over_a_narrow_face_onto_the_smooth_face_beyond() 
 /// of its radius tangent to both sides, as a sketch's corner fillet makes it: the arc's ends lie
 /// `r / tan(a / 2)` from the corner along each side (`a` the angle between the sides), its
 /// centre `r / sin(a / 2)` from the corner on the bisector.
-fn rounded_outline(corners: &[[f64; 2]], rounds: &[(usize, f64)]) -> Loop2 {
+fn rounded_outline(corners: &[[f64; 2]], rounds: &[(usize, f64)]) -> solidcore_record::Loop2 {
     use solidcore_record::{Loop2, Seg2, Vec2};
     let n = corners.len();
     let at = |i: usize| {
