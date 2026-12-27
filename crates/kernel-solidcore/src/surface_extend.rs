@@ -2447,7 +2447,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
 /// the picked edge itself, or meets the extension nowhere past it), it is refused.
 fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool, crossed: Crossed) -> Result<std::result::Result<Body, NotCut>> {
     let Some(pieces) = pieces_at(body, long, grown, tool, crossed)? else { return Ok(Err(NotCut::Missed)) };
-    let Pieces { split, map, kept, parts, faces, origin, ended } = &pieces;
+    let CutPieces { split, map, kept, parts, faces, origin, ended } = &pieces;
     // A grown face is cut back where a piece is dropped and no piece kept reaches a corner its
     // extension added (one off the face as it was): a target running along the extension, or
     // across only part of it, keeps a piece that still runs to the far end.
@@ -2483,7 +2483,7 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool, cross
 }
 
 /// `long` cut all along a tool, and the pieces to keep ([`pieces_at`]).
-struct Pieces {
+struct CutPieces {
     /// `long` split where the tool meets the shells that grew.
     split: Body,
     /// The face of `long` each face of `split` is a piece of.
@@ -2501,7 +2501,7 @@ struct Pieces {
     ended: BTreeMap<usize, BTreeSet<usize>>,
 }
 
-impl Pieces {
+impl CutPieces {
     /// What is left of `long` with the pieces not kept taken away: cut along the lines that part a
     /// piece kept from one that is not, none left where the tool crosses the faces as they were
     /// ([`cut_off`]). The history is over `[long]`.
@@ -2519,7 +2519,7 @@ impl Pieces {
 /// `long` (`body` with its faces `grown` continued) split where the tool meets the shells that grew,
 /// and the pieces kept: those the faces of `body` lie in, every part of them with
 /// [`Crossed::Kept`] ([`cut_back`] says which). `None` where the tool misses them all.
-fn pieces_at(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool, crossed: Crossed) -> Result<Option<Pieces>> {
+fn pieces_at(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool, crossed: Crossed) -> Result<Option<CutPieces>> {
     let origin = face_origins(long)?;
     let grows = |f: &usize| origin.get(*f).is_some_and(|o| grown.contains_key(o));
     let faces: Vec<usize> = connected_faces(long.record()).into_iter().filter(|s| s.iter().any(grows)).flatten().collect();
@@ -2566,7 +2566,7 @@ fn pieces_at(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool, cros
         want(piece_holding(&split, &map, f, p, reach)?);
     }
     let kept: Vec<bool> = region.iter().map(|r| wanted.get(*r).copied().unwrap_or(false)).collect();
-    Ok(Some(Pieces { split, map, kept, parts, faces, origin, ended }))
+    Ok(Some(CutPieces { split, map, kept, parts, faces, origin, ended }))
 }
 
 /// A point of a far edge of an extension ([`far_points`]).
@@ -3105,7 +3105,7 @@ fn up_to_faces_beside(to: &ToBody, stops: &StoppingFaces, longest: f64) -> Resul
     let ToBody { body, at, picked, mode, inside, target } = *to;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_body(target), first_reach(body, Crossed::Kept), longest);
     let mut closes = Closes::default();
-    let found = searched(first, longest, "body", |length| -> Attempted<Option<(Body, Vec<usize>)>> {
+    let found = searched(first, longest, "body", |length| -> Attempted<Option<(Body, GrownPast)>> {
         closes.short_of(length, body)?;
         let (long, grown, ..) = continued(body, at, picked, length, mode, false).inspect_err(|r| closes.note(r))?;
         // Run round onto the sheet's own start, what it adds there could not be told from the sheet.
