@@ -2659,9 +2659,10 @@ pub(super) fn corner_arg(doc: &solidcraft_doc::Document, sk: &Sketch, p: &Value,
 }
 
 /// How the text form of a snap begins: a midpoint, a point on a curve, a crossing of two curves, a
-/// model vertex. Read by `is_snap`, the rectangle corners' schema pattern and the rectangle tools'
-/// `held`; `snap_points` and the other drawing tools still keep their own copies.
-pub const SNAP_PREFIXES: [&str; 4] = ["mid:", "on:", "x:", "vertex:"];
+/// model vertex, or another sketch's point or line midpoint. Read by `is_snap`, the rectangle
+/// corners' schema pattern and the rectangle tools' `held`; `snap_points` and the other drawing
+/// tools still keep their own copies.
+pub const SNAP_PREFIXES: [&str; 5] = ["mid:", "on:", "x:", "vertex:", "sketch:"];
 
 /// Whether a point argument is a snap `sketch_project::snap_points` turns into a point: a click
 /// snapped while drawing (`"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`)
@@ -7965,7 +7966,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.solve";
     if s.sheet_sketching() {
         let entry = sketch_store::sheet_target(s, p, cmd)?;
-        let solved = s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?;
+        let solved = s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?;
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,
