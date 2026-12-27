@@ -13471,7 +13471,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("inspect.section", p)
         }
-        Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
+        Kind::Move { .. } => {
+            if !preview {
+                crate::dialogs_move::check_direction_picked(app, d)?;
+            }
+            return crate::dialogs_move::commands(app, d);
+        }
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
             let position_start = d.extra.get("from_position").and_then(Value::as_bool);
