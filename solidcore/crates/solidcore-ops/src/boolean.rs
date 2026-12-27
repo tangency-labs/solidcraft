@@ -507,24 +507,10 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
             // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
-            let (held, again) = match union_pair_held(k, cb, ca, expect, Contract::Proved) {
-                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                    return Err(e)
-                }
-                Ok((held, again @ Done::Body(..))) => (held, again),
-                _ => return first,
+            return match union_other_way_round(k, cb, ca, expect, leaks)? {
+                Some(again) => Ok(again),
+                None => first,
             };
-            // A piece of an operand can also be left out in this order, and the rest is still a
-            // closed solid: a wave's crest past a box's face went, with no vertex of the plate on
-            // it. So the whole boundary of both operands is asked, not their vertices alone.
-            if let (true, Done::Body(r, _)) = (leaks, &again) {
-                let whole = held.holds_all(k, r)?;
-                k.check_cancelled("SmApiBoolean")?;
-                if !whole {
-                    return first;
-                }
-            }
-            return Ok(again);
         }
         let Err(original) = first else {
             return first.and_then(|done| {
@@ -596,6 +582,63 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
         }
     })?;
     result(d, Ok(None))
+}
+
+/// [`union_copies`] of two bodies whose [`boolean`] was refused for leaving one of the solids open
+/// to the outside ([`BooleanFailure::SolidLeaks`]): only its second union, in reverse order. The
+/// first is what [`boolean`] just tried, in as much time again. `None` unless the operands are
+/// solids and the second gives a proved solid that holds their whole boundaries.
+///
+/// # Errors
+/// The cancellation, the session running out of fuel, and those of copying the bodies.
+pub fn union_after_leak(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
+    if inputs.iter().any(|(_, body)| body.is_poisoned()) {
+        return Err(Error::Internal(
+            "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
+        ));
+    }
+    let d = run_on("SmApiBoolean", &inputs, |k| {
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
+        let expect = expect_of(k, &mut operands, Contract::Closed)?;
+        let [(ca, _), (cb, _)] = operands;
+        if !expect.solid() {
+            return Ok(Done::Empty);
+        }
+        Ok(union_other_way_round(k, cb, ca, expect, true)?.unwrap_or(Done::Empty))
+    })?;
+    result(d, Ok(None))
+}
+
+/// The union of copies of two solids in the order given, the reverse of the one refused: the body
+/// it gives where that is a proved solid, `None` where it is not. After a refusal for a leak
+/// (`whole`) also `None` where that body lacks a piece of an operand's boundary.
+///
+/// A piece of an operand can be left out in this order too, and the rest is still a closed solid:
+/// a wave's crest past a box's face went, with no vertex of the plate on it. So the whole boundary
+/// of both operands is asked, not their vertices alone.
+fn union_other_way_round(
+    k: &mut Kernel,
+    b: Brep,
+    a: Brep,
+    expect: Expect,
+    whole: bool,
+) -> KernelResult<Option<Done>> {
+    let (held, again) = match union_pair_held(k, b, a, expect, Contract::Proved) {
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
+        Ok((held, again @ Done::Body(..))) => (held, again),
+        _ => return Ok(None),
+    };
+    if let (true, Done::Body(r, _)) = (whole, &again) {
+        let holds = held.holds_all(k, r)?;
+        k.check_cancelled("SmApiBoolean")?;
+        if !holds {
+            return Ok(None);
+        }
+    }
+    Ok(Some(again))
 }
 
 fn radial_sector_failure(error: &SolidError) -> bool {
