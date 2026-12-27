@@ -88,7 +88,11 @@ attributes, gets the armature, passive damping, friction and speed limit as `New
 `self_collision: false` (or `true`) turns an articulation's
 self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
 mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
-warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+warning) and `none` not at all; a body whose material has contact properties (`material.contact`:
+static and dynamic friction, restitution) has them bound to its collider as a physics material. They
+come along when a design is inserted into another or pasted there; a built-in material keeps the
+values this design gives it, if any.
+An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
 drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
@@ -530,6 +534,12 @@ entries in a recovery folder, and the next launch offers to recover each design.
 closing one tab removes only its recovery entry. Older design files are upgraded on open, and files
 from a newer version open with a warning.
 
+Some shared folders on Windows let you change a file but not delete it, so a new file can't take the
+old one's place. There SolidCraft copies the old version to `<file>.bak`, then writes the design in
+place. A crash during that write can leave the design incomplete. To recover the previous version,
+copy `<file>.bak` to a new name ending in `.sc`. An export has no backup, so SolidCraft does not
+replace an existing export in such a folder: export under another name.
+
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
 desktop; **Save As JSON** is also available in the File menu on desktop and web. Both start
@@ -747,8 +757,10 @@ this option existed open with them off.
 With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
 also exports the whole design in that format to the same folder with the same name: saving
 `Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
-Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
-**Export STEP and IGES with cadmpeg** is on.
+Export** writes with nothing selected and its default options, with two exceptions. STEP uses the
+cadmpeg writer while **Export STEP and IGES with cadmpeg** is on. STL and 3MF follow the **Flat
+faces** choice last used in **Save As Mesh**: **Shaped** (the default) or **Compact**, which writes
+far fewer triangles for flat faces.
 
 - **A file already there with that name is overwritten.** Each is written to a temporary file
   first and then replaces the old one in one step, so a failed export never leaves a half-written
@@ -764,7 +776,8 @@ Export** writes with nothing selected and its default options; STEP uses the cad
 Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
 ["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
 `also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
-and any error.
+and any error. A save that names its own `also_export`, or runs without the window, writes shaped
+flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
@@ -887,7 +900,8 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. The same happens when
+  the edit lands while SolidCraft is still saving: the other version stays in place.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
