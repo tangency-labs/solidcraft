@@ -63,9 +63,9 @@ struct CachedCover {
     cover: Cover,
 }
 
-pub(crate) const MAX_IMAGE_PIXELS: u64 = 40_000_000;
-pub(crate) const MAX_IMAGE_DIM: u32 = 16_384;
-pub(crate) const MAX_IMAGE_ALLOC: u64 = 256 << 20;
+/// Matches `image::Limits::default()` so every canvas, review picture, shader texture, and
+/// background accepted on `main` keeps opening while oversized images fail before decoding.
+pub(crate) const MAX_IMAGE_ALLOC: u64 = 512 << 20;
 
 fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Result<impl image::ImageDecoder + 'a, String> {
     use image::ImageDecoder as _;
@@ -74,25 +74,21 @@ fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Resul
         return Err(format!("unsupported image format: {format:?}"));
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.limits(limits);
     let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS {
-        return Err(format!("image dimensions {w}x{h} exceed the decode limit"));
+    if w == 0 || h == 0 {
+        return Err(format!("the picture has no pixels ({w} x {h})"));
     }
-    let extra_rgba = if decoder.color_type() == image::ColorType::Rgba8 { 0 } else { u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) };
-    let working_bytes = decoder.total_bytes().saturating_add(extra_rgba);
-    if working_bytes > MAX_IMAGE_ALLOC {
-        return Err(format!("decoded image working set {working_bytes} bytes exceeds the decode limit"));
+    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+        return Err(format!("the picture is too large ({w} x {h} pixels)"));
     }
     Ok(decoder)
 }
 
-/// Decode an image only after verifying its format allowlist, header dimensions, pixel count, and
+/// Decode an image only after verifying its format allowlist, header dimensions, and
 /// `image::Limits` allocation cap.
 pub(crate) fn decode_bounded(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
     image::DynamicImage::from_decoder(bounded_decoder(bytes, allowed)?).map_err(|e| e.to_string())
@@ -137,7 +133,7 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
             }
             Err(e) => {
                 let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
-                (None, Some(format!("{label}: {e}")))
+                (None, Some(format!("{label} can't be shown: {e}")))
             }
         };
         m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone(), error, reported: false });
@@ -1026,17 +1022,9 @@ mod codec_tests {
             out
         };
         let bomb_dim = png_with_header(20_000, 20_000, 8, 6);
-        let bomb_pixels = png_with_header(10_000, 10_000, 8, 6);
-        // Allowed 40 MP 16-bit RGB PNG: raw decode is 240 MB (< 256 MiB), but RGBA8 conversion adds 160 MB.
-        let bomb_rgba_working_set = png_with_header(8_000, 5_000, 16, 2);
 
-        // Oversized header bombs hit the dimension/pixel/working-set limits (not CRC errors), and HDR hits format allowlist.
-        for (bad, must_contain) in [
-            (&bomb_dim[..], "limit"),
-            (&bomb_pixels[..], "exceed the decode limit"),
-            (&bomb_rgba_working_set[..], "exceeds the decode limit"),
-            (&hdr[..], "unsupported image format"),
-        ] {
+        // 20,000 x 20,000 RGBA (~1.6 GB) hits the 512 MiB allocation limit (not CRC errors), and HDR hits format allowlist.
+        for (bad, must_contain) in [(&bomb_dim[..], "the picture is too large (20000 x 20000 pixels)"), (&hdr[..], "unsupported image format")] {
             let ref_err = super::decode_reference_checked(bad).unwrap_err();
             let thumb_err = crate::review_pins::decode_review_thumb_checked(bad).unwrap_err();
             let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
@@ -1046,19 +1034,25 @@ mod codec_tests {
             }
         }
 
+        // A solid-colour A0 300 dpi grey scan (9933 x 14043, ~139 MB L8) stays within 512 MiB and decodes.
+        let mut scan = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(image::GrayImage::new(9_933, 14_043)).write_to(&mut scan, image::ImageFormat::Png).unwrap();
+        let decoded_scan = super::decode_reference_checked(scan.get_ref()).unwrap();
+        assert_eq!((decoded_scan.width(), decoded_scan.height()), (9_933, 14_043));
+
         // Canvas decode failures are reported once to app.messages instead of being hidden silently.
         let mut h = crate::scenario::Harness::new();
         h.app.run("canvas.insert", serde_json::json!({"path": crate::scenario::image_file(&png)})).unwrap();
         let mut oversized = h.app.session.doc.canvases[0].clone();
-        oversized.name = "BigRef".into();
-        oversized.data = bomb_pixels.clone().into();
+        oversized.name = "Front".into();
+        oversized.data = bomb_dim.clone().into();
         h.app.messages.clear();
         assert!(super::pixels(&oversized).is_none());
         super::report_decode_errors(&mut h.app);
         super::report_decode_errors(&mut h.app);
-        let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("BigRef")).collect();
+        let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("Front")).collect();
         assert_eq!(reported.len(), 1, "decode error must be surfaced once: {reported:?}");
-        assert!(reported[0].text.contains("exceed the decode limit"), "{reported:?}");
+        assert_eq!(reported[0].text, "Canvas 'Front' can't be shown: the picture is too large (20000 x 20000 pixels)");
 
         // Valid 2x2 PNG succeeds on all 4 decoders.
         assert_eq!(super::decode_reference(&png).unwrap().width(), 2);

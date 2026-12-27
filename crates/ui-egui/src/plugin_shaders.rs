@@ -276,14 +276,14 @@ pub(crate) fn load(folder: String, key: String, pictures: BTreeMap<String, Strin
 
 /// A picture's mip levels, at most `limit` on a side, down to 1×1.
 pub(crate) fn mips(bytes: &[u8], limit: u32) -> Result<Vec<([u32; 2], Vec<u8>)>, String> {
-    let mut image =
-        crate::ref_images::decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP])?.into_rgba8();
+    let mut image = crate::ref_images::decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP])?;
     if image.width().max(image.height()) > limit {
         let (w, h) = (image.width(), image.height());
         let scale = f64::from(limit) / f64::from(w.max(h));
         let fit = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
-        image = image::imageops::resize(&image, fit(w).min(w), fit(h).min(h), image::imageops::FilterType::Triangle);
+        image = image.resize_exact(fit(w).min(w), fit(h).min(h), image::imageops::FilterType::Triangle);
     }
+    let mut image = image.into_rgba8();
     let mut levels = Vec::new();
     loop {
         let (w, h) = (image.width(), image.height());
