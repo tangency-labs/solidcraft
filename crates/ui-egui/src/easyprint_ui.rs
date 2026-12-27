@@ -114,6 +114,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     // This upload's, also when it failed: the next one may come from a command that sets none.
     let (threads, unread) = std::mem::take(&mut app.easyprint.threads);
+    // It comes a while after the file was made: a warning about a newer one is not lost to it.
+    let over_unread = crate::dialogs_save_mesh::over_unread;
     match answer {
         Ok(url) => {
             #[cfg(test)]
@@ -122,9 +124,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
             ctx.open_url(egui::OpenUrl::new_tab(url));
             let line = format!("{}{threads}", tr!("ui.easyprint_opened"));
-            if unread { app.set_localized_status_sticky(line) } else { app.set_localized_status(line, false) }
+            over_unread(app, None, |app| if unread { app.set_localized_status_sticky(line) } else { app.set_localized_status(line, false) });
         }
-        Err(e) => app.set_status(tr!("ui.easyprint_failed", error = &e), true),
+        Err(e) => over_unread(app, None, |app| app.set_status(tr!("ui.easyprint_failed", error = &e), true)),
     }
 }
 
@@ -288,6 +290,25 @@ mod tests {
         h.app.run("file.open_in_easyprint", json!({"bodies": ["Body1"], "consent": true})).unwrap();
         assert!(opened(&mut h).is_some());
         assert!(!status(&h).0.contains("Threads"), "{:?}", status(&h));
+    }
+
+    /// (#38017 review) The end of an upload, good or bad, leaves an unread warning about a newer file
+    /// below its own line. Before, it took the warning's place.
+    #[test]
+    fn the_end_of_an_upload_leaves_the_unread_warning_of_a_newer_file() {
+        for (answer, own) in [(Ok("https://www.printables.com/slice?f=1".into()), "EasyPrint"), (Err("HTTP 500".into()), "HTTP 500")] {
+            let (mut h, _) = harness(answer);
+            h.app.preferences.easyprint_consent = true;
+            h.app.run("file.open_in_easyprint", json!({"bodies": ["Body1"], "consent": true})).unwrap();
+            let warning = "Beta is written at its own size, without the clearance: it seals along its taper";
+            crate::dialogs_save_mesh::report(&mut h.app, &json!({"path": "/tmp/newer.3mf", "modelled_threads": 1, "warnings": [warning]}));
+            let newer = status(&h).0;
+            assert!(newer.contains("Beta"), "{newer}");
+            tick(&mut h.app, &egui::Context::default());
+            let (text, stays) = status(&h);
+            assert!(stays && text.contains(own) && text.ends_with(&format!("\n{newer}")), "{text}");
+            assert!(h.app.status_sticky_at.is_some(), "it must not go unread");
+        }
     }
 
     #[test]

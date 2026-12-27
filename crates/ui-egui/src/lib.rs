@@ -1115,8 +1115,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
-    /// Send to App: the program just started, whose early exit is read without blocking the window.
-    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
+    /// Send to App: the programs just started, whose early exits are read without blocking the window.
+    pub(crate) app_exits: Vec<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1736,7 +1736,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
-            app_exit: None,
+            app_exits: Vec::new(),
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),

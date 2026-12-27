@@ -500,11 +500,11 @@ mod tests {
         for name in ["Pipe", "Pin"] {
             assert_eq!(volume(&mut made, name), volume(&mut own, name), "{name} is as at its own size");
         }
-        // Moving a profile of mean radius r in by c over a length L takes pi (2 r c - c^2) L: the 6 mm
-        // without a thread are at r = 3 mm, the 10 mm of thread between its root (2.4 mm) and that.
-        let taken = |r: f64, length: f64| std::f64::consts::PI * (2.0 * r * 0.3 - 0.09) * length;
-        let thinner = volume(&mut own, "Stud") - volume(&mut made, "Stud") - taken(3.0, 6.0);
-        assert!((taken(2.4, 10.0)..taken(3.0, 10.0)).contains(&thinner), "the stud's thread is 0.3 mm in per side: {thinner} mm3 less");
+        // Worked out by hand: 0.3 mm off a 6 mm bar takes pi (3^2 - 2.7^2) = 5.37 mm3 from each mm of
+        // it, and off one of 4.8 mm, the thread's root, pi (2.4^2 - 2.1^2) = 4.24 mm3. The 6 mm
+        // without a thread lose 32.2 mm3, the 10 mm of thread between 42.4 and 53.7 mm3.
+        let thinner = volume(&mut own, "Stud") - volume(&mut made, "Stud");
+        assert!((74.6..86.0).contains(&thinner), "the stud's thread is 0.3 mm in per side: {thinner} mm3 less");
     }
 
     /// A round on the threaded end's rim cannot be made once the groove runs through that rim.

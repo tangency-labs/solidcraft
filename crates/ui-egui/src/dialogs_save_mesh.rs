@@ -185,6 +185,8 @@ pub struct AppExit {
     sent: Value,
     /// The status line of the send itself, which a later failure may replace ([`over_unread`]).
     said: Option<String>,
+    /// When the file was written ([`written_at`]), to know it from a newer one at the same path.
+    written: Option<std::time::SystemTime>,
     /// When to stop looking.
     until: web_time::Instant,
 }
@@ -1468,9 +1470,10 @@ fn send_to_app(app: &mut SolveApp, params: Value) {
     if let Some(pid) = started {
         let name = result.get("app").and_then(Value::as_str).unwrap_or_default().to_string();
         let path = result.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
-        app.app_exit = Some(AppExit {
+        app.app_exits.push(AppExit {
             pid,
             name,
+            written: written_at(&path),
             path,
             sent: result,
             said: app.status.as_ref().map(|s| s.0.clone()),
@@ -1518,15 +1521,28 @@ fn report_app(app: &mut SolveApp, result: &Value) {
 fn app_ended(app: &mut SolveApp, started: &AppExit, exit: apps::Exit) {
     if let Some(problem) = exit.problem(&started.name, &started.path) {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
-        over_unread(app, started.said.as_deref(), |app| not_started(app, &problem, &started.sent));
+        // What the send said of its threads is not true of a file written over it since.
+        let newer = written_at(&started.path) != started.written;
+        let sent = if newer { &Value::Null } else { &started.sent };
+        over_unread(app, started.said.as_deref(), |app| not_started(app, &problem, sent));
     }
+}
+
+/// When the file at `path` was last written, `None` when there is none.
+fn written_at(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// `say` a status line that comes a while after the send it is about. A warning still unread by then, such as the one about
 /// a newer file's threads, is not lost to it: it stays below the new line. `own` is the line the same send left, which
-/// the new one replaces.
-fn over_unread(app: &mut SolveApp, own: Option<&str>, say: impl FnOnce(&mut SolveApp)) {
-    let unread = app.status.as_ref().filter(|s| app.status_sticky_at == Some(s.1) && own != Some(s.0.as_str())).map(|s| s.0.clone());
+/// the new one replaces, also where an earlier late line stands above it.
+pub(crate) fn over_unread(app: &mut SolveApp, own: Option<&str>, say: impl FnOnce(&mut SolveApp)) {
+    let others = |line: &str| match own {
+        Some(own) if own == line => None,
+        Some(own) => Some(line.strip_suffix(own).and_then(|above| above.strip_suffix('\n')).unwrap_or(line).to_string()),
+        None => Some(line.to_string()),
+    };
+    let unread = app.status.as_ref().filter(|s| app.status_sticky_at == Some(s.1)).and_then(|s| others(&s.0));
     say(app);
     // Both are in the messages already, so only the line shown is put together.
     if let Some(unread) = unread
@@ -1538,19 +1554,22 @@ fn over_unread(app: &mut SolveApp, own: Option<&str>, say: impl FnOnce(&mut Solv
     }
 }
 
-/// Per frame: look for the exit of the app just started. One that ended with an error is said in
-/// the status line; one still running after a few seconds is left alone.
+/// Per frame: look for the exit of each app started in the last few seconds. One that ended with an
+/// error is said in the status line; one still running after that is left alone.
 pub fn tick_app_exit(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(pid) = app.app_exit.as_ref().map(|w| w.pid) else { return };
-    if let Some(exit) = apps::take_exit(pid) {
-        if let Some(w) = app.app_exit.take() {
-            app_ended(app, &w, exit);
+    watch_exits(app, ctx, apps::take_exit);
+}
+
+/// [`tick_app_exit`], with `exit_of` saying how a process ended.
+fn watch_exits(app: &mut SolveApp, ctx: &egui::Context, exit_of: impl Fn(u32) -> Option<apps::Exit>) {
+    for started in std::mem::take(&mut app.app_exits) {
+        if let Some(exit) = exit_of(started.pid) {
+            app_ended(app, &started, exit);
+        } else if web_time::Instant::now() < started.until {
+            app.app_exits.push(started);
         }
-        return;
     }
-    if app.app_exit.as_ref().is_some_and(|w| web_time::Instant::now() >= w.until) {
-        app.app_exit = None;
-    } else {
+    if !app.app_exits.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 }
@@ -2711,7 +2730,7 @@ mod tests {
         let ended: Fail = |h, sent| {
             let (name, path) = ("Ghost Slicer".to_string(), "/tmp/part.3mf".to_string());
             let said = h.app.status.as_ref().map(|s| s.0.clone());
-            let started = AppExit { pid: 0, name, path, sent: sent.clone(), said, until: web_time::Instant::now() };
+            let started = AppExit { pid: 0, name, path, sent: sent.clone(), said, written: None, until: web_time::Instant::now() };
             app_ended(&mut h.app, &started, apps::Exit { code: Some(3) });
         };
         for (what, fail) in [("lost", lost), ("never ready", never_ready), ("ended with an error", ended)] {
@@ -2742,7 +2761,7 @@ mod tests {
         report_app(&mut h.app, &json!({"app": "Ghost App", "command": ["ghost"], "path": "/tmp/first.3mf", "warnings": first["warnings"]}));
         let said = h.app.status.as_ref().map(|s| s.0.clone());
         let (name, path) = ("Ghost App".to_string(), "/tmp/first.3mf".to_string());
-        let started = AppExit { pid: 0, name, path, sent: first, said, until: web_time::Instant::now() };
+        let started = AppExit { pid: 0, name, path, sent: first, said, written: None, until: web_time::Instant::now() };
         let ends = |h: &mut crate::scenario::Harness| {
             app_ended(&mut h.app, &started, apps::Exit { code: Some(3) });
             h.app.status.clone().unwrap().0
@@ -2756,6 +2775,63 @@ mod tests {
         assert!(newer.contains("Beta") && h.app.status_sticky_at == h.app.status.as_ref().map(|s| s.1), "it must not go unread");
         h.app.set_status("Something else", false);
         assert_eq!(ends(&mut h), alone, "nothing was unread");
+    }
+
+    /// Two apps started within the same few seconds are both watched (#38017 review): each that ends with an error is
+    /// said with its own file's threads, once. Before, the second start took the watch from the first.
+    #[test]
+    fn every_app_just_started_is_watched_for_its_own_failure() {
+        let mut h = crate::scenario::Harness::new();
+        for (pid, thread) in [(1, "Alpha"), (2, "Beta"), (3, "Gamma")] {
+            let warning = format!("{thread} is written at its own size, without the clearance: it seals along its taper");
+            let (name, path) = (format!("App {pid}"), format!("/tmp/{thread}.3mf"));
+            let sent = json!({"app": name, "command": ["ghost"], "path": path, "modelled_threads": 1, "warnings": [warning]});
+            report_app(&mut h.app, &sent);
+            let said = h.app.status.as_ref().map(|s| s.0.clone());
+            let until = web_time::Instant::now() + EXIT_WINDOW;
+            h.app.app_exits.push(AppExit { pid, name, path, sent, said, written: None, until });
+        }
+        let ctx = egui::Context::default();
+        let failed = |ended: u32| move |pid: u32| (pid == ended).then_some(apps::Exit { code: Some(3) });
+        for ended in [1, 3] {
+            watch_exits(&mut h.app, &ctx, failed(ended));
+        }
+        assert_eq!(h.app.app_exits.iter().map(|w| w.pid).collect::<Vec<_>>(), [2], "the one still running is watched on");
+        let status = h.app.status.clone().unwrap().0;
+        for said in ["App 1 exited", "/tmp/Alpha.3mf", "Alpha is", "App 3 exited", "/tmp/Gamma.3mf", "Gamma is"] {
+            assert_eq!(status.matches(said).count(), 1, "{said}: {status}");
+        }
+        assert!(h.app.status_sticky_at.is_some(), "it must not go unread");
+    }
+
+    /// A late failure says nothing of the threads once another file was written over the one it was about (#38017
+    /// review): the report is the first file's, and the path now holds the second.
+    #[test]
+    fn a_late_failure_says_nothing_of_the_threads_of_a_file_written_over() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("kept.3mf");
+        std::fs::write(&file, "first").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let warning = "Alpha is written at its own size, without the clearance: it seals along its taper";
+        let started = AppExit {
+            pid: 0,
+            name: "Ghost App".into(),
+            sent: json!({"path": path, "modelled_threads": 1, "warnings": [warning]}),
+            said: None,
+            written: written_at(&path),
+            path,
+            until: web_time::Instant::now(),
+        };
+        let ends = |h: &mut crate::scenario::Harness| {
+            h.app.set_status("starting", false);
+            app_ended(&mut h.app, &started, apps::Exit { code: Some(3) });
+            h.app.status.clone().unwrap().0
+        };
+        assert!(ends(&mut h).contains("Alpha"), "the file is the one sent");
+        let later = started.written.unwrap() + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        let status = ends(&mut h);
+        assert!(status.contains("Ghost App") && !status.contains("Alpha") && !status.contains("Threads"), "{status}");
     }
 
     /// Each warning about a thread is said in the user's language, with the names as the user wrote them; what is
