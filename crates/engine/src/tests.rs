@@ -1584,18 +1584,87 @@ fn painted_faces_stay_painted_on_the_pieces_of_a_split_body() {
     }
 }
 
+/// The two caps one extrude makes from two profiles share one name. Painting one and splitting the
+/// body between them leaves the painted cap painted and the other one plain.
+#[test]
+fn splitting_between_two_caps_of_one_name_paints_no_cap_that_was_not_painted() {
+    for x in [-25, 25] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+        let top = {
+            let world = s.world_state().unwrap();
+            let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+            json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": top}));
+        for (p0, p1) in [([-30, -5], [-20, 5]), ([20, -5], [30, 5])] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[x, 0, 15]], "color": "#ff0000"}));
+        run(&mut s, "solid.split_body", json!({"body": "Base", "plane": "YZ"}));
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2, "painted {x}");
+        for cap in [-25.0, 25.0] {
+            let p = cad_values::Vec3::new(cap, 0.0, 15.0);
+            let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+            let shown = painted(&s, &body.unwrap_or_else(|| panic!("no cap at {cap}")).name, [cap, 0.0, 15.0]);
+            assert_eq!(shown.as_deref(), (cap == f64::from(x)).then_some("#ff0000"), "painted {x}: the cap at {cap}");
+        }
+    }
+}
+
+/// A top cut in two by a groove, with only the left part painted: a split and a join paint the
+/// pieces of the left part and nothing of the right one.
+#[test]
+fn a_divided_face_with_one_part_painted_paints_no_other_part() {
+    for how in ["split", "cut", "combine"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        run(&mut s, "solid.box", json!({"corner": [19, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["blk"]}));
+        run(&mut s, "appearance.assign", json!({"faces": [[10, 5, 10]], "color": "#ff0000"}));
+        match how {
+            "split" => {
+                run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "XZ"}));
+            }
+            "cut" => {
+                let slot = json!({"corner": [-5, -1, -5], "length": 50, "width": 2, "height": 20, "operation": "cut", "targets": ["blk"]});
+                run(&mut s, "solid.box", slot);
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"corner": [-30, -10, -5], "length": 35, "width": 20, "height": 10, "body_name": "tgt"}));
+                run(&mut s, "solid.combine", json!({"target": "tgt", "tools": ["blk"], "operation": "join"}));
+            }
+        }
+        let st = s.model.state();
+        let ys: &[f64] = if how == "combine" { &[5.0] } else { &[5.0, -5.0] };
+        for &y in ys {
+            for (x, colour) in [(10.0, Some("#ff0000")), (30.0, None)] {
+                let p = cad_values::Vec3::new(x, y, 10.0);
+                let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+                let shown = painted(&s, &body.unwrap_or_else(|| panic!("{how}: no face at {x},{y}")).name, [x, y, 10.0]);
+                assert_eq!(shown.as_deref(), colour, "{how}: the face at {x},{y}");
+            }
+        }
+    }
+}
+
 /// A tool's painted face keeps its colour on the body a Combine join takes it into, whether the
 /// tool is kept or not. Before, the colour stayed with the tool's name and the joined face showed
 /// none.
 #[test]
 fn a_painted_face_of_a_tool_stays_painted_on_the_joined_body() {
-    for keep in [false, true] {
+    for (keep, by_feature) in [(false, false), (true, false), (true, true)] {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "tool"}));
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "tool", "name": "Tool"}));
         run(&mut s, "appearance.assign", json!({"faces": [[20, 0, 5]], "color": "#ff0000"}));
         run(&mut s, "solid.box", json!({"corner": [-60, -10, -5], "length": 40, "width": 20, "height": 20, "body_name": "tgt"}));
-        run(&mut s, "solid.combine", json!({"target": "tgt", "tools": ["tool"], "operation": "join", "keep_tools": keep}));
-        assert_eq!(painted(&s, "tgt", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep}");
+        let mut params = json!({"target": "tgt", "operation": "join", "keep_tools": keep});
+        let key = if by_feature { "tool_features" } else { "tools" };
+        params[key] = json!([if by_feature { "Tool" } else { "tool" }]);
+        run(&mut s, "solid.combine", params);
+        assert_eq!(painted(&s, "tgt", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep} by feature {by_feature}");
         assert_eq!(painted(&s, "tgt", [-60.0, 0.0, 5.0]), None, "keep {keep}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.appearances.faces.len(), 1, "keep {keep}: undone, the joined body's entry goes");
