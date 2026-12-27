@@ -1506,6 +1506,16 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    if matches!(name, "batch" | "run_script") && a.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        let target = if let Some(active) = b.batch_backend() { active } else { b };
+        if let Some(state) = target.design_state() {
+            let mut scoped = DocumentScopedBackend { inner: target, document: json!(state.document_id) };
+            return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+        }
+    }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
 

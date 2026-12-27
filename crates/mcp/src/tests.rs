@@ -8933,6 +8933,35 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
 }
 
+/// A dry run that names no `document` is pinned to the tab it started on, so bringing another tab
+/// to the front meanwhile cannot make the way back restore the wrong design (#42039).
+struct TabbedRecorder(Recorder);
+
+impl crate::backend::Backend for TabbedRecorder {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "tabbed recorder".into()
+    }
+    fn design_state(&mut self) -> Option<crate::DesignState> {
+        Some(crate::DesignState { document_id: "doc-a".into(), revision: 1, structure: None })
+    }
+}
+
+#[test]
+fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
+    solidcraft_engine_app::install();
+    let mut b = TabbedRecorder(Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) });
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    let restore = b.0.calls.iter().find(|(_, p)| p["command"] == "edit.restore_checkpoint").expect("the dry run went back");
+    assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
+}
+
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
