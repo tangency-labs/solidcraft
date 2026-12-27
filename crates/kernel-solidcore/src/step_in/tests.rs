@@ -15396,15 +15396,10 @@ fn block_with_a_narrow_side_off_its_top(leg: f64, off: f64, accuracy: f64) -> St
     s + TAIL
 }
 
-/// The healed bodies of `text`'s import, with its checks' notes.
+/// The bodies of `text`'s import as its check left them (healed where they are), and what it says.
 fn healed_import(text: &str) -> (Vec<ImportedBody>, Vec<ImportIssue>) {
     let imp = step_import(text).unwrap();
-    let issues = (*imp.report.checks.wait().expect("ended")).clone();
-    let mut bodies = imp.bodies.clone();
-    if let Some(heals) = imp.report.checks.heals() {
-        heals.apply(&mut bodies);
-    }
-    (bodies, issues)
+    (imp.bodies, imp.report.issues)
 }
 
 /// #42563: a part with a side narrower than twice its edge's distance from the top face failed SMLib's
@@ -15418,7 +15413,12 @@ fn a_part_with_a_side_narrower_than_its_gap_comes_in_healed() {
     let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (3e-3, 1e-2, 1e-5), (8e-3, 8e-3, 1e-3)];
     for (leg, off, accuracy) in blocks {
         let text = block_with_a_narrow_side_off_its_top(leg, off, accuracy);
-        let read = step_import(&text).unwrap().bodies[0].body.record().clone();
+        let read = {
+            let _off = crate::heal_preference_for_tests(false);
+            let (bodies, issues) = healed_import(&text);
+            assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{leg} {off} {accuracy}: {issues:?}");
+            bodies[0].body.record().clone()
+        };
         let (bodies, issues) = healed_import(&text);
         assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{leg} {off} {accuracy}: {issues:?}");
         assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made one edge")), "{leg} {off} {accuracy}: {issues:?}");
@@ -15446,6 +15446,7 @@ fn a_part_with_a_side_narrower_than_its_gap_comes_in_healed() {
 #[test]
 fn a_part_healed_of_a_narrow_side_takes_a_cut() {
     let (bodies, _) = healed_import(&block_with_a_narrow_side_off_its_top(3e-3, 1e-2, 1e-3));
+    assert_eq!(bodies[0].body.face_count(), 6);
     let v = Vec3::new;
     for (from, to, left) in [(v(8.0, 3.0, -2.0), v(12.0, 7.0, 8.0), 920.0), (v(18.0, -1.0, 2.0), v(22.0, 3.0, 12.0), 982.0)] {
         let tool = box_solid(from, to).unwrap();
