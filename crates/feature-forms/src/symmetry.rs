@@ -135,7 +135,7 @@ impl Symmetry {
     pub fn rederive(&self, cage: &Cage) -> Result<Self> {
         cage.validate()?;
         let map = self.map()?;
-        let key = |p: Vec3| [p.x, p.y, p.z].map(|coordinate| (coordinate / PARTNER_TOLERANCE).floor() as i64);
+        let key = |p: Vec3| cad_geom::close_points::cell(p.into(), PARTNER_TOLERANCE);
         let mut lookup = BTreeMap::new();
         for (i, &p) in cage.points.iter().enumerate() {
             let bucket: &mut Vec<usize> = lookup.entry(key(p)).or_default();
@@ -153,11 +153,7 @@ impl Symmetry {
             if !q.is_finite() {
                 return Err(bad("invalid reflected control point"));
             }
-            let [x, y, z] = key(q);
-            let neighbors = (-1_i64..=1).flat_map(|dx| {
-                (-1_i64..=1).flat_map(move |dy| (-1_i64..=1).filter_map(move |dz| Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])))
-            });
-            let (i, _) = neighbors
+            let (i, _) = cad_geom::close_points::around(key(q))
                 .filter_map(|cell| lookup.get(&cell))
                 .flatten()
                 .filter_map(|&i| Some((i, cage.points.get(i)?.dist(q))))
