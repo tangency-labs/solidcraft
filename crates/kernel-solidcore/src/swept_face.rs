@@ -201,7 +201,7 @@ pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Re
     let (way, tol) = (plane.normal() * along.signum(), body.tolerance());
     let record = body.record();
     let edges: Vec<Vec<usize>> = record.edges.iter().map(faces_of).collect();
-    let height = |p: Vec3| way.dot(p - plane.origin);
+    let height = |p: Vec3| plane.height(p) * along.signum();
     let mut taken = BTreeSet::new();
     for &wall in edges.iter().filter(|f| f.contains(&face)).flatten().filter(|&&f| f != face).collect::<BTreeSet<_>>() {
         if body.planar_face(wall).is_none() {
