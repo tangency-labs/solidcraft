@@ -445,6 +445,28 @@ fn a_split_at_knots_directions_turn_with_its_frame() {
     assert_eq!(read(&saved["face"]), [3.0, 7.0, 10.0]);
 }
 
+/// All that a Split at Knot keeps is in its body's frame: moved into another component, it goes where
+/// the body goes, whatever the feature's own frame does, and is left as it is where the body stays.
+#[test]
+fn a_split_at_knots_pick_and_directions_go_with_its_body() {
+    let v = serde_json::json!({"type": "surface_split_at_knot", "body": "B", "face": [1.0, 2.0, 3.0], "direction": "u", "value": 0.5,
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
+            "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}, "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}}});
+    // A quarter turn about Z (x to y), shifted by (5, 6, 7).
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let was: FeatureKind = serde_json::from_value(v).unwrap();
+    assert!(was.keeps_picks_on_bodies());
+    assert_eq!(was.bodies_picked_on(), ["B"]);
+    let mut stays = was.clone();
+    stays.transform_geometry_with_bodies(&quarter, &|_| None);
+    assert_eq!(stays, was);
+    let mut goes = was.clone();
+    goes.transform_geometry_with_bodies(&crate::IDENTITY, &|body| (body == "B").then_some(quarter));
+    let mut turned = was;
+    turned.transform_geometry(&quarter);
+    assert_eq!(goes, turned);
+}
+
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a
 /// component placed turned, or made while one is active), it turns with the bodies it projects,
 /// and the frame's shift does not move it. A mirror reverses it across the mirror plane.

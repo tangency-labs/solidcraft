@@ -2414,6 +2414,52 @@ fn a_split_of_a_net_the_same_both_ways_keeps_its_direction_or_is_refused() {
     }
 }
 
+/// A Split at Knot and its sheet are shown where they were when either goes into a component turned
+/// a quarter turn about Z without the other, or both do: the pieces' points in the world are the same,
+/// also after a cold reopen. The net is the same both ways, so directions that turned with the split
+/// while the sheet stayed, or stayed while the sheet turned, would read as a swap that can't be told,
+/// and the split would be refused.
+#[test]
+fn a_split_at_knot_and_its_sheet_move_into_a_turned_component_apart_or_together() {
+    let world_nets = |s: &Session| {
+        let state = s.world_state().unwrap();
+        let skin = &state.body("Skin").unwrap().body;
+        assert_eq!(skin.face_count(), 2);
+        [0, 1].map(|face| crate::kernel::nets::face_net(skin, face, usize::MAX).unwrap().points)
+    };
+    for moved in ["the split", "the sheet", "both"] {
+        let mut s = Session::default();
+        skin_cubic_both_ways(&mut s);
+        let sheet: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+        run(&mut s, "surface.split_at_knot", json!({"body": "Skin", "face": [0, 0, 0], "direction": "u", "value": 0.37}));
+        let split = s.doc.features.last().map(|f| f.id).unwrap();
+        let before = world_nets(&s);
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+        let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+        let turn =
+            json!({"occurrence": placed, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        let features: Vec<u64> = match moved {
+            "the split" => vec![split],
+            "the sheet" => sheet,
+            _ => sheet.into_iter().chain([split]).collect(),
+        };
+        run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&s, &cold] {
+            for r in &s.model.results {
+                assert!(r.error.is_none(), "{moved}: {:?}", r.error);
+            }
+            for (after, before) in world_nets(s).iter().zip(&before) {
+                assert_eq!(after.len(), before.len(), "{moved}");
+                for (a, b) in after.iter().zip(before) {
+                    assert!(near(*a, *b), "{moved}: {a:?}, was {b:?}");
+                }
+            }
+        }
+    }
+}
+
 /// #35415: a loft through four cubics is cubic both ways: every parameter line on it is curved, and
 /// those across the sections lie in no plane. Split at 0.37, between knots, along u and along v, both pieces have nets of their own, and what
 /// the two nets share is the line's own four points: de Casteljau's at 0.37 of every row of the

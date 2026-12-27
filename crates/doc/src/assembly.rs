@@ -837,6 +837,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceSplitAtKnot { .. }
         )
     }
 
@@ -850,7 +851,8 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
             FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceOffset { body: Some(body), .. }
-            | FeatureKind::SurfaceRuled { body, .. } => {
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceSplitAtKnot { body, .. } => {
                 vec![body.as_ref()]
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
@@ -893,8 +895,16 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). All that a
+    /// Split at Knot keeps, its pick and the directions u and v ran in there (`made_on`), is in its
+    /// body's frame.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let FeatureKind::SurfaceSplitAtKnot { body, .. } = self {
+            if let Some(d) = moved(body) {
+                self.transform_geometry(&d);
+            }
+            return;
+        }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
             self.transform_geometry(m);
