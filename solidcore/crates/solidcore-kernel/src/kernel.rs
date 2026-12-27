@@ -329,6 +329,15 @@ impl TraceEnds {
     }
 }
 
+/// Whether a trimmed offset is carried on where the hair of it left past a knot closes to a point
+/// (not upstream, tangency-labs/solidcraft#40953), and whether one was left as it is that could be.
+/// A clone notes into the same record, as with [`TraceEnds`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClosingHairs {
+    carried_on: bool,
+    left: Arc<AtomicBool>,
+}
+
 /// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
 /// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
 /// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
@@ -1006,6 +1015,10 @@ pub struct Caches {
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
     pub(crate) trace_ends: TraceEnds,
+    /// Not upstream (tangency-labs/solidcraft#40953): whether a hair of an offset that closes to a
+    /// point is carried on, and whether one was left ([`Kernel::with_closing_hairs`]).
+    /// Crate-private: not a kernel option.
+    pub(crate) closing_hairs: ClosingHairs,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -1037,6 +1050,7 @@ impl Default for Caches {
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             trace_ends: TraceEnds::default(),
+            closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -1064,6 +1078,7 @@ impl Caches {
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
+            closing_hairs: self.closing_hairs.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -3892,6 +3907,7 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                closing_hairs: k.caches.closing_hairs.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -4230,6 +4246,36 @@ impl Kernel {
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with every hair of a trimmed offset that closes to a point carried on until it does
+    /// not (`carried_on`) or left as it is, and gives with its result whether one was left; then
+    /// restores the previous mode (tangency-labs/solidcraft#40953). Carrying one on moves where the
+    /// walls beside it meet, so it is for a shell refused without it.
+    pub fn with_closing_hairs<T>(
+        &mut self,
+        carried_on: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let hairs = ClosingHairs {
+            carried_on,
+            left: Arc::default(),
+        };
+        let left = Arc::clone(&hairs.left);
+        let held = std::mem::replace(&mut self.caches.closing_hairs, hairs);
+        let out = f(self);
+        self.caches.closing_hairs = held;
+        (out, left.load(Ordering::Relaxed))
+    }
+
+    /// Whether a hair of an offset that closes to a point is to be carried on
+    /// ([`Self::with_closing_hairs`]); else it is noted as left.
+    pub(crate) fn carries_closing_hair_on(&self) -> bool {
+        let hairs = &self.caches.closing_hairs;
+        if !hairs.carried_on {
+            hairs.left.store(true, Ordering::Relaxed);
+        }
+        hairs.carried_on
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
