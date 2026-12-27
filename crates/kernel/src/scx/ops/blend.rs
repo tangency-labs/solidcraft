@@ -10,6 +10,7 @@
 //!
 //! [`held`] answers the same blends as `HeldKernel` methods, on held bodies.
 
+pub(crate) mod ends;
 pub(crate) mod held;
 mod imp;
 mod refusal;
@@ -53,12 +54,22 @@ fn went_past(chamfer: bool) -> String {
 /// Under a [`FilletOverflowScope`] the blend first takes the scope's overflow
 /// ([`scoped_options`]); a blend asked keeping edges that keeps one is counted for
 /// [`FilletOverflowScope::kept_edges`].
+///
+/// Its ends are built by the rules of this thread's [`ends::EndRulesScope`] ([`ends::asked`]).
 pub(crate) fn blend_keeping_or_rolling_past(
     brep: &scx_brep::Brep,
     asks: &[BlendAsk],
     opts: &BlendOptions,
 ) -> std::result::Result<scx_blend::Blended, InsertError> {
-    let opts = &scoped_options(opts);
+    let asked = ends::asked(brep, asks, opts)?;
+    let what = if asks.iter().all(|a| matches!(a.size, scx_blend::Size::Chamfer(_))) { "chamfer" } else { "fillet" };
+    let done = keeping_or_rolling_past(brep, asks, &asked.opts)?;
+    asked.built(what, Some(&done));
+    Ok(done)
+}
+
+/// [`blend_keeping_or_rolling_past`] under the options as they are.
+fn keeping_or_rolling_past(brep: &scx_brep::Brep, asks: &[BlendAsk], opts: &BlendOptions) -> std::result::Result<scx_blend::Blended, InsertError> {
     let first = match kept_edge_fails_for_test(opts) {
         Some(forced) => Err(forced),
         None => crate::scx::with_cx(|cx| scx_blend::blend_with(brep, asks, opts, cx)),
@@ -75,7 +86,7 @@ pub(crate) fn blend_keeping_or_rolling_past(
     {
         return first;
     }
-    let rolling = BlendOptions { edge_overflow: scx_blend::EdgeOverflow::RollPast, ..(**opts).clone() };
+    let rolling = BlendOptions { edge_overflow: scx_blend::EdgeOverflow::RollPast, ..opts.clone() };
     match crate::scx::with_cx(|cx| scx_blend::blend_with(brep, asks, &rolling, cx)) {
         Ok(rolled) => {
             log::info!("a lone round could not keep the edge past its face ({e}); it rolls past it");

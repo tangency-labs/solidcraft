@@ -43,6 +43,8 @@ fn refused_round(doc: &mut Document, component: u64) -> u64 {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         },
     )
@@ -154,6 +156,8 @@ fn a_warning_that_names_several_places_keeps_them_all() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let cube = FeatureKind::Box {

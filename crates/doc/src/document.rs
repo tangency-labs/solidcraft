@@ -1738,6 +1738,17 @@ pub enum FeatureKind {
         /// one asked to follow (`format/pending/fillet-curved-end.rs`).
         #[serde(default = "FilletEnd::missing", skip_serializing_if = "FilletEnd::is_unsaid")]
         curved_end: FilletEnd,
+        /// How the round ends at the end of a picked edge past which the part goes on (scx PF9234,
+        /// behaviour decision 206): `as_before` (what a new fillet gets for now, and what one saved
+        /// without the field reads as), `square` (it stops there) or `run_on` (straight on along the
+        /// edge). Always written, so that no later default changes a saved design
+        /// (`format/pending/blend-ends.rs`).
+        #[serde(default = "crate::BlendEnd::missing")]
+        ends: crate::BlendEnd,
+        /// The ends with a rule of their own: those the user picked, and, where any end asks for
+        /// `square` or `run_on`, what the last build used at each of the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        end_styles: Vec<crate::BlendEndAt>,
         /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
         /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
         /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
@@ -1794,6 +1805,17 @@ pub enum FeatureKind {
         /// as `roll_past` and rebuilds as it was (`format/pending/chamfer-overflow.rs`).
         #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
         overflow: FilletOverflow,
+        /// How the bevel ends at the end of a picked edge past which the part goes on (scx PF9234,
+        /// behaviour decision 206): `as_before` (what a new chamfer gets for now, and what one saved
+        /// without the field reads as), `square` (it stops there) or `run_on` (straight on along the
+        /// edge). Always written, so that no later default changes a saved design
+        /// (`format/pending/blend-ends.rs`).
+        #[serde(default = "crate::BlendEnd::missing")]
+        ends: crate::BlendEnd,
+        /// The ends with a rule of their own: those the user picked, and, where any end asks for
+        /// `square` or `run_on`, what the last build used at each of the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        end_styles: Vec<crate::BlendEndAt>,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving

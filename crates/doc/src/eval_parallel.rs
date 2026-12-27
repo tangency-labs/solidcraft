@@ -914,6 +914,8 @@ mod tests {
                         measure: crate::ChamferMeasure::NEW,
                         corner: crate::ChamferCorner::Mitre,
                         one_plane: false,
+                        ends: crate::BlendEnd::NEW,
+                        end_styles: Vec::new(),
                         overflow: crate::FilletOverflow::NEW_CHAMFER,
                     },
                     Some(&format!("Chamfer{k}")),

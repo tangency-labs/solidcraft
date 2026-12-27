@@ -105,7 +105,7 @@ fn size(kind: Kind, x: f64) -> Size {
 }
 
 /// One ask per size, the edges of each size together, each edge once (its first size).
-fn asks(kind: Kind, edges: &[EdgeId], sizes: &[f64]) -> Vec<BlendAsk> {
+pub(super) fn asks(kind: Kind, edges: &[EdgeId], sizes: &[f64]) -> Vec<BlendAsk> {
     let mut seen: Vec<EdgeId> = Vec::new();
     let mut out: Vec<(u64, Vec<EdgeId>)> = Vec::new();
     for (e, x) in edges.iter().zip(sizes) {
@@ -159,7 +159,8 @@ const SIDE_EDGE_TRIES: usize = 4;
 /// tenth less. `None` for more than one size, or where none tried builds.
 fn side_edge_search(brep: &scx_brep::Brep, asks: &[BlendAsk], opts: &BlendOptions, fits: f64) -> Option<f64> {
     let [ask] = asks else { return None };
-    let opts = &super::scoped_options(opts);
+    // Its ends' rules go by the edges and vertices, which are the same at every size.
+    let opts = &super::ends::asked(brep, asks, opts).ok()?.opts;
     let mut bound = fits;
     for _ in 0..SIDE_EDGE_TRIES {
         let x = (bound * (1.0 - 1e-3) * 1e6).floor() / 1e6;
@@ -266,6 +267,20 @@ pub(super) fn held_result(body: &Body, brep: scx_brep::Brep, changes: &scx_brep:
 /// took away whole.
 /// `picks` are the points of the user's per-corner style picks, if any ([`corner_style_named`]).
 fn run(body: &Body, what: &str, chamfer_scale: bool, asks: &[BlendAsk], opts: &BlendOptions, picks: &[Vec3]) -> Result<(Body, Vec<EdgeId>)> {
+    run_ends(body, what, chamfer_scale, asks, opts, picks, &[]).map(|(out, removed, _)| (out, removed))
+}
+
+/// [`run`], with the ends on `new` that were built by a style asked by name
+/// ([`super::ends::named`]).
+fn run_ends(
+    body: &Body,
+    what: &str,
+    chamfer_scale: bool,
+    asks: &[BlendAsk],
+    opts: &BlendOptions,
+    picks: &[Vec3],
+    new: &[EdgeId],
+) -> Result<(Body, Vec<EdgeId>, Vec<crate::EndRule>)> {
     let brep = body.scx()?;
     let done = super::blend_keeping_or_rolling_past(brep, asks, opts).map_err(|e| {
         let refused = corner_style_named(brep, pick_tolerance(body), picks, &e, refusal_on(brep, what, chamfer_scale, &e));
@@ -287,8 +302,9 @@ fn run(body: &Body, what: &str, chamfer_scale: bool, asks: &[BlendAsk], opts: &B
     // scx carries an asked edge a larger round swallows (PF2798, decision 18), and says so where
     // its own round then adds nothing (PF3045): that edge is removed, not rounded.
     let removed = super::unhonoured(brep, body, what, &done.done.report.warnings);
+    let ends = super::ends::named(&done, new);
     let out = held_result(body, done.done.body, &done.done.changes)?;
-    Ok((out, removed))
+    Ok((out, removed, ends))
 }
 
 pub(super) fn blend(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<Body> {
@@ -316,19 +332,19 @@ pub(super) fn blend_dropping(body: &Body, what: &str, kind: Kind, edges: &[Vec3]
     // Constant-radius rounds: the body keeps what they were made on, and a later round at a
     // corner where they meet blends them again with it (crate::blend_corner).
     let with = |on_record: OnRecord| match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn, on_record)? {
-        Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
+        Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new, ends)| {
             let dropped = picked
                 .edges
                 .iter()
                 .map(|e| new.iter().position(|(n, _)| n == e).is_some_and(|j| dropped_new.get(j).copied().unwrap_or(false)))
                 .collect();
-            (b.with_rounds(body, new, turn), dropped)
+            (b.with_rounds(body, new, turn, ends), dropped)
         }),
         None => {
             let opts = BlendOptions { turn: turn_choice(turn), ..BlendOptions::default() };
-            run(body, what, false, &asks(kind, &picked.ids, sizes), &opts, &[]).map(|(out, removed)| {
+            run_ends(body, what, false, &asks(kind, &picked.ids, sizes), &opts, &[], &picked.ids).map(|(out, removed, ends)| {
                 let dropped = picked.ids.iter().map(|e| removed.contains(e)).collect();
-                (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), turn), dropped)
+                (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), turn, ends), dropped)
             })
         }
     };
@@ -385,7 +401,7 @@ fn else_own<T>(e: KernelError, sizes: &[f64], differ: impl FnOnce() -> bool, own
 /// ([`crate::blend_corner::rebase`]), and whether each new edge (in `later`'s order) was
 /// removed whole by a larger round. Each edge keeps the turn choice and group of the feature
 /// that made it.
-fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: FilletTurn) -> Result<(Body, Vec<bool>)> {
+fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: FilletTurn) -> Result<(Body, Vec<bool>, Vec<crate::EndRule>)> {
     reblend_styled(body, what, later, turn, &crate::CornerStyles::default())
 }
 
@@ -397,7 +413,7 @@ fn reblend_styled(
     later: &crate::blend_corner::Later,
     turn: FilletTurn,
     corners: &crate::CornerStyles,
-) -> Result<(Body, Vec<bool>)> {
+) -> Result<(Body, Vec<bool>, Vec<crate::EndRule>)> {
     let base = &later.base;
     let mut ids = Vec::with_capacity(later.edges.len());
     let mut radii = Vec::with_capacity(later.edges.len());
@@ -410,13 +426,18 @@ fn reblend_styled(
     }
     sizes_ok(what, &radii)?;
     // The new edges are the last of `later.edges`.
-    let new = ids.get(ids.len().saturating_sub(later.new_count())..).unwrap_or_default();
+    let (earlier, new) = ids.split_at_checked(ids.len().saturating_sub(later.new_count())).unwrap_or_default();
     let corner_at = if corners.is_auto() { Vec::new() } else { styled_corners(base, &ids, corners)? };
     let opts = BlendOptions { turn: turn_choice(turn), edge_turns, corner: corner_choice(corners.all), corner_at, ..BlendOptions::default() };
-    let (out, removed) = run(base, what, false, &asks(Kind::Round(turn), &ids, &radii), &opts, &pick_points(corners))?;
+    let asks = asks(Kind::Round(turn), &ids, &radii);
+    // The earlier rounds end as their own features say, not as this one does (decision 206).
+    let brep = base.scx()?;
+    let end_at = super::ends::earlier_ends(brep, &asks, &opts, earlier, &later.ends).map_err(|e| refusal_on(brep, what, false, &e))?;
+    let opts = BlendOptions { end_at, ..opts };
+    let (out, removed, ends) = run_ends(base, what, false, &asks, &opts, &pick_points(corners), new)?;
     let dropped_new = new.iter().map(|e| removed.contains(e)).collect();
     let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
-    Ok((out.with_checked_history(history, &[(body.face_count(), body.edge_count())]).inherit_regularization_protection(body), dropped_new))
+    Ok((out.with_checked_history(history, &[(body.face_count(), body.edge_count())]).inherit_regularization_protection(body), dropped_new, ends))
 }
 
 /// scx's corner style for `style`.
@@ -493,7 +514,7 @@ pub(super) fn blend_cornered(
     let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &[])?;
     if setbacks.is_empty() {
         let with = |on_record: OnRecord| match crate::blend_corner::later_corners(body, &picked.edges, sizes, turn, on_record)? {
-            Some((later, _)) => reblend_styled(body, what, &later, turn, corners).map(|(b, _)| b),
+            Some((later, _)) => reblend_styled(body, what, &later, turn, corners).map(|(b, ..)| b),
             None => {
                 let opts = BlendOptions {
                     turn: turn_choice(turn),
@@ -510,10 +531,11 @@ pub(super) fn blend_cornered(
     let (asks, opts, next) = setback_plan(body, what, Kind::Round(FilletTurn::Mitre), edges, sizes, setbacks)?;
     let opts = BlendOptions { corner: corner_choice(corners.all), corner_at: styled_corners(body, &picked.ids, corners)?, ..opts };
     let brep = body.scx()?;
-    let opts = super::scoped_options(&opts).into_owned();
-    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, &opts, cx))
+    let asked = super::ends::asked(brep, &asks, &opts).map_err(|e| refusal_on(brep, what, false, &e))?;
+    let opts = &asked.opts;
+    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, opts, cx))
         .map_err(|e| {
-            setback_too_short(brep, what, &opts, &e)
+            setback_too_short(brep, what, opts, &e)
                 .or_else(|| setback_too_long(brep, what, &e))
                 .unwrap_or_else(|| corner_style_named(brep, pick_tolerance(body), &pick_points(corners), &e, refusal_on(brep, what, false, &e)))
         })
@@ -521,6 +543,7 @@ pub(super) fn blend_cornered(
     if done.made.is_empty() {
         return Err(KernelError::Failed(format!("scx made no change: the {what} built no face")));
     }
+    asked.built(what, Some(&done));
     super::unhonoured(brep, body, what, &done.done.report.warnings);
     held_result(body, done.done.body, &done.done.changes)
 }
@@ -617,10 +640,11 @@ pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f6
     let what = "fillet with corner setbacks";
     let (asks, opts, next) = setback_plan(body, what, kind, edges, sizes, setbacks)?;
     let brep = body.scx()?;
-    let opts = super::scoped_options(&opts).into_owned();
-    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, &opts, cx))
+    let asked = super::ends::asked(brep, &asks, &opts).map_err(|e| refusal_on(brep, what, false, &e))?;
+    let opts = &asked.opts;
+    let done = crate::scx::with_cx(|cx| scx_blend::blend_with(brep, &asks, opts, cx))
         .map_err(|e| {
-            setback_too_short(brep, what, &opts, &e)
+            setback_too_short(brep, what, opts, &e)
                 .or_else(|| setback_too_long(brep, what, &e))
                 .unwrap_or_else(|| corner_style_named(brep, pick_tolerance(body), &[], &e, refusal_on(brep, what, false, &e)))
         })
@@ -629,6 +653,7 @@ pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f6
         return Err(KernelError::Failed(format!("scx made no change: the {what} built no face")));
     }
     // A setback no corner reads builds the rest, with a notice (decision 29).
+    asked.built(what, Some(&done));
     super::unhonoured(brep, body, what, &done.done.report.warnings);
     held_result(body, done.done.body, &done.done.changes)
 }
@@ -716,12 +741,11 @@ fn setback_too_long(brep: &scx_brep::Brep, what: &str, e: &InsertError) -> Optio
 /// [`blend_setback`] with the set-back corners left open (`super::OpenCorners`).
 pub(super) fn blend_setback_open(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<super::OpenCorners> {
     let what = "fillet with open setback corners";
-    let (asks, mut opts, next) = setback_plan(body, what, kind, edges, sizes, setbacks)?;
-    if super::voids_kept() {
-        opts.voids = scx_blend::Voids::Keep;
-    }
-    opts.surface_extension = super::round_end();
+    let (asks, opts, next) = setback_plan(body, what, kind, edges, sizes, setbacks)?;
     let brep = body.scx()?;
+    let asked = super::ends::asked(brep, &asks, &opts).map_err(|e| refusal_on(brep, what, false, &e))?;
+    // It rolls past a face's far edge, as it did before the choice.
+    let opts = BlendOptions { edge_overflow: opts.edge_overflow, ..asked.opts.clone().into_owned() };
     let open = crate::scx::with_cx(|cx| scx_blend::blend_open(brep, &asks, &opts, cx));
     #[cfg(test)]
     {
@@ -751,6 +775,7 @@ pub(super) fn blend_setback_open(body: &Body, kind: Kind, edges: &[Vec3], sizes:
             e => KernelError::Failed(format!("scx refuses the {what}: {e:?}")),
         })
         .map_err(|e| crate::blend::noting_causes(e, next, body, &asked_edges(body, &asks)))?;
+    asked.built(what, None);
     super::unhonoured(brep, body, what, &open.done.report.warnings);
     let sheet = held_result(body, open.done.body, &open.done.changes)?;
     let holes = {

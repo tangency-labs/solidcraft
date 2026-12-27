@@ -45,6 +45,8 @@ fn refused_round_in_a_part(h: &mut Harness, shift: [f64; 3]) -> u64 {
         edge_radii: Vec::new(),
         overflow: FilletOverflow::RollPast,
         curved_end: solidcraft_engine::doc::FilletEnd::NEW,
+        ends: solidcraft_engine::doc::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let mut last = 0;

@@ -254,6 +254,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
             "curved_end?: tangent|follow (where the curved face under a round's end stops at the wall, such as a block's edge over the log it stands on: tangent, the default, ends the round on that face's tangent plane; follow ends it on the face carried on, and is refused where the face can't be); ",
+            "ends?: as_before|square|run_on (at the end of a picked edge past which the part goes on: as_before, the default, stops there or runs on by what is beside the edge, as designs saved before the option do; square stops at the end of the edge; run_on goes straight on along the edge until the stock ends, on a straight edge between flat faces, and is refused with the reason where it can't); end_styles?: [{vertex: [x,y,z], end: as_before|square|run_on}, …] says it for the end nearest `vertex` alone; ",
             "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming a size that builds; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
             feature_common_doc!(),
         )),
@@ -270,6 +271,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
             "one_plane?: bool (chamfers on both edges of a flat that together are wider than it: false, the default, each stands as asked and they meet in a ridge; true, one plane in the flat's place where the two are equal and the walls beside it lean together); ",
+            "ends?: as_before|square|run_on (at the end of a picked edge past which the part goes on: as_before, the default, stops there or runs on by what is beside the edge, as designs saved before the option do; square stops at the end of the edge; run_on goes straight on along the edge until the stock ends, on a straight edge between flat faces, and is refused with the reason where it can't); end_styles?: [{vertex: [x,y,z], end: as_before|square|run_on}, …] says it for the end nearest `vertex` alone; ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
             feature_common_doc!(),
         )),
@@ -1360,6 +1362,15 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
 /// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
 /// [`solidcraft_doc::Document::eval`] reads it as mm. So does a bare number in a formula naming
 /// none (`1 + 0` is 1 in and 0 in).
+/// The radius or distance of Fillet or Chamfer `id` of `doc`, a design previewed from `s`, in
+/// millimetres. `None` for any other feature, or a size that is no length.
+pub fn blend_size(s: &Session, doc: &solidcraft_doc::Document, id: u64) -> Option<f64> {
+    match &doc.feature(id)?.kind {
+        FeatureKind::Fillet { radius, .. } | FeatureKind::Chamfer { distance: radius, .. } => built_length(s, radius).ok().filter(|r| *r > 0.0),
+        _ => None,
+    }
+}
+
 pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
     typed(e)?;
     // Only a formula reads differently; a plain number needs no parameter values.
@@ -4893,6 +4904,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("follow") => solidcraft_doc::FilletEnd::Follow,
         Some(o) => return Err(bad(cmd, format!("unknown curved_end `{o}` (tangent or follow)"))),
     };
+    let (ends, end_styles) = blend_ends_param(p, cmd)?;
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
     if !edge_radii.is_empty()
         && (!style.is_constant()
@@ -4929,6 +4941,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         edge_radii,
         overflow,
         curved_end,
+        ends,
+        end_styles,
         saved_radii: Vec::new(),
     };
     let mut out = match &face_picked {
@@ -4947,6 +4961,27 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         out["radii_applied"] = serde_json::to_value(each).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?;
     }
     Ok(out)
+}
+
+/// How a fillet or a chamfer ends at the ends of its edges (`ends`), and single ends with a style of
+/// their own (`end_styles`), behaviour decision 206.
+fn blend_ends_param(p: &Value, cmd: &str) -> Result<(solidcraft_doc::BlendEnd, Vec<solidcraft_doc::BlendEndAt>)> {
+    use solidcraft_doc::{BlendEnd, BlendEndAt};
+    let named = |word: &str, key: &str| {
+        BlendEnd::from_word(&word.to_ascii_lowercase()).ok_or_else(|| bad(cmd, format!("unknown {key} `{word}` (as_before, square or run_on)")))
+    };
+    let ends = str_(p, "ends").map_or(Ok(BlendEnd::NEW), |word| named(word, "ends"))?;
+    let mut end_styles = Vec::new();
+    if let Some(list) = p.get("end_styles").filter(|v| !v.is_null()) {
+        let shape = "`end_styles` is a list of {vertex: [x,y,z], end: as_before|square|run_on}";
+        let list = list.as_array().filter(|l| l.len() <= 10_000).ok_or_else(|| bad(cmd, shape))?;
+        for item in list {
+            let vertex = item.get("vertex").and_then(vec3).ok_or_else(|| bad(cmd, "each end style needs `vertex`: [x,y,z] where the edge ends"))?;
+            let end = named(item.get("end").and_then(Value::as_str).unwrap_or_default(), "end style")?;
+            end_styles.push(BlendEndAt { vertex: Position(vertex), end, along: None, picked: true });
+        }
+    }
+    Ok((ends, end_styles))
 }
 
 /// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
@@ -4987,6 +5022,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
+    let (ends, end_styles) = blend_ends_param(p, cmd)?;
     let picked_edges = picks.points.len();
     let mut out = add_feature(
         s,
@@ -5003,6 +5039,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             corner,
             one_plane: bool_(p, "one_plane").unwrap_or(false),
             overflow,
+            ends,
+            end_styles,
         },
     )?;
     tell_moved_picks(&mut out, &picks.moved, picked_edges);

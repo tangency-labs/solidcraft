@@ -932,6 +932,9 @@ pub fn kernel_case<T, E: std::fmt::Display>(
     let _ = (command, commit, run);
     Err(scx::gaps::unported(scx::gaps::Gap::Helper, "a kernel case: the operation traced into a scx rig entry").to_string())
 }
+/// How the rounds made while the scope is held end on a curved face that stops at the wall under
+/// them, as scx's `BlendOptions` takes it (scx PF6136, behaviour decision 182).
+pub use scx::ops::blend::ends::{EndRulesScope, end_rules_not_used, end_rules_scope, offered_ends};
 /// How this thread's equal chamfers close their corners while the scope is held, as scx's
 /// `BlendOptions::chamfer_corner` (#14244).
 pub use scx::ops::blend::{ChamferCornerScope, chamfer_corner_scope};
@@ -941,8 +944,6 @@ pub use scx::ops::blend::{ChamfersMeetScope, chamfers_meet_scope};
 /// The overflow this thread's fillets take while the scope is held, as scx's
 /// `BlendOptions::edge_overflow`, and whether a blend made meanwhile kept an edge.
 pub use scx::ops::blend::{FilletOverflowScope, fillet_overflow_scope};
-/// How the rounds made while the scope is held end on a curved face that stops at the wall under
-/// them, as scx's `BlendOptions` takes it (scx PF6136, behaviour decision 182).
 pub use scx::ops::blend::{RoundEndScope, round_end_scope};
 
 /// Main: `[width, asked]` of a chamfer this thread built narrower than asked, on a rim that leaves no
@@ -1004,7 +1005,9 @@ pub fn offset_cause(e: &KernelError) -> Option<OffsetCause> {
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far edge
 /// (#30466): kernel-api's value, the Fillet feature's setting.
-pub use solidcraft_kernel_api::modelling::{ChamferCorner, ChamfersMeet, FilletOverflow, RoundEnd};
+pub use solidcraft_kernel_api::modelling::{
+    BuiltEnds, ChamferCorner, ChamfersMeet, EndRule, EndRules, EndStyle, FilletOverflow, OfferedEnd, RoundEnd,
+};
 /// How rounds close where they meet at a vertex, for the whole blend and per corner.
 pub use solidcraft_kernel_api::modelling::{CornerStyle, CornerStyles};
 pub use stop::Stop;

@@ -1329,9 +1329,9 @@ impl Body {
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
     /// radius), turning at sharp side edges as `turn` says, made it from `before`
-    /// ([`crate::blend_corner::Rounds`]).
-    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
-        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
+    /// ([`crate::blend_corner::Rounds`]). `ends`: their ends that were built by a style asked by name.
+    pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn, ends: Vec<crate::EndRule>) -> Self {
+        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None, ends };
         self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
         self
     }
@@ -1378,10 +1378,16 @@ impl Body {
         self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
-    /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
-    /// [`Body::rounds`] gave them (read back from a saved model). Refused unless every edge is
+    /// The ends of the rounds [`Body::rounds`] gives that were built by a style asked by name
+    /// (behaviour decision 206); empty where none was.
+    pub fn round_ends(&self) -> &[crate::EndRule] {
+        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map_or(&[], |r| r.ends.as_slice())
+    }
+
+    /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, their ends
+    /// as [`Body::round_ends`] gave them, as [`Body::rounds`] gave them (read back from a saved model). Refused unless every edge is
     /// one of `before`'s, every radius a fillet's, and this body's history is over `before`.
-    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Result<Body> {
+    pub fn with_rounds_of(self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn, ends: Vec<crate::EndRule>) -> Result<Body> {
         let bad = |what: &str| KernelError::Invalid(format!("rounds: {what}"));
         if edges.is_empty() || edges.len() > before.edge_count() {
             return Err(bad("no edges, or more than the body has"));
@@ -1389,9 +1395,12 @@ impl Body {
         if edges.iter().any(|(e, r)| *e >= before.edge_count() || !(r.is_finite() && *r > 1e-6 && *r < 1e6)) {
             return Err(bad("an edge the body before them does not have, or a radius no fillet takes"));
         }
+        if ends.len() > edges.len().saturating_mul(2) || ends.iter().any(|e| !e.at.is_finite() || !e.along.is_some_and(|d| d.is_finite())) {
+            return Err(bad("more ends than the edges have, or one at no place"));
+        }
         let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body before them"))?;
         history.check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])?;
-        Ok(self.with_rounds(before, edges, turn))
+        Ok(self.with_rounds(before, edges, turn, ends))
     }
 
     /// The body this one is a moved or mirrored copy of, and the matrix that moved it, where the

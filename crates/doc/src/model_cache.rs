@@ -734,7 +734,13 @@ impl Writer {
                     solidcraft_kernel::FilletTurn::Auto => "auto",
                     solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
                 };
-                (before.clone(), json!({"edges": edges, "turn": turn}))
+                let mut record = json!({"edges": edges, "turn": turn});
+                // Ends built by a style asked by name (decision 206); an older cache has none.
+                let ends: Vec<Json> = at.round_ends().iter().filter_map(|e| serde_json::to_value(crate::BlendEndAt::of_kernel(e)).ok()).collect();
+                if !ends.is_empty() {
+                    record["ends"] = json!(ends);
+                }
+                (before.clone(), record)
             } else if let Some((from, matrix)) = at.rounds_moved_from() {
                 (from.clone(), json!({"matrix": matrix}))
             } else {
@@ -886,6 +892,10 @@ impl Writer {
         // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
         // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
         // later consumed), keeping pure body-creating states compact.
+        // Only where an end asks a style: a model without one is written as before the choice.
+        if !st.blend_ends.is_empty() {
+            r["blend_ends"] = serde_json::to_value(&st.blend_ends).ok()?;
+        }
         let extra_feature_bodies: BTreeMap<u64, &Vec<String>> = st
             .feature_bodies
             .iter()
@@ -1710,6 +1720,10 @@ impl SavedModel {
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
+                blend_ends: match s.get("blend_ends") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // Older saved models have none. A design whose feature copies read them is not
                 // adopted without the `move_records` mark; any other reads none, and a copier
                 // added later changes its Moves' fingerprints, so they are evaluated again.
@@ -1799,11 +1813,11 @@ impl SavedModel {
         let refused = || bad("saved model: rounds");
         let list = self.records.get("rounds").and_then(Json::as_array).filter(|l| l.len() <= self.bodies.len()).ok_or_else(refused)?;
         let place = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < self.bodies.len());
-        // Per body, the body its rounds were made on, their edges, and their turn choice; or, for
+        // Per body, the body its rounds were made on, their edges, their turn choice and their ends' styles; or, for
         // a moved or mirrored copy, the body it was moved from and the move's matrix.
         #[derive(Clone)]
         enum Kept {
-            Made(Vec<(usize, f64)>, solidcraft_kernel::FilletTurn),
+            Made(Vec<(usize, f64)>, solidcraft_kernel::FilletTurn, Vec<solidcraft_kernel::EndRule>),
             Moved([[f64; 4]; 4]),
         }
         let mut made: Vec<Option<(usize, Kept)>> = vec![None; self.bodies.len()];
@@ -1828,8 +1842,12 @@ impl SavedModel {
                     _ => return Err(refused()),
                 },
             };
+            let ends: Vec<solidcraft_kernel::EndRule> = match r.get("ends") {
+                None => Vec::new(),
+                Some(v) => decode::<Vec<crate::BlendEndAt>>(v).map_err(|_| refused())?.iter().map(crate::BlendEndAt::kernel).collect(),
+            };
             match made.get_mut(body) {
-                Some(slot @ None) => *slot = Some((before, Kept::Made(edges, turn))),
+                Some(slot @ None) => *slot = Some((before, Kept::Made(edges, turn, ends))),
                 _ => return Err(refused()),
             }
         }
@@ -1861,7 +1879,7 @@ impl SavedModel {
                 let before = bodies.get(*before).cloned().ok_or_else(refused)?;
                 let body = bodies.get(k).cloned().ok_or_else(refused)?;
                 *bodies.get_mut(k).ok_or_else(refused)? = match kept {
-                    Kept::Made(edges, turn) => body.with_rounds_of(&before, edges.clone(), *turn)?,
+                    Kept::Made(edges, turn, ends) => body.with_rounds_of(&before, edges.clone(), *turn, ends.clone())?,
                     Kept::Moved(matrix) => body.with_rounds_moved_from(&before, *matrix)?,
                 };
             }
@@ -3326,6 +3344,8 @@ mod tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             None,
@@ -3396,6 +3416,8 @@ mod tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             None,
@@ -3461,6 +3483,8 @@ mod tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             None,
@@ -3527,6 +3551,8 @@ mod tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             None,
@@ -4013,6 +4039,8 @@ mod tests {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 None,
@@ -4075,6 +4103,8 @@ mod tests {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 None,

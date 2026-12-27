@@ -32,6 +32,9 @@ pub(crate) struct Rounds {
     /// The body's history over `before`, where it is not the body's own: a moved copy's own
     /// history is over the body it was moved from (what its faces are named by).
     pub(crate) step: Option<std::sync::Arc<History>>,
+    /// Their ends that were built by a style asked by name (decision 206), in `before`'s
+    /// coordinates; every other end was built as before the choice.
+    pub(crate) ends: Vec<crate::EndRule>,
 }
 
 /// A body's record of its rounds: the rounds that made it, or those of a body it is a copy of,
@@ -163,8 +166,20 @@ impl MovedRounds {
         let step = History { operands: 1, faces, edges };
         step.check_counts((face_b.len(), edge_b.len()), &[(before.face_count(), before.edge_count())]).ok()?;
         let edges = r.edges.iter().map(|(e, radius)| Some((to(&edge_a, *e)?, *radius))).collect::<Option<_>>()?;
-        Some(Rounds { before, edges, turn: r.turn, step: Some(std::sync::Arc::new(step)) })
+        let ends = r.ends.iter().map(|e| moved_end(e, &self.matrix)).collect::<Option<_>>()?;
+        Some(Rounds { before, edges, turn: r.turn, step: Some(std::sync::Arc::new(step)), ends })
     }
+}
+
+/// The end `e` moved by `matrix` (column-major), one that keeps lengths.
+fn moved_end(e: &crate::EndRule, matrix: &[[f64; 4]; 4]) -> Option<crate::EndRule> {
+    let to = |p: Vec3| crate::route::mesh_edit::placed_point(matrix, p, 1.0);
+    let at = to(e.at)?;
+    let along = match e.along {
+        Some(d) => Some(to(e.at + d)? - at),
+        None => None,
+    };
+    Some(crate::EndRule { at, along, ..*e })
 }
 
 /// `moved`, `body` moved by `matrix`, with `body`'s rounds carried when the matrix keeps lengths
@@ -189,6 +204,8 @@ pub(crate) struct Later {
     /// of the round feature that created them, and their chronological feature group (earliest
     /// round is `0`, the new round is `level + 1`).
     pub(crate) edges: Vec<(usize, f64, crate::FilletTurn, u32)>,
+    /// The earlier rounds' ends that were built by a style asked by name ([`Rounds::ends`]).
+    pub(crate) ends: Vec<crate::EndRule>,
     /// The body over `base`: the histories of those rounds composed.
     chain: History,
     /// The new edges: each one's index in the body, and in `base`.
@@ -497,7 +514,9 @@ fn later_over(
     // choice and chronological group (`0` for the earliest round at `levels[level]`, up to
     // `level` for the latest earlier round at `levels[0]`, and `level + 1` for the new edges).
     let mut edges: Vec<(usize, f64, crate::FilletTurn, u32)> = Vec::new();
+    let mut built_ends = Vec::new();
     for (step, (r, _)) in levels.iter().enumerate().take(level + 1) {
+        built_ends.extend(r.ends.iter().copied());
         let inner = down(&r.before, level - step);
         let group = u32::try_from(level - step).unwrap_or(u32::MAX);
         for (e, radius) in &r.edges {
@@ -516,7 +535,7 @@ fn later_over(
         mapped.push((*e, at));
         edges.push((at, *radius, turn, new_group));
     }
-    Ok(Some(Some((Later { base, edges, chain, new: mapped, seams, carried: level >= own }, new))))
+    Ok(Some(Some((Later { base, edges, ends: built_ends, chain, new: mapped, seams, carried: level >= own }, new))))
 }
 
 /// Undirected face-adjacency lists built from `edges` (excluding self-pairs), sorted and
@@ -1288,7 +1307,7 @@ mod tests {
         let (_, edges, turn) = ab.rounds().unwrap();
         let edges = edges.to_vec();
         let before = bx.keeping_meshes();
-        let ab = ab.clone().with_rounds(&before, edges, turn);
+        let ab = ab.clone().with_rounds(&before, edges, turn, Vec::new());
         let pi = std::f64::consts::PI;
         let spandrel = 1.0 - 0.25 * pi;
         let sphere = 8000.0 - 3.0 * spandrel * 4.0 * 18.0 - 8.0 * (1.0 - pi / 6.0);

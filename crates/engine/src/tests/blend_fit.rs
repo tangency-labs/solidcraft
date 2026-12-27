@@ -4910,3 +4910,292 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// A plate 20 x 20 x 20 whose sides at x 0 and 20 are straight from y 5 to 15 and turn in by 5 degrees past
+/// either end: the top edge picked at (0, 10, 20) ends at y 5 and y 15, and the part goes on past both.
+fn plate_turned_in_at_both_ends() -> Session {
+    let m = 5.0 * 5_f64.to_radians().det_tan();
+    let outline = [[m, 0.0], [20.0 - m, 0.0], [20.0, 5.0], [20.0, 15.0], [20.0 - m, 20.0], [m, 20.0], [0.0, 15.0], [0.0, 5.0], [m, 0.0]];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": outline}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+    s
+}
+
+/// What a round (`round`) or an equal chamfer of `d` takes off the edge of that plate: its section times the
+/// 10 mm of the edge, and past each of `past` ends, 5 mm long, the part of the section farther in than the
+/// side, which is `y tan 5` in after `y`. A chamfer's is `(d - x)^2 / 2` there.
+fn off_the_turned_in_plate(round: bool, d: f64, past: u32) -> f64 {
+    let m = 5_f64.to_radians().det_tan();
+    if !round {
+        return 10.0 * d * d / 2.0 + f64::from(past) * (d.powi(3) - (d - 5.0 * m).powi(3)) / (6.0 * m);
+    }
+    // from x in to the round's end: the integral of d - sqrt(d^2 - w^2) over w from 0 to d - x
+    let section = |x: f64| {
+        let w = d - x;
+        d * w - (w * (d * d - w * w).max(0.0).sqrt() + d * d * (w / d).det_asin()) / 2.0
+    };
+    // Simpson's rule in u with y = u^2, which takes the root at x = 0 out of it
+    let steps = 2000_u32;
+    let h = 5_f64.sqrt() / f64::from(steps);
+    let at = |i: u32| {
+        let u = f64::from(i) * h;
+        section(u * u * m) * 2.0 * u
+    };
+    let inner: f64 = (1..steps).map(|i| at(i) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    10.0 * section(0.0) + f64::from(past) * h / 3.0 * (at(0) + inner + at(steps))
+}
+
+fn without_ends(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            m.remove("ends");
+            m.remove("end_styles");
+            m.values_mut().for_each(without_ends);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(without_ends),
+        _ => {}
+    }
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// The ends saved with the last fillet or chamfer, by where they are along y: each one's word and whether the
+/// user picked it.
+fn saved_ends(s: &Session) -> Vec<(f64, &'static str, bool)> {
+    let f = s.doc.features.iter().rev().find(|f| solidcraft_doc::blend_ends_of(&f.kind).is_some()).unwrap();
+    let mut ends: Vec<_> = solidcraft_doc::blend_ends_of(&f.kind).unwrap().1.iter().map(|e| (e.vertex.0.y, e.end.word(), e.picked)).collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ends
+}
+
+/// How a round or a chamfer ends where the part goes on past the picked edge (scx PF9234, behaviour decision
+/// 206): it stops at the edge's end or runs on, for the whole feature and for one end, and stays so when saved,
+/// opened, edited, redefined and mirrored. The automatic rule stops beside a straight side turned in, and a
+/// design from before the choice keeps it.
+#[test]
+fn a_blend_stops_at_its_edges_end_or_runs_on_as_asked() {
+    let edge = json!([[0, 10, 20]]);
+    for (command, size, d) in [("solid.chamfer", "distance", 5.0), ("solid.fillet", "radius", 4.0)] {
+        let round = command == "solid.fillet";
+        let whole = volume(&mut plate_turned_in_at_both_ends());
+        let taken = |s: &mut Session, d: f64, past: u32, what: &str| {
+            let (got, want) = (whole - volume(s), off_the_turned_in_plate(round, d, past));
+            assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+        };
+        let one = |y: f64, end: &str| json!([{"vertex": [0, y, 20], "end": end}]);
+        for (ends, single, past, saved) in [
+            (None, None, 0, vec![]),
+            (Some("as_before"), None, 0, vec![]),
+            (Some("square"), None, 0, vec![(5.0, "square", false), (15.0, "square", false)]),
+            (Some("run_on"), None, 2, vec![(5.0, "run_on", false), (15.0, "run_on", false)]),
+            (Some("square"), Some(one(15.0, "run_on")), 1, vec![(5.0, "square", false), (15.0, "run_on", true)]),
+            (Some("run_on"), Some(one(5.0, "square")), 1, vec![(5.0, "square", true), (15.0, "run_on", false)]),
+        ] {
+            let what = format!("{command}, ends {ends:?}, {single:?}");
+            let mut s = plate_turned_in_at_both_ends();
+            let mut p = json!({"edges": edge, "tangent_chain": false});
+            p[size] = json!(d);
+            if let Some(ends) = ends {
+                p["ends"] = json!(ends);
+            }
+            if let Some(single) = &single {
+                p["end_styles"] = single.clone();
+            }
+            let made = run(&mut s, command, p);
+            assert!(made["warning"].is_null(), "{what}: {made}");
+            taken(&mut s, d, past, &what);
+            let same = |s: &Session, what: &str| {
+                let now = saved_ends(s);
+                assert_eq!(now.len(), saved.len(), "{what}: {now:?}");
+                for (a, b) in now.iter().zip(&saved) {
+                    assert!((a.0 - b.0).abs() < 1e-9 && (a.1, a.2) == (b.1, b.2), "{what}: {now:?}, not {saved:?}");
+                }
+                let word = format!("\"ends\": \"{}\"", ends.unwrap_or("as_before"));
+                assert!(s.doc.to_json().contains(&word), "{what}: {word} is written");
+            };
+            same(&s, &what);
+
+            let mut opened = reopened(&s);
+            taken(&mut opened, d, past, &format!("{what}, opened again"));
+            same(&opened, &format!("{what}, opened again"));
+            let name = if round { "Fillet1" } else { "Chamfer1" };
+            let mut set = json!({});
+            set[size] = json!("3 mm");
+            run(&mut opened, "timeline.edit", json!({"feature": name, "set": set}));
+            taken(&mut opened, 3.0, past, &format!("{what}, edited"));
+            // a redefine that doesn't name the choice keeps it
+            let mut params = json!({"edges": edge, "tangent_chain": false});
+            params[size] = json!(2);
+            run(&mut opened, "timeline.redefine", json!({"feature": name, "command": command, "params": params}));
+            taken(&mut opened, 2.0, past, &format!("{what}, redefined"));
+            same(&opened, &format!("{what}, redefined"));
+            // and one that does changes it
+            params["ends"] = json!("run_on");
+            params["end_styles"] = json!([]);
+            run(&mut opened, "timeline.redefine", json!({"feature": name, "command": command, "params": params}));
+            taken(&mut opened, 2.0, 2, &format!("{what}, redefined to run on"));
+
+            // its mirrored copy on the other side ends the same
+            run(&mut s, "solid.mirror", json!({"features": [name], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+            let got = whole - volume(&mut s);
+            let want = 2.0 * off_the_turned_in_plate(round, d, past);
+            assert!((got - want).abs() < 1e-6, "{what}, and its mirrored copy: {got}, not {want}");
+        }
+
+        // a design from before the choice: as it was, and the word is written when it is saved again
+        let mut s = plate_turned_in_at_both_ends();
+        let mut p = json!({"edges": edge, "tangent_chain": false});
+        p[size] = json!(d);
+        run(&mut s, command, p);
+        let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_ends(&mut file);
+        assert!(!file.to_string().contains("\"ends\""));
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        taken(&mut old, d, 0, &format!("{command}, from before the choice"));
+        assert!(old.doc.to_json().contains("\"ends\": \"as_before\""), "{command}");
+        assert!(saved_ends(&old).is_empty(), "{command}");
+    }
+}
+
+/// The automatic rule runs on beside a side that goes round in an arc, and Stop does not (behaviour decision
+/// 206). The box 10 x 15 x 20 has its upright edge at (0, 15) rounded at 5: the top edge picked ends at y 10,
+/// and at the angle t round the arc the side is 5 - 5 cos t in and y 5 sin t on. A chamfer of 2 that runs on
+/// takes (2 - x)^2 / 2 there, until x is 2 at cos t = 3/5.
+#[test]
+fn the_automatic_end_beside_a_round_runs_on_and_stop_does_not() {
+    let at = |t: f64| (5.0 * t.det_cos() - 3.0).powi(2) / 2.0 * 5.0 * t.det_cos();
+    let steps = 2000_u32;
+    let h = 0.6_f64.det_acos() / f64::from(steps);
+    let inner: f64 = (1..steps).map(|i| at(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    let past = h / 3.0 * (at(0.0) + inner + at(0.6_f64.det_acos()));
+    for (ends, want) in [("as_before", 20.0 + past), ("run_on", 20.0 + past), ("square", 20.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 15, "height": 20, "body_name": "B"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 5}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 5, 20]], "distance": 2, "tangent_chain": false, "ends": ends}));
+        let got = before - volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "{ends}: {got}, not {want}");
+    }
+}
+
+/// An end that ran on keeps its choice when the part no longer goes on there: it stops with the part and says
+/// so, with the place, and runs on again when the part is back. A choice for one end stays with the design and
+/// is said at every build; the whole feature's is said by the feature itself.
+#[test]
+fn a_saved_end_without_its_choice_says_so_and_gets_it_back() {
+    let m = 5.0 * 5_f64.to_radians().det_tan();
+    for single in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 10, "height": 20, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10], [20, 15], [m, 15], [0, 10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 20, "operation": "join", "name": "Wedge"}));
+        let with = volume(&mut s);
+        let mut p = json!({"edges": [[0, 5, 20]], "distance": 5, "tangent_chain": false});
+        if single {
+            p["end_styles"] = json!([{"vertex": [0, 10, 20], "end": "run_on"}]);
+        } else {
+            p["ends"] = json!("run_on");
+        }
+        run(&mut s, "solid.chamfer", p);
+        let on = off_the_turned_in_plate(false, 5.0, 1);
+        assert!((with - volume(&mut s) - on).abs() < 1e-6, "{single}");
+
+        run(&mut s, "timeline.suppress", json!({"features": ["Wedge"], "suppressed": true}));
+        // the box alone, its edge 10 long: 5^2 / 2 a millimetre
+        assert!((volume(&mut s) - (4000.0 - 125.0)).abs() < 1e-6, "{single}");
+        let said = |s: &Session| s.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.warning.clone()).unwrap_or_default();
+        let words = said(&s);
+        assert!(words.contains("(0.000, 10.000, 20.000)"), "{single}: {words}");
+        assert!(words.contains("Run On") && words.contains("does not go on there any more"), "{single}: {words}");
+
+        let mut opened = reopened(&s);
+        assert!((volume(&mut opened) - (4000.0 - 125.0)).abs() < 1e-6, "{single}");
+        for s in [&mut s, &mut opened] {
+            run(s, "timeline.suppress", json!({"features": ["Wedge"], "suppressed": false}));
+            let got = with - volume(s);
+            assert!((got - on).abs() < 1e-6, "{single}: {got}, not {on}");
+            assert!(!said(s).contains("Run On"), "{single}: {}", said(s));
+        }
+    }
+}
+
+/// An end that can't be as it was asked is refused, or says so, in plain words (behaviour decision 206).
+#[test]
+fn an_end_that_cant_be_as_asked_says_why() {
+    let ask = |s: &mut Session, more: serde_json::Value| {
+        let mut p = json!({"edges": [[0, 10, 20]], "distance": 5, "tangent_chain": false});
+        for (k, v) in more.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        s.execute("solid.chamfer", &p).map_err(|e| e.to_string())
+    };
+    // a boss on the top, in the way of the cut past the end
+    let mut s = plate_turned_in_at_both_ends();
+    run(&mut s, "solid.box", json!({"corner": [2, 16, 20], "length": 1, "width": 2, "height": 5, "operation": "join"}));
+    let before = volume(&mut s);
+    let e = ask(&mut s, json!({"ends": "run_on"})).unwrap_err();
+    assert!(e.contains("can't run on past the end of this edge") && e.contains("a wall or a boss stands in its way"), "{e}");
+    assert!(e.contains("Stop at Edge's End") && e.contains("blend_run_on_meets_wall"), "{e}");
+    ask(&mut s, json!({"ends": "square"})).unwrap();
+    assert!((before - volume(&mut s) - 125.0).abs() < 1e-6);
+
+    // the end of a box's edge: nothing goes on past it
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    let e = ask(&mut s, json!({"end_styles": [{"vertex": [0, 20, 20], "end": "run_on"}]})).unwrap_err();
+    assert!(e.contains("Run On would change nothing"), "{e}");
+    let made = ask(&mut s, json!({"ends": "run_on"})).unwrap();
+    assert!(made["warning"].as_str().unwrap_or_default().contains("Run On changed nothing"), "{made}");
+    assert!((volume(&mut s) - (8000.0 - 250.0)).abs() < 1e-6);
+
+    // no end near the place, and words that are none
+    let mut s = plate_turned_in_at_both_ends();
+    let made = ask(&mut s, json!({"end_styles": [{"vertex": [20, 10, 0], "end": "run_on"}]})).unwrap();
+    let said = made["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("has no end at (20.000, 10.000, 0.000)"), "{made}");
+    let e = ask(&mut plate_turned_in_at_both_ends(), json!({"ends": "stop"})).unwrap_err();
+    assert!(e.contains("unknown ends `stop` (as_before, square or run_on)"), "{e}");
+    let e = ask(&mut plate_turned_in_at_both_ends(), json!({"end_styles": [{"end": "square"}]})).unwrap_err();
+    assert!(e.contains("each end style needs `vertex`"), "{e}");
+}
+
+/// A later round at a corner blends the earlier round there again with its own: the earlier one still ends as
+/// its own feature says (behaviour decision 206), also when the body was moved in between. What running on takes
+/// past the edge's end, far from that corner, is the same as without the later round.
+#[test]
+fn a_round_blended_again_with_a_later_one_keeps_its_own_ends() {
+    let m = 5.0 * 5_f64.to_radians().det_tan();
+    let part = |ends: &str, later: Option<&str>, moved: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 15], [m, 15], [0, 10], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 20]], "radius": 2, "tangent_chain": false, "ends": ends}));
+        let mut at = [10, 0, 20];
+        if moved {
+            run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [100, 30, 7]}));
+            at = [110, 30, 27];
+        }
+        if let Some(later) = later {
+            run(&mut s, "solid.fillet", json!({"edges": [at], "radius": 2, "tangent_chain": false, "ends": later}));
+        }
+        volume(&mut s)
+    };
+    let past = off_the_turned_in_plate(true, 2.0, 1) - off_the_turned_in_plate(true, 2.0, 0);
+    assert!(past > 1.0, "{past}");
+    for moved in [false, true] {
+        for later in [None, Some("as_before"), Some("square"), Some("run_on")] {
+            let (stops, on) = (part("square", later, moved), part("run_on", later, moved));
+            assert!((stops - on - past).abs() < 1e-6, "{later:?}, moved {moved}: {}, not {past}", stops - on);
+        }
+    }
+}

@@ -5346,8 +5346,41 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        self.note_blend_ends();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Save with each Fillet and Chamfer that asks how it ends the rule each of its ends was built by, as
+    /// its evaluation found them (behaviour decision 206): the next build passes them again, and each
+    /// follows its end. One that didn't build keeps what it has.
+    pub(crate) fn note_blend_ends(&mut self) {
+        if self.model.is_stale() || self.model.is_shown_only() {
+            return;
+        }
+        let mut found: Vec<(u64, Vec<solidcraft_doc::BlendEndAt>)> = Vec::new();
+        for f in &self.doc.features {
+            let Some((_, saved)) = solidcraft_doc::blend_ends_of(&f.kind) else { continue };
+            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
+            let Some(built) = r.state.blend_ends(f.id) else { continue };
+            let same = saved.len() == built.len() && saved.iter().zip(built).all(|(a, b)| a.same(b));
+            if !same {
+                found.push((f.id, built.to_vec()));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+        let keep = self.model.pinned_prefix(&self.doc, &ids);
+        let doc = self.doc_mut();
+        for (id, built) in found {
+            if let Some((_, at)) = doc.feature_mut(id).and_then(|f| solidcraft_doc::blend_ends_mut(&mut f.kind)) {
+                *at = built;
+            }
+        }
+        // They are what the ends were built by: no result changes, so none is evaluated.
+        self.model.refingerprint_shared(&self.doc, keep);
     }
 
     /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation

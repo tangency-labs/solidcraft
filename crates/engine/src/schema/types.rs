@@ -1131,6 +1131,14 @@ keyword_param!(
     "How a round ends where the curved face under its end stops at the wall, such as a block's edge over the log the block stands on: tangent (the default for a new fillet) ends it on that face's tangent plane, straight on from the face; follow ends it on the face carried on under the round, and is refused where the face can't be (fillets were built so before the option, and a fillet in a design saved without it rebuilds so). A face that is there under the whole round ends it either way. Matching ignores case."
 );
 keyword_param!(
+    /// How `solid.fillet` and `solid.chamfer` end at the ends of their edges (`ends`, `end_styles`).
+    BlendEndParam,
+    "ends",
+    &["as_before", "square", "run_on"],
+    "as_before, square or run_on",
+    "How the round or bevel ends at the end of a picked edge past which the part goes on: as_before (the default for now) stops there or runs on by what is beside the edge, as in designs saved before the option; square stops at the end of the edge; run_on goes straight on along the edge until the stock it is in ends, and is refused with the reason where it can't. An end the part does not go on past is the same with each. Matching ignores case."
+);
+keyword_param!(
     /// `solid.fillet`'s `turn`.
     FilletTurnParam,
     "turn",

@@ -216,7 +216,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame; a corner setback's `vertex` is a corner of the body, and so
-        // is a corner style's (decision 93).
+        // is a corner style's (decision 93); the `vertex` of an end's own style is where an edge ends.
         "solid.fillet" => &[
             ("edges", Picks),
             ("faces", Picks),
@@ -224,9 +224,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("start", Plane),
             ("setbacks", Picks),
             ("corner_styles", Picks),
+            ("end_styles", Picks),
             ("body", Body),
         ],
-        "solid.chamfer" => &[("edges", Picks), ("body", Body)],
+        "solid.chamfer" => &[("edges", Picks), ("end_styles", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
         "solid.hole" | "sheet.hardware" => {

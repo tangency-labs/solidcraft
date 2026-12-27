@@ -17,7 +17,7 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, CornerStyleParam, Direction3,
+    AngleExpr, AxisDirExpr, BlendEndParam, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, CornerStyleParam, Direction3,
     DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam,
     FilletCurvedEndParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
     NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
@@ -1549,6 +1549,12 @@ pub struct FilletParams {
     pub overflow: Option<FilletOverflowParam>,
     #[serde(default)]
     pub curved_end: Option<FilletCurvedEndParam>,
+    #[serde(default)]
+    pub ends: Option<BlendEndParam>,
+    /// Single ends with a style of their own: the end of a picked edge nearest each `vertex` ends as
+    /// its `end` says, whatever `ends` says.
+    #[serde(default)]
+    pub end_styles: Option<Vec<EndStyleAtParam>>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1575,6 +1581,8 @@ pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "turn",
     "overflow",
     "curved_end",
+    "ends",
+    "end_styles",
 ];
 
 fn fillet_size(schema: &mut Schema) {
@@ -1674,6 +1682,19 @@ pub struct CornerStyleAtParam {
     pub body: Option<String>,
 }
 
+/// An end of a fillet or chamfer with a style of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EndStyleAtParam {
+    /// A point where the picked edge ends.
+    pub vertex: Point3,
+    /// How the round or bevel ends there.
+    pub end: BlendEndParam,
+    /// The body the edge is on, where the caller knows it: the point is taken into that body's frame
+    /// rather than the frame of the body nearest it.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
 /// Bevel edges of a body with a flat face: `distance` back from each edge along both faces, or
 /// along the first face with `distance2` along the second, or with the bevel at `angle` from the
 /// first. Giving both `distance2` and `angle` is the handler's to refuse.
@@ -1714,6 +1735,12 @@ pub struct ChamferParams {
     pub one_plane: Option<bool>,
     #[serde(default)]
     pub overflow: Option<ChamferOverflowParam>,
+    #[serde(default)]
+    pub ends: Option<BlendEndParam>,
+    /// Single ends with a style of their own: the end of a picked edge nearest each `vertex` ends as
+    /// its `end` says, whatever `ends` says.
+    #[serde(default)]
+    pub end_styles: Option<Vec<EndStyleAtParam>>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

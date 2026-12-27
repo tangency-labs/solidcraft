@@ -133,6 +133,65 @@ impl RoundEnd {
     pub const UNSAID: RoundEnd = RoundEnd::FollowUnlessLevel;
 }
 
+/// How a blend ends at the end of a picked edge past which the part goes on (scx PF9234).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EndStyle {
+    /// As every blend ended before the choice: it stops at the end, or runs on past it, by what is
+    /// beside it there.
+    #[default]
+    AsBefore,
+    /// It stops at the end of the picked edge.
+    Square,
+    /// It goes straight on along the edge until the stock it is in ends.
+    RunOn,
+}
+
+/// The rule for one end of a blend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndRule {
+    /// The point the edge ends at, or a pick near it. In millimetres.
+    pub at: Vec3,
+    /// The unit direction the edge leaves its end in, where the end was built before: such a rule
+    /// follows its end as the part changes. `None` for one just picked.
+    pub along: Option<Vec3>,
+    pub style: EndStyle,
+    /// Whether the user chose it for this end, rather than a build recording the rule it used.
+    pub picked: bool,
+}
+
+/// The rules a feature's blends end by: `all`, and `at` for single ends.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EndRules {
+    pub all: EndStyle,
+    pub at: Vec<EndRule>,
+}
+
+impl EndRules {
+    /// Whether any end asks a style by name. Where none does, the blend is built as before the choice.
+    #[must_use]
+    pub fn asks_a_style(&self) -> bool {
+        self.all != EndStyle::AsBefore || self.at.iter().any(|r| r.style != EndStyle::AsBefore)
+    }
+}
+
+/// What the blends made under a feature's [`EndRules`] built.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BuiltEnds {
+    /// Each end with the rule it was built by, for the feature to save and pass again.
+    pub ends: Vec<EndRule>,
+    /// Whether each of [`EndRules::at`] had an end.
+    pub used: Vec<bool>,
+}
+
+/// An end of a blend that has a choice of style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OfferedEnd {
+    /// Where the edge ends. In millimetres.
+    pub at: Vec3,
+    /// The unit direction it leaves its end in.
+    pub along: Vec3,
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]

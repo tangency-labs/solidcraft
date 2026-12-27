@@ -3765,6 +3765,8 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let round = doc.add_feature(kind, None).unwrap();
@@ -3802,6 +3804,8 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap();
@@ -8467,6 +8471,8 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap()
@@ -8509,6 +8515,8 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
@@ -8584,6 +8592,8 @@ fn a_fast_round_its_check_refuses_beside_the_evaluation_is_run_again_certified()
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let mut rounded = solid.clone();
@@ -8669,6 +8679,8 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
@@ -8789,6 +8801,8 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
@@ -8857,6 +8871,8 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
             edge_radii: Vec::new(),
             overflow,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
@@ -9918,6 +9934,8 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             Some("FilletC"),
@@ -11256,6 +11274,8 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         },
         None,
@@ -12844,6 +12864,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             Some("BaseFillet"),
@@ -12864,6 +12886,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
                 one_plane: false,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("BaseChamfer"),
@@ -12977,6 +13001,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             Some("ArmFillet"),
@@ -12997,6 +13023,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
                 one_plane: false,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("ArmChamfer"),
@@ -13299,6 +13327,8 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 None,
@@ -13612,6 +13642,8 @@ fn bench_placement_reuse_parametric() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 Some(&format!("Fillet{i}")),
@@ -13632,6 +13664,8 @@ fn bench_placement_reuse_parametric() {
                     measure: crate::ChamferMeasure::NEW,
                     corner: crate::ChamferCorner::Mitre,
                     one_plane: false,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     overflow: crate::FilletOverflow::NEW_CHAMFER,
                 },
                 Some(&format!("Chamfer{i}")),
@@ -15790,6 +15824,8 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 Some("ArmFillet"),
@@ -17351,6 +17387,8 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                 // As the port built it before the per-fillet setting: the edge kept first.
                 overflow: crate::FilletOverflow::KeepEdges,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             };
             let top = vec![Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
@@ -17489,6 +17527,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         merged_mirror_pieces: Vec::new(),
         blend: None,
         fitted: None,
+        blend_ends: None,
         tapered: None,
         kept_separate: None,
         split_off: None,
@@ -18205,6 +18244,8 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
@@ -19101,6 +19142,8 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
@@ -20009,6 +20052,8 @@ mod placement_component_table {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             }),
             1 => json(serde_json::json!({"type": "chamfer", "edges": [[x + 10.0, y + 5.0, 4.0]], "distance": "0.5"})),
@@ -21338,6 +21383,8 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
                 one_plane: false,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("Chamfer1"),
@@ -22803,6 +22850,8 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         "Cham",

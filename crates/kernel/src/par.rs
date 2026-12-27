@@ -94,6 +94,8 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let meet = crate::scx::ops::blend::chamfers_meet_held();
     // And how a Fillet's rounds end on a curved face that stops at the wall (decision 182).
     let end = crate::scx::ops::blend::round_end_held();
+    // And the rules its ends are built by, with what each was built by (decision 206).
+    let rules = crate::scx::ops::blend::ends::held();
     // And whether a blend may open a closed cavity (#34666).
     let voids = crate::scx::ops::blend::voids_kept();
     // And whether the work is a second try of work whose result the check refused (#35484).
@@ -112,7 +114,12 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                         crate::stop::scoped(stop.clone(), || {
                             crate::validation::within(scope.clone(), || {
                                 crate::rigor::second_try(second, || {
-                                    guard("parallel item", || Ok(crate::scx::ops::blend::within_voids(voids, || f(item)))).ok()
+                                    guard("parallel item", || {
+                                        Ok(crate::scx::ops::blend::ends::within(rules.clone(), || {
+                                            crate::scx::ops::blend::within_voids(voids, || f(item))
+                                        }))
+                                    })
+                                    .ok()
                                 })
                             })
                         })
@@ -298,6 +305,22 @@ mod tests {
         assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(ChamferCorner::Facet)));
         drop(facet);
         assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(ChamferCorner::Mitre)));
+    }
+
+    /// The rules a blend's ends are built by reach the worker threads (decision 206), and are gone
+    /// from them when the scope is dropped.
+    #[test]
+    fn map_on_threads_carries_the_end_rules_scope() {
+        use crate::{EndRules, EndStyle};
+        let items: Vec<u32> = (0..64).collect();
+        let slow = |_: &u32| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            crate::scx::ops::blend::ends::held().is_some()
+        };
+        let held = crate::end_rules_scope(EndRules { all: EndStyle::RunOn, at: Vec::new() });
+        assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(true)));
+        drop(held);
+        assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(false)));
     }
 
     /// Work tried again because the check refused its first result hands that to its worker threads,

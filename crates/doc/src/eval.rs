@@ -2355,6 +2355,12 @@ impl ModelState {
         self.pattern_body_layouts.get(&feature)
     }
 
+    /// The ends with a rule of their own that Fillet or Chamfer `feature` saves after this build;
+    /// `None` where all of its ends are as before the choice (decision 206).
+    pub fn blend_ends(&self, feature: u64) -> Option<&[crate::BlendEndAt]> {
+        self.blend_ends.get(&feature).map(Vec::as_slice)
+    }
+
     /// Each edge fillet `feature` tapered (a point on it) with the radius spline it was given.
     pub fn tapered(&self, feature: u64) -> Option<&[(Vec3, kernel::Taper)]> {
         self.tapered.get(&feature).map(Vec::as_slice)
@@ -2519,6 +2525,9 @@ pub struct ModelState {
     /// The radius per edge a fillet used when it reduced a radius too large for some of its edges
     /// (by feature id, see `FilletFit::Reduce`).
     fitted: BTreeMap<u64, Vec<f64>>,
+    /// The ends with a rule of their own a Fillet or Chamfer saves after its build (by feature id,
+    /// [`crate::BlendEndAt`], decision 206); none for one whose ends are all as before the choice.
+    blend_ends: BTreeMap<u64, Vec<crate::BlendEndAt>>,
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
@@ -2765,6 +2774,7 @@ impl ModelState {
             blend_edges,
             named_faces,
             fitted,
+            blend_ends,
             tapered,
             kept_separate,
             split_off,
@@ -2813,6 +2823,7 @@ impl ModelState {
             blend_edges: blend_edges.clone(),
             named_faces: named_faces.clone(),
             fitted: fitted.clone(),
+            blend_ends: blend_ends.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
             split_off: split_off.clone(),
@@ -2941,6 +2952,15 @@ impl ModelState {
             feature.hash(&mut h);
             for r in radii {
                 r.to_bits().hash(&mut h);
+            }
+        }
+        for (feature, ends) in &self.blend_ends {
+            feature.hash(&mut h);
+            for e in ends {
+                let along = e.along.map_or([0.0; 3], |d| [d.0.x, d.0.y, d.0.z]);
+                let at = e.vertex.0;
+                [at.x, at.y, at.z].iter().chain(&along).for_each(|x| x.to_bits().hash(&mut h));
+                (e.end, e.picked).hash(&mut h);
             }
         }
         for (feature, tapers) in &self.tapered {
@@ -9691,6 +9711,7 @@ struct ModelChange {
     /// A fillet's or chamfer's records of the edges it blended and the radii it used.
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
+    blend_ends: Option<Vec<crate::BlendEndAt>>,
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
@@ -10195,6 +10216,7 @@ impl ModelState {
             && self.body_counter == before.body_counter
             && self.blend_edges == before.blend_edges
             && self.fitted == before.fitted
+            && self.blend_ends == before.blend_ends
             && self.tapered.keys().eq(before.tapered.keys())
             && self.kept_separate == before.kept_separate
             && self.split_off == before.split_off
@@ -10251,6 +10273,7 @@ impl ModelState {
             && before.merged_mirror_pieces.keys().all(|name| self.merged_mirror_pieces.contains_key(name))
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
+            && others_same(&self.blend_ends, &before.blend_ends, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
             && others_same(&self.split_off, &before.split_off, feature)
@@ -10335,6 +10358,7 @@ impl ModelState {
                 .collect(),
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
+            blend_ends: self.blend_ends.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
@@ -10471,12 +10495,16 @@ impl ModelState {
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
+        next.blend_ends.remove(&feature);
         next.tapered.remove(&feature);
         if let Some(b) = &change.blend {
             next.blend_edges.insert(feature, b.clone());
         }
         if let Some(r) = &change.fitted {
             next.fitted.insert(feature, r.clone());
+        }
+        if let Some(e) = &change.blend_ends {
+            next.blend_ends.insert(feature, e.clone());
         }
         if let Some(t) = &change.tapered {
             next.tapered.insert(feature, t.clone());
@@ -13099,6 +13127,36 @@ impl Model {
 
     pub fn result(&self, id: u64) -> Option<&FeatureResult> {
         self.results.iter().find(|r| r.id == id)
+    }
+
+    /// The ends of Fillet or Chamfer `id` that have a choice (decision 206): where the part goes on
+    /// past them, by the bodies as they are just before it, whether or not it builds. `size`: its
+    /// radius or distance in millimetres. `None` when `id` is neither, or picks no edge there.
+    pub fn offered_blend_ends(&self, doc: &Document, id: u64, size: f64) -> Option<Vec<kernel::OfferedEnd>> {
+        let f = doc.feature(id)?;
+        let (FeatureKind::Fillet { edges, body, tangent_chain, .. } | FeatureKind::Chamfer { edges, body, tangent_chain, .. }) = &f.kind else {
+            return None;
+        };
+        let before = self.state_before(id);
+        // The edges it blended; where it did not build, those its picks are nearest to.
+        let blended = self.result(id).and_then(|r| r.state.blend_edges.get(&id).cloned());
+        let points = blended.unwrap_or_else(|| crate::plain(edges));
+        let (targets, ..) = blend_bodies(doc, &before, f, body, &points).ok()?;
+        let mut on: Vec<(usize, Vec<Vec3>)> = Vec::new();
+        for (p, target) in points.iter().zip(targets) {
+            let BlendPickTarget::Body(ti) = target else { continue };
+            match on.iter_mut().find(|(t, _)| *t == ti) {
+                Some((_, own)) => own.push(*p),
+                None => on.push((ti, vec![*p])),
+            }
+        }
+        let mut offered = Vec::new();
+        for (ti, points) in on {
+            let body = &before.bodies.get(ti)?.body;
+            let points = if *tangent_chain { kernel::tangent_chain(body, &points).unwrap_or(points) } else { points };
+            offered.extend(kernel::offered_ends(body, &points, size, matches!(f.kind, FeatureKind::Chamfer { .. })).unwrap_or_default());
+        }
+        Some(offered)
     }
 
     /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
@@ -22249,6 +22307,12 @@ fn chamfers_meet_scope(kind: &FeatureKind) -> Option<kernel::ChamfersMeetScope> 
 fn round_end_scope(kind: &FeatureKind) -> Option<kernel::RoundEndScope> {
     let FeatureKind::Fillet { curved_end, .. } = kind else { return None };
     Some(kernel::round_end_scope(curved_end.kernel()))
+}
+
+/// Held while the blend of `kind` is built on one body: its ends are built by the rules it saves
+/// (decision 206), and the scope keeps what each was built by.
+fn end_rules_scope(kind: &FeatureKind) -> kernel::EndRulesScope {
+    kernel::end_rules_scope(crate::blend_ends::rules(kind))
 }
 
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
@@ -33799,10 +33863,15 @@ fn with_setbacks_at<'a>(f: &'a Feature, corners: &[Option<Vec3>]) -> std::borrow
 }
 
 /// Blend `src` (a fillet or chamfer) as its copy placed by `m` reads it: the points its radius
-/// law starts from, its corner setbacks' vertices and its corners' own styles' vertices moved
+/// law starts from, its corner setbacks' vertices, its corners' own styles' and its ends' moved
 /// with its edges, so each copy styles and sets back its own corners.
 fn moved_blend(src: &Feature, m: &Mat) -> Feature {
     let mut copy = src.clone();
+    if let Some((_, ends)) = crate::blend_ends_mut(&mut copy.kind) {
+        for e in ends {
+            *e = crate::blend_ends::moved(e, m);
+        }
+    }
     if let FeatureKind::Fillet { style, setbacks, corner_styles, .. } = &mut copy.kind {
         for c in corner_styles {
             c.vertex.0 = crate::apply_point(m, c.vertex.0);
@@ -36472,6 +36541,19 @@ fn replay_planned(
             }
             // Its rounds end as the copied fillet's do.
             let _end_scope = round_end_scope(&src.kind);
+            // And at the ends of its edges by the rules the original was built by now (decision 206).
+            let with_ends;
+            let src: &Feature = match st.blend_ends.get(&src.id) {
+                Some(ends) => {
+                    let mut own = Feature::clone(src);
+                    if let Some((_, own)) = crate::blend_ends_mut(&mut own.kind) {
+                        own.clone_from(ends);
+                    }
+                    with_ends = own;
+                    &with_ends
+                }
+                None => src,
+            };
             // Edge replay cannot establish which face should disappear at the destination,
             // or whether the copied walls there are still parallel and the same distance apart.
             if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. }) {
@@ -36500,6 +36582,12 @@ fn replay_planned(
             // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            // Copies blended together take every copy's rules.
+            let all_ends = crate::blend_ends_of(&src.kind).filter(|_| copies_together).map(|(all, ends)| kernel::EndRules {
+                all: all.kernel(),
+                at: mats.iter().flat_map(|p| ends.iter().map(|e| crate::blend_ends::moved(e, &p.transform).kernel())).collect(),
+            });
+            let _all_ends = all_ends.map(kernel::end_rules_scope);
             let together = copies_together
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
@@ -36595,6 +36683,7 @@ fn replay_planned(
                         }
                         None => moved,
                     };
+                    let _ends = end_rules_scope(&moved_blend(src, m).kind);
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
@@ -43022,6 +43111,8 @@ fn eval_feature_kind(
                 noted: kernel::FeatureNotes,
                 /// The rounds of a fillet that keeps saved radii.
                 rounds: Vec<crate::saved_radii::NowRound>,
+                /// What its ends were built by, of `end_rules` (decision 206).
+                ends: kernel::BuiltEnds,
             }
             // Each corner's own style goes to the body with a vertex nearest it, so a pick on one
             // body is neither used nor reported unused on another (t2 1218zz29). A pick exactly as
@@ -43073,8 +43164,32 @@ fn eval_feature_kind(
                 }
                 _ => Vec::new(),
             };
+            // Each end's own rule goes to the body with a vertex nearest it, as the corner styles do
+            // (to each of two that touch there: only the one whose edge ends there uses it).
+            let end_rules = crate::blend_ends::rules(&f.kind);
+            let end_rules_on = |ti: usize| -> Vec<usize> {
+                if active_groups.len() < 2 {
+                    return (0..end_rules.at.len()).collect();
+                }
+                let nearest = |ti: usize, p: Vec3| {
+                    st.bodies.get(ti).map_or(f64::INFINITY, |mb| {
+                        (0..mb.body.vertex_count()).filter_map(|i| mb.body.vertex_point(i)).map(|v| v.dist(p)).fold(f64::INFINITY, f64::min)
+                    })
+                };
+                let least = |p: Vec3| active_groups.iter().map(|(t, _)| nearest(*t, p)).fold(f64::INFINITY, f64::min);
+                end_rules
+                    .at
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| nearest(ti, r.at) <= least(r.at) + solidcraft_geom::LINEAR_TOL)
+                    .map(|(i, _)| i)
+                    .collect()
+            };
             let run_group = |(ti, edges): &(usize, Vec<Vec3>)| -> Result<BlendGroupOut> {
                 let ti = *ti;
+                let own_ends = end_rules_on(ti);
+                let own_rules = own_ends.iter().filter_map(|i| end_rules.at.get(*i).copied()).collect();
+                let ends_scope = kernel::end_rules_scope(kernel::EndRules { all: end_rules.all, at: own_rules });
                 let styled = styled_for.iter().find(|(t, _, _)| *t == ti);
                 let f = styled.map_or(f, |(_, own, _)| own);
                 let Some(mb) = st.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
@@ -43102,6 +43217,15 @@ fn eval_feature_kind(
                 let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
                 let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
                 let (blend, mut noted) = kernel::noted(|| blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note));
+                // Which rules had an end, counted in the feature's own list.
+                let mut ends = ends_scope.built();
+                let used = ends.used;
+                ends.used = vec![false; end_rules.at.len()];
+                for i in own_ends.iter().zip(used).filter(|(_, used)| *used).map(|(i, _)| *i) {
+                    if let Some(slot) = ends.used.get_mut(i) {
+                        *slot = true;
+                    }
+                }
                 // A body given part of the corner styles names its picks by their place in that
                 // part: counted again in the feature's own list (decision 93).
                 if let Some((_, _, kept)) = styled {
@@ -43140,7 +43264,7 @@ fn eval_feature_kind(
                     let round = |(i, &at): (usize, &Vec3)| crate::saved_radii::NowRound { at, shape: shapes.next(), radius: radius(i) };
                     middles.iter().enumerate().map(round).collect()
                 });
-                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, noted, rounds })
+                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, noted, rounds, ends })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
                 kernel::map_on_threads(&active_groups, 16, run_group)
@@ -43152,12 +43276,17 @@ fn eval_feature_kind(
             };
             let mut blended = Vec::with_capacity(group_results.len());
             let mut rounds = Vec::new();
+            let mut built_ends = kernel::BuiltEnds { ends: Vec::new(), used: vec![false; end_rules.at.len()] };
             for res in group_results {
                 // A failed blend still says how its picks were read (a saved edge now found as
                 // pieces, a reference skipped): the warning that would carry it is not kept on error.
-                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, noted, rounds: own } =
+                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, noted, rounds: own, ends } =
                     res.map_err(|e| if notes.is_empty() { e } else { with_hint(e, &format!(" (reading the picks: {})", notes.join("; "))) })?;
                 rounds.extend(own);
+                built_ends.ends.extend(ends.ends);
+                for (all, own) in built_ends.used.iter_mut().zip(ends.used) {
+                    *all |= own;
+                }
                 // (several bodies' chamfers that cut past say so once)
                 for note in group_notes {
                     if note != KEEP_EDGES_CHAMFER_CUT_PAST || !notes.contains(&note) {
@@ -43191,6 +43320,12 @@ fn eval_feature_kind(
                 reduced = true;
             }
             st.blend_edges.insert(f.id, found);
+            // Where any end asks a style, each end's rule is saved with the feature and passed again
+            // at the next build (decision 206).
+            if end_rules.asks_a_style() {
+                let what = if matches!(f.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "fillet" };
+                st.blend_ends.insert(f.id, crate::blend_ends::settled(f, what, &built_ends, suppressed_count + unnamed_lost > 0));
+            }
             if reduced {
                 st.fitted.insert(f.id, fitted);
             }
@@ -46654,6 +46789,8 @@ mod chain_tests {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             None,
@@ -46735,6 +46872,8 @@ mod chain_tests {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         }
     }
@@ -46907,6 +47046,8 @@ mod chain_tests {
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
                 one_plane: false,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 overflow: crate::FilletOverflow::NEW_CHAMFER,
             };
             let last = doc.add_feature(chamfer, None).unwrap();
@@ -46953,6 +47094,8 @@ mod chain_tests {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
@@ -47075,6 +47218,8 @@ mod chain_tests {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
@@ -47901,6 +48046,8 @@ mod named_face_lookup_tests {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let src = doc.add_feature(kind, None).unwrap();

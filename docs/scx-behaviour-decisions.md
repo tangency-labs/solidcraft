@@ -1744,3 +1744,12 @@ Each entry says:
 - **Not told:** an edit saved before this, which has no box, and a surface whose parameters run from a negative to the same positive number.
 - **Decided:** this port, 2026-12-27 (parity).
 - **Tests:** engine `an_edit_face_says_what_an_earlier_feature_did_to_its_face`; doc `a_surface_with_one_interval_negated_was_turned_over`.
+
+### 206. A fillet or chamfer can be told to stop at the picked edge's end or to run on
+- **The case:** a picked edge ends where the part goes on: where the side beside it turns a little, or where the edge's smooth neighbour was not picked. The round or bevel can stop there, or go straight on along the edge until the stock ends (scx PF9234).
+- **Before:** what is beside the edge decided it, and nobody could say otherwise.
+- **Now:** Fillet and Chamfer have **Ends**: Automatic (that same rule), Stop at Edge's End or Run On, for all ends and for single ones (`ends` and `end_styles` of `solid.fillet` and `solid.chamfer`). The window shows the row only where an end has a choice. A Run On that can't be built is refused with its place and the reason.
+- **Rebuilds:** once an end is asked for by name, the rule each end was built by is saved with the feature and used again. If the end is gone, has no choice any more, or kept the automatic rule where neither choice gives its shape beside a named one, the feature says so with the place.
+- **Saved designs:** nobody's design changes. One saved without the choice reads as Automatic, and the next save writes that word (`as_before`). New features start at Automatic too, for now (`BlendEnd::NEW`). Stop at Edge's End is to become the default later, in a change of its own, and won't reach a saved design.
+- **Decided:** this port, 2026-12-27.
+- **Tests:** engine `a_blend_stops_at_its_edges_end_or_runs_on_as_asked`, `a_saved_end_without_its_choice_says_so_and_gets_it_back`, `the_automatic_end_beside_a_round_runs_on_and_stop_does_not`, `an_end_that_cant_be_as_asked_says_why`; UI `a_fillets_ends_row_shows_where_an_end_has_a_choice`.

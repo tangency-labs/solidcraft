@@ -223,6 +223,17 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
             "the {what} covers another picked edge whole, and the two could not be joined there: pick fewer edges or use a smaller {word} ({shown}, {})",
             e.name()
         )),
+        // The rule asked for an end (scx PF9234, decision 206): the end's place goes with the refusal.
+        InsertError::EndStyle { why, .. } => Refusal::Refused(format!("the {what} can't end as asked there: {} ({})", end_words(why), why.code())),
+        InsertError::RunOn { why, .. } => Refusal::Refused(format!(
+            "the {what} can't run on past the end of this edge: {}; choose Stop at Edge's End there ({})",
+            run_on_words(*why),
+            why.code()
+        )),
+        InsertError::Unrolled { why: scx_blend::RollWhy::FarEdge { .. }, .. } => Refusal::Refused(format!(
+            "the {what} is wider than a face beside its edge, and can't keep that face's far edge where it also stops at the edge's end: let it roll past the far edge, or use a smaller {word} ({})",
+            e.name()
+        )),
         InsertError::CornerPick { why, .. } => {
             Refusal::Refused(format!("the {what}'s corner style cannot be used: {} ({})", without_row_codes(&why.to_string()), why.code()))
         }
@@ -243,6 +254,43 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
                 ErrorKind::Defect => Refusal::Failed(failed_words(what, e, name)),
             }
         }
+    }
+}
+
+/// Why an end can't take the style asked there, in the user's words.
+fn end_words(why: &scx_blend::EndAtWhy) -> String {
+    use scx_blend::{EndAtWhy, NoChoice};
+    match why {
+        EndAtWhy::Twice => "the end is given two settings".into(),
+        EndAtWhy::NotPicked => "its edge is not one of the edges picked".into(),
+        EndAtWhy::Closed => "the edge runs round in a loop, so it has no end".into(),
+        EndAtWhy::NotAnEnd => "another picked edge goes on from that point, so nothing ends there".into(),
+        EndAtWhy::NoChoice(NoChoice::EndsOnFace) => {
+            "Run On would change nothing, as the part does not go on past the end: leave that end at Automatic or Stop at Edge's End".into()
+        }
+        EndAtWhy::NoChoice(NoChoice::SheetEdge) => "Run On would change nothing, as the surface ends there".into(),
+        EndAtWhy::Unread(cause) => format!("what is past the end could not be read ({})", without_row_codes(&cause.to_string())),
+        EndAtWhy::RuleBefore(_) => {
+            "it is set to Automatic, whose shape there neither Stop at Edge's End nor Run On gives, while another end is set to one of them: set this end too, or leave all of them at Automatic".into()
+        }
+        other => without_row_codes(&other.to_string()),
+    }
+}
+
+/// Why a blend can't run on past an end, in the user's words.
+fn run_on_words(why: scx_blend::RunOnWhy) -> String {
+    use scx_blend::RunOnWhy;
+    match why {
+        RunOnWhy::NotStraight => "that takes a straight edge between two flat faces".into(),
+        RunOnWhy::Unbacked => "this inside edge is filled, and past its end the part does not stand behind the fill on both sides".into(),
+        RunOnWhy::Section => "that takes a chamfer or a round of one constant radius, small enough for the faces there".into(),
+        RunOnWhy::MeetsOtherBlend => "it would cut into what another picked edge fills there, or how the two bend is not clear".into(),
+        RunOnWhy::OtherEnd => "the edge's other end is neither square nor on a flat face".into(),
+        RunOnWhy::NotFlat => "a face beside the edge can't be read as flat".into(),
+        RunOnWhy::MeetsWall => "a wall or a boss stands in its way".into(),
+        RunOnWhy::NoOuterSide => "the part widens there, with no outer side for the cut to end at".into(),
+        RunOnWhy::NotCut => "the cut past the end could not be made".into(),
+        other => without_row_codes(&other.to_string()),
     }
 }
 
@@ -368,6 +416,50 @@ mod tests {
         let Refusal::Refused(words) = sort("chamfer", false, &e) else { panic!("{:?}", sort("chamfer", false, &e)) };
         assert!(words.starts_with("the chamfer can't be carried on past the end of this edge"), "{words}");
         assert!(words.contains(e.name()) && !words.contains("unported"), "{words}");
+    }
+
+    /// Every refusal of an end's style and of a run-on (scx PF9234, decision 206) is worded for the
+    /// user, with its code, never as something unported; the settings are called what the window
+    /// calls them.
+    #[test]
+    fn a_refused_end_says_why_in_plain_words() {
+        use scx_blend::{EndAtWhy, EndStyle, NoChoice, OldRule, RunOnWhy};
+        let cube = crate::box_solid(solidcraft_values::Vec3::new(0.0, 0.0, 0.0), solidcraft_values::Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let vertex = cube.scx().unwrap().vertices().next().unwrap().id();
+        let edge = an_edge();
+        let unread = PlanError::Read { edge, cause: TraceError::NoEdge { edge } };
+        let mut seen = std::collections::BTreeSet::new();
+        for (why, says) in [
+            (EndAtWhy::Twice, "two settings"),
+            (EndAtWhy::NotPicked, "not one of the edges picked"),
+            (EndAtWhy::Closed, "loop"),
+            (EndAtWhy::NotAnEnd, "nothing ends there"),
+            (EndAtWhy::NoChoice(NoChoice::EndsOnFace), "does not go on past the end"),
+            (EndAtWhy::NoChoice(NoChoice::SheetEdge), "the surface ends there"),
+            (EndAtWhy::Unread(Box::new(unread)), "could not be read"),
+            (EndAtWhy::RuleBefore(OldRule::NoEquivalent { nearest: EndStyle::Square }), "set this end too"),
+        ] {
+            let code = why.code();
+            let Refusal::Refused(words) = sort("chamfer", false, &InsertError::EndStyle { edge, vertex, why }) else { panic!("{code}") };
+            assert!(words.starts_with("the chamfer can't end as asked there: ") && words.contains(says) && words.contains(code), "{words}");
+            assert!(seen.insert(words));
+        }
+        for (why, says) in [
+            (RunOnWhy::NotStraight, "straight edge between two flat faces"),
+            (RunOnWhy::Unbacked, "stand behind the fill"),
+            (RunOnWhy::Section, "one constant radius"),
+            (RunOnWhy::MeetsOtherBlend, "another picked edge"),
+            (RunOnWhy::OtherEnd, "other end"),
+            (RunOnWhy::NotFlat, "read as flat"),
+            (RunOnWhy::MeetsWall, "a wall or a boss"),
+            (RunOnWhy::NoOuterSide, "no outer side"),
+            (RunOnWhy::NotCut, "could not be made"),
+        ] {
+            let e = InsertError::RunOn { edge, vertex, why };
+            let Refusal::Refused(words) = sort("fillet", false, &e) else { panic!("{why:?}") };
+            assert!(words.contains(says) && words.contains(why.code()) && words.contains("choose Stop at Edge's End"), "{words}");
+            assert!(seen.insert(words));
+        }
     }
 
     /// A lone round that keeps a face's far edge and does not finish (PF3892) is a refusal of

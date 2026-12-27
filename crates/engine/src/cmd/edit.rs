@@ -3389,6 +3389,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_curved_level") {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
+    drop_stale_end_records(&f, &mut nf);
     keep_scale_thread_records(&f, &mut nf);
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
@@ -3608,6 +3609,8 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             edge_radii,
             overflow: _,
             curved_end: _,
+            ends,
+            end_styles,
             saved_radii: _,
         } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
@@ -3668,13 +3671,30 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
                     one_plane: false,
+                    // The ends it has stay where they are.
+                    ends: *ends,
+                    end_styles: end_styles.clone(),
                     // As a new chamfer: past the far edge, which is also what `roll_past` asks.
                     overflow: FilletOverflow::NEW_CHAMFER,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, one_plane: _, overflow: _ } => {
+        FeatureKind::Chamfer {
+            edges,
+            distance,
+            distance2,
+            angle,
+            flip,
+            body,
+            tangent_chain,
+            measure: _,
+            corner,
+            one_plane: _,
+            overflow: _,
+            ends,
+            end_styles,
+        } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -3708,6 +3728,9 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
                     curved_end: solidcraft_doc::FilletEnd::NEW,
+                    // The ends it has stay where they are.
+                    ends: *ends,
+                    end_styles: end_styles.clone(),
                     saved_radii: Vec::new(),
                 },
                 warnings,
@@ -5787,6 +5810,55 @@ fn keep_curved_end(before: &FeatureKind, after: &mut FeatureKind, params: &Value
     }
 }
 
+/// How a fillet or chamfer ends (`ends`, `end_styles`, behaviour decision 206) stays as it is through a
+/// redefine whose `params` don't say it. A single end's rule sent back unchanged stays with its end.
+fn keep_blend_ends(before: &Feature, after: &mut Feature, params: &Value) {
+    let Some((all, at)) = solidcraft_doc::blend_ends_of(&before.kind) else { return };
+    let given = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    let (keeps_all, keeps_at) = (!given("ends"), !given("end_styles"));
+    let Some((new_all, new_at)) = solidcraft_doc::blend_ends_mut(&mut after.kind) else { return };
+    if keeps_all {
+        *new_all = all;
+    }
+    let picked: Vec<&solidcraft_doc::BlendEndAt> = at.iter().filter(|e| e.picked).collect();
+    if keeps_at {
+        *new_at = picked.into_iter().cloned().collect();
+    } else {
+        for e in new_at.iter_mut().filter(|e| e.along.is_none()) {
+            e.along = picked.iter().find(|was| was.end == e.end && was.vertex.0.dist(e.vertex.0) <= SAME_END).and_then(|was| was.along);
+        }
+    }
+    let recorded = at.iter().filter(|e| !e.picked).cloned();
+    new_at.extend(recorded);
+    drop_stale_end_records(before, after);
+}
+
+/// How near two places of one end are, in millimetres: the same point sent there and back.
+const SAME_END: f64 = 1e-6;
+
+/// What a build recorded of a fillet's or chamfer's ends (each rule of [`solidcraft_doc::BlendEndAt`] not
+/// picked by the user) holds for the same edges under the same choice: an edit that changes either
+/// drops it, for the next build to go by the choice alone.
+fn drop_stale_end_records(before: &Feature, after: &mut Feature) {
+    let edges = |f: &Feature| match &f.kind {
+        FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => edges.iter().map(|p| p.0).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let (was, now) = (edges(before), edges(after));
+    let named = before.edge_names == after.edge_names && !after.edge_names.is_empty() && after.edge_names.iter().all(|n| !n.is_empty());
+    let same_edges = was.len() == now.len() && (named || was.iter().zip(&now).all(|(a, b)| a.dist(*b) <= SAME_END));
+    // With nothing asked by name any more, the ends go by the rule from before the choice again.
+    let asked = solidcraft_doc::blend_ends_of(&after.kind)
+        .is_some_and(|(all, at)| all != solidcraft_doc::BlendEnd::AsBefore || at.iter().any(|e| e.picked || e.along.is_none()));
+    let same_choice =
+        solidcraft_doc::blend_ends_of(&before.kind).map(|(all, _)| all) == solidcraft_doc::blend_ends_of(&after.kind).map(|(all, _)| all);
+    if let Some((_, at)) = solidcraft_doc::blend_ends_mut(&mut after.kind)
+        && !(asked && same_edges && same_choice)
+    {
+        at.retain(|e| e.picked || e.along.is_none());
+    }
+}
+
 /// A loft saved without `angle_along_end` gets it at the edit that first gives it an end angle:
 /// without an angle both rules make the same loft, so there is no shape to keep. A saved angle is a
 /// plain number, never an expression or a variable, and no configuration column changes it, so a
@@ -6970,6 +7042,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_loft_marks(&old.kind, &mut new.kind, &params);
     keep_one_plane(&old.kind, &mut new.kind, &params);
     keep_curved_end(&old.kind, &mut new.kind, &params);
+    keep_blend_ends(&old, &mut new, &params);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);

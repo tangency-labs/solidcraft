@@ -244,6 +244,11 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
                 trimmed_mm(needs.mm())
             )
         }
+        // An end that has no choice beside one that has is not named (decision 206).
+        WarningKind::RunOnChangedNothing => {
+            let place = edge_place(on, w.entity, sites);
+            format!("the {what}: Run On changed nothing at {place}: the part goes on past no end of the picked edges, so the shape is the same without it")
+        }
         // The quiet ones, and what a later scx adds.
         other => {
             let name = format!("{other:?}");

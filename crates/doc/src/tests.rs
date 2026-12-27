@@ -3267,6 +3267,8 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
                     edge_radii: Vec::new(),
                     overflow,
                     curved_end: crate::FilletEnd::NEW,
+                    ends: crate::BlendEnd::NEW,
+                    end_styles: Vec::new(),
                     saved_radii: Vec::new(),
                 },
                 None,
@@ -3306,6 +3308,8 @@ fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow,
         };
         let id = doc.add_feature(kind, None).unwrap();
@@ -3360,6 +3364,8 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow,
         };
         let id = doc.add_feature(kind, None).unwrap();
@@ -3399,6 +3405,8 @@ fn box_fillet_cut_timeline() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         },
         None,
@@ -3505,6 +3513,8 @@ fn errors_are_reported_not_fatal() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         },
         None,
@@ -5536,6 +5546,8 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
@@ -5637,6 +5649,8 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        ends: crate::BlendEnd::NEW,
+        end_styles: Vec::new(),
         saved_radii: Vec::new(),
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
@@ -10509,6 +10523,8 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                ends: crate::BlendEnd::NEW,
+                end_styles: Vec::new(),
                 saved_radii: Vec::new(),
             },
             Some("Round"),
@@ -11046,6 +11062,8 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             measure,
             corner: crate::ChamferCorner::Mitre,
             one_plane: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         None,
