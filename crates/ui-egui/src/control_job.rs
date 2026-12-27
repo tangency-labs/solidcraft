@@ -766,7 +766,7 @@ pub struct ControlJob {
     req: ControlRequest,
     work: Work,
     /// The worker's result: `Some` reply for [`Work::Answer`].
-    done: Receiver<Option<Value>>,
+    pub(crate) done: Receiver<Option<Value>>,
     /// When it was asked for (ms).
     pub(crate) started: f64,
     /// The command, as the toolbar names it.
