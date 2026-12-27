@@ -734,16 +734,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
                         let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
+                            let grown = Traced::step(grown, &[&own.traced()]);
+                            // The move back is a step of its own: it records the faces against the
+                            // grown target's, not against the target's.
                             let grown = match placed {
                                 Some(m) => {
                                     let back = crate::mat_inverse(&m)
                                         .ok_or_else(|| DocError::Invalid(format!("body `{name}`'s placement cannot be inverted")))?;
-                                    kernel::transform_matrix(&grown, back)?
+                                    Traced::step(kernel::transform_matrix(&grown.body, back)?, &[&grown])
                                 }
                                 None => grown,
                             };
                             if let Some(slot) = st.bodies.get_mut(j) {
-                                *slot = own.remade(Traced::step(grown, &[&own.traced()]));
+                                *slot = own.remade(grown);
                             }
                         }
                         (out, Vec::new())
