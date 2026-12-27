@@ -604,7 +604,15 @@ impl Writer {
                 (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
-        self.names.push(json!({"faces": *names.faces, "info": info}));
+        let mut record = json!({"faces": *names.faces, "info": info});
+        // The pieces a split line on a seam parts from a face, by face: beside `info`, whose items
+        // earlier versions read only as long as they knew them; they pass over a key they don't know.
+        let parted: Vec<(usize, &std::collections::BTreeSet<String>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
+        if !parted.is_empty() {
+            record["parted"] = json!(parted);
+        }
+        self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
     }
@@ -620,6 +628,9 @@ impl Writer {
         });
         if let Some(depth) = b.names.depth() {
             r["depth"] = json!(depth);
+        }
+        if b.names.chain() != b.names.depth().unwrap_or(1) {
+            r["chain"] = json!(b.names.chain());
         }
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
@@ -702,8 +713,23 @@ impl Writer {
         let first = self.bodies.len() - 1;
         self.body_index.entry(key(body)).or_insert(first);
         let (mut at, mut of) = (body.clone(), first);
-        // Down the rounds, until a body made on one already written.
-        while let Some((before, edges, turn)) = at.rounds().map(|(b, e, t)| (b.clone(), e.to_vec(), t)) {
+        // Down the rounds, until a body made on one already written. A moved or mirrored copy's
+        // rounds are the rounds of the body it was moved from, kept as that body and the move's
+        // matrix (`"matrix"`, no edges): reading moves them again (`Body::with_rounds_moved_from`).
+        loop {
+            let (before, mut record) = if let Some((before, edges, turn)) = at.rounds() {
+                let turn = match turn {
+                    solidcraft_kernel::FilletTurn::Mitre => "mitre",
+                    solidcraft_kernel::FilletTurn::Swept => "swept",
+                    solidcraft_kernel::FilletTurn::Auto => "auto",
+                    solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
+                };
+                (before.clone(), json!({"edges": edges, "turn": turn}))
+            } else if let Some((from, matrix)) = at.rounds_moved_from() {
+                (from.clone(), json!({"matrix": matrix}))
+            } else {
+                break;
+            };
             let (i, new) = match self.body_index.get(&key(&before)) {
                 Some(i) => (*i, false),
                 None => {
@@ -712,13 +738,9 @@ impl Writer {
                     (self.bodies.len() - 1, true)
                 }
             };
-            let turn = match turn {
-                solidcraft_kernel::FilletTurn::Mitre => "mitre",
-                solidcraft_kernel::FilletTurn::Swept => "swept",
-                solidcraft_kernel::FilletTurn::Auto => "auto",
-                solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
-            };
-            self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
+            record["body"] = json!(of);
+            record["before"] = json!(i);
+            self.rounds.push(record);
             if !new {
                 break;
             }
@@ -841,6 +863,7 @@ impl Writer {
         let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
+            "merged_mirror_pieces": st.merged_mirror_pieces,
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
             "threads": runs(&threads),
             "frame_members": members,
@@ -1039,6 +1062,9 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
+                // An import is saved as it was read: opening finds the repaired parts again.
+                let r = self.repaired_imports.as_read(r);
+                let r: &FeatureResult = &r;
                 if let Some(error) = &r.error {
                     let mut f = json!({
                         "id": r.id,
@@ -1091,7 +1117,7 @@ impl Model {
                 {
                     f["pose"] = json!(hex(*pose));
                 }
-                if let Some(w) = &r.warning {
+                if let Some(w) = r.whole_warning() {
                     f["warning"] = json!(w);
                 }
                 if let Some(report) = &r.import_report {
@@ -1267,7 +1293,7 @@ impl SavedModel {
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
-            let info = info
+            let mut info: Vec<FaceInfo> = info
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
                     aliases,
@@ -1276,8 +1302,15 @@ impl SavedModel {
                     verified,
                     former,
                     edge_former,
+                    ..FaceInfo::default()
                 })
                 .collect();
+            if let Some(parted) = n.get("parted") {
+                let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
+                for (face, roles) in parted {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
@@ -1310,10 +1343,15 @@ impl SavedModel {
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
                 r.get("depth").map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()).ok_or_else(|| bad("saved model: depth"))).transpose()?;
+            let chain =
+                r.get("chain").map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()).ok_or_else(|| bad("saved model: chain"))).transpose()?;
             b.names = crate::naming::NameCell::saved(
                 names.get(index(r.get("names"), names.len())?).cloned().ok_or_else(|| bad("saved model: names"))?,
                 depth,
             );
+            if let Some(chain) = chain {
+                b.names = b.names.with_chain(chain);
+            }
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
                 let m: crate::Mat = decode(m).map_err(|_| bad("saved model: transform"))?;
@@ -1559,6 +1597,16 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                merged_mirror_pieces: match s.get("merged_mirror_pieces") {
+                    Some(v) => {
+                        let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS {
+                            return Err(bad("saved model: merged mirror pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
@@ -1707,16 +1755,31 @@ impl SavedModel {
         Ok(states)
     }
 
-    /// The kernel bodies with the rounds that made them ([`kernel::Body::rounds`]) as the records
-    /// list them, each body's before it is taken as another's body before its rounds.
+    /// The kernel bodies with the rounds that made them ([`kernel::Body::rounds`]), or that a move
+    /// carried ([`kernel::Body::rounds_moved_from`]), as the records list them, each body's before
+    /// it is taken as another's body before its rounds (or the body moved).
     fn bodies_with_rounds(&self) -> Result<Vec<Body>> {
         let refused = || bad("saved model: rounds");
         let list = self.records.get("rounds").and_then(Json::as_array).filter(|l| l.len() <= self.bodies.len()).ok_or_else(refused)?;
         let place = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < self.bodies.len());
-        // Per body, the body its rounds were made on, their edges, and their turn choice.
-        let mut made: Vec<Option<(usize, Vec<(usize, f64)>, solidcraft_kernel::FilletTurn)>> = vec![None; self.bodies.len()];
+        // Per body, the body its rounds were made on, their edges, and their turn choice; or, for
+        // a moved or mirrored copy, the body it was moved from and the move's matrix.
+        #[derive(Clone)]
+        enum Kept {
+            Made(Vec<(usize, f64)>, solidcraft_kernel::FilletTurn),
+            Moved([[f64; 4]; 4]),
+        }
+        let mut made: Vec<Option<(usize, Kept)>> = vec![None; self.bodies.len()];
         for r in list {
             let (body, before) = (place(r.get("body")).ok_or_else(refused)?, place(r.get("before")).ok_or_else(refused)?);
+            if let Some(matrix) = r.get("matrix") {
+                let matrix: [[f64; 4]; 4] = decode(matrix).map_err(|_| refused())?;
+                match made.get_mut(body) {
+                    Some(slot @ None) => *slot = Some((before, Kept::Moved(matrix))),
+                    _ => return Err(refused()),
+                }
+                continue;
+            }
             let edges: Vec<(usize, f64)> = serde_json::from_value(r.get("edges").cloned().ok_or_else(refused)?).map_err(|_| refused())?;
             let turn = match r.get("turn") {
                 None => solidcraft_kernel::FilletTurn::Mitre,
@@ -1729,7 +1792,7 @@ impl SavedModel {
                 },
             };
             match made.get_mut(body) {
-                Some(slot @ None) => *slot = Some((before, edges, turn)),
+                Some(slot @ None) => *slot = Some((before, Kept::Made(edges, turn))),
                 _ => return Err(refused()),
             }
         }
@@ -1746,7 +1809,7 @@ impl SavedModel {
                     *on = true;
                 }
                 match made.get(at).and_then(Option::as_ref) {
-                    Some((before, _, _)) => at = *before,
+                    Some((before, _)) => at = *before,
                     None => break,
                 }
                 if on_chain.get(at).copied().unwrap_or(false) {
@@ -1757,10 +1820,13 @@ impl SavedModel {
                 if let Some(on) = on_chain.get_mut(k) {
                     *on = false;
                 }
-                let Some(Some((before, edges, turn))) = made.get(k) else { continue };
+                let Some(Some((before, kept))) = made.get(k) else { continue };
                 let before = bodies.get(*before).cloned().ok_or_else(refused)?;
                 let body = bodies.get(k).cloned().ok_or_else(refused)?;
-                *bodies.get_mut(k).ok_or_else(refused)? = body.with_rounds_of(&before, edges.clone(), *turn)?;
+                *bodies.get_mut(k).ok_or_else(refused)? = match kept {
+                    Kept::Made(edges, turn) => body.with_rounds_of(&before, edges.clone(), *turn)?,
+                    Kept::Moved(matrix) => body.with_rounds_moved_from(&before, *matrix)?,
+                };
             }
         }
         Ok(bodies)
@@ -2134,6 +2200,7 @@ impl Model {
                 error_code: None,
                 internal: false,
                 warning: None,
+                unsettled_warning: None,
                 import_report: None,
                 repair: None,
                 lost_projections: None,
@@ -2173,9 +2240,19 @@ impl Model {
     /// not asked to match; each feature takes the fingerprint this build gives it, so later
     /// evaluations reuse its result. Whether this build computes the same results is the
     /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
-    /// ones, in the same order, and every record is well formed.
+    /// ones, in the same order, and every record is well formed. A sheet feature that could
+    /// have cleared a flat-pattern warning must also match before the model is editable.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
         Self::adopt_inner(doc, saved, false, false)
+    }
+
+    /// Recover the saved bodies of a linked part whose rebuild failed. The link reads
+    /// the final solids and the real feature errors, never the source's flat patterns.
+    /// Keep this model out of the editable cache, even if its feature keys match.
+    pub fn adopt_for_link_recovery(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        let mut model = Self::adopt_inner(doc, saved, false, true)?;
+        model.shown_only = true;
+        Ok(model)
     }
 
     /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
@@ -2335,7 +2412,12 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
+            // An editable model can export a DXF before the background rebuild finishes.
+            // An old sheet feature may have cleared a different sheet's export warning.
+            // Only a read-only link recovering another build's solids needs no such check.
+            if r.get("id").and_then(Json::as_u64) != Some(f.id)
+                || (saved != prev && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
+            {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -2416,6 +2498,7 @@ impl Model {
                 error_code: error_code.filter(|_| failed),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
+                unsettled_warning: None,
                 import_report: r
                     .get("import_report")
                     .map(|v| serde_json::from_value::<kernel::ImportReport>(v.clone()).map(Arc::new).map_err(|_| bad("saved model: import report")))
@@ -2615,7 +2698,7 @@ impl Model {
                             eval_doc,
                             &vals,
                             f,
-                            r,
+                            &model.repaired_imports.as_read(r),
                             ctx,
                             shared,
                             &before,
@@ -2640,6 +2723,11 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        // (the file keeps each warning as its feature gave it)
+        model.settle_cavity_notes();
+        model.leave_out_repaired_imports(doc);
+        // Last, with the bodies each feature made filled in above.
+        crate::eval::note_loose_letters(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -2815,6 +2903,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
@@ -2924,7 +3013,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
-        warning: crate::eval::without_retained_notes(r.warning.clone()),
+        warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),
         lost_projections: None,
@@ -3530,7 +3619,9 @@ mod tests {
         let mut first = Model::new();
         first.evaluate(&plate);
         let body = crate::BodyName(first.state().bodies[0].name.clone());
-        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+        plate
+            .add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None, keep_radii: false }, None)
+            .unwrap();
 
         for doc in [&opened, &plate] {
             let mut model = Model::new();
