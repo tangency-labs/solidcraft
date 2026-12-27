@@ -11,7 +11,7 @@
 //!
 //! [`shell_hollowing_bosses`] takes each such boss off, `A` and `B` run on to their common
 //! edge, shells what is left, joins the bosses back on, solid, and cuts their hollows out. A
-//! boss no wider or higher than two walls has no hollow and stays solid.
+//! boss no wider or no higher than two walls has no hollow of its own and stays solid.
 //!
 //! **Why the hollow is right.** The body's offset is mitred, as this kernel's is. Along each
 //! edge the boss shares with `A` or `B` the material goes on past both faces, so the hollow
@@ -77,11 +77,13 @@ impl Boss {
     }
 
     /// Its hollow for `wall`; the outer `None` where that reaches the offset of one of the
-    /// planes the boss stands on.
+    /// planes the boss stands on. Two caps nearer than two walls change places: no hollow is
+    /// left between them, but the body's own rises to the upper one where the side's offset
+    /// reaches it, so what lies between them has to stay clear all the same.
     fn hollow(&self, wall: f64, tolerance: f64) -> Option<Hollow> {
         let clear = CLEAR * tolerance;
         let (radius, height) = (self.radius - wall, self.height - 2.0 * wall);
-        if radius <= clear || height <= clear {
+        if radius <= clear {
             return Some(None);
         }
         let base = self.base + self.axis * wall;
@@ -89,7 +91,7 @@ impl Boss {
             .on
             .iter()
             .all(|&p| self.depth(p, base, radius, height) < wall - clear);
-        apart.then_some(Some((base, radius, height)))
+        apart.then_some((height > clear).then_some((base, radius, height)))
     }
 }
 

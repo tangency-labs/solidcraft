@@ -16745,6 +16745,29 @@ fn shell_keeps_a_thin_boss_over_a_pockets_edge_solid() {
     check_boss_over_a_pocket(2.0, 1.0, 2.0, 8.0, 6.0);
 }
 
+/// A boss two walls high whose side's offset reaches the block's hollow, which then rises into
+/// it: with its axis 1 past the pocket's edge, the part of the circle of radius 2 past y = 27, from
+/// z = 18 up to 21. The shell does not build that yet, and it must not leave the boss solid.
+#[test]
+fn shell_does_not_fill_a_low_boss_the_blocks_hollow_rises_into() {
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 26.0, 19.0], 4.0, 4.0);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -2.0).is_ok() {
+        let hollow = 56.0 * 38.0 * 16.0 - 24.0 * 14.0 * 12.0;
+        let rises = 3.0 * (4.0 * det::acos(0.5) - 3.0_f64.sqrt());
+        let want = outside - hollow - rises;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
 /// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
 /// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
 /// body goes through its record, as in SolidCraft.
