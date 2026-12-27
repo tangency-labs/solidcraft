@@ -541,30 +541,15 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
     Ok(sides)
 }
 
-/// For each point, the face of `body` nearest it (the regions are not read): by the exact
-/// distance to the trimmed faces, however far the point is ([`exact_nearest_faces`]), else (a
-/// body without solidcore form) over one tessellation, by the
-/// triangles' corners and middles. A display triangle's corners are no measure of how near its
-/// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
-/// the short piece can lie as near the long one's corners.
+/// For each point, the face of `body` nearest it by exact distance to the trimmed faces, however
+/// far the point is ([`exact_nearest_faces`]). A pick the kernel can't measure fails the trim.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    if let Some(faces) = exact_nearest_faces(body, at)?.into_iter().collect::<Option<Vec<usize>>>() {
-        return Ok(faces);
-    }
-    let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
-    at.iter()
-        .map(|p| {
-            let mut best: Option<(f64, u32)> = None;
-            for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-                let Some([a, b, c]) = m.tri(t) else { continue };
-                let d = ((a + b + c) / 3.0).dist(*p).min(a.dist(*p)).min(b.dist(*p)).min(c.dist(*p));
-                if best.is_none_or(|(x, _)| d < x) {
-                    best = Some((d, *f));
-                }
-            }
-            best.map(|(_, f)| f as usize).ok_or_else(|| KernelError::Invalid("no face there".into()))
-        })
-        .collect()
+    exact_nearest_faces(body, at)?.into_iter().collect::<Option<_>>().ok_or_else(|| {
+        match body.ops_body_result("trim", || KernelError::Invalid("trim: a mesh body has no exact faces".into())) {
+            Err(why) => why,
+            Ok(_) => KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into()),
+        }
+    })
 }
 
 /// How many points one kernel pass measures: a pass holds a distance per face for each of them.
