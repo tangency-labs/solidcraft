@@ -1,4 +1,4 @@
-//! Not upstream (tangency-labs/solidcraft#41706): a blend whose contact line passes a corner of
+//! (not upstream, tangency-labs/solidcraft#41706) A blend whose contact line passes a corner of
 //! the face it rolls on by little more than the body's tolerance.
 //!
 //! Past the corner of a chamfer the round crosses, the contact line runs on over the face by a
@@ -16,26 +16,26 @@
 //! ([`WorkedFiner::on`]). The body's own tolerances are put back on it after the blend
 //! ([`WorkedFiner::put_back`]).
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
-use solidcore::blend::chamfer_side::wedge_at_middle;
-use solidcore::blend::fillet_overflow::{distance_to_surface, outward_plane};
-use solidcore::blend::fillet_solver::p5::is_concave_edge;
-use solidcore::math::det;
-use solidcore::nurbs::knots::Side;
-use solidcore::prism::measure::outward_is_natural;
-use solidcore::query::edge::{calculate_tight_bounding_box, closest_point};
-use solidcore::surface::procedural_blend::chamfer::ChamferSize;
-use solidcore::surface::surface::p4::NoObject;
-use solidcore::surface::surface::p5::DropPointOptions;
-use solidcore::surface::surface::SurfaceKind;
-use solidcore::topology::brep::p1 as brep1;
-use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::face::{p2 as face2, p4 as face4};
-use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
-use solidcore::{Brep, Kernel, Point3, Result, Vec3};
-
-use super::Section;
+use crate::blend::chamfer_side::wedge_at_middle;
+use crate::blend::fillet_overflow::distance_to_surface;
+use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::error::Result;
+use crate::kernel::Kernel;
+use crate::math::det;
+use crate::math::{Point3, Vec3};
+use crate::nurbs::knots::Side;
+use crate::prism::measure::outward_is_natural;
+use crate::query::edge::{calculate_tight_bounding_box, closest_point};
+use crate::surface::procedural_blend::chamfer::ChamferSize;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p1 as brep1;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::{p2 as face2, p4 as face4};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// How far off a face, in how accurately the blend's edge is known, a line can lie that the blend's
 /// trim takes to lie on it: `TOL_FACTOR` of `FilletExecutive::set_fillet_parameters` times the ten
@@ -48,7 +48,7 @@ const ON_FACE: f64 = 4.0 * 10.0;
 const PIECE: f64 = ON_FACE * 2.0 * 1.732_050_807_568_877_2;
 
 /// The tolerances a body came with, while a blend is worked on it at a finer one.
-pub(super) struct WorkedFiner {
+pub struct WorkedFiner {
     body: f64,
     /// The shortest piece past a corner: an edge of the blended body.
     shortest: f64,
@@ -61,10 +61,25 @@ pub(super) struct WorkedFiner {
 struct Blended {
     edge: EdgeId,
     faces: [FaceId; 2],
-    concave: bool,
     /// The angle between the faces' outward normals, at the edge's middle.
     wedge: f64,
     size: Size,
+}
+
+/// A blend's size along one of its edges, as asked for.
+#[derive(Clone, Copy, Debug)]
+pub enum BlendSize {
+    /// A rolling ball of this radius, whatever the section between its contacts.
+    Ball(f64),
+    /// A round of this chord.
+    Chord(f64),
+    /// The setbacks of a chamfer or conic.
+    Setbacks {
+        /// The setbacks.
+        size: ChamferSize,
+        /// The face the first runs along (`None`: the blend edge use's).
+        along: Option<FaceId>,
+    },
 }
 
 /// How the contact lines of a blend lie off its edge.
@@ -77,57 +92,61 @@ enum Size {
 }
 
 impl Blended {
-    /// Edge `e`, the `i`-th of a blend of `section`; `None` for a variable round, whose contact
-    /// lines run at a distance of their own at each corner, and for an edge that is not between
-    /// two faces.
-    fn of(
-        k: &Kernel,
-        b: &mut Brep,
-        e: EdgeId,
-        i: usize,
-        section: Section<'_>,
-    ) -> Result<Option<Self>> {
+    /// Edge `e` blended by `size`; `None` for an edge that is not between two faces.
+    fn of(k: &Kernel, b: &mut Brep, e: EdgeId, size: BlendSize) -> Result<Option<Self>> {
         let faces = edge::faces(b, e, None)?;
         let &[f, g] = faces.as_slice() else {
             return Ok(None);
         };
         let wedge = wedge_at_middle(k, b, e)?;
-        let size = match section {
-            Section::Round(radii) | Section::Curvature(radii) => {
-                radii.get(i).map(|&r| Size::Ball(r))
+        let size = match size {
+            BlendSize::Ball(r) => Size::Ball(r),
+            BlendSize::Chord(c)
+            | BlendSize::Setbacks {
+                size: ChamferSize::Chord(c),
+                ..
+            } => on_chord(c, wedge),
+            BlendSize::Setbacks {
+                size: ChamferSize::Distances(d),
+                along,
+            } => Self::along(k, b, e, g, along, d)?,
+            BlendSize::Setbacks {
+                size: ChamferSize::DistanceAngle { distance, angle },
+                along,
+            } => {
+                let across = distance * det::sin(angle) / det::sin(wedge - angle);
+                Self::along(k, b, e, g, along, [distance, across])?
             }
-            Section::Chord(chords) => chords.get(i).map(|&c| on_chord(c, wedge)),
-            Section::Chamfer { sizes, along } | Section::Conic { sizes, along } => {
-                let first = match along.get(i) {
-                    Some(&x) => Some(x),
-                    None => match edge::blend_edgeuse(k, b, e)? {
-                        Some(eu) => eu1::face(b, eu)?,
-                        None => None,
-                    },
-                };
-                sizes.get(i).map(|&size| {
-                    let [a, z] = match size {
-                        ChamferSize::Distances(d) => d,
-                        ChamferSize::DistanceAngle { distance, angle } => [
-                            distance,
-                            distance * det::sin(angle) / det::sin(wedge - angle),
-                        ],
-                        ChamferSize::Chord(c) => return on_chord(c, wedge),
-                    };
-                    Size::Setbacks(if first == Some(g) { [z, a] } else { [a, z] })
-                })
-            }
-            Section::Variable(_) => None,
-        };
-        let Some(size) = size else {
-            return Ok(None);
         };
         Ok(Some(Self {
             edge: e,
             faces: [f, g],
-            concave: is_concave_edge(k, b, e)?,
             wedge,
             size,
+        }))
+    }
+
+    /// The setbacks `[a, z]` of edge `e` in the order of its faces, of which `g` is the second:
+    /// `a` runs along the face `along`, or along the blend edge use's where that is `None`.
+    fn along(
+        k: &Kernel,
+        b: &mut Brep,
+        e: EdgeId,
+        g: FaceId,
+        along: Option<FaceId>,
+        [a, z]: [f64; 2],
+    ) -> Result<Size> {
+        let first = match along {
+            Some(x) => Some(x),
+            None => match edge::blend_edgeuse(k, b, e)? {
+                Some(eu) => eu1::face(b, eu)?,
+                None => None,
+            },
+        };
+        Ok(Size::Setbacks(if first == Some(g) {
+            [z, a]
+        } else {
+            [a, z]
         }))
     }
 
@@ -166,7 +185,7 @@ fn outward_at(k: &Kernel, b: &Brep, f: FaceId, p: Point3) -> Result<Option<Vec3>
 /// foreshortened by the angle between the two faces.
 fn past_on_curved(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     blend: &Blended,
     [f, other]: [FaceId; 2],
     setback: f64,
@@ -179,7 +198,8 @@ fn past_on_curved(
     let Some(n) = outward_at(k, b, f, p)? else {
         return Ok(None);
     };
-    let centre = p + n * if blend.concave { radius } else { -radius };
+    let concave = is_concave_edge(k, b, blend.edge)?;
+    let centre = p + n * if concave { radius } else { -radius };
     let Some(m) = outward_at(k, b, other, centre)? else {
         return Ok(None);
     };
@@ -190,64 +210,75 @@ fn past_on_curved(
 
 /// What a face's corners are held against.
 struct Corners {
-    /// A point of the face and its outward normal, where it is flat.
+    /// A point of the face and its unit normal, where it is flat.
     plane: Option<(Point3, Vec3)>,
-    at: Vec<Point3>,
+    at: Vec<(VertexId, Point3)>,
 }
 
 impl Corners {
     fn of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Self> {
         let mut at = Vec::new();
         for v in face4::vertices(b, f, None, false, None)? {
-            at.push(vertex::point(b, v)?);
+            at.push((v, vertex::point(b, v)?));
         }
-        let flat =
-            matches!(face2::surface(b, f)?, Some(s) if matches!(s.kind(), SurfaceKind::Plane(_)));
-        Ok(Self {
-            plane: if flat {
-                Some(outward_plane(k, b, f)?)
-            } else {
-                None
-            },
-            at,
-        })
+        let plane = match face2::surface(b, f)? {
+            Some(s) if matches!(s.kind(), SurfaceKind::Plane(_)) => {
+                let uv = s.natural_uv_domain_with_nurb(k)?.mid();
+                let normal = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+                Some((s.evaluate_point(k, uv)?, normal))
+            }
+            _ => None,
+        };
+        Ok(Self { plane, at })
     }
 }
 
 /// What [`told_apart`] finds.
-pub(super) struct ToldApart {
+pub struct ToldApart {
     tol: f64,
     /// The shortest of the pieces.
     shortest: f64,
 }
 
+/// The longest piece past a corner of `b` that is none: the body's tolerance, or the kernel's own,
+/// that a body made here has, where that is finer (a STEP file can state one of a hundredth of a
+/// millimetre for a body far closer than that).
+pub fn no_piece(k: &Kernel, b: &Brep) -> f64 {
+    b.tolerance().min(k.tolerances.zone_tol_3d)
+}
+
 /// The tolerance at which every piece by which a contact line of a blend of `edges` runs past a
 /// corner of the face it lies on is told apart from none; `None` where the body's own does it.
+/// `sizes` are the blend's, one for each edge; `None` is a round of varying radius, whose contact
+/// lines run at a distance of their own at each corner and are not read.
 ///
 /// Such a piece is as long as the line runs past the corner, `past`, and a round rises off the face
 /// over it by `r - sqrt(r^2 - past^2)`. Each is either within the tolerance (the piece's length:
 /// within the kernel's own, that a body made here has) or far enough past it for every step.
-pub(super) fn told_apart(
+pub fn told_apart(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
-    section: Section<'_>,
+    sizes: &[Option<BlendSize>],
 ) -> Result<Option<ToldApart>> {
     let own = b.tolerance();
-    let none = own.min(k.tolerances.zone_tol_3d);
+    let none = no_piece(k, b);
     let mut finest = ToldApart {
         tol: own,
         shortest: f64::INFINITY,
     };
     let mut corners: BTreeMap<FaceId, Corners> = BTreeMap::new();
-    for (i, &e) in edges.iter().enumerate() {
-        let Some(blend) = Blended::of(k, b, e, i, section)? else {
+    for (&e, &size) in edges.iter().zip(sizes) {
+        let Some(size) = size else {
+            continue;
+        };
+        let Some(blend) = Blended::of(k, b, e, size)? else {
             continue;
         };
         let [f, g] = blend.faces;
         for x in [f, g] {
-            if !corners.contains_key(&x) {
-                corners.insert(x, Corners::of(k, b, x)?);
+            if let Entry::Vacant(unread) = corners.entry(x) {
+                unread.insert(Corners::of(k, b, x)?);
             }
         }
         let (Some(on_f), Some(on_g)) = (corners.get(&f), corners.get(&g)) else {
@@ -264,7 +295,7 @@ pub(super) fn told_apart(
             }
         }
         for (faces, here, beyond, setback) in [([f, g], on_f, on_g, s), ([g, f], on_g, on_f, t)] {
-            for &p in &here.at {
+            for &(v, p) in &here.at {
                 let past = if let (Some(_), Some((at, normal))) = (here.plane, beyond.plane) {
                     // the corner's distance from the edge's line, in its own face
                     Some(setback - (p - at).dot(normal).abs() / across)
@@ -283,7 +314,8 @@ pub(super) fn told_apart(
                         tol = tol.min(rise / ON_FACE);
                     }
                 }
-                if tol < own {
+                // a corner of both faces lies on the edge itself
+                if tol < own && !beyond.at.iter().any(|&(w, _)| w == v) {
                     finest.tol = finest.tol.min(tol);
                     finest.shortest = finest.shortest.min(past);
                 }
@@ -315,7 +347,7 @@ fn off_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<[Option<(VertexId, f64)>;
 ///
 /// # Errors
 /// Those of the curves.
-pub(super) fn loosest_vertex(k: &Kernel, b: &Brep) -> Result<f64> {
+pub fn loosest_vertex(k: &Kernel, b: &Brep) -> Result<f64> {
     let mut most: f64 = 0.0;
     for e in brep1::edges(b, None)? {
         for (_, off) in off_ends(k, b, e)?.into_iter().flatten() {
@@ -332,16 +364,16 @@ impl WorkedFiner {
     ///
     /// # Errors
     /// Those of the measures.
-    pub(super) fn on(
+    pub fn on(
         k: &Kernel,
         b: &mut Brep,
         edges: &[EdgeId],
-        section: Section<'_>,
+        sizes: &[Option<BlendSize>],
     ) -> Result<Option<Self>> {
         let Some(ToldApart {
             tol: finer,
             shortest,
-        }) = told_apart(k, b, edges, section)?
+        }) = told_apart(k, b, edges, sizes)?
         else {
             return Ok(None);
         };
@@ -390,7 +422,7 @@ impl WorkedFiner {
     ///
     /// # Errors
     /// Those of the body's lists.
-    pub(super) fn put_back(self, b: &mut Brep, blended: bool) -> Result<()> {
+    pub fn put_back(self, b: &mut Brep, blended: bool) -> Result<()> {
         let most = if blended && self.shortest < self.body {
             self.shortest
         } else {

@@ -95,6 +95,7 @@ use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
     with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
+use solidcore::blend::short_piece::{loosest_vertex, no_piece, told_apart, BlendSize, WorkedFiner};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -145,7 +146,6 @@ mod round_into_wall;
 mod sized_cut;
 mod taken_whole;
 mod wall_carried_down;
-mod worked_finer;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -623,6 +623,24 @@ enum Section<'a> {
 impl Section<'_> {
     const fn chamfer(self) -> bool {
         matches!(self, Section::Chamfer { .. })
+    }
+
+    /// The size along each of `edges`; `None` for a radius law.
+    fn sizes(self, edges: &[EdgeId]) -> Vec<Option<BlendSize>> {
+        let at = |i: usize| match self {
+            Section::Round(radii) | Section::Curvature(radii) => {
+                radii.get(i).map(|&r| BlendSize::Ball(r))
+            }
+            Section::Chord(chords) => chords.get(i).map(|&c| BlendSize::Chord(c)),
+            Section::Variable(_) => None,
+            Section::Conic { sizes, along } | Section::Chamfer { sizes, along } => {
+                sizes.get(i).map(|&size| BlendSize::Setbacks {
+                    size,
+                    along: along.get(i).copied(),
+                })
+            }
+        };
+        (0..edges.len()).map(at).collect()
     }
 }
 
@@ -2193,7 +2211,6 @@ fn pass_on(
     turned: &[TurnedSeam],
     names: Option<Names<'_>>,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
-    use worked_finer::{loosest_vertex, told_apart, WorkedFiner};
     const LEFT_OUT: Error =
         Error::Unsupported("a blend that leaves out a short piece of a face's outline");
     // a contact line that passes a corner by little more than the body's tolerance (#41706)
@@ -2202,18 +2219,20 @@ fn pass_on(
         ToleranceTry::First(ShortPiece::LeftOut) => {
             return Ok(Err(Refused::Error(LEFT_OUT)));
         }
-        ToleranceTry::First(_) if told_apart(k, b, p.edges, p.section)?.is_some() => {
+        ToleranceTry::First(_)
+            if told_apart(k, b, p.edges, &p.section.sizes(p.edges))?.is_some() =>
+        {
             note_short_piece(ShortPiece::Met);
             let before = loosest_vertex(k, b)?;
             let made = pass_at_its_tolerance(k, b, p, stopped, turned, names)?;
-            if made.is_ok() && loosest_vertex(k, b)? > before.max(b.tolerance()) {
+            if made.is_ok() && loosest_vertex(k, b)? > before.max(no_piece(k, b)) {
                 note_short_piece(ShortPiece::LeftOut);
                 return Ok(Err(Refused::Error(LEFT_OUT)));
             }
             return Ok(made);
         }
         ToleranceTry::Finer => {
-            if let Some(finer) = WorkedFiner::on(k, b, p.edges, p.section)? {
+            if let Some(finer) = WorkedFiner::on(k, b, p.edges, &p.section.sizes(p.edges))? {
                 let made = pass_at_its_tolerance(k, b, p, stopped, turned, names);
                 finer.put_back(b, matches!(made, Ok(Ok(_))))?;
                 return made;
@@ -5421,7 +5440,7 @@ enum ToleranceTry {
 }
 
 /// Whether a contact line of the blend's passes so far runs past a corner by a piece too short for
-/// their tolerance (`worked_finer.rs`).
+/// their tolerance (`solidcore::blend::short_piece`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortPiece {
     /// None does.
@@ -5429,8 +5448,8 @@ enum ShortPiece {
     /// One does.
     Met,
     /// One does, and a pass built without it, which refuses the blend for the next try: the
-    /// piece's two ends are one vertex, further off the edges that meet there than the body's
-    /// tolerance, and the outline of the face can run across itself.
+    /// piece's two ends are one vertex, further off the edges that meet there than
+    /// [`no_piece`], and the outline of the face can run across itself.
     LeftOut,
 }
 
@@ -5503,7 +5522,7 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 
 /// The tries of [`or_at_a_looser_tolerance`], and between them, where a contact line of the first
 /// runs past a corner by a piece too short for its tolerance ([`ShortPiece`]) and it is refused or
-/// leaves the piece out, one at the tolerance that tells the piece from none (`worked_finer.rs`,
+/// leaves the piece out, one at the tolerance that tells the piece from none (`solidcore::blend::short_piece`,
 /// tangency-labs/solidcraft#41706). Where that does not build, what the first makes stands, the
 /// piece left out.
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
@@ -5524,7 +5543,16 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         other => return other,
     };
     let left_out = state == ToleranceTry::First(ShortPiece::LeftOut);
-    let met = left_out || state == ToleranceTry::First(ShortPiece::Met);
+    // a blend that runs into material is refused as that: its caller has a last try of its own
+    // for it (`BlendOptions::square_wall_runs`)
+    let into_material = matches!(
+        refused,
+        Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }
+    );
+    let met = left_out || (state == ToleranceTry::First(ShortPiece::Met) && !into_material);
     for (try_, name) in [
         (ToleranceTry::Finer, "ops.blend.finer_tolerance"),
         (ToleranceTry::AsItIs, "ops.blend.as_it_is"),

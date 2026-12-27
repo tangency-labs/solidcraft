@@ -3882,6 +3882,6 @@ fn a_blend_a_little_past_a_chamfer_s_corner_builds_on_a_body_known_coarsely() {
         b.set_tolerance(5e-4);
         built(|_| Ok(b))
     };
-    let past = [6e-4, 1e-3, 2e-3, 3e-3, 5e-3, 1e-2];
+    let past = [1e-4, 3e-4, 6e-4, 1e-3, 2e-3, 3e-3, 5e-3, 1e-2];
     blended_past_the_flat(coarse, Blend::Round, &past);
 }
