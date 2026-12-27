@@ -10689,6 +10689,9 @@ pub struct CarriedFace {
     /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether a blend of the edge may add material past the edge's line, over the other face: not
+    /// beside a flat face square to this one or hanging over it.
+    pub fills_past: bool,
 }
 
 impl CarriedFace {
@@ -10832,6 +10835,7 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            fills_past: c.fills_past,
         });
     }
     Ok(Ok(out))
@@ -10905,6 +10909,7 @@ pub fn raised_ordered(
             other_side: c.other_side,
             other: None,
             other_turns: None,
+            fills_past: true,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         let faces: Option<Vec<usize>> = raised

@@ -4479,6 +4479,53 @@ mod tests {
         }
     }
 
+    /// solidcraft#41797: a 20 x 40 x 30 plate whose top edge at y = 0 is rounded 2, and a 2 mm tab
+    /// from its side at x = 20, the top 2 mm of it, that starts `off` past where the round ends.
+    /// With a point of the inside corner between the two.
+    fn tab_past_a_rounds_end(off: f64) -> (Body, Vec3) {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 40.0, 30.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let tab = crate::box_solid(Vec3::new(20.0, 2.0 + off, 28.0), Vec3::new(25.0, 14.0, 30.0)).unwrap();
+        (crate::ops::boolean(&plate, &tab, crate::BoolOp::Union).unwrap().unwrap(), Vec3::new(20.0, 2.0 + off, 29.0))
+    }
+
+    /// The volume of [`tab_past_a_rounds_end`] with its corner rounded `r` (2 at most): `u` past its
+    /// contact line on the plate the round stands r - sqrt(r^2 - u^2) off the side, and it is as
+    /// high there as the side, sqrt(4 - (2 - y)^2) under the older round (y under 2) and 2 past it.
+    /// By Simpson's rule in the angle round the new round, on each side of y = 2.
+    fn tab_past_a_rounds_end_volume(off: f64, r: f64) -> f64 {
+        let at = |t: f64| {
+            let u = r * t.det_sin();
+            let y = 2.0 + off - r + u;
+            let high = if y < 2.0 { (4.0 - (2.0 - y).det_powi(2)).max(0.0).sqrt() } else { 2.0 };
+            r * (1.0 - t.det_cos()) * high * r * t.det_cos()
+        };
+        let n = 20_000;
+        let h = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let round = h / 3.0 * (at(0.0) + at(h * f64::from(n)) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * at(h * f64::from(i))).sum::<f64>());
+        24_000.0 - (4.0 - std::f64::consts::PI) * 20.0 + 5.0 * (12.0 - off) * 2.0 + round
+    }
+
+    /// The corner's round rolls on past the plate's side, over the older round. It builds wherever the
+    /// tab starts, also where that is some millionths of a millimetre from the older round's
+    /// end, whose corner and the tab's are then one within the kernel's tolerance: those starts were
+    /// refused, at one or another of the steps with the side carried on.
+    #[test]
+    fn a_round_beside_a_tab_a_hair_past_an_older_rounds_end_builds() {
+        for off in [0.0, 1e-6, 1.5e-6, 3e-6, 5e-6, 7e-6, 1e-5, 2e-5, 7e-5, 1e-3, -1e-6, -5e-6, -5e-5, -1e-4] {
+            let (body, pick) = tab_past_a_rounds_end(off);
+            let sizes: &[f64] = if off.abs() == 5e-6 { &[2.0, 1.9] } else { &[2.0] };
+            for &r in sizes {
+                let out = fillet(&body, &[pick], r).or_else(|_| fillet_removing(&body, &[pick], r, FilletTurn::Mitre).map(|x| x.0));
+                let out = out.unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                crate::validation::check_kept(&out).unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                let (m, want) = (crate::measure(&out).unwrap(), tab_past_a_rounds_end_volume(off, r));
+                // the kernel's length tolerance of 1e-5 on the corner's place, over the tab's side
+                assert!(m.shells == 1 && (m.volume - want).abs() < 2e-4, "{off} past, radius {r}: {} not {want}", m.volume);
+            }
+        }
+    }
+
     /// The L-shaped prism above with the top of its arm cut off by a plane that rises 1 in 2 from
     /// z = 24 at the arm's end (x = -22) to the top at x = 10, and the arm's end rounded 11 along
     /// its bottom edge and along its edge with that plane. The notch's concave edge now ends on
