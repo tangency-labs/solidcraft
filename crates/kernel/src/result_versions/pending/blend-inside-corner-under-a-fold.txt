@@ -1,0 +1,1 @@
+blend: a round in an inside corner ends on both slopes of a fold that starts there, not on one of them (#39952)

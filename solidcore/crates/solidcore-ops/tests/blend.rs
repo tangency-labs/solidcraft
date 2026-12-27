@@ -42702,6 +42702,98 @@ fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
     }
 }
 
+/// A round in an inside corner where the part's top changes slope along a line that starts in
+/// the corner (tangency-labs/solidcraft#39952): two walls, one along -x and one leaving at
+/// `turn` past it, z 0 to 20 at the corner, the top `20 + left x` over x < 0 and `20 + right x`
+/// over x > 0. The round fills the corner between the walls and ends on each slope, the fold run
+/// on to it: it ended on one slope only, the wall beyond the fold cut down or built up to it.
+///
+/// The fill is star-shaped seen from the corner and every radius of it lies on one slope, so
+/// with (x, y) on the arc round C it adds the closed integral of
+/// `(20 / 2 + s x / 3) (x dy - y dx)`, s the slope there: a sine and cosine polynomial of the
+/// arc's angle, with no part from the walls, which run through the corner.
+#[test]
+fn a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3 as Point};
+    all_fixes();
+    let prism = |plane: &Plane, points: &[[f64; 2]], from: f64, to: f64| {
+        let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        extrude_planar_regions(plane, &[region], from, to).unwrap()
+    };
+    let part = |turn: f64, left: f64, right: f64| {
+        let end = [30.0 * turn.cos(), 30.0 * turn.sin()];
+        let plan = [[-30.0, 0.0], [0.0, 0.0], end, [30.0, 30.0], [-30.0, 30.0]];
+        let block = prism(&Plane::XY, &plan, 0.0, 60.0);
+        let side = Plane {
+            origin: Point::new(0.0, 0.0, 0.0),
+            x: Point::new(1.0, 0.0, 0.0),
+            y: Point::new(0.0, 0.0, 1.0),
+        };
+        let ends = [20.0 - 40.0 * left, 20.0 + 40.0 * right];
+        let under = [
+            [-40.0, -1.0],
+            [40.0, -1.0],
+            [40.0, ends[1]],
+            [0.0, 20.0],
+            [-40.0, ends[0]],
+        ];
+        let under = prism(&side, &under, -50.0, 50.0);
+        boolean(block, under, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+    let added = |turn: f64, left: f64, right: f64, r: f64| {
+        // the walls are pi + turn apart outside the part, so the arc turns by `turn`
+        let half = (PI + turn) / 2.0;
+        let foot = r / half.tan();
+        let (sin, cos) = (PI + half).sin_cos();
+        let c = [r / half.sin() * cos, r / half.sin() * sin];
+        let start = (-c[1]).atan2(-foot - c[0]);
+        let end = start + turn;
+        // the integral of (10 + s x / 3) (x dy - y dx) from the arc's angle 0 to a
+        let to = |a: f64, s: f64| {
+            let (sin, cos) = a.sin_cos();
+            // x dy - y dx = r (r + cx cos + cy sin) da, x = cx + r cos
+            let line = r * a + c[0] * sin - c[1] * cos;
+            let cos_line = r * sin + c[0] * (a / 2.0 + sin * cos / 2.0) + c[1] * sin * sin / 2.0;
+            r * ((10.0 + s * c[0] / 3.0) * line + s * r / 3.0 * cos_line)
+        };
+        // where the arc crosses the fold's line x = 0, on the corner's side of the ball
+        let fold = (-c[0] / r).acos();
+        ((to(fold, left) - to(start, left)) + (to(end, right) - to(fold, right))).abs()
+    };
+    let slopes = [
+        (-0.3, 0.3),
+        (0.3, -0.3),
+        (0.0, 0.4),
+        (-0.4, 0.0),
+        (0.1, 0.5),
+        (0.5, 0.278),
+    ];
+    for turn in [-1.2, -0.5, -0.0963] {
+        for (left, right) in slopes {
+            for r in [0.257, 3.0] {
+                let b = part(turn, left, right);
+                let before = b.volume(1e-12).unwrap();
+                let e = nearest_edge(&b, [0.0, 0.0, 10.0]);
+                let name = format!("turn {turn} slopes {left} {right} r {r}");
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+                let want = before + added(turn, left, right, r);
+                let got = b.volume(1e-12).unwrap();
+                assert!((got - want).abs() < 1e-8, "{name}: {got} vs {want}");
+            }
+        }
+    }
+}
+
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
 /// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
 /// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its

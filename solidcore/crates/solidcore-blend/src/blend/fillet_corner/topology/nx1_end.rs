@@ -1710,6 +1710,11 @@ fn split_rolled_cap(
 /// its contacts. Constant radius only; `None` wherever the geometry is not this one (the
 /// caller's picks then decide, as before).
 ///
+/// A convex round's End is split so only as its session asks (`at_notch`). A concave round's
+/// always is where a fold in a flat top starts at the vertex ([`ends_on_a_fold`],
+/// tangency-labs/solidcraft#39952): the material it adds lies on both sides of N's line, and
+/// an End on one face alone carries that face across the fold, over the wall beyond it.
+///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
 #[allow(clippy::too_many_lines)] // one solve: topology, then a two-unknown Newton step
@@ -1721,6 +1726,7 @@ fn notch_split(
     vertex: VertexId,
     sides: [EdgeuseId; 2],
     tol: f64,
+    at_notch: bool,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId)>> {
     let SolverObject::ConstantRadius(cr) = solver else {
         return Ok(None);
@@ -1740,9 +1746,11 @@ fn notch_split(
     ) else {
         return Ok(None);
     };
-    // a concave round's End there keeps its cap on one face, extended: the material it adds
-    // under an overhang ends on that face, a valid closed solid (#3330)
-    if f0 == f1 || crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)? {
+    if f0 == f1 {
+        return Ok(None);
+    }
+    let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)?;
+    if !concave && !at_notch {
         return Ok(None);
     }
     // N: the one other edge at the vertex between F0 and F1
@@ -1768,7 +1776,9 @@ fn notch_split(
         edge::curve(target, notch)?.map(Curve::kind),
         Some(CurveKind::Line(_))
     );
-    if !straight {
+    if !straight
+        || (concave && !ends_on_a_fold(k, target, ef, [(f0, e0), (f1, e1)], notch, vertex)?)
+    {
         return Ok(None);
     }
     let far = if edge::start_vertex(target, notch)? == Some(vertex) {
@@ -1905,6 +1915,47 @@ fn notch_split(
         f0,
         e0,
     )))
+}
+
+/// Not upstream: whether the concave edge `blended` ends at `vertex` on two flat faces that
+/// meet along the fold `fold`, each given with its side edge there, and crosses each of them
+/// more squarely than along it (its normal within 45 degrees of the edge, the division
+/// [`TURNED_BACK_COS`] takes). A face that leans further is the underside of an overhang: the
+/// End keeps its cap on the first face, extended (solidcore#3330). The vertex has four edges:
+/// these.
+///
+/// # Errors
+/// Those of the topology lookups and curve evaluations.
+fn ends_on_a_fold(
+    k: &Kernel,
+    target: &Brep,
+    blended: EdgeId,
+    ends: [(FaceId, EdgeId); 2],
+    fold: EdgeId,
+    vertex: VertexId,
+) -> Result<bool> {
+    if crate::topology::vertex::edges(target, vertex, None)?.len() != 4 {
+        return Ok(false);
+    }
+    let along = tangent_leaving_vertex(k, target, blended, vertex)?;
+    let along_fold = tangent_leaving_vertex(k, target, fold, vertex)?;
+    for (face, side) in ends {
+        let surface = target.face(face)?.surface.as_ref();
+        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+            return Ok(false);
+        }
+        let Ok(normal) = tangent_leaving_vertex(k, target, side, vertex)?
+            .cross(along_fold)
+            .unitize()
+        else {
+            return Ok(false);
+        };
+        let square = along.dot(normal).abs() > TURNED_BACK_COS;
+        if !square {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
@@ -2433,8 +2484,7 @@ impl FilletCorner {
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it
         let seam = match seam {
             Some(se) => Some(se),
-            None if self.split_at_notch
-                && mixed
+            None if mixed
                 && end_face.is_none()
                 && !self.roll_over
                 && total > 3
@@ -2451,6 +2501,7 @@ impl FilletCorner {
                     vertex,
                     sides,
                     self.approx_tol_3d,
+                    self.split_at_notch,
                 )? {
                     Some((se, face, edge)) => {
                         end_face = Some(face);
