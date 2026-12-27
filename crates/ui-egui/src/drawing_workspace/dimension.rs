@@ -785,7 +785,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
         return outline_kind(picks, at);
     }
     if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
-        return flat_kind(picks, at);
+        return flat_kind(&app.session.doc, lock, picks, at);
     }
     Some(match picks {
         [one] => match one.on_view() {
@@ -982,21 +982,22 @@ fn take_edge(app: &mut SolveApp, run: Vec2) {
 /// The `kind` picks on a flat pattern view make (#19754), with the pointer at `at` on the view's own
 /// axes: one straight edge or bend line is its length, one round cut-out its diameter; two places
 /// the distance between them: across two parallel lines, square to a line from a hole, or between
-/// two holes along the axis the pointer is off them. Two lines at an angle measure nothing.
-fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
+/// two holes. A length and the distance between two holes run as `lock` says, as on any view; with
+/// Auto, along the axis the pointer is off them. Two lines at an angle measure nothing.
+fn flat_kind(doc: &Document, lock: &Lock, picks: &[Picked], at: Vec2) -> Option<Value> {
     match picks {
         [one] => match (&one.of, one.on_view()) {
             (Of::Flat(FlatRef::Hole { .. }), _) => Some(json!({"flat_radial": {"hole": one.flat_place()?}})),
             (Of::Flat(_), Shape::Straight([a, b])) => {
-                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": axis_name(linear_axis(a, b, at))}}))
+                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": lock.direction(doc, a, b, at)?}}))
             }
             _ => None,
         },
         [first, second] => {
             let direction = match (first.on_view(), second.on_view()) {
-                (Shape::Round(c), Shape::Round(d)) => axis_name(linear_axis(c, d, at)),
+                (Shape::Round(c), Shape::Round(d)) => lock.direction(doc, c, d, at)?,
                 (Shape::Straight(a), Shape::Straight(b)) if smaller_angle(a, b).is_some() => return None,
-                _ => "aligned",
+                _ => json!("aligned"),
             };
             Some(json!({"flat_distance": {"a": first.flat_place()?, "b": second.flat_place()?, "direction": direction}}))
         }

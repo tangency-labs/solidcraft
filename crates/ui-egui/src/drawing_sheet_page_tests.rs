@@ -2369,6 +2369,11 @@ fn dimension_tool_dimensions_the_angle_between_two_edges() {
 /// flat's free edge is at y = 111.43, its bend line at y = 130.00 (the flat's own y + 128.57) and the
 /// cut-out a circle of radius 5 about (180, 163.57).
 fn flat_plate_dimensioning() -> Harness {
+    flat_plate_with_holes(&[[30.0, 35.0]])
+}
+
+/// [`flat_plate_dimensioning`] with a Ø10 cut-out at each of `holes`.
+fn flat_plate_with_holes(holes: &[[f64; 2]]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
@@ -2376,7 +2381,9 @@ fn flat_plate_dimensioning() -> Harness {
     h.app.run("sheet.manage_rules", rule).unwrap();
     h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
-    h.app.run("sketch.circle.center", json!({"center": [30, 35], "radius": 5})).unwrap();
+    for hole in holes {
+        h.app.run("sketch.circle.center", json!({"center": hole, "radius": 5})).unwrap();
+    }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
     h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
@@ -2411,6 +2418,51 @@ fn dimension_tool_dimensions_a_flat_pattern() {
     click_paper(&mut h, 200.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert_eq!(read["text"], "⌀10.00", "{read}");
+}
+
+/// On a flat pattern view a length and the distance between two holes run the way the tool's card says
+/// (#32740), as on any view: two holes 40 mm across and 10 mm up from each other with each of the card's
+/// choices, and the flange's 100 mm free edge along 30 degrees. An angle that can't be read places nothing.
+#[test]
+fn a_flat_patterns_dimensions_run_the_way_the_tool_is_locked_to() {
+    use crate::dim_view::DimensionOrientation::{Aligned, Auto, Horizontal, Vertical};
+    use crate::drawing_workspace::dimension::{set_orientation, set_rotated};
+
+    let mut h = flat_plate_with_holes(&[[30.0, 35.0], [70.0, 45.0]]);
+    let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
+    let holes: &[(f32, f32)] = &[(185.0, 163.57), (225.0, 173.57)];
+    let edge: &[(f32, f32)] = &[(200.0, 111.43)];
+    // Auto measures straight across while the text is between the holes. Past the second one it measures
+    // level when the text is more above it than beside it, else upright. Each other choice has its text
+    // where Auto would measure another way. No choice is Rotated by 30 degrees.
+    let cases = [
+        (Some(Auto), holes, (240.0, 215.0), "flat_distance", "horizontal", 40.0),
+        (Some(Horizontal), holes, (250.0, 195.0), "flat_distance", "horizontal", 40.0),
+        (Some(Vertical), holes, (240.0, 215.0), "flat_distance", "vertical", 10.0),
+        (Some(Aligned), holes, (240.0, 215.0), "flat_distance", "aligned", 1700f64.sqrt()),
+        (None, holes, (240.0, 215.0), "flat_distance", "along", 40.0 * cos + 10.0 * sin),
+        (None, edge, (200.0, 100.0), "flat_length", "along", 100.0 * cos),
+    ];
+    for (choice, picks, text, kind, way, length) in cases {
+        match choice {
+            Some(orientation) => set_orientation(&mut h.app, orientation),
+            None => set_rotated(&mut h.app, "30"),
+        }
+        let read = dimension_of(&mut h, picks, text);
+        let direction = &read["record"]["kind"][kind]["direction"];
+        match choice {
+            Some(_) => assert_eq!(*direction, json!(way), "{read}"),
+            None => assert!((number(&direction[way][0]) - cos).abs() < 1e-9, "{kind}: {read}"),
+        }
+        assert!((number(&read["value"]) - length).abs() < 1e-6, "{kind} {way}: {read}");
+    }
+
+    set_rotated(&mut h.app, "30 +");
+    let before = dimension_ids(&h);
+    for (x, y) in [holes[0], holes[1], (200.0, 200.0)] {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(dimension_ids(&h), before, "an angle that can't be read places nothing");
 }
 
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where

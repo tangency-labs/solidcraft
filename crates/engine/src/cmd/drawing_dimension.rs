@@ -40,7 +40,7 @@ use solidcraft_sketch::{PaperFonts, TextStyle};
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{
-    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out, paper_group,
+    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, Turn, dragged_with, half_of, laid_out, paper_group,
     set_dimension_text,
 };
 use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
@@ -1407,9 +1407,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 /// None where its circle can't be read, which leaves its offset alone.
 fn reshown_place(s: &Session, d: &Drawing, id: u64) -> Option<(f64, TextPlace)> {
     let dimension = d.dimension(id)?;
+    // Its text is kept on the view's own axes, before the view's turn on its sheet.
     if let TextPlace::At([x, y]) = dimension.text
         && let Ok(centre) = d.view_centre(dimension.view)
-        && let Ok(kept) = Ready::of(s, d, id, EDIT).and_then(|ready| ready.at(Drag::Text(centre + Vec2::new(x, y)), None))
+        && let Ok(view) = d.resolve_view(dimension.view)
+        && let Ok(kept) = Ready::of(s, d, id, EDIT).and_then(|ready| ready.at(Drag::Text(centre + Turn::of(view.rotation).on(Vec2::new(x, y))), None))
     {
         return Some(kept);
     }
