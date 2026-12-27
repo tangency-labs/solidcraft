@@ -140,21 +140,20 @@ fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("Could not open design link: {message}"))
 }
 
-/// Choose the display name and loader extension from the URL path, never its query.
+/// Choose the display name and loader extension from the URL path, never its query. The extension
+/// is the one Open goes by, so `part.step.gz` keeps both its endings.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
     let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-    let (stem, extension) = match decoded.rsplit_once('.') {
-        Some((stem, ext))
-            if !stem.is_empty()
-                && (solidcraft_engine::io::is_design_ext(ext)
-                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
-        {
-            (stem, ext.to_ascii_lowercase())
-        }
-        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
-    };
+    let known = solidcraft_engine::io::cad_extension(&decoded)
+        .filter(|ext| solidcraft_engine::io::is_design_ext(ext) || solidcraft_engine::io::formats::open_extensions(true).contains(&ext.as_str()));
+    // A name that goes on after its extension (`part.prt.3`) is not split.
+    let split = known.and_then(|ext| {
+        let (stem, ending) = decoded.split_at_checked(decoded.len().checked_sub(ext.len() + 1)?)?;
+        (!stem.is_empty() && ending.strip_prefix('.')?.eq_ignore_ascii_case(&ext)).then_some((stem, ext))
+    });
+    let (stem, extension) = split.unwrap_or_else(|| (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()));
     (stem.chars().take(255).collect(), extension)
 }
 
@@ -683,6 +682,9 @@ mod web {
         form_restoring: Option<FormRestoring>,
         /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
         loading_tone: Option<bool>,
+        /// The browser is still making the pipelines the app asked for as it started: no frame is
+        /// drawn yet ([`pipelines_made`]).
+        pipelines_pending: Rc<std::cell::Cell<bool>>,
     }
 
     impl Shell {
@@ -1703,6 +1705,9 @@ mod web {
 
     impl eframe::App for Shell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if self.pipelines_pending.get() {
+                return;
+            }
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
@@ -1724,6 +1729,12 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            // Draw nothing until the pipelines are made (`pipelines_made`): egui treats the page as
+            // a hidden tab, which paints nothing and keeps the input for the first frame.
+            if self.pipelines_pending.get() {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+                return;
+            }
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // Match named and unnamed pen mirrors before duplicate-press recovery runs.
@@ -1842,6 +1853,18 @@ mod web {
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
+    /// Ready when the browser has made the pipelines asked for so far; it never blocks the page.
+    ///
+    /// Safari compiles them in order in its GPU process, and a call that waits for that process,
+    /// as setting up the canvas for the first frame does, gives up after 15 s with nothing.
+    /// Popping an error scope takes its turn in the same order. On WebGL it is ready at once.
+    fn pipelines_made(device: &eframe::wgpu::Device) -> impl std::future::Future<Output = ()> + use<> {
+        let made = device.push_error_scope(eframe::wgpu::ErrorFilter::Validation).pop();
+        async move {
+            made.await;
+        }
+    }
+
     /// Fetch font bytes asynchronously through the browser.
     async fn fetch_font_bytes(url: &str) -> Result<Vec<u8>, String> {
         let window = web_sys::window().ok_or("no window")?;
@@ -1891,6 +1914,11 @@ mod web {
                 });
             }
             let mouse_canvas = canvas.clone();
+            // The app's pipelines are asked for as it is created, below; the first frame waits for them.
+            let pipelines_pending = Rc::new(std::cell::Cell::new(false));
+            let pending = pipelines_pending.clone();
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let making = made.clone();
             let runner = eframe::WebRunner::new();
             let result = runner
                 .start(
@@ -2015,6 +2043,8 @@ mod web {
                         }
                         if let Some(rs) = &cc.wgpu_render_state {
                             install_viewport(&mut app, rs);
+                            pending.set(true);
+                            *making.borrow_mut() = Some((pipelines_made(&rs.device), cc.egui_ctx.clone()));
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -2086,6 +2116,7 @@ mod web {
                             restoring: None,
                             form_restoring: None,
                             loading_tone: None,
+                            pipelines_pending: pending,
                         }))
                     }),
                 )
@@ -2095,6 +2126,14 @@ mod web {
                 && let Some(window) = web_sys::window()
             {
                 keep_when_hidden(&window, &runner);
+            }
+            let making = made.borrow_mut().take();
+            if result.is_ok()
+                && let Some((made, ctx)) = making
+            {
+                made.await;
+                pipelines_pending.set(false);
+                ctx.request_repaint();
             }
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
                 match result {
@@ -2150,6 +2189,12 @@ mod tests {
             ("https://x/part.igs#frag", "part", "igs"),
             ("https://x/part", "part", "sc"),
             ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+            ("https://x/part.stpZ", "part", "stpz"),
+            ("https://x/part.step.gz", "part", "step.gz"),
+            ("https://x/y/Part.v2.STP.GZ?raw=1", "Part.v2", "stp.gz"),
+            ("https://x/archiv.gz", "archiv.gz", "sc"),
+            ("https://x/.step.gz", ".step.gz", "sc"),
+            ("https://x/part.prt.3", "part.prt.3", "sc"),
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }
