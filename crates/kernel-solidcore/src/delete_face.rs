@@ -103,7 +103,7 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
     })?;
     let Some((record, history)) = result else { return Ok(None) };
     let history = crate::record::from_ops_edit(&record, history, neighbours);
-    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?))
+    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?.unchecked_as_in(&[body])))
 }
 
 /// A ball between three round strips is tangent along each whole boundary when
@@ -766,7 +766,7 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
     };
     let (record, _) = healed.to_record().map_err(|e| fail(e.to_string()))?;
     let history = crate::record::from_ops_edit(&record, history, neighbours);
-    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?))
+    Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?.unchecked_as_in(&[body])))
 }
 
 /// Delete faces (indices in the body's face order, as in its mesh's `tri_face`) and heal the
@@ -849,14 +849,20 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
         return Err(refused);
     }
     // Each rule gives the larger selections to try, in order; the first that heals wins.
+    let continued = || vec![other_pieces(body, &rec, &del)];
     let enclosed = || vec![enclosed_faces(&rec, &del)];
     let emptied = || emptied_rounds(body, &rec, &del);
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
     let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
-        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 5] = [
+        (Growth::Continued, &continued),
+        (Growth::Enclosed, &enclosed),
+        (Growth::Stranded, &stranded),
+        (Growth::Emptied, &emptied),
+        (Growth::Lump, &lump),
+    ];
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
@@ -965,6 +971,37 @@ fn emptied_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usi
         rounds.push(set.difference(del).copied().collect());
     }
     rounds
+}
+
+/// The faces [`Growth::Continued`] adds, for a pick of curved faces only: those that run on from
+/// a picked one, or from one added, on the same surface ([`crate::surface_kind::same_face_record_surface`])
+/// with the same side out. A line the user split a face along ([`Body::split_keep`]) is not crossed.
+fn other_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
+    if !one_round(rec, del) && !round_chain(rec, del) {
+        return Vec::new();
+    }
+    let tol = (body.size() * 1e-7).max(1e-9) * 100.0;
+    let keep = body.split_keep();
+    let one_surface = |f: usize, g: usize| {
+        let sense = |f| crate::offset::record_face_sense(rec, f);
+        matches!((rec.faces.get(f), rec.faces.get(g)), (Some(a), Some(b)) if crate::surface_kind::same_face_record_surface(a, b, tol))
+            && sense(f) == sense(g)
+    };
+    let mut all = del.clone();
+    let mut next: Vec<usize> = del.iter().copied().collect();
+    while let Some(f) = next.pop() {
+        for e in crate::offset::face_edges(rec, f) {
+            let beside = rec.edges.get(e as usize).map(faces_of).unwrap_or_default();
+            for g in beside {
+                let split = || !keep.is_empty() && crate::heal::on_split_line(&crate::heal::edge_points(rec, e), keep);
+                if !all.contains(&g) && one_surface(f, g) && !split() {
+                    all.insert(g);
+                    next.push(g);
+                }
+            }
+        }
+    }
+    all.difference(del).copied().collect()
 }
 
 /// Faces left with no edge on the rest of the body once `del` goes: every edge of theirs is
@@ -1648,20 +1685,22 @@ fn heal_by_wedge(
 }
 
 /// The result of a boolean of `body` with a tool whose faces lie on faces of `body`, its history
-/// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s face `neighbour(g)`,
-/// or new where that is `None`. `None` where the result has no history.
-pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
+/// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s faces `neighbours(g)`
+/// (more than one where the tool's one face runs on several of them), or new where that is empty. `None` where the result has no history.
+pub(crate) fn on_neighbours<I: IntoIterator<Item = usize>>(body: &Body, result: Body, neighbours: impl Fn(usize) -> I) -> Result<Option<Body>> {
     let Some(history) = result.history().cloned() else { return Ok(None) };
-    let map = |o: FaceOrigin| match o {
-        FaceOrigin::Face { operand: 1, face } => neighbour(face).map(|face| FaceOrigin::Face { operand: 0, face }),
-        o if operand_of(&o).is_some_and(|op| op != 0) => None,
-        o => Some(o),
+    let map = |o: FaceOrigin| -> Vec<FaceOrigin> {
+        match o {
+            FaceOrigin::Face { operand: 1, face } => neighbours(face).into_iter().map(|face| FaceOrigin::Face { operand: 0, face }).collect(),
+            o if operand_of(&o).is_some_and(|op| op != 0) => Vec::new(),
+            o => vec![o],
+        }
     };
     let faces = history
         .faces
         .into_iter()
         .map(|f| {
-            let mut origins: Vec<FaceOrigin> = f.origins.into_iter().filter_map(map).collect();
+            let mut origins: Vec<FaceOrigin> = f.origins.into_iter().flat_map(map).collect();
             origins.sort_unstable();
             origins.dedup();
             let change = match (origins.len(), f.change) {
@@ -1683,8 +1722,7 @@ pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize)
                     EdgeOrigin::Edge { operand: 0, .. } => Some(o),
                     EdgeOrigin::Edge { .. } => None,
                     EdgeOrigin::Meet { a, b } => {
-                        let (a, b) =
-                            (Side::new(a.origins().iter().copied().filter_map(map))?, Side::new(b.origins().iter().copied().filter_map(map))?);
+                        let (a, b) = (Side::new(a.origins().iter().copied().flat_map(map))?, Side::new(b.origins().iter().copied().flat_map(map))?);
                         (a != b).then(|| EdgeOrigin::meet(a, b))
                     }
                 })
@@ -2336,8 +2374,15 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
-        if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop)? {
-            return Ok(Some(healed));
+        match heal_from_extensions(body, &removed, &supports, Closing::OneLoop) {
+            Ok(Some(healed)) => return Ok(Some(healed)),
+            // A whole inside corner picked, its rounds and their ball (#41735): only flat faces
+            // are left round the gap, and the planes close it at their one sharp corner.
+            Err(KernelError::Failed(why)) if removed == *del && !stopped() && neighbours.iter().all(plane) => {
+                log::debug!("delete_faces: extending the walls of a rounded corner failed: {why}");
+            }
+            Err(e) => return Err(e),
+            Ok(None) => {}
         }
     }
     if neighbours.len() == 2 && neighbours.iter().any(|f| matches!(surf_of(rec, *f), Some(Surf::Sphere { .. }))) && neighbours.iter().any(plane) {
@@ -3444,7 +3489,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
         removed.edge_sources.into_iter().map(|e| crate::record::pieces_of(0, e.filter(|i| borders.get(*i).is_some_and(|fs| !at_gap(fs))))).collect();
     let healed = Body::from_smlib_record(removed.record)?;
     let history = crate::record::of_faces(healed.record(), 1, faces, &edges);
-    Ok(Some(healed.with_history(history, &[body])?))
+    Ok(Some(healed.with_history(history, &[body])?.unchecked_as_in(&[body])))
 }
 
 #[cfg(test)]
@@ -3673,6 +3718,83 @@ mod tests {
         // The corner gains an octant of three intersecting cylinders less the ball octant.
         let gained = radius.det_powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
         assert!((healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap() - gained).abs() < 1e-4);
+    }
+
+    /// Rounds the edges at `corner` of `part` by `radius` and deletes what the fillet made there, the
+    /// three rounds and the face between them: the part as it was.
+    fn a_rounded_corner_comes_off(part: &crate::Body, corner: &[Vec3; 3], radius: f64, what: &str) {
+        use crate::history::FaceOrigin;
+        let rounded = fillet(part, corner, radius).unwrap();
+        let history = rounded.history().unwrap();
+        let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. }));
+        let made: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+        assert_eq!(made.len(), 4, "{what}: three rounds and the face between them");
+        let sharp = delete_faces(&rounded, &made).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(sharp.face_count(), part.face_count(), "{what}");
+        let (got, want) = (sharp.volume_at(1e-8).unwrap(), part.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+    }
+
+    /// The three rounds of one inside corner with the ball between them (#41735): only flat faces
+    /// are left round the gap. In a tray open on two sides, a pocket closed all round, and a pocket
+    /// whose walls meet at 45 degrees. The volumes before the rounds are worked out by hand.
+    #[test]
+    fn the_rounds_of_one_inside_corner_come_off_with_their_ball() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 40.0)).unwrap();
+        let cut = |x: f64, slant: f64| {
+            let ring = [Vec2::new(4.0, 4.0), Vec2::new(x, 4.0), Vec2::new(x + slant, x), Vec2::new(4.0 + slant, x)];
+            let region = Region2 { outer: Loop2::polygon(&ring), holes: Vec::new() };
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
+            let tool = crate::extrude(&plane, &[region], 0.0, 40.0).unwrap().remove(0);
+            boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap()
+        };
+        let floor = Vec3::new(4.0, 4.0, 4.0);
+        let square = [floor + Vec3::Z * 16.0, floor + Vec3::X * 20.0, floor + Vec3::Y * 20.0];
+        // up the 45 degree wall, 28 mm along each way
+        let slanted = [floor + Vec3::Z * 16.0, floor + Vec3::X * 14.0, floor + Vec3::new(14.0, 14.0, 0.0)];
+        let cases = [
+            ("a tray", cut(64.0, 0.0), square, 144_000.0 - 56.0 * 56.0 * 36.0),
+            ("a pocket", cut(54.0, 0.0), square, 144_000.0 - 50.0 * 50.0 * 36.0),
+            ("a slanted pocket", cut(32.0, 28.0), slanted, 144_000.0 - 28.0 * 28.0 * 36.0),
+        ];
+        for (what, part, corner, by_hand) in cases {
+            assert!((part.volume_at(1e-8).unwrap() - by_hand).abs() < 1e-6 * by_hand, "{what}");
+            for radius in [1.0, 3.0] {
+                a_rounded_corner_comes_off(&part, &corner, radius, &format!("{what}, {radius} mm"));
+            }
+        }
+    }
+
+    /// The same between two walls that cross on a plate with an arched top (#41744): the upright
+    /// sharp edge ends where it crosses the arch, and the arch's own edge at the plate's side runs on
+    /// round its circle to the sharp corner there.
+    #[test]
+    fn the_rounds_of_a_corner_on_an_arched_top_come_off() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        // the arch through (0, 4), (45, 4 + rise) and (90, 4)
+        let rise = 5.128_247_301_f64;
+        let radius = (45.0 * 45.0 + rise * rise) / (2.0 * rise);
+        let centre = Vec2::new(45.0, 4.0 + rise - radius);
+        let start = (4.0 - centre.y).det_atan2(45.0);
+        let outline = vec![
+            Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::ZERO },
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(90.0, 0.0) },
+            Seg2::Line { a: Vec2::new(90.0, 0.0), b: Vec2::new(90.0, 4.0) },
+            Seg2::Arc { center: centre, radius, start, sweep: std::f64::consts::PI - 2.0 * start },
+        ];
+        let plane = Plane { origin: Vec3::new(0.0, 90.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2 { segs: outline }, holes: Vec::new() };
+        let mut part = crate::extrude(&plane, &[region], 0.0, 90.0).unwrap().remove(0);
+        for (from, to) in [([0.0, 43.0], [90.0, 47.0]), ([43.0, 0.0], [47.0, 90.0])] {
+            let wall = box_solid(Vec3::new(from[0], from[1], 1.0), Vec3::new(to[0], to[1], 30.0)).unwrap();
+            part = boolean(&part, &wall, BoolOp::Union).unwrap().unwrap();
+        }
+        let top = |x: f64| centre.y + (radius * radius - (x - 45.0) * (x - 45.0)).sqrt();
+        let corner = [Vec3::new(43.0, 43.0, 20.0), Vec3::new(20.0, 43.0, top(20.0)), Vec3::new(43.0, 20.0, top(43.0))];
+        for size in [1.0, 3.0, 8.0] {
+            a_rounded_corner_comes_off(&part, &corner, size, &format!("{size} mm"));
+        }
     }
 
     #[test]
