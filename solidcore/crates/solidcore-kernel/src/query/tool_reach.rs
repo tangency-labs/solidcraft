@@ -4,12 +4,16 @@
 //!
 //! - **Which sides** ([`sides_meeting`]): side `s` of the box is continued when its iso-curve
 //!   meets the target's inside: it meets a target face off that face's boundary, or (a solid)
-//!   it lies inside the solid. A side that meets a sheet only on its rim is left where the tool
-//!   meets that rim again elsewhere: the cut runs from the rim to the rim, and parts what it cuts.
-//!   Met there alone, the rim is one the cut hangs on: from a sheet's border to a hole, or from one
-//!   hole to another, it parts nothing. Such a side is continued too, but only where no side meets the
-//!   inside, since the tool continued past that one may meet the rim again. A rim here is the
-//!   whole border of the sheet, or of one hole.
+//!   it lies inside the solid. A side that meets a sheet only on its rim (its border, or a hole's) is
+//!   told apart from those, with where it does ([`RimSide`]).
+//! - **On the rim** ([`sides_to_continue`]): such a side is left where the cut that ends there parts
+//!   the sheet, and continued where it doesn't: where no cut runs up to the rim there (the tool
+//!   comes over a hole or a gap), or where the piece of the cut that does has one region of the sheet on
+//!   both its sides (it runs from the border to a hole, or from hole to hole). The regions are read
+//!   from the sheet with the tool's cut, as far as the tool reaches, imprinted on a copy of it: faces
+//!   joined across every edge the cut did not make. Of a cut that hangs between two rims, the side
+//!   on the smaller goes first and the other is asked again: past a hole there is more of the sheet
+//!   to cut, past its border there need be none.
 //! - **The rim, after a split:** a point where the side meets the rim on an edge that lies on
 //!   the tool's own surface counts as inside. After a split by the continued tool the cut's
 //!   edges lie on the tool, and the side meets the target where the cut's edge inside the box
@@ -26,10 +30,10 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::curve::Curve;
-use crate::error::{ignored, Result};
+use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -41,9 +45,10 @@ use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::query::api_queries::edge_bounding_box;
 use crate::query::brep::BrepClassifier;
 use crate::query::face::calculate_bounding_box;
-use crate::query::face::p1::point_inside_face;
+use crate::query::face::p1::{point_inside_face, point_on_face};
 use crate::surface::reach::side_curve;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
@@ -56,9 +61,9 @@ use crate::EntityRef;
 /// (`edge_on`).
 const EDGE_RUNS: usize = 64;
 
-/// Two places on a rim farther apart than this many tolerances are two ([`hangs`]): the
-/// same meeting is found once along the side and once along the edge, up to the tolerance over the
-/// sine of the angle between them apart.
+/// An edge of the cut ends where a side meets the rim when its vertex is within this many
+/// tolerances of there ([`sides_to_continue`]): the vertex is found along the cut and the meeting
+/// along the side, up to the tolerance over the sine of the angle between them apart.
 const APART: f64 = 100.0;
 
 /// What a surface is continued into ([`sides_meeting`]): faces of a B-rep, and with `solid`
@@ -70,6 +75,37 @@ pub struct Target<'a> {
     pub faces: &'a [FaceId],
     /// Whether the B-rep is a solid whose inside counts.
     pub solid: bool,
+}
+
+/// How the sides of a tool's box meet a target ([`sides_meeting`]).
+#[derive(Debug, Default)]
+pub struct Sides {
+    /// Those that meet its inside, in [`BoxSide::ALL`]'s order.
+    pub inside: Vec<BoxSide>,
+    /// Those that meet a sheet only on its rim, in the same order.
+    pub on_rim: Vec<RimSide>,
+}
+
+/// A side of a tool's box that meets a sheet only on its rim.
+#[derive(Debug)]
+pub struct RimSide {
+    /// The side.
+    pub side: BoxSide,
+    /// Where it meets the rim (both ends of a stretch it runs along it).
+    pub at: Vec<Vec3>,
+    /// The size of the rim it meets, the sheet's whole border or one whole hole's: the diagonal of
+    /// its box, the least where it meets several.
+    pub rim: f64,
+}
+
+/// What a tool has to part, beyond cutting something ([`sides_to_continue`]): the vertices at `far`
+/// from the faces' pieces the points `near` are on.
+#[derive(Clone, Copy, Debug)]
+pub struct Apart<'a> {
+    /// Points on the faces, or on their edges.
+    pub near: &'a [Vec3],
+    /// Vertices of the faces.
+    pub far: &'a [Vec3],
 }
 
 /// The box of faces `faces` of `brep`, the region a continuation has to leave; `None` for no
@@ -91,8 +127,8 @@ pub fn faces_box(k: &Kernel, brep: &mut Brep, faces: &[FaceId]) -> Result<Option
 /// [`BoxSide::ALL`]'s order: a side that meets a face of `target.faces` off its boundary, at an
 /// edge or a vertex inside the sheet they make, or at one point on the boundary where an edge
 /// through it lies on `s` (within `tol`); with `target.solid`, also one that runs inside the
-/// solid between where it meets faces. Where there is none, the sides whose cut hangs on the
-/// sheet's rim (module docs). A side at an unbounded parameter, or of no length, is not asked.
+/// solid between where it meets faces. Apart from them, those that meet a sheet only on its rim. A
+/// side at an unbounded parameter, or of no length, is not asked.
 ///
 /// # Errors
 ///
@@ -103,11 +139,10 @@ pub fn sides_meeting(
     s: &Surface,
     target: &mut Target<'_>,
     tol: f64,
-) -> Result<Vec<BoxSide>> {
+) -> Result<Sides> {
     let dom = s.natural_uv_domain_with_nurb(k)?;
     let mut sheet: Option<(Brep, FaceId)> = None;
-    let mut out = Vec::new();
-    let mut hanging = Vec::new();
+    let mut out = Sides::default();
     for side in BoxSide::ALL {
         if !side.at(&dom).is_finite() {
             continue;
@@ -125,18 +160,18 @@ pub fn sides_meeting(
             if !s.is_closed(k, &dom, along, None, false)?.0
                 && point_meets(k, s, &dom, side, target, tol)?
             {
-                out.push(side);
+                out.inside.push(side);
             }
             continue;
         }
         let curve = side_curve(k, s, &dom, side)?;
         match side_meets(k, s, &curve, target, &mut sheet, tol)? {
-            Met::Inside => out.push(side),
-            Met::Hanging => hanging.push(side),
+            Met::Inside => out.inside.push(side),
+            Met::Rim { at, rim } => out.on_rim.push(RimSide { side, at, rim }),
             Met::Not => {}
         }
     }
-    Ok(if out.is_empty() { hanging } else { out })
+    Ok(out)
 }
 
 /// Whether side `side` of `s`'s box `dom`, closed to a point, has that point inside `target`:
@@ -191,8 +226,13 @@ enum Meets<'a> {
 enum Met {
     /// Its inside.
     Inside,
-    /// Only its rim, which the tool meets nowhere else.
-    Hanging,
+    /// Only a sheet's rim: [`RimSide::at`] and [`RimSide::rim`].
+    Rim {
+        /// Where.
+        at: Vec<Vec3>,
+        /// The rim's size.
+        rim: f64,
+    },
     /// Neither.
     Not,
 }
@@ -254,15 +294,15 @@ fn side_meets(
         }
     }
     if !target.solid {
-        let points = at
+        if at.is_empty() {
+            return Ok(Met::Not);
+        }
+        let at = at
             .iter()
             .map(|&t| curve.evaluate_point(k, t))
             .collect::<Result<Vec<_>>>()?;
-        return Ok(if hangs(k, target, rim, &points, s, sheet, tol)? {
-            Met::Hanging
-        } else {
-            Met::Not
-        });
+        let rim = rim_size(k, target, rim)?;
+        return Ok(Met::Rim { at, rim });
     }
     // Between where it meets the faces (and its ends) the curve is wholly inside the solid or
     // wholly outside it: one point of each run says which.
@@ -294,66 +334,183 @@ fn side_meets(
     Ok(Met::Not)
 }
 
-/// Whether the cut of a side of `s` that meets the sheet `target` only on its rim, on the edges `rim`
-/// at `points`, hangs there: some rim it meets (the border or one hole's, whole) is met by `s` over
-/// its box nowhere but at those points (farther than [`APART`] tolerances from each). An edge that
-/// can't be asked is taken as not met.
-fn hangs(
-    k: &mut Kernel,
-    target: &Target<'_>,
-    rim: Vec<EdgeId>,
-    points: &[Vec3],
-    s: &Surface,
-    sheet: &mut Option<(Brep, FaceId)>,
-    tol: f64,
-) -> Result<bool> {
-    let b: &Brep = target.brep;
+/// The size of the rim of the sheet `target` the edges `on` are on ([`RimSide::rim`]): each edge's
+/// whole rim, walked through the rim's vertices.
+fn rim_size(k: &Kernel, target: &Target<'_>, on: Vec<EdgeId>) -> Result<f64> {
     let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
-    for first in rim {
-        // the whole of the rim `first` is on
-        let (mut whole, mut next) = (Vec::new(), vec![first]);
+    let mut least = f64::INFINITY;
+    for first in on {
+        let mut next = vec![first];
+        let mut whole: Option<Extent3d> = None;
         while let Some(e) = next.pop() {
-            if !on_rim(b, e, target.faces)? || !seen.insert(e) {
+            if !on_rim(target.brep, e, target.faces)? || !seen.insert(e) {
                 continue;
             }
-            whole.push(e);
-            for v in crate::topology::edge::vertices(b, e, None)?
+            let bx = edge_bounding_box(k, target.brep, e, false)?;
+            whole = Some(whole.map_or(bx, |w| w.union(&bx)));
+            for v in crate::topology::edge::vertices(target.brep, e, None)?
                 .into_iter()
                 .flatten()
             {
-                next.extend(crate::topology::vertex::edges(b, v, None)?);
+                next.extend(crate::topology::vertex::edges(target.brep, v, None)?);
             }
         }
-        if whole.is_empty() {
-            continue;
+        if let Some(w) = whole {
+            least = least.min(w.size().length());
         }
-        if sheet.is_none() {
-            *sheet = Some(sheet_on(k, s.copy(k)?, tol)?);
+    }
+    Ok(least)
+}
+
+/// Of the sides `on_rim` of a tool, those its cut has to be continued past next (module docs), none
+/// where it parts the sheet as it is. `cut` is the sheet with the tool's cut imprinted on it as far
+/// as the tool reaches: its faces, and the edges the cut made. In turn, the first of these there are:
+/// - the sides that no edge of the cut runs up to, at some point where they meet the rim;
+/// - those where one does with one region on both its sides, on the smaller rims, or on the one rim
+///   they are all on;
+/// - with `apart`, every side, where the cut has not yet parted what it names.
+///
+/// # Errors
+///
+/// Those of the topology's queries and of classifying the points of `apart`.
+pub fn sides_to_continue(
+    k: &Kernel,
+    cut: &mut Target<'_>,
+    made: &[EdgeId],
+    on_rim: &[RimSide],
+    apart: Option<Apart<'_>>,
+    tol: f64,
+) -> Result<Vec<BoxSide>> {
+    let made: BTreeSet<EdgeId> = made
+        .iter()
+        .copied()
+        .filter(|&e| cut.brep.edge(e).is_ok())
+        .collect();
+    let region = regions(cut.brep, cut.faces, &made)?;
+    let (mut bare, mut hanging) = (Vec::new(), Vec::new());
+    for r in on_rim {
+        let (mut none, mut hangs) = (false, false);
+        for &p in &r.at {
+            let ends = edges_ending_at(cut.brep, &made, p, tol)?;
+            none |= ends.is_empty();
+            for e in ends {
+                let beside: BTreeSet<FaceId> = crate::topology::edge::faces(cut.brep, e, None)?
+                    .iter()
+                    .filter_map(|f| region.get(f).copied())
+                    .collect();
+                hangs |= beside.len() < 2;
+            }
         }
-        let Some((sb, sf)) = sheet.as_mut() else {
-            return Ok(false);
-        };
-        let mut again = false;
-        for e in whole {
-            let made = crate::topology::edge::create_trimmed_nurbs_curve(k, b, e);
-            let Some(curve) = ignored(made)?.flatten() else {
+        if none {
+            bare.push(r.side);
+        } else if hangs {
+            hanging.push(r);
+        }
+    }
+    if !bare.is_empty() {
+        return Ok(bare);
+    }
+    if !hanging.is_empty() {
+        let largest = hanging.iter().fold(0.0_f64, |m, r| m.max(r.rim));
+        let smaller: Vec<BoxSide> = hanging
+            .iter()
+            .filter(|r| r.rim < largest)
+            .map(|r| r.side)
+            .collect();
+        return Ok(if smaller.is_empty() {
+            hanging.iter().map(|r| r.side).collect()
+        } else {
+            smaller
+        });
+    }
+    match apart {
+        Some(a) if !parted(k, cut, &region, a, tol)? => Ok(on_rim.iter().map(|r| r.side).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The region each of `faces` of `b` is in, named by one of its faces: faces are in one region where
+/// they share an edge that is not in `made`.
+fn regions(
+    b: &Brep,
+    faces: &[FaceId],
+    made: &BTreeSet<EdgeId>,
+) -> Result<BTreeMap<FaceId, FaceId>> {
+    let mut at_edge: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+    let mut edges_of: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
+    for &f in faces {
+        let edges = crate::topology::face::p4::edges(b, f, None, false, None)?;
+        for &e in edges.iter().filter(|e| !made.contains(e)) {
+            at_edge.entry(e).or_default().push(f);
+        }
+        edges_of.insert(f, edges);
+    }
+    let mut region = BTreeMap::new();
+    for &first in faces {
+        let mut next = vec![first];
+        while let Some(f) = next.pop() {
+            if region.contains_key(&f) {
                 continue;
-            };
-            let apart = APART * tol.max(crate::topology::edge::tolerance(b, e)?);
-            let met = ignored(curve_face_contacts(k, &curve, sb, *sf, tol))?;
-            for t in met.unwrap_or_default().iter().flat_map(|c| c.t) {
-                let p = curve.evaluate_point(k, t)?;
-                again |= points.iter().all(|q| q.distance(p) > apart);
             }
-            if again {
+            region.insert(f, first);
+            for e in edges_of.get(&f).into_iter().flatten() {
+                next.extend(at_edge.get(e).into_iter().flatten().copied());
+            }
+        }
+    }
+    Ok(region)
+}
+
+/// The edges of `made` with an end at `p` ([`APART`]).
+fn edges_ending_at(b: &Brep, made: &BTreeSet<EdgeId>, p: Vec3, tol: f64) -> Result<Vec<EdgeId>> {
+    let mut out = Vec::new();
+    for &e in made {
+        for v in crate::topology::edge::vertices(b, e, None)?
+            .into_iter()
+            .flatten()
+        {
+            let near = APART * tol.max(crate::topology::vertex::tolerance(b, v)?);
+            if crate::topology::vertex::point(b, v)?.distance(p) <= near {
+                out.push(e);
                 break;
             }
         }
-        if !again {
-            return Ok(true);
+    }
+    Ok(out)
+}
+
+/// Whether the regions `region` of `cut` part what `a` names: no vertex at a point of `a.far` is on
+/// a region a point of `a.near` is on. A far vertex no longer there is parted; a near point on no
+/// face leaves it untold, so not parted.
+fn parted(
+    k: &Kernel,
+    cut: &mut Target<'_>,
+    region: &BTreeMap<FaceId, FaceId>,
+    a: Apart<'_>,
+    tol: f64,
+) -> Result<bool> {
+    let mut held: BTreeSet<FaceId> = BTreeSet::new();
+    for &p in a.near {
+        let mut found = false;
+        for (&f, &r) in region {
+            if point_on_face(k, cut.brep, f, p, tol)?.is_some() {
+                held.insert(r);
+                found = true;
+            }
+        }
+        if !found {
+            return Ok(false);
         }
     }
-    Ok(false)
+    for (&f, _) in region.iter().filter(|(_, r)| held.contains(r)) {
+        for v in crate::topology::face::p4::vertices(cut.brep, f, None, false, None)? {
+            let at = crate::topology::vertex::point(cut.brep, v)?;
+            if a.far.iter().any(|q| q.distance(at) <= tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// How many uses of edge `e` of `b` are on faces of `faces`: a face uses each edge of its boundary
@@ -533,12 +690,12 @@ mod tests {
             1e-6,
         )
         .unwrap();
-        assert_eq!(sides, vec![BoxSide::UMax]);
+        assert_eq!(sides.inside, vec![BoxSide::UMax]);
     }
 
-    /// The sides of the upright wall y = 50, z −10…10, x `x0…x1` that count against the floor
-    /// z = 0, x and y 0…100.
-    fn sides_across_the_floor(x0: f64, x1: f64) -> Vec<BoxSide> {
+    /// The sides of the upright wall y = 50, z −10…10, x `x0…x1` that meet the inside of the floor
+    /// z = 0, x and y 0…100, and those that meet its rim.
+    fn sides_across_the_floor(x0: f64, x1: f64) -> [Vec<BoxSide>; 2] {
         let mut k = Kernel::default();
         let floor = bilinear([
             [0.0, 0.0, 0.0],
@@ -558,18 +715,30 @@ mod tests {
             faces: &[f],
             solid: false,
         };
-        sides_meeting(&mut k, &wall, &mut target, 1e-6).unwrap()
+        let sides = sides_meeting(&mut k, &wall, &mut target, 1e-6).unwrap();
+        // the one rim there is: the border, 100 by 100
+        assert!(sides
+            .on_rim
+            .iter()
+            .all(|r| (r.rim - 100.0 * 2.0_f64.sqrt()).abs() < 1e-3 && !r.at.is_empty()));
+        [sides.inside, sides.on_rim.iter().map(|r| r.side).collect()]
     }
 
-    /// A wall as wide as the floor ends on its rim at both sides, and parts it: neither side
-    /// counts, as for a wall that runs past the rim. One that ends inside at x = 50 counts there
-    /// only, whether its other side is on the rim or past it.
+    /// A wall as wide as the floor ends on its rim at both sides, one that runs past it meets nothing
+    /// with its sides, and one that ends inside at x = 50 meets the inside there only.
     #[test]
-    fn a_side_that_ends_on_the_rim_of_what_the_tool_parts_is_left() {
-        assert_eq!(sides_across_the_floor(0.0, 100.0), vec![]);
-        assert_eq!(sides_across_the_floor(-1.0, 101.0), vec![]);
-        assert_eq!(sides_across_the_floor(0.0, 50.0), vec![BoxSide::UMax]);
-        assert_eq!(sides_across_the_floor(-1.0, 50.0), vec![BoxSide::UMax]);
-        assert_eq!(sides_across_the_floor(50.0, 100.0), vec![BoxSide::UMin]);
+    fn a_side_that_ends_on_the_rim_is_told_from_one_that_ends_inside() {
+        use BoxSide::{UMax, UMin};
+        assert_eq!(
+            sides_across_the_floor(0.0, 100.0),
+            [vec![], vec![UMin, UMax]]
+        );
+        assert_eq!(sides_across_the_floor(-1.0, 101.0), [vec![], vec![]]);
+        assert_eq!(sides_across_the_floor(0.0, 50.0), [vec![UMax], vec![UMin]]);
+        assert_eq!(sides_across_the_floor(-1.0, 50.0), [vec![UMax], vec![]]);
+        assert_eq!(
+            sides_across_the_floor(50.0, 100.0),
+            [vec![UMin], vec![UMax]]
+        );
     }
 }

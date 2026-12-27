@@ -35,6 +35,9 @@ use crate::build::free_form_degree;
 use crate::history::{EdgeOrigin, FaceOrigin, History};
 use crate::{KernelError, PathSeg, Result, guard, record};
 
+/// What a face tool has to part of the faces it cuts ([`split_apart_if_crossed`]).
+pub(crate) use solidcore_ops::split::FarPoints;
+
 /// What splits the faces: a plane, another body's face, sketch curves swept, or curves in space
 /// swept ([`solidcraft_kernel_api::SplitTool`] over solidcore's body).
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
@@ -577,8 +580,9 @@ pub(crate) enum Against<'a> {
     /// as Surface Extend grows it), and for Split Body before its continued stage.
     AsItIs,
     /// Continued where a cut of the faces `faces` of `body` (every face where empty) would end
-    /// inside them, or with `solid` inside the solid ([`solidcore_ops::split::face_tool`]).
-    Faces { body: &'a Body, faces: &'a [usize], solid: bool },
+    /// inside them, or with `solid` inside the solid, or would part nothing, or with `apart` not
+    /// part what that names ([`solidcore_ops::split::face_tool`]).
+    Faces { body: &'a Body, faces: &'a [usize], solid: bool, apart: Option<&'a FarPoints> },
 }
 
 /// A face tool as a split takes it: the patches that cut faces, the one surface that slices a
@@ -611,14 +615,14 @@ struct Continuation {
 fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
     let own = face_patch(sheet, face)?;
     let as_it_is = |own: Patch| FaceForm { pieces: vec![own.clone()], whole: own, reach: [None; 4], why: None };
-    let Against::Faces { body, faces, solid } = against else { return Ok(as_it_is(own)) };
+    let Against::Faces { body, faces, solid, apart } = against else { return Ok(as_it_is(own)) };
     if own.domain.iter().flatten().any(|x| !x.is_finite()) {
         return Ok(as_it_is(own));
     }
     let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
     let (ops, order) = &*form;
     let tool = solidcore_ops::split::Tool { surface: own.surface.clone(), domain: own.domain };
-    let Some(reached) = asked_face_tool(&tool, ops, order, faces, solid)? else { return Ok(as_it_is(own)) };
+    let Some(reached) = asked_face_tool(&tool, ops, order, faces, solid, apart)? else { return Ok(as_it_is(own)) };
     let reached = not_past_definition(sheet, face, reached);
     let patch = |t: solidcore_ops::split::Tool| Patch { surface: t.surface, domain: t.domain, flip: own.flip };
     match reached {
@@ -646,7 +650,7 @@ pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body, solid: bool) -> 
     let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
     let (ops, order) = &*form;
     let t = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
-    let Some(reached) = asked_face_tool(&t, ops, order, &[], solid)? else { return Ok(None) };
+    let Some(reached) = asked_face_tool(&t, ops, order, &[], solid, None)? else { return Ok(None) };
     match not_past_definition(sheet, *face, reached) {
         solidcore_ops::split::Reached::Refused(why) => Ok(Some(not_continued(why))),
         _ => Ok(None),
@@ -683,8 +687,9 @@ fn asked_face_tool(
     order: &solidcore_ops::Order,
     faces: &[usize],
     solid: bool,
+    apart: Option<&FarPoints>,
 ) -> Result<Option<solidcore_ops::split::Reached>> {
-    match solidcore_ops::split::face_tool(tool, ops, order, faces, solid) {
+    match solidcore_ops::split::face_tool(tool, ops, order, faces, solid, apart) {
         Ok(r) => Ok(Some(r)),
         Err(e) if crate::body::ops_stopped(&e) => Err(crate::body::ops_failure("the split tool face", e)),
         Err(_) => Ok(None),
@@ -976,7 +981,7 @@ impl ToolSide {
     /// The side field of `tool` (one field: a sketch tool with one curve), its patches reaching
     /// past `near`.
     pub(crate) fn of(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
-        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false })
+        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: None })
     }
 
     /// [`ToolSide::of`] with a face tool as it stands, never continued: for Mutual Trim's
@@ -1044,7 +1049,7 @@ impl Span {
 /// With them the edges between those faces and the others that lie along the tool
 /// ([`edges_along`]).
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
+    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false, apart: None })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
@@ -1172,7 +1177,7 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// before the cut parts its faces only where it lies on the tool ([`touch_of`]): a short join
 /// beside the cut, or ending on it, is near the tool on a large body without being cut.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?
+    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false, apart: None })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
@@ -1297,25 +1302,45 @@ pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool)
 /// without cutting any through is an error), with the body face each face of the result came
 /// from: `None` where the tool misses every listed face; every other failure is an error.
 pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
-    split_or_none(body, faces, tool, true).map(|s| s.map(|(b, map, _)| (b, map)))
+    split_or_none(body, faces, tool, Continued::Where(None)).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
 /// [`split_if_crossed`] with a face tool as it stands, never continued: for a question asked of
 /// the face as it is (Mutual Trim's probes of a sheet of several surfaces).
 pub(crate) fn split_if_crossed_as_it_is(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
-    split_or_none(body, faces, tool, false).map(|s| s.map(|(b, map, _)| (b, map)))
+    split_or_none(body, faces, tool, Continued::AsItIs).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
 /// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
 /// the tool missed it).
 pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    split_or_none(body, faces, tool, true)
+    split_or_none(body, faces, tool, Continued::Where(None))
+}
+
+/// [`split_counted_if_crossed`] with a face tool that has to part `apart`: a side on the rim is
+/// continued too where the tool as it is doesn't ([`solidcore_ops::split::face_tool`]).
+pub(crate) fn split_apart_if_crossed(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    apart: &FarPoints,
+) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    split_or_none(body, faces, tool, Continued::Where(Some(apart)))
+}
+
+/// How a split takes a face tool ([`split_or_none`]).
+#[derive(Clone, Copy)]
+enum Continued<'a> {
+    /// As it stands.
+    AsItIs,
+    /// Continued where it has to be ([`Against::Faces`], with what it has to part).
+    Where(Option<&'a FarPoints>),
 }
 
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    split_or_none(body, faces, tool, true)?.ok_or_else(misses_the_faces)
+    split_or_none(body, faces, tool, Continued::Where(None))?.ok_or_else(misses_the_faces)
 }
 
 /// The refusal of a tool that misses every listed face. A caller that goes on where the tool
@@ -1326,12 +1351,12 @@ pub(crate) fn misses_the_faces() -> KernelError {
 }
 
 /// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
-/// would end inside the listed faces when `continued` ([`face_form`]), else as it stands.
+/// would end inside the listed faces, or as it stands, as `continued` says ([`face_form`]).
 ///
 /// Spans of one sketch curve are joined into one edge ([`curve_runs`]) only where every listed
 /// face is flat; a curved face is cut span by span. Where the check refuses the joined cut, it
 /// is made span by span instead, if that one builds.
-fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, continued) };
     if !one_curve.iter().flatten().any(|one| *one) {
         return split_as_given(body, faces, tool, continued);
@@ -1353,7 +1378,7 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool
 }
 
 /// [`split_or_none`] with the tool as it is given.
-fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -1364,7 +1389,10 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
         return Err(invalid("a face is listed twice"));
     }
     let reach = reach_of(body);
-    let against = if continued { Against::Faces { body, faces, solid: false } } else { Against::AsItIs };
+    let against = match continued {
+        Continued::AsItIs => Against::AsItIs,
+        Continued::Where(apart) => Against::Faces { body, faces, solid: false, apart },
+    };
     let (groups, continued) = cutters_reaching(tool, &reach, against)?;
     let tools = smlib_tools(&groups, &reach)?;
     if tools.is_empty() {
@@ -1561,7 +1589,7 @@ pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
 /// against the solid). `None` where no side is continued (the surface as it reaches already
 /// did what it can, or a side that needed it couldn't be: [`split_body_not_continued`] says why).
 fn split_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
-    let form = face_form(sheet, face, Against::Faces { body, faces: &[], solid: true })?;
+    let form = face_form(sheet, face, Against::Faces { body, faces: &[], solid: true, apart: None })?;
     if form.reach.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -2565,7 +2593,7 @@ mod tests {
         let wall = net_sheet([Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0), Vec3::new(1.0, 5.0, 10.0), Vec3::new(9.0, 5.0, 10.0)]);
         for holes in [vec![], vec![square_loop([4.0, 4.0], [6.0, 6.0])]] {
             let floor = square_sheet([0.0, 0.0], [10.0, 10.0], holes);
-            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false }).unwrap();
+            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false, apart: None }).unwrap();
             assert!(form.reach[2].is_some(), "{:?} {:?}", form.reach, form.why);
         }
     }
@@ -2584,7 +2612,7 @@ mod tests {
         let tiled = crate::stitch(&tiles.iter().collect::<Vec<_>>(), 0.0).unwrap();
         assert_eq!(tiled.face_count(), 4);
         for floor in [square_sheet([-10.0, -10.0], [10.0, 10.0], vec![]), tiled] {
-            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false }).unwrap();
+            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false, apart: None }).unwrap();
             assert!(form.reach[1].is_some(), "{:?} {:?}", form.reach, form.why);
         }
     }

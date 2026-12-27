@@ -28,8 +28,10 @@ use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::query::plane_touch;
+use solidcore::query::tool_reach::{sides_meeting, sides_to_continue, Target};
 use solidcore::surface::from_parameters::from_parameters;
 use solidcore::surface::plane::Plane;
+use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::p2::TsectCurveType;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::p1 as brep_p1;
@@ -128,17 +130,19 @@ pub(crate) fn curve_ref(e: EdgeId, _type_code: i64) -> ObjectRef {
     solidcore::topology::loopuse::notify_ref(EntityRef::Edge(e))
 }
 
-/// What one tool did to one face: the faces it was split into besides itself, and whether
-/// the tool ran into the face and ended inside it (its curve on the face a crack, an edge with
-/// the face on both sides, which cuts nothing off).
+/// What one tool did to one face: the faces it was split into besides itself, the edges of its
+/// curves on it, and whether the tool ran into the face and ended inside it (its curve on the face
+/// a crack, an edge with the face on both sides, which cuts nothing off).
 struct Cut {
     made: Vec<FaceId>,
+    edges: Vec<EdgeId>,
     stops_inside: bool,
 }
 
 impl Cut {
     const NONE: Cut = Cut {
         made: Vec::new(),
+        edges: Vec::new(),
         stops_inside: false,
     };
 }
@@ -189,7 +193,7 @@ fn cut_face(
                 // only a cut that split nothing is asked: did its curve stop inside the face?
                 let mut stops_inside = false;
                 if made.is_empty() {
-                    for e in edges {
+                    for &e in &edges {
                         match is_embedded(k, b, e, Some(face), true) {
                             Ok(true) => {
                                 stops_inside = true;
@@ -200,7 +204,11 @@ fn cut_face(
                         }
                     }
                 }
-                Ok(Ok(Cut { made, stops_inside }))
+                Ok(Ok(Cut {
+                    made,
+                    edges,
+                    stops_inside,
+                }))
             }
             Err(e) => Ok(Err(status(e))),
         }
@@ -833,12 +841,13 @@ pub enum Reached {
 
 /// `tool` (a face's surface over its own box) as a split of record faces `faces` of `target`
 /// takes it (every face where `faces` is empty), with `solid` a solid whose inside counts:
-/// continued straight past each side of its box whose iso-curve meets the target's inside,
+/// continued straight past each side of its box whose iso-curve meets the target's inside, or
+/// ends on a sheet's rim where its cut parts nothing (`sides_past`),
 /// until that side has left the target's box ([`solidcore::query::tool_reach`] for the sides,
 /// [`solidcore::surface::reach`] for the kernel's one Ruled extension). After a side is
 /// continued, the sides beside it run along the new strip: they are asked again on the
 /// continued surface, and the run is made again from the face's own surface with every side
-/// that needs it, [`MAX_SIDE_ROUNDS`] times at most. Only a
+/// that needs it, [`MAX_SIDE_ROUNDS`] times at most. With `apart`, the tool has to part that too. Only a
 /// spline, whose box is bounded, is asked; any other kind is [`Reached::AsItIs`], and so is a
 /// spline the kernel can't make (the split refuses it as before).
 /// `target` is unchanged: the questions are asked of a copy.
@@ -851,10 +860,10 @@ pub fn face_tool(
     order: &Order,
     faces: &[usize],
     solid: bool,
+    apart: Option<&FarPoints>,
 ) -> Result<Reached> {
-    use solidcore::query::tool_reach::{faces_box, sides_meeting, Target};
-    use solidcore::surface::reach::continued_across;
-    use solidcore::surface::side::BoxSide;
+    use solidcore::query::tool_reach::faces_box;
+    use solidcore::surface::reach::{continued_across, Continued};
     // A placed revolution is made from its face's form, not from its record alone, so it is
     // taken as it reaches (a follow-up: continue it on its face's NURBS form).
     if !matches!(
@@ -897,43 +906,28 @@ pub fn face_tool(
             Ok(None) => return Ok(Ok(Reached::AsItIs)),
             Err(e) => return Ok(Err(status(e))),
         };
-        let mut sides = sides_meeting(
-            k,
-            &m.surface,
-            &mut Target {
-                brep: &mut a,
-                faces: &picked,
-                solid,
-            },
-            tol,
-        )?;
-        if sides.is_empty() {
-            return Ok(Ok(Reached::AsItIs));
-        }
-        let mut rounds = 0;
-        let c = loop {
-            let c = match continued_across(k, &m.surface, &sides, &region, tol)? {
-                Ok(c) => c,
-                Err(why) => return Ok(Ok(Reached::Refused(why))),
-            };
-            rounds += 1;
-            // the sides of the continued surface that still meet the target's inside: a side
-            // beside a strip runs along it now
-            let more = sides_meeting(
-                k,
-                &c.surface,
-                &mut Target {
-                    brep: &mut a,
-                    faces: &picked,
-                    solid,
-                },
-                tol,
-            )?;
-            let new: Vec<BoxSide> = more.into_iter().filter(|s| !sides.contains(s)).collect();
-            if new.is_empty() || rounds >= MAX_SIDE_ROUNDS {
-                break c;
+        let ask = Ask {
+            faces: &picked,
+            solid,
+            apart,
+        };
+        let mut sides: Vec<BoxSide> = Vec::new();
+        let mut continued: Option<Continued> = None;
+        for _ in 0..MAX_SIDE_ROUNDS {
+            // a side beside a strip runs along it now, and one on the rim may part the sheet now
+            let surface = continued.as_ref().map_or(&m.surface, |c| &c.surface);
+            let new = sides_past(k, &mut a, surface, &ask, &sides, tol)?;
+            if new.is_empty() {
+                break;
             }
             sides.extend(new);
+            continued = match continued_across(k, &m.surface, &sides, &region, tol)? {
+                Ok(c) => Some(c),
+                Err(why) => return Ok(Ok(Reached::Refused(why))),
+            };
+        }
+        let Some(c) = continued else {
+            return Ok(Ok(Reached::AsItIs));
         };
         // every side asked was left (closed in its direction, a seam, or unbounded): nothing
         // was continued, so the tool is as it is, not "continued" past no side
@@ -969,6 +963,118 @@ pub fn face_tool(
             source: c.source,
         }))))
     })?
+}
+
+/// What a tool has to part of the faces it cuts ([`face_tool`]): the vertices at `far` from the
+/// pieces the points `near` are on, as the far corners of an extension from the surface it
+/// extends.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FarPoints {
+    /// Points on the faces, or on their edges.
+    pub near: Vec<[f64; 3]>,
+    /// Vertices of the faces.
+    pub far: Vec<[f64; 3]>,
+}
+
+/// What [`sides_past`] asks about.
+struct Ask<'a> {
+    faces: &'a [FaceId],
+    solid: bool,
+    apart: Option<&'a FarPoints>,
+}
+
+/// The sides of `surface`, besides `had`, a cut of the faces `ask` of `a` by it has to be continued past
+/// next: those that end inside; where there are none, those that end on the rim of a sheet where the
+/// cut parts nothing ([`solidcore::query::tool_reach::sides_to_continue`]), read from the cut as far
+/// as the surface reaches on a copy of `a`. Where that cut can't be made, every side on the rim.
+fn sides_past(
+    k: &mut Kernel,
+    a: &mut Brep,
+    surface: &Surface,
+    ask: &Ask<'_>,
+    had: &[BoxSide],
+    tol: f64,
+) -> solidcore::Result<Vec<BoxSide>> {
+    let mut target = Target {
+        brep: &mut *a,
+        faces: ask.faces,
+        solid: ask.solid,
+    };
+    let mut met = sides_meeting(k, surface, &mut target, tol)?;
+    met.inside.retain(|s| !had.contains(s));
+    met.on_rim.retain(|r| !had.contains(&r.side));
+    if !met.inside.is_empty() || met.on_rim.is_empty() {
+        return Ok(met.inside);
+    }
+    let every = || -> Vec<BoxSide> { met.on_rim.iter().map(|r| r.side).collect() };
+    let (mut cut, faces, made) = match imprinted(k, a, ask.faces, surface, tol) {
+        Ok(Some(cut)) => cut,
+        Ok(None) => return Ok(every()),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(every()),
+    };
+    let points = |p: &[[f64; 3]]| p.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+    let named: Option<[Vec<Vec3>; 2]> = ask.apart.map(|p| [points(&p.near), points(&p.far)]);
+    let apart = named
+        .as_ref()
+        .map(|[near, far]| solidcore::query::tool_reach::Apart { near, far });
+    let mut cut = Target {
+        brep: &mut cut,
+        faces: &faces,
+        solid: false,
+    };
+    match sides_to_continue(k, &mut cut, &made, &met.on_rim, apart, tol) {
+        Err(e) if !e.is_cancelled() => Ok(every()),
+        next => next,
+    }
+}
+
+/// A copy of `a` with its faces `faces` cut where `surface` meets them, over its own box: the copy,
+/// the faces with those the cut made, and the edges of the cut. `None` where a face can't be cut.
+#[allow(clippy::type_complexity)] // the copy and what of it is asked about, used once
+fn imprinted(
+    k: &mut Kernel,
+    a: &Brep,
+    faces: &[FaceId],
+    surface: &Surface,
+    tol: f64,
+) -> solidcore::Result<Option<(Brep, Vec<FaceId>, Vec<EdgeId>)>> {
+    let tool = Made {
+        surface: surface.copy(k)?,
+        domain: surface.natural_uv_domain_with_nurb(k)?,
+        plane: None,
+    };
+    let (mut b, map) = brep_copy_mapped(k, a)?;
+    let Some(mut faces) = copies_of(&map, faces, EntityRef::Face, |e| match e {
+        EntityRef::Face(f) => Some(f),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let (editing, doing) = (b.editing_enabled(), k.context.doing_boolean());
+    b.set_editing_enabled(true);
+    k.context.set_doing_boolean(true);
+    let cut = with_kernel_callbacks(k, &mut b, |k, b, env| {
+        let (mut pieces, mut edges) = (Vec::new(), Vec::new());
+        for &f in &faces {
+            match cut_face(k, b, env, f, &tool, tol)? {
+                Ok(c) => {
+                    pieces.extend(c.made);
+                    edges.extend(c.edges);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some((pieces, edges)))
+    });
+    b.set_editing_enabled(editing);
+    k.context.set_doing_boolean(doing);
+    let Some((pieces, edges)) = cut? else {
+        return Ok(None);
+    };
+    b.refresh_cached_topology();
+    faces.extend(pieces);
+    Ok(Some((b, faces, edges)))
 }
 
 #[cfg(test)]

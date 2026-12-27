@@ -175,10 +175,25 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// caller that goes on with the body as it is reads the miss here, not in the refusal's words);
 /// a tool that stops inside the body, and every other failure, is still an error.
 pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Option<Body>> {
+    trim_keep_apart_if_crossed(body, tool, keep, None)
+}
+
+/// [`trim_keep_if_crossed`] by a face tool that has to part `apart`, if anything
+/// ([`crate::splitface::split_apart_if_crossed`]).
+pub(crate) fn trim_keep_apart_if_crossed(
+    body: &Body,
+    tool: &SplitTool,
+    keep: TrimKeep,
+    apart: Option<&crate::splitface::FarPoints>,
+) -> Result<Option<Body>> {
     body.require_brep("trim")?;
     check_keep(&keep)?;
     let all: Vec<usize> = (0..body.face_count()).collect();
-    let Some((split, _)) = crate::splitface::split_if_crossed(body, &all, tool)? else { return Ok(None) };
+    let split = match apart {
+        Some(apart) => crate::splitface::split_apart_if_crossed(body, &all, tool, apart)?.map(|(split, _, _)| split),
+        None => crate::splitface::split_if_crossed(body, &all, tool)?.map(|(split, _)| split),
+    };
+    let Some(split) = split else { return Ok(None) };
     keep_pieces(body, &split, tool, keep, nearest_faces).map(Some)
 }
 
@@ -190,7 +205,10 @@ type Picker = fn(&Body, &[Vec3], &[usize]) -> Result<Vec<usize>>;
 /// one point, or the regions of the faces `pick` says the points are on.
 fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick: Picker) -> Result<Body> {
     let kept: Vec<bool> = match keep {
-        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => side_kept(body, split, tool, p)?,
+        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => {
+            let kept = side_kept(body, split, tool, p)?;
+            if matches!(tool, SplitTool::Face { .. }) { kept_under(split, tool, p, kept)? } else { kept }
+        }
         _ => {
             let (region, count) = crate::splitface::regions(split, tool)?;
             let picked = pick(split, keep.points(), &region)?;
@@ -213,6 +231,28 @@ fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
     Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+}
+
+/// `kept`, the faces of `split` on the side of the face tool `tool` that `p` is on, where that says what
+/// to keep: some of them and not all, with the one `p` is on if it is on any. A face tool ends, and a
+/// piece it cuts off one part of the sheet can lie on the same side of it as the rest (a tongue in a
+/// hole), or the rest on both sides of it. Then the region `p` is on, or nearest, is kept, and of what
+/// joined it before the cut nothing else.
+fn kept_under(split: &Body, tool: &SplitTool, p: Vec3, kept: Vec<bool>) -> Result<Vec<bool>> {
+    let under = split.faces_within(p, touch_of(split))?;
+    let thrown_away = !under.is_empty() && !under.iter().any(|(f, _)| kept.get(*f) == Some(&true));
+    if !thrown_away && kept.contains(&true) && kept.contains(&false) {
+        return Ok(kept);
+    }
+    let (region, count) = crate::splitface::regions(split, tool)?;
+    if count < 2 {
+        return Ok(kept);
+    }
+    let mine = regions_kept(&region, count, &nearest_faces(split, &[p], &region)?);
+    let (whole, parts) = crate::splitface::regions_where(split, |_, _| Ok(false))?;
+    let picked: Vec<usize> = mine.iter().enumerate().filter(|(_, k)| **k).map(|(f, _)| f).collect();
+    let joined = regions_kept(&whole, parts, &picked);
+    Ok(kept.iter().zip(&mine).zip(&joined).map(|((k, mine), joined)| if *joined { *mine } else { *k }).collect())
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
@@ -2956,14 +2996,18 @@ mod tests {
         Loop2::polygon(&corners.iter().map(|c| Vec2::new(c[0], c[1])).collect::<Vec<_>>())
     }
 
-    /// A wall z −5…5 on the cubic from (`x0`, `y`) to (`x1`, `y`) with its inner points 1 above and
-    /// 1 below `y`: symmetric about its middle, so its mean height is `y`, and it leaves each end
-    /// rising by 3 / (`x1` − `x0`).
-    fn s_wall(x0: f64, x1: f64, y: f64) -> Body {
+    /// A wall z −5…5 on the cubic from (`x0`, `y`) to (`x1`, `y`) with its inner points `a` above and
+    /// `a` below `y`: symmetric about its middle, so its mean height is `y`, and it leaves each end
+    /// rising by 3 `a` / (`x1` − `x0`).
+    fn s_wall_of(x0: f64, x1: f64, y: f64, a: f64) -> Body {
         let third = (x1 - x0) / 3.0;
-        let cubic =
-            Seg2::Cubic { p0: Vec2::new(x0, y), p1: Vec2::new(x0 + third, y + 1.0), p2: Vec2::new(x1 - third, y - 1.0), p3: Vec2::new(x1, y) };
+        let cubic = Seg2::Cubic { p0: Vec2::new(x0, y), p1: Vec2::new(x0 + third, y + a), p2: Vec2::new(x1 - third, y - a), p3: Vec2::new(x1, y) };
         extrude_sheet(&Plane::XY, &[vec![cubic]], -5.0, 5.0).unwrap()
+    }
+
+    /// [`s_wall_of`] with `a` 1.
+    fn s_wall(x0: f64, x1: f64, y: f64) -> Body {
+        s_wall_of(x0, x1, y, 1.0)
     }
 
     /// `sheet` trimmed by `wall`, keeping what is at `at`, picked by its region and, with `side`, also
@@ -3023,24 +3067,67 @@ mod tests {
         keeps(&two, &wall, [5.0, 28.0], true, 285.0, 2);
     }
 
-    /// Holes in a square x and y 0…40. From the border to the rim of a hole (x and y 15…25) at y = 20 a
-    /// wall parts nothing as it is, so it is continued across the hole: past it, at x 25…40, it is at
-    /// 20 + 0.2 × 17.5 = 23.5 in the mean, and 15 × 20 + 10 × 15 + 15 × 23.5 = 802.5 of the 1500 stay
-    /// below it. A hole of 250 round a tongue x 15…25 that ends at y = 15: from its rim to its rim at
-    /// y = 20 the wall cuts the tongue's end off, 10 × 5, and nothing of the other 1300.
+    /// The square x and y 0…40 with holes: 1600 less them.
+    fn holed(holes: &[&[[f64; 2]]]) -> Body {
+        let outer = ring(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]);
+        patch_region(&Plane::XY, &Region2 { outer, holes: holes.iter().map(|h| ring(h)).collect() }).unwrap()
+    }
+
+    /// The corners of the rectangle x `x0`…`x1`, y `y0`…`y1`.
+    fn corners(x0: f64, y0: f64, x1: f64, y1: f64) -> [[f64; 2]; 4] {
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    /// A wall that ends on the rim where its cut parts nothing is still continued. In the square with a
+    /// hole x and y 15…25 (1500), the walls at y = 20 in the mean:
+    /// - from the border to the hole, x 0…15: past the hole, at x 25…40, it is at 20 + 0.2 × 17.5 =
+    ///   23.5, and 15 × 20 + 10 × 15 + 15 × 23.5 = 802.5 stay below;
+    /// - over the hole alone, x 15…25: symmetric about the square's middle, 750;
+    /// - from the border over the hole to its far rim, x 0…25: over x 0…15 it bulges by
+    ///   25 × 1.5 (0.6 × 0.4)² = 2.16, and past the hole it is at 20 + 0.12 × 7.5 = 20.9: 302.16 + 150 +
+    ///   313.5 = 765.66.
+    ///
+    /// Over the gap of the U alone, x 10…30 at y = 15, it runs on into both legs, at 15 ∓ 0.15 × 5:
+    /// 400 + 142.5 + 157.5 = 700.
     #[test]
-    fn a_spline_tool_face_between_the_rims_of_holes() {
-        let holed = |hole: &[[f64; 2]]| {
-            let outer = ring(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]);
-            patch_region(&Plane::XY, &Region2 { outer, holes: vec![ring(hole)] }).unwrap()
-        };
-        let sheet = holed(&[[15.0, 15.0], [25.0, 15.0], [25.0, 25.0], [15.0, 25.0]]);
-        let wall = s_wall(0.0, 15.0, 20.0);
-        keeps(&sheet, &wall, [5.0, 5.0], true, 802.5, 1);
-        keeps(&sheet, &wall, [5.0, 35.0], true, 697.5, 1);
-        let sheet = holed(&[[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [25.0, 30.0], [25.0, 15.0], [15.0, 15.0], [15.0, 30.0], [10.0, 30.0]]);
-        let wall = s_wall(15.0, 25.0, 20.0);
-        keeps(&sheet, &wall, [20.0, 16.0], false, 50.0, 1);
-        keeps(&sheet, &wall, [5.0, 5.0], false, 1300.0, 1);
+    fn a_spline_tool_face_ending_on_the_rim_where_it_parts_nothing_is_still_continued() {
+        let sheet = holed(&[&corners(15.0, 15.0, 25.0, 25.0)]);
+        for (x0, x1, below) in [(0.0, 15.0, 802.5), (15.0, 25.0, 750.0), (0.0, 25.0, 765.66)] {
+            let wall = s_wall(x0, x1, 20.0);
+            keeps(&sheet, &wall, [5.0, 5.0], true, below, 1);
+            keeps(&sheet, &wall, [5.0, 35.0], true, 1500.0 - below, 1);
+        }
+        let u = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
+        keeps(&u, &s_wall(10.0, 30.0, 15.0), [20.0, -5.0], true, 700.0, 1);
+    }
+
+    /// The U with a hole x 4…6, y 14…16 in its left leg (996), and a wall from that hole to the leg's
+    /// inner side, x 6…10 at y = 15, bulging by 0.2: it is continued past the hole, falling by 0.15 a mm,
+    /// to the leg's outer side, and not past the inner side into the right leg. Over it lie 4 × 15.6,
+    /// 2 × 14 beside the hole and 4 × 15, so 996 − 150.4 = 845.6 stay.
+    #[test]
+    fn a_spline_tool_face_from_a_hole_to_the_border_is_continued_past_the_hole_only() {
+        let sheet = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![ring(&corners(4.0, 14.0, 6.0, 16.0))] }).unwrap();
+        let wall = s_wall_of(6.0, 10.0, 15.0, 0.2);
+        keeps(&sheet, &wall, [20.0, -5.0], true, 845.6, 1);
+        keeps(&sheet, &wall, [5.0, 28.0], true, 150.4, 1);
+    }
+
+    /// One point to keep, where its side of the tool doesn't tell the pieces apart. A hole of 250 round a
+    /// tongue x 15…25 that ends at y = 15: from its rim to its rim at y = 20 the wall cuts the tongue's
+    /// end off, 10 × 5, and nothing of the other 1300, which lie on both sides of it. And the top of the
+    /// U's right leg, above the wall across the left one, is on the piece of 850.
+    #[test]
+    fn one_point_keeps_the_piece_it_is_on_where_the_tool_ends_beside_it() {
+        let sheet = holed(&[&[[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [25.0, 30.0], [25.0, 15.0], [15.0, 15.0], [15.0, 30.0], [10.0, 30.0]]]);
+        for past in [0.0, 0.001] {
+            let wall = s_wall(15.0 - past, 25.0 + past, 20.0);
+            keeps(&sheet, &wall, [20.0, 16.0], true, 50.0, 1);
+            for at in [[5.0, 5.0], [5.0, 35.0], [20.0, 35.0]] {
+                keeps(&sheet, &wall, at, true, 1300.0, 1);
+            }
+        }
+        let u = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
+        keeps(&u, &s_wall(0.0, 10.0, 15.0), [35.0, 28.0], true, 850.0, 1);
     }
 }
