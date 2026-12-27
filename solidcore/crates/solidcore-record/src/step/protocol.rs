@@ -482,7 +482,7 @@ mod tests {
                 && name.eq_ignore_ascii_case(AP242)
                 && let Some(edition) = edition(id)
             {
-                let edition = Some(edition).filter(|_| after.is_empty());
+                let edition = after.is_empty().then_some(edition);
                 assert_eq!(d.protocol, Protocol::Ap242(edition), "{first:?}");
                 assert_eq!(d.warning.is_none(), edition.is_some(), "{first:?}");
             }
