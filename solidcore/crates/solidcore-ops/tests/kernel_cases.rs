@@ -5334,6 +5334,51 @@ fn reimport_thread_offset_case(entry: &str) -> Record {
     record
 }
 
+/// `Body::check`, which takes the gap samples of a thread's flanks side by side first, finds what
+/// the kernel's full check (no memo, nothing taken before it) finds: nothing on an offset thread
+/// read back from its record, and the same failed tests with the same values once its edges'
+/// tolerances are too small for their gaps.
+#[test]
+fn an_offset_threads_check_finds_what_the_full_check_finds() {
+    use solidcore::topology::brep::validation::{
+        check_brep_full, CheckLevel as Level, ValidityScope,
+    };
+    use solidcore_ops::CheckLevel;
+
+    let record =
+        reimport_thread_offset_case("shell/31237-offset-tilted-thread-unrounded-moved-cap.json");
+    for broken in [false, true] {
+        let (body, _) = Body::from_record(&record, true).unwrap();
+        if broken {
+            session::with_body("shrink the edge tolerances", &body, |_, b| {
+                for e in b.edge_list().to_vec() {
+                    b.edge_mut(e)?.tolerance = 1e-14;
+                }
+                Ok(Some(()))
+            })
+            .unwrap();
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        // (last: the full check writes its gaps on the body it checks)
+        let mut full = session::with_body("full check", &body, |k, b| {
+            Ok(Some(
+                check_brep_full(k, b, Level::Level2, ValidityScope::Body)?.lines(),
+            ))
+        })
+        .unwrap()
+        .unwrap();
+        let mut found: Vec<String> = report
+            .text
+            .lines()
+            .map(|l| l.split(" [edge ").next().unwrap_or(l).to_owned())
+            .collect();
+        found.sort();
+        full.sort();
+        assert_eq!(report.failures > 0, broken, "{}", report.text);
+        assert_eq!(found, full);
+    }
+}
+
 /// Moving the cap and flanks also keeps the exact circular transition when
 /// the result is written as a B-rep and read by a fresh kernel.
 #[test]

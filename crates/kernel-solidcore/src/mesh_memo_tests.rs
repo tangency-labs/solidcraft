@@ -778,3 +778,69 @@ fn cylinder_face_reaches_the_peak_of_a_curved_rim_without_a_mesh() {
     assert!((a.max(b) - 20.0).abs() <= tolerance, "{face:?}");
     assert_eq!(body.cached_mesh_count(), before, "the pick and extent query do not tessellate");
 }
+
+/// The points clear of the faces' edges found ahead beside each other are, to the bit, the ones
+/// found in turn on a body made anew from the record, and each is asked of the kernel once.
+#[test]
+fn face_points_found_ahead_are_those_found_in_turn() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let body = plate();
+    let alone = Body::from_record(body.record().clone()).unwrap();
+    let reach = 4e-3 * body.size();
+    // A corner of the plate: past an edge of nearly every face, so the search runs whole.
+    let near = Vec3::new(300.0, 200.0, 3.0);
+    let asks: Vec<(usize, Vec3)> = (0..body.face_count()).map(|face| (face, near)).collect();
+    assert!(asks.len() >= 8);
+    let made = |b: &Body| b.ray_kept.clear_points_made.load(Relaxed);
+    let bits = |b: &Body| -> Vec<Option<[u64; 3]>> {
+        let point = |&(face, near)| b.face_point_clear_of_edges(face, near, reach).unwrap();
+        asks.iter().map(|ask| point(ask).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])).collect()
+    };
+    body.warm_face_points_clear_of_edges(&asks, reach);
+    if solidcore_par::threads() > 1 {
+        assert_eq!(made(&body), asks.len(), "each found ahead, once");
+    }
+    let got = bits(&body);
+    assert_eq!(got, bits(&alone));
+    assert!(got.iter().flatten().count() >= 8, "{got:?}");
+    // Asked again, of the body or a clone, or found ahead again: only what had no answer is searched for.
+    let (before, none) = (made(&body), got.iter().filter(|p| p.is_none()).count());
+    assert_eq!(bits(&body.clone()), got);
+    assert_eq!(made(&body) - before, none);
+    // Another reach is another question.
+    let before = made(&body);
+    let _ = body.face_point_clear_of_edges(0, near, 0.5 * reach).unwrap();
+    assert_eq!(made(&body) - before, 1);
+}
+
+/// A local modifier heals its body once for the same split lines and validation; the moved face is
+/// the one a body made anew gives, and a check left to the feature's end is left each time.
+#[test]
+fn a_body_offset_again_is_healed_once() {
+    use crate::Validation;
+    use crate::boolean_record::healed;
+    let body = plate();
+    let same = |a: &Body, b: &Body| std::sync::Arc::ptr_eq(a.record.arc(), b.record.arc());
+    let first = healed(&body).unwrap();
+    assert!(same(&healed(&body).unwrap(), &first) && same(&healed(&body.clone()).unwrap(), &first));
+    let side = [Vec3::new(150.0, 200.0, 1.5)];
+    for distance in [1.0, -0.5] {
+        let alone = Body::from_record(body.record().clone()).unwrap();
+        let (got, want) = (crate::offset_faces(&body, &side, distance).unwrap(), crate::offset_faces(&alone, &side, distance).unwrap());
+        assert_eq!(got.record(), want.record(), "{distance}");
+        assert_eq!(got.history(), want.history(), "{distance}");
+    }
+    assert!(same(&healed(&body).unwrap(), &first));
+    // Under a mode that leaves the check to the feature's end the heal says so, made or kept.
+    let (made, left) = crate::validating(Validation::EachFeature, || healed(&body).unwrap());
+    let (kept, left_again) = crate::validating(Validation::EachFeature, || healed(&body).unwrap());
+    assert!(left && left_again && same(&made, &kept) && !same(&made, &first));
+    assert!(kept.unchecked.is_some() && first.unchecked.is_none());
+    // Other split lines are another heal; a body that lets its forms go lets the heal go.
+    let split = body.clone().with_split_lines(Some(std::sync::Arc::new(vec![vec![Vec3::ZERO, Vec3::new(300.0, 0.0, 0.0)]])));
+    let split = healed(&split).unwrap();
+    assert!(!same(&split, &kept) && same(&healed(&body).unwrap(), &healed(&body).unwrap()));
+    let last = healed(&body).unwrap();
+    body.release_kernel_form();
+    assert!(!same(&healed(&body).unwrap(), &last));
+}

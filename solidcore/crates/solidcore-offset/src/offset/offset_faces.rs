@@ -4837,9 +4837,34 @@ impl OffsetFacesExecutive {
     ) -> Result<bool> {
         let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
         let make = &geometry;
-        let exact = super::screw_reach::prepare_offset(k, b, moved, distance, |id| {
-            ordinary_face_offset(k, b, make, id, distance)
-        });
+        let mut slides = super::screw_reach::ChamferSlides::default();
+        let exact = super::screw_reach::prepare_offset(
+            k,
+            b,
+            moved,
+            distance,
+            |id| ordinary_face_offset(k, b, make, id, distance),
+            &mut slides,
+        );
+        // (the pieces a chamfer's corner leaves are joined first; that failing, the ordinary
+        // offset takes the body as it was)
+        if matches!(exact, Ok(None)) && !slides.is_empty() {
+            let (refusal, reason) = (self.refusal, self.reason.clone());
+            let seam = super::screw_reach::rounded_seam::RoundedSeam::Slides(slides);
+            let rejoined = b.with_rollback(
+                |body| self.offset_across_rounded_seam(k, body, seam, moved, distance, tol),
+                |result| matches!(result, Ok(true)),
+            );
+            return match rejoined {
+                Ok(true) => Ok(true),
+                Err(e) if super::screw_reach::refuses_move(&e) => Err(e),
+                Ok(false) | Err(_) => {
+                    self.refusal = refusal;
+                    self.reason = reason;
+                    Ok(false)
+                }
+            };
+        }
         match exact {
             Ok(Some(replacements)) => {
                 let seam =
@@ -4926,10 +4951,14 @@ impl OffsetFacesExecutive {
             }
         }
         let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
-        let Some(replacements) =
-            super::screw_reach::prepare_offset(k, body, &selected, distance, |id| {
-                ordinary_face_offset(k, body, &geometry, id, distance)
-            })?
+        let Some(replacements) = super::screw_reach::prepare_offset(
+            k,
+            body,
+            &selected,
+            distance,
+            |id| ordinary_face_offset(k, body, &geometry, id, distance),
+            &mut super::screw_reach::ChamferSlides::default(),
+        )?
         else {
             return Err(failed(OffsetFailure::ReachUncertified {
                 face: first_moved,
@@ -4948,6 +4977,10 @@ impl OffsetFacesExecutive {
         tol: f64,
         rounded_seam_joined: bool,
     ) -> Result<()> {
+        // (a thread that keeps its faces, edges and vertices gets new geometry on them)
+        if super::thread_in_place::offset(k, body, &replacements, moved)? {
+            return Ok(());
+        }
         let targets = replacements
             .iter()
             .filter(|(id, _)| moved.contains(id))

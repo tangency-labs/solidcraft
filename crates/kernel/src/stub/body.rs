@@ -1092,6 +1092,9 @@ impl Body {
         refused("a face's point clear of its edges")
     }
 
+    /// Nothing, in the stub build: it finds no such points to keep.
+    pub fn warm_face_points_clear_of_edges(&self, _asks: &[(usize, Vec3)], _reach: f64) {}
+
     /// How square face `face_index` stands to `direction` through `origin`.
     ///
     /// # Errors

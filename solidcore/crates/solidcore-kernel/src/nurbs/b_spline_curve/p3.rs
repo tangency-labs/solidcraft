@@ -1250,6 +1250,19 @@ fn bound_clears(bound: f64, tol: f64) -> bool {
     bound >= tol * (1.0 + 1e-9)
 }
 
+/// How many knot spans [`enclosed_bounds`] hands a worker thread at once.
+const ENCLOSED_SPANS_PER_ITEM: usize = 8;
+
+/// The fewest knot spans [`enclosed_bounds`] shares over worker threads: fewer take less time than
+/// handing them over.
+const ENCLOSED_SPANS_BESIDE: usize = 32;
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many times [`enclosed_bounds`] ran on this thread.
+    static ENCLOSED_RUNS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The most pieces [`enclosed_bounds`] cuts one knot span into (halving it while its
 /// enclosure does not clear the goal).
 const ENCLOSED_PIECES: usize = 8;
@@ -1266,7 +1279,13 @@ const ENCLOSED_PIECES: usize = 8;
 /// halved, up to [`ENCLOSED_PIECES`] pieces a span. `None` when the curve has no NURBS data,
 /// a degree the searches cannot take, an enclosure fails, or a piece's speed is not proved
 /// positive: the searches then run.
+///
+/// Each knot span is bounded by itself, so with `beside` a long curve's spans (a thread's helix,
+/// a flank's trim) are bounded on that kernel's worker threads beside each other
+/// ([`crate::beside`]), [`ENCLOSED_SPANS_PER_ITEM`] an item: the least of the same spans' bounds,
+/// or `None` where any span has none, whatever the threads.
 fn enclosed_bounds(
+    beside: Option<&Kernel>,
     curve: &BSplineCurve,
     domain: &Extent1d,
     speed_goal: f64,
@@ -1274,6 +1293,8 @@ fn enclosed_bounds(
 ) -> Option<SpanBounds> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
+    #[cfg(test)]
+    ENCLOSED_RUNS.with(|n| n.set(n.get() + 1));
     let cn = NurbsCurve::of(curve).ok()?;
     // a degree the searches cannot take (their Bezier segments, `sm_CreateBezSegments`) fails
     // the tests as the fork does (issue_2009): the searches run and fail
@@ -1321,11 +1342,7 @@ fn enclosed_bounds(
             },
         ))
     };
-    let mut bounds = SpanBounds {
-        speed: f64::INFINITY,
-        radius: f64::INFINITY,
-    };
-    let mut any = false;
+    let mut spans: Vec<(usize, f64, f64)> = Vec::new();
     for k in cn.p..cn.n {
         let (Some(&u0), Some(&u1)) = (cn.u.get(k), cn.u.get(k + 1)) else {
             return None;
@@ -1334,9 +1351,15 @@ fn enclosed_bounds(
         if u0.is_nan() || u1.is_nan() || u0 >= u1 || u1 <= lo || u0 >= hi {
             continue;
         }
-        let (a, b) = (u0.max(lo), u1.min(hi));
+        spans.push((k, u0.max(lo), u1.min(hi)));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    // one span's bounds, cut until they clear the goals
+    let span = |&(k, a, b): &(usize, f64, f64)| -> Option<(f64, f64)> {
         let mut parts = 1usize;
-        let (speed, radius) = loop {
+        loop {
             let mut got = Some((f64::INFINITY, f64::INFINITY));
             for i in 0..parts {
                 let pa = if i == 0 {
@@ -1360,15 +1383,53 @@ fn enclosed_bounds(
             let clears = got
                 .is_some_and(|(s, r)| bound_clears(s, speed_goal) && bound_clears(r, radius_goal));
             if clears || parts >= ENCLOSED_PIECES {
-                break got?;
+                break got;
             }
             parts *= 2;
+        }
+    };
+    // the least bounds of some spans
+    let least = |some: &[(usize, f64, f64)]| -> Option<SpanBounds> {
+        let mut bounds = SpanBounds {
+            speed: f64::INFINITY,
+            radius: f64::INFINITY,
         };
-        bounds.speed = bounds.speed.min(speed);
-        bounds.radius = bounds.radius.min(radius);
-        any = true;
+        for s in some {
+            let (speed, radius) = span(s)?;
+            bounds.speed = bounds.speed.min(speed);
+            bounds.radius = bounds.radius.min(radius);
+        }
+        Some(bounds)
+    };
+    let mut items: Vec<&[(usize, f64, f64)]> = Vec::new();
+    let mut rest = spans.as_slice();
+    while !rest.is_empty() {
+        let (item, later) = rest
+            .split_at_checked(ENCLOSED_SPANS_PER_ITEM)
+            .unwrap_or((rest, &[]));
+        items.push(item);
+        rest = later;
     }
-    any.then_some(bounds)
+    let shared = beside
+        .filter(|k| spans.len() >= ENCLOSED_SPANS_BESIDE && !crate::beside::declines(k))
+        .and_then(|k| {
+            crate::beside::work_beside(k, items.len(), |_, i| {
+                items.get(i).and_then(|some| least(some))
+            })
+        });
+    let Some(shared) = shared else {
+        return least(&spans);
+    };
+    let mut bounds = SpanBounds {
+        speed: f64::INFINITY,
+        radius: f64::INFINITY,
+    };
+    for (item, _) in shared {
+        let item = item?;
+        bounds.speed = bounds.speed.min(item.speed);
+        bounds.radius = bounds.radius.min(item.radius);
+    }
+    Some(bounds)
 }
 
 /// The most pieces [`curve_box_diagonal`] halves on one curve.
@@ -2755,7 +2816,7 @@ impl BSplineCurve {
         // does not cover the curve and a search would otherwise run
         let enclosed = |c: &BSplineCurve, domain: &Extent1d, speed: f64, radius: f64| {
             if k.memoize_curve_caches {
-                enclosed_bounds(c, domain, speed, radius)
+                enclosed_bounds(Some(k), c, domain, speed, radius)
             } else {
                 None
             }
@@ -2936,13 +2997,16 @@ impl BSplineCurve {
             // 8843967), so it always runs on a sized curve; a regular clamped degree-1
             // non-rational B-spline has constant speed >= tol on every span, so the
             // global search succeeds with no below-tolerance solution.
+            // the bounds the speed test proved, whose radius the radius test may take
+            let mut proved: Option<SpanBounds> = None;
             let solutions = if sized {
                 // Not upstream (#11574): a curve proved to move faster than `tol` everywhere
                 // has no solution the test below could fail, so the search is not run
                 let (first_derivs_ok, sols) = if bounds.is_some_and(|b| bound_clears(b.speed, tol))
-                    || (bounds.is_none()
-                        && enclosed(self, &domain, tol, 0.0)
-                            .is_some_and(|b| bound_clears(b.speed, tol)))
+                    || (bounds.is_none() && {
+                        proved = enclosed(self, &domain, tol, 0.0);
+                        proved.is_some_and(|b| bound_clears(b.speed, tol))
+                    })
                     || (k.memoize_curve_caches
                         && linear_bspline_min_speed(self, &domain)
                             .is_some_and(|s| bound_clears(s, tol)))
@@ -3092,6 +3156,10 @@ impl BSplineCurve {
                         .and_then(span_bounds)
                         .is_some_and(|b| bound_clears(b.radius, radius_tol))
                         || linear_bspline_min_speed(copy_curve, &domain).is_some()
+                        // (this curve's radius, proved with its speed above; enclosing it again
+                        // stops at pieces no finer and proves it too)
+                        || (mapped.is_none()
+                            && proved.is_some_and(|b| bound_clears(b.radius, radius_tol)))
                         || (copy_curve.nurb.as_ref().and_then(span_bounds).is_none()
                             && enclosed(copy_curve, &domain, 0.0, radius_tol)
                                 .is_some_and(|b| bound_clears(b.radius, radius_tol))));
@@ -4224,7 +4292,7 @@ mod tests {
         ];
         for (name, c) in &cases {
             for domain in [c.natural_interval(), Extent1d::from_min_max(0.2, 0.7)] {
-                let b = enclosed_bounds(c, &domain, 1.0e9, 1.0e9).unwrap();
+                let b = enclosed_bounds(None, c, &domain, 1.0e9, 1.0e9).unwrap();
                 assert!(b.speed > 0.0 && b.radius > 0.0, "{name}: {b:?}");
                 let (mut speed, mut radius) = (f64::INFINITY, f64::INFINITY);
                 for i in 0..=2000 {
@@ -4256,7 +4324,86 @@ mod tests {
             ],
             &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         );
-        assert!(enclosed_bounds(&cusp, &cusp.natural_interval(), 0.0, 0.0).is_none());
+        assert!(enclosed_bounds(None, &cusp, &cusp.natural_interval(), 0.0, 0.0).is_none());
+    }
+
+    /// A cubic helix of `spans` uniform knot spans, eight to a turn; with `cusp`, one of its
+    /// spans turns back on itself.
+    fn cubic_helix(spans: usize, cusp: bool) -> BSplineCurve {
+        let mut points: Vec<[f64; 3]> = (0..spans + 3)
+            .map(|i| {
+                let a = i as f64 * PI / 4.0;
+                [5.0 * det::cos(a), 5.0 * det::sin(a), 0.1 * i as f64]
+            })
+            .collect();
+        if cusp {
+            // four equal control points: the curve stands still over a whole span
+            let i = spans / 2;
+            let held = points[i];
+            points[i..i + 4].fill(held);
+        }
+        let last = spans as f64;
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=spans).map(|i| i as f64));
+        knots.extend([last; 3]);
+        curve(3, &points, &knots)
+    }
+
+    /// [`enclosed_bounds`] gives the same bounds, bit for bit, with a long curve's spans shared
+    /// over worker threads as on one thread, and `None` alike where one span has none.
+    #[test]
+    fn enclosed_bounds_shared_over_threads_are_the_same() {
+        let k = Kernel::default();
+        for spans in [ENCLOSED_SPANS_BESIDE - 1, ENCLOSED_SPANS_BESIDE, 203] {
+            for cusp in [false, true] {
+                let c = cubic_helix(spans, cusp);
+                for domain in [
+                    c.natural_interval(),
+                    Extent1d::from_min_max(0.3, spans as f64 - 1.4),
+                ] {
+                    for (speed, radius) in [(1e-3, 0.0), (0.0, 1e-3), (1.0e9, 1.0e9)] {
+                        let alone = enclosed_bounds(None, &c, &domain, speed, radius);
+                        let shared = enclosed_bounds(Some(&k), &c, &domain, speed, radius);
+                        assert_eq!(alone.is_none(), cusp, "{spans} spans");
+                        assert_eq!(
+                            alone.map(|b| [b.speed.to_bits(), b.radius.to_bits()]),
+                            shared.map(|b| [b.speed.to_bits(), b.radius.to_bits()]),
+                            "{spans} spans, cusp {cusp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The check of a smooth long curve encloses it once: the radius the speed test's enclosure
+    /// proved is not proved again. It reports what the full searches report, on that curve and on
+    /// one that stands still over a span.
+    #[test]
+    fn a_long_curves_speed_and_radius_are_enclosed_once() {
+        let on = Kernel::default();
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let check = |k: &Kernel, c: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            let ok = c
+                .assert_valid(k, Some(&mut list), true, ObjectKey(1))
+                .unwrap();
+            let tests: Vec<_> = list.reports().iter().map(|r| r.test_index).collect();
+            (ok, tests)
+        };
+        let smooth = cubic_helix(60, false);
+        let before = ENCLOSED_RUNS.with(core::cell::Cell::get);
+        let found = check(&on, &smooth);
+        assert_eq!(ENCLOSED_RUNS.with(core::cell::Cell::get) - before, 1);
+        assert_eq!(found, (true, Vec::new()));
+        assert_eq!(found, check(&off, &smooth));
+        let still = cubic_helix(60, true);
+        let found = check(&on, &still);
+        assert!(!found.0, "{:?}", found.1);
+        assert_eq!(found, check(&off, &still));
     }
 
     /// tangency-labs/solidcraft#11574: no solution of the first-derivative or of the

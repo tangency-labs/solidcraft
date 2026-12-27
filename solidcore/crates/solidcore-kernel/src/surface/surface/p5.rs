@@ -98,9 +98,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 
-use super::p1::{
-    evaluate_1st_derivatives, make_surface_cache, FindPsNormalEnfo, SurfaceSolveContext,
-};
+use super::p1::{evaluate_1st_derivatives, FindPsNormalEnfo, SurfaceSolveContext};
 use super::p2::{LsiGlobalSolver, SurfaceEval, B_SPLINE_SURFACE_TYPE};
 use super::p4::is_point_on_normal;
 use super::p4::NoObject;
@@ -1495,7 +1493,7 @@ impl Surface {
     ///
     /// [`SolidError::Unported`]: `GetFace`/`SmFace::GetTolerance` for an owned surface
     /// without the face tolerance cached ([`Surface::owner_zone_tol_3d`]), and those of
-    /// building the untrimmed surface caches ([`make_surface_cache`]). The status of the
+    /// the surfaces' cache tolerances ([`super::p1::cache_tolerances`]). The status of the
     /// UV-guess `LocalSurfaceSurfaceIntersect` is ignored, as upstream (no answer).
     #[allow(clippy::too_many_arguments)] // upstream's argument list
     pub fn local_surface_surface_intersect_xyz<O: SolutionObject>(
@@ -1523,15 +1521,12 @@ impl Surface {
 
         let kernel = k;
         for surface in [self, surface2, surface3] {
-            // The corner solver only drops points onto these clear, unowned screw
-            // offsets. It does not read the standalone subdivision tree. Check
-            // the same surface evaluations used to set up that tree and let the
-            // global point solver build the search data it actually uses.
-            if surface.is_unowned_normal_offset_screw() || kernel.context.doing_boolean() {
-                super::p1::cache_tolerances(kernel, surface)?;
-            } else {
-                make_surface_cache(kernel, surface, None::<NoObject>)?;
-            }
+            // Upstream makes each surface's cache here and keeps it on the surface. One made
+            // here is not kept and nothing below reads it: the drops build the search data
+            // they use. So the evaluations that set a cache up are checked, and its
+            // subdivision tree is not built: a thread's whole flank, subdivided at each end
+            // of each of its edges, took work that grew as its turns squared.
+            super::p1::cache_tolerances(kernel, surface)?;
         }
 
         // nearest point of each surface without trim-boundary point testing (statuses
@@ -3420,5 +3415,73 @@ mod tests {
                 .unwrap();
             assert!(p.distance(guess) < 1e-12, "got {p:?}");
         }
+    }
+
+    /// The corner solve subdivides none of its surfaces: outside a boolean (where it built a
+    /// tree of each and dropped it) it polls the cancel token, which a tree build does at every
+    /// node, no more than in one (where it built none), and finds the same corner bit for bit.
+    #[test]
+    fn local_surface_surface_intersect_xyz_builds_no_subdivision_tree() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+        use crate::surface::plane::Plane;
+
+        // an implicit offset of a bent patch, as a thread's moved flank is one
+        let net = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, 0.3 * x * x - 0.2 * x * y, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(net, 3, 3, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let bent = Surface::from(
+            OffsetSurface::new(&Kernel::default(), 0.05, base, true, SS_UNKNOWN).unwrap(),
+        );
+        let bent_dom = bent
+            .natural_uv_domain_with_nurb(&Kernel::default())
+            .unwrap();
+        // two planes through a point of it: the corner is that point
+        let corner = bent
+            .evaluate_point(&Kernel::default(), Point2::new(0.4, 0.6))
+            .unwrap();
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let plane =
+            |u: Vec3, v: Vec3| Surface::from(Plane::new(corner, u, v, Vec2::new(1.0, 1.0), &dom));
+        let across_x = plane(Vec3::Y, Vec3::Z);
+        let across_y = plane(Vec3::X, Vec3::Z);
+
+        let solve = |doing_boolean: bool| {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let polls = CancelToken::after_polls(u64::MAX);
+            k.cancel = Some(polls.clone());
+            let (found, solved) = bent
+                .local_surface_surface_intersect_xyz::<NoObject>(
+                    &k,
+                    &bent_dom,
+                    &across_x,
+                    &dom,
+                    &across_y,
+                    &dom,
+                    corner + Vec3::new(0.01, -0.01, 0.01),
+                    None,
+                )
+                .unwrap();
+            assert!(found);
+            let uv = [0, 1].map(|i| solved.start.param(i).unwrap());
+            let at = bent.evaluate_point(&k, Point2::new(uv[0], uv[1])).unwrap();
+            assert!(at.distance(corner) < 1e-6, "{at:?} is not {corner:?}");
+            (uv.map(f64::to_bits), polls.polls())
+        };
+        assert_eq!(solve(false), solve(true));
     }
 }

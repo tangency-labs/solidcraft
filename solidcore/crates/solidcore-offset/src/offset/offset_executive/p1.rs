@@ -155,6 +155,23 @@ use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
+/// Faces with the surfaces a local operation gives them.
+type GivenSurfaces<'a> = Vec<(FaceId, &'a Surface)>;
+
+/// A local operation's moved faces with their new surfaces, and the others with the copies
+/// they keep.
+fn moved_and_kept<'a>(
+    faces: &[FaceId],
+    surfaces: &'a [Surface],
+    moved: &[FaceId],
+) -> (GivenSurfaces<'a>, GivenSurfaces<'a>) {
+    faces
+        .iter()
+        .copied()
+        .zip(surfaces)
+        .partition(|(f, _)| moved.contains(f))
+}
+
 enum MapKernel<'a> {
     Read(&'a Kernel),
     Mutable(&'a mut Kernel),
@@ -1271,6 +1288,85 @@ impl OffsetExecutive {
         self.walls_cut_through.clear();
     }
 
+    /// Not upstream: the edge bounds of a local operation's reaches
+    /// ([`Self::record_extension_reach`]) at the edges of `faces` with a face moved to a net (a
+    /// thread's flank, bounded piece by piece along each edge) worked out ahead beside each
+    /// other ([`solidcore_kernel::work_out_beside`]), each once, from the first of its faces to
+    /// ask for it. A bound is a function of what it is recorded with
+    /// ([`super::reach::EdgeBounds`]), so the reaches take the ones they would find. Where the
+    /// kernel works alone they find them.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn bound_net_edges_ahead(
+        &mut self,
+        kernel: &Kernel,
+        original: &Brep,
+        faces: &[FaceId],
+    ) -> Result<()> {
+        if self.thread_reach.is_some() || solidcore_kernel::works_alone(kernel) {
+            return Ok(());
+        }
+        let (moved, kept) =
+            moved_and_kept(&self.local_faces, &self.local_surfaces, &self.moved_faces);
+        let to_net = |face: FaceId| {
+            moved.iter().any(|(f, surface)| {
+                *f == face
+                    && matches!(
+                        surface.kind(),
+                        SurfaceKind::BSpline(_) | SurfaceKind::OffsetSurface(_)
+                    )
+            })
+        };
+        let mut seen = BTreeSet::new();
+        let mut edges = Vec::new();
+        for &face in faces.iter().filter(|&&f| !self.is_collapsed_face(f)) {
+            // (a face whose use cannot be told is refused when its turn comes)
+            let Ok(faceuse) =
+                super::p2::select_offset_faceuse(original, face, true, self.inset(), OP)
+            else {
+                continue;
+            };
+            for lu in eu::faceuse_loopuses(original, faceuse, false, None)? {
+                for edgeuse in loopuse::edgeuses(original, lu, None, None)? {
+                    let (Some(e), Some(radial)) =
+                        (eu::edge(original, edgeuse)?, eu::radial(original, edgeuse)?)
+                    else {
+                        continue;
+                    };
+                    let Some(other) = eu::face(original, radial)? else {
+                        continue;
+                    };
+                    if other != face && (to_net(face) || to_net(other)) && seen.insert(e) {
+                        edges.push((faceuse, e));
+                    }
+                }
+            }
+        }
+        let (held, bands) = (&self.edge_bounds, &self.eliminated_bands);
+        let (tangency, round, tori) = (
+            self.tangency_tol_radians,
+            &self.carries_round,
+            self.reads_tori,
+        );
+        let made = solidcore_kernel::work_out_beside(kernel, edges.len(), |k, i| {
+            edges.get(i).map(|&edge| {
+                held.of_edge(
+                    k, original, edge, &moved, &kept, bands, tangency, round, tori,
+                )
+            })
+        });
+        for bounds in made
+            .into_iter()
+            .flatten()
+            .filter_map(solidcore_kernel::Beside::uncounted)
+        {
+            self.edge_bounds.take(bounds);
+        }
+        Ok(())
+    }
+
     /// Records how far the surface of original face `face` must be extended for its
     /// neighbours' offsets to meet its offset along `faceuse`
     /// ([`super::reach::extension_reach`] at the executive's offset distance, the shell's
@@ -1316,15 +1412,8 @@ impl OffsetExecutive {
             )?
             .map_or(0.0, |reach| reach + self.offset_distance.abs())
         } else {
-            // the moved faces' new surfaces, and the copies the others keep
-            let (mut moved, mut kept) = (Vec::new(), Vec::new());
-            for (f, surface) in self.local_faces.iter().zip(&self.local_surfaces) {
-                if self.moved_faces.contains(f) {
-                    moved.push((*f, surface));
-                } else {
-                    kept.push((*f, surface));
-                }
-            }
+            let (moved, kept) =
+                moved_and_kept(&self.local_faces, &self.local_surfaces, &self.moved_faces);
             // (solidcraft#19904) the bands the move leaves out, each with its two neighbours
             let bands = self.eliminated_bands.clone();
             let found = super::reach::local_extension_reach_across(
@@ -1723,15 +1812,30 @@ impl OffsetExecutive {
                 );
                 let extension = if let Some((thread, definition)) = thread.filter(|_| margin != 0.0)
                 {
-                    let lift = crate::sweep::screw::retained_screw_lift(base, definition);
-                    crate::sweep::screw::continue_screw_support_with_lift(
-                        kernel,
-                        definition,
-                        margin,
-                        thread.turns,
-                        self.approximation_tol_3d,
-                        lift,
-                    )?
+                    use crate::sweep::screw::{
+                        continue_screw_support_with_lift, retained_screw_lift, SECTION_NET_SHARE,
+                    };
+                    let lift = retained_screw_lift(base, definition);
+                    let continued = |tolerance: f64| {
+                        continue_screw_support_with_lift(
+                            kernel,
+                            definition,
+                            margin,
+                            thread.turns,
+                            tolerance,
+                            lift,
+                        )
+                    };
+                    // The flank meets its lands and ends on this net, and each explicit section
+                    // counts the net's own error against a quarter of the body's tolerance, half
+                    // of what the net may take. A thread too long for the finer net keeps the
+                    // coarser one, whose edges may then be marched.
+                    match continued(self.approximation_tol_3d * SECTION_NET_SHARE) {
+                        Err(error) if !(error.is_unported_or_cancelled() || error.is_defect()) => {
+                            continued(self.approximation_tol_3d)?
+                        }
+                        made => made?,
+                    }
                 } else {
                     // (a margin of zero: the base itself)
                     extension_of(kernel, base, margin, round)?

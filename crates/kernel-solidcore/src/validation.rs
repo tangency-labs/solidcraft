@@ -120,12 +120,22 @@ pub(crate) enum Step {
 /// What the step about to check its result does. [`Step::Defer`] also tells the feature a check
 /// was left for its end.
 pub(crate) fn step() -> Step {
+    let step = planned();
+    if step == Step::Defer {
+        CURRENT.with(|c| {
+            if let Some(s) = c.borrow().as_deref() {
+                s.deferred.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    step
+}
+
+/// What [`step`] answers here, telling the feature nothing.
+fn planned() -> Step {
     CURRENT.with(|c| match c.borrow().as_deref() {
         Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
-        Some(s @ (Scope { mode: Validation::EachFeature, .. } | Scope { mode: Validation::Off, record: true, .. })) => {
-            s.deferred.store(true, Ordering::Relaxed);
-            Step::Defer
-        }
+        Some(Scope { mode: Validation::EachFeature, .. } | Scope { mode: Validation::Off, record: true, .. }) => Step::Defer,
         None | Some(Scope { mode: Validation::Off, .. }) => Step::Skip,
     })
 }
@@ -1185,11 +1195,72 @@ pub(crate) struct Known {
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
     /// decided on ([`decided_on`]), and what the repair refused, or the error it gave.
     pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
+    /// The body healed for a local modifier ([`healed_once`]), the last one made.
+    healed: Option<Box<Healed>>,
     /// Lids that could not close the holes in this body's faces for a round over them
     /// ([`solidcore_ops::CarryOnOps::closing`]): the lids, and the failure. A refused
     /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
     /// give up.
     pub(crate) unclosed: Vec<(Vec<solidcore_ops::Lids>, KernelError)>,
+}
+
+/// A body's heal ([`crate::heal::heal`]) and all it depends on beside the record.
+#[derive(Debug)]
+struct Healed {
+    under: HealedUnder,
+    made: Body,
+}
+
+#[derive(Debug, PartialEq)]
+struct HealedUnder {
+    /// The split lines kept apart.
+    keep: Vec<Vec<solidcore_record::Vec3>>,
+    /// The body's faces not proved, and whether this thread's results are asked for theirs.
+    unchecked: Vec<usize>,
+    asked: bool,
+    rigor: crate::rigor::Rigor,
+    /// What the heal did with its check: one made under each step was checked, one left to the
+    /// feature's end carries that.
+    step: Step,
+}
+
+/// `body` healed by `heal` ([`crate::heal::heal`] of it along its own split lines), made once for
+/// the same record, split lines, rigor and validation: an Offset Face edited or previewed again
+/// heals the same body each time. In turn, and not kept, for work that is traced or counted (what
+/// it does is its answer), and for a body another kernel holds; stopped work says so.
+pub(crate) fn healed_once(body: &Body, heal: impl FnOnce() -> Result<Body>) -> Result<Body> {
+    use solidcraft_smlib::{stop, trace};
+    if body.is_mesh()
+        || body.held_body().is_some()
+        || trace::current().is_some()
+        || stop::token().is_some_and(|t| t.counts_polls())
+        || stop::current().is_some_and(|s| s.is_stopped())
+    {
+        return heal();
+    }
+    let under = HealedUnder {
+        keep: body.split_keep().to_vec(),
+        unchecked: body.unchecked_faces(),
+        asked: crate::rigor::results_may_be_unchecked(),
+        rigor: crate::rigor::rigor(),
+        step: planned(),
+    };
+    let kept = body.known.lock().ok().and_then(|k| k.healed.as_ref().filter(|h| h.under == under).map(|h| h.made.clone()));
+    if let Some(made) = kept {
+        // What the heal tells this thread: the unproved faces it took in, and a check left for
+        // the feature's end.
+        crate::rigor::carries(&under.unchecked);
+        step();
+        return Ok(made);
+    }
+    let made = heal()?;
+    know(body, |k| k.healed = Some(Box::new(Healed { under, made: made.clone() })));
+    Ok(made)
+}
+
+/// The heal kept with `body` ([`healed_once`]), let go: it holds kernel forms of its own.
+pub(crate) fn take_healed(body: &Body) -> Option<Body> {
+    body.known.lock().ok()?.healed.take().map(|h| h.made)
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,

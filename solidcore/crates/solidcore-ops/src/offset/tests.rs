@@ -38,8 +38,26 @@ fn volume(b: &Body) -> f64 {
 }
 
 /// The record order of `b`: record face `i` is the kernel face `order.faces[i]`.
+///
+/// Panics at its caller, naming the kinds of the edge curves: a record refused says neither which
+/// body it was nor which curve.
+#[track_caller]
 fn order(b: &Body) -> Order {
-    b.to_record().unwrap().1
+    match b.to_record() {
+        Ok((_, order)) => order,
+        Err(e) => {
+            let brep = b.lock();
+            let mut kinds = std::collections::BTreeMap::new();
+            for &edge in brep.edge_list() {
+                let curve = solidcore::topology::edge::curve(&brep, edge).unwrap();
+                *kinds
+                    .entry(curve.map_or("no curve", |c| c.class_string()))
+                    .or_insert(0) += 1;
+            }
+            drop(brep);
+            panic!("{e:?}, edge curves {kinds:?}");
+        }
+    }
 }
 
 /// The record index (through `order`) of the face of `b` whose tight box `pick` accepts.
@@ -26678,6 +26696,663 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
             volume(&b)
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
+/// The pitch, and the radius of the root land, of [`chamfered_thread`].
+const THREAD_PITCH: f64 = 1.5;
+const THREAD_ROOT: f64 = 5.0;
+/// The mouth radius of its 45 degree chamfers.
+const THREAD_MOUTH: f64 = 5.108_253_175_473_055;
+
+/// The radius of its crest land: 5/8 of the sharp V's height (`P sqrt(3) / 2`) inside the root.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn thread_crest() -> f64 {
+    THREAD_ROOT - 5.0 / 8.0 * THREAD_PITCH * 3.0_f64.sqrt() / 2.0
+}
+
+/// The block 30 x 30 x `height` with an M10x1.5 internal thread through it about the axis
+/// at (15, 15) and a 45 degree chamfer at both its ends, as SolidCraft's Thread makes it: the
+/// hole at the crest radius, its rims chamfered, then the groove cut, a trapezoid with 30 degree
+/// flanks swept from a pitch below the block to a pitch above it, each flank one face. The
+/// sweep ends part way through a half turn except at heights that are multiples of 0.75. The
+/// faces on one surface are then joined, as SolidCraft joins them before an Offset Face.
+/// `rounded`: the block's four upright edges rounded 5, as on the reported part.
+fn chamfered_thread(height: f64, rounded: bool) -> Body {
+    threaded_block(height, rounded, true)
+}
+
+/// [`chamfered_thread`], its ends `chamfered` or left square.
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn threaded_block(height: f64, rounded: bool, chamfered: bool) -> Body {
+    use crate::sweep::{screw_sweep_with, Curve, ScrewSweepOptions, ScrewWalls};
+    let mut b = make_box([0.0; 3], [30.0, 30.0, height]).unwrap();
+    if rounded {
+        let uprights = [[0.0, 0.0], [30.0, 0.0], [0.0, 30.0], [30.0, 30.0]]
+            .map(|[x, y]| edge_at(&b, [x, y, height / 2.0]));
+        blend(&b, Blend::Round, &uprights, &[5.0], &[], Corners::Filled).unwrap();
+    }
+    let crest = thread_crest();
+    let hole = make_cylinder([15.0, 15.0, -1.0], crest, height + 2.0).unwrap();
+    b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    if chamfered {
+        let rims = [0.0, height].map(|z| edge_at(&b, [15.0, 15.0 + crest, z]));
+        let setback = [THREAD_MOUTH - crest];
+        blend(&b, Blend::Chamfer, &rims, &setback, &[], Corners::Filled).unwrap();
+    }
+
+    // the groove's section reaches 0.06 P past the crest into the hole
+    let inner = crest - 0.06 * THREAD_PITCH;
+    let root_half = THREAD_PITCH / 16.0;
+    let inner_half = root_half + (THREAD_ROOT - inner) / 3.0_f64.sqrt();
+    let corners = [
+        (inner, -inner_half),
+        (THREAD_ROOT, -root_half),
+        (THREAD_ROOT, root_half),
+        (inner, inner_half),
+    ]
+    .map(|(r, z)| [15.0, 15.0 + r, z - THREAD_PITCH]);
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: THREAD_PITCH * 1e-4,
+        walls: ScrewWalls::Joined,
+    };
+    let groove = screw_sweep_with(
+        &section,
+        [15.0, 15.0, -THREAD_PITCH],
+        [0.0, 0.0, 1.0],
+        THREAD_PITCH,
+        height / THREAD_PITCH + 2.0,
+        &options,
+    )
+    .unwrap();
+    b = crate::boolean::boolean(b, groove, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let b = crate::stitch::merge_faces(b, &o, &[]).unwrap();
+    store_straight_seams(&b);
+    b
+}
+
+/// Each seam that joining the faces of `b` left as a curve on its surface, which no record holds,
+/// as the straight spline it is over the same interval. SolidCraft reads the joined body through
+/// flat arrays before it moves a face, where these seams are splines too.
+#[allow(clippy::disallowed_methods)] // the fixture's own curves, not ops geometry
+fn store_straight_seams(b: &Body) {
+    use solidcore::curve::curve::{Curve, CurveKind};
+    use solidcore::nurbs::b_spline_curve::{
+        BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+    };
+    use solidcore::topology::edge;
+    let k = Kernel::default();
+    let mut brep = b.lock();
+    for e in brep.edge_list().to_vec() {
+        let seam = edge::curve(&brep, e).unwrap().unwrap();
+        if !matches!(seam.kind(), CurveKind::CrvOnSurf(_)) {
+            continue;
+        }
+        let over = edge::interval(&brep, e).unwrap();
+        let at = |s: f64| seam.evaluate_point(&k, over.evaluate(s)).unwrap();
+        let line = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &[at(0.0), at(1.0)],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[over.min(), over.max()],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        });
+        let line = Curve::from(line.unwrap());
+        for s in [0.25, 0.5, 0.75] {
+            let on = line.evaluate_point(&k, over.evaluate(s)).unwrap();
+            assert!((on - at(s)).length() < 1e-9, "a seam that is not straight");
+        }
+        brep.edge_mut(e).unwrap().curve = Some(line);
+    }
+}
+
+/// The record faces of [`chamfered_thread`]: its lands, its two flanks and its two chamfers.
+struct ThreadFaces {
+    lands: Vec<usize>,
+    flanks: Vec<usize>,
+    chamfers: Vec<usize>,
+}
+
+impl ThreadFaces {
+    /// Those of `b`, `height` high, through `o`: every face in the box round the thread. A
+    /// chamfer reaches the block's bottom or top, and a flank is on no analytic surface.
+    fn of(b: &Body, o: &Order, height: f64) -> Self {
+        let (record, _) = b.to_record().unwrap();
+        let mut found = Self {
+            lands: Vec::new(),
+            flanks: Vec::new(),
+            chamfers: Vec::new(),
+        };
+        for (i, x) in near_thread(b, o) {
+            if x.min.z < 1e-6 || x.max.z > height - 1e-6 {
+                found.chamfers.push(i);
+            } else if crate::datum::face_analytic(&record, i).is_ok() {
+                found.lands.push(i);
+            } else {
+                found.flanks.push(i);
+            }
+        }
+        assert_eq!((found.flanks.len(), found.chamfers.len()), (2, 2));
+        found
+    }
+
+    /// The whole thread and its chamfers.
+    fn all(&self) -> Vec<usize> {
+        [&self.lands[..], &self.flanks, &self.chamfers].concat()
+    }
+}
+
+/// The record faces of `b` (through `o`) that lie round the thread's axis, with their boxes.
+fn near_thread(b: &Body, o: &Order) -> Vec<(usize, Extent3d)> {
+    let k = Kernel::default();
+    let brep = b.lock();
+    o.faces
+        .iter()
+        .map(|&f| face_bounding_box(&k, &brep, f, true).unwrap())
+        .enumerate()
+        .filter(|(_, x)| x.min.x > 9.5 && x.max.x < 20.5 && x.min.y > 9.5 && x.max.y < 20.5)
+        .collect()
+}
+
+/// How far each kind of face of [`chamfered_thread`] moves, as Offset Face takes it: negative
+/// into the material.
+#[derive(Clone, Copy, Default)]
+struct ThreadMove {
+    lands: f64,
+    flanks: [f64; 2],
+    chamfers: f64,
+    /// How far the crest land moves beyond `lands`.
+    crest: f64,
+}
+
+impl ThreadMove {
+    /// The whole thread and its chamfers by `d`.
+    fn all(d: f64) -> Self {
+        Self {
+            lands: d,
+            flanks: [d; 2],
+            chamfers: d,
+            crest: 0.0,
+        }
+    }
+}
+
+/// The volume of [`chamfered_thread`] with its faces moved by `by`, from the thread's formulas and
+/// no kernel call.
+///
+/// A flank is the helicoid `z = c theta -+ (P/16 - t (r - R))`, `c = P / 2 pi`, `t = tan 30`. Its
+/// unit normal at radius r has the parts `t / s`, `c / (r s)` and `1 / s` along the radius, round
+/// the axis and along it, with `s^2 = 1 + t^2 + (c / r)^2`. So its point moved `e` into the
+/// material lies at the radius `hypot(r + e t / s, e c / (r s))`, and the screw motion turns it
+/// back to the angle it had. That gives the hole's radius against the height over half a pitch
+/// from the root's middle, held between the two lands. Every level cut of the thread is that
+/// curve turned once round the axis, so its area is pi times the mean square radius over a
+/// pitch, no radius being less than the chamfer's cone there; the areas are summed over the
+/// cones and the thread between them.
+///
+/// The sums' error is below 2e-5 mm^3 (against sums of 6 times as many steps). The stored flanks
+/// lie up to 1.5e-4 mm off their helicoids: kernel 0.72.0's volumes are within 2.5e-4 mm^3.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn thread_volume(height: f64, rounded: bool, by: ThreadMove) -> f64 {
+    const RADII: usize = 6000;
+    const TURNS: usize = 3000;
+    const LEVELS: usize = 600;
+    let (c, t) = (THREAD_PITCH / (2.0 * PI), 1.0 / 3.0_f64.sqrt());
+    let root = THREAD_ROOT - by.lands;
+    let crest = thread_crest() - by.lands - by.crest;
+    let mut squares: Vec<(f64, f64)> = Vec::new();
+    for flank in by.flanks {
+        let e = -flank;
+        // (height from the root's middle, radius), by rising height
+        let curve: Vec<(f64, f64)> = (0..=RADII)
+            .rev()
+            .map(|i| {
+                let r = 3.2 + 3.0 * i as f64 / RADII as f64;
+                let s = (1.0 + t * t + (c / r) * (c / r)).sqrt();
+                let (out, round) = (r + e * t / s, -e * c / (r * s));
+                let z = THREAD_PITCH / 16.0 - t * (r - THREAD_ROOT) + e / s;
+                (z - c * det::atan2(round, out), det::hypot(out, round))
+            })
+            .collect();
+        for i in 0..TURNS {
+            let z = (i as f64 + 0.5) / TURNS as f64 * THREAD_PITCH / 2.0;
+            let j = curve.partition_point(|p| p.0 < z).clamp(1, RADII);
+            let ((z0, r0), (z1, r1)) = (curve[j - 1], curve[j]);
+            let r = r0 + (r1 - r0) * (z - z0) / (z1 - z0);
+            let r = r.min(root).max(crest);
+            squares.push((r, r * r));
+        }
+    }
+    squares.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut sums = vec![0.0];
+    for (_, square) in &squares {
+        sums.push(sums[sums.len() - 1] + square);
+    }
+    // the mean square radius over a pitch where the cone's radius is `cone`
+    let mean = |cone: f64| {
+        let inside = squares.partition_point(|p| p.0 < cone);
+        (cone * cone * inside as f64 + sums[squares.len()] - sums[inside]) / squares.len() as f64
+    };
+    let mouth = THREAD_MOUTH - 2.0_f64.sqrt() * by.chamfers;
+    let depth = (mouth - crest).max(0.0);
+    let cones: f64 = (0..LEVELS)
+        .map(|i| mean(mouth - (i as f64 + 0.5) / LEVELS as f64 * depth))
+        .sum();
+    let hole = 2.0 * depth * cones / LEVELS as f64 + (height - 2.0 * depth) * mean(0.0);
+    let corners = if rounded { (4.0 - PI) * 25.0 } else { 0.0 };
+    (900.0 - corners) * height - PI * hole
+}
+
+/// What is wrong with `b`, a thread moved to a body of volume `want`: nothing for one closed,
+/// valid solid within 2e-3 mm^3 of it (eight times what kernel 0.72.0 differs by; the smallest
+/// move tested, 0.01, changes the volume by 4.7).
+fn moved_thread_fault(b: &Body, want: f64) -> Option<String> {
+    let got = volume(b);
+    if (got - want).abs() > 2e-3 {
+        return Some(format!("volume {got}, not {want}"));
+    }
+    if let Err(e) = b.check_solid() {
+        return Some(format!("not a solid: {e:?}"));
+    }
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    let sound = report.failures == 0 && b.is_manifold_solid().unwrap();
+    (!sound || b.solid_count().unwrap() != 1)
+        .then(|| format!("not one valid solid: {}", report.text))
+}
+
+/// A copy of `b` with `faces` (through its [`order`]) moved `d`, or the refusal, which must leave
+/// the copy as it was.
+fn thread_moved(b: &Body, faces: &[usize], d: f64) -> Result<Body, Error> {
+    let copy = b.copy().unwrap();
+    let (before, counts) = (volume(&copy), copy.counts().unwrap());
+    match offset_faces(&copy, &order(&copy), faces, d) {
+        Ok(()) => Ok(copy),
+        Err(e) => {
+            assert_eq!(volume(&copy), before, "{d}: {e:?} changed the body");
+            assert_eq!(copy.counts().unwrap(), counts, "{d}: {e:?}");
+            copy.check_solid().unwrap();
+            Err(e)
+        }
+    }
+}
+
+/// How many faces of `b` are flanks moved by the exact screw route: each keeps the section it
+/// was moved from, which that route alone writes, and only where it has certified the reach
+/// (`screw_reach::prepare_offset`). The general route's flanks keep none.
+fn exactly_moved_flanks(b: &Body) -> usize {
+    let o = order(b);
+    let brep = b.lock();
+    o.faces
+        .iter()
+        .filter(|&&f| {
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            surface
+                .kept_sweep()
+                .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+        })
+        .count()
+}
+
+/// What is wrong with moving the whole of `b`, a [`chamfered_thread`], and its chamfers by each
+/// of `distances`: nothing where each gives the closed form's volume by the exact route.
+///
+/// The faces, edges and vertices stay as they were for moves under 0.08. Further on they need not:
+/// moved 0.0884 in, the root land's end turns back past the seam its cylinder starts at, and
+/// moved 0.1084 out the crest land's end passes the hole's seam, so a land may be cut there once
+/// more. Such a cut adds as many faces and vertices as edges, and the lands have 4 ends.
+fn whole_thread_faults(b: &Body, height: f64, rounded: bool, distances: &[f64]) -> Vec<String> {
+    let faces = ThreadFaces::of(b, &order(b), height).all();
+    let counts = b.counts().unwrap();
+    let euler = |[f, e, v]: [usize; 3]| (f + v).abs_diff(e);
+    let mut wrong = Vec::new();
+    for &d in distances {
+        eprintln!("the whole thread by {d}");
+        let moved = match thread_moved(b, &faces, d) {
+            Ok(moved) => moved,
+            Err(e) => {
+                wrong.push(format!("{d}: refused, {e:?}"));
+                continue;
+            }
+        };
+        let want = thread_volume(height, rounded, ThreadMove::all(d));
+        wrong.extend(moved_thread_fault(&moved, want).map(|why| format!("{d}: {why}")));
+        let exact = exactly_moved_flanks(&moved);
+        if exact != 2 {
+            wrong.push(format!("{d}: {exact} of 2 flanks moved by the exact route"));
+        }
+        let now = moved.counts().unwrap();
+        let kept = if d.abs() < 0.08 {
+            now == counts
+        } else {
+            euler(now) == euler(counts) && now[0].abs_diff(counts[0]) <= 4
+        };
+        if !kept {
+            wrong.push(format!("{d}: {counts:?} became {now:?}"));
+        }
+    }
+    wrong
+}
+
+/// [`thread_volume`] against volumes measured apart from it: SolidCraft's with kernel 0.72.0, of
+/// the reported part as drawn, moved 0.05 either way, and with only its flanks moved.
+#[test]
+fn the_chamfered_thread_volume_formula_gives_the_measured_volumes() {
+    let flanks = ThreadMove {
+        flanks: [-0.05; 2],
+        ..ThreadMove::default()
+    };
+    for (by, measured) in [
+        (ThreadMove::default(), 8_122.130_450),
+        (ThreadMove::all(-0.05), 8_098.749_746),
+        (ThreadMove::all(0.05), 8_145.211_109),
+        (flanks, 8_105.885_555),
+    ] {
+        let v = thread_volume(10.0, true, by);
+        assert!((v - measured).abs() < 5e-4, "{v} vs {measured}");
+    }
+}
+
+/// A whole internal thread is moved into the material with the chamfers at both its ends,
+/// on the reported part, by the exact route. Past 0.0626 mm it was refused, and up to there it
+/// went the slow general way.
+#[test]
+fn a_whole_thread_moves_with_the_chamfers_at_both_its_ends() {
+    all_fixes();
+    let b = chamfered_thread(10.0, true);
+    let drawn = thread_volume(10.0, true, ThreadMove::default());
+    assert_eq!(moved_thread_fault(&b, drawn), None);
+    assert_eq!(exactly_moved_flanks(&b), 0);
+    let wrong = whole_thread_faults(&b, 10.0, true, &[-0.05, -0.01, -0.1, -0.2]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The other moves of the reported part: just past the old limit, near the limits of its shape
+/// (0.324054 in, 0.162089 out), and out of the material.
+#[test]
+fn a_whole_thread_moves_with_its_chamfers_up_to_its_limits() {
+    all_fixes();
+    let b = chamfered_thread(10.0, true);
+    let wrong = whole_thread_faults(&b, 10.0, true, &[-0.0627, -0.32, 0.05, 0.14, 0.16]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The move that closes the crest land (0.324054 into the material) or the root land (0.162089
+/// out of it) ends the thread's shape: just past either it is refused and the body stays.
+#[test]
+fn a_chamfered_thread_moved_past_a_land_is_refused() {
+    all_fixes();
+    let b = chamfered_thread(10.0, false);
+    let faces = ThreadFaces::of(&b, &order(&b), 10.0).all();
+    for d in [-0.33, 0.17] {
+        assert!(thread_moved(&b, &faces, d).is_err(), "{d} was built");
+    }
+}
+
+/// The block 10.6875 high, whose groove ends an eighth of a turn past a whole one.
+#[test]
+fn a_chamfered_thread_ending_part_way_round_moves() {
+    all_fixes();
+    let b = chamfered_thread(10.6875, false);
+    let wrong = whole_thread_faults(&b, 10.6875, false, &[-0.2]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The thread moved into the material without its chamfers. Up to 0.108253 the root stays inside
+/// the chamfers' mouths. Past that the groove opens through the block's top and bottom, so the
+/// thread's ends are other edges: that move is built right or refused.
+#[test]
+fn a_thread_moves_between_chamfers_that_stay() {
+    all_fixes();
+    let b = chamfered_thread(10.0, false);
+    let faces = ThreadFaces::of(&b, &order(&b), 10.0);
+    let thread = [&faces.lands[..], &faces.flanks].concat();
+    let mut wrong = Vec::new();
+    for (d, must_build) in [(-0.05, true), (-0.1, true), (-0.2, false)] {
+        let by = ThreadMove {
+            chamfers: 0.0,
+            ..ThreadMove::all(d)
+        };
+        let want = thread_volume(10.0, false, by);
+        match thread_moved(&b, &thread, d) {
+            Ok(moved) => {
+                wrong.extend(moved_thread_fault(&moved, want).map(|why| format!("{d}: {why}")));
+            }
+            Err(e) if must_build => wrong.push(format!("{d}: refused, {e:?}")),
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One flank alone, and a thread a cross hole runs into: each is built right or refused with the
+/// body as it was. The cross hole (radius 1, from the side x = 30 into the thread) stays where
+/// it is, so moving the thread and drilling the hole give one body in either order.
+#[test]
+fn a_thread_moved_in_part_or_with_a_cross_hole_is_built_right_or_refused() {
+    all_fixes();
+    let d = -0.05;
+    let b = chamfered_thread(10.0, false);
+    let faces = ThreadFaces::of(&b, &order(&b), 10.0);
+    match thread_moved(&b, &faces.flanks[..1], d) {
+        Ok(moved) => {
+            // (the part is the same turned end over end, so either flank gives this volume)
+            let one = ThreadMove {
+                flanks: [d, 0.0],
+                ..ThreadMove::default()
+            };
+            let want = thread_volume(10.0, false, one);
+            assert_eq!(moved_thread_fault(&moved, want), None);
+        }
+        Err(e) => println!("one flank: refused, {e:?}"),
+    }
+
+    let drilled = |b: Body| {
+        let drill = make_cylinder([0.0; 3], 1.0, 16.0).unwrap();
+        // z to x, from the thread's axis at half the height (rows: the images of x, y and z)
+        drill
+            .transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [15.0, 15.0, 5.0, 1.0],
+            ])
+            .unwrap();
+        crate::boolean::boolean(b, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let want = volume(&drilled(thread_moved(&b, &faces.all(), d).unwrap()));
+    let b = drilled(b);
+    // (the hole may cut a flank in two, so the faces are taken by their boxes alone)
+    let picked: Vec<usize> = near_thread(&b, &order(&b))
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    match thread_moved(&b, &picked, d) {
+        Ok(moved) => assert_eq!(moved_thread_fault(&moved, want), None),
+        Err(e) => println!("cross hole: refused, {e:?}"),
+    }
+}
+
+/// The work of moving a thread with its chamfers, in fuel (a count of the kernel's work, not a
+/// time), grows no faster than the thread: 16 mm of it costs at most 4 times what 4 mm costs. The
+/// longer move stops at that limit.
+#[test]
+fn moving_a_chamfered_thread_costs_work_in_proportion_to_its_length() {
+    use crate::fuel::{counting, within, Fuel};
+    all_fixes();
+    let work = |height: f64, limit: Fuel| {
+        let b = chamfered_thread(height, false);
+        let o = order(&b);
+        let faces = ThreadFaces::of(&b, &o, height).all();
+        counting(|| {
+            within(limit, || {
+                offset_faces_with(&b, &o, &faces, -0.05, Contract::Closed)
+            })
+        })
+    };
+    let (moved, short) = work(4.0, Fuel::Unlimited);
+    moved.unwrap();
+    let (moved, long) = work(16.0, Fuel::Limit(4 * short));
+    println!("fuel: 4 mm {short}, 16 mm {long}");
+    moved.unwrap_or_else(|e| panic!("over 4 times {short} fuel: {e:?}"));
+}
+
+/// Moving a thread with its chamfers takes at most 4 times the fuel of making it (the hole, the
+/// chamfers, the sweep and the cut).
+#[test]
+fn moving_a_chamfered_thread_costs_a_few_times_making_it() {
+    use crate::fuel::{counting, within, Fuel};
+    all_fixes();
+    let (b, made) = counting(|| chamfered_thread(10.0, false));
+    let o = order(&b);
+    let faces = ThreadFaces::of(&b, &o, 10.0).all();
+    let (moved, spent) = counting(|| {
+        within(Fuel::Limit(4 * made), || {
+            offset_faces_with(&b, &o, &faces, -0.05, Contract::Closed)
+        })
+    });
+    println!("fuel: made {made}, moved {spent}");
+    moved.unwrap_or_else(|e| panic!("over 4 times {made} fuel: {e:?}"));
+}
+
+/// A thread moved with its faces kept (`thread_in_place`).
+mod thread_in_place {
+    use super::*;
+    use crate::session::with_body;
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::FaceId;
+
+    /// A move by the kernel's face offset alone, and what it did.
+    struct Moved {
+        body: Body,
+        /// Every face of the moved body is one the body had. The general operation builds
+        /// every face anew and copies them in; only the move in place keeps them.
+        kept: bool,
+        /// Start points of surface intersections found, solved or not.
+        intersections: u64,
+        /// Trims dropped from a curve.
+        drops: u64,
+    }
+
+    fn moved(b: &Body, picked: &[usize], d: f64) -> Moved {
+        let body = b.copy().unwrap();
+        let picked: Vec<FaceId> = {
+            let o = order(&body);
+            picked.iter().map(|&i| o.faces[i]).collect()
+        };
+        let (mut kept, mut intersections, mut drops) = (false, 0, 0);
+        with_body("OffsetFaces", &body, |k, brep| {
+            let before = brep.face_list().to_vec();
+            k.work_counters.reset();
+            OffsetFacesExecutive::new().offset_faces(k, brep, &picked, d)?;
+            kept = brep.face_list().iter().all(|f| before.contains(f));
+            let work = &k.work_counters;
+            intersections = work.ssi_starts_solved() + work.ssi_starts_skipped();
+            drops = work.uv_trim_builds();
+            Ok(true)
+        })
+        .unwrap();
+        Moved {
+            body,
+            kept,
+            intersections,
+            drops,
+        }
+    }
+
+    fn fault(moved: &Moved, want: f64) -> Option<String> {
+        moved_thread_fault(&moved.body, want)
+    }
+
+    /// The reported part moved by 0.01, which no corner leaves its piece at, and by 0.05, where one
+    /// root corner passes a split of its land, joined first: the closed form's volume, one valid
+    /// solid, on the faces it had. No face is intersected with another, and at most one trim is
+    /// dropped for each side of each edge.
+    #[test]
+    fn a_whole_thread_with_chamfers_moves_on_its_own_faces() {
+        all_fixes();
+        let b = chamfered_thread(10.0, true);
+        let faces = ThreadFaces::of(&b, &order(&b), 10.0).all();
+        let counts = b.counts().unwrap();
+        for d in [-0.01, -0.05] {
+            let m = moved(&b, &faces, d);
+            assert_eq!(
+                fault(&m, thread_volume(10.0, true, ThreadMove::all(d))),
+                None,
+                "{d}"
+            );
+            assert!(m.kept, "{d}: not moved in place");
+            assert_eq!(m.intersections, 0, "{d}");
+            assert!(
+                m.drops <= 2 * counts[1] as u64,
+                "{d}: {} trims dropped",
+                m.drops
+            );
+        }
+        assert_eq!(moved(&b, &faces, -0.01).body.counts().unwrap(), counts);
+    }
+
+    /// How a thread between two square ends moves: nothing of it is a chamfer (a mouth inside
+    /// the crest leaves [`thread_volume`]'s cones no depth).
+    fn square_ended(d: f64) -> ThreadMove {
+        ThreadMove {
+            chamfers: 1.0,
+            ..ThreadMove::all(d)
+        }
+    }
+
+    /// The same thread with square ends: right whichever way it is moved.
+    #[test]
+    fn a_thread_between_two_planes_moves() {
+        all_fixes();
+        let b = threaded_block(10.0, false, false);
+        let faces: Vec<usize> = near_thread(&b, &order(&b))
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        for d in [-0.01, -0.05] {
+            let m = moved(&b, &faces, d);
+            assert_eq!(
+                fault(&m, thread_volume(10.0, false, square_ended(d))),
+                None,
+                "{d}"
+            );
+        }
+    }
+
+    /// A flat end that moves with the thread moves the block's sides too: that is left to the
+    /// general operation, which gives the closed form's volume of the block that much lower.
+    #[test]
+    fn a_thread_whose_end_moves_is_left_to_the_general_move() {
+        all_fixes();
+        let b = threaded_block(10.0, false, false);
+        let o = order(&b);
+        let mut faces: Vec<usize> = near_thread(&b, &o).into_iter().map(|(i, _)| i).collect();
+        faces.push(face(&b, &o, |x| x.min.z > 9.9 && x.max.x - x.min.x > 25.0));
+        let d = -0.01;
+        let m = moved(&b, &faces, d);
+        assert_eq!(
+            fault(&m, thread_volume(10.0 + d, false, square_ended(d))),
+            None
+        );
+        assert!(!m.kept);
     }
 }
 

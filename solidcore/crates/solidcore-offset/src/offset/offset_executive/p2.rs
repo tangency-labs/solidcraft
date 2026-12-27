@@ -163,6 +163,70 @@ fn put_trims_back(b: &mut Brep, trims: &[(EdgeuseId, crate::curve::curve::Curve)
     Ok(())
 }
 
+/// Of the trims `held` by an offset flank's uses, those that lie on `surface`, the flank's own
+/// net or its extension: over `domain`, and lifting within half their edge's tolerance of its
+/// curve at equal parameters, enclosed. The two nets share the profile and turn parameters, and
+/// the mate made these trims on the extension, so they need not be dropped and fitted again
+/// there, nor their edges raised for the fit.
+///
+/// # Errors
+///
+/// Those of the topology queries; the kernel's unported and cancelled statuses.
+fn thread_wall_trims(
+    k: &Kernel,
+    b: &Brep,
+    held: &[(EdgeuseId, crate::curve::curve::Curve)],
+    surface: &crate::surface::surface::Surface,
+    domain: &Extent2d,
+) -> Result<Vec<(EdgeuseId, crate::curve::curve::Curve)>> {
+    use crate::surface::surface::{exact_pieces::certified_lift, Surface, SurfaceKind};
+
+    let SurfaceKind::BSpline(net) = surface.kind() else {
+        return Ok(Vec::new());
+    };
+    // the net as it is written, without its definition
+    let chart = Surface::from(net.copy());
+    let mut trims = Vec::new();
+    for (use_id, trim) in held {
+        let Some(id) = eu::edge(b, *use_id)? else {
+            continue;
+        };
+        let edge = b.edge(id)?;
+        let Some(space) = edge.curve.as_ref() else {
+            continue;
+        };
+        let span = edge.interval;
+        let bounds = crate::error::ignored(trim.certified_bounding_box(k, &span))?.flatten();
+        if !bounds.is_some_and(|bounds| {
+            Extent2d::from_extent3d(&bounds).is_contained_by(domain, crate::math::EFF_ZERO)
+        }) {
+            continue;
+        }
+        let zone = 0.5 * edge.tolerance;
+        let lift = certified_lift(k, &chart, trim, space, span, zone);
+        if crate::error::ignored(lift)?.is_some() {
+            trims.push((*use_id, as_written(trim.clone())));
+        }
+    }
+    Ok(trims)
+}
+
+/// A helix's trim on a flank is a line written on the knots of the helix. The body check counts
+/// a line's end knots by its own degree and refuses it, so a trim that stays on an edge is the
+/// spline it is written as: the same points at the same parameters.
+pub(in crate::offset) fn as_written(
+    trim: crate::curve::curve::Curve,
+) -> crate::curve::curve::Curve {
+    use crate::curve::curve::{Curve, CurveKind};
+    let spline = match trim.kind() {
+        CurveKind::Line(line) => line.base().gw_nurb().map(|nurb| {
+            crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(nurb.clone(), 2, false)
+        }),
+        _ => None,
+    };
+    spline.map_or(trim, Curve::from)
+}
+
 /// The already constructed trims that can follow an extended thread cylinder.
 /// Keep a trim only when its whole domain lies on the replacement and its lift
 /// stays within half the current edge tolerance at the same parameters.
@@ -2725,6 +2789,10 @@ impl OffsetExecutive {
             self.find_left_recesses(kernel, original)?;
         }
         let faces = bp1::faces(original, None)?;
+        // Not upstream: the reaches' longest bounds, beside each other
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.bound_net_edges_ahead(kernel, original, &faces)?;
+        }
         for id in faces {
             kernel.check_cancelled(OP_EXTENDED)?;
             if self.shell_faces().contains(&id) {
@@ -3378,6 +3446,22 @@ impl OffsetExecutive {
             } else {
                 None
             };
+            // A certified thread the stitch closed into one solid: the stitch has just found its
+            // outside. Regions change only where `make_manifold` deletes a face, so with every
+            // face kept that is still the outside, and no ray is fired to find it again.
+            let outside_of = |b: &Brep| -> Result<Option<RegionId>> {
+                let regions = bp1::regions(b, None)?;
+                let head = regions.first().copied();
+                Ok(head.filter(|_| regions.len() == 2 && b.infinite_region() == head))
+            };
+            let closed_thread = if self.has_thread_reach() {
+                match outside_of(&result)? {
+                    Some(outside) => Some((outside, bp1::faces(&result, None)?)),
+                    None => None,
+                }
+            } else {
+                None
+            };
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
@@ -3399,7 +3483,14 @@ impl OffsetExecutive {
                 .is_some()
             };
             if manifold_ok {
-                if bp1::regions(&result, None)?.len() > 1 {
+                let outside_stands = match &closed_thread {
+                    Some((outside, faces)) => {
+                        outside_of(&result)? == Some(*outside)
+                            && bp1::faces(&result, None)? == *faces
+                    }
+                    None => false,
+                };
+                if !outside_stands && bp1::regions(&result, None)?.len() > 1 {
                     let previous = result.editing_enabled();
                     result.set_editing_enabled(false);
                     let status = stitch::find_and_set_infinite_region(
@@ -5426,6 +5517,16 @@ impl OffsetExecutive {
                 } else {
                     Vec::new()
                 };
+                // A certified thread's flank keeps the trims its mates gave it.
+                let wall_trims = if self.has_thread_reach()
+                    && surface
+                        .kept_sweep()
+                        .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+                {
+                    face_trims(&temporary, id, |_| true)?
+                } else {
+                    Vec::new()
+                };
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
@@ -5449,7 +5550,13 @@ impl OffsetExecutive {
                         &extension_domain,
                     )?
                 } else {
-                    Vec::new()
+                    thread_wall_trims(
+                        kernel,
+                        &temporary,
+                        &wall_trims,
+                        &extension,
+                        &extension_domain,
+                    )?
                 };
                 // cpp:1639: UNSURE retains the original; FALSE suppresses UV trim
                 // creation. The optional modified-face list is not requested.
@@ -5542,6 +5649,13 @@ impl OffsetExecutive {
                     &extension_domain,
                     crate::math::EFF_ZERO,
                     || {
+                        let on_own_net = thread_wall_trims(
+                            kernel,
+                            &temporary,
+                            &wall_trims,
+                            &original_surface,
+                            &original_domain,
+                        )?;
                         let restored = crate::geom::context::Context::with_notification_context(
                             kernel,
                             |kernel, context| {
@@ -5563,7 +5677,8 @@ impl OffsetExecutive {
                             },
                         )?;
                         drop(restored);
-                        put_trims_back(&mut temporary, kept_trims)
+                        put_trims_back(&mut temporary, kept_trims)?;
+                        put_trims_back(&mut temporary, &on_own_net)
                     },
                 )?;
             }
