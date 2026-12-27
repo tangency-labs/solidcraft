@@ -1522,6 +1522,9 @@ fn exact_class_reading(
         }
     }
     let Some(support) = AnalyticSupport::of(surface) else {
+        if let Some(implicit) = crate::surface::extend::unlabelled_cone_implicit(k, surface)? {
+            return Ok(Some(Exact::Quadric(implicit)));
+        }
         return Ok(net::Net::of(k, surface, tolerance)?.map(|n| Exact::Net(std::rc::Rc::new(n))));
     };
     let equation = support.implicit();

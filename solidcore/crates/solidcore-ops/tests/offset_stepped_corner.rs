@@ -12,6 +12,8 @@ use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
+mod common;
+
 /// The solid over the polygon `points` of `plane`, from `start` to `end` along its normal.
 fn prism(plane: &Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
     let corners: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
@@ -264,6 +266,99 @@ fn a_wall_beside_a_fold_that_runs_almost_along_it_moves_out() {
             offset_faces(&b, &order, &[wall.expect("a wall")], d)
                 .unwrap_or_else(|e| panic!("{off} degrees, out by {d}: {e:?}"));
             is_right(&b, over_a_folded_floor(&plan(d), corner, across, height));
+        }
+    }
+}
+
+/// A plate with a disc about one corner and a bevel at the far end of the side meeting the disc
+/// (tangency-labs/solidcraft#41831). Moving that side inward past the bevel runs two passes: the
+/// first closes the bevel and leaves the extended cylinder as an unlabelled B-spline; the second
+/// must still extend it round its cylinder (giving the exact volume or refusing), never straight
+/// along its tangent.
+#[test]
+fn plate_side_moved_along_disc_past_bevel() {
+    use solidcore_record::Seg2;
+    common::all_fixes();
+    let hand_volume = |w: f64, h: f64, bev: f64, r: f64, z: f64, d: f64| {
+        let disc = std::f64::consts::PI * r * r;
+        let rem_bev = 0.5 * (bev - d).max(0.0).powi(2);
+        let plate = (w - d) * h - rem_bev;
+        let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).asin());
+        let overlap = 0.25 * disc - strip;
+        z * (disc + plate - overlap)
+    };
+    let make = |w: f64, h: f64, bev: f64, r: f64, z: f64| {
+        let v = Vec2::new;
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: v(0.0, 0.0),
+                    radius: r,
+                    start: 0.0,
+                    sweep: 1.5 * std::f64::consts::PI,
+                },
+                Seg2::Line {
+                    a: v(0.0, -r),
+                    b: v(0.0, -(h - bev)),
+                },
+                Seg2::Line {
+                    a: v(0.0, -(h - bev)),
+                    b: v(bev, -h),
+                },
+                Seg2::Line {
+                    a: v(bev, -h),
+                    b: v(w, -h),
+                },
+                Seg2::Line {
+                    a: v(w, -h),
+                    b: v(w, 0.0),
+                },
+                Seg2::Line {
+                    a: v(w, 0.0),
+                    b: v(r, 0.0),
+                },
+            ],
+        };
+        let region = Region2 {
+            outer,
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], 0.0, z).unwrap()
+    };
+    let cases = [
+        (
+            50.0,
+            44.0,
+            4.0,
+            14.0,
+            10.0,
+            &[3.0, 5.0, 6.0][..],
+            &[8.0, 10.0, 12.0][..],
+        ),
+        (60.0, 50.0, 5.0, 16.0, 8.0, &[3.0, 7.0][..], &[13.0][..]),
+    ];
+    for (w, h, bev, r, z, exact, refused) in cases {
+        let pick_y = -0.5 * (r + (h - bev));
+        for &d in exact {
+            let b = make(w, h, bev, r, z);
+            let order = b.to_record().unwrap().1;
+            let side = b
+                .face_at(&order, [0.0, pick_y, 0.5 * z], 1e-3)
+                .unwrap()
+                .unwrap();
+            offset_faces(&b, &order, &[side], -d).unwrap();
+            is_right(&b, hand_volume(w, h, bev, r, z, d));
+        }
+        for &d in refused {
+            let b = make(w, h, bev, r, z);
+            let order = b.to_record().unwrap().1;
+            let side = b
+                .face_at(&order, [0.0, pick_y, 0.5 * z], 1e-3)
+                .unwrap()
+                .unwrap();
+            if offset_faces(&b, &order, &[side], -d).is_ok() {
+                is_right(&b, hand_volume(w, h, bev, r, z, d));
+            }
         }
     }
 }

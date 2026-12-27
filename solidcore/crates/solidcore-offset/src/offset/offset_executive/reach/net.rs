@@ -370,6 +370,18 @@ impl Net {
         tolerance: f64,
         net_used: bool,
     ) -> Result<Option<Self>> {
+        if crate::surface::extend::unlabelled_cone_implicit(k, surface)?.is_some() {
+            return Ok(None);
+        }
+        Self::of_bare_ruled(k, surface, tolerance, net_used)
+    }
+
+    fn of_bare_ruled(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+        net_used: bool,
+    ) -> Result<Option<Self>> {
         if !matches!(
             surface.kind(),
             SurfaceKind::BSpline(_)
@@ -4191,7 +4203,7 @@ mod tests {
     }
 
     fn net(k: &Kernel, s: &Surface) -> Net {
-        Net::of(k, s, 0.0).unwrap().unwrap()
+        Net::of_bare_ruled(k, s, 0.0, false).unwrap().unwrap()
     }
 
     fn holds(x: Ivl, want: f64) -> bool {
@@ -4296,8 +4308,42 @@ mod tests {
     /// rounding.
     #[test]
     fn the_extension_model_is_the_ruled_extension_the_executive_builds() {
+        // An unlabelled quarter cylinder is now extended around its cylinder rather than along
+        // ruled tangent lines: `Net::of` declines it (so `exact_class` handles it as a quadric)
+        // and the built extension stays on `x^2 + y^2 = 4`.
+        let k = Kernel::default();
+        let cyl = quarter_cylinder();
+        assert!(Net::of(&k, &cyl, 0.0).unwrap().is_none());
+        let built = cyl
+            .extended_sides_keeping_parameters(
+                &k,
+                &BoxSide::ALL,
+                crate::surface::extend::Continuity::Ruled,
+                1.5,
+            )
+            .unwrap()
+            .surface;
+        let dom = built.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (dom.min(), dom.max());
+        let mut checked = 0_usize;
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let u = lo.x + (hi.x - lo.x) * f64::from(i) / 8.0;
+                let v = lo.y + (hi.y - lo.y) * f64::from(j) / 8.0;
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    continue;
+                }
+                let x = built
+                    .evaluate_point(&k, crate::geom::vector2d::Point2::new(u, v))
+                    .unwrap();
+                let err = (x.x.hypot(x.y) - 2.0).abs();
+                assert!(err < 1e-9, "({u}, {v}): radius err {err}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 32, "{checked}");
+
         let cases = [
-            (quarter_cylinder(), 1.5, Form::Lines),
             (uneven_bump(), 1.0, Form::Lines),
             (uneven_bump(), 200.0, Form::Product),
         ];
@@ -4647,7 +4693,7 @@ mod tests {
     #[test]
     fn net_bits_tracks_geometry_and_tolerance() {
         let k = Kernel::default();
-        let surf = quarter_cylinder();
+        let surf = uneven_bump();
         let a = Net::of(&k, &surf, 1e-6).unwrap().unwrap();
         let b = Net::of(&k, &surf, 1e-6).unwrap().unwrap();
         let c = Net::of(&k, &surf, 2e-6).unwrap().unwrap();

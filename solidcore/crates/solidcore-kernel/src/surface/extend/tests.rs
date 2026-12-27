@@ -4722,6 +4722,51 @@ fn a_torus_carried_on_twice_stays_on_its_torus() {
     }
 }
 
+/// A cylinder or cone extended once is an unlabelled B-spline (tangency-labs/solidcraft#41831).
+/// Extending it a second time must still recognise its cylinder/cone and continue round its axis
+/// rather than straight along its tangent.
+#[test]
+fn a_cylinder_and_cone_carried_on_twice_stay_on_their_analytic() {
+    use crate::surface::cone::Cone;
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    for (top_r, swap_uv) in [(14.0, false), (14.0, true), (12.0, false), (12.0, true)] {
+        let mut c = Cone::create_canonical(&kk, &pl, 14.0, top_r, 10.0, false, swap_uv).unwrap();
+        c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 270.0, 10.0))
+            .unwrap();
+        let s = Surface::from(c);
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = on
+        else {
+            panic!("not a cone: {on:?}");
+        };
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 6.0)
+            .unwrap()
+            .surface;
+        assert!(matches!(once.kind(), SurfaceKind::BSpline(_)));
+        let twice = once
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 3.0)
+            .unwrap()
+            .surface;
+        let SurfaceKind::BSpline(grown) = twice.kind() else {
+            panic!("not a B-spline: {:?}", twice.kind());
+        };
+        let off = |x: Vec3| {
+            let d = x - origin;
+            let h = axis.dot(d);
+            (d - axis * h).length() - (radius + tan_angle * h)
+        };
+        on_its_analytic(grown, &on, off, 1e-11);
+    }
+}
+
 /// [`Surface::distance_is_uniform`] on every kind and side (#32916).
 #[test]
 fn distance_is_uniform_on_every_kind_and_side() {
