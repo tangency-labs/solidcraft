@@ -2760,12 +2760,14 @@ mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
+mod coaxial_tori_rounds_saved;
 mod coil_touches_rod_saved;
 mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
 mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
+mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod crossing_cylinders_touching_saved;
@@ -2774,6 +2776,7 @@ mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod cut_a_hair_off_two_ways;
 mod cut_round_press_pull_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
@@ -2782,6 +2785,7 @@ mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extend_beside;
 mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
@@ -2791,6 +2795,7 @@ mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
+mod fillet_rim_touching_a_foot_saved;
 mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
@@ -2824,6 +2829,7 @@ pub(crate) mod large_step_import;
 mod leaning_common_saved;
 mod leaning_loft_shell_saved;
 mod leg_foot_cut_saved;
+mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
@@ -2841,11 +2847,14 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod near_crossings_saved;
+mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
+mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2856,6 +2865,7 @@ mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
+mod old_sections_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2872,6 +2882,7 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
+mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod ring_lost_saved;
@@ -2891,6 +2902,7 @@ mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
+mod shell_bar_across_edge_saved;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
@@ -2900,8 +2912,11 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_one_face_round;
 mod shell_post_with_a_side_boss;
+mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
+mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
@@ -2933,6 +2948,7 @@ mod thin_slab_kept_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod torus_seam_touched_saved;
+mod touching_holes_saved;
 mod transform_face_through_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
@@ -2942,6 +2958,8 @@ mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
 mod window_round_saved;
 mod xz_plane;
+
+mod lid_block_cavity_saved;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
 /// (c2, r2) cross: the triangle of its contacts and the corner, less the three circular segments.
@@ -6538,6 +6556,80 @@ fn a_mesh_body_is_named_as_not_measured_in_a_section() {
     assert!(r["unmeasured"][0]["reason"].as_str().unwrap().contains("mesh body"), "{r}");
 }
 
+/// A 60 × 36 × 30 block with a hole of radius 8 through it, and a pin of radius 5 and height 20
+/// standing free in the hole.
+fn block_with_a_pin() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base":[30,18,-1],"axis":"Z","radius":8,"height":32,"operation":"cut","targets":["Block"]})).unwrap();
+    s.execute("solid.cylinder", &json!({"base":[30,18,5],"axis":"Z","radius":5,"height":20,"operation":"new","body_name":"Pin"})).unwrap();
+    s
+}
+
+/// Look At faces a section's cut from its open side, centred on the middle of the cut, for a plane
+/// on show, a hidden one and a saved section; asked again, from the other side (#40153).
+#[test]
+fn look_at_faces_a_section_squarely() {
+    let mut s = block_with_a_pin();
+    let start = solidcraft_viewport::Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
+    let face = |s: &mut Session, section: Value, camera: &solidcraft_viewport::Camera| {
+        s.execute("view.normal_to", &json!({"section": section, "camera": camera})).unwrap();
+        s.camera.unwrap()
+    };
+    // The cut at y = 18 spans x 0 to 60 and z 0 to 30; flipped, the plane hides what lies at y < 18.
+    s.execute("inspect.section", &json!({"plane":"XZ","at":18,"flip":true})).unwrap();
+    s.execute("inspect.section.save", &json!({"name":"Middle"})).unwrap();
+    let middle = Vec3::new(30.0, 18.0, 15.0);
+    let undo = s.undo.len();
+    s.selection = vec![Sel::Body { name: "Pin".into() }];
+    let first = face(&mut s, json!(1), &start);
+    assert!(first.back().dist(-Vec3::Y) < 2e-6 && first.target.dist(middle) < 1e-6, "{first:?}");
+    assert_eq!((first.distance, first.fov, first.up), (start.distance, start.fov, start.up));
+    let other = face(&mut s, json!(1), &first);
+    assert!(other.back().dist(Vec3::Y) < 2e-6 && other.target.dist(middle) < 1e-6, "asked again: {other:?}");
+
+    s.execute("inspect.section", &json!({"hide":1})).unwrap();
+    assert_eq!(face(&mut s, json!(1), &start), first, "a hidden plane");
+    assert!(s.section.is_empty() && s.section_hidden.len() == 1, "facing it doesn't show it");
+    s.execute("inspect.section", &json!({"clear":true})).unwrap();
+    assert_eq!(face(&mut s, json!("Middle"), &start), first, "a saved section, off");
+    assert!(s.section.is_empty() && s.section_hidden.is_empty());
+    assert_eq!(s.selection, [Sel::Body { name: "Pin".into() }]);
+    assert_eq!(s.undo.len(), undo + 2, "only hiding and clearing are undo steps");
+
+    // Turned by 30° about X through the block's middle, given by a point of the plane far from it:
+    // the cut runs through z 0 to 30 and stays between the block's sides, 15·tan 30° off the middle.
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let normal = Vec3::new(0.0, -cos, sin);
+    let origin = middle + Vec3::new(-400.0, 100.0 * sin, 100.0 * cos);
+    s.execute("inspect.section", &json!({"plane":{"origin":origin,"normal":[normal.x, normal.y, normal.z]}})).unwrap();
+    let tilted = face(&mut s, json!(1), &start);
+    assert!(tilted.back().dist(normal) < 2e-6 && tilted.target.dist(middle) < 1e-6, "{tilted:?}");
+
+    // A plane beside the model cuts nothing: the view keeps looking where it did, on the plane.
+    s.execute("inspect.section", &json!({"plane":"XZ","at":100})).unwrap();
+    let aside = face(&mut s, json!(1), &solidcraft_viewport::Camera { target: Vec3::new(1.0, 2.0, 3.0), ..start });
+    assert!(aside.target.dist(Vec3::new(1.0, 100.0, 3.0)) < 1e-9, "{aside:?}");
+    // The reply tells the two apart; without a section it says nothing of a cut.
+    let mut cuts = |params: Value| s.execute("view.normal_to", &params).unwrap().get("cuts").cloned();
+    assert_eq!(cuts(json!({"section": 1})), Some(json!(false)));
+    assert_eq!(cuts(json!({"section": "Middle"})), Some(json!(true)));
+    s.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    assert_eq!(s.execute("view.normal_to", &json!({})).unwrap().get("cuts"), None);
+}
+
+/// Look At on a section that isn't there, or isn't named as one, is refused and leaves the view.
+#[test]
+fn look_at_refuses_a_section_it_cannot_find() {
+    let mut s = block_with_a_pin();
+    s.execute("inspect.section", &json!({"plane":"XZ","at":18})).unwrap();
+    for section in [json!(2), json!(-1), json!(1.5), json!("Middle"), json!(true), json!([1]), json!({})] {
+        assert!(s.execute("view.normal_to", &json!({"section": section})).is_err(), "{section}");
+        assert!(s.camera.is_none(), "{section}");
+    }
+    assert!(s.execute("view.normal_to", &json!({})).is_err(), "a section on show is no selection");
+}
+
 /// A design keeps several named sections and switches between them; they are saved with the
 /// design, and a design without any saves nothing for them (#20649).
 #[test]
@@ -9798,6 +9890,110 @@ fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
         assert!(v14 < v && v < v07, "height {height}: {v} not between {v14} and {v07}");
         assert_eq!(s.world_state().unwrap().body("C").unwrap().body.face_count(), 5, "height {height}");
     }
+}
+
+/// The volume of the cone frustum 25 to 15 in radius and 30 high whose top rim has a variable fillet
+/// of 1 mm at the rim's start, 2 mm halfway round and 1 mm back at the start, the radius straight
+/// between them. The frustum has pi 30 (25^2 + 25 15 + 15^2) / 3 = 12250 pi. Its wall leaves the top
+/// at the angle whose cosine is -10 / sqrt(10^2 + 30^2) = -1 / sqrt(10), so for a radius of 1 the
+/// fillet touches the top t = 3 / (sqrt(10) + 1) in from the rim, and its arc spans twice
+/// phi = atan(t). Its section is the kite of the rim, the two touch points and the ball's centre
+/// less the ball's sector: the area t - phi and, from the rim outwards, the first moment
+/// t phi - t^2 (3 - 1 / sqrt(10)) / 6 - 2 t^2 / (3 (t^2 + 1)). Pappus turns them about the axis, 7/3
+/// and 15/4 the means of r^2 and r^3 round the rim. The slope of the radius along the rim, 1 in
+/// 15 pi, leaves at most 30 pi (7/3) / (15 pi)^2 = 0.099 of it.
+fn cone_with_its_top_rim_turning() -> (f64, f64) {
+    let (root, sharp) = (10f64.sqrt(), 12250.0 * PI);
+    let t = 3.0 / (root + 1.0);
+    let phi = t.det_atan();
+    let area = t - phi;
+    let moment = t * phi - t * t * (3.0 - 1.0 / root) / 6.0 - 2.0 * t * t / (3.0 * (t * t + 1.0));
+    (sharp, sharp - 2.0 * PI * (15.0 * area * 7.0 / 3.0 + moment * 15.0 / 4.0))
+}
+
+/// #29647: a variable fillet round a cone's top rim whose radius turns where the rim closes
+/// ([`cone_with_its_top_rim_turning`]) builds one valid body. It was refused.
+#[test]
+fn a_variable_fillet_round_a_cone_rim_may_turn_where_the_rim_closes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 15, "height": 30, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-15, 0, 30]], "radius": 1, "type": "variable", "radius2": 1, "start": [15, 0, 30], "mid": [[0.5, 2]]}),
+    );
+    let (_, rounded) = cone_with_its_top_rim_turning();
+    let v = volume(&mut s);
+    assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #29647: a variable fillet round the top rim of a cylinder of radius 20 and height 60, 1 at the
+/// rim's start, 2 halfway round and 1 back at it. It takes 61.7669 off the 24000 pi, worked out
+/// apart from the kernel: at each place in the ring the least any of its balls leaves above it, the
+/// radius read in the rim's parameter (four rational quarter arcs).
+#[test]
+fn a_variable_fillet_round_a_cylinder_rim_may_turn_where_it_closes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -20, 60]], "radius": 1, "type": "variable", "radius2": 1, "start": [20, 0, 60], "mid": [[0.5, 2]]}),
+    );
+    let taken = 24000.0 * PI - volume(&mut s);
+    assert!((taken - 61.7669).abs() < 0.002, "{taken}");
+}
+
+/// A rim whose turning round 0.70.0 already built keeps that round (#29647): the top rim of a
+/// cylinder of radius 36.15 and height 15.37, 1.405 at the rim's start and 1.605 halfway round. The
+/// round is one face beside the wall, the top and the bottom, as 0.70.0 made it, and the volume is
+/// 0.70.0's. Turning the rim first gives three faces more and 0.022 mm3 less, and a design saved
+/// with this round would open changed.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 36.15, "height": 15.37, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[16.39749978953462, 32.21714606622089, 15.37]], "radius": 1.405, "type": "variable", "radius2": 1.405, "start": [36.15, 0, 15.37], "mid": [[0.5, 1.605]]}),
+    );
+    let v = volume(&mut s);
+    assert!((v - 62992.081923).abs() < 1e-3, "{v}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.face_count(), 4);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
+/// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
+/// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
+/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, the
+/// rebuild says the cone came out differently and keeps it, and Undo shows it filleted, the
+/// volume worked out as above.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
+    let (sharp, rounded) = cone_with_its_top_rim_turning();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-turning-at-the-rims-start-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("a law corner piece has no face")));
+    assert!(refused(&opened), "0.69.0 refused it: {:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");
 }
 
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
@@ -13336,9 +13532,10 @@ fn shell_loft_slot_to_circle_builds_across_thicknesses() {
 ///
 /// Each row builds one closed solid (its record as the export validates it: a body comes back
 /// from the kernel only through that export) of the closed-form volume. The two thin walls,
-/// round 3 and round 2 with a wall of 0.5, were refused (#35926): the cavity kept a vertex its
-/// offset's merge made only to split an edge, which the difference took for a crossing (a face
-/// of no area on the outer round; a merged vertex wider than the vertices around it allow).
+/// round 3 and round 2 with a wall of 0.5, and the rows from round 2, wall 1.4 on were refused
+/// (#35926): the cavity kept a vertex its offset's merge made only to split an edge, which the
+/// difference took for a crossing (a face of no area on the outer round; a merged vertex wider
+/// than the vertices around it allow).
 /// Volumes for a ring turned `α`, round `r`, wall `t`: with
 /// `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y` from the open end
 /// face's plane and `C(y0, ρ) = ∫₀^{π/2} (ρ − ρ sin s) w(y0 + ρ (1 − cos s)) ρ sin s ds` (a round
@@ -13375,25 +13572,33 @@ fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
         let step = if rho > 0.0 { rho * simpson(&|y| w(y, ri, ro), 0.0, t) + corner(t, rho, ri, ro) } else { 0.0 };
         (solid, solid - (h * section - step))
     };
-    // (degrees, rounded edge's z, round, wall, the refusal's words where it is refused)
-    let rows: [(f64, f64, f64, f64, Option<&str>); 14] = [
-        (90.0, 0.0, 3.0, 1.5, None),
-        (90.0, 0.0, 2.0, 2.5, None),
-        (90.0, 0.0, 0.0, 1.5, None),
-        (90.0, 0.0, 1.0, 1.5, None),
-        (90.0, 0.0, 2.0, 1.0, None),
-        (90.0, 0.0, 3.0, 0.5, None),
-        (90.0, 0.0, 3.0, 2.5, None),
-        (90.0, -12.5, 3.0, 1.5, None),
-        (45.0, 0.0, 3.0, 1.5, None),
-        (180.0, 0.0, 3.0, 1.5, None),
-        (270.0, 0.0, 3.0, 1.5, None),
-        (90.0, 0.0, 2.0, 0.5, None),
-        (90.0, 0.0, 2.0, 1.5, None),
-        (90.0, 0.0, 3.0, 1.0, None),
+    // (degrees, rounded edge's z, round, wall)
+    let rows: [(f64, f64, f64, f64); 22] = [
+        (90.0, 0.0, 3.0, 1.5),
+        (90.0, 0.0, 2.0, 2.5),
+        (90.0, 0.0, 0.0, 1.5),
+        (90.0, 0.0, 1.0, 1.5),
+        (90.0, 0.0, 2.0, 1.0),
+        (90.0, 0.0, 3.0, 0.5),
+        (90.0, 0.0, 3.0, 2.5),
+        (90.0, -12.5, 3.0, 1.5),
+        (45.0, 0.0, 3.0, 1.5),
+        (180.0, 0.0, 3.0, 1.5),
+        (270.0, 0.0, 3.0, 1.5),
+        (90.0, 0.0, 2.0, 0.5),
+        (90.0, 0.0, 2.0, 1.5),
+        (90.0, 0.0, 3.0, 1.0),
+        (90.0, 0.0, 2.0, 1.4),
+        (90.0, 0.0, 2.0, 1.6),
+        (45.0, 0.0, 2.0, 1.5),
+        (60.0, 0.0, 2.0, 1.5),
+        (180.0, 0.0, 2.0, 1.5),
+        (270.0, 0.0, 2.0, 1.5),
+        (45.0, 0.0, 3.0, 1.0),
+        (60.0, 0.0, 3.0, 2.5),
     ];
     let mut misses = Vec::new();
-    for (degrees, edge_z, r, t, refusal) in rows {
+    for (degrees, edge_z, r, t) in rows {
         let label = format!("{degrees} deg, round {r} at z {edge_z}, wall {t}");
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ"}));
@@ -13413,21 +13618,13 @@ fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
                 let m = run(&mut s, "inspect.measure", json!({}));
                 let got = m["total"]["volume_mm3"].as_f64().unwrap();
                 eprintln!("{label}: built {got} for {want}");
-                if let Some(words) = refusal {
-                    misses.push(format!("{label}: built {got} for {want}, not refused ({words})"));
-                } else if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
+                if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
                     misses.push(format!("{label}: {got} for {want}, faults {bad:?}: {m}"));
                 }
             }
             Err(e) => {
                 eprintln!("{label}: refused: {e}");
-                let after = volume(&mut s);
-                if after != before {
-                    misses.push(format!("{label}: refused ({e}), the part changed"));
-                }
-                if !refusal.is_some_and(|words| e.to_string().contains(words)) {
-                    misses.push(format!("{label}: refused: {e}"));
-                }
+                misses.push(format!("{label}: refused: {e}"));
             }
         }
     }
