@@ -2941,8 +2941,46 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
-        nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
-        nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        let points = solidcraft_doc::plain(a);
+        let mut refs = solidcraft_doc::edge_refs(&before, body, &points);
+        let mut names = solidcraft_doc::edge_names_for(&before, body, &points);
+        // A point sent as it was saved means the pick's own edge while that edge is there, as for
+        // the window (#31498): another edge, or none, may lie at the point by now. An edge that is
+        // gone is picked again by the point (#16661).
+        if body == was {
+            let old: Vec<cad_values::Vec3> = solidcraft_doc::plain(b);
+            let kept: Vec<Option<usize>> = points
+                .iter()
+                .map(|point| {
+                    old.iter().position(|w| w.dist(*point) < 1e-9).filter(|&k| {
+                        let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+                        // A name the build does not trust (an older design's, of another body's edge) is made anew.
+                        solidcraft_doc::trusted_edge_name(&f, k, *point)
+                            .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
+                    })
+                })
+                .collect();
+            if kept.iter().any(Option::is_some) {
+                names.resize(points.len(), String::new());
+                for (name, k) in names.iter_mut().zip(&kept) {
+                    if let Some(saved) = k.and_then(|k| f.edge_names.get(k)) {
+                        *name = saved.clone();
+                    }
+                }
+                let saved: Vec<_> = kept.iter().map(|k| k.and_then(|k| f.edge_refs.get(k)).cloned()).collect();
+                if refs.len() == points.len() {
+                    for (slot, saved) in refs.iter_mut().zip(saved) {
+                        if let Some(saved) = saved {
+                            *slot = saved;
+                        }
+                    }
+                } else if let Some(saved) = saved.into_iter().collect() {
+                    refs = saved;
+                }
+            }
+        }
+        nf.edge_refs = refs;
+        nf.edge_names = names;
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).

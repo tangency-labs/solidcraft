@@ -645,6 +645,19 @@ fn shows_design(session: &solidcraft_engine::Session, doc: &Arc<solidcraft_engin
     Arc::ptr_eq(&session.doc, doc) || session.undo.iter().chain(&session.redo).any(|snap| Arc::ptr_eq(&snap.doc, doc))
 }
 
+/// Whether `req` changes an open design: once a quit is chosen ([`crate::SolveApp::quit_under_way`])
+/// it would be lost, so it is answered with [`closing`].
+pub(crate) fn lost_by_a_quit(req: &ControlRequest) -> bool {
+    crate::SolveApp::is_mutating_existing_tab(req) || is_restore_checkpoint_restore(req)
+}
+
+/// The reply to a request a chosen quit refuses ([`lost_by_a_quit`]).
+pub(crate) fn closing() -> Value {
+    json!({"ok": false, "error": CLOSING})
+}
+
+const CLOSING: &str = "SolidCraft is closing: it takes no more changes";
+
 /// The reply to a request whose design left the window while it computed.
 fn design_replaced(label: &str) -> Value {
     json!({
@@ -2140,6 +2153,11 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        // A file has the part where a release still computing puts it.
+        if writes_file {
+            crate::joint_drag::land(self);
+        }
         let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
@@ -2172,7 +2190,6 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         let job = ControlJob {
             label: label(self, id),
             req,
@@ -2691,6 +2708,7 @@ impl SolveApp {
         if !any_active {
             return;
         }
+        let quitting = self.quit_under_way();
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2762,12 +2780,13 @@ impl SolveApp {
                     continue;
                 }
                 let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
-                if left {
+                let lost = quitting && lost_by_a_quit(&job.req);
+                if left || lost {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         if let Work::BreakLink { progress, .. } = &job.work {
                             progress.cancel();
                         }
-                        let _ = job.req.reply.send(design_replaced(&job.label));
+                        let _ = job.req.reply.send(if lost { closing() } else { design_replaced(&job.label) });
                         check_idle_release = true;
                     }
                     continue;
@@ -2940,6 +2959,7 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
+        let quitting = self.quit_under_way();
         // Snapshot which background tabs are held by `file_load` and which queued mutating
         // requests are blocked by linked-hierarchy reservations before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -3030,6 +3050,13 @@ impl SolveApp {
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
                     {
                         break;
+                    }
+                    if quitting && slot.jobs.chat_jobs.held.front().is_some_and(lost_by_a_quit) {
+                        if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
+                            let _ = req.reply.send(closing());
+                            check_idle_release = true;
+                        }
+                        continue;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
                         && crate::SolveApp::is_mutating_existing_tab(front)
@@ -3352,6 +3379,11 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+    // A file has the part where a release still computing puts it.
+    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+        log::warn!("a dragged part went back: {e}");
+    }
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
@@ -3383,7 +3415,6 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
