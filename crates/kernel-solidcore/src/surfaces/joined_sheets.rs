@@ -609,6 +609,22 @@ mod tests {
         }
     }
 
+    /// A wall that touches the line on corners of its own, in a shell of its own (as a body saved
+    /// before the walls were joined has it), goes into the blend with the pair that shares the edge.
+    /// The Fillet of two distances is told which of the two edges there it is, where a point on the
+    /// line is as near to both: a face and four vertices more, as [`two_distances_add`].
+    #[test]
+    fn a_wall_only_touching_the_line_does_not_hide_its_edge() {
+        for picked in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]] {
+            let (body, _) = apart(&star(&picked), &[]).unwrap().unwrap();
+            let body = body.body;
+            assert_eq!(counts(&body), (2, 3, 10));
+            let [cos] = angles(&body)[..] else { panic!("one shared edge") };
+            let out = crate::fillet_two_distances(&body, &[on_the_line()], [2.0, 2.0], false).unwrap();
+            holds(&out, (2, 4, 12), 2400.0 + two_distances_add(cos), &format!("walls {picked:?}"));
+        }
+    }
+
     /// The round of the edge two walls share at a right angle: each loses 2 · 20 and the round is a
     /// quarter of 2 pi 2 · 20. A round on another corner (a fourth wall from the first one's tip, 30
     /// long) leaves the line as it is: one shell, 10 vertices and two more at the round, and the

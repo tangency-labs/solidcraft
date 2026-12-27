@@ -87,6 +87,28 @@ fn a_line_three_sheets_meet_at_is_rounded_after_surface_extend() {
     }
 }
 
+/// The walls of [`STAR_AND_ONE`], as stitched and turned over: a Fillet of 2 where the fourth one
+/// starts, at a right angle (a quarter round of 2 pi 2 · 20, less 2 · 20 on each wall), and then one
+/// on the line, whichever of the edges there comes first after it, with and without the tangent
+/// chain. In two shells: the walls on the line's round, and the other two on the line's ends.
+#[test]
+fn a_line_is_rounded_after_the_corner_beside_it() {
+    for turned in [false, true] {
+        for chain in [false, true] {
+            let mut s = Session::default();
+            walls(&mut s, "Beside", 0.0, &STAR_AND_ONE);
+            if turned {
+                run(&mut s, "surface.reverse_normal", json!({"body": "Beside"}));
+            }
+            for at in [[40, 0, 12], [0, 0, 12]] {
+                run(&mut s, "solid.fillet", json!({"body": "Beside", "edges": [at], "radius": 2, "tangent_chain": chain}));
+            }
+            let area = 2920.0 + 20.0 * std::f64::consts::PI + round_adds();
+            holds(&mut s, "Beside", (2, 6, 16), area, &format!("turned over: {turned}, tangent chain: {chain}"));
+        }
+    }
+}
+
 /// Surface Fillet and Chamfer of 2 between such a body and a wall 10 long that stands across its
 /// longer wall at x = 25, both trimmed: 23 · 20 of the longer wall and 3 · 20 of the other are left
 /// beside the other two walls (1600), with a quarter round of 2 pi 2 · 20 or a chamfer 2 √2 · 20

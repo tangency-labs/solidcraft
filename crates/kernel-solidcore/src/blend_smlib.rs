@@ -201,8 +201,8 @@ pub(crate) fn blended_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, 
 /// edge): as [`blended_edges`], but an open edge of a sheet is an edge like any other to it. Of an
 /// open edge and one two faces share that are as near, it takes the first in the body's order.
 pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
-    let picked = imp::resolve_with_open(body, picks)?;
-    Ok((picked.edges, picked.hidden))
+    let picked = imp::resolve(body, picks)?;
+    Ok((picked.first, picked.hidden))
 }
 
 /// The edges within a pick's reach of a point ([`edges_near`]).
@@ -276,17 +276,6 @@ mod imp {
     /// to a sharp edge two faces share takes the shared one: where three sheets meet at a line,
     /// the third's own edge lies on the one the other two share.
     pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
-        edges_at_picks(body, picks, false)
-    }
-
-    /// [`resolve`] for a caller that takes an open edge as it takes any other
-    /// ([`super::picked_edges`]).
-    pub(super) fn resolve_with_open(body: &Body, picks: &[Vec3]) -> Result<Picked> {
-        edges_at_picks(body, picks, true)
-    }
-
-    /// [`resolve`], or with `open`, [`resolve_with_open`].
-    fn edges_at_picks(body: &Body, picks: &[Vec3], open: bool) -> Result<Picked> {
         if picks.iter().any(|p| !p.is_finite()) {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
         }
@@ -315,7 +304,12 @@ mod imp {
         let topology = body.topology();
         // How often faces use an edge: once for an open edge, twice for a seam or a shared edge.
         let uses = |edge: usize| topology.edge_uses(edge).into_iter().flatten().count();
-        let mut out = Picked { edges: Vec::with_capacity(picks.len()), points: Vec::with_capacity(picks.len()), hidden: Vec::new() };
+        let mut out = Picked {
+            edges: Vec::with_capacity(picks.len()),
+            first: Vec::with_capacity(picks.len()),
+            points: Vec::with_capacity(picks.len()),
+            hidden: Vec::new(),
+        };
         for p in picks {
             // A polyline is up to `chord` off its edge, which may be more than the edges are
             // apart: those that close are measured on their curves.
@@ -345,11 +339,13 @@ mod imp {
                 (Some((d, _)), Some(e)) if e.0 <= d + tie => Some(e),
                 (a, _) => a,
             };
-            let chosen = chosen.map(|(d, i)| if !open && uses(i) == 1 { shared(d + tie).unwrap_or((d, i)) } else { (d, i) });
-            let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
+            // `shared` is within `tie` of it, or the edge is taken as it is.
+            let taken = chosen.map(|(d, i)| (d, i, if uses(i) == 1 { shared((d + tie).min(reach)).map_or(i, |(_, i)| i) } else { i }));
+            let Some((_, first, i)) = taken.filter(|(d, ..)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
             let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
+            out.first.push(first);
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
@@ -431,6 +427,9 @@ mod imp {
     pub(super) struct Picked {
         /// Each pick's edge in the body's edge order.
         pub(super) edges: Vec<usize>,
+        /// Each pick's edge for a caller that takes an open edge as it takes any other
+        /// ([`super::picked_edges`]).
+        pub(super) first: Vec<usize>,
         /// A point halfway along each, on its curve ([`exact_middle`]).
         pub(super) points: Vec<[f64; 3]>,
         /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?

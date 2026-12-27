@@ -61,7 +61,8 @@ fn sheet_area(s: &mut Session, body: &str, order: &str) -> f64 {
 }
 
 /// A side of a T-spline sheet can start on a wall's open edge. Picked where that edge lies on the
-/// one two other walls share, it takes the first of the two in the body, as in 0.73.0.
+/// one two other walls share, it takes the first of the two in the body, as in 0.73.0, and that edge can
+/// be given another order at the point it was picked at.
 #[test]
 fn a_tspline_side_takes_the_first_edge_on_the_line() {
     for last in [["A", "D"], ["D", "A"]] {
@@ -71,6 +72,8 @@ fn a_tspline_side_takes_the_first_edge_on_the_line() {
             let area = sheet_area(&mut s, last[0], order);
             sheet(&mut s, [0, 0, 10], order);
             is(&mut s, "Body1", "area_mm2", area, &format!("stitched {last:?}, {order}"));
+            run(&mut s, "surface.tspline.edge_order", json!({"feature": "Sheet", "side": "t0", "edge": [0, 0, 10], "order": "g0"}));
+            is(&mut s, "Body1", "area_mm2", 499.258_603_140_6, &format!("stitched {last:?}, {order}, its edge at Touch"));
         }
     }
 }
@@ -97,10 +100,9 @@ fn a_tspline_side_picked_at_a_corner_keeps_its_edge() {
 /// SolidCraft 0.73.0 saved `tspline-side-on-an-open-edge-0.73.0.sc`: [`star`]'s walls, A first, and
 /// a sheet attached Tangent to A's open edge on the line, which came first in that release's body of
 /// two shells. The walls are one shell now, so both bodies say they came out differently and are kept
-/// as saved until Undo. Then the sheet is the one a new design has, and its side can be given another
-/// order at the point it was picked at.
+/// as saved until Undo. Then the sheet is the one a new design has.
 #[test]
-fn a_tspline_side_saved_by_0_73_0_on_an_open_edge_takes_an_order_of_its_own() {
+fn a_tspline_side_saved_by_0_73_0_on_an_open_edge_is_kept_until_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tspline-side-on-an-open-edge-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
@@ -111,9 +113,6 @@ fn a_tspline_side_saved_by_0_73_0_on_an_open_edge_takes_an_order_of_its_own() {
     run(&mut s, "edit.undo", json!({}));
     let area = sheet_area(&mut s, "A", "g1");
     is(&mut s, "Body1", "area_mm2", area, "rebuilt");
-    run(&mut s, "surface.tspline.edge_order", json!({"feature": "Sheet", "side": "t0", "edge": [0, 0, 10], "order": "g0"}));
-    let area = sheet_area(&mut s, "A", "g0");
-    is(&mut s, "Body1", "area_mm2", area, "its edge at Touch");
 }
 
 /// A Fillet of two distances on the line, whichever body is stitched first. With 2 on both walls it is the
