@@ -467,6 +467,15 @@ pub(crate) fn refuses(checks: impl ExactSizeIterator<Item = solidcraft_smlib::Re
     format!("SMLib's check refuses the result{whose}")
 }
 
+/// SMLib's test of a surface with a row of its control net in one point away from its ends.
+const POLE_TEST: &str = "SmBSplineSurface::Test #2 Bad Internal Pole";
+
+/// Whether `err` is a step's refusal because its result, not an operand, has a surface with a pole
+/// inside ([`POLE_TEST`]).
+pub(crate) fn left_a_pole(err: &KernelError) -> bool {
+    is_result_only_check_refusal(err) && err.failed_words().is_some_and(|msg| msg.contains(POLE_TEST))
+}
+
 /// SMLib's test of a surface whose control net doubles back on itself.
 const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 
@@ -1185,6 +1194,11 @@ pub(crate) struct Known {
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
     /// decided on ([`decided_on`]), and what the repair refused, or the error it gave.
     pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
+    /// Lids that could not close the holes in this body's faces for a round over them
+    /// ([`solidcore_ops::CarryOnOps::closing`]): the lids, and the failure. A refused
+    /// fillet is run up to four times, and each would take the seconds the lids' boolean takes to
+    /// give up.
+    pub(crate) unclosed: Vec<(Vec<solidcore_ops::Lids>, KernelError)>,
 }
 
 /// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,

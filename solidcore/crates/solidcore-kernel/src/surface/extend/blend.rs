@@ -194,6 +194,8 @@ pub(super) fn blend_extended(
         def: pb.def.clone(),
     };
     out.def.bound = bound;
+    // (the grown bound is not the one that was proved with room)
+    out.def.proved_with_room = false;
     out.renew();
     Ok(Some(Extended {
         surface: Surface::from(out),
@@ -395,7 +397,11 @@ fn along(
             Some(Err(e)) => Err(e),
         };
     // a distance below the side's resolution: none (the blend as it is)
-    let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance)? else {
+    // (solidcraft#40953) each ask solves and proves every span it runs over, so the first is near
+    // the answer: the side's whole range would be the round's whole edge made once more
+    let first = source.ask_at_speed(distance);
+    let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance, first)?
+    else {
         return Ok(None);
     };
     let surface = surface.ok_or_else(op_err)?;
@@ -436,6 +442,8 @@ fn along(
         def: next.def,
     };
     out.def.bound = pb.bound().max(piece + floor + extension) * (1.0 + gamma(2));
+    // (nor are the new spans known to be proved with room)
+    out.def.proved_with_room = false;
     out.renew();
     Ok(Some(Extended {
         surface: Surface::from(out),
