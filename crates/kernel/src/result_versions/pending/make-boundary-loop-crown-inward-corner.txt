@@ -1,0 +1,1 @@
+make: a crowned Boundary Surface through a loop with a corner that opens past 180 degrees is a smooth dome or is refused, where it could be a rippled one or a bump cut off along the grid (#38384)
