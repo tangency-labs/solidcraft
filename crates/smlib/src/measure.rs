@@ -101,6 +101,18 @@ impl Brep {
         core::curve_face_gap_bound(self.core(), curve, interval, face, floor)
     }
 
+    /// [`Self::curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+    /// a bound of the same distance that stays near it where the face turns back over that side.
+    pub fn curve_face_side_gap_bound(
+        &self,
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        face: usize,
+        floor: f64,
+    ) -> Result<Option<f64>> {
+        core::curve_face_side_gap_bound(self.core(), curve, interval, face, floor)
+    }
+
     /// Total area of every face, each counted once, so sheets and open shells too.
     pub fn area(&self, relative_accuracy: f64) -> Result<f64> {
         core::area(self.core(), relative_accuracy)

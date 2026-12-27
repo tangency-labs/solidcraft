@@ -1538,6 +1538,36 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn in_round_end(&self, face: Handle) -> bool {
+        matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
+            if self.inner.round_ends.faces.contains(&f))
+    }
+
+    fn round_end_rail(&self, edgeuse: Handle) -> Option<Handle> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        let &across = self.inner.round_ends.rails.get(&u)?;
+        Some(Handle::topology(
+            Arena::Original,
+            EntityRef::Edgeuse(across),
+        ))
+    }
+
+    fn round_end_side(&self, edgeuse: Handle) -> Option<[(Handle, Handle); 2]> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        self.inner.round_ends.sides.get(&u).map(|at| {
+            at.map(|(v, across)| {
+                (
+                    Handle::topology(Arena::Original, EntityRef::Vertex(v)),
+                    Handle::topology(Arena::Original, EntityRef::Edgeuse(across)),
+                )
+            })
+        })
+    }
+
     fn band_opposite(&self, edge: Handle) -> Option<Handle> {
         match edge.object {
             Object::Topology(Arena::Original, EntityRef::Edge(e)) => self
@@ -1879,7 +1909,7 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
-        let round = exec.carries_round;
+        let round = &exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with

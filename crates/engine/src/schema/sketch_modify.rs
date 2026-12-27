@@ -60,7 +60,10 @@ pub(crate) const MAX_BREAK_POINTS: usize = 1_000;
 /// The most corners one fillet or chamfer takes.
 const MAX_CORNERS: usize = 500;
 /// The most curves one offset takes.
-const MAX_OFFSET_CURVES: usize = 500;
+pub(crate) const MAX_OFFSET_CURVES: usize = 2_000;
+/// The most separate chains those curves may form. Each is offset on its own through the whole
+/// sketch, so the time grows with their number much faster than with the curves in one outline.
+pub(crate) const MAX_OFFSET_CHAINS: usize = 500;
 
 type Read<T> = Result<T, String>;
 
@@ -738,7 +741,8 @@ impl ChamferDistanceAngleParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = offset_required)]
 pub struct OffsetParams {
-    /// The curves to offset, 1 to 500 ids (one id is taken as a list of one).
+    /// The curves to offset, 1 to 2000 ids (one id is taken as a list of one), in at most 500
+    /// separate chains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub curves: Option<Vec<String>>,
@@ -1022,9 +1026,9 @@ pub struct MoveParams {
     /// unchanged. Default: true. Not used with `copy`.
     #[serde(default)]
     pub rotate_constraints: Option<bool>,
-    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines
-    /// and fit-point splines (or their copies) become drawn 3D curves that far off the plane.
-    /// Default: 0.
+    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines,
+    /// arcs, circles and fit-point splines (or their copies) become drawn 3D curves that far off
+    /// the plane, a circle staying one exact circle. Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
     /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
@@ -1328,8 +1332,9 @@ pub struct CircularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PointOrId")]
     pub center: Option<PointOrId>,
-    /// How many, the original included: a whole number from 2 to 500 or a unitless expression
-    /// (kept as an expression). Left out only with `pattern`.
+    /// How many, the original included: a whole number from 1 to 500 (1 keeps the original alone,
+    /// with no copy) or a unitless expression that works out to a whole number from 2 to 500 (kept
+    /// as an expression). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
@@ -1757,8 +1762,11 @@ pub struct ExtendResult {
 pub struct UsedUpLine {
     /// The line that was removed.
     pub line: String,
-    /// The construction line left where it was, which the arc stays tangent to. Left out when the
-    /// arc runs on into a curve that was already tangent to the line at its far end.
+    /// The construction line left where it was, which the arc stays tangent to. Constraints that
+    /// set the line's direction or held a point on it are now on this one; those holding points
+    /// are in `released` instead when they would stop the sketch from solving or move its geometry.
+    /// Left out when the arc runs on into a curve that was already tangent to the line at its far
+    /// end: every constraint left on the line then goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construction: Option<String>,
 }
@@ -1962,9 +1970,26 @@ pub struct TransformResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A constraint or dimension that went with a sketch pattern's copy.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostWithCopy {
+    /// The name of the sketch it was in; left out for the sketch being edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<String>,
+    /// Its id.
+    pub constraint: String,
+    /// What it was, such as `Coincident` or `LinearDimension`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// What the `sketch.pattern.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatternResult {
+    /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
+    /// went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<LostWithCopy>,
     /// The pattern's id: give it as `pattern` to edit it.
     pub pattern: String,
     /// A circular pattern's centre point id; `null` for a rectangular one.

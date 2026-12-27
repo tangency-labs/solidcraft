@@ -12,6 +12,7 @@ use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
 use cad_geom::det::DetMath;
+use cad_geom::facet_side::{facet_gap_on, rim_axis};
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -25,6 +26,9 @@ pub struct Brep {
     pub faces: Vec<Face>,
     /// Faces on a surface left as facets because their neighbours' surfaces do not meet them near the mesh.
     pub demoted: usize,
+    /// The volume the mesh encloses, and the most the solid's may differ from it (`volume_gap`).
+    pub mesh_volume: f64,
+    pub volume_gap: f64,
 }
 
 /// An edge from one vertex to another (they are the same on a closed one) along its curve.
@@ -261,7 +265,10 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         }
     };
     step(3)?;
-    let brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    let mesh_volume: f64 = members.iter().map(|m| volume(&verts, &tv, m) / 6.0).sum();
+    let gap = volume_gap(&verts, &tv, &layout, tol);
+    let mut brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    (brep.mesh_volume, brep.volume_gap) = (mesh_volume, gap);
     step(4)?;
     Ok(brep)
 }
@@ -535,15 +542,11 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
     for f in 0..nf {
         let (surface, same_sense) = match l.surfaces[f] {
             Some(s) => {
-                let along: f64 = tris_of[f]
-                    .iter()
-                    .map(|&t| {
-                        let [a, b, c] = corners(t);
-                        dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))
-                    })
-                    .sum();
-                let pts: Vec<V3> = tris_of[f].iter().flat_map(|&t| corners(t)).collect();
-                (placed(&s, &pts), along >= 0.0)
+                let facets: Vec<[V3; 3]> = tris_of[f].iter().map(|&t| corners(t)).collect();
+                let along: f64 =
+                    facets.iter().map(|&[a, b, c]| dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))).sum();
+                let surface = seated(&s, &facets, &l.loops[f], &l, tol).unwrap_or_else(|| placed(&s, facets.as_flattened()));
+                (surface, along >= 0.0)
             }
             None => {
                 // a facet with no height (a sliver of the mesh that could not be split away) takes any plane along it
@@ -560,7 +563,7 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
         };
         faces.push(Face { surface, same_sense, loops: l.loops[f].clone(), body: body[tris_of[f][0]], fit: l.surfaces[f] });
     }
-    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted }
+    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted, mesh_volume: 0.0, volume_gap: 0.0 }
 }
 
 /// A facet no taller than this times the tolerance has no plane of its own: its corners are on one line as closely
@@ -846,6 +849,20 @@ fn turn_outward(verts: &[V3], tv: &mut [[u32; 3]], twin: &[usize]) -> (Vec<usize
     (body, turned)
 }
 
+/// The most volume between the mesh and the solid laid out as `l`: over each facet what its face's surface can stand
+/// off it (`facet_gap_on`), given how far that surface is from the facet's corners, how far those were moved onto the
+/// surfaces they share, and the tolerance the solid's faces and edges meet within. A solid whose volume differs by
+/// more has a face that is not where its facets are.
+fn volume_gap(verts: &[V3], tv: &[[u32; 3]], l: &Layout, tol: f64) -> f64 {
+    tv.iter()
+        .zip(&l.tri_face)
+        .map(|(t, &f)| {
+            let surface = l.surfaces[f].as_ref().map(Surface::analytic);
+            facet_gap_on(t.map(|i| verts[i as usize]), t.map(|i| l.pos[i as usize]), surface.as_ref(), tol)
+        })
+        .sum()
+}
+
 /// Six times the volume the facets enclose (about their first vertex, for precision).
 fn volume(verts: &[V3], tv: &[[u32; 3]], tris: &[usize]) -> f64 {
     let o = verts[tv[tris[0]][0] as usize];
@@ -946,6 +963,26 @@ fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
         Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), radius },
         Surface::Torus { axis, center, major, minor } => FaceSurface::Torus { frame: Frame::new(center, axis, perp(axis)), major, minor },
     }
+}
+
+/// A sphere under a face bounded by one loop, its axis through the loop where the axis z leaves open which side of the
+/// loop the face is: a face that holds both poles (the large part of a ball whose rim lies about x) reads as well as
+/// the small part turned over, and a ball beside it cannot tell. The facets the face replaces say which it is
+/// (`rim_axis`). None for any other face, and where the axis z tells.
+fn seated(s: &Surface, facets: &[[V3; 3]], loops: &[Vec<(usize, bool)>], l: &Layout, tol: f64) -> Option<FaceSurface> {
+    let (Surface::Sphere { center, radius }, [rim]) = (*s, loops) else { return None };
+    let points: Vec<&[V3]> = rim.iter().map(|&(e, _)| l.edges[e].as_slice()).collect();
+    let circles: Vec<V3> = rim
+        .iter()
+        .filter_map(|&(e, _)| match l.known[e] {
+            Some(Curve::Circle { axis, .. }) => Some(axis),
+            _ => None,
+        })
+        .take(8)
+        .collect();
+    let axis = rim_axis(center, radius, facets, &points, &circles, tol)?;
+    let start = l.edges[rim.first()?.0].first()?;
+    Some(FaceSurface::Sphere { frame: Frame::new(center, axis, sub(*start, center)), radius })
 }
 
 /// A known line or circle, run the way `p` goes along it, through both its end vertices exactly (they are on it to
@@ -1180,13 +1217,13 @@ impl Curve {
         let extent = p.iter().map(|&q| norm(sub(q, mean))).fold(1000.0 * tol, f64::max);
         let parallel = |u: V3, v: V3| norm(cross(u, v)) * extent <= tol;
         let square = |u: V3, v: V3| dot(u, v).abs() * extent <= tol;
-        let curve = Self::revolved(a, b, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
+        let curve = Self::revolved(a, b, p, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
         // it must be this edge: through its points
         p.iter().all(|&q| norm(sub(curve.project(q), q)) <= 100.0 * tol).then_some(curve)
     }
 
     /// Coaxial surfaces of revolution: a circle about the axis, where their profiles (height, radius) meet.
-    fn revolved(a: &Surface, b: &Surface, mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
+    fn revolved(a: &Surface, b: &Surface, p: &[V3], mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
         use Surface::*;
         // the axis: a cylinder's, cone's or torus's, else a plane's normal through a sphere's centre, or two spheres'
         let axis_of = |s: &Surface| match *s {
@@ -1226,7 +1263,10 @@ impl Curve {
         };
         let (pa, pb) = (profile(a)?, profile(b)?);
         let z = height(mean);
-        let near = [z, norm(sub(sub(mean, o), scale(ax, z)))];
+        // Two profiles can meet twice, and the edge is on the circle its points are on. How far out that is, each point
+        // tells: the middle of points all round a circle is on the axis, nearest the smaller circle whichever is meant.
+        let out = |q: V3| norm(sub(sub(q, o), scale(ax, height(q))));
+        let near = [z, p.iter().map(|&q| out(q)).sum::<f64>() / p.len() as f64];
         let [z, r] = meet(pa, pb, near, tol)?;
         (r > tol).then(|| Curve::Circle { centre: add(o, scale(ax, z)), axis: ax, radius: r })
     }
@@ -1299,6 +1339,37 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
             let h = if touching { 0.0 } else { (r1 * r1 - a * a).max(0.0).sqrt() };
             let m = [c1[0] + a * dx / d, c1[1] + a * dy / d];
             Some(nearer([m[0] - h * dy / d, m[1] + h * dx / d], [m[0] + h * dy / d, m[1] - h * dx / d]))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ball and a ring round one axis meet in two circles, and an edge all the way round is on the one its points are
+    /// on, whichever of the two surfaces comes first. The larger of two circles was taken for the smaller.
+    #[test]
+    fn an_edge_all_round_is_on_the_circle_its_points_are_on() {
+        let axis = [0.0, 0.0, 1.0];
+        // a ball of radius 5 round the origin, and a ring of radius 4 at height 3 with a tube of radius 1: their profiles,
+        // in (height, radius), are circles round (0, 0) and (3, 4), 5 apart
+        let (ball, ring) =
+            (Surface::Sphere { center: [0.0; 3], radius: 5.0 }, Surface::Torus { axis, center: [0.0, 0.0, 3.0], major: 4.0, minor: 1.0 });
+        // so they meet 4.9 along the line between the two, for (25 - 1 + 25) / 10 = 4.9, and sqrt(25 - 4.9²) = 0.994987 off it
+        let off = (25.0_f64 - 4.9 * 4.9).sqrt();
+        for side in [1.0, -1.0] {
+            let (height, radius) = (4.9 * 0.6 + side * off * 0.8, 4.9 * 0.8 - side * off * 0.6);
+            let points: Vec<V3> = (0..48)
+                .map(|i| {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / 48.0).det_sin_cos();
+                    [radius * cos, radius * sin, height]
+                })
+                .collect();
+            for (a, b) in [(&ball, &ring), (&ring, &ball)] {
+                let Some(Curve::Circle { centre, radius: got, .. }) = Curve::meeting(a, b, &points, 0.05) else { panic!("no circle") };
+                assert!((got - radius).abs() < 1e-9 && (centre[2] - height).abs() < 1e-9, "{got} at {centre:?}, not {radius} at {height}");
+            }
         }
     }
 }
