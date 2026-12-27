@@ -13280,7 +13280,10 @@ fn pieces_between_ends(
 /// faces in the face's plane are its footprints
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
-/// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
+/// its face, and nothing past the face's own plane is cut. The sides of a pin that leans run on
+/// along its own lean ([`solidcore::blend::run_out::leaning_columns`],
+/// tangency-labs/solidcraft#41690), and only where that joins nothing more, or cannot be made,
+/// square to the face. A piece nothing can hold (a peg on a
 /// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
 /// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
@@ -13295,58 +13298,137 @@ fn leaving_what_stands(
     p: &solidcore::blend::run_out::RunOut,
     keep_all: bool,
 ) -> Result<Option<Body>> {
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
-    use solidcore::Point2 as P;
+    use solidcore::blend::run_out::{leaning_columns, regions_in_plane, stands_leaning};
     let loose = cut.solid_count()?;
     if !keep_all && loose <= out.solid_count()? {
         return Ok(None);
     }
-    let mut kept = Vec::new();
+    let mut found = Vec::new();
+    let mut leaning = Vec::new();
     for f in p.band_faces() {
-        // the layer from the face's plane out, `near` to `far` in from the edge
-        let past = |[near, far]: [f64; 2]| {
-            let ring = [
-                P::new(p.from, near),
-                P::new(p.to, near),
-                P::new(p.to, far),
-                P::new(p.from, far),
-            ];
-            let over = Region2 {
-                outer: Loop2 {
-                    segs: ring
-                        .iter()
-                        .zip(ring.iter().cycle().skip(1))
-                        .map(|(&a, &b)| Seg2::Line { a, b })
-                        .collect(),
-                },
-                holes: Vec::new(),
-            };
-            crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
-        };
         let standing = crate::boolean::boolean(
             out.copy()?,
-            past([0.0, f.width])?,
+            layer_past(p, &f, [0.0, f.width])?,
             crate::BooleanOp::Intersect,
         )?;
         let Some(standing) = standing else {
             continue;
         };
-        let footprints = with_body("leaving_what_stands", &standing, |k, b| {
-            solidcore::blend::run_out::regions_in_plane(k, b, &f.frame, p.tolerance)
-                .map(Ok::<_, Error>)
+        let [_, deep] = f.across;
+        let (footprints, leans) = with_body("leaving_what_stands", &standing, |k, b| {
+            let there = regions_in_plane(k, b, &f.frame, p.tolerance)?;
+            let leans = stands_leaning(k, b, &f.frame, deep, p.tolerance)?;
+            Ok(Ok::<_, Error>((there, leans)))
         })??;
-        // the layer first, so no side of what stands is left for its column's sides to meet
+        // (whole, past the band's edges too: a side of the layer is none of its own)
+        let columns = if leans {
+            let whole = crate::boolean::boolean(
+                out.copy()?,
+                layer_past(p, &f, f.across)?,
+                crate::BooleanOp::Intersect,
+            )?;
+            match whole {
+                Some(whole) => with_body("leaving_what_stands", &whole, |k, b| {
+                    leaning_columns(k, b, &f.frame, deep, p.tolerance).map(Ok::<_, Error>)
+                })??,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         if !footprints.is_empty() {
-            kept.push(past(f.across)?);
-        }
-        for footprint in &footprints {
-            kept.push(crate::prism::extrude_in_frame(
-                &f.frame, footprint, f.across,
-            )?);
+            leaning.push(columns);
+            found.push((f, footprints));
         }
     }
-    if kept.is_empty() {
+    if found.is_empty() {
         return Ok(None);
+    }
+    // a piece nothing can hold still comes loose; what can stand stands beside it
+    let holds = |made: &Body| Ok::<_, Error>(keep_all || made.solid_count()? < loose);
+    if leaning.iter().any(|columns| !columns.is_empty()) {
+        let most = out.solid_count()?;
+        match less_what_stands(out, pieces, p, &found, &leaning) {
+            // (with `keep_all` too, nothing the leaning columns leave may come loose: the caller
+            // refuses such a result, where the square ones can still give one)
+            Ok(Some(made)) if holds(&made)? && (!keep_all || made.solid_count()? <= most) => {
+                return Ok(Some(made))
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let Some(made) = less_what_stands(out, pieces, p, &found, &[])? else {
+        return Ok(None);
+    };
+    Ok(holds(&made)?.then_some(made))
+}
+
+/// The layer from the plane of `p`'s face `f` out, `near` to `far` in from the edge.
+///
+/// # Errors
+/// The kernel's errors from the prism.
+fn layer_past(
+    p: &solidcore::blend::run_out::RunOut,
+    f: &solidcore::blend::run_out::BandFace,
+    [near, far]: [f64; 2],
+) -> Result<Body> {
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+    use solidcore::Point2 as P;
+    let ring = [
+        P::new(p.from, near),
+        P::new(p.to, near),
+        P::new(p.to, far),
+        P::new(p.from, far),
+    ];
+    let over = Region2 {
+        outer: Loop2 {
+            segs: ring
+                .iter()
+                .zip(ring.iter().cycle().skip(1))
+                .map(|(&a, &b)| Seg2::Line { a, b })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    crate::prism::extrude_in_frame(&f.frame, &over, f.outside)
+}
+
+/// `out` less `pieces`, but for what is past the plane of each of the `found` faces and the
+/// material under its footprints: square to the face, or for a footprint one of the face's
+/// `leaning` columns stands on, along that column.
+///
+/// # Errors
+/// The kernel's errors from the prisms and the booleans.
+fn less_what_stands(
+    out: &Body,
+    pieces: &[Body],
+    p: &solidcore::blend::run_out::RunOut,
+    found: &[(
+        solidcore::blend::run_out::BandFace,
+        Vec<solidcore::prism::profile::Region2>,
+    )],
+    leaning: &[Vec<solidcore::blend::run_out::LeaningColumn>],
+) -> Result<Option<Body>> {
+    let mut kept = Vec::new();
+    let mut slanted = Vec::new();
+    for (i, (f, footprints)) in found.iter().enumerate() {
+        // the layer first, so no side of what stands is left for its column's sides to meet
+        kept.push(layer_past(p, f, f.across)?);
+        let columns = leaning.get(i).map_or(&[][..], Vec::as_slice);
+        for footprint in footprints {
+            if !columns.iter().any(|c| c.stands_on(footprint)) {
+                kept.push(crate::prism::extrude_in_frame(
+                    &f.frame, footprint, f.across,
+                )?);
+            }
+        }
+        for c in columns {
+            if footprints.iter().any(|x| c.stands_on(x)) {
+                let column = crate::prism::extrude_in_frame(&c.frame, &c.region, c.levels)?;
+                slanted.push((f, column));
+            }
+        }
     }
     // the pieces the cut took, whole: what is kept can cover the inside point, or part one
     let mut result = out.copy()?;
@@ -13356,14 +13438,49 @@ fn leaving_what_stands(
             let Some(t) = taken else { break };
             taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
         }
+        for (f, column) in &slanted {
+            let Some(t) = taken else { break };
+            taken = less_under(t, column, f, p.tolerance)?;
+        }
         let Some(taken) = taken else { continue };
         let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
             return Ok(None);
         };
         result = less;
     }
-    // a piece nothing can hold still comes loose; what can stand stands beside it
-    Ok((keep_all || result.solid_count()? < loose).then_some(result))
+    Ok(Some(result))
+}
+
+/// `taken` less what of `column` in it starts at the plane of `f`: a column that leans can come
+/// out of the blend's face and into what the blend takes once more further on, where nothing of
+/// the boss is left to carry on.
+///
+/// # Errors
+/// The kernel's errors from the record and the booleans.
+fn less_under(
+    taken: Body,
+    column: &Body,
+    f: &solidcore::blend::run_out::BandFace,
+    tolerance: f64,
+) -> Result<Option<Body>> {
+    let within =
+        crate::boolean::boolean(taken.copy()?, column.copy()?, crate::BooleanOp::Intersect)?;
+    let Some(within) = within else {
+        return Ok(Some(taken));
+    };
+    let parts = marked_pieces(&within)?;
+    let (under, past): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .partition(|(_, corners)| f.touched_by(corners, tolerance));
+    if past.is_empty() {
+        return crate::boolean::boolean(taken, column.copy()?, crate::BooleanOp::Subtract);
+    }
+    let mut rest = Some(taken);
+    for (part, _) in under {
+        let Some(r) = rest else { break };
+        rest = crate::boolean::boolean(r, part, crate::BooleanOp::Subtract)?;
+    }
+    Ok(rest)
 }
 
 /// A corner of a piece of `cut` that lies wholly within the chamfers' full bars `carriers`, for a
