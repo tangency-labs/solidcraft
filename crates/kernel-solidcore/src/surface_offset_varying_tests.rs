@@ -318,3 +318,38 @@ fn a_varying_distance_scales_with_the_sheet() {
         near(area(&out) / (s * s), 40.0 * (80.0 + (40.0f64 * 40.0 + 1.5 * 1.5).sqrt()));
     }
 }
+
+/// A biquadratic patch over x and y from 0 to 40 at z = x/2, its middle control point `bow` above.
+fn patch(bow: f64) -> Body {
+    let places = [0.0, 20.0, 40.0];
+    let net: Vec<Vec3> = places.iter().flat_map(|y| places.map(|x| v(x, *y, 0.5 * x + if x == 20.0 && *y == 20.0 { bow } else { 0.0 }))).collect();
+    let knots = [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+    crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([2, 2], knots, &net, &[1.0; 9]).unwrap()).unwrap()
+}
+
+/// A spline whose net is on one plane is that plane: [`patch`], √2000 long up
+/// its slope, moved by 1 at x = 0 to 3 at x = 40 is 40·√(2000 + 2²). Its middle point 1e-8 mm
+/// up, the kernel still finds it flat within the face's tolerance, but its normals turn, which a
+/// distance of 900000 mm would show: refused by name. One distance offsets it as before.
+#[test]
+fn a_face_flat_only_within_its_tolerance_does_not_vary() {
+    let (out, _) = offset_surface_varying(&patch(0.0), &[0], &[along_x(0.0, 1.0, 40.0, 3.0)], 0.01, OffsetCorners::Extended).unwrap();
+    let want = 40.0 * 2004.0f64.sqrt();
+    assert!((area(&out) - want).abs() < 1e-6 * want, "{}", area(&out));
+    let bowed = patch(1e-8);
+    assert!(bowed.planar_face(0).is_some(), "flat to the kernel");
+    let why = refusal(&bowed, &[0], &[along_x(0.0, 1e5, 40.0, 9e5)]);
+    assert!(why.contains("flat only to within its tolerance"), "{why}");
+    let (out, _) = offset_surface_varying(&bowed, &[0], &[FaceDistance::Constant(1.0)], 0.01, OffsetCorners::Extended).unwrap();
+    assert!((area(&out) - 40.0 * 2000.0f64.sqrt()).abs() < 1e-3, "{}", area(&out));
+}
+
+/// A face given one distance twice, from other places of its line, is given one: 1 at x = 0 to 3 at
+/// x = 16 is 1 + x/8, as is 3 at x = 16 to 1 at x = 0. Over 40 it rises by 5: 40·√(40² + 5²).
+#[test]
+fn a_face_given_one_varying_distance_from_two_pairs_of_places_takes_it() {
+    let (sheet, _) = walls(&[(0.0, 0.0), (40.0, 0.0)]);
+    let twice = [along_x(0.0, 1.0, 16.0, 3.0), along_x(16.0, 3.0, 0.0, 1.0)];
+    let (out, _) = offset_surface_varying(&sheet, &[0, 0], &twice, 0.01, OffsetCorners::Extended).unwrap();
+    near(area(&out), 40.0 * 1625.0f64.sqrt());
+}

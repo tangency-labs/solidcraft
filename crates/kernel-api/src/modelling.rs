@@ -1,6 +1,7 @@
 //! The body-making operations: primitives, extrude and revolve, booleans, blends and offsets
 //! ([`Modelling`]), with their inputs.
 
+use cad_geom::thickness_ramp::ThicknessRamp;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::FaceProv;
@@ -296,6 +297,23 @@ impl FaceDistance {
         match *self {
             FaceDistance::Constant(d) => [d, d],
             FaceDistance::Varying { from_distance, to_distance, .. } => [from_distance, to_distance],
+        }
+    }
+
+    /// Whether `other` moves every point of a face as far, however each is given: one that varies
+    /// from other places of its line or the other way round, or by one size at both its places.
+    #[must_use]
+    pub fn same_as(&self, other: &FaceDistance) -> bool {
+        let ramp = |d: &FaceDistance| match *d {
+            FaceDistance::Constant(_) => None,
+            FaceDistance::Varying { from, from_distance, to, to_distance } => ThicknessRamp::new(from, from_distance, to, to_distance),
+        };
+        match (self, other) {
+            (FaceDistance::Constant(one), FaceDistance::Constant(other)) => one == other,
+            (FaceDistance::Constant(one), varying) | (varying, FaceDistance::Constant(one)) => {
+                ramp(varying).is_some() && varying.sizes() == [*one; 2]
+            }
+            (one, other) => ramp(one).zip(ramp(other)).is_some_and(|(one, other)| one.same_as(&other)),
         }
     }
 }
@@ -802,6 +820,29 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1 at x = 0 to 3 at x = 16 is the same distance as 3 at x = 16 to 1 at x = 0, and 2 at both
+    /// places the same as 2; not 3 at x = 0 to 1 at x = 16, nor 2 between two places that are one.
+    #[test]
+    fn a_distance_is_the_same_however_it_is_given() {
+        let along = |a: f64, from_distance: f64, b: f64, to_distance: f64| FaceDistance::Varying {
+            from: Vec3::new(a, 0.0, 0.0),
+            from_distance,
+            to: Vec3::new(b, 0.0, 0.0),
+            to_distance,
+        };
+        let (rising, two) = (along(0.0, 1.0, 16.0, 3.0), FaceDistance::Constant(2.0));
+        for (one, other, same) in [
+            (rising, along(16.0, 3.0, 0.0, 1.0), true),
+            (rising, along(0.0, 3.0, 16.0, 1.0), false),
+            (rising, two, false),
+            (two, along(0.0, 2.0, 16.0, 2.0), true),
+            (two, along(4.0, 2.0, 4.0, 2.0), false),
+            (two, FaceDistance::Constant(3.0), false),
+        ] {
+            assert_eq!((one.same_as(&other), other.same_as(&one)), (same, same), "{one}, {other}");
+        }
+    }
 
     /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
     /// refused) say why in the user's words, naming the face or edge, and point at nothing the

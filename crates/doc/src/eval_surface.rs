@@ -1769,7 +1769,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                                     None => {
                                         of.insert(fi, *dist);
                                     }
-                                    Some(given) if given == dist => {}
+                                    Some(given) if given.same_as(dist) => {}
                                     Some(given) => {
                                         return Err(DocError::Invalid(format!(
                                             "Offset: the face of {} at {q} is given two distances, {given} and {dist}: give each face one",

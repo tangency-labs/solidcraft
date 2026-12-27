@@ -238,3 +238,23 @@ fn a_taper_over_faces_turned_opposite_ways_is_not_supported_yet() {
     let e = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), 1.0, v(40.0, 0.0, 0.0), 3.0, false).unwrap_err();
     assert!(matches!(&e, KernelError::Invalid(m) if m.contains("not supported yet") && m.contains("opposite ways")), "{e}");
 }
+
+/// A sheet the kernel finds flat only within its face's tolerance (a biquadratic patch over x and y
+/// from 0 to 40, its middle control point 1e-8 mm up) has normals that turn, which one plane cannot
+/// cut a slab back to: refused by name. With that point on the plane it is a wedge from 1 to 3,
+/// 40·40·2 = 3200.
+#[test]
+fn a_taper_over_a_sheet_flat_only_within_its_tolerance_is_not_supported_yet() {
+    let places = [0.0, 20.0, 40.0];
+    let knots = [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+    let patch = |bow: f64| {
+        let net: Vec<Vec3> = places.iter().flat_map(|y| places.map(|x| v(x, *y, if x == 20.0 && *y == 20.0 { bow } else { 0.0 }))).collect();
+        crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([2, 2], knots.clone(), &net, &[1.0; 9]).unwrap()).unwrap()
+    };
+    let taper = |sheet: &Body| thicken_tapered(sheet, v(0.0, 0.0, 0.0), 1.0, v(40.0, 0.0, 0.0), 3.0, false);
+    assert!(rel(measure(&taper(&patch(0.0)).unwrap()).unwrap().volume, 3200.0) < 1e-9);
+    let bowed = patch(1e-8);
+    assert!(bowed.planar_face(0).is_some(), "flat to the kernel");
+    let e = taper(&bowed).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(m) if m.contains("flat only to within its tolerance (face 0)")), "{e}");
+}

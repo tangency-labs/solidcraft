@@ -16,6 +16,7 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
+use cad_geom::sewable_turn::{SewableTurn, sewable_turn};
 use cad_geom::thickness_ramp::ThicknessRamp;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2747,7 +2748,7 @@ fn moved_by(distances: &[f64]) -> Vec<FaceMove> {
 /// The flat face `f` of `body` alone, carried onto the plane its points `p + t(p)·n` lie on
 /// ([`ThicknessRamp::skin_shear`], an affine map: nothing is fitted), with its unproved faces.
 fn ramped_face(body: &Body, f: usize, ramp: &ThicknessRamp) -> Result<(Brep, Vec<usize>)> {
-    let plane = body.planar_face(f).ok_or_else(|| failed("offset: a distance that varies was asked of a face that is not flat"))?;
+    let plane = body.exact_plane(f).ok_or_else(|| failed("offset: a distance that varies was asked of a face that is not flat"))?;
     let one = taken(body, body.record(), &[(f, false)])?;
     let moved = crate::ops::transform_matrix(&one, ramp.skin_shear(plane.origin, plane.normal()))?;
     Ok((moved.record().clone(), moved.unchecked_faces()))
@@ -2881,37 +2882,6 @@ fn side_by_side(body: &Body, mut made: Vec<Body>) -> Result<Body> {
     sheet_unsewn(&pieces, &unchecked, &[body])
 }
 
-/// The turns between two faces at which the two images of an edge they share can be sewn
-/// ([`sewable_turn`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SewableTurn {
-    /// Every turn up to a right angle.
-    Any,
-    /// Turns up to this angle, in (0, π/2).
-    UpTo(f64),
-    /// None: the images are farther apart than the stitch's tolerance across a gentle edge.
-    Never,
-}
-
-/// The turns across a shared edge at which its images, moved by `a` along one face's normal and by
-/// `z` along the other's, lie within `tol` of each other. Normals turned by θ put them
-/// √((a − z)² + 4·a·z·sin²(θ/2)) apart; at one distance d that is 2·|d|·sin(θ/2), so θ goes up to
-/// 2·asin(tol / (2·|d|)). Distances `tol` or more apart never meet across a gentle edge, whatever
-/// their sides (moved to opposite sides, faces turning sharply could: not told sound, so left
-/// unsewn).
-/// Two faces not moved, or moved to different sides by less than `tol` together, meet at any turn.
-fn sewable_turn(a: f64, z: f64, tol: f64) -> SewableTurn {
-    let gap = (a - z).abs();
-    if gap >= tol {
-        return SewableTurn::Never;
-    }
-    if a * z <= 0.0 {
-        return SewableTurn::Any;
-    }
-    let sin_half = if a == z { tol / (2.0 * a.abs()) } else { ((tol - gap) * (tol + gap) / (a * z)).sqrt() / 2.0 };
-    if sin_half < std::f64::consts::FRAC_1_SQRT_2 { SewableTurn::UpTo(2.0 * sin_half.det_asin()) } else { SewableTurn::Any }
-}
-
 /// [`sewable_turn`] all along edge `k` of `r`, whose faces move by `a` and `z`: at two distances
 /// constant on their faces, those'; where one varies, the tightest at the points
 /// [`crate::heal::edge_points`] gives, the edge's ends among them. (Both distances are affine in
@@ -2923,14 +2893,7 @@ fn sewable_turn_along(r: &Brep, k: usize, a: &FaceMove, z: &FaceMove, tol: f64) 
         return sewable_turn(*a, *z, tol);
     }
     let turns = points_along(r, k).into_iter().map(|p| sewable_turn(a.at(p), z.at(p), tol));
-    turns
-        .reduce(|x, y| match (x, y) {
-            (SewableTurn::Never, _) | (_, SewableTurn::Never) => SewableTurn::Never,
-            (SewableTurn::UpTo(x), SewableTurn::UpTo(y)) => SewableTurn::UpTo(x.min(y)),
-            (SewableTurn::UpTo(x), SewableTurn::Any) | (SewableTurn::Any, SewableTurn::UpTo(x)) => SewableTurn::UpTo(x),
-            (SewableTurn::Any, SewableTurn::Any) => SewableTurn::Any,
-        })
-        .unwrap_or(SewableTurn::Never)
+    turns.reduce(SewableTurn::tighter).unwrap_or(SewableTurn::Never)
 }
 
 /// Points along edge `k` of `r`, its ends among them.
@@ -7202,32 +7165,6 @@ mod tests {
         assert_eq!((apart.face_count(), apart.shell_count()), (2, 2));
         let m = crate::measure(&apart).unwrap();
         assert!((m.area - 200.0).abs() < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9 && (m.bbox.max.z - 11.0).abs() < 1e-9, "{m:?}");
-    }
-
-    /// The turn at which a shared edge's two images can still be sewn, from the two faces' own
-    /// distances (#34044), at a tolerance of 0.01. At one distance d it is 2·asin(0.01 / (2·|d|)),
-    /// either way moved: by ±2, 2·asin(0.0025). By 2 and 2.006 the images of a turn θ are
-    /// √(0.006² + 4·2·2.006·sin²(θ/2)) apart, which is 0.01 at sin(θ/2) = 0.008 / (2·√4.012).
-    /// By 2 and 2.5, 2 and 4, 0 and 4, or 2 and −3 they are more than 0.01 apart at any gentle
-    /// turn; both at 0, or by 0.004 to each side, within it at any turn.
-    #[test]
-    fn the_turn_that_sews_follows_from_the_two_faces_distances() {
-        let angle = |a: f64, z: f64| match sewable_turn(a, z, 0.01) {
-            SewableTurn::UpTo(angle) => angle,
-            other => panic!("{a}, {z}: {other:?}"),
-        };
-        for d in [2.0, -2.0] {
-            assert!((angle(d, d) - 2.0 * 0.0025_f64.det_asin()).abs() < 1e-15, "{d}");
-        }
-        let near = 2.0 * (0.008 / (2.0 * 4.012_f64.sqrt())).det_asin();
-        assert!((angle(2.0, 2.006) - near).abs() < 1e-12 && (angle(-2.006, -2.0) - near).abs() < 1e-12);
-        for (a, z) in [(2.0, 2.5), (2.0, 4.0), (0.0, 4.0), (2.0, -3.0), (-2.0, 2.0)] {
-            assert_eq!(sewable_turn(a, z, 0.01), SewableTurn::Never, "{a}, {z}");
-            assert_eq!(sewable_turn(z, a, 0.01), SewableTurn::Never, "{z}, {a}");
-        }
-        for (a, z) in [(0.0, 0.0), (0.004, -0.004), (0.0, 0.005), (0.005, 0.005)] {
-            assert_eq!(sewable_turn(a, z, 0.01), SewableTurn::Any, "{a}, {z}");
-        }
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every

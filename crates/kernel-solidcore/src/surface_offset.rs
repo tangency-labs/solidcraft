@@ -119,7 +119,8 @@ pub fn offset_surface_varying(
 }
 
 /// How `distance` moves face `face` of `body`: by one distance where it is the same all over the
-/// face, else a flat face by its ramp. Refused on a curved face.
+/// face, else a flat face by its ramp. Refused on a curved face, also one so nearly flat that the
+/// kernel takes it for a plane: a large distance along its normals would show the curve.
 fn face_move(body: &Body, face: usize, distance: &FaceDistance) -> Result<FaceMove> {
     let (from, from_distance, to, to_distance) = match *distance {
         FaceDistance::Constant(d) => return Ok(FaceMove::By(d)),
@@ -137,10 +138,16 @@ fn face_move(body: &Body, face: usize, distance: &FaceDistance) -> Result<FaceMo
         let steady = if low.abs() > high.abs() { low } else { high };
         return Ok(FaceMove::By(if steady.abs() <= NO_CHANGE { 0.0 } else { steady }));
     }
-    if body.planar_face(face).is_none() {
+    if body.exact_plane(face).is_none() {
         // a flat blend or revolution isn't held as a plane, so the map wouldn't be exact on its record
         let flat = matches!(body.sketch_plane_of_face(face), crate::body::SketchPlane::Flat(_));
-        let shape = if flat { "a flat face that a blend or a revolution made" } else { "a curved face" };
+        let shape = if body.planar_face(face).is_some() {
+            "a face that is flat only to within its tolerance"
+        } else if flat {
+            "a flat face that a blend or a revolution made"
+        } else {
+            "a curved face"
+        };
         return Err(KernelError::Invalid(format!(
             "not supported yet: a distance that varies across {shape} (face {face}, {} mm to {} mm); give it one distance",
             crate::blend::trimmed_mm(low),
@@ -200,7 +207,7 @@ fn picked(body: &Body, faces: &[usize], distances: &[FaceDistance], tolerance: f
                 picked.push(i);
                 at.push(d);
             }
-            Some(given) if given == d => {}
+            Some(given) if given.same_as(&d) => {}
             Some(given) => {
                 return Err(KernelError::Invalid(format!("face {i} is picked twice, at {given} and at {d}: give each face one distance")));
             }

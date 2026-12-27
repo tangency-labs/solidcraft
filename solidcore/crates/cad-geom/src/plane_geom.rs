@@ -7,6 +7,25 @@ use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
+/// Whether `points` lie on one plane square to the unit direction `normal`, to the rounding of
+/// their coordinates alone. No tolerance of a model goes into it: a surface with these control
+/// points then is that plane, and not a curved one near it. No points, or one that is not finite:
+/// `false`.
+#[must_use]
+pub fn on_one_plane(points: &[Vec3], normal: Vec3) -> bool {
+    /// Some thousands of roundings of the largest coordinate: 4e-11 mm at 40 mm.
+    const ROUNDING: f64 = 1e-12;
+    let Some(first) = points.first() else {
+        return false;
+    };
+    let largest = points.iter().fold(0.0, |most: f64, p| {
+        most.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    points
+        .iter()
+        .all(|p| p.is_finite() && (*p - *first).dot(normal).abs() <= ROUNDING * largest)
+}
+
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
 // `new` makes a plane, or none from degenerate axes.
@@ -1047,14 +1066,12 @@ mod gap_to_plane_tests {
         assert!(farthest_from_plane(Vec3::ZERO, tilted, [far]).is_none());
         assert!(gap_to_plane(Vec3::ZERO, tilted, [[far, far, far]]).is_none());
         // a height past the largest double
-        assert!(
-            farthest_from_plane(
-                Vec3::new(-f64::MAX, 0.0, 0.0),
-                Vec3::X,
-                [Vec3::new(f64::MAX, 0.0, 0.0)]
-            )
-            .is_none()
-        );
+        assert!(farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::X,
+            [Vec3::new(f64::MAX, 0.0, 0.0)]
+        )
+        .is_none());
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
@@ -1276,6 +1293,26 @@ mod normal_alignment_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leaning net is on one plane as it was worked out, rounded; 1e-8 mm off at one point of
+    /// 40 mm it is not, and neither are no points or one that is no point.
+    #[test]
+    fn a_net_is_on_one_plane_to_rounding_alone() {
+        let normal = Vec3::new(-0.6, 0.0, 0.8);
+        let net = |bow: f64| -> Vec<Vec3> {
+            (0..9)
+                .map(|i| {
+                    let (s, t) = (f64::from(i % 3) * 16.7, f64::from(i / 3) * 13.3);
+                    let off = if i == 4 { bow } else { 0.0 };
+                    Vec3::new(0.8 * s, t, 0.6 * s) + normal * off
+                })
+                .collect()
+        };
+        assert!(on_one_plane(&net(0.0), normal));
+        assert!(!on_one_plane(&net(1e-8), normal));
+        assert!(!on_one_plane(&net(f64::NAN), normal));
+        assert!(!on_one_plane(&[], normal));
+    }
 
     #[test]
     fn slab_depths_of_a_slab_on_a_plane_turned_and_leaning() {

@@ -65,8 +65,29 @@ impl ThicknessRamp {
     #[must_use]
     pub fn slope(&self) -> Option<(Vec3, f64)> {
         // Not `normalized`, whose floor is for lengths in mm: a rate of 5e-10 per mm is 1e-6 over 2 m.
-        let rate = self.gradient.dot(self.gradient).sqrt();
-        (rate > 0.0).then(|| (self.gradient * (1.0 / rate), rate))
+        // By its largest part first: the square of a rate past 1e154 or under 1e-162 is no number.
+        let g = self.gradient;
+        let largest = g.x.abs().max(g.y.abs()).max(g.z.abs());
+        (largest > 0.0).then(|| {
+            let scaled = g / largest;
+            let len = scaled.dot(scaled).sqrt();
+            (scaled / len, largest * len)
+        })
+    }
+
+    /// Whether `other` is the same thickness at every point, given at other places of one line or
+    /// the other way round: as much at one point, and the same gradient, each to rounding.
+    #[must_use]
+    pub fn same_as(&self, other: &ThicknessRamp) -> bool {
+        /// Some thousands of roundings, of what is compared.
+        const ROUNDING: f64 = 1e-12;
+        let rate = |r: &ThicknessRamp| r.slope().map_or(0.0, |(_, rate)| rate);
+        let rates = rate(self) + rate(other);
+        let turned = self.gradient - other.gradient;
+        let reach = self.from.len() + other.from.len();
+        let size = self.from_thickness.abs() + other.from_thickness.abs() + rates * reach;
+        turned.len() <= ROUNDING * rates
+            && (self.at(other.from) - other.from_thickness).abs() <= ROUNDING * size
     }
 
     /// The thickness's least and greatest values over a set that reaches `[low, high]` along
@@ -189,6 +210,55 @@ mod tests {
             (low - 1.0).abs() < 1e-15 && (high - 1.000001).abs() < 1e-15,
             "{low} {high}"
         );
+    }
+
+    /// A rate whose square is no number still has a unit direction: 1 to 1e200 over 1 mm along +X
+    /// grows by 1e200 per mm, and 0 to 1e-200 by 1e-200, along +X. At 45° in XY, 0 to 1e200 over
+    /// (1, 1, 0) grows by 1e200/√2 along (1, 1, 0)/√2.
+    #[test]
+    fn a_very_steep_or_slight_ramp_keeps_its_slope() {
+        for (to, first, last, along, want) in [
+            (v(1.0, 0.0, 0.0), 1.0, 1e200, v(1.0, 0.0, 0.0), 1e200),
+            (v(1.0, 0.0, 0.0), 0.0, 1e-200, v(1.0, 0.0, 0.0), 1e-200),
+            (
+                v(1.0, 1.0, 0.0),
+                0.0,
+                1e200,
+                v(0.5f64.sqrt(), 0.5f64.sqrt(), 0.0),
+                1e200 * 0.5f64.sqrt(),
+            ),
+        ] {
+            let r = ThicknessRamp::new(v(0.0, 0.0, 0.0), first, to, last).unwrap();
+            let (dir, rate) = r.slope().unwrap();
+            assert!(
+                (dir - along).len() < 1e-15 && (rate / want - 1.0).abs() < 1e-15,
+                "{last}: {dir} {rate}"
+            );
+        }
+    }
+
+    /// 1 at x = 0 to 3 at x = 16 is 1 + x/8, as is 3 at x = 16 to 1 at x = 0, or 2 at x = 8 to 6 at
+    /// x = 40. Another rate, the same rate from another thickness, and the same two thicknesses
+    /// along another line are not it. 3x between 0.1 and 0.3, and between 0.2 and 0.7, agrees to
+    /// rounding.
+    #[test]
+    fn a_ramp_is_the_same_from_whichever_places() {
+        let along = |a: f64, ta: f64, b: f64, tb: f64| {
+            ThicknessRamp::new(v(a, 0.0, 0.0), ta, v(b, 0.0, 0.0), tb).unwrap()
+        };
+        let ramp = along(0.0, 1.0, 16.0, 3.0);
+        for same in [ramp, along(16.0, 3.0, 0.0, 1.0), along(8.0, 2.0, 40.0, 6.0)] {
+            assert!(ramp.same_as(&same) && same.same_as(&ramp), "{same:?}");
+        }
+        assert!(along(0.1, 0.3, 0.3, 0.9).same_as(&along(0.2, 0.6, 0.7, 2.1)));
+        let across = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(0.0, 16.0, 0.0), 3.0).unwrap();
+        for other in [
+            along(0.0, 1.0, 16.0, 3.000001),
+            along(0.0, 1.000001, 16.0, 3.000001),
+            across,
+        ] {
+            assert!(!ramp.same_as(&other) && !other.same_as(&ramp), "{other:?}");
+        }
     }
 
     /// The issue's ramp over the sheet on XY (normal +Z): the skin `p + t(p)·Z` is the plane

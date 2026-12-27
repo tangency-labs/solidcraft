@@ -15,7 +15,7 @@ use super::CommandSpec;
 use super::features::{
     add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
 };
-use super::varying_size::{is_stored_length, varying_size};
+use super::varying_size::{is_same_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -1000,15 +1000,34 @@ fn offset_distances(s: &Session, p: &Value, faces: usize, cmd: &str) -> Result<(
 fn one_or_varying(s: &Session, given: &Value, at: &str, places: &str, cmd: &str) -> Result<(Expr, Option<SizePlaces>)> {
     if let Value::Object(varying) = given {
         // the places can be anywhere, so one size at each is one length, saved as one; a length
-        // is the same however it is written, both read in the design's units
+        // is the same however it is written, both read in the design's units. An edit that gives
+        // back sizes the feature has saved so leaves them: the next one's name may be read
         let (own, places) = varying_size(s, varying, at, places, cmd)?;
         let first = Expr::new(s.doc.with_design_unit(&own, Kind::Length));
-        let one = places.then.iter().all(|next| is_stored_length(s, Some(&Value::from(next.size.as_str())), &first));
+        let one = places.then.iter().all(|next| is_same_length(s, &next.size, &first)) && !gives_back_saved(s, &own, &places);
         return Ok((own, (!one).then_some(places)));
     }
     let own = expr(&serde_json::json!({ "length": given }), "length").ok_or_else(|| bad(cmd, format!("`{at}` {}", expr_problem(Some(given)))))?;
     check_expr(s, &own, Kind::Length, cmd, at)?;
     Ok((own, None))
+}
+
+/// Whether `timeline.redefine` is running and its feature has a size that varies from `own` to the
+/// sizes at `places`: the edit gives back what is saved.
+fn gives_back_saved(s: &Session, own: &Expr, places: &SizePlaces) -> bool {
+    let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) else { return false };
+    let is_saved = |was: &Expr, at: &SizePlaces| {
+        is_same_length(s, own, was)
+            && at.then.len() == places.then.len()
+            && places.then.iter().zip(&at.then).all(|(now, was)| is_same_length(s, &now.size, &was.size))
+    };
+    match &old.kind {
+        FeatureKind::Thicken { thickness, varying: Some(at), .. } => is_saved(thickness, at),
+        FeatureKind::SurfaceOffset { distance, face_distances, varying, .. } => {
+            varying.iter().any(|v| is_saved(v.face.and_then(|pick| face_distances.get(pick)).unwrap_or(distance), &v.places))
+        }
+        _ => false,
+    }
 }
 
 /// Surface Offset's `corners` (#32027): `"extended"` (the default: faces across a sharp edge move
@@ -11072,6 +11091,85 @@ mod tests {
         edit(&mut s, json!([one, two, three]), json!("5"));
         is(&s, 4800.0, "a new distance");
         assert!(feature_in_file(&s, "Off").get("varying").is_none());
+    }
+
+    /// One size at both places of a distance that varies (#34045), set by its name, keeps its places
+    /// and that name through an edit that changes nothing: `long_wall`'s first two faces at 3 and at
+    /// 1 to 2, whose 2 is made 1. The 5 × 5 box is as long as that size and 10: 275. Set to 2 again,
+    /// it makes the second face lean by 1 and the box 12 long, 300. The same of a Thicken from 1 to 3
+    /// over a 20 × 20 sheet: 400, and 800 at 3 again, the box 13 long, 325.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_varying_size_made_the_same_at_both_places_keeps_its_name_through_an_edit() {
+        let boxed = |s: &mut Session, next: &str| {
+            run(s, "solid.box", json!({"length": format!("{next} + 10 mm"), "width": 5, "height": 5, "corner": [0, 500, 0], "body_name": "Box"}));
+        };
+        let set = |s: &mut Session, name: &str, to: &str| run(s, "parameters.change", json!({"changes": {name: to}}));
+        let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6, "{what}: {got} for {want}");
+
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let faces = json!([[20, 0, 20], [60, 0, 20]]);
+        let distance = json!([3, along_x(40.0, 1.0, 80.0, 2.0)]);
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "W", "faces": faces, "distance": distance, "corners": "apart", "body_name": "O", "name": "Off"}),
+        );
+        let next = s.doc.find_feature("Off").unwrap().param_names.last().unwrap().clone();
+        boxed(&mut s, &next);
+        set(&mut s, &next, "1 mm");
+        let params = json!({"body": "W", "faces": faces, "distance": "3", "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        assert_eq!(s.doc.find_feature("Off").unwrap().param_names.last(), Some(&next), "{}", feature_in_file(&s, "Off"));
+        near(area(&s, "O"), 3200.0, "one size");
+        near(volume(&s, "Box"), 275.0, "one size");
+        set(&mut s, &next, "2 mm");
+        near(area(&s, "O"), 1600.0 + leaning(40.0, 1.0), "varying again");
+        near(volume(&s, "Box"), 300.0, "varying again");
+
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let next = s.doc.find_feature("Thicken").unwrap().param_names.last().unwrap().clone();
+        boxed(&mut s, &next);
+        set(&mut s, &next, "1 mm");
+        let params = json!({"bodies": ["Sheet"], "thickness": "1", "body_name": "Wedge"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        near(volume(&s, "Wedge"), 400.0, "one thickness");
+        set(&mut s, &next, "3 mm");
+        near(volume(&s, "Wedge"), 800.0, "varying again");
+        near(volume(&s, "Box"), 325.0, "varying again");
+    }
+
+    /// Two sizes 5e-10 mm apart at places 0.000002 mm apart are two (#34045): that rate makes 1 mm
+    /// 1.005 mm 20 mm on, so a feature saves both. 1 mm and 0.1 cm there are one size.
+    #[test]
+    fn two_sizes_that_differ_a_little_are_not_one() {
+        let s = Session::default();
+        for (next, varies) in [(json!(1.0000000005), true), (json!("0.1 cm"), false)] {
+            let given = json!({"sizes": [{"at": [0, 0, 0], "size": 1}, {"at": [0.000002, 0, 0], "size": next}]});
+            let (own, places) = one_or_varying(&s, &given, "distance", VaryingFaceDistance::PLACES, "surface.offset").unwrap();
+            assert_eq!((own.as_str(), places.is_some()), ("1", varies), "{given}");
+        }
+    }
+
+    /// Two picks on one face given the same varying distance from other places (#34045): 1 at x = 0
+    /// to 3 at x = 16 and 3 at x = 16 to 1 at x = 0 are both 1 + x/8, which rises by 5 over
+    /// `long_wall`'s first face. Turned round, 3 at x = 0 to 1 at x = 16, it is another, and refused.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_picks_on_one_face_may_give_one_varying_distance() {
+        let mut s = Session::default();
+        long_wall(&mut s);
+        let offset = |second: Value| {
+            let distance = json!([along_x(0.0, 1.0, 16.0, 3.0), second]);
+            json!({"body": "W", "faces": [[10, 0, 20], [30, 0, 20]], "distance": distance, "body_name": "O"})
+        };
+        run(&mut s, "surface.offset", offset(along_x(16.0, 3.0, 0.0, 1.0)));
+        assert!((area(&s, "O") - leaning(40.0, 5.0)).abs() < 1e-6, "{}", area(&s, "O"));
+        let e = s.execute("surface.offset", &offset(along_x(0.0, 3.0, 16.0, 1.0))).unwrap_err().to_string();
+        assert!(e.contains("is given two distances"), "{e}");
     }
 
     /// A distance that varies the same for every pick (#34045) goes on to a pick an edit adds, the
