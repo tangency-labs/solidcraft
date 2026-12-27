@@ -108,26 +108,17 @@ pub(crate) fn refuse_leave_with_rails(shape: &LoftShape, rails: usize) -> Result
 }
 
 /// The refusal of end angles and strengths on a loft that follows guide rails: the rails set how
-/// the loft leaves its sections.
+/// the loft leaves its sections. First, of a closed loft along any number of rails, whatever ends
+/// it is given ([`ends`] refuses those without rails).
 pub(crate) fn refuse_angle_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
     if rails > 0 && shape.closed {
-        return Err(KernelError::Invalid("not supported yet: a closed loft that follows guide rails".into()));
+        return Err(KernelError::Invalid("not supported yet: a closed loft that follows guide rails: remove the rails, or open the loft".into()));
     }
     if rails > 0 && !shape.leaves_default() {
         return Err(KernelError::Invalid(
             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                 .into(),
         ));
-    }
-    Ok(())
-}
-
-/// The refusal of ends above `g0` on a solid loft along three or more guide rails, whose skin
-/// solidcore makes in one piece without end conditions; along one or two rails the ends are
-/// conditioned on the skin through the sections and the rails' stations.
-pub(crate) fn refuse_ends_with_many_rails(shape: &LoftShape, rails: usize) -> Result<()> {
-    if rails > 2 && !shape.free_ends() {
-        return Err(KernelError::Invalid("not supported yet: three or more guide rails on a loft whose ends are above g0".into()));
     }
     Ok(())
 }

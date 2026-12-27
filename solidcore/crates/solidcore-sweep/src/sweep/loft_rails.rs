@@ -231,6 +231,12 @@ pub struct RailLoftOptions {
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
     pub max_wires: usize,
+    /// How the skin leaves its first section and arrives at its last
+    /// ([`crate::sweep::skin_ends`]): free, the skin through the wires as it runs; square (or
+    /// drafted) to a planar section, conditioned on the skin through the sections and the
+    /// stations, so the guided edges are certified against the rails with the ends' bend in
+    /// the first and last spans. [`SkinEnd::Closed`] is refused: rails guide no way back.
+    pub ends: [SkinEnd; 2],
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
     /// section then tilt off it): for a caller that keeps the shape of a loft it made
@@ -253,6 +259,7 @@ impl RailLoftOptions {
             cap: false,
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
+            ends: [SkinEnd::Free; 2],
             leaning_warp: false,
             homogeneous_spacing: false,
         }
@@ -1303,6 +1310,17 @@ fn check_distinct_anchors(anchors: &[Vec<Anchor>], size: f64) -> Result<()> {
     Ok(())
 }
 
+/// Rejects a skin along rails that closes back onto its first section ([`SkinEnd::Closed`]): the
+/// rails run from the first section to the last, so nothing would guide the walls back.
+fn refuse_closed_ends(opts: &RailLoftOptions) -> Result<()> {
+    if opts.ends.contains(&SkinEnd::Closed) {
+        return Err(invalid(
+            "a loft that closes back onto its first section takes no guide rails",
+        ));
+    }
+    Ok(())
+}
+
 /// The loft's sections as plain curves and the construction of its stations.
 struct Loft<'a> {
     sections: Vec<Vec<(Plain, NurbCurve)>>,
@@ -1343,6 +1361,7 @@ impl<'a> Loft<'a> {
         if !(1..=3).contains(&opts.degree) {
             return Err(invalid("a loft's skin degree is 1 to 3"));
         }
+        refuse_closed_ends(opts)?;
         for source in sources {
             check_section_curves(&source.curves)?;
         }
@@ -2036,6 +2055,7 @@ pub fn sweep_two_rails(
     if !(1..=3).contains(&opts.degree) {
         return Err(invalid("a sweep's skin degree is 1 to 3"));
     }
+    refuse_closed_ends(opts)?;
     if opts.closed || opts.cap {
         return Err(unsupported(
             "a closed or capped two-rail sweep: two-rail sweeps take open profiles",
@@ -2346,7 +2366,8 @@ fn skin_and_certify(
 /// The skin through the wires, which guide `rails` rails. Warped wires (three or more rails)
 /// come started alike, so each keeps its start: moved to the start nearest the wire before, as the
 /// skin moves a planar wire whose plane turns, the walls would twist off the rails. One or two
-/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had.
+/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had. Its ends are as `opts`
+/// says.
 fn skin_of(
     k: &mut Kernel,
     wires: &[Wire],
@@ -2363,15 +2384,17 @@ fn skin_of(
         homogeneous_spacing: opts.homogeneous_spacing,
         ..starts
     };
-    skin_through(k, &curves, opts.degree, opts.cap, starts)
+    skin_through(k, &curves, opts.degree, opts.cap, opts.ends, starts)
 }
 
-/// The skin through wires of plain curves, in order, of `degree` across them, capped or not.
+/// The skin through wires of plain curves, in order, of `degree` across them, capped or not;
+/// with an end not free, the skin with those ends ([`create_skin_primitive_with_ends`]).
 fn skin_through(
     k: &mut Kernel,
     wires: &[&[Plain]],
     degree: usize,
     cap: bool,
+    ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
     let mut curves = Vec::new();
@@ -2383,7 +2406,7 @@ fn skin_through(
         }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, [SkinEnd::Free; 2], starts)
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring

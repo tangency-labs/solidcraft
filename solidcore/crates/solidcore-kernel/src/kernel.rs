@@ -3452,9 +3452,8 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     #[must_use]
     pub fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last

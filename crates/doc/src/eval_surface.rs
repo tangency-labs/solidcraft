@@ -1453,7 +1453,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if !connectors.is_empty() && *continuity != [G0, G0] {
                     return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
                 }
-                if leaving && !rails.is_empty() {
+                // (a closed loft takes no rails at all, and the kernel says that)
+                if leaving && !rails.is_empty() && !*closed_loft {
                     return Err(DocError::Invalid(
                         "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                             .into(),

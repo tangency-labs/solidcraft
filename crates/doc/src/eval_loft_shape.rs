@@ -602,6 +602,9 @@ impl LeaveRefused {
 /// The sentence a loft along rails is refused an end angle or strength with.
 const RAILS_TAKE_NO_LEAVE: &str = "a loft that follows guide rails takes no end angle or strength: remove the rails to set them";
 
+/// Why a closed loft (#34056) takes no end angle or strength, along rails or not.
+const CLOSED_TAKES_NO_LEAVE: &str = "a closed loft has no ends, so it takes no end angle or strength: open the loft to set them";
+
 /// A new connector through `at`: its point on every section, as the loft's skin pairs that point
 /// (solidcore's [`kernel::loft_paired_points`], through the sections matched with `shape`'s
 /// connectors and the `rails`), or why it cannot be placed.
@@ -722,7 +725,7 @@ fn handles_of(
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, closed, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -762,7 +765,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
                 kernel::loft_end_frames(&outlines, &flat, &shape).ok()
             });
-            let refused = if !rails.is_empty() {
+            let refused = if *closed {
+                LeaveRefused::both(CLOSED_TAKES_NO_LEAVE)
+            } else if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
             } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
                 // An end's continuity (#20545) is measured against its section's extrusion, not
@@ -783,6 +788,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             connectors,
             leave,
             continuity,
+            closed,
             measured_spacing,
             omit_construction,
             steady_halves,
@@ -832,7 +838,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
                 kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, &shape).ok()
             });
-            let refused = if !rails.is_empty() {
+            let refused = if *closed {
+                LeaveRefused::both(CLOSED_TAKES_NO_LEAVE)
+            } else if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
             } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
                 LeaveRefused::both("an end angle or strength needs both ends of the surface loft at g0")
