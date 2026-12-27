@@ -5388,16 +5388,23 @@ impl FilletBrep {
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
             // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
-            // another edge's ball is noted for the caller ([`lies_between`])
-            if crate::blend::fillet_executive::session::ends_watched()
+            // another edge's ball is noted ([`lies_between`]): for the attempt that takes only the
+            // edge's own (`own_end` above), and for the caller, who keeps no such chamfer before
+            // that attempt was made
+            let traces_watched = crate::blend::fillet_executive::session::traces_watched();
+            let ends_watched = crate::blend::fillet_executive::session::ends_watched()
+                && solvers.solver(si)?.station_size().is_some();
+            if (traces_watched || ends_watched)
                 && corners.corner(corner)?.ends_one_blend()
-                && solvers.solver(si)?.station_size().is_some()
                 && own_section_is_told(solvers.solver(si)?)?
             {
                 let other = rail_surface_point(self, k, solvers, g1, 1 - rail_index, &tsect1);
                 if let (Some(vertex), Ok(other)) = (section_vertex, other) {
                     if !lies_between(target.vertex(vertex)?.point, pnt, other) {
-                        crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                        crate::blend::fillet_executive::session::note_trace_past_the_edge();
+                        if ends_watched {
+                            crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                        }
                     }
                 }
             }

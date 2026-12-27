@@ -1,0 +1,1 @@
+offset: a round or chamfer put back after a face is moved stops at its first end face's plane again, as in 0.74.0 (#39951, #41907)
