@@ -7121,6 +7121,90 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
     }
 }
 
+/// A design gone back to has its own file again, not the one of the design opened since: a save
+/// wrote it over that design's file (#42257).
+#[test]
+fn a_design_gone_back_to_saves_to_its_own_file() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-checkpoint-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let on_disk = |name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": file(name)}));
+        bodies(&s)
+    };
+    // A design saved elsewhere, with work an earlier run left to recover.
+    let recovery = dir.join("recovery");
+    let mut lost = Session::default();
+    boxed(&mut lost, "C");
+    run(&mut lost, "file.save_as", json!({"path": file("recovered.sc")}));
+    boxed(&mut lost, "C unsaved");
+    let mut saver = crate::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+    assert!(saver.save(&lost).unwrap());
+    drop(saver);
+    let entry = crate::recovery::orphans(&recovery).pop().unwrap().id;
+
+    for (case, other) in [("new", "new.sc"), ("open", "other.sc"), ("recover", "recovered.sc")] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        // The same design saved elsewhere after the checkpoint: that is its file from then on.
+        run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+        let as_saved = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        match case {
+            "new" => {
+                run(&mut s, "file.new", json!({}));
+                boxed(&mut s, "B");
+                run(&mut s, "file.save_as", json!({"path": file(other)}));
+            }
+            "open" => {
+                std::fs::copy(file("new.sc"), file(other)).unwrap();
+                run(&mut s, "doc.open", json!({"path": file(other), "read_only": true}));
+            }
+            _ => drop(run(&mut s, "doc.recover", json!({"dir": recovery, "id": entry}))),
+        }
+        let held = on_disk(other);
+        let before = bodies(&s);
+        // Both ways between the two designs: each keeps its own file.
+        let there = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": as_saved, "keep": true}));
+        assert_eq!((s.path.clone(), s.read_only, s.is_dirty()), (Some(file("a2.sc")), false, false), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": there, "keep": true}));
+        assert_eq!((bodies(&s), s.path.clone(), s.read_only), (before, Some(file(other)), case == "open"), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        assert_eq!(bodies(&s), ["A"], "{case}");
+        boxed(&mut s, "A later");
+        assert!(s.is_dirty(), "{case}");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(on_disk(other), held, "{case}: the other design's file is as it was");
+        assert_eq!(on_disk("a2.sc"), ["A", "A later"], "{case}");
+        assert_eq!(on_disk("a.sc"), ["A"], "{case}");
+    }
+
+    // The same design, never left: the file it was saved to after the checkpoint stays its file.
+    let mut s = Session::default();
+    boxed(&mut s, "A");
+    run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint, "keep": true}));
+    assert_eq!(s.path, Some(file("a2.sc")));
+    // Reverted, changed and saved since: it still saves to its file without a warning about it.
+    run(&mut s, "file.revert_saved", json!({}));
+    boxed(&mut s, "A more");
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.is_dirty(), "its file holds the box made since");
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(on_disk("a2.sc"), ["A"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to

@@ -2344,6 +2344,68 @@ pub(crate) struct Checkpoint {
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
     pub internal: bool,
+    /// The design's file, once another design took the place of this checkpoint's design. `None`
+    /// while that design is open: a Save As after the checkpoint is still its file.
+    file: Option<Arc<DesignFile>>,
+}
+
+/// Which file a design belongs to and what that file holds of it: what goes with a design that
+/// leaves the session, and comes back with it when a checkpoint of it is restored. Without it a
+/// design gone back to kept the file of the one opened since, and saved over it (#42257).
+#[derive(Clone)]
+struct DesignFile {
+    path: Option<String>,
+    source_path: Option<String>,
+    disk: Option<solidcraft_io::design_lock::FileStamp>,
+    read_only: bool,
+    provenance_chain: Option<solidcraft_io::ProvenanceChain>,
+    provenance: Option<solidcraft_io::ProvenanceReport>,
+    user_named: bool,
+    save_extension: Option<&'static str>,
+    drawing_files: std::collections::BTreeMap<u64, String>,
+    saved: Arc<Document>,
+    saved_visibility: Visibility,
+    opened_import: Option<Arc<Document>>,
+}
+
+impl DesignFile {
+    fn of(s: &Session) -> DesignFile {
+        DesignFile {
+            path: s.path.clone(),
+            source_path: s.source_path.clone(),
+            disk: s.disk,
+            read_only: s.read_only,
+            provenance_chain: s.provenance_chain.clone(),
+            provenance: s.provenance.clone(),
+            user_named: s.user_named,
+            save_extension: s.save_extension,
+            drawing_files: s.drawing_files.clone(),
+            saved: s.saved.clone(),
+            saved_visibility: s.saved_visibility.clone(),
+            opened_import: s.opened_import.clone(),
+        }
+    }
+
+    /// Give `s`, which shows this file's design again, the file back.
+    fn give_back(self, s: &mut Session) {
+        // The same file, read again since (a revert): what is known of it now is the newer.
+        if self.path.is_some() && self.path == s.path {
+            return;
+        }
+        s.forget_dirty_answer();
+        s.path = self.path;
+        s.source_path = self.source_path;
+        s.disk = self.disk;
+        s.read_only = self.read_only;
+        s.provenance_chain = self.provenance_chain;
+        s.provenance = self.provenance;
+        s.user_named = self.user_named;
+        s.save_extension = self.save_extension;
+        s.drawing_files = self.drawing_files;
+        s.saved = self.saved;
+        s.saved_visibility = self.saved_visibility;
+        s.opened_import = self.opened_import;
+    }
 }
 
 impl Checkpoint {
@@ -3427,6 +3489,7 @@ impl Session {
         let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
+        self.remember_file_at_checkpoints();
         let mut checkpoints = std::mem::take(&mut self.checkpoints);
         let checkpoint_list = self.checkpoint_list;
         for checkpoint in &mut checkpoints {
@@ -7345,6 +7408,17 @@ impl Session {
         v
     }
 
+    /// Another design takes the place of this one: its checkpoints keep the file it has now.
+    fn remember_file_at_checkpoints(&mut self) {
+        if self.checkpoints.iter().all(|checkpoint| checkpoint.document_id != self.document_id) {
+            return;
+        }
+        let file = Arc::new(DesignFile::of(self));
+        for checkpoint in self.checkpoints.iter_mut().filter(|checkpoint| checkpoint.document_id == self.document_id) {
+            checkpoint.file = Some(file.clone());
+        }
+    }
+
     // Every checkpoint since the last Form edit can share the same snapshot.
     // A document-only batch never copies a Form's cage, display or edit history.
     fn remember_form_at_checkpoints(&mut self) {
@@ -7404,6 +7478,7 @@ impl Session {
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
             internal,
+            file: None,
         });
         if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
             && let Some(pos) = self.checkpoints.iter().position(|c| c.internal == internal)
@@ -7451,6 +7526,9 @@ impl Session {
             ))
         };
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
+        if self.checkpoints.get(i).is_some_and(|c| c.document_id != self.document_id) {
+            self.remember_file_at_checkpoints();
+        }
         let c = if keep {
             // A kept checkpoint with no Form of its own yet was taken with the editor as it is
             // now: it gets that one, before this restore puts another in its place.
@@ -7468,6 +7546,11 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        if self.document_id != c.document_id
+            && let Some(file) = c.file
+        {
+            Arc::unwrap_or_clone(file).give_back(self);
+        }
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
