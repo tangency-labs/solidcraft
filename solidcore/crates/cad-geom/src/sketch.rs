@@ -614,6 +614,27 @@ pub fn width_across(first: Vec2, edge: Vec2, p: Vec2) -> f64 {
     crate::vec_geom::Vec2Geom::dot(n, p - first)
 }
 
+/// The radius at which rounded corners use up the whole of the line between them. `line` runs
+/// from its first end to its second, and `rounds` has, for an end where an arc tangent to the line
+/// begins, the point where that arc's two lines meet and the arc's radius now; every arc grows to
+/// one radius. An arc scales about that meeting point, so its end of the line moves along the line
+/// in proportion to the radius, and the length left falls evenly with it. `None` where no radius
+/// uses the line up.
+pub fn radius_using_up_line(line: [Vec2; 2], rounds: [Option<(Vec2, f64)>; 2]) -> Option<f64> {
+    let [from, to] = line;
+    let dir = line_direction(from, to)?;
+    // At radius r the line is `whole - r * per_mm` long.
+    let (mut whole, mut per_mm) = (along(to - from, dir), 0.0);
+    for (end, inward, round) in [(from, 1.0, rounds[0]), (to, -1.0, rounds[1])] {
+        if let Some((corner, radius)) = round {
+            let used = inward * along(end - corner, dir);
+            whole += used;
+            per_mm += used / radius;
+        }
+    }
+    Some(whole / per_mm).filter(|r| per_mm > 0.0 && r.is_finite() && *r > 0.0)
+}
+
 /// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
 /// runs; `None` where they coincide.
 pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
@@ -2309,5 +2330,41 @@ mod tests {
             v(12.0, 6.0)
         );
         assert_eq!(with_corner(v(0.0, 6.0), &corners, 1e-6), v(0.0, 6.0));
+    }
+
+    /// A 30 mm side and square corners: a round of radius r takes r of it at each end. Both ends
+    /// use it up at 15, one at 30, whatever radius they have now. Two half-corners of 30 degrees
+    /// (lines at 60) take r / tan 30 each, so 30 mm lasts to 15 tan 30.
+    #[test]
+    fn rounds_use_up_the_line_between_them() {
+        let v = Vec2::new;
+        let both = radius_using_up_line(
+            [v(3.0, 0.0), v(25.0, 0.0)],
+            [Some((v(0.0, 0.0), 3.0)), Some((v(30.0, 0.0), 5.0))],
+        );
+        assert!(both.is_some_and(|r| (r - 15.0).abs() < 1e-12), "{both:?}");
+        let one = radius_using_up_line(
+            [v(0.0, 4.0), v(0.0, 30.0)],
+            [Some((v(0.0, 0.0), 4.0)), None],
+        );
+        assert!(one.is_some_and(|r| (r - 30.0).abs() < 1e-12), "{one:?}");
+        let tan30 = 1.0 / 3.0_f64.sqrt();
+        let at = 2.0 / tan30;
+        let sharp = radius_using_up_line(
+            [v(at, 0.0), v(30.0 - at, 0.0)],
+            [Some((v(0.0, 0.0), 2.0)), Some((v(30.0, 0.0), 2.0))],
+        );
+        assert!(
+            sharp.is_some_and(|r| (r - 15.0 * tan30).abs() < 1e-12),
+            "{sharp:?}"
+        );
+        assert_eq!(
+            radius_using_up_line([v(0.0, 0.0), v(30.0, 0.0)], [None, None]),
+            None
+        );
+        assert_eq!(
+            radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]),
+            None
+        );
     }
 }

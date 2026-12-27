@@ -2262,8 +2262,11 @@ fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
 /// picked for it in `st` (the model before it), so they are found again when a change before it
 /// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
-/// `component` is the feature's. Empty for every other kind, and where no pick has a name.
-pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<String> {
+/// `component` and `exact_box_pick` are the feature's. Empty for every other kind, and where no pick has a name.
+pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind, exact_box_pick: bool) -> Vec<String> {
+    // On the body a saved patch finds by its picks, as it is built.
+    let saved = exact_box_pick.then(|| ModelState { exact_box_pick, ..st.clone() });
+    let st = saved.as_ref().unwrap_or(st);
     let names = match kind {
         FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
             // In the model the picks were made in, as the patch is built ([`from_shown`]).
@@ -2288,6 +2291,46 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
         FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => st.body(body).map(|b| names_at(&[b], edges)).unwrap_or_default(),
         _ => Vec::new(),
     };
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
+/// The names a patch by edges keeps once `old` is redefined as `kind`, whose picks are named `fresh`
+/// where they lie now ([`surface_edge_names`]). A loop sent as it was saved is the loop the patch had
+/// (#41739): its points are where the edges were when they were picked, and another edge may lie there
+/// by now. It is the whole list or nothing: one saved point alone may be a new pick of another edge.
+/// Each pick of such a loop has the name it had, while an edge of `st` (the model before the feature)
+/// still answers to it. An edge with a continuity of its own has the name of the loop's pick at its
+/// point, or the one it had there. Every other pick, and every other kind, has its `fresh` name.
+pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (FeatureKind::Patch { body: was_on, edges: was, continuity: had, .. }, FeatureKind::Patch { body, edges, continuity, shown_pick, .. }) =
+        (&old.kind, kind)
+    else {
+        return fresh;
+    };
+    let same = |a: &crate::Position, b: &crate::Position| a.0.dist(b.0) < 1e-9;
+    let as_saved = !edges.is_empty() && edges.len() == was.len() && edges.iter().zip(was).all(|(a, b)| same(a, b));
+    if !as_saved || (was_on.is_some() && body.is_some() && was_on != body) {
+        return fresh;
+    }
+    let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
+    let st = shown.as_deref().unwrap_or(st);
+    let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return fresh };
+    let on = patch_pick_bodies(st, first);
+    let found = |b: &ModelBody, name: &str, at: &crate::Position| !name.is_empty() && crate::naming::find_edge(b, name, at.0).is_ok();
+    let (loop_names, own_names) = old.edge_names.split_at(was.len().min(old.edge_names.len()));
+    // A body named only now, that none of the loop's edges are on, is a new pick.
+    let on_first = |b: &&ModelBody| loop_names.iter().zip(was).any(|(name, at)| found(b, name, at));
+    if was_on != body && !on.first().is_some_and(on_first) {
+        return fresh;
+    }
+    let kept = |name: Option<&String>, at: &crate::Position| name.filter(|n| on.iter().any(|b| found(b, n, at))).cloned();
+    let anew = |k: usize| fresh.get(k).cloned().unwrap_or_default();
+    let mut names: Vec<String> = edges.iter().enumerate().map(|(k, at)| kept(loop_names.get(k), at).unwrap_or_else(|| anew(k))).collect();
+    for (k, e) in continuity.edges.iter().enumerate() {
+        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(loop_names.get(i), &e.edge));
+        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(own_names.get(i), &e.edge));
+        names.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
+    }
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
