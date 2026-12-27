@@ -3056,6 +3056,11 @@ fn c4_trace(
             if e.is_unported_or_cancelled() {
                 return stat;
             }
+            // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces
+            // at the edge
+            if args.extend_before || args.extend_after {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
         }
         st.store.write_back(cx.fillets, &st.tsect_pnts, &points)?;
 
