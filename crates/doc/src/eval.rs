@@ -32136,10 +32136,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 | FeatureKind::SurfaceTrim { .. }
                 | FeatureKind::SurfaceExtend { .. }
         ) || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
+            || matches!(&f.kind, FeatureKind::SurfaceMorph { faces, .. } if k >= faces.len())
         {
             // Faces that only locate where a surface lies (an extrude's From/To face, a hole's
-            // start or To face, the tool face a sheet or a face is cut with, …) stay valid when an
-            // unrelated split elsewhere on the same face appears (#22281) or disappears.
+            // start or To face, the tool face a sheet or a face is cut with, a Morph's reference
+            // face, …) stay valid when an unrelated split elsewhere on the same face appears
+            // (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
@@ -43833,8 +43835,8 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
         let mut names = on_named;
-        // The tool face of a Split Face is on the tool, not on the body it splits (#38548): it is
-        // named there or left unnamed.
+        // The tool face of a Split Face is on the tool, not on the body it splits, and the reference
+        // faces of a Morph are on their own bodies (#38548): each is named there or left unnamed.
         let mut on_tool = Vec::new();
         for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
             if let Some(tool) = slot_body_state(doc, st, kind, comp, slot)? {

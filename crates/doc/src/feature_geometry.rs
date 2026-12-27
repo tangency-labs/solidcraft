@@ -88,8 +88,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceRebuild { .. }
-            | FeatureKind::SurfaceMorph { .. }
             | FeatureKind::Pattern { .. } => &["faces"],
+            FeatureKind::SurfaceMorph { .. } => &["faces", "base_face", "control_face"],
             FeatureKind::PartingDraft { .. } => &["exclude"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
@@ -174,8 +174,9 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, and the
-    /// tool face of Split Face, Surface Trim and Surface Extend. The point is named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the
+    /// tool face of Split Face, Surface Trim and Surface Extend, and the reference faces of
+    /// Morph. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
@@ -194,6 +195,12 @@ impl FeatureKind {
                 if slot == 0 =>
             {
                 Some(face.body.as_ref())
+            }
+            // After the faces it morphs: the base face, then the target face, each only when picked.
+            FeatureKind::SurfaceMorph { faces, base, base_face, control, control_face, .. } => {
+                let base = base_face.is_some().then(|| base.0.as_str());
+                let control = control_face.is_some().then(|| control.0.as_str());
+                base.into_iter().chain(control).nth(slot.checked_sub(faces.len())?)
             }
             _ => self.thread_target_body(slot),
         }
