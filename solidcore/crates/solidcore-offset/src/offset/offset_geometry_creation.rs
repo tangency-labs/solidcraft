@@ -8685,7 +8685,9 @@ impl OffsetGeometryCreation {
         match images {
             Ok([a, b]) => {
                 let apart = self.offset_distance().abs() * (tan_tol_deg * PI / 180.0);
-                Ok(!(distance(a, b) > apart))
+                // (a distance that is no number tells nothing apart)
+                let parted = distance(a, b) > apart;
+                Ok(!parted)
             }
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(true),
