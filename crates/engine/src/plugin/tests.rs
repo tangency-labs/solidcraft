@@ -8570,14 +8570,14 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let archive = requested_package(&root);
         s.execute(
             "plugin.install",
-            &json!({"path":archive,"approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true}]}}),
+            &json!({"path":archive,"approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true,"write":false}]}}),
         )
         .unwrap();
         let path = root.join("plugins/sample");
         let package = read_package(&path.to_string_lossy()).unwrap();
         let before = s.plugin_state.grants["sample"].clone();
         let mut params = json!({"path":path,"approval":package.approval,"expected":{"grants":before},
-            "approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true}]}});
+            "approve":{"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true,"write":false}]}});
         let mut narrowed = before.clone();
         narrowed.command_groups.clear();
         narrowed.folders.clear();
