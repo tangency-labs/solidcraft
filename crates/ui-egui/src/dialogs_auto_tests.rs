@@ -641,6 +641,32 @@ fn double_clicking_a_planes_arrow_reverses_it_as_reverse_normal_does() {
     assert!((plane_of(&h, "Upper").origin.z + 5.0).abs() < 1e-6, "the offset plane goes below: {:?}", plane_of(&h, "Upper"));
 }
 
+/// #42266: with a second view tiled beside the first, both views draw the plane's facing arrow,
+/// each as a widget of its own: a double-click on the focused view's arrow reverses the plane
+/// once, and a second one turns it back. Sharing one widget, both arrows took the double-click
+/// and their two reversals cancelled out.
+#[test]
+fn a_double_click_on_a_planes_arrow_reverses_it_once_with_views_side_by_side() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("tab.view.open", json!({"kind": "model"})).unwrap();
+    crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+    h.settle();
+    assert_eq!(h.app.viewport.cards.len(), 1, "the other view is a card beside the focused one");
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    assert!(crate::scenario::handle_at("reverse_arrow").is_some(), "the arrow is in the focused view");
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().reverse, "one double-click reverses the plane once");
+    h.frames(40);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "a second one turns it back");
+}
+
 /// #42266: a single click on the facing arrow neither reverses the plane nor picks what lies
 /// behind it. Pointing at the arrow, and only there, gives a pointing hand.
 #[test]
