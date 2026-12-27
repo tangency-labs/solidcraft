@@ -769,7 +769,7 @@ fn a_stop_in_the_search_is_passed_on() {
     let count = CancelToken::after_polls(u64::MAX);
     k.set_cancel_token(count.clone());
     assert!(matches!(
-        all_edges(&mut k, &b, f, &[top], 15.0),
+        all_edges(&mut k, &b, f, &[top], 15.0, Proof::Now),
         Ok(Err(ExtendRefusal::PastFarSide))
     ));
     let first = count.polls().unwrap();

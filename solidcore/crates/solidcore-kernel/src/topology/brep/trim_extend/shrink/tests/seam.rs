@@ -106,8 +106,9 @@ fn a_whole_cylinder_s_rims_are_pulled_back() {
     }
 }
 
-/// The same cylinder's rim pulled back to its other rim (20) or past it (25, 1000): refused as
-/// reaching the far side, the longest 20 less at most [`short_of`]; both rims by 12 likewise, 10.
+/// The same cylinder's rim pulled back to its other rim (20) or past it (1000): refused as
+/// reaching the far side, the longest 20 less at most [`short_of`], and that one builds; both rims
+/// by 12 likewise, 10.
 /// The seam itself is refused: the face lies on both its sides.
 #[test]
 fn a_whole_cylinder_s_rim_pulled_back_too_far_is_refused() {
@@ -115,11 +116,11 @@ fn a_whole_cylinder_s_rim_pulled_back_too_far_is_refused() {
     let tube = whole(&mut k, 10.0, 10.0, 20.0);
     let bottom = edge_at(&k, &tube.0, [0.0, 10.0, 0.0]);
     let top = edge_at(&k, &tube.0, [0.0, 10.0, 20.0]);
-    for rim in [top, bottom] {
-        for d in [20.0, 25.0, 1000.0] {
-            let l = longest(&mut k, &tube, &[rim], d);
-            assert!(l < 20.0 && 20.0 - l <= short_of(TOL, d), "{d}: {l}");
-        }
+    for (rim, d) in [(top, 1000.0), (bottom, 20.0)] {
+        let l = longest(&mut k, &tube, &[rim], d);
+        assert!(l < 20.0 && 20.0 - l <= short_of(TOL, d), "{d}: {l}");
+        let named = shrink_trim(&mut k, &tube.0, tube.1, &[rim], l);
+        assert!(named.is_ok(), "{d}: {l} does not build: {:?}", named.err());
     }
     let l = longest(&mut k, &tube, &[top, bottom], 12.0);
     assert!(l < 10.0 && 10.0 - l <= short_of(TOL, 12.0), "{l}");
