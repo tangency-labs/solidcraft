@@ -1064,11 +1064,9 @@ pub fn vertices_at(record: &Brep, at: &[Point], tolerance: f64) -> Result<Vec<us
     let points: Vec<solidcore::Vec3> = record.vertices.iter().map(|x| v(x.point)).collect();
     let at: Vec<solidcore::Vec3> = at.iter().map(|p| v(*p)).collect();
     let mut found: Vec<usize> = run("datum::vertices_at", |_| {
-        Ok(kd::nearest_points_within(&points, &at, tolerance)?)
-    })?
-    .into_iter()
-    .flatten()
-    .collect();
+        let nearest = kd::nearest_points_within(&points, &at, tolerance)?;
+        Ok(nearest.into_iter().flatten().collect())
+    })?;
     found.sort_unstable();
     found.dedup();
     Ok(found)
