@@ -2080,6 +2080,9 @@ pub struct Session {
     /// Commands change the design and leave the model as it is, on a copy that evaluates it after
     /// the last of them ([`solids_ahead`]).
     hold_refreshes: bool,
+    /// How many models' results are offered while a run's solids are evaluated ahead
+    /// ([`solids_ahead`]): the same ones for every command, so a command's refresh stands.
+    solids_offered: usize,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -3182,6 +3185,7 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             hold_refreshes: false,
+            solids_offered: 0,
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -4988,7 +4992,7 @@ impl Session {
         self.release_left();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
-            && self.model.primed_count() == 0
+            && self.model.primed_count() == self.solids_offered
             && !self.model.checking_features()
             && !self.model.has_pending_import_checks()
             && self.pending_moves.is_empty()
@@ -5059,7 +5063,7 @@ impl Session {
                 && !self.sketch_finish_pending
                 && !self.model.is_stale()
                 && !self.model.no_cache
-                && self.model.primed_count() == 0
+                && self.model.primed_count() == self.solids_offered
                 && !self.model.checking_features()
                 && !self.model.has_pending_import_checks()
                 && self.pending_moves.is_empty()
@@ -7567,6 +7571,7 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             hold_refreshes: false,
+            solids_offered: self.solids_offered,
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -7873,6 +7878,7 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             hold_refreshes: false,
+            solids_offered: 0,
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),

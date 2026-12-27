@@ -41,8 +41,13 @@ impl SolidsAhead {
         let (made, evaluated) = session.evaluated_together(&steps);
         self.until = i.saturating_add(made);
         if let Some(evaluated) = evaluated {
-            self.offered = Some(session.model.primed_count());
+            let count = session.model.primed_count();
+            self.offered = Some(count);
             session.prime_also(&evaluated);
+            // Offers of someone else, that may end sooner, keep each command evaluating again.
+            if session.solids_offered == count {
+                session.solids_offered = session.model.primed_count();
+            }
         }
     }
 
@@ -50,6 +55,7 @@ impl SolidsAhead {
     pub(crate) fn end(&mut self, session: &mut Session) {
         if let Some(count) = self.offered.take() {
             session.model.unprime_after(count);
+            session.solids_offered = session.solids_offered.min(count);
         }
     }
 }

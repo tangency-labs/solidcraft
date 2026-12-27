@@ -19978,13 +19978,20 @@ fn a_script_of_solids_clear_of_each_other_is_evaluated_ahead() {
     };
     let steps: Vec<Value> = std::iter::once(plate).chain((0..24).map(hole)).collect();
     let mut ahead = Session::default();
-    let replies = ahead.run_script(&json!(steps)).unwrap();
+    // (a reply says how long its command took)
+    let untimed = |mut reply: Value| {
+        reply.as_object_mut().unwrap().remove("ms");
+        reply
+    };
+    let replies: Vec<Value> = ahead.run_script(&json!(steps)).unwrap().into_iter().map(untimed).collect();
     // The bodies between were not made: nothing asked for them.
     let unmade = ahead.model.results.iter().flat_map(|r| &r.state.bodies).filter(|b| !b.body.is_made()).count();
     assert!(unmade >= 20, "{unmade}");
     let mut alone = Session::default();
-    let one_by_one: Vec<Value> = steps.iter().map(|c| alone.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap()).collect();
+    let one_by_one: Vec<Value> = steps.iter().map(|c| untimed(alone.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap())).collect();
     assert_eq!(replies, one_by_one);
+    // The offered results stay the same for the run, so no command goes through the timeline twice.
+    assert!(ahead.evaluations <= alone.evaluations, "{} {}", ahead.evaluations, alone.evaluations);
     assert_eq!(serde_json::to_value(&*ahead.doc).unwrap(), serde_json::to_value(&*alone.doc).unwrap());
     for (a, b) in ahead.model.results.iter().zip(&alone.model.results) {
         assert_eq!(a.fingerprint(), b.fingerprint(), "{}", a.name);
