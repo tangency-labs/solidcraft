@@ -366,7 +366,11 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
 /// Face `f`'s cylinder, as its origin, unit axis and radius, where `f` lies on a cylinder with
 /// the material inside it (a boss's side: its outward normal points away from the axis);
 /// `None` for any other face, a hole's side among them.
-fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(super) fn boss_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -485,6 +489,16 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
 /// feature's foot is a hole in that face). `None` when the edges reach two faces of the
 /// rest, any outer loop, or none at all.
 fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
+    footprint(b, faces, None)
+}
+
+/// On a periodic wall a closed footprint can interrupt the seam, making
+/// its edges part of the outer loop. The caller must check the rim closes.
+fn footprint(
+    b: &Brep,
+    faces: &[FaceId],
+    periodic: Option<FaceId>,
+) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
     let mut on = None;
     let mut edges = Vec::new();
     for &f in faces {
@@ -507,7 +521,7 @@ fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
                 else {
                     return Ok(None);
                 };
-                if loopuse::is_outer_loop(b, l)? {
+                if periodic != Some(g) && loopuse::is_outer_loop(b, l)? {
                     return Ok(None);
                 }
                 if !edges.contains(&e) {
@@ -659,6 +673,26 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     Ok(steps)
 }
 
+/// A cylinder consumed by the wall with a closed attachment on its side.
+/// The rim may be split at the seam. The two planes it crosses must extend to their shared
+/// edge. No single planar cap can fill that footprint.
+fn across_edge(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    for &f in faces {
+        if !boss_cylinder(k, b, f)?.is_some_and(|(_, _, r)| r <= wall) {
+            continue;
+        }
+        let rest: Vec<_> = b.faces().ids().filter(|g| !faces.contains(g)).collect();
+        let Some((support, rim)) = footprint(b, &rest, Some(f))? else {
+            continue;
+        };
+        if support != f {
+            continue;
+        }
+        return Ok(super::shell_seams::rim_planes(b, f, rim)?.is_some());
+    }
+    Ok(false)
+}
+
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
@@ -674,7 +708,7 @@ fn take_off(
     wall: f64,
     void: bool,
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
-    let Some((base, mut feature, capped)) = separate(k, b, faces)? else {
+    let Some((base, mut feature, capped)) = separate(k, b, faces, wall)? else {
         return Ok(None);
     };
     // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
@@ -699,16 +733,19 @@ fn take_off(
 /// `b` with `faces` taken off: the base with the rims of its caps taken out
 /// ([`remove_cap_rims`]), the feature, and the base as it was capped. `None` when they do not
 /// come off, or not as a closed solid.
-fn separate(k: &mut Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<(Brep, Brep, Brep)>> {
-    // the footprint capped with its plane (the module's claim holds over a planar one only):
-    // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
-    // hole's edges can lie too far off the face for the cap's rim to come out; over any other
-    // footprint there is no one face to take it from, and the plane is fitted
+fn separate(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+) -> Result<Option<(Brep, Brep, Brep)>> {
+    // Extend the supporting planes over a hole in a plane or a cylinder across
+    // an edge. A fitted cap can miss the plane or cut across the edge.
     let on_one_plane = match foot(b, faces)? {
         Some((on, _)) => plane(b, on)?.is_some(),
         None => false,
     };
-    let [for_base, for_feature] = if on_one_plane {
+    let [for_base, for_feature] = if on_one_plane || across_edge(k, b, faces, wall)? {
         [
             RebuildBrepType::ExtendSurface,
             RebuildBrepType::FromOtherBrep,
@@ -1261,10 +1298,11 @@ fn hollow_rows(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+    let wall = -options.offset.distance;
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
     let mut taken = Vec::new();
     for row in rows {
-        let Some((left, bosses, _)) = separate(k, &base, &row.faces)? else {
+        let Some((left, bosses, _)) = separate(k, &base, &row.faces, wall)? else {
             return Ok(None);
         };
         base = left;

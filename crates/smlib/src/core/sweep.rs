@@ -280,7 +280,8 @@ pub(crate) fn planar_faces(loops: &[Profile]) -> Result<Body> {
 /// drafted ([`solidcore_ops::sweep::extrude`]). A straight extrusion's runs of arcs on one
 /// circle are one arc first, as the fork's capi joins them (7dee48f), so that a circle drawn in
 /// pieces sweeps one wall ([`solidcore_ops::sweep::join_circle_runs`], at the model's zone
-/// tolerance).
+/// tolerance). A capped one's arcs stay apart where its loops touch
+/// ([`solidcore_ops::sweep::join_circle_runs_of_region`]).
 pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     if !distance.is_finite() || !(distance > 1e-9 && distance < MAX_COORD) || !draft.is_finite() || draft.abs() >= PI / 2.0 - 1e-6 {
         return Err(Error::Argument);
@@ -294,7 +295,9 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
     const CALL: &str = "smlib_extrude";
     let curves = ops_curves(profile);
     let tol = super::call::ops_as(CALL, &[], sweep_error, solidcore_ops::sweep::zone_tolerance)?;
-    let curves = super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::join_circle_runs(&curves, tol))?;
+    let curves = super::call::ops_as(CALL, &[], sweep_error, || {
+        if cap { solidcore_ops::sweep::join_circle_runs_of_region(&curves, tol) } else { solidcore_ops::sweep::join_circle_runs(&curves, tol) }
+    })?;
     super::call::ops_as(CALL, &[], sweep_error, || {
         solidcore_ops::sweep::extrude(&curves, direction, distance, 0.0, solidcore_ops::sweep::DraftCorner::default(), cap)
     })
@@ -1145,6 +1148,33 @@ pub(crate) fn project_curves(
         solidcore_ops::sweep::project_curves(body, &order, face, &given, direction, tolerance)
     })?;
     Ok(from_ops(made))
+}
+
+/// `smlib_project_curves_with_turns`: [`project_curves`], each curve with the parameters where it
+/// turns back at the outline of the face's surface seen along `direction`
+/// ([`solidcore_ops::sweep::project_curves_with_turns`]).
+pub(crate) fn project_curves_with_turns(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Profile, [f64; 2], Vec<f64>)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_with_turns";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_with_turns(body, &order, face, &given, direction, tolerance)
+    })?;
+    let (curves, turns): (Vec<_>, Vec<_>) = made.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
+    Ok(from_ops(curves).into_iter().zip(turns).map(|((c, interval), turns)| (c, interval, turns)).collect())
 }
 
 /// `smlib_project_curves_past_face`: [`project_curves`] with each piece on the face continued

@@ -428,6 +428,63 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     assert_eq!(sections(&h), stored);
 }
 
+/// Starts Loft on a circle `Base` (radius 10, z = 0) with what `draw` puts in a sketch `Tip` at
+/// z = 30, clicks inside `Base` and at `at`: the ids of the two sketches.
+fn click_loft_to(h: &mut Harness, draw: (&str, serde_json::Value), at: [f64; 3]) -> (u64, u64) {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 30, "name": "Tip"})).unwrap();
+    h.app.run(draw.0, draw.1).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.camera", json!({"target": [0, 0, 15], "distance": 150}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    h.step(&json!({"click": {"world": [5, -5, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": at}})).unwrap();
+    h.step(&json!({"click": {"world": at}})).unwrap();
+    let id = |n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    (id("Base"), id("Tip"))
+}
+
+/// #40483: a sketch point on its sketch's origin, drawn there or projected, is picked by a click
+/// as one beside it is. The origin itself, which a finished sketch doesn't draw, took its place
+/// and was then refused.
+#[test]
+fn a_click_picks_a_loft_tip_that_lies_on_its_sketchs_origin() {
+    let cases = [
+        ("beside it", ("sketch.point", json!({"point": [3, 0]})), 3.0),
+        ("drawn on it", ("sketch.point", json!({"point": [0, 0]})), 0.0),
+        ("projected onto it", ("sketch.project", json!({"refs": ["origin"]})), 0.0),
+    ];
+    for (case, draw, x) in cases {
+        let mut h = Harness::new();
+        let (base, tip) = click_loft_to(&mut h, draw, [x, 0.0, 30.0]);
+        let point = h.app.session.model.state().sketch(tip).unwrap().sketch.points[1].id.clone();
+        assert_eq!(
+            h.app.dialog.as_ref().unwrap().inputs[0].items,
+            vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{tip}:{point}") }],
+            "{case}"
+        );
+        ok(&mut h);
+        // A cone, upright or leaning: a third of its base times its height.
+        let cone = std::f64::consts::PI * 100.0 * 30.0 / 3.0;
+        let volume = solidcraft_kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - cone).abs() < 1e-6 * cone, "{case}: {volume}, wanted {cone}");
+    }
+}
+
+/// A click in the middle of a circle drawn around its sketch's origin takes the circle, not its
+/// centre, which a finished sketch doesn't draw (#40483 leaves this as it was).
+#[test]
+fn a_click_in_the_middle_of_a_circle_on_the_origin_lofts_to_the_circle() {
+    let mut h = Harness::new();
+    let (base, top) = click_loft_to(&mut h, ("sketch.circle.center", json!({"center": [0, 0], "radius": 5})), [0.0, 0.0, 30.0]);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items, &vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }]);
+}
+
 /// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
 /// reaches the command as the point section's `tip`, is saved on that section, and comes back
 /// when the loft is edited; Pointed, the default, is left out of the design.
@@ -870,6 +927,65 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         ok(&mut h);
         assert_eq!(says(&h), sampled, "{body}");
     }
+}
+
+/// Keep part between sections (#36116): the toggle shows the two section steppers, the command
+/// gets the 0-based pair, and an edit brings the pair back into the dialog and keeps it.
+#[test]
+fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
+    let mut h = Harness::new();
+    let mut circles = Vec::new();
+    for (name, z, r) in [("Base", 0, 10), ("Mid", 20, 14), ("Top", 40, 10)] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": r})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        circles.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_none());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = circles.iter().map(|&sketch| Sel::Profile { sketch, index: 0 }).collect();
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_some() && h.widget("To section").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Loft { keep_between, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*keep_between, Some([0, 1]), "the toggle starts on the first two sections");
+    *keep_between = Some([1, 2]);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { keep_between, .. } => *keep_between,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(kept(&h), Some([1, 2]));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("From section").is_some());
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { keep_between: Some([1, 2]), .. })), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // A loft along a centerline is not cut at its sections: no rows while the rail type says one.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    for (centerline, shown) in [(1, false), (0, true)] {
+        let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a surface loft") };
+        *rail_type = centerline;
+        h.frames(3);
+        assert_eq!(h.widget("Keep part between sections").is_some(), shown);
+        assert_eq!(h.widget("From section").is_some(), shown);
+    }
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // Turning it off in an edit gives the whole loft back.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(kept(&h), None);
 }
 
 /// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
