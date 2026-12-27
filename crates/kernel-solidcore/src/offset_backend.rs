@@ -422,7 +422,24 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let or_touching_walls = |t: f64, first: std::result::Result<_, ShellRefusal>| {
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
+    let by_other_rules = |t: f64, mut first: std::result::Result<_, ShellRefusal>, hair_left: bool| {
+        let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
+        if hair_left && pole {
+            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                crate::rigor::worded_by_rigor();
+                return first;
+            }
+            let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+            first = solidcore_ops::session::settling_by(first, || once(t, ShellRules::ClosingHairs), stands).map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((crate::failure::remember(error, code), failure))
+            });
+        }
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
             return first;
@@ -437,8 +454,10 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let attempt = |t: f64| or_touching_walls(t, by(t, ShellRules::Usual));
+    let attempt = |t: f64| by_other_rules(t, by(t, ShellRules::Usual), false);
+    let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
     let first = by(thickness, ShellRules::Usual);
+    let hair_left = solidcore_ops::offset::shells_leaving_a_closing_hair() != left;
     // Asked of a refused shell only: where the opened faces are parts of flat ends whose other
     // parts stay closed (two bars that merge so narrowly that each passes through the other's
     // end), those parts are tried opened as well (#40915).
@@ -474,7 +493,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     {
         return Err(crate::failure::remember(error, crate::failure::code_for(&refusal.0)));
     }
-    let ((r, h), walls) = match or_touching_walls(thickness, first) {
+    let ((r, h), walls) = match by_other_rules(thickness, first, hair_left) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -805,31 +824,6 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
-thread_local! {
-    static KEPT_ROUNDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The rounds [`kept_rounds_scope`] named, until it is dropped, when those before it are back.
-#[must_use = "the rounds are named only while the scope is kept"]
-#[derive(Debug)]
-pub struct KeptRounds {
-    before: Vec<usize>,
-}
-
-impl Drop for KeptRounds {
-    fn drop(&mut self) {
-        KEPT_ROUNDS.with(|r| r.replace(std::mem::take(&mut self.before)));
-    }
-}
-
-/// Every Offset Face this thread makes until the returned scope is dropped is told that the
-/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
-/// faces they are bigger than: one the move rolls again keeps them where it can (#30685). The
-/// caller knows how each round was made; the face does not say. With none held, rounds roll past.
-pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRounds {
-    KeptRounds { before: KEPT_ROUNDS.with(|r| r.replace(faces)) }
-}
-
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -846,13 +840,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
-    let kept: Vec<usize> = KEPT_ROUNDS.with(|r| r.borrow().iter().copied().filter(|&f| f < b.face_count()).collect());
-    let kept = match order.as_ref() {
-        Some(order) => in_smlib_order(NAME, &kept, order)?,
-        // An import whose topology was shared again has no numbering to name them by: they roll past.
-        None => Vec::new(),
-    };
-    let (r, extended) = match tagged.offset_faces_keeping_rounds(&picked.smlib, &kept, distance).map_err(|e| refused(NAME, None, e)) {
+    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
@@ -931,9 +919,21 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
-    let first =
-        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
-    let (r, h) = if closed { first } else { wall_per_span(b, thickness, symmetric, first) }?;
+    let wall = Some(thickness.abs());
+    let first = run("thicken", b, wall, |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
+    let made = if closed { first } else { wall_per_span(b, thickness, symmetric, first) };
+    // A flat sheet tens of metres wide can be refused for the fit of its own trims, or get a wall
+    // that is off, with no message (#34865): it is tried once more with them lifted onto its plane
+    // exactly. Only then, as the walls come out in other faces (a round one whole, not in halves),
+    // which designs refer to.
+    let flat = if closed || stopped() { None } else { flat_volume(b, thickness.abs())? };
+    let (r, h) = match (made, flat) {
+        (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
+        (Err(e), _) if stopped() => return Err(e),
+        (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
+        (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
+        (Ok(made), _) => made,
+    };
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
@@ -941,6 +941,60 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// The volume of a sheet that lies in one plane, thickened by `wall`: its area times that. `None`
+/// for any other sheet, or one that can't be measured.
+fn flat_volume(sheet: &Body, wall: f64) -> Result<Option<f64>> {
+    let Some(first) = (sheet.face_count() > 0).then(|| sheet.planar_face(0)).flatten() else { return Ok(None) };
+    let normal = first.normal();
+    let within = 1e-9 * (1.0 + sheet.size());
+    let level = |plane: solidcore_record::Plane| {
+        let [at, facing, origin, along] = [plane.origin, plane.normal(), first.origin, normal].map(|v| [v.x, v.y, v.z]);
+        solidcore_ops::cap::is_square_plane_at_height(at, facing, origin, along, 0.0, within)
+    };
+    if !(1..sheet.face_count()).all(|face| sheet.planar_face(face).is_some_and(level)) {
+        return Ok(None);
+    }
+    Ok(measured(sheet)?.map(|m| m.area * wall))
+}
+
+/// How far off its volume a flat sheet's first wall may be and still be kept, as a part of that
+/// volume. Good walls are up to 4e-6 off, wrong ones 2.6e-5 and more. A good one stays: later
+/// steps and saved designs are built on its faces, and some of them fail on the exact wall.
+const WALL_KEPT: f64 = 1e-5;
+
+/// The same for the exact wall that takes its place.
+const WALL_LIFTED: f64 = 1e-6;
+
+/// Whether `body`'s volume is `want` to within `part` of it. A body that can't be measured
+/// passes: nothing shows it is wrong.
+fn has_volume(body: &Body, want: f64, part: f64) -> Result<bool> {
+    Ok(measured(body)?.is_none_or(|m| (m.volume - want).abs() <= part * want))
+}
+
+/// Whether the work on this thread was stopped.
+fn stopped() -> bool {
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+}
+
+/// `body` measured; `None` where that fails, an error only for work that was stopped.
+fn measured(body: &Body) -> Result<Option<crate::BodyMeasure>> {
+    match crate::measure(body) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The flat sheet `b` thickened with its trims lifted onto its plane exactly, where that builds a
+/// body of the volume `want`; an error only for work that was stopped.
+fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Result<Option<(Body, Option<History>)>> {
+    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_lifting_exactly(thickness, symmetric)) {
+        Ok(made) => Ok(has_volume(&made.0, want, WALL_LIFTED)?.then_some(made)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
