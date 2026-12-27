@@ -599,8 +599,9 @@ fn far_from_the_origin_a_hollow_keeps_its_part_and_cancelling_stops() {
 }
 
 /// #38132 review: a hollow is compared only with the parts near it, also where every part has a corner
-/// rounded apart. Of 27 boxes, each with a hollow in it, every hollow looks at its own box alone;
-/// without the boxes of such parts it would look at those before it too, 378 in all.
+/// rounded apart. Of 27 boxes, each with a hollow in it, every hollow looks at itself, to find a point
+/// inside, and at its own box alone, 54 looks in all; without the boxes of such parts it would look at
+/// those before it too, 405.
 #[test]
 fn hollows_look_at_the_parts_near_them_also_with_corners_rounded_apart() {
     let mut whole = TriMesh::default();
@@ -624,8 +625,8 @@ fn hollows_look_at_the_parts_near_them_also_with_corners_rounded_apart() {
         (parts, WINDING_COUNTS.with(std::cell::Cell::get).0)
     };
     let expected = vec![vec![1000., -8.]; 27];
-    assert_eq!(read(&whole), (expected.clone(), 27));
-    assert_eq!(read(&apart), (expected, 27));
+    assert_eq!(read(&whole), (expected.clone(), 54));
+    assert_eq!(read(&apart), (expected, 54));
 }
 
 /// The box of a shell with corners rounded apart holds every corner as written, and its margin grows
