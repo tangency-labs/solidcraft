@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use solidcraft_sketch::LinkSource;
+
 use crate::walk::Walk;
 use crate::{BodyName, Document, FeatureId, FeatureKind, FeatureName, PathEntry, PatternKind, SketchId, SweepRail};
 
@@ -233,6 +235,17 @@ impl FeatureKind {
                 }
             }
             FeatureKind::SurfaceTrim { curves: Some(t), .. } => visit(CurveList::Ids(t.sketch, &mut t.curves)),
+            // The curves listed for a side of an intersection curve.
+            FeatureKind::Sketch { sketch, .. } => {
+                for link in &mut sketch.links {
+                    let LinkSource::Intersection { a, b } = &mut link.source else { continue };
+                    for side in [a, b] {
+                        if let LinkSource::SketchCurves { sketch, curves } = side.as_mut() {
+                            visit(CurveList::Ids(SketchId(*sketch), curves));
+                        }
+                    }
+                }
+            }
             // Separate members would become more members; only a continuous chain stays one.
             FeatureKind::FrameMember { path_sketch: Some(s), lines, continuous: true, .. } => visit(CurveList::Ids(*s, lines)),
             _ => {}
@@ -304,6 +317,9 @@ impl FeatureKind {
                     }
                 }
             }
+            // A listed curve that is gone stays named, so that the link is lost: the rest of the list
+            // would be a shorter curve.
+            FeatureKind::Sketch { .. } if pieces.is_empty() => {}
             _ => self.curve_lists(&mut |list| match list {
                 CurveList::Ids(of, list) => ids(of.0, list),
                 CurveList::Path(path_sketch, list) => entries(path_sketch, list),

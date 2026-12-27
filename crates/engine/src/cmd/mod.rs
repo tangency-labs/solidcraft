@@ -522,6 +522,7 @@ pub(crate) use sketch_project::RefForm;
 pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
+pub(crate) use sketch_project::{MAX_VIEW_CURVES, is_view, view_problem};
 mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;

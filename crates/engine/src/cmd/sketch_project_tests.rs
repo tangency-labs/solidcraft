@@ -3188,6 +3188,755 @@ fn intersection_curve_of_a_web_that_ends_on_a_base_in_either_order() {
     }
 }
 
+/// A sketch named `name` on `plane`, made by `draw`, which gives its curves; finished.
+fn drawn<T>(s: &mut Session, plane: &str, name: &str, draw: impl FnOnce(&mut Session) -> T) -> T {
+    run(s, "sketch.create", json!({"plane": plane, "name": name}));
+    let made = draw(s);
+    run(s, "sketch.finish", json!({}));
+    made
+}
+
+/// The first curve a sketch command draws.
+fn draw(s: &mut Session, cmd: &str, p: Value) -> String {
+    let r = run(s, cmd, p);
+    ids(&r["curves"]).first().cloned().unwrap_or_else(|| panic!("{cmd}: {r}"))
+}
+
+/// The top view of #40198, `Top`: a line from (0, 0) to (40, 0) and the arc of radius 20 that leaves
+/// it smoothly, to (60, 20), each drawn that way or from its other end.
+fn top_view(s: &mut Session, line_back: bool, arc_back: bool) -> [String; 2] {
+    drawn(s, "XY", "Top", |s| {
+        let ends = if line_back { [[40, 0], [0, 0]] } else { [[0, 0], [40, 0]] };
+        let line = draw(s, "sketch.line", json!({"points": ends}));
+        let (start, sweep) = if arc_back { ([60, 20], -90) } else { ([40, 0], 90) };
+        [line, draw(s, "sketch.arc.center_point", json!({"center": [40, 20], "start": start, "sweep": sweep}))]
+    })
+}
+
+/// The side view, `Side`: a line from the origin to `x`, `z`. A sketch on XZ has its y along world -Z.
+fn side_view(s: &mut Session, x: f64, z: f64) -> String {
+    drawn(s, "XZ", "Side", |s| draw(s, "sketch.line", json!({"points": [[0, 0], [x, -z]]})))
+}
+
+/// The curve of the views `a` and `b` in a new sketch, and the command's reply.
+fn edge_of_views(s: &mut Session, a: Value, b: Value) -> (u64, Value) {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    let id = s.active_sketch.unwrap();
+    let r = run(s, "sketch.intersection_curve", json!({"a": a, "b": b}));
+    run(s, "sketch.finish", json!({}));
+    (id, r)
+}
+
+/// The one 3D curve of sketch `id`, measured on its exact pieces in the world and run from its end
+/// nearer the origin: its two ends, the length of each piece, and each joint's place and turn in
+/// degrees.
+#[derive(Debug)]
+struct Run {
+    ends: [cad_values::Vec3; 2],
+    lengths: Vec<f64>,
+    joints: Vec<(cad_values::Vec3, f64)>,
+}
+
+fn only_curve(s: &Session, id: u64) -> Run {
+    use solidcraft_kernel::curves::{arc_length, curve_derivatives};
+    let st = s.model.state();
+    let sk = &st.sketch(id).unwrap().sketch;
+    assert!(sk.links.iter().all(|l| !l.lost), "no link lost");
+    let [wire] = &sk.wires[..] else { panic!("{} curves", sk.wires.len()) };
+    let frame = s.doc.component_transform(s.doc.feature(id).unwrap().component);
+    let mut pieces: Vec<[(cad_values::Vec3, cad_values::Vec3); 2]> = Vec::new();
+    for w in &wire.exact {
+        pieces.push([(w.interval[0], false), (w.interval[1], true)].map(|(t, below)| {
+            let at = curve_derivatives(&w.curve, t, 1, below).unwrap().unwrap();
+            let v = |i: usize| cad_values::Vec3::new(at[i].x, at[i].y, at[i].z);
+            (solidcraft_doc::apply_point(&frame, v(0)), solidcraft_doc::apply_vector(&frame, v(1)).normalized().unwrap())
+        }));
+    }
+    let mut lengths: Vec<f64> = wire.exact.iter().map(|w| arc_length(&w.curve, Some(w.interval)).unwrap()).collect();
+    let mut joints: Vec<_> = pieces
+        .windows(2)
+        .map(|w| {
+            let ((p, a), (q, b)) = (w[0][1], w[1][0]);
+            assert!(p.dist(q) < 1e-5, "a gap: {p:?} {q:?}");
+            (p, cad_geom::det::atan2(a.cross(b).len(), a.dot(b)).to_degrees())
+        })
+        .collect();
+    let mut ends = [pieces[0][0].0, pieces[pieces.len() - 1][1].0];
+    if ends[0].len() > ends[1].len() {
+        ends.reverse();
+        lengths.reverse();
+        joints.reverse();
+    }
+    Run { ends, lengths, joints }
+}
+
+/// `run` goes from `from` to `to`, in pieces as long as `lengths`, meeting smoothly at `joints`.
+fn assert_run(run: &Run, from: [f64; 3], to: [f64; 3], lengths: &[f64], joints: &[[f64; 3]]) {
+    let off = |p: cad_values::Vec3, q: [f64; 3]| p.dist(cad_values::Vec3::new(q[0], q[1], q[2]));
+    assert!(off(run.ends[0], from) < 1e-4 && off(run.ends[1], to) < 1e-4, "{run:?}");
+    assert!(run.lengths.len() == lengths.len() && run.lengths.iter().zip(lengths).all(|(x, y)| (x - y).abs() < 1e-3), "{run:?}");
+    assert!(run.joints.len() == joints.len() && run.joints.iter().zip(joints).all(|((p, turn), q)| off(*p, *q) < 1e-4 && *turn < 0.01), "{run:?}");
+}
+
+/// The curve of [`top_view`] and the rise z = x / 2 to (60, 30). Over the line it is
+/// 40 * sqrt(1.25) = 44.7214 long; over the arc it runs at sqrt(20^2 + (10 cos t)^2), which over the
+/// quarter turn makes 33.2958.
+fn assert_issues_curve(run: &Run) {
+    assert_run(run, [0., 0., 0.], [60., 20., 30.], &[44.7214, 33.2958], &[[40., 0., 20.]]);
+}
+
+/// The two sides an intersection link of sketch `id` is saved with.
+fn saved_sides(s: &Session, id: u64) -> [Value; 2] {
+    let link = serde_json::to_value(&s.doc.sketch(id).unwrap().links[0].source).unwrap();
+    assert_eq!(link["type"], "intersection");
+    [link["a"].clone(), link["b"].clone()]
+}
+
+/// #40198: an edge drawn from above as a line and an arc, and from the side as a rise, is one curve in
+/// space, in whatever order the curves are listed and whichever way each was drawn.
+#[test]
+fn intersection_curve_of_two_views_drawn_in_several_curves() {
+    for (line_back, arc_back) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = Session::default();
+        let [line, arc] = top_view(&mut s, line_back, arc_back);
+        let side = side_view(&mut s, 60., 30.);
+        let (top_id, side_id) = (s.doc.find_feature("Top").unwrap().id, s.doc.find_feature("Side").unwrap().id);
+        for curves in [[&arc, &line], [&line, &arc]] {
+            let (id, r) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": curves}), json!({"sketch": "Side", "curve": side}));
+            assert_issues_curve(&only_curve(&s, id));
+            assert_eq!((ids(&r["wires"]).len(), r.get("warning")), (1, None), "both views end together: {r}");
+            let saved = [
+                json!({"type": "sketch_curves", "sketch": top_id, "curves": curves}),
+                json!({"type": "sketch_curve", "sketch": side_id, "curve": side}),
+            ];
+            assert_eq!(saved_sides(&s, id), saved);
+        }
+    }
+}
+
+/// #40198: which view is given first changes neither the curve nor what the reply says of its ends,
+/// also where one view runs along the wall over the end of the other (#37151). The views are lines
+/// through the points given, (x, y) from above and (x, z) from the side; the length is worked out by
+/// hand: the rise z = x / 2 over (0, 0) to (60, 20) is 70 long, and 67.0820 at a constant y.
+#[test]
+fn either_view_first_gives_the_same_curve() {
+    let rise: &[[i32; 2]] = &[[0, 0], [60, 30]];
+    let cases: [(&str, &[[i32; 2]], &[[i32; 2]], f64, Option<&str>); 8] = [
+        ("a chord at the tip", &[[0, 0], [60, 20], [60, 50]], rise, 100., None),
+        ("a chord at the root", &[[0, 30], [0, 0], [60, 20]], rise, 100., None),
+        // Closed: two long sides and two of 20.
+        ("a closed outline", &[[0, 0], [60, 0], [60, 20], [0, 20], [0, 0]], rise, 174.1641, None),
+        // 67.0820 + 40 + sqrt(30^2 + 60^2 + 15^2), and the last line up to the first alone: sqrt(30^2 + 40^2 + 15^2).
+        (
+            "a view that crosses itself",
+            &[[0, 0], [60, 0], [60, 40], [30, -20]],
+            rise,
+            175.8206,
+            Some("the curve ends at [30, -20, 15], where `Top` ends and `Side` runs on"),
+        ),
+        (
+            "a view that ends on itself",
+            &[[0, 0], [60, 0], [60, 40], [30, 0]],
+            rise,
+            159.2835,
+            Some("the curve ends at [30, 0, 15], where `Top` ends and `Side` runs on"),
+        ),
+        // sqrt(30^2 + 10^2) + sqrt(30^2 + 20^2 + 20^2).
+        ("corners over each other", &[[0, 0], [30, 0], [60, 20]], &[[0, 0], [30, 10], [60, 30]], 72.8538, None),
+        ("a short side view", &[[0, 0], [60, 20], [90, 20]], rise, 70., Some("the curve ends at [60, 20, 30], where `Side` ends and `Top` runs on")),
+        (
+            "a short top view",
+            &[[0, 0], [60, 20]],
+            &[[0, 0], [60, 30], [90, 30]],
+            70.,
+            Some("the curve ends at [60, 20, 30], where `Top` ends and `Side` runs on"),
+        ),
+    ];
+    for (case, top, side, length, warning) in cases {
+        let mut s = Session::default();
+        let closed = top.first() == top.last();
+        let mut view = |plane: &str, name: &str, points: &[[i32; 2]], up: i32| {
+            let points: Vec<_> = points.iter().take(points.len() - usize::from(name == "Top" && closed)).map(|[x, y]| [*x, y * up]).collect();
+            let line = json!({"points": points, "closed": name == "Top" && closed});
+            let curves = drawn(&mut s, plane, name, |s| run(s, "sketch.line", line))["curves"].clone();
+            json!({"sketch": name, "curves": curves})
+        };
+        // A sketch on XZ has its y along world -Z.
+        let (top, side) = (view("XY", "Top", top, 1), view("XZ", "Side", side, -1));
+        let made = [(&top, &side), (&side, &top)].map(|(a, b)| {
+            let (id, r) = edge_of_views(&mut s, a.clone(), b.clone());
+            assert_eq!(r.get("warning").and_then(Value::as_str), warning, "{case}: {r}");
+            let made = only_curve(&s, id);
+            let [from, to] = made.ends;
+            assert!((made.lengths.iter().sum::<f64>() - length).abs() < 1e-3 && (from.dist(to) < 1e-5) == closed, "{case}: {made:?}");
+            made.ends
+        });
+        assert!(closed || (0..2).all(|i| made[0][i].dist(made[1][i]) < 1e-5), "{case}: {made:?}");
+    }
+}
+
+/// #40198: the curve follows an edit of either view, and a Sweep along it is made again without a new
+/// pick.
+#[test]
+fn a_sweep_along_the_curve_of_two_views_follows_an_edit() {
+    let mut s = Session::default();
+    let curves = top_view(&mut s, false, false);
+    let side = side_view(&mut s, 60., 30.);
+    let (id, r) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": curves}), json!({"sketch": "Side", "curve": side}));
+    let wire = ids(&r["wires"])[0].clone();
+    drawn(&mut s, "YZ", "Profile", |s| run(s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [1, 1]})));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": id, "path": [wire], "operation": "new", "body_name": "Rail"}));
+    let top_of = |s: &Session| {
+        assert!(
+            s.model.results.iter().all(|r| r.error.is_none()),
+            "{:?}",
+            s.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+        );
+        s.model.state().body("Rail").unwrap().body.exact_bounds().unwrap().max.z
+    };
+    let low = top_of(&s);
+    assert!((29.0..33.0).contains(&low), "{low}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Side"}));
+    run(&mut s, "sketch.move_point", json!({"point": format!("{side}.end"), "to": [60, -60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Now z = x: 40 * sqrt(2) = 56.5685 over the line.
+    let run_now = only_curve(&s, id);
+    assert!(run_now.ends[1].dist(cad_values::Vec3::new(60., 20., 60.)) < 1e-4 && (run_now.lengths[0] - 56.5685).abs() < 1e-3, "{run_now:?}");
+    let high = top_of(&s);
+    assert!((59.0..63.0).contains(&high), "{high}");
+}
+
+/// Curves listed together give one curve or none: with a gap, a branch or separate results they are
+/// refused, and an edit that makes one loses the link, which keeps its last geometry. Nothing goes on
+/// as a shorter curve, nor as one of several, unsaid.
+#[test]
+fn a_list_that_is_not_one_curve_is_refused_or_lost() {
+    let gap = "do not form one chain: they must meet end to end";
+    let apart = "the two sides meet in 2 separate curves";
+    type Edit = fn(&mut Session, &str, &str);
+    let trim: Edit = |s, line, _| {
+        run(s, "sketch.edit", json!({"sketch": "Top"}));
+        draw(s, "sketch.line", json!({"points": [[30, -20], [30, 40]], "construction": true}));
+        run(s, "sketch.trim", json!({"curve": line, "at": [35, 8.75]}));
+    };
+    let shorten: Edit = |s, _, side| {
+        run(s, "sketch.edit", json!({"sketch": "Side"}));
+        run(s, "sketch.move_point", json!({"point": format!("{side}.end"), "to": [30, -15]}));
+    };
+    for (case, edit, why) in [("a gap", trim, gap), ("back over a shorter side view", shorten, apart)] {
+        let mut s = Session::default();
+        let there_and_back = [[[0, 0], [40, 10]], [[40, 10], [0, 20]]];
+        let [line, back] = drawn(&mut s, "XY", "Top", |s| there_and_back.map(|p| draw(s, "sketch.line", json!({"points": p}))));
+        let side = side_view(&mut s, 60., 30.);
+        let (a, b) = (json!({"sketch": "Top", "curves": [line, back]}), json!({"sketch": "Side", "curve": side}));
+        let (id, _) = edge_of_views(&mut s, a.clone(), b.clone());
+        // 40 along, 10 across and 20 up, there and back.
+        let lengths = only_curve(&s, id).lengths;
+        assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - 45.8258).abs() < 1e-3), "{case}: {lengths:?}");
+        let before = s.model.state().sketch(id).unwrap().sketch.wires.clone();
+        edit(&mut s, &line, &side);
+        run(&mut s, "sketch.finish", json!({}));
+        let st = s.model.state();
+        let kept = &st.sketch(id).unwrap().sketch;
+        assert!(kept.links[0].lost && kept.wires == before, "{case}: lost, with its curve kept");
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains(why), "{case}: {warning}");
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let e = s.execute("sketch.intersection_curve", &json!({"a": a, "b": b})).unwrap_err().to_string();
+            assert!(e.contains(why), "{case}: {e}");
+        }
+    }
+}
+
+/// An arc so flat that it is drawn as its chord is not the line between the same ends: the two views
+/// meet in both. The rise from (0, -5) to (100, -30) is sqrt(100^2 + 25^2) = 103.0776 long over the
+/// line, and 1 um more over the arc, 0.2 high.
+#[test]
+fn a_flat_arc_beside_its_chord_is_kept() {
+    let mut s = Session::default();
+    let top = drawn(&mut s, "XY", "Top", |s| {
+        let line = draw(s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+        [line, draw(s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [50, 0.2], "end": [100, 0]}))]
+    });
+    let side = drawn(&mut s, "XZ", "Side", |s| draw(s, "sketch.line", json!({"points": [[-20, 0], [120, 35]]})));
+    let (id, _) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": top}), json!({"sketch": "Side", "curve": side}));
+    let run = only_curve(&s, id);
+    assert!(run.lengths.len() == 2 && (run.lengths.iter().sum::<f64>() - 206.1563).abs() < 1e-3 && run.ends[0].dist(run.ends[1]) < 1e-5, "{run:?}");
+}
+
+/// A face of the body in the plane of a listed curve's wall is no area they share where the wall does
+/// not reach it: the wall cuts the tooth beside it alone, at the foot and the top and up its two sides.
+#[test]
+fn a_face_beside_a_listed_wall_is_no_area() {
+    let mut s = Session::default();
+    let outline = json!([[0, 0], [10, 0], [10, 10], [20, 10], [20, -5], [30, -5], [30, 20], [0, 20]]);
+    drawn(&mut s, "XY", "Outline", |s| run(s, "sketch.line", json!({"points": outline, "closed": true})));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "body_name": "Comb"}));
+    let top = drawn(&mut s, "XY", "Top", |s| run(s, "sketch.line", json!({"points": [[15, 0], [25, 0], [25, -10]]})))["curves"].clone();
+    let (id, _) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": top}), json!({"body": "Comb"}));
+    let run = only_curve(&s, id);
+    // 5 + 5 along the wall inside the tooth, twice, and 10 up each side.
+    assert!((run.lengths.iter().sum::<f64>() - 40.0).abs() < 1e-3, "{run:?}");
+}
+
+/// Two listed lines whose joint touches a face from outside meet it in the line over the joint, which
+/// both walls give: it is there once, not there and back.
+#[test]
+fn a_listed_joint_on_a_face_gives_its_line_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let top = drawn(&mut s, "XY", "Top", |s| run(s, "sketch.line", json!({"points": [[15, 15], [10, 5], [15, -5]]})))["curves"].clone();
+    let (id, _) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": top}), json!({"body": "Block"}));
+    let run = only_curve(&s, id);
+    assert!(run.lengths.len() == 1 && (run.lengths[0] - 10.0).abs() < 1e-6, "{run:?}");
+}
+
+/// Where a listed curve's wall lies in a wall or face of the other side, they share an area: it is
+/// refused, as its outline would pass for the one curve. So are curves that branch, a spline in a
+/// list or across from one, and listed curves that end on an edge of the body.
+#[test]
+fn a_list_that_meets_the_other_side_in_an_area_or_a_branch_is_refused() {
+    let mut s = Session::default();
+    let mut view = |plane: &str, name: &str, points: Value| {
+        let curves = drawn(&mut s, plane, name, |s| run(s, "sketch.line", json!({"points": points})))["curves"].clone();
+        json!({"sketch": name, "curves": curves})
+    };
+    // Each view has a line at x = 30; from there on the views leave each other.
+    let top = view("XY", "Top", json!([[30, 10], [40, 50], [30, 40], [30, 10]]));
+    let side = view("XZ", "Side", json!([[30, -20], [30, -40], [10, -40], [20, -20]]));
+    // A body pointed at both ends: four edges, each from tip to tip.
+    let pod = |s: i32| json!([[200, 0], [230, 10 * s], [260, 0], [230, -10 * s], [200, 0]]);
+    let (pod_top, pod_side) = (view("XY", "Pod top", pod(1)), view("XZ", "Pod side", pod(-1)));
+    // Along a face of the block from (0, 0) to (10, 10), and away from it.
+    let along = view("XY", "Along", json!([[2, 0], [8, 0], [20, -10]]));
+    // Into the block over its edge at (10, 0), which the wall holds and the kernel leaves out.
+    let corner = view("XY", "Corner", json!([[15, -5], [10, 0], [5, 5]]));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    // A spline can cross itself, and a sheet that cuts itself loses parts.
+    let wave = drawn(&mut s, "XY", "Wave", |s| {
+        let line = draw(s, "sketch.line", json!({"points": [[120, 0], [130, -20]]}));
+        [draw(s, "sketch.spline.fit_point", json!({"points": [[100, 0], [110, 5], [120, 0]]})), line]
+    });
+    let (joined, alone) = (json!({"sketch": "Wave", "curves": wave}), json!({"sketch": "Wave", "curve": wave[0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let (area, branch) = ("the two sides meet in an area", "the two sides meet in curves that branch");
+    let (block, kind) = (json!({"body": "Block"}), "curves listed together only go with lines and arcs, on both sides, and");
+    let edge = "ends on an edge (or the seam of a round face) of the body";
+    let cases = [
+        (top, side.clone(), area),
+        (along, block.clone(), area),
+        (corner, block.clone(), edge),
+        (joined, block, kind),
+        (alone, side.clone(), kind),
+        (pod_top, pod_side, branch),
+    ];
+    for (a, b, why) in cases {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let e = s.execute("sketch.intersection_curve", &json!({"a": a, "b": b})).unwrap_err().to_string();
+            assert!(e.contains(why), "{a} {b}: {e}");
+        }
+    }
+}
+
+/// One stroke of Trim that cuts a listed arc in two and then takes the new piece away whole loses the
+/// link: the list does not go on as the curves left, which would be a shorter chain here.
+#[test]
+fn a_listed_view_trimmed_away_is_lost() {
+    let mut s = Session::default();
+    let curves = drawn(&mut s, "XY", "Top", |s| {
+        for x in [15, 25] {
+            draw(s, "sketch.line", json!({"points": [[x, 2], [x, 8]]}));
+        }
+        let arc = draw(s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [20, 5], "end": [40, 0]}));
+        [arc, draw(s, "sketch.line", json!({"points": [[40, 0], [60, 0]]}))]
+    });
+    let side = side_view(&mut s, 60., 30.);
+    let (id, _) = edge_of_views(&mut s, json!({"sketch": "Top", "curves": curves}), json!({"sketch": "Side", "curve": side}));
+    let wires = s.model.state().sketch(id).unwrap().sketch.wires.clone();
+    run(&mut s, "sketch.edit", json!({"sketch": "Top"}));
+    // Up through the arc between the two lines, and down through what is left of it at x = 10.
+    let r = run(&mut s, "sketch.trim.path", json!({"points": [[20, -20], [20, 30], [10, 30], [10, -20]]}));
+    assert!(r["trimmed"].as_array().map(Vec::len) == Some(2) && s.doc.sketch(1).unwrap().curve_index(&curves[0]).is_some(), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let kept = &st.sketch(id).unwrap().sketch;
+    assert!(kept.links[0].lost && kept.wires == wires, "lost, with its curve kept");
+    let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("no longer exists"), "{warning}");
+}
+
+/// The ends of a 3D curve.
+type Ends = [[f64; 3]; 2];
+
+/// The ways a side is given in the tests below, and Include 3D of the side view's line, whose link
+/// the curve's is to behave as: the name, and the 3D curve as it is made.
+const GIVEN: [(&str, Ends); 3] =
+    [("curve", [[0., 20., 0.], [40., 20., 20.]]), ("curves", [[0., 20., 0.], [60., 20., 30.]]), ("include", [[0., 0., 0.], [60., 0., 30.]])];
+
+/// The views of [`GIVEN`]: `Top`, y = 20 to x = 60 in two lines, and `Side`, the rise z = x / 2.
+fn two_line_view(s: &mut Session) -> [String; 3] {
+    let [a, b] = drawn(s, "XY", "Top", |s| [[[0, 20], [40, 20]], [[40, 20], [60, 20]]].map(|ends| draw(s, "sketch.line", json!({"points": ends}))));
+    [a, b, side_view(s, 60., 30.)]
+}
+
+/// The curve of [`two_line_view`] given as `kind` in a new sketch `Curve` on `plane`: the sketch and
+/// the reply.
+fn given_as(s: &mut Session, plane: &Value, kind: &str, views: &[String; 3]) -> (u64, Value) {
+    run(s, "sketch.create", json!({"plane": plane, "name": "Curve", "project_edges": false}));
+    let id = s.active_sketch.unwrap();
+    (id, give(s, kind, views))
+}
+
+/// [`given_as`] in the open sketch, which it finishes.
+fn give(s: &mut Session, kind: &str, [a, b, side]: &[String; 3]) -> Value {
+    let side = json!({"sketch": "Side", "curve": side});
+    let r = match kind {
+        "include" => run(s, "sketch.include_3d", json!({"refs": [side]})),
+        "curve" => run(s, "sketch.intersection_curve", json!({"a": {"sketch": "Top", "curve": a}, "b": side})),
+        _ => run(s, "sketch.intersection_curve", json!({"a": {"sketch": "Top", "curves": [b, a]}, "b": side})),
+    };
+    run(s, "sketch.finish", json!({}));
+    r
+}
+
+/// What is wrong when the link of sketch `id`, placed by `frame`, is not `lost` as said or its one 3D
+/// curve does not run between `ends` in the world, either way.
+fn off(s: &Session, id: u64, frame: &solidcraft_doc::Mat, lost: bool, ends: Ends) -> Option<String> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(id) else { return Some("no sketch".into()) };
+    let at = |p: Option<&cad_values::Vec3>| p.map_or([f64::NAN; 3], |p| solidcraft_doc::apply_point(frame, *p).into());
+    let got: Vec<Ends> = ss.sketch.wires.iter().map(|w| [at(w.pts.first()), at(w.pts.last())]).collect();
+    let near = |p: &[f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-4);
+    let [e, f] = ends;
+    let there = matches!(&got[..], [[p, q]] if near(p, e) && near(q, f) || near(p, f) && near(q, e));
+    let states: Vec<bool> = ss.sketch.links.iter().map(|l| l.lost).collect();
+    (!there || states != [lost]).then(|| format!("lost {states:?}, {got:?}, not {lost}, {ends:?}"))
+}
+
+/// A quarter turn of the occurrence `what` about the world's Z: (x, y) goes to (-y, x).
+fn turn(what: &Value) -> (&'static str, Value) {
+    ("occurrence.move", json!({"occurrence": what, "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}))
+}
+
+/// The top of the 10 mm box in the placement `occurrence`, turned to x -10..0, y 0..10.
+fn turned_top(s: &Session, occurrence: &Value) -> Value {
+    let world = s.world_state().unwrap();
+    let base = world.bodies.iter().find(|b| b.mesh().bounds().min.x < -5.).unwrap();
+    let top = base.body.face_at(cad_values::Vec3::new(-5., 5., 10.), 0.1).unwrap();
+    json!({"body": base.name, "index": top, "face": [-5, 5, 10], "path": [occurrence]})
+}
+
+/// Where a case of [`the_curve_of_two_views_goes_where_an_included_curve_goes`] leaves the curve.
+#[derive(Clone, Copy, PartialEq)]
+enum Goes {
+    Nowhere,
+    /// As [`turn`] takes it.
+    Turned,
+    /// Turned, and 50 up.
+    Up50,
+    /// The link is lost and keeps the curve.
+    Lost,
+}
+
+/// What can happen to the sketches a curve of two views is read from, to its own sketch or to their
+/// parts never changes the curve silently: it stays, goes with them or is lost exactly as Include 3D
+/// of one of the curves does, and is there when the design is opened.
+#[test]
+fn the_curve_of_two_views_goes_where_an_included_curve_goes() {
+    use Goes::{Lost, Nowhere, Turned, Up50};
+    let turned = || turn(&json!("Part"));
+    let on_side = |cmd: &'static str| (cmd, json!({"feature": "Side"}));
+    let features = |what: &[&str], to: &str| ("component.move_features", json!({"features": what, "component": to}));
+    let sketches = |what: &[&str]| ("component.move_sketches", json!({"sketches": what, "component": "Part"}));
+    let copy = || ("timeline.copy", json!({"features": ["Curve"]}));
+    let delete = |what: &str| ("timeline.delete", json!({"feature": what}));
+    let paste = |to: Value| ("timeline.paste", json!({"component": to}));
+    let up = |cmd: &'static str| (cmd, json!({"component": "Part", "translate": [0, 0, 50]}));
+    let [undo, redo] = ["edit.undo", "edit.redo"].map(|cmd| (cmd, json!({})));
+    let to_part = ("component.move_sketches.to_parts", json!({"sketches": ["Curve"]}));
+    // The name, whether the views and the curve are in the part (else in the design), what happens,
+    // and where the last sketch, the curve's or its copy, then has the curve.
+    let cases = [
+        ("rename", [false; 2], vec![("timeline.rename", json!({"feature": "Side", "name": "Rise"}))], Nowhere),
+        ("undo and redo", [false; 2], vec![on_side("timeline.delete"), undo.clone(), redo, undo], Nowhere),
+        ("delete the side view", [false; 2], vec![on_side("timeline.delete")], Lost),
+        ("suppress the side view", [false; 2], vec![on_side("timeline.suppress")], Lost),
+        ("turn the views' part", [true, false], vec![turned()], Turned),
+        ("turn the curve's part", [false, true], vec![turned()], Turned),
+        ("turn the part of all", [true; 2], vec![turned()], Turned),
+        ("views from a turned part", [true, false], vec![turned(), features(&["Top", "Side"], "root")], Turned),
+        ("views to a turned part, in place", [false; 2], vec![turned(), features(&["Top", "Side"], "Part")], Nowhere),
+        // The turned part kept the curve as it was made; in the design it reads the views live.
+        ("curve from a turned part", [false, true], vec![turned(), features(&["Curve"], "root")], Nowhere),
+        ("curve to a turned part, in place", [false; 2], vec![turned(), features(&["Curve"], "Part")], Nowhere),
+        ("all from a turned part", [true; 2], vec![turned(), features(&["Top", "Side", "Curve"], "root")], Turned),
+        ("curve's sketch to a turned part", [false; 2], vec![turned(), sketches(&["Curve"])], Nowhere),
+        ("views' sketches to a turned part", [false; 2], vec![turned(), sketches(&["Top", "Side"])], Turned),
+        ("curve's sketch to the turned part whose face it is on", [false; 2], vec![to_part], Nowhere),
+        ("paste the curve", [false; 2], vec![copy(), paste(json!(0))], Nowhere),
+        ("paste the curve into a turned part", [false; 2], vec![turned(), copy(), paste(json!("Part"))], Nowhere),
+        ("paste the curve from a turned part", [true; 2], vec![turned(), copy(), paste(json!(0))], Turned),
+        // The copy reads the copied views.
+        ("copy the turned part of all", [true; 2], vec![turned(), up("component.paste_new"), delete("Top"), delete("Side")], Up50),
+        ("copy the turned part of the curve", [false, true], vec![turned(), up("component.paste_new")], Up50),
+        ("place the views' part again", [true, false], vec![up("occurrence.copy")], Nowhere),
+        ("place the curve's part again", [false, true], vec![up("occurrence.copy")], Nowhere),
+        ("place the part of all again", [true; 2], vec![up("occurrence.copy")], Nowhere),
+        (
+            "move the turned part into another",
+            [true; 2],
+            vec![
+                turned(),
+                ("component.create", json!({"name": "Group", "activate": false, "parent": 0})),
+                turn(&json!("Group")),
+                ("occurrence.reparent", json!({"occurrence": "Part", "parent": "Group"})),
+            ],
+            Turned,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, [views_in_part, curve_in_part], steps, goes) in &cases {
+        // (one curve a side is linked as it always was, but for how its loss is found)
+        for (kind, made) in GIVEN.into_iter().filter(|(kind, _)| *kind != "curve" || *goes == Lost) {
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            let mut plane = json!("XY");
+            if case.contains("face") {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+                let (cmd, p) = turned();
+                run(&mut s, cmd, p);
+                plane = turned_top(&s, &part["occurrence"]);
+            }
+            let work_in = |s: &mut Session, part: bool| run(s, "component.activate", json!({"component": if part { "Part" } else { "root" }}));
+            work_in(&mut s, *views_in_part);
+            let views = two_line_view(&mut s);
+            work_in(&mut s, *curve_in_part);
+            let (id, _) = given_as(&mut s, &plane, kind, &views);
+            work_in(&mut s, false);
+            assert_eq!(off(&s, id, &solidcraft_doc::IDENTITY, false, made), None, "{case}, {kind}, as made");
+            if let Some(e) = steps.iter().find_map(|(cmd, p)| s.execute(cmd, p).err()) {
+                wrong.push(format!("{case}, {kind}: {e}"));
+                continue;
+            }
+            let ends = made.map(|[x, y, z]| match goes {
+                Nowhere | Lost => [x, y, z],
+                Turned => [-y, x, z],
+                Up50 => [-y, x, z + 50.],
+            });
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for (s, when) in [(&s, "now"), (&opened, "opened again")] {
+                let last = s.doc.features.iter().rfind(|f| s.doc.sketch(f.id).is_ok()).unwrap();
+                let why = off(s, last.id, &s.doc.component_transform(last.component), *goes == Lost, ends);
+                wrong.extend(why.map(|why| format!("{case}, {kind}, {when}: {why}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// An edit of the top view reaches the curve as it reaches Include 3D of the line edited; only a list
+/// keeps a line cut in two whole, and is lost with one of its curves gone.
+#[test]
+fn an_edit_of_a_view_changes_its_curve_or_loses_it() {
+    /// How far along x the curve then goes, or that it is lost: for the first line alone, as for
+    /// Include 3D of it, and for the list.
+    type To = [Option<f64>; 2];
+    /// The second line ends at x = 50 now, and a construction line stands at `x`.
+    fn shorter(s: &mut Session, b: &str, x: i32) -> String {
+        run(s, "sketch.move_point", json!({"point": format!("{b}.end"), "to": [50, 20]}));
+        draw(s, "sketch.line", json!({"points": [[x, 0], [x, 40]], "construction": true}))
+    }
+    let one_gone = [Some(40.), None];
+    let to_50 = [Some(40.), Some(50.)];
+    let cases: [(&str, fn(&mut Session, &str, &str), To); 7] = [
+        (
+            "break the first line, undo and redo",
+            |s, a, _| {
+                run(s, "sketch.break", json!({"curve": a, "points": [[20, 20]]}));
+                run(s, "edit.undo", json!({}));
+                run(s, "edit.redo", json!({}));
+            },
+            [Some(20.), Some(60.)],
+        ),
+        ("join the two lines", |s, a, b| _ = run(s, "sketch.merge_lines", json!({"curves": [a, b]})), [Some(60.), None]),
+        ("delete the second line", |s, _, b| _ = run(s, "sketch.delete", json!({"entities": [b]})), one_gone),
+        ("trim the second line away", |s, _, b| _ = run(s, "sketch.trim", json!({"curve": b, "at": [50, 20]})), one_gone),
+        ("move the far end", |s, _, b| _ = shorter(s, b, 80), to_50),
+        (
+            "extend the second line",
+            |s, _, b| {
+                shorter(s, b, 60);
+                run(s, "sketch.extend", json!({"curve": b, "at": [49, 20]}));
+            },
+            [Some(40.), Some(60.)],
+        ),
+        // The image, from 50 to 60, is in no list.
+        (
+            "mirror the second line",
+            |s, _, b| {
+                let line = shorter(s, b, 50);
+                run(s, "sketch.mirror", json!({"entities": [b], "line": line}));
+            },
+            to_50,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, edit, to) in cases {
+        for (kind, made) in GIVEN {
+            let to = to[usize::from(kind == "curves")];
+            let mut s = Session::default();
+            let views = two_line_view(&mut s);
+            let [a, b, _] = &views;
+            let (id, start) = if kind == "include" {
+                run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+                let id = s.active_sketch.unwrap();
+                run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": "Top", "curve": a}]}));
+                run(&mut s, "sketch.finish", json!({}));
+                (id, [0., 20., 0.])
+            } else {
+                (given_as(&mut s, &json!("XZ"), kind, &views).0, made[0])
+            };
+            run(&mut s, "sketch.edit", json!({"sketch": "Top"}));
+            edit(&mut s, a, b);
+            run(&mut s, "sketch.finish", json!({}));
+            let end = to.map_or(made[1], |x| [x, 20., if kind == "include" { 0. } else { x / 2. }]);
+            wrong.extend(off(&s, id, &solidcraft_doc::IDENTITY, to.is_none(), [start, end]).map(|why| format!("{case}, {kind}: {why}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A part placed a second time, turned: a curve made while working there is where its views are, and
+/// so is the end its warning names.
+#[test]
+fn a_curve_of_two_views_made_in_a_second_placement_is_in_its_frame() {
+    let mut wrong = Vec::new();
+    // Where the views are drawn (the design, or the second placement), and whether the curve's sketch
+    // is on a face picked there and edited from the first.
+    for (views_there, on_face) in [(false, false), (true, false), (false, true)] {
+        for (kind, made) in GIVEN {
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let second = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"]}))["occurrence"].clone();
+            let (cmd, p) = turn(&second);
+            run(&mut s, cmd, p);
+            let work_at = |s: &mut Session, occurrence: &Value| run(s, "component.activate", json!({"component": "Part", "occurrence": occurrence}));
+            if views_there {
+                work_at(&mut s, &second);
+            }
+            let views = two_line_view(&mut s);
+            work_at(&mut s, &second);
+            let there = s.active_component_frame();
+            let turned = |[x, y, z]: [f64; 3]| if views_there { [-y, x, z] } else { [x, y, z] };
+            let (id, r) = if on_face {
+                let plane = turned_top(&s, &second);
+                run(&mut s, "sketch.create", json!({"plane": plane, "project_edges": false}));
+                let id = s.active_sketch.unwrap();
+                run(&mut s, "sketch.finish", json!({}));
+                work_at(&mut s, &part["occurrence"]);
+                run(&mut s, "sketch.edit", json!({"sketch": id}));
+                (id, give(&mut s, kind, &views))
+            } else {
+                given_as(&mut s, &json!("XY"), kind, &views)
+            };
+            let case = format!("views there {views_there}, on a face {on_face}, {kind}");
+            wrong.extend(off(&s, id, &there, false, made.map(turned)).map(|why| format!("{case}: {why}")));
+            let [x, y, z] = turned([40., 20., 20.]);
+            let said = r["warning"].as_str().unwrap_or_default();
+            if kind == "curve" && !said.contains(&format!("at [{x}, {y}, {z}], where `Top` ends")) {
+                wrong.push(format!("{case}: {said}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Views in a part placed twice are read at its first placement, or by a sketch of the part at the
+/// one it is edited in: a `path` to the other is refused, never read at the wrong place.
+#[test]
+fn a_view_is_refused_at_a_placement_it_is_not_read_at() {
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+    let [a, b, side] = two_line_view(&mut s);
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 0, 100]}))["occurrence"].clone();
+    for (work_in, read, other) in [(json!({"component": 0}), &first, &second), (json!({"component": "Part", "occurrence": second}), &second, &first)]
+    {
+        run(&mut s, "component.activate", work_in);
+        for view in [json!({"sketch": "Top", "curve": a}), json!({"sketch": "Top", "curves": [a, b]})] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            let at = |occurrence: &Value| {
+                let mut view = view.clone();
+                view["path"] = json!([occurrence]);
+                json!({"a": view, "b": {"sketch": "Side", "curve": side}})
+            };
+            let e = s.execute("sketch.intersection_curve", &at(other)).unwrap_err().to_string();
+            assert!(e.contains(&format!("`a.path` is [{other}], but")) && e.contains(&format!("at the placement [{read}]")), "{view}: {e}");
+            run(&mut s, "sketch.intersection_curve", at(read));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+    }
+}
+
+/// One curve on each side is what it always was: the same input, the same link, whether it is given
+/// alone or as a list of one.
+#[test]
+fn intersection_curve_of_one_curve_a_side_is_saved_as_before() {
+    let mut s = Session::default();
+    let [line, _] = top_view(&mut s, false, false);
+    let side = side_view(&mut s, 60., 30.);
+    let (top_id, side_id) = (s.doc.find_feature("Top").unwrap().id, s.doc.find_feature("Side").unwrap().id);
+    for a in [json!({"sketch": "Top", "curve": line}), json!({"sketch": top_id, "curves": [line, line]})] {
+        let (id, _) = edge_of_views(&mut s, a, json!({"sketch": "Side", "curve": side}));
+        assert_eq!(
+            saved_sides(&s, id),
+            [json!({"type": "sketch_curve", "sketch": top_id, "curve": line}), json!({"type": "sketch_curve", "sketch": side_id, "curve": side})]
+        );
+        assert_run(&only_curve(&s, id), [0., 0., 0.], [40., 0., 20.], &[44.7214], &[]);
+    }
+}
+
+/// #40198: what a side can't be is refused in words that name it, and nothing is added.
+#[test]
+fn intersection_curve_refuses_views_it_cannot_take() {
+    let mut s = Session::default();
+    let [line, arc] = top_view(&mut s, false, false);
+    let rise = side_view(&mut s, 60., 30.);
+    let mut more = |sketch: &str, points: Value| {
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        let made = draw(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        made
+    };
+    // From where the line and the arc meet, down and back to the line's start: a loop the arc leaves.
+    let down = more("Top", json!([[40, 0], [40, -20]]));
+    let back = more("Top", json!([[40, -20], [0, 0]]));
+    let (chord, up) = (more("Top", json!([[60, 20], [60, 50]])), more("Side", json!([[60, -30], [60, -40]])));
+    let side = json!({"sketch": "Side", "curve": rise});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Edge"}));
+    let id = s.active_sketch.unwrap();
+    let chain = "do not form one chain: they must meet end to end";
+    for (a, b, why) in [
+        (json!({"sketch": "Top"}), &side, "a sketch reference needs `curve` or `point`"),
+        (json!({"sketch": "Top", "curves": []}), &side, "`a.curves` must list 1…100 curve ids"),
+        (json!({"sketch": "Top", "curves": "all"}), &side, "`a.curves` must list 1…100 curve ids"),
+        (json!({"sketch": "Top", "curves": [line, "c99"]}), &side, "sketch curve c99 no longer exists"),
+        (json!({"sketch": "Top", "curve": line, "curves": [line]}), &side, "`a` takes `curve` or `curves`, not both"),
+        (json!({"sketch": "Top", "curves": [line, arc], "direction": [0, 0, 1]}), &side, "not `direction`"),
+        (json!({"sketch": "Edge", "curves": [line, arc]}), &side, "a sketch cannot project its own geometry"),
+        (json!({"sketch": "Top", "curves": [line, down, back, arc]}), &side, chain),
+        // A chord on from the end of each view, both in the plane x = 60: a face of it, not a curve.
+        (json!({"sketch": "Top", "curves": [line, arc, chord]}), &json!({"sketch": "Side", "curves": [rise, up]}), "meet in an area"),
+        (json!({"sketch": "Top", "curves": [line, arc]}), &json!({"sketch": "Top", "curve": line}), "sketches are parallel"),
+    ] {
+        let e = s.execute("sketch.intersection_curve", &json!({"a": a, "b": b})).unwrap_err().to_string();
+        assert!(e.contains(why), "{a} {b}: {e}");
+    }
+    assert!(s.doc.sketch(id).unwrap().links.is_empty(), "nothing added");
+}
+
 #[test]
 fn intersection_curve_of_two_sketch_curves() {
     use cad_values::{Vec2, Vec3};

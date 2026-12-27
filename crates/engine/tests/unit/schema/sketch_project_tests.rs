@@ -3,8 +3,8 @@ use solidcraft_derive::json;
 
 use super::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, ProjectParams, ProjectRef, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, SketchBreakLinkParams,
-    SketchBreakLinkResult, SketchLinkResult, SpunProfileParams,
+    IntersectionCurveResult, IsoCurveParams, ProjectParams, ProjectRef, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult,
+    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SpunProfileParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -25,6 +25,7 @@ fn scene_on(level: ParamCheck, plane: &str) -> Session {
         ("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Src"})),
         ("sketch.line", json!({"points": [[2, 2], [18, 2]], "ids": ["source"]})),
         ("sketch.line", json!({"points": [[2, 4], [18, 8]], "ids": ["other"]})),
+        ("sketch.line", json!({"points": [[18, 8], [18, 12]], "ids": ["next"]})),
         ("sketch.finish", json!({})),
         ("sketch.create", json!({"plane": plane, "offset": 5})),
     ] {
@@ -143,6 +144,11 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.intersection_curve", json!({"a": {"plane": "XY"}, "b": {"body": "Block"}})),
         ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "point": "p1"}})),
         ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src"}})),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "curves": []}})),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "curves": "source"}})),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "curves": vec!["source"; 101]}})),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "curve": "source", "curves": ["other"]}})),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"sketch": "Src", "curves": ["source"], "direction": [0, 0, 1]}})),
         ("sketch.isoparametric_curve", json!({"face": [10, 10, 10], "direction": null})),
         ("sketch.isoparametric_curve", json!({"face": [10, 10, 10], "direction": "w"})),
         ("sketch.isoparametric_curve", json!({"face": [10, 10, 10], "direction": [1, 2]})),
@@ -377,12 +383,21 @@ fn replies_match_the_output_schema() {
             json!({"face": {"x": 10, "y": 10, "z": 10}, "body": "Block", "curves": [{"sketch": 3, "curve": "source"}]}),
             output_schema_for::<ProjectToSurfaceResult>,
         ),
-        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"body": "Pin"}}), output_schema_for::<SketchLinkResult>),
-        ("sketch.intersection_curve", json!({"a": {"face": [10, 10, 10], "body": "Block"}, "b": "Pin"}), output_schema_for::<SketchLinkResult>),
+        ("sketch.intersection_curve", json!({"a": {"body": "Block"}, "b": {"body": "Pin"}}), output_schema_for::<IntersectionCurveResult>),
+        (
+            "sketch.intersection_curve",
+            json!({"a": {"face": [10, 10, 10], "body": "Block"}, "b": "Pin"}),
+            output_schema_for::<IntersectionCurveResult>,
+        ),
         (
             "sketch.intersection_curve",
             json!({"a": {"sketch": "Src", "curve": "source"}, "b": {"body": "Block"}}),
-            output_schema_for::<SketchLinkResult>,
+            output_schema_for::<IntersectionCurveResult>,
+        ),
+        (
+            "sketch.intersection_curve",
+            json!({"a": {"sketch": "Src", "curves": ["next", "other"]}, "b": {"face": [10, 10, 10], "body": "Block"}}),
+            output_schema_for::<IntersectionCurveResult>,
         ),
         ("sketch.spun_profile", json!({"body": "Pin", "axis": "Z"}), output_schema_for::<SketchLinkResult>),
         ("sketch.spun_profile", json!({"body": "Pin", "axis": "x"}), output_schema_for::<SketchLinkResult>),

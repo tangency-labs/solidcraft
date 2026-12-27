@@ -168,6 +168,9 @@ pub enum LinkSource {
     },
     /// A curve of another sketch.
     SketchCurve { sketch: u64, curve: String },
+    /// Curves of another sketch that meet end to end, in any order, taken together as one side of an
+    /// [`Self::Intersection`]. One curve given alone is a [`Self::SketchCurve`].
+    SketchCurves { sketch: u64, curves: Vec<String> },
     /// A point of another sketch.
     SketchPoint { sketch: u64, point: String },
     /// The model origin.
@@ -336,6 +339,7 @@ impl LinkSource {
             LinkSource::Vertex { body, .. } => of_body("vertex", body),
             LinkSource::ViewEdge { body, .. } => of_body("edge", body),
             LinkSource::SketchCurve { curve, .. } => format!("sketch curve {curve}"),
+            LinkSource::SketchCurves { curves, .. } => format!("sketch curves {}", curves.join(", ")),
             LinkSource::SketchPoint { point, .. } => format!("sketch point {point}"),
             LinkSource::Origin => "origin".into(),
             LinkSource::ConstructionPoint { feature: id } => format!("point {}", feature(*id)),
@@ -377,6 +381,7 @@ impl LinkSource {
                 bodies
             }
             LinkSource::SketchCurve { .. }
+            | LinkSource::SketchCurves { .. }
             | LinkSource::SketchPoint { .. }
             | LinkSource::Origin
             | LinkSource::ConstructionPoint { .. }

@@ -25,6 +25,7 @@ use solidcraft_sketch::{
 use crate::eval::ModelState;
 use crate::expr::Value;
 use crate::kernel::{CurveSide, OffsetToward};
+pub use crate::project3d::{ShortView, short_views};
 use crate::{DocError, Document, Mat, PlaneRef, Result};
 
 /// Half length of the line an axis or plane projects to.
@@ -68,6 +69,9 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
             LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
+            LinkSource::SketchCurves { sketch, .. } => {
+                sketches.insert(*sketch);
+            }
             _ => {}
         }
     }
@@ -1313,6 +1317,9 @@ fn resolve_uncached(
                 exact.push(curves);
             }
             Vec::new()
+        }
+        LinkSource::SketchCurves { .. } => {
+            return Err(DocError::Invalid("several curves of a sketch taken together are only a side of an intersection curve".into()));
         }
         LinkSource::Iso { body, at, dir } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;

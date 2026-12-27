@@ -784,6 +784,9 @@ fn collect_link_source_prereqs(
                 prereqs.insert(id);
             }
         }
+        LinkSource::SketchCurves { sketch, .. } => {
+            prereqs.insert(*sketch);
+        }
         LinkSource::Intersection { a, b } => {
             collect_link_source_prereqs(a, prereqs, name_to_id, body_producers);
             collect_link_source_prereqs(b, prereqs, name_to_id, body_producers);

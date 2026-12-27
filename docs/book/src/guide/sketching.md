@@ -386,6 +386,20 @@ line, a hole of the same size), so the constraints and dimensions on them stay; 
 geometry that is gone, such as a corner cut away, are removed and the sketch's warning names
 them.
 
+**Intersection Curve** adds the curve where two bodies, faces or curves of other sketches meet, as
+a linked 3D curve. With an edge drawn from above in one sketch and from the side in another it
+gives the edge in space that fits both views, for a sweep or pipe to follow. The tool picks one
+curve from each sketch; scripts can list several lines and arcs that meet end to end, in any order:
+`sketch.intersection_curve {a: {sketch: "Top", curves: ["c1", "c2"]}, b: {sketch: "Side", curve: "l1"}}`.
+Each side is extruded along its sketch's normal. A list of several gives one curve, and takes only
+lines and arcs, on both sides: where its curves leave a gap or one ends exactly on an edge of the
+body that the extrusion runs along, or where the two sides meet in separate curves, in one that
+branches or in an area, the command says so and adds nothing. When an edit does that later, or
+deletes a listed curve or merges two of them, the link is lost and keeps its last geometry. A gap
+cut into a closed outline only opens it: the list is still one chain, and the link holds.
+Where one view ends before the other, the curve ends there, and the reply's `warning` names that
+sketch and the point.
+
 **Projecting from another part.** Geometry picked on another component is read from the exact
 placement it was picked on: an edge of the second copy of a part (`A:2`) follows `A:2` when
 it is moved or turned, and moving `A:1` changes nothing. The projection is worked out in the

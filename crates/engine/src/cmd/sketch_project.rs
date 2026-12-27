@@ -15,8 +15,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
-    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IntersectionCurveResult, IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult,
+    ProjectedLink, SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
         .enabled(in_sketch)
-        .contract(&INTERSECTION_CURVE_CONTRACT).output(output_schema_for::<SketchLinkResult>).params(concat!("a, b: {body} | {face: [x,y,z], body?} | {sketch, curve} (a curve of another sketch, standing in for its extrusion along that sketch's normal): where they meet, as linked 3D curves", created_doc!())),
+        .contract(&INTERSECTION_CURVE_CONTRACT).output(output_schema_for::<IntersectionCurveResult>).params(concat!("a, b: {body} | {face: [x,y,z], body?} | {sketch, curve} (a curve of another sketch) | {sketch, curves: [id…]} (several lines and arcs that meet end to end, in any order; they give one curve or are refused), each sketch with path?: [occurrence ids…] (the placement meant; refused unless the sketch is read there): where they meet, as linked 3D curves. A sketch's curves stand in for their extrusion along that sketch's normal. `warning` says where one of two views ends before the other", created_doc!())),
     CommandSpec::new("sketch.spun_profile", "Spun Profile", crate::checked!("sketch.spun_profile", spun_profile))
         .at("SKETCH", "REFERENCE")
         .icon("spun")
@@ -1973,14 +1973,113 @@ fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.intersection_curve";
     let side = |k: &str| -> Result<LinkSource> {
         let v = p.get(k).ok_or_else(|| bad(cmd, format!("missing `{k}`")))?;
-        match source(s, v, cmd)? {
-            x @ (LinkSource::Body { .. } | LinkSource::Face { .. } | LinkSource::SketchCurve { .. }) => Ok(x),
-            _ => Err(bad(cmd, format!("`{k}` must be a body, a face or a curve of another sketch"))),
+        let picked = view_side(s, v, k, cmd)?.map_or_else(|| source(s, v, cmd), Ok)?;
+        match &picked {
+            LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchCurves { sketch, .. } => {
+                check_view_path(s, v, k, *sketch, cmd)?;
+                Ok(picked)
+            }
+            LinkSource::Body { .. } | LinkSource::Face { .. } => Ok(picked),
+            _ => Err(bad(cmd, format!("`{k}` must be a body, a face or curves of another sketch"))),
         }
     };
     let (a, b) = (side("a")?, side("b")?);
-    let made = one_link(s, cmd, LinkKind::Include, LinkSource::Intersection { a: Box::new(a), b: Box::new(b) })?;
-    reply(cmd, SketchLinkResult { made, created: None, param_warnings: Vec::new() })
+    let made = one_link(s, cmd, LinkKind::Include, LinkSource::Intersection { a: Box::new(a.clone()), b: Box::new(b.clone()) })?;
+    let warning = short_views_warning(s, &made, &a, &b);
+    reply(cmd, IntersectionCurveResult { made, warning, created: None, param_warnings: Vec::new() })
+}
+
+/// Refuse side `k` with a `path` that is not the placement `sketch` is read at: the sketch being
+/// edited's own for a sketch of its component, else the first of the other component.
+fn check_view_path(s: &Session, v: &Value, k: &str, sketch: u64, cmd: &str) -> Result<()> {
+    let Some(path) = v.get("path") else { return Ok(()) };
+    let path = path_param(path, cmd)?;
+    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    let component = s.doc.sketch_component(sketch);
+    let read = if component == s.doc.sketch_component(id) {
+        author_path(s, &s.doc, id, sketch_store::read(&s.doc, id)?)?
+    } else {
+        s.doc.first_path(component)
+    };
+    if path == read {
+        return Ok(());
+    }
+    let name = s.doc.feature_label(sketch);
+    Err(bad(cmd, format!("`{k}.path` is {path:?}, but an intersection curve in this sketch reads `{name}` at the placement {read:?}")))
+}
+
+/// The most curves one side of `sketch.intersection_curve` lists, as many as Trim's `curves` takes.
+pub(crate) const MAX_VIEW_CURVES: usize = 100;
+
+/// Whether `v`, a side of `sketch.intersection_curve`, lists several curves of a sketch, which no
+/// other command takes.
+pub(crate) fn is_view(v: &Value) -> bool {
+    v.get("sketch").is_some() && v.get("curves").is_some()
+}
+
+/// What is wrong with side `k` of `sketch.intersection_curve`, given as [`is_view`] says, as far as
+/// the design has no say in it.
+pub(crate) fn view_problem(v: &Value, k: &str) -> Option<String> {
+    let o = v.as_object()?;
+    if o.contains_key("curve") {
+        return Some(format!("`{k}` takes `curve` or `curves`, not both"));
+    }
+    if let Some(key) = o.keys().find(|key| !["sketch", "curves", "path"].contains(&key.as_str())) {
+        return Some(format!("`{k}` takes `sketch` with `curve` or `curves`, not `{key}`"));
+    }
+    let listed = v.get("curves").and_then(Value::as_array);
+    let fits = listed.is_some_and(|l| (1..=MAX_VIEW_CURVES).contains(&l.len()) && l.iter().all(Value::is_string));
+    (!fits).then(|| format!("`{k}.curves` must list 1…{MAX_VIEW_CURVES} curve ids"))
+}
+
+/// Side `k` of an intersection curve where [`is_view`] says so; `None` for every other form. A curve
+/// listed twice counts once, and a list of one curve is that curve.
+fn view_side(s: &Session, v: &Value, k: &str, cmd: &str) -> Result<Option<LinkSource>> {
+    if !is_view(v) {
+        return Ok(None);
+    }
+    if let Some(why) = view_problem(v, k) {
+        return Err(bad(cmd, why));
+    }
+    let listed = v.get("curves").and_then(Value::as_array).into_iter().flatten();
+    let mut seen = std::collections::BTreeSet::new();
+    let curves: Vec<String> = listed.filter_map(Value::as_str).filter(|c| seen.insert(*c)).map(str::to_string).collect();
+    // The sketch, and each curve of it, is found or refused as one curve is.
+    let mut found = None;
+    for curve in &curves {
+        found = Some(source(s, &json!({"sketch": v.get("sketch"), "curve": curve}), cmd)?);
+    }
+    Ok(match found {
+        Some(LinkSource::SketchCurve { sketch, .. }) if curves.len() > 1 => Some(LinkSource::SketchCurves { sketch, curves }),
+        found => found,
+    })
+}
+
+/// In words, where (in the world) the curve `made` of the views `a` and `b` ends because one of
+/// them does: at most four ends.
+fn short_views_warning(s: &Session, made: &LinkMade, a: &LinkSource, b: &LinkSource) -> Option<String> {
+    let view = |side: &LinkSource| matches!(side, LinkSource::SketchCurve { .. } | LinkSource::SketchCurves { .. });
+    if !view(a) || !view(b) {
+        return None;
+    }
+    let id = sketch_store::active(s)?;
+    let doc = s.placed_document();
+    let before = s.model.state_before(id);
+    let st = state_for_sketch(s, &doc, id, &before, &[]).ok()?;
+    let sk = sketch_store::read(&s.doc, id).ok()?;
+    let wires: Vec<_> = sk.wires.iter().filter(|w| made.wires.contains(&w.id)).map(|w| w.pts.as_slice()).collect();
+    let short = solidcraft_doc::project::short_views(&st, a, b, &wires).ok()?;
+    let frame = owner_frame(s, &doc, doc.sketch_component(id));
+    let ends: Vec<String> = short
+        .iter()
+        .map(|v| {
+            // To the micron, and no -0.
+            let at = solidcraft_doc::apply_point(&frame, v.at);
+            let [x, y, z] = [at.x, at.y, at.z].map(|c| (c * 1e3).round() / 1e3 + 0.0);
+            format!("at [{x}, {y}, {z}], where `{}` ends and `{}` runs on", s.doc.feature_label(v.ends), s.doc.feature_label(v.runs_on))
+        })
+        .collect();
+    (!ends.is_empty()).then(|| format!("the curve ends {}", super::features::and_list(&ends, 4)))
 }
 
 fn spun_profile(s: &mut Session, p: &Value) -> Result<Value> {

@@ -23,7 +23,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::types::{Direction3, Point3};
-use crate::cmd::{RefForm, ref_form};
+use crate::cmd::{MAX_VIEW_CURVES, RefForm, is_view, ref_form, view_problem};
 use crate::params;
 
 /// What a reference to model geometry may look like, for the descriptions.
@@ -478,7 +478,7 @@ fn surface_required(schema: &mut Schema) {
     require(schema, "face");
 }
 
-/// One side of `sketch.intersection_curve`: a body, a face, or a curve of another sketch.
+/// One side of `sketch.intersection_curve`: a body, a face, or curves of another sketch.
 macro_rules! intersection_side {
     ($(#[$doc:meta])* $name:ident, $key:literal) => {
         $(#[$doc])*
@@ -488,7 +488,12 @@ macro_rules! intersection_side {
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 let v = Value::deserialize(d)?;
-                let wrong = || D::Error::custom(whole(concat!("`", $key, "` must be a body, a face or a curve of another sketch")));
+                let wrong = || D::Error::custom(whole(concat!("`", $key, "` must be a body, a face or curves of another sketch")));
+                if is_view(&v)
+                    && let Some(why) = view_problem(&v, $key)
+                {
+                    return Err(D::Error::custom(whole(why)));
+                }
                 match ref_form(&v) {
                     Err(why) => Err(D::Error::custom(whole(why))),
                     // A sketch reference is judged by the handler once it has found the sketch.
@@ -508,7 +513,7 @@ macro_rules! intersection_side {
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
                 let point = generator.subschema_for::<Point3>();
                 json_schema!({
-                    "description": "A body `{\"body\": name}` (or its name as text), a face `{\"face\": [x, y, z], \"body\"?}` (the face through that point), or a curve of another sketch `{\"sketch\": id or name, \"curve\": id}`, which stands for its extrusion along that sketch's normal.",
+                    "description": "A body `{\"body\": name}` (or its name as text), a face `{\"face\": [x, y, z], \"body\"?}` (the face through that point), or a curve of another sketch `{\"sketch\": id or name, \"curve\": id}`, which stands for its extrusion along that sketch's normal. `curves` instead of `curve` lists several lines and arcs that meet end to end, open or closed, in any order: they give one curve, or are refused, and the other side is then no spline either. `path`, with a sketch, is the placement meant, as occurrence ids from the design; it is refused unless the sketch is read there: its own placement for a sketch of the part being edited, the first one of another component.",
                     "anyOf": [
                         {"type": "string"},
                         {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
@@ -521,6 +526,14 @@ macro_rules! intersection_side {
                             "type": "object",
                             "properties": {"sketch": {"type": ["number", "string"]}, "curve": {"type": "string"}},
                             "required": ["sketch", "curve"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "sketch": {"type": ["number", "string"]},
+                                "curves": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_VIEW_CURVES}
+                            },
+                            "required": ["sketch", "curves"]
                         }
                     ]
                 })
@@ -546,7 +559,7 @@ intersection_side!(
 #[schemars(deny_unknown_fields, transform = sides_required)]
 pub struct IntersectionCurveParams {
     // Optional in the type and required in the schema, as `curves` above.
-    /// The first side: a body, a face or a curve of another sketch.
+    /// The first side: a body, a face or curves of another sketch.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IntersectionSideA")]
     pub a: Option<IntersectionSideA>,
@@ -804,12 +817,29 @@ pub struct LinkMade {
     pub wires: Vec<String>,
 }
 
-/// What `sketch.intersection_curve`, `sketch.spun_profile` and `sketch.isoparametric_curve`
-/// return.
+/// What `sketch.spun_profile` and `sketch.isoparametric_curve` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchLinkResult {
     #[serde(flatten)]
     pub made: LinkMade,
+    /// What the command added to the sketch, as every sketch command reports it (the engine adds
+    /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Value>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `sketch.intersection_curve` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IntersectionCurveResult {
+    #[serde(flatten)]
+    pub made: LinkMade,
+    /// When both sides are sketch curves and a curve ends where only one of the two does: where,
+    /// and which sketch ends there, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

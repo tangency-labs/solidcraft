@@ -2022,7 +2022,7 @@ fn build_to(
                             notices.push(format!("{} retains external linked body {body}", feature.name));
                         }
                     }
-                    L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
+                    L::SketchCurve { sketch, .. } | L::SketchCurves { sketch, .. } | L::SketchPoint { sketch, .. } => {
                         if !features.contains_key(sketch) {
                             notices.push(format!("{} retains external linked sketch {sketch}", feature.name));
                         }

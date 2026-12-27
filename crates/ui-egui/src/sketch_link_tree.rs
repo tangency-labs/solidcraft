@@ -62,6 +62,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             }
         }
         LinkSource::SketchCurve { curve, .. } => tr!(app, "ui.sketch_link_source.sketch_curve", curve = curve),
+        LinkSource::SketchCurves { curves, .. } => tr!(app, "ui.sketch_link_source.sketch_curves", curves = &curves.join(", ")),
         LinkSource::SketchPoint { point, .. } => tr!(app, "ui.sketch_link_source.sketch_point", point = point),
         LinkSource::Origin => tr!(app, "ui.sketch_link_source.origin").to_string(),
         // A construction feature, by the name it has now (#28953).
@@ -293,6 +294,10 @@ mod tests {
             ..face_link.clone()
         };
         assert_eq!(label(&h.app, &sketch_curve), "Sketch curve c4");
+        let mut views = sketch_curve.clone();
+        let several = LinkSource::SketchCurves { sketch: 0, curves: vec!["c4".into(), "l1".into()] };
+        views.source = LinkSource::Intersection { a: Box::new(several), b: Box::new(sketch_curve.source.clone()) };
+        assert_eq!(label(&h.app, &views), "Intersection of Sketch curves c4, l1 and Sketch curve c4");
 
         // Capitalisation belongs to the translated wording, not to a body name someone typed.
         let mut lowercase_body = face_link.clone();
