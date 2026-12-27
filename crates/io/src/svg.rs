@@ -16,6 +16,8 @@ use std::ops::Range;
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES};
 use crate::{IoError, Result};
 
+mod css;
+
 const MAX_DEPTH: usize = 256;
 /// The deepest chain of references (`use` inside `use`) read (#15538).
 const MAX_USE_DEPTH: usize = 16;
@@ -1118,6 +1120,8 @@ struct SvgReader<'a> {
     unheld: Option<HashSet<usize>>,
     /// The geometry read so far.
     out: Out,
+    /// The rules of the file's `<style>` sheets.
+    sheet: css::Sheet,
     /// The references being read, so that a reference that leads back to itself is not read twice.
     chain: Vec<String>,
     /// Elements read while following references.
@@ -1247,9 +1251,10 @@ impl SvgReader<'_> {
                 text_run = TextRun::default();
                 after_text = Some(text_depth);
             }
-            let a = attrs(&e);
+            let mut a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+            self.sheet.apply(&name, &mut a)?;
             // A `symbol` or `svg` a reference points at is drawn in the box the reference gives it,
             // not where it is defined (#15538).
             let referenced = first && target.is_some() && matches!(name.as_str(), "symbol" | "svg");
@@ -1538,6 +1543,7 @@ fn read_svg_out(text: &str, dpi: f64, keep_empty_fields: bool) -> Result<Out> {
         ids: HashMap::new(),
         indexed: false,
         unheld: None,
+        sheet: css::Sheet::read(text)?,
         out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields, unread_runs: 0, left_out: SvgLeftOut::default() },
         chain: Vec::new(),
         work: 0,
@@ -2032,6 +2038,52 @@ mod tests {
 
     /// #9641: a file with nothing to import says why (an embedded picture, shapes from another
     /// file, not an SVG at all), and SVG files saved as UTF-16 or with a byte-order mark read.
+    /// A `<style>` sheet hides elements and sizes text by class, id or element name, as a
+    /// presentation attribute or the element's own `style` would.
+    #[test]
+    fn a_style_sheet_hides_and_sizes_what_it_names() {
+        // The x of each horizontal line drawn, in user units.
+        let drawn = |sheet: &str, attributes: &[&str]| -> Vec<f64> {
+            let lines: String = attributes.iter().enumerate().map(|(i, a)| format!(r#"<path d="M{i} 0h0.5" {a}/>"#)).collect();
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{lines}<style>{sheet}</style></svg>"#);
+            let px = px_mm_at(SVG_DEFAULT_DPI);
+            read_svg(&svg)
+                .unwrap()
+                .iter()
+                .map(|g| match g {
+                    Geom2::Line(a, _) => (a.x / px).round(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let sheet = "/* a { */ @media print { .p { display: none } } .st0{fill:none;display:none} path#gone, .a.b {visibility:hidden}";
+        let marked = [r#"class="x st0""#, r#"id="gone""#, r#"class="a b""#, r#"class="a""#, r#"class="p""#];
+        assert_eq!(drawn(sheet, &marked), [3.0, 4.0]);
+        // A sheet beats a presentation attribute; the element's own style beats a sheet, unless
+        // the sheet says `!important`. The id beats the class, the later rule the earlier.
+        let sheet = "<![CDATA[ .h{display:none} .s{display:inline} #k{display:inline} .i{display:none!important} ]]>";
+        let marked = [
+            r#"class="h" display="inline""#,
+            r#"class="h" style="display:inline""#,
+            r#"class="h s""#,
+            r#"class="s h""#,
+            r#"class="h" id="k""#,
+            r#"class="i" style="display:inline""#,
+        ];
+        assert_eq!(drawn(sheet, &marked), [1.0, 2.0, 3.0, 4.0]);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>text{font-size:4px} .big{font-size:32px}</style>
+            <text x="0" y="0">a</text><text x="0" y="40" class="big" font-size="2">b</text></svg>"#;
+        let heights: Vec<f64> = read_svg(svg)
+            .unwrap()
+            .iter()
+            .filter_map(|g| match g {
+                Geom2::Text { height, .. } => Some(*height),
+                _ => None,
+            })
+            .collect();
+        assert!(heights.len() == 2 && (heights[1] / heights[0] - 8.0).abs() < 1e-9, "{heights:?}");
+    }
+
     #[test]
     fn a_drawing_with_nothing_to_import_says_why() {
         let picture = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64">
@@ -2654,6 +2706,7 @@ mod tests {
                 ids: ids.clone(),
                 indexed: true,
                 unheld: None,
+                sheet: Default::default(),
                 out: Out {
                     g: Vec::new(),
                     warnings: Vec::new(),
