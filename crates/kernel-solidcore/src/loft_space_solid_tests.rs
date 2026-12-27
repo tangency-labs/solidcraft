@@ -349,12 +349,12 @@ fn end_net(b: &Body, last: bool) -> Vec<Vec3> {
     }
 }
 
-/// Two ends are one surface: as many control points, each on one of the other's. The fits differ by
-/// rounding alone, which the control points past the loop, hanging on little, take up to 1e-7 of;
-/// 1e-6 is the kernel's same-point tolerance.
+/// Two ends are one surface: as many control points, the same in turn. The fits differ by rounding at
+/// most, which the control points past the loop, hanging on little, take up to 1e-7 of; 1e-6 is the
+/// kernel's same-point tolerance.
 fn one_end(a: &[Vec3], b: &[Vec3], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}");
-    let off = a.iter().map(|p| b.iter().map(|q| p.dist(*q)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max);
+    let off = a.iter().zip(b).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
     assert!(off <= 1e-6, "{what}: {off}");
 }
 
@@ -438,6 +438,51 @@ fn the_end_over_a_loop_is_the_same_under_any_loft() {
     let b = on(&[ring(&there, 0, false), flat(&there, 50.0)]);
     let home: Vec<Vec3> = end_net(&b, false).into_iter().map(|p| p - Vec3::from(by)).collect();
     one_end(&home, &want, "moved");
+}
+
+/// Loops that sit exactly on the edge of a choice the fit makes, so that rounding made it: a rhombus
+/// whose diagonals are 86 and 64.5 (its box is 3/4 as wide as long: 6 or 7 spans beside 8), one with
+/// diagonals 40 and 20 turned by 3-4-5 (16 or 17 beside 32), and a rectangle bent up and down on a plane
+/// at 45 degrees (its normal either way). Lofted to the same loop moved along its normal, each has one
+/// end surface from every corner and both ways round. The corner drawn first gave two of them, up to
+/// 0.04, 0.1 and 0.18 apart.
+#[test]
+fn a_loop_on_the_edge_of_a_choice_has_one_end_from_every_corner() {
+    let cases = [
+        ([[93.0, 6.0, -43.0], [50.0, 38.25, -49.0], [7.0, 6.0, -43.0], [50.0, -26.25, -49.0]], [0.0, 0.0, 60.0]),
+        ([[52.0, 10.1, 40.3], [30.0, 6.1, 35.3], [20.0, -13.9, 40.3], [42.0, -9.9, 35.3]], [0.0, 0.0, 60.0]),
+        ([[-15.0, -20.0, 53.0], [-81.0, -74.0, 53.0], [-75.0, -80.0, 13.0], [-21.0, -14.0, 13.0]], [60.0, -60.0, 0.0]),
+    ];
+    for (corners, by) in cases {
+        let there: [[f64; 3]; 4] = corners.map(|p| std::array::from_fn(|i| p[i] + by[i]));
+        let made = |from: usize, back: bool| loft(&[ring(&corners, from, back), ring(&there, from, back)]).unwrap().0;
+        let want = end_net(&made(0, false), false);
+        for from in 0..4 {
+            for back in [false, true] {
+                one_end(&end_net(&made(from, back), false), &want, &format!("{corners:?} from {from}, back {back}"));
+            }
+        }
+    }
+}
+
+/// Two loops of eight corners, about 200 across, that the fit follows only to about twice a millionth of
+/// their size. A loft ten times as long as the loop allowed that by its own size, and a short one
+/// was refused; both are made now, with one end surface. Under the loop's flat shadow at 60 and at 2000 the
+/// walls are upright, so the second loft is the first and a prism of the shadow 1940 high: its area, by
+/// the shoelace formula, is 21939.5 and 22763.
+#[test]
+fn a_loop_of_eight_corners_is_closed_in_a_short_loft_as_in_a_long_one() {
+    let first = [[93.0, 0.0, 29.0], [62.0, 43.0, -22.0], [4.0, 89.0, 15.0], [-66.0, 74.0, -30.0]];
+    let first = [first, [[-80.0, -11.0, 23.0], [-82.0, -56.0, 16.0], [17.0, -88.0, -19.0], [71.0, -49.0, -25.0]]].concat();
+    let second = [[98.0, -19.0, -24.0], [61.0, 62.0, 29.0], [-8.0, 99.0, 24.0], [-54.0, 57.0, -21.0]];
+    let second = [second, [[-98.0, -8.0, 10.0], [-67.0, -60.0, 9.0], [-9.0, -92.0, -18.0], [43.0, -63.0, -1.0]]].concat();
+    for (corners, area) in [(first, 21939.5), (second, 22763.0)] {
+        let on = |z: f64| loft(&[ring(&corners, 0, false), flat(&corners, z)]).unwrap_or_else(|e| panic!("{z}: {e}")).0;
+        let (low, high) = (on(60.0), on(2000.0));
+        let between = volume(&high, "2000") - volume(&low, "60");
+        assert!(close(between, area * 1940.0, 1e-7), "{between}");
+        one_end(&end_net(&high, false), &end_net(&low, false), "60 and 2000 high");
+    }
 }
 
 /// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no

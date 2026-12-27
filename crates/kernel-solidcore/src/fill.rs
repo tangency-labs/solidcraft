@@ -21,6 +21,7 @@ use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
+use solidcraft_geom::fill::FillRule;
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
@@ -696,12 +697,20 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// - where the loop starts and which way it runs, which decide the fill's rounding, and for a
 ///   general fill of three sides its pole.
 ///
+/// A loop too jagged for every grid within the first tolerance takes the closest grid within a
+/// looser one, up to [`LOOSER`]'s last: what a body as many times longer than the loop would have
+/// allowed, but by the loop alone.
+///
 /// A loop that bounds no height field gets the general fill, whose patches end on the body's own
-/// edges: its surface is the same for two bodies that cut the loop into the same edges.
+/// edges: its surface is the same for two bodies that cut the loop into the same edges. One with an
+/// edge that has no spline form (a bare circle, a traced curve) has no shape to read, and is closed
+/// as Patch closes it: its plane first, so a flat end needs no spline form.
 pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
     let record = crate::native::brep_record(body)?;
     let mut chain = closed_chain(&record, edges.to_vec())?;
-    let shape = loop_shape(&record, &chain)?;
+    let Ok(shape) = loop_shape(&record, &chain) else {
+        return fill_chain(body, &record, &chain, 0.0, None);
+    };
     // The edges as the loop's shape runs them.
     let (first, along) = shape.first().ok_or_else(|| KernelError::Failed("patch: the loop's start".into()))?;
     chain.rotate_left(first);
@@ -728,8 +737,12 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
         let &(side, [a, z]) = pieces.get(k)?;
         shape.point(side, a + (z - a) * t)
     };
-    match solidcraft_geom::fill::fill_loop(pieces.len(), &mut point, tol, 0.0) {
+    let looser = LOOSER.map(|by| fitted_tolerance(size * by));
+    let rule = FillRule { tol, loosest: looser.into_iter().fold(tol, f64::max), alike: solidcore_nurbs::loop_shape::ALIKE };
+    match solidcraft_geom::fill::fill_loop_by(pieces.len(), &mut point, rule, 0.0) {
         Ok(fill) => {
+            // The edges hold the gap that was needed.
+            let tol = [tol].into_iter().chain(looser).find(|t| fill.deviation <= *t).unwrap_or(rule.loosest);
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             let facing = Facing { ccw: fill.counter_clockwise, sheet: None };
             let surface = crate::surfaces::spline_surface(&fill.surface);
@@ -743,6 +756,12 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<Body> {
         Err(e) => Err(spline_error(e)),
     }
 }
+
+/// How many times looser than its first tolerance a loop's end may be fitted, one after another, where
+/// no grid is within that: 1e-5 and 1e-4 of the loop's size. A loop of eight corners, 30 % of its
+/// radius up and down, misses the first about one time in six and hardly ever the second; of twelve
+/// corners, one in three misses the second and few the third.
+const LOOSER: [f64; 2] = [10.0, 100.0];
 
 /// At how many places along each side of a loop its size and its plane are read.
 const SHAPE_POINTS: u32 = 16;
@@ -1518,6 +1537,30 @@ mod tests {
 
     fn regular(n: usize, phase: f64) -> Vec<Vec2> {
         (0..n).map(|k| Vec2::from_angle(phase + k as f64 * std::f64::consts::TAU / n as f64) * 20.0).collect()
+    }
+
+    /// A flat end needs no spline form of its loop's edges: the rim of a tube of radius 10, 30 high, held
+    /// as a bare circle, is closed by its plane at 30, a disc of area 100π.
+    #[test]
+    fn a_flat_end_over_a_bare_circle_is_its_plane() {
+        let solid = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let side = 10.0 * 0.5f64.sqrt();
+        let mut walls = record(&copy_faces(&solid, &[Vec3::new(side, side, 15.0)]).unwrap());
+        let height = |walls: &b::Brep, e: &b::Edge| walls.vertices[e.vertices[0] as usize].point[2];
+        let rims: Vec<usize> =
+            (0..walls.edges.len()).filter(|e| walls.edges[*e].uses.len() == 1 && height(&walls, &walls.edges[*e]) > 29.0).collect();
+        let &[rim] = rims.as_slice() else { panic!("one closed edge at the top: {rims:?}") };
+        let start = v3(walls.vertices[walls.edges[rim].vertices[0] as usize].point);
+        let x = (start - Vec3::new(0.0, 0.0, 30.0)) / 10.0;
+        let y = Vec3::Z.cross(x);
+        let frame = b::Frame { origin: [0.0, 0.0, 30.0], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] };
+        let edge = &mut walls.edges[rim];
+        (edge.curve, edge.nurbs, edge.interval) = (b::Curve::Circle { frame, radius: 10.0 }, None, [0.0, std::f64::consts::TAU]);
+        let walls = Body::from_record(walls).unwrap();
+        let end = super::patch_edge_loop(&walls, &[rim]).unwrap();
+        assert!(matches!(first_surface(&end), b::Surface::Plane { .. }));
+        let area = measure(&end).unwrap().area;
+        assert!((area - 100.0 * std::f64::consts::PI).abs() < 1e-6, "{area}");
     }
 
     /// The body's record.

@@ -9,15 +9,30 @@
 //!
 //! - cut into **sides** only where it turns by more than an angle given: an edge's end where the
 //!   loop runs straight on is no place of the loop's own;
-//! - run counter-clockwise about its area vector, turned so that its largest component is
-//!   positive;
+//! - run counter-clockwise about its area vector, turned so that its largest component (the first
+//!   of those as large) is positive;
 //! - started at the corner farthest from its centroid, or where it has no corner at its point
 //!   farthest from there ([`KEYS`] says what tells apart places equally far);
 //! - measured by its **length**: a side's place `t` is the point after the fraction `t` of the
 //!   side's length.
 //!
-//! All of it is found to rounding, so two descriptions of one loop give the same points to
-//! rounding. Lengths and the centroid are integrals by Gauss-Legendre rules (Abramowitz & Stegun,
+//! **To the bit or to rounding.** What decides (which corner is farthest, which way the normal
+//! points, into how many pieces a side goes) has edges that a loop of a simple shape sits exactly
+//! on, where rounding would send two descriptions of it different ways. So the description is
+//! taken away before anything is computed: straight runs are made one line each from corner to
+//! corner, however they were cut, and the pieces are put in the one order, of every start and both
+//! ways round, whose control points come first read as plain numbers. That comparison rounds
+//! nothing, and two orders equal in it are the same numbers. Everything after it is computed from
+//! that one list, so a loop of lines gives the same bits from any start, either way round and
+//! however its lines are cut, and so does a loop of curves from any start and either way round
+//! where each edge is one Bezier piece whose control points are given as the same numbers.
+//!
+//! A curve cut elsewhere, or a spline of several spans run back, has other numbers for the same
+//! curve, and gives the same places to rounding. For those, measures within [`ALIKE`] of each other
+//! count as the same, so the simple shapes are clear of the edges by far more than rounding. (No
+//! choice among finitely many can be free of an edge for curves known only to rounding.)
+//!
+//! Lengths and the centroid are integrals by Gauss-Legendre rules (Abramowitz & Stegun,
 //! 25.4.29) on pieces halved until the halves agree with the whole; every place is a point of the
 //! curve itself, wherever the measure puts it.
 
@@ -25,6 +40,7 @@ use cad_geom::det::DetMath as _;
 use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 
+use crate::fill::leading;
 use crate::form_fill::ring::RingEdge;
 use crate::spline::{invalid, segment, HPoint, SplineError, SplineResult};
 
@@ -53,7 +69,7 @@ const PLACE_ROUNDING: f64 = 8.0 * f64::EPSILON;
 /// Even stretches of a piece looked at for a farthest point of a smooth loop.
 const LOOKS: u32 = 8;
 /// Two places as far, as high and so on as each other to this share of the loop's size are alike.
-const ALIKE: f64 = 1e-9;
+pub const ALIKE: f64 = 1e-9;
 /// A loop whose points are all as far from its centroid as each other to this share of its size
 /// has no farthest one.
 const EVEN: f64 = 1e-6;
@@ -75,7 +91,7 @@ enum Key {
 #[derive(Clone, Copy, Debug)]
 struct Middle {
     centroid: Vec3,
-    /// Its unit area vector, the largest component positive.
+    /// Its unit area vector, its first component as large as any positive.
     normal: Vec3,
 }
 
@@ -103,14 +119,43 @@ impl Key {
     }
 }
 
-/// A Bezier piece of one of the loop's edges, on `[0, 1]`, the edge's way.
+/// A Bezier piece of the loop on `[0, 1]`: one of an edge's, or a line that one or more edges run
+/// along.
 #[derive(Clone, Debug)]
 struct Arc {
-    edge: usize,
+    /// The edge it starts on and the one it ends on.
+    edges: [usize; 2],
+    /// Whether it runs the edges' way.
+    along: bool,
     ctrl: Vec<HPoint>,
 }
 
 impl Arc {
+    /// The same piece run the other way.
+    fn back(&self) -> Arc {
+        let [first, last] = self.edges;
+        Arc {
+            edges: [last, first],
+            along: !self.along,
+            ctrl: self.ctrl.iter().rev().copied().collect(),
+        }
+    }
+
+    /// Its control points, where each has one: all weights positive.
+    fn net(&self) -> Option<Vec<Vec3>> {
+        self.ctrl
+            .iter()
+            .map(|h| h.project().filter(|_| h.w > 0.0))
+            .collect()
+    }
+
+    /// Its ends, where it is the line between them to `within`.
+    fn line(&self, within: f64) -> Option<[Vec3; 2]> {
+        let net = self.net()?;
+        let ends = [*net.first()?, *net.last()?];
+        runs_straight(&net, within).then_some(ends)
+    }
+
     /// The point at `t` and the derivative there.
     fn at(&self, t: f64) -> Option<(Vec3, Vec3)> {
         let mut level = self.ctrl.clone();
@@ -188,7 +233,7 @@ impl LoopShape {
     /// [`SplineError::Invalid`] for edges that do not evaluate, and for a loop of no length or that
     /// encloses no area.
     pub fn new(edges: &[RingEdge<'_>], corner_turn: f64) -> SplineResult<LoopShape> {
-        let (origin, size, arcs) = arcs_of(edges)?;
+        let (origin, size, arcs) = own_arcs(edges)?;
         let within = LENGTH_ROUNDING * size;
         let mut stretches = Vec::with_capacity(arcs.len());
         for (k, arc) in arcs.iter().enumerate() {
@@ -248,7 +293,13 @@ impl LoopShape {
     #[must_use]
     pub fn first(&self) -> Option<(usize, bool)> {
         let s = self.sides.first()?.first()?;
-        Some((self.arcs.get(s.arc)?.edge, s.from < s.to))
+        let arc = self.arcs.get(s.arc)?;
+        let [first, last] = arc.edges;
+        Some(if s.from < s.to {
+            (first, arc.along)
+        } else {
+            (last, !arc.along)
+        })
     }
 
     /// Points along the loop in turn, `per_side` at even lengths from each side's start on.
@@ -352,6 +403,24 @@ impl LoopShape {
         Some(s.from + run * x)
     }
 
+    /// The place in [`KEYS`], from `first` on, of the first key that is not even along `arc`.
+    fn key_along(&self, arc: &Arc, first: usize, middle: &Middle) -> Option<usize> {
+        let points = (0..=LOOKS)
+            .map(|i| Some(arc.at(f64::from(i) / f64::from(LOOKS))?.0))
+            .collect::<Option<Vec<Vec3>>>()?;
+        let even = ALIKE * arc.reach();
+        let uneven = |key: &Key| {
+            let measures = points.iter().map(|p| key.of(*p, middle));
+            let (low, high) = measures.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), m| {
+                (l.min(m), h.max(m))
+            });
+            high - low > even
+        };
+        let rest = KEYS.iter().enumerate().skip(first);
+        let found = rest.filter(|(_, key)| uneven(key)).map(|(k, _)| k).next();
+        found.or(Some(first))
+    }
+
     /// Where a loop with no corner starts: the stretch that begins at its farthest point, the
     /// stretch the point lies in cut in two there.
     fn farthest(&self, stretches: &mut Vec<Stretch>, middle: &Middle) -> SplineResult<usize> {
@@ -376,18 +445,33 @@ impl LoopShape {
             };
             of(f64::max, f64::NEG_INFINITY) - of(f64::min, f64::INFINITY) > EVEN * size
         };
-        let key = KEYS.into_iter().find(uneven).ok_or_else(broken)?;
-        // How fast the key grows along the loop.
+        let first = KEYS.iter().position(uneven).ok_or_else(broken)?;
+        // The key that tells the places of each arc apart: along an arc of a circle about the
+        // centroid they are all as far, and rounding would say where the farthest is. An arc is one
+        // polynomial or rational piece, so a key is even along all of it or at single points only.
+        let keys: Vec<usize> = self
+            .arcs
+            .iter()
+            .map(|arc| self.key_along(arc, first, middle))
+            .collect::<Option<_>>()
+            .ok_or_else(broken)?;
+        let key = |k: usize| keys.get(stretches.get(k)?.arc).copied();
+        // How fast an arc's key grows along the loop.
         let rate = |k: usize, t: f64| -> Option<f64> {
             let s = stretches.get(k)?;
             let (p, v) = self.arcs.get(s.arc)?.at(t)?;
-            Some(key.grows(p, middle).dot(v) * (s.to - s.from))
+            Some(KEYS.get(key(k)?)?.grows(p, middle).dot(v) * (s.to - s.from))
         };
         let mut peaks: Vec<((usize, f64), Vec3)> = Vec::new();
         for (i, &(k, t, p)) in looks.iter().enumerate() {
             let s = stretches.get(k).ok_or_else(broken)?;
             let next = looks.get(i + 1).or_else(|| looks.first());
             let &(j, u, _) = next.ok_or_else(broken)?;
+            if t == s.to && key(k) != key(j) {
+                // Where an even stretch of the loop ends.
+                peaks.push(((j, u), p));
+                continue;
+            }
             let (a, b) = (
                 rate(k, t).ok_or_else(broken)?,
                 rate(j, u).ok_or_else(broken)?,
@@ -442,14 +526,45 @@ fn broken() -> SplineError {
     SplineError::Invalid("a loop's edge does not evaluate".into())
 }
 
-/// The edges' Bezier pieces in turn, from a point of the loop, that point, and the loop's size: the
-/// farthest any of their control points is from it.
-fn arcs_of(edges: &[RingEdge<'_>]) -> SplineResult<(Vec3, f64, Vec<Arc>)> {
-    let first = edges.first().and_then(|e| e.points.first());
-    let origin = first
-        .and_then(|&[x, y, z, w]| HPoint { x, y, z, w }.project())
-        .ok_or_else(broken)?;
-    let mut arcs = Vec::with_capacity(edges.len());
+/// Whether `points` run on from the first to the last along the line between them, to `within`.
+fn runs_straight(points: &[Vec3], within: f64) -> bool {
+    let (Some(&a), Some(&z)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let Some(way) = (z - a).normalized() else {
+        return false;
+    };
+    let on = |p: &Vec3| {
+        let d = *p - a;
+        (d - way * d.dot(way)).len() <= within
+    };
+    points.iter().all(on)
+        && points
+            .windows(2)
+            .all(|w| matches!(w, [p, q] if (*q - *p).dot(way) >= -within))
+}
+
+/// The diagonal of the box round the arcs' control points: the loop's size.
+fn extent(arcs: &[Arc]) -> SplineResult<f64> {
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for h in arcs.iter().flat_map(|a| &a.ctrl) {
+        let p = h.project().ok_or_else(broken)?;
+        for ((l, h), x) in low.iter_mut().zip(&mut high).zip([p.x, p.y, p.z]) {
+            *l = l.min(x);
+            *h = h.max(x);
+        }
+    }
+    let size = Vec3::from(high).dist(Vec3::from(low));
+    if size.is_finite() {
+        Ok(size)
+    } else {
+        Err(broken())
+    }
+}
+
+/// The edges' Bezier pieces in turn.
+fn bezier_arcs(edges: &[RingEdge<'_>]) -> SplineResult<Vec<Arc>> {
+    let mut arcs = Vec::new();
     for (edge, e) in edges.iter().enumerate() {
         if e.degree == 0 {
             return invalid("a loop's edge has no degree");
@@ -457,12 +572,7 @@ fn arcs_of(edges: &[RingEdge<'_>]) -> SplineResult<(Vec3, f64, Vec<Arc>)> {
         let ctrl: Vec<HPoint> = e
             .points
             .iter()
-            .map(|&[x, y, z, w]| HPoint {
-                x: x - origin.x * w,
-                y: y - origin.y * w,
-                z: z - origin.z * w,
-                w,
-            })
+            .map(|&[x, y, z, w]| HPoint { x, y, z, w })
             .collect();
         let [a, b] = e.domain();
         let mut knots: Vec<f64> = e
@@ -475,17 +585,120 @@ fn arcs_of(edges: &[RingEdge<'_>]) -> SplineResult<(Vec3, f64, Vec<Arc>)> {
         for w in knots.windows(2) {
             let &[from, to] = w else { continue };
             let (_, ctrl) = segment(e.degree, e.knots, &ctrl, from, to)?;
-            arcs.push(Arc { edge, ctrl });
+            arcs.push(Arc {
+                edges: [edge; 2],
+                along: true,
+                ctrl,
+            });
         }
     }
-    let mut size = 0.0f64;
-    for h in arcs.iter().flat_map(|a| &a.ctrl) {
-        size = size.max(h.project().ok_or_else(broken)?.len());
+    Ok(arcs)
+}
+
+/// The arcs with each straight run of them one line, from the first one's start to the last one's
+/// end: where a line is cut, and how its parameter runs, is not the loop's.
+fn straightened(mut arcs: Vec<Arc>, within: f64) -> Vec<Arc> {
+    let mut lines: Vec<Option<[Vec3; 2]>> = arcs.iter().map(|a| a.line(within)).collect();
+    // Whether the loop runs straight on into each arc from the one before it.
+    let mut before = lines.last().copied().flatten();
+    let mut on: Vec<bool> = Vec::new();
+    for line in &lines {
+        on.push(match (before, line) {
+            (Some([a, b]), Some([_, z])) => runs_straight(&[a, b, *z], within),
+            _ => false,
+        });
+        before = *line;
     }
-    // A piece of no length (a point held as a curve, two knots a rounding error apart) runs no way.
-    arcs.retain(|a| a.reach() > ALIKE * size);
+    // From the start of a run on. A loop that turns nowhere is none, and left as it is.
+    let Some(start) = on.iter().position(|on| !on) else {
+        return arcs;
+    };
+    arcs.rotate_left(start);
+    lines.rotate_left(start);
+    on.rotate_left(start);
+    let mut runs: Vec<Vec<(Arc, Option<[Vec3; 2]>)>> = Vec::new();
+    for ((arc, line), on) in arcs.into_iter().zip(lines).zip(on) {
+        match runs.last_mut().filter(|_| on) {
+            Some(run) => run.push((arc, line)),
+            None => runs.push(vec![(arc, line)]),
+        }
+    }
+    let straight = |run: &[(Arc, Option<[Vec3; 2]>)]| -> Option<Arc> {
+        let ends: Vec<[Vec3; 2]> = run.iter().map(|(_, line)| *line).collect::<Option<_>>()?;
+        let (first, last) = (run.first()?, run.last()?);
+        let (a, z) = (ends.first()?[0], ends.last()?[1]);
+        let joints: Vec<Vec3> = ends.iter().map(|e| e[0]).chain([z]).collect();
+        // Many turns too small to see one by one may still bend the run.
+        runs_straight(&joints, within).then(|| Arc {
+            edges: [first.0.edges[0], last.0.edges[1]],
+            along: true,
+            ctrl: [a, z].map(|p| HPoint::weighted(p, 1.0)).to_vec(),
+        })
+    };
+    runs.into_iter()
+        .flat_map(|run| match straight(&run) {
+            Some(line) => vec![line],
+            None => run.into_iter().map(|(arc, _)| arc).collect(),
+        })
+        .collect()
+}
+
+/// The arcs from place `start` on, read as plain numbers: how many control points each has, and
+/// what they are.
+fn read(arcs: &[Arc], start: usize) -> impl Iterator<Item = f64> + '_ {
+    let (on, before) = (arcs.get(start..), arcs.get(..start));
+    let arcs = on.into_iter().chain(before).flatten();
+    arcs.flat_map(|a| {
+        let points = a.ctrl.iter().flat_map(|h| [h.x, h.y, h.z, h.w]);
+        std::iter::once(a.ctrl.len() as f64).chain(points)
+    })
+}
+
+/// The arcs in the one order that does not hang on where the loop was started or which way it was
+/// run: of all starts, both ways, the order whose numbers ([`read`]) come first. Numbers are
+/// compared as they are, so nothing is rounded, and orders equal in them all are equal.
+fn in_own_order(arcs: Vec<Arc>) -> Vec<Arc> {
+    let back: Vec<Arc> = arcs.iter().rev().map(Arc::back).collect();
+    let ways = [arcs, back];
+    let places = ways
+        .iter()
+        .flat_map(|way| (0..way.len()).map(move |start| (way, start)));
+    let first = places.reduce(|best, place| {
+        let order = read(place.0, place.1).partial_cmp(read(best.0, best.1));
+        if order == Some(std::cmp::Ordering::Less) {
+            place
+        } else {
+            best
+        }
+    });
+    let Some((way, start)) = first else {
+        return Vec::new();
+    };
+    let mut own = way.clone();
+    own.rotate_left(start);
+    own
+}
+
+/// The loop's arcs in its own order, each straight run one line, told from the point they start
+/// at; that point, and the loop's size.
+fn own_arcs(edges: &[RingEdge<'_>]) -> SplineResult<(Vec3, f64, Vec<Arc>)> {
+    let mut arcs = bezier_arcs(edges)?;
     if arcs.is_empty() {
         return invalid("a loop has no length");
+    }
+    let within = ALIKE * extent(&arcs)?;
+    // A piece of no length (a point held as a curve, two knots a rounding error apart) runs no way.
+    arcs.retain(|a| a.reach() > within);
+    let mut arcs = in_own_order(straightened(arcs, within));
+    let start = arcs.first().and_then(|a| a.ctrl.first());
+    let Some(origin) = start.and_then(|h| h.project()) else {
+        return invalid("a loop has no length");
+    };
+    let size = extent(&arcs)?;
+    for h in arcs.iter_mut().flat_map(|a| &mut a.ctrl) {
+        h.x -= origin.x * h.w;
+        h.y -= origin.y * h.w;
+        h.z -= origin.z * h.w;
     }
     Ok((origin, size, arcs))
 }
@@ -551,10 +764,7 @@ fn middle_of(arcs: &[Arc], stretches: &[Stretch]) -> SplineResult<(Middle, bool)
     else {
         return invalid("the loop encloses no area");
     };
-    let largest = [normal.x, normal.y, normal.z]
-        .into_iter()
-        .fold(0.0f64, |a, c| if c.abs() > a.abs() { c } else { a });
-    let forward = largest > 0.0;
+    let forward = leading(normal, ALIKE) > 0.0;
     let middle = Middle {
         centroid: sum / length,
         normal: if forward { normal } else { -normal },
@@ -581,7 +791,8 @@ fn corners_of(arcs: &[Arc], stretches: &[Stretch], corner_turn: f64) -> SplineRe
                 way(before, true).ok_or_else(broken)?,
                 way(s, false).ok_or_else(broken)?,
             );
-            if a.dot(b) < straight {
+            // A bend drawn in steps of the angle itself has no corner.
+            if a.dot(b) < straight - ALIKE {
                 corners.push(k);
             }
         }
