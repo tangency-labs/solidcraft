@@ -3,6 +3,7 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::cancel::{self, CancelToken};
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_ops::stitch::{
     edges_on_shared_edges, gather, open_edges, open_slots, overhangs, runs_through, sew, stitch,
 };
@@ -403,13 +404,25 @@ fn an_outline_that_leads_round_a_sheet_is_no_opening() {
         ),
         ("an arch", [&notched, &arched], None),
     ];
+    // The floor, sheet 0 of every case, lies in z = 0 and the wall, sheet 1, stands on it.
+    let sheet_of = |face: &solidcore_record::brep::Face| {
+        let surface = ExactSurface::new(&face.surface).unwrap();
+        let [us, vs] = face.domain;
+        let mut corners = us.iter().flat_map(|&u| vs.iter().map(move |&v| [u, v]));
+        usize::from(!corners.all(|at| surface.point(at).unwrap().z.abs() < 1e-9))
+    };
     for (what, sheets, told) in cases {
         for turned in [false, true] {
-            let place = |i: usize| if turned { 1 - i } else { i };
-            let both = [sheets[place(0)], sheets[place(1)]];
+            let mut both = sheets;
+            if turned {
+                both.reverse();
+            }
             let sewn = sew(&both, 1e-6).unwrap().body;
-            let (_, order) = sewn.to_record().unwrap();
-            let of = [Some(0), Some(1)];
+            let (rec, order) = sewn.to_record().unwrap();
+            // The record numbers its faces along a walk of its own, not in the order they were sewn.
+            let of: Vec<usize> = rec.faces.iter().map(sheet_of).collect();
+            assert!(of == [0, 1] || of == [1, 0], "{what}: {of:?}");
+            let of: Vec<Option<usize>> = of.into_iter().map(Some).collect();
             let found = overhangs(&sewn, &order, &of, &[], 1e-6).unwrap();
             let Some((past, base, xs, all)) = told else {
                 assert!(found.is_empty(), "{what}: {found:?}");
@@ -423,7 +436,8 @@ fn an_outline_that_leads_round_a_sheet_is_no_opening() {
             assert!(at.iter().all(near), "{what}: {found:?}");
             assert!(!all || at.len() == xs.len(), "{what}: {found:?}");
             for o in &found {
-                assert_eq!((o.face, o.past), (place(past), place(base)), "{what}");
+                let pair = (of[o.face], of[o.past]);
+                assert_eq!(pair, (Some(past), Some(base)), "{what}: {o:?}");
                 assert!(o.at.y.abs() < 1e-6 && o.at.z.abs() < 1e-6, "{what}: {o:?}");
                 assert!((o.joint.x - 20.0).abs() < 1e-6, "{what}: {o:?}");
             }
