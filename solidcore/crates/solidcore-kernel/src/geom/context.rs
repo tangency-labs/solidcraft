@@ -991,14 +991,17 @@ impl Context {
     /// Lend the callbacks to the given stand-in, returning them on unwind as well.
     pub(crate) fn with_lent_notifications<T>(
         k: &mut Kernel,
-        mut notifications: Self,
+        notifications: Self,
         action: impl FnOnce(&mut Kernel, &mut Self) -> T,
     ) -> Result<T> {
-        notifications.install_lease(k.context.lend_notify()?);
+        let lease = k.context.lend_notify()?;
         let mut scope = NotificationScope {
             kernel: k,
             notifications,
         };
+        // (the scope stands first: a held call told here may panic, and the lease comes back then
+        // too, #39522 review)
+        scope.notifications.install_lease(lease);
         Ok(action(scope.kernel, &mut scope.notifications))
     }
 
@@ -1016,8 +1019,8 @@ impl Context {
         let Some(lent) = lent.filter(|_| k.context.identities.lent) else {
             return action(k);
         };
-        k.context.install_lease(lent.take_lease());
         let scope = ReturnedLease { kernel: k, lent };
+        scope.kernel.context.install_lease(scope.lent.take_lease());
         action(scope.kernel)
     }
 
@@ -1342,51 +1345,60 @@ impl Context {
     ///
     /// While a panic unwinds nothing is told: a lease comes back in a destructor then, and an observer
     /// that panics as well would end the process. Such calls wait for the next call here (#39522
-    /// review). Pinned by `a_held_call_is_not_told_while_a_panic_unwinds`.
+    /// review). Pinned by `a_held_call_is_not_told_while_a_panic_unwinds`. The calls not told yet stay
+    /// here while others are told, so an observer that panics loses no other observer's calls. Pinned
+    /// by `an_observer_that_panics_loses_no_other_observers_calls`.
     fn settle_late(&mut self) {
         if self.late_notifications.is_empty() && self.replaced_observers.is_empty() {
             return;
         }
         let here = Arc::downgrade(&self.identities.observers);
-        let mine = |held: &HeldCalls| held.observers.ptr_eq(&here);
-        let mut late = std::mem::take(&mut self.late_notifications);
-        late.sort_by_key(|held| held.since);
+        self.late_notifications.sort_by_key(|held| held.since);
+        let Self {
+            late_notifications,
+            replaced_observers,
+            user_notify_callback,
+            sys_notify_callback,
+            ..
+        } = &mut *self;
+        for held in late_notifications.iter_mut() {
+            if HeldEdit::standing(&held.edits) != Standing::Kept || std::thread::panicking() {
+                continue;
+            }
+            let its_own =
+                |by: &&mut ReplacedObservers| held.observers.ptr_eq(&Arc::downgrade(&by.tag));
+            let (user, sys) = if held.observers.ptr_eq(&here) {
+                (&mut *user_notify_callback, &mut *sys_notify_callback)
+            } else if let Some(by) = replaced_observers.iter_mut().find(its_own) {
+                (&mut by.user, &mut by.sys)
+            } else {
+                continue;
+            };
+            for event in std::mem::take(&mut held.events) {
+                event.tell(user.as_deref_mut(), sys.as_deref_mut());
+            }
+        }
         // those that wait for what the calls held here wait for, and were made before them
         let mut before: Vec<CallbackEvent> = Vec::new();
         let ours = self.pending_edit.as_ref();
         let ours = ours.map(|at| HeldEdit::running(&at.edits));
-        for mut held in late {
+        for mut held in std::mem::take(&mut self.late_notifications) {
             match HeldEdit::standing(&held.edits) {
                 Standing::Refused => {}
                 Standing::Open => {
                     let running = HeldEdit::running(&held.edits);
-                    if mine(&held) && matches!(&ours, Some(ours) if HeldEdit::same(ours, &running))
+                    if held.observers.ptr_eq(&here)
+                        && matches!(&ours, Some(ours) if HeldEdit::same(ours, &running))
                     {
-                        if before.is_empty() {
-                            before = held.events;
-                        } else {
-                            before.append(&mut held.events);
-                        }
+                        before.append(&mut held.events);
                     } else {
                         held.edits = running;
                         self.late_notifications.push(held);
                     }
                 }
-                Standing::Kept if std::thread::panicking() => self.late_notifications.push(held),
-                Standing::Kept if mine(&held) => {
-                    for event in &held.events {
-                        self.send(event);
-                    }
-                }
+                // (told above, unless its observers are elsewhere or a panic unwinds)
                 Standing::Kept => {
-                    let its_own = |by: &&mut ReplacedObservers| {
-                        held.observers.ptr_eq(&Arc::downgrade(&by.tag))
-                    };
-                    if let Some(by) = self.replaced_observers.iter_mut().find(its_own) {
-                        for event in &held.events {
-                            event.tell(by.user.as_deref_mut(), by.sys.as_deref_mut());
-                        }
-                    } else if held.observers.strong_count() > 0 {
+                    if !held.events.is_empty() && held.observers.strong_count() > 0 {
                         self.late_notifications.push(held);
                     }
                 }
@@ -1531,8 +1543,12 @@ impl Context {
             sys: core::mem::replace(&mut self.sys_notify_callback, lease.sys),
         };
         // the calls made here for the observers before wait for what they waited for, and not for the
-        // edit the lease comes from; what is made from now on waits for both (#40645 review)
-        let mut waits = self.put_aside(Arc::downgrade(&replaced.tag));
+        // edit the lease comes from; what is made from now on waits for that one and for the edit that
+        // runs in this context itself (#40645 review), not for one that a lease before brought here:
+        // its refusal undoes nothing of the new observers' (#39522 review). Pinned by
+        // `a_second_lease_does_not_wait_for_the_trial_of_the_first`.
+        self.put_aside(Arc::downgrade(&replaced.tag));
+        let mut waits: HeldEdits = self.candidate.iter().cloned().collect();
         if replaced.user.is_some() || replaced.sys.is_some() {
             self.replaced_observers.push(replaced);
         }
@@ -3065,6 +3081,104 @@ mod tests {
         relay_event(&mut k.context, 2);
         let want = [(ObjectKey(1), false), (ObjectKey(2), false)];
         assert_eq!(*told.lock().unwrap(), want);
+    }
+
+    /// (solidcraft#39522 review) A stand-in without an edit of its own gets the lease of an open trial,
+    /// then another lease in its place. The second observer's call is told at once: the trial it has
+    /// nothing to do with neither holds it back nor takes it along when it is refused.
+    #[test]
+    fn a_second_lease_does_not_wait_for_the_trial_of_the_first() {
+        for kept in [true, false] {
+            let [first, second] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let [mut from, mut other, mut to] = [(); 3].map(|()| Kernel::default());
+            for (k, log) in [(&mut from, &first), (&mut other, &second)] {
+                k.context
+                    .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            }
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            for k in [&mut from, &mut other] {
+                let lease = k.context.take_notify_lease().unwrap();
+                to.context.restore_notify_lease(lease).unwrap();
+            }
+            relay_event(&mut to.context, 2);
+            assert_eq!(*second.lock().unwrap(), [ObjectKey(2)], "told at once");
+            from.context.close_candidate(trial, kept);
+            relay_event(&mut to.context, 3);
+            assert_eq!(*second.lock().unwrap(), [ObjectKey(2), ObjectKey(3)]);
+            let want = if kept { vec![ObjectKey(1)] } else { Vec::new() };
+            assert_eq!(*first.lock().unwrap(), want, "trial kept {kept}");
+        }
+    }
+
+    /// An observer that panics at the call numbered 1 and logs every other.
+    #[derive(Debug)]
+    struct PanicsAtOne(RelayLog);
+
+    impl NotifyCallback for PanicsAtOne {
+        fn execute(
+            &mut self,
+            operation: object::NotifyOperation,
+            caller: object::ObjectRef,
+            first: Option<object::ObjectRef>,
+            second: Option<object::ObjectRef>,
+            third: Option<object::ObjectRef>,
+        ) -> Result<()> {
+            assert!(caller.key != ObjectKey(1), "the observer panics");
+            self.0.execute(operation, caller, first, second, third)
+        }
+    }
+
+    /// (solidcraft#39522 review) A held call is told as the callbacks are lent for an edit, and its
+    /// observer panics. The callbacks are back in their context then, which can lend them again.
+    #[test]
+    fn a_panic_as_the_callbacks_are_lent_gives_them_back() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut from, mut k) = (Kernel::default(), Kernel::default());
+        from.context
+            .set_user_notify_callback(Some(Box::new(PanicsAtOne(RelayLog(log.clone())))));
+        let trial = from.context.open_candidate();
+        relay_event(&mut from.context, 1);
+        let lease = from.context.take_notify_lease().unwrap();
+        k.context.restore_notify_lease(lease).unwrap();
+        from.context.close_candidate(trial, true);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Context::with_notification_context(&mut k, |_, _| ()).unwrap();
+        }));
+        assert!(run.is_err(), "the held call is told as the lease arrives");
+        assert!(!k.context.notify_lent());
+        Context::with_notification_context(&mut k, |_, context| relay_event(context, 2)).unwrap();
+        assert_eq!(*log.lock().unwrap(), [ObjectKey(2)]);
+    }
+
+    /// (solidcraft#39522 review) Two observers' held calls can be told at one time, and the first
+    /// observer panics. The calls of the second are told at the next call, before it.
+    #[test]
+    fn an_observer_that_panics_loses_no_other_observers_calls() {
+        let [first, second] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+        let [mut from, mut other, mut to] = [(); 3].map(|()| Kernel::default());
+        from.context
+            .set_user_notify_callback(Some(Box::new(PanicsAtOne(RelayLog(first.clone())))));
+        other
+            .context
+            .set_user_notify_callback(Some(Box::new(RelayLog(second.clone()))));
+        let trial = from.context.open_candidate();
+        relay_event(&mut from.context, 1);
+        let lease = from.context.take_notify_lease().unwrap();
+        to.context.restore_notify_lease(lease).unwrap();
+        // the stand-in's own edit, in which the second lease comes
+        let edit = to.context.open_candidate();
+        let lease = other.context.take_notify_lease().unwrap();
+        to.context.restore_notify_lease(lease).unwrap();
+        relay_event(&mut to.context, 2);
+        from.context.close_candidate(trial, true);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            to.context.close_candidate(edit, true);
+        }));
+        assert!(run.is_err(), "the first observer panics");
+        relay_event(&mut to.context, 3);
+        assert!(first.lock().unwrap().is_empty());
+        assert_eq!(*second.lock().unwrap(), [ObjectKey(2), ObjectKey(3)]);
     }
 
     #[test]
