@@ -709,11 +709,11 @@ fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
 }
 
 /// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
-/// post's foot rounded together. With the post a micron past the edge, as drawn in the app, the
-/// foot's round fails after the rims are made. The two turns are built twice, the second time split
-/// where the contact crosses the post's seam, and not twice more without stops on knot lines, which
-/// took a hundred times as long. A blend after it that builds does so at once: a bar's, and the
-/// disc's with the post on its edge exactly.
+/// post's foot rounded together. With the post a millionth of a millimetre past the edge, as drawn
+/// in the app, the foot's round fails after the rims are made. The two turns are built twice, the
+/// second time split where the contact crosses the post's seam, and not twice more without stops on
+/// knot lines, which took a hundred times as long. A blend after it that builds does so at once: a
+/// bar's, and the disc's with the post on its edge exactly.
 ///
 /// The disc's volume by hand, from the ball's path round the post: 6851.9917 the
 /// disc with its edge rounded (Pappus), 537.2293 the post over it, 11.5027 the foot's round, which
