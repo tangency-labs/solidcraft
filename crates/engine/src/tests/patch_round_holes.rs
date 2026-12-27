@@ -141,9 +141,10 @@ fn a_patch_over_several_leaning_corners_stays_in_its_loops_heights() {
 
 /// A patch that stays by its loop keeps its one face, however steep a corner is. The round opening
 /// of radius 100 on z = 10 cos 2a has ridges at its five joints, 0.02 steep either way and hardly
-/// any bend from above, and its sheet runs from -10.48 to 10. The square with a middle 2 out and
-/// 0.001 up has a sheet 0.014 off, a tilt of 0.006 degrees over the 141 mm to its corners: under the
-/// 0.05 degrees at which two patches count as smooth. At 0.05 up it is 0.65, or 0.26 degrees.
+/// any bend from above; it runs from -10.471 to 10, and its sheet from -10.482. The square with a middle 2 out and
+/// 0.001 up has a sheet 0.014 off, a tilt of 0.005 degrees over the 156 mm from the middle of the loop's
+/// points to its far corners: under the 0.05 degrees at which two patches count as smooth. At 0.05 up it
+/// is 0.65, or 0.24 degrees.
 #[test]
 fn a_patch_that_stays_by_its_loop_keeps_its_one_face() {
     let side = |k: usize| -> Vec<[f64; 3]> {
@@ -163,6 +164,19 @@ fn a_patch_that_stays_by_its_loop_keeps_its_one_face() {
         walls_and_patches(&mut s, &sides, 30.0, &json!({}));
         assert_eq!(faces_and_heights(&mut s, "E").0, faces, "{what}");
         assert_eq!(told_past(&s), None, "{what}");
+    }
+}
+
+/// Shallow loops on short walls, which no height field follows closely enough, were filled by bilinear
+/// patches in 0.75.0: the same five faces of the same area as there.
+#[test]
+fn patches_that_0_75_0_built_on_shallow_loops_are_the_same() {
+    for (up, out, area) in [(3.0, 1.0, 40_105.412), (2.0, 0.5, 40_052.436)] {
+        let mut s = Session::default();
+        walls_and_patches(&mut s, &lines_round(&pulled_loop(up, out, 1.0, [0.0; 3])), 30.0, &json!({}));
+        let body = s.world_state().unwrap().body("E").unwrap().body.clone();
+        let got = solidcraft_kernel::measure(&body).unwrap().area;
+        assert!(body.face_count() == 5 && (got - area).abs() < 2e-3, "{up} up, {out} out: {got}, not {area}");
     }
 }
 

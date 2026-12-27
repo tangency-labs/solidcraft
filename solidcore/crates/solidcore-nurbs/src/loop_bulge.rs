@@ -18,8 +18,9 @@ use crate::find_span;
 use crate::spline::NurbsSurface;
 
 /// A surface that leaves its loop's heights by less than this share of them isn't reported. A soap
-/// film never leaves them. Of 255 least-bending sheets over random loops of 4 to 12 corners, fitted
-/// to 1e-6 of their size, 241 left by under 0.07 of them, none by 0.07 to 0.1, and 14 by more.
+/// film never leaves them. Of 255 least-bending sheets over random loops of 4 to 12 straight sides,
+/// fitted to 1e-6 of their size, 241 left by under 0.07 of them, none by 0.07 to 0.1, and 14 by more.
+/// Fitted to 1e-5 there is no such gap, and the tenth is a choice.
 const WORTH_TELLING: f64 = 0.1;
 /// How closely the distance is found, as a share of itself.
 const CLOSE: f64 = 1e-3;

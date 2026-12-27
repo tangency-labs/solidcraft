@@ -51,7 +51,7 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[] }
+    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[], least_degree: 1 }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -574,15 +574,39 @@ fn bilinear_patches_that_join_stay_bilinear() {
     }
 }
 
+/// The same square with the middle 1 out and 3 up: bilinear patches halved to 16 spans join within
+/// the tolerance (0.75.0 built them so), and are kept. Eight corners of which no bilinear patches
+/// join on the finest space, 1.86 degrees apart in 0.75.0, which refused the loop, get degree two.
+#[test]
+fn bilinear_patches_are_raised_only_when_halving_is_used_up() {
+    let shallow = [[-100.0, -100.0, 0.0], [0.0, -101.0, 3.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
+    let fill = iso_fill(&closed_lines(&shallow), &mut g0, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 5);
+    for patch in &fill.patches {
+        assert_eq!((patch.surface.degree(), patch.surface.count()), ([1, 1], [17, 17]));
+    }
+    let jagged = [
+        [56.18, 26.135, 7.216],
+        [35.015, 65.095, 28.818],
+        [-15.792, 87.334, -19.696],
+        [-63.447, 9.895, -17.739],
+        [-83.519, -49.148, -10.939],
+        [-34.063, -77.899, 24.052],
+        [11.789, -96.05, -7.96],
+        [73.997, -30.943, -1.427],
+    ];
+    let fill = iso_fill(&closed_lines(&jagged), &mut g0, &spec()).unwrap();
+    assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
+    assert!(fill.patches.len() == 8 && fill.patches.iter().all(|p| p.surface.degree() == [2, 2]));
+}
+
 /// A square of lines with the middle of one side 2 out and 20 up, five corners: five patches that
-/// join smoothly, on the loop's own lines. A loop of lines stayed at degree one, where a field
-/// with no crease is bilinear, so the patches could not join at any refinement. The least-bending
-/// patches stay within the loop's heights, 0 to 20, as far as they are held to it. Four lines are
-/// still one bilinear patch.
+/// join smoothly at degree two, on the loop's own lines. The least-bending patches stay within the
+/// loop's heights, 0 to 20, as far as they are held to it. Four lines are still one bilinear patch.
 #[test]
 fn a_loop_of_five_lines_is_filled_about_a_centre() {
     let corners = [[-100.0, -100.0, 0.0], [0.0, -102.0, 20.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
-    let fill = iso_fill(&closed_lines(&corners), &mut g0, &spec()).unwrap();
+    let fill = iso_fill(&closed_lines(&corners), &mut g0, &IsoSpec { least_degree: 2, ..spec() }).unwrap();
     assert_eq!(fill.patches.len(), 5);
     assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
     let (mut low, mut high) = (f64::MAX, f64::MIN);

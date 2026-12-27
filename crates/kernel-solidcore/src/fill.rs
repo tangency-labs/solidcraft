@@ -237,11 +237,11 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown)
+    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown, 1)
 }
 
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
-/// with `orders[k]` (module docs).
+/// with `orders[k]` (module docs), its patches of degree `least_degree` or more.
 fn general_fill(
     body: &Body,
     record: &b::Brep,
@@ -249,6 +249,7 @@ fn general_fill(
     orders: &[Continuity],
     points: &[Vec3],
     crown: f64,
+    least_degree: usize,
 ) -> Result<(Body, PatchReport)> {
     if !(1..=solidcraft_geom::fill_iso::MAX_ISO_EDGES).contains(&chain.len()) {
         return Err(KernelError::Invalid(format!(
@@ -281,8 +282,14 @@ fn general_fill(
             Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
-    let spec =
-        IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
+    let spec = IsoSpec {
+        tol: face_tolerance(body),
+        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
+        crown,
+        corner_turn: CORNER_TURN_DEG.to_radians(),
+        points,
+        least_degree,
+    };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
     refuse_flat_corners(&made)?;
@@ -803,7 +810,7 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
         Some(plane) => (plane, true, None),
         None => {
             let tol = face_tolerance(body);
-            let general = || general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0);
+            let general = |least_degree| general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0, least_degree);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let (mut dome, missed) = match sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact)) {
                 Some(Ok(dome)) => (Some(dome), None),
@@ -846,13 +853,14 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
-                Err(SplineError::Unsupported(_)) if crown == 0.0 => return general(),
+                Err(SplineError::Unsupported(_)) if crown == 0.0 => return general(1),
                 Err(e) => return Err(spline_error(e)),
             };
             if sheet.is_none() {
                 report.past = loop_points(&mut sides, HEIGHT_POINTS).and_then(|p| past_sheet(&p, &fill, PATCH_ANGLE_TOL_DEG.to_radians()));
                 if report.past.is_some() && crown == 0.0 && has_corners(&sides) {
-                    match general() {
+                    // At degree two at once: lines fill at degree one only after many halvings, if at all.
+                    match general(2) {
                         Err(KernelError::Invalid(_)) => {}
                         made => return made,
                     }

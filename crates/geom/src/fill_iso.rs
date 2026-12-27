@@ -116,14 +116,15 @@
 //!   nearer its neighbour than the edge itself does), or a jump
 //!   of order 2 … n carried over the loop's size does ([`within_order`]), or the space that way
 //!   has too few rows for the conditions from opposite sides to stay apart, the spans that way are
-//!   halved (both ways where a point is missed, a patch folds, or the patches share one space;
-//!   bilinear patches about a centre, which no halving joins, go to degree two first),
+//!   halved (both ways where a point is missed, a patch folds, or the patches share one space),
 //!   up to [`MAX_ISO_SPANS`] and the free points one solve takes ([`MAX_BANDED_POINTS`] for one
 //!   patch, whose system is banded, and about a centre, whose patches' banded interiors are
 //!   eliminated onto the unknowns they share, at most 4000 shared scalar coordinates). A
 //!   fill that then still misses the angle tolerance or a point, or folds, is refused; one that
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
-//!   ([`Achieved::jumps`]).
+//!   ([`Achieved::jumps`]). Bilinear patches about a centre are seldom smooth across the spokes,
+//!   but often within the tolerance on a fine enough space: where the finest isn't, they are
+//!   filled again at degree two.
 //! - **A crown** fills the middle out along the normals, on control points clear of the rows the
 //!   conditions hold, so the loop and the conditions across it do not move.
 //!
@@ -267,6 +268,9 @@ pub struct IsoSpec<'a> {
     pub corner_turn: f64,
     /// Points the fill passes through.
     pub points: &'a [Vec3],
+    /// The patches' least degree; the edges, the continuity and the points may ask a higher one.
+    /// At 1, patches on lines stay bilinear on every loop where halving their spans joins them.
+    pub least_degree: usize,
 }
 
 /// What a side of a patch is, running the patch's loop counter-clockwise in (u, v) from `uv[0]`
@@ -1745,7 +1749,7 @@ pub fn iso_fill(
     // are constrained tangent below. A tangent-continuous piecewise-linear field is
     // still globally bilinear, so it cannot follow any off-surface guide. Quadratics
     // allow a smooth interior without changing the exact boundary rows.
-    let degree = std::cell::Cell::new((order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).min(MAX_SPLINE_DEGREE));
+    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).max(spec.least_degree).min(MAX_SPLINE_DEGREE);
     if !(spec.corner_turn.is_finite() && spec.corner_turn >= 0.0) {
         return invalid("the corner turn must be a finite angle");
     }
@@ -1767,14 +1771,13 @@ pub fn iso_fill(
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
-            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree.get(), align)?;
+            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align)?;
             if align && quilt.maps.iter().all(Vec::is_empty) {
                 return invalid("no near breaks to make one");
             }
             let stations = stations(edges, &quilt, &mut *across, &corners)?;
             let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
             let shared = !quilt.spokes.is_empty();
-            let bilinear = quilt.patches.iter().all(|p| p.spaces.iter().all(|s| s.degree() == 1));
             // Rows enough for the conditions from opposite sides not to share control points, in
             // every patch.
             let fewest = |d: usize| quilt.patches.iter().filter_map(|p| p.spaces.get(d).map(Space::count)).min().unwrap_or(0);
@@ -1808,12 +1811,6 @@ pub fn iso_fill(
                 };
                 return finished(quilt, report);
             }
-            // Bilinear patches about a centre that don't join are no nearer it on any finer space
-            // (above): the refinement they take is a degree.
-            if bilinear && cornered && shared {
-                degree.set(2);
-                continue;
-            }
             if !refine || heavier > 1.0 {
                 only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
                 let jumps =
@@ -1846,6 +1843,11 @@ pub fn iso_fill(
     let [heavier, _] = HEAVIER_FAIRING;
     if folds_only && let Ok(made) = attempt(false, heavier) {
         return Ok(made);
+    }
+    // No space is fine enough for bilinear patches about a centre: quadratic ones can be smooth
+    // across the spokes on a coarse one.
+    if degree == 1 && edges.iter().all(|e| e.degree == 1) && cornered && sides.len() > 4 {
+        return iso_fill(edges, across, &IsoSpec { least_degree: 2, ..*spec });
     }
     Err(first)
 }
