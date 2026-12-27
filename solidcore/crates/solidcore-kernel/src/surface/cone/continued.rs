@@ -67,19 +67,18 @@ impl Cone {
             let theta = self.semi_angle_deg().to_radians();
             let old = height;
             let high = widen(&mut height, rows.at, distance * det::cos(theta));
-            // not past the apex, proved: the radius at both ends above its rounding (`base +
+            // not past the apex, proved: the radius at the moved end above its rounding (`base +
             // tan h`: the product and sum's, gamma_8, and the tangent's own error from the
-            // angle's rounding to radians, (1 + tan^2) |d theta| |h|, d theta a few ulps of it)
+            // angle's rounding to radians, (1 + tan^2) |d theta| |h|, d theta a few ulps of it).
+            // The other end stays where it was, at the apex of a cone that runs to its point.
             let tan = det::tan(theta);
             let rounding = |h: f64| {
                 gamma(8) * (self.radius(0.0).abs() + (tan * h).abs())
                     + (1.0 + tan * tan) * gamma(4) * theta.abs() * h.abs()
             };
-            let past = height.iter().any(|&h| {
-                let r = self.radius(h);
-                r.is_nan() || r <= rounding(h)
-            });
-            if past {
+            let moved = if high { height[1] } else { height[0] };
+            let radius = self.radius(moved);
+            if radius.is_nan() || radius <= rounding(moved) {
                 // the slant length from the side to where the radius meets twice its rounding,
                 // the radius shrinking by |sin(theta)| per unit of slant (theta < 0 narrows upward)
                 let end = if high { old[1] } else { old[0] };
