@@ -4236,7 +4236,7 @@ fn a_piece_goes_with_a_flipped_source_that_is_reshaped_or_is_released_in_place()
     let ids = ["p1", "p2", "p3"].map(String::from);
     let other = crate::SourceOrder { points: ids.to_vec(), closed: false, replaced: vec![1] };
     for drawn_back in [false, true] {
-        let (points, start) = if drawn_back { (hill.iter().rev().copied().collect(), 1.0) } else { (hill.to_vec(), -1.0) };
+        let (points, start): (Vec<[f64; 2]>, f64) = if drawn_back { (hill.iter().rev().copied().collect(), 1.0) } else { (hill.to_vec(), -1.0) };
         let (mut sk, link, curve) = projected(fit(&points));
         note(&mut sk, &ids, false);
         let share = if drawn_back { 1.0 - 0.609309 } else { 0.609309 };
@@ -4325,8 +4325,10 @@ fn the_points_of_a_source_say_whether_it_was_reversed() {
 /// where a twelfth is 10.
 #[test]
 fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
-    let at = |i: usize| (std::f64::consts::TAU * i as f64 / 12.0).sin_cos();
-    let points: Vec<[f64; 2]> = (0..12).map(|i| at(i)).map(|(y, x)| [20.0 * x, 20.0 * y]).collect();
+    let far = 300.0_f64.sqrt();
+    let quarter = [[20.0, 0.0], [far, 10.0], [10.0, far]];
+    let turned = |[x, y]: [f64; 2], times: usize| (0..times).fold([x, y], |[x, y], _| [-y, x]);
+    let points: Vec<[f64; 2]> = (0..12).map(|i| turned(quarter[i % 3], i / 3)).collect();
     let ring = |points: &[[f64; 2]], control: bool| {
         let mut points = points.to_vec();
         if control {
