@@ -964,7 +964,9 @@ impl Tools for Agent {
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
         // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+        // A refused `documents` call did nothing, so the client's tab stays what it was.
+        let refused_documents = name == "documents" && result["isError"] == true && !Self::result_unavailable(&result);
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
             // land behind the tab shown; a switch; a batch), a call still running, or an error

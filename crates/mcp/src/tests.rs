@@ -10778,6 +10778,7 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
                 json!({"ok": true, "result": {"document_id": shown.clone()}})
             }
             (Some("engine.execute"), Some("file.save")) => json!({"ok": true, "result": {"saved": on}}),
+            (Some("ui.documents"), _) => json!({"ok": false, "error": "no design tab at index 9: 2 open (indices start at 0)"}),
             (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": shown.clone(), "revision": 1}}),
             (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null, "document_id": on, "revision": 1}}),
             _ => json!({"ok": true, "result": {}}),
@@ -10798,6 +10799,11 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
 
     // Naming `document` still targets that tab.
     assert_eq!(tool(&mut s, "save", json!({"document": "first"}))["saved"], "first");
+
+    // A refused switch turned to no tab: the client's tab stays its own.
+    let refused = raw_tool(&mut s, "documents", json!({"action": "switch", "index": 9}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-1");
 
     // An open's reply names no tab, and the file may open behind the tab shown: the client
     // follows the tab shown again, as before, rather than guess.

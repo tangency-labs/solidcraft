@@ -1531,6 +1531,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
                     return err(e);
                 }
             }
+            if let Some(action) = p.get("action").and_then(Value::as_str)
+                && let Err(e) = crate::documents::check_new_or_switch(app, action, p.get("index"))
+            {
+                return err(e);
+            }
             ok(crate::documents::control(app, p))
         }
         "ui.operations" => wrap(crate::operations::control(app, p)),
@@ -3976,6 +3981,30 @@ pub(crate) mod tests {
             assert!(!h.app.quit_requested && h.app.session.is_dirty());
             assert_eq!(h.call("ui.documents", json!({}))["result"]["save_prompt"], prompt);
         }
+    }
+
+    /// A `new` or `switch` that cannot be done is refused, not answered like one that was.
+    #[test]
+    fn document_new_and_switch_refuse_what_they_cannot_do() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        let original = h.app.session.document_id.clone();
+        for params in [json!({"action": "switch"}), json!({"action": "switch", "index": 1}), json!({"action": "switch", "index": -1})] {
+            let refused = h.call("ui.documents", params.clone());
+            assert_eq!(refused["ok"], false, "{params}: {refused}");
+            assert_eq!(h.app.session.document_id, original);
+        }
+        while h.app.docs.count() < crate::documents::MAX_OPEN {
+            assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+            h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+        }
+        let shown = h.app.session.document_id.clone();
+        let refused = h.call("ui.documents", json!({"action": "new"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(h.app.docs.count(), crate::documents::MAX_OPEN);
+        assert_eq!(h.app.session.document_id, shown);
+        assert_eq!(h.call("ui.documents", json!({"action": "switch", "index": 0}))["ok"], true);
+        assert_eq!(h.app.session.document_id, original);
     }
 
     /// A refused cursor update must leave every setting unchanged.
