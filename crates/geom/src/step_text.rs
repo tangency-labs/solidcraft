@@ -230,7 +230,7 @@ fn short_units(text: &str) -> impl Iterator<Item = (bool, &str)> {
             }
             let next = &bytes[end..bytes.len().min(end + UNIT_WINDOW)];
             let open = skip_ws_comments(next, 0);
-            let cut = open == next.len() || next[open..].starts_with(b"/*");
+            let cut = open + 1 >= next.len() || next[open..].starts_with(b"/*");
             if !cut && next[open] != b'(' {
                 continue;
             }
@@ -720,6 +720,7 @@ mod endsec_comment_tests {
             // Attributes too far away to be looked at count as a unit of any size.
             (&format!("#5=SI_UNIT/*{}*/(*,.MILLI.,.METRE.);", "é".repeat(UNIT_WINDOW)), true, true),
             (&format!("#5=SI_UNIT(*,.MILLI.,{}.METRE.);", " ".repeat(UNIT_WINDOW)), true, true),
+            (&format!("#5=SI_UNIT{}/**/(*,.MILLI.,.METRE.);", " ".repeat(UNIT_WINDOW - 1)), true, true),
             (&format!("/*{}*/#5=SI_UNIT(*,.MILLI.,.METRE.);", "SUNT/*".repeat(100_000)), true, true),
         ] {
             assert_eq!((short_form_units(text), short_form_sizes(text)), (held, sized), "{text}");
