@@ -2707,13 +2707,14 @@ mod tests {
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
-            ("offset", AxisDef::Offset { axis: point(), plane: None, facing: None, across: "1".into(), out: "1".into() }),
+            ("offset", AxisDef::Offset { axis: point(), plane: None, facing: None, sense: None, across: "1".into(), out: "1".into() }),
             (
                 "at_angle",
                 AxisDef::AtAngle {
                     axis: point(),
                     plane: None,
                     facing: None,
+                    sense: None,
                     point: None,
                     distance: "1".into(),
                     angle: "1 deg".into(),

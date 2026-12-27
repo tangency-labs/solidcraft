@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, AxisSense, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
@@ -563,20 +563,21 @@ fn measured_def(s: &Session, p: &Value, cmd: &str, editing: Option<u64>) -> Resu
     let mut kind = FeatureKind::ConstructionAxis { def, reverse: false };
     super::component::to_active_frame(s, &mut kind);
     let FeatureKind::ConstructionAxis { mut def, .. } = kind else { return Err(bad(cmd, "not an axis")) };
-    if let AxisDef::Offset { axis, facing, .. } | AxisDef::AtAngle { axis, facing, .. } = &mut def {
-        *facing = match kept_facing(s, editing, axis) {
+    if let AxisDef::Offset { axis, facing, sense, .. } | AxisDef::AtAngle { axis, facing, sense, .. } = &mut def {
+        let kept = match kept_facing(s, editing, axis) {
             Some(kept) => Some(kept),
             None => solidcraft_doc::construct::axis_facing(&s.doc, &s.model.state(), s.active_component, axis)
                 .map_err(|e| bad(cmd, format!("`axis`: {e}")))?,
         };
+        (*facing, *sense) = kept.map_or((None, None), |(way, from)| (Some(way), from));
     }
     Ok(def)
 }
 
-/// The way the axis being edited says `axis` points, when it was already built from it: an edit
-/// of another value must not turn the axis round, even where the model has reversed the edge
-/// since.
-fn kept_facing(s: &Session, editing: Option<u64>, axis: &GeoRef) -> Option<Vec3> {
+/// The way the axis being edited says `axis` points, and what told it, when it was already built
+/// from it: an edit of another value must not turn the axis round, even where the model has
+/// reversed the edge since.
+fn kept_facing(s: &Session, editing: Option<u64>, axis: &GeoRef) -> Option<(Vec3, Option<AxisSense>)> {
     let feature = editing.and_then(|id| s.doc.feature(id))?;
     let FeatureKind::ConstructionAxis { def, .. } = &feature.kind else { return None };
     let (AxisDef::Offset { axis: was, .. } | AxisDef::AtAngle { axis: was, .. }) = def else { return None };
@@ -585,7 +586,7 @@ fn kept_facing(s: &Session, editing: Option<u64>, axis: &GeoRef) -> Option<Vec3>
         (GeoRef::Face { name: Some(a), body: of_a, .. }, GeoRef::Face { name: Some(b), body: of_b, .. }) => a == b && of_a == of_b,
         _ => was == axis,
     };
-    def.facing().copied().filter(|_| same)
+    def.facing().filter(|_| same).map(|way| (*way, def.sense().cloned()))
 }
 
 /// What the values of `construct.axis.offset` or `construct.axis.at_angle` (`cmd`) with the
@@ -814,7 +815,7 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
             }
             let (axis, plane) = measured_axis(s, cmd, p, st)?;
             let length = |key: &str| expr_or(s, cmd, p, key, "0 mm", Kind::Length);
-            AxisDef::Offset { axis, plane, facing: None, across: length("across")?, out: length("out")? }
+            AxisDef::Offset { axis, plane, facing: None, sense: None, across: length("across")?, out: length("out")? }
         }
         "construct.axis.at_angle" => {
             let (axis, plane) = measured_axis(s, cmd, p, st)?;
@@ -822,7 +823,16 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
             let angle = req_expr(cmd, p, "angle")?;
             check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
             let distance = expr_or(s, cmd, p, "distance", "0 mm", Kind::Length)?;
-            AxisDef::AtAngle { axis, plane, facing: None, point, distance, angle, turn: expr_or(s, cmd, p, "turn", "0 deg", Kind::Angle)? }
+            AxisDef::AtAngle {
+                axis,
+                plane,
+                facing: None,
+                sense: None,
+                point,
+                distance,
+                angle,
+                turn: expr_or(s, cmd, p, "turn", "0 deg", Kind::Angle)?,
+            }
         }
         _ => return Ok(None),
     }))

@@ -3661,6 +3661,87 @@ fn an_axis_from_an_edge_or_a_cylinder_turns_with_the_body() {
     }
 }
 
+/// An edit before the axis that gives one end of its round face another edge, or both, leaves the
+/// axis on its side: a chamfer on either end of a shaft and of a hole.
+#[test]
+fn an_axis_from_a_round_face_keeps_its_side_when_an_end_is_chamfered() {
+    let shaft = [("solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Shaft"}))];
+    let hole = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 30, "body_name": "Plate"})),
+        ("solid.cylinder", json!({"base": [20, 20, 0], "radius": 10, "height": 30, "operation": "cut", "targets": ["Plate"]})),
+    ];
+    for (made, x, y) in [(&shaft[..], 0.0, 0.0), (&hole[..], 20.0, 20.0)] {
+        let rim = |z: f64| json!([x + 10.0, y, z]);
+        for ends in [vec![0.0], vec![30.0], vec![0.0, 30.0]] {
+            let mut s = crate::session();
+            for (cmd, params) in made {
+                run(&mut s, cmd, params.clone());
+            }
+            let face = json!({"face": rim(15.0)});
+            run(&mut s, "construct.axis.offset", json!({"axis": face, "plane": "XZ", "across": 7, "name": "Beside"}));
+            run(
+                &mut s,
+                "construct.axis.at_angle",
+                json!({"axis": face, "plane": "XZ", "angle": "30 deg", "point": {"point": [x, y, 15]}, "name": "Tilted"}),
+            );
+            let was = (axis(&s, "Beside"), axis(&s, "Tilted"));
+            run(&mut s, "timeline.rollback", json!({"position": made.len()}));
+            let edges: Vec<_> = ends.iter().map(|z| rim(*z)).collect();
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 1}));
+            run(&mut s, "timeline.roll_to_end", json!({}));
+            for (name, (at, dir)) in [("Beside", was.0), ("Tilted", was.1)] {
+                let (now_at, now_dir) = axis(&s, name);
+                assert!(near(now_dir, dir), "{name}, chamfered at {ends:?}: {now_dir:?} was {dir:?}");
+                assert!((now_at - at).cross(dir).len() < 1e-6, "{name}, chamfered at {ends:?}: {now_at:?} was {at:?}");
+            }
+        }
+    }
+}
+
+/// The end that keeps its name still turns the axis with the part, past the right angle where the
+/// direction it had when it was picked would flip it.
+#[test]
+fn an_axis_from_a_chamfered_shaft_turns_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "spin", "expression": "10 deg"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Shaft"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Shaft"], "translate": [0, 0, 0], "axis": [1, 0, 0], "angle": "spin"}));
+    let tipped = |v: Vec3, deg: f64| {
+        let (sin, cos) = deg.to_radians().det_sin_cos();
+        Vec3::new(v.x, v.y * cos - v.z * sin, v.y * sin + v.z * cos)
+    };
+    let wall = tipped(Vec3::new(10.0, 0.0, 15.0), 10.0);
+    run(&mut s, "construct.axis.offset", json!({"axis": {"face": [wall.x, wall.y, wall.z]}, "plane": "YZ", "across": 7, "name": "Beside"}));
+    let (was_at, was) = axis(&s, "Beside");
+    for edge in [[10, 0, 0], [10, 0, 30]] {
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        let chamfer = run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": 1}))["feature"].clone();
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        for spin in [130.0, 200.0, 10.0] {
+            run(&mut s, "parameters.change", json!({"name": "spin", "expression": format!("{spin} deg")}));
+            let (at, dir) = axis(&s, "Beside");
+            assert!(near(dir, tipped(was, spin - 10.0)), "{edge:?}, {spin}: {dir:?} from {was:?}");
+            assert!((at - tipped(was_at, spin - 10.0)).cross(dir).len() < 1e-6, "{edge:?}, {spin}: {at:?} from {was_at:?}");
+        }
+        run(&mut s, "timeline.delete", json!({"feature": chamfer}));
+    }
+}
+
+/// A plate joined on the end whose round edge the axis is read from puts another flat face at that
+/// edge: the axis stays on its side.
+#[test]
+fn an_axis_from_a_round_edge_keeps_its_side_when_a_plate_is_joined_on_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Shaft"}));
+    run(&mut s, "construct.axis.offset", json!({"axis": {"edge": [10, 0, 30]}, "plane": "XZ", "across": 7, "name": "Beside"}));
+    let (was_at, was) = axis(&s, "Beside");
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 20, "height": 5, "operation": "join", "targets": ["Shaft"]}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    let (at, dir) = axis(&s, "Beside");
+    assert!(near(dir, was) && (at - was_at).cross(was).len() < 1e-6, "{at:?} {dir:?}, was {was_at:?} {was:?}");
+}
+
 /// Where no faces give the sense (a torus has no ends), the axis keeps the way it pointed when it
 /// was picked: whichever way that was, the model's face gives the same axis.
 #[test]

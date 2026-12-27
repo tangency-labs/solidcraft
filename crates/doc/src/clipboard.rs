@@ -960,6 +960,15 @@ impl crate::Feature {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
             K::ConstructionAxis { def, .. } => {
+                // The names an axis keeps its direction by are on the body it is read from. One that
+                // has no counterpart on the copy is dropped: the others, or the direction, tell it.
+                let faces = match def.refs().first() {
+                    Some(crate::construct::GeoRef::Face { body: Some(body), .. }) => frozen_faces.on_copy(body, bodies),
+                    _ => frozen_faces,
+                };
+                for n in def.sense_names_mut() {
+                    *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
+                }
                 for r in def.refs_mut() {
                     remap_geo(r, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
@@ -1122,6 +1131,11 @@ impl crate::FeatureKind {
                 };
             }
         });
+        if let Self::ConstructionAxis { def, .. } = self {
+            for n in def.sense_names_mut() {
+                *n = remap_topology(n, ids, bodies);
+            }
+        }
         // A T-spline's edges and faces are kept by name on the bodies it stands on, which paste has
         // already pointed at their copies: named as the copies' are. On a body the paste left
         // behind they keep their names.
