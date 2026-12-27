@@ -2322,9 +2322,9 @@ fn line_ends(sketch: &solidcraft_sketch::Sketch, id: &str) -> [Vec2; 2] {
 fn scaling_the_original_is_exact_when_a_copy_is_rounded() {
     let (tip, half) = (24.866f64, 11.159f64);
     // Half the angle at the tip, and what a cut takes off there.
-    let angle = (half / tip).atan();
-    let fillet = 1.94f64.powi(2) * (1.0 / angle.tan() - (std::f64::consts::FRAC_PI_2 - angle));
-    let chamfer = 1.94f64.powi(2) * (2.0 * angle).sin() / 2.0;
+    let angle = (half / tip).det_atan();
+    let fillet = 1.94f64.det_powi(2) * (1.0 / angle.det_tan() - (std::f64::consts::FRAC_PI_2 - angle));
+    let chamfer = 1.94f64.det_powi(2) * (2.0 * angle).det_sin() / 2.0;
     let cuts = [
         ("sketch.fillet", json!({"points":["p2"],"radius":1.94}), fillet),
         ("sketch.chamfer.equal_distance", json!({"points":["p2"],"distance":1.94}), chamfer),
@@ -2352,6 +2352,43 @@ fn scaling_the_original_is_exact_when_a_copy_is_rounded() {
         let expected = 3.0 * half * tip * 0.64 - cut;
         assert!((area(&s) - expected).abs() < 1e-5, "{cmd}: {} is not {expected}", area(&s));
     }
+}
+
+/// A different width and height keep the size of the original's round, as a copy's: its corner
+/// goes with the lines, and the round is fitted there, with closed outlines on every copy.
+#[test]
+fn stretching_only_the_lines_of_a_rounded_original_keeps_the_size_of_its_round() {
+    let (tip, half) = (24.866f64, 11.159f64);
+    for (cmd, params, fillet) in [
+        ("sketch.fillet", json!({"points":["al0.end"],"radius":1.94}), true),
+        ("sketch.chamfer.equal_distance", json!({"points":["al0.end"],"distance":1.94}), false),
+    ] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        run(&mut s, "sketch.transform", json!({"entities":["al0","al1","al2"],"center":[60,0],"scale_x":0.8,"scale_y":1.1}));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        closed_outlines(&sketch);
+        let angle = (1.1 * half / (0.8 * tip)).det_atan();
+        let cut =
+            1.94f64.det_powi(2) * if fillet { 1.0 / angle.det_tan() - (std::f64::consts::FRAC_PI_2 - angle) } else { (2.0 * angle).det_sin() / 2.0 };
+        let expected = 3.0 * half * tip * 0.88 - cut;
+        assert!((area(&s) - expected).abs() < 1e-5, "{cmd}: {} is not {expected}", area(&s));
+    }
+    // A length up to the cut corner can't be kept, as without the round.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+    run(&mut s, "sketch.dimension", json!({"entities":["al0"],"value":tip.det_hypot(half)}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+    run(&mut s, "sketch.fillet", json!({"points":["al0.end"],"radius":1.94}));
+    let before = sk(&s);
+    let stretch = json!({"entities":["al0","al1","al2"],"center":[60,0],"scale_x":0.8,"scale_y":1.1});
+    let refused = s.execute("sketch.transform", &stretch).unwrap_err().to_string();
+    assert!(refused.contains("cannot keep the dimension"), "{refused}");
+    assert!(sk(&s) == before, "a refused stretch changes nothing");
 }
 
 /// Moving only the lines of a rounded original takes its round along: the original and every
