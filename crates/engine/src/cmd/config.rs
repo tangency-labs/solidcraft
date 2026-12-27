@@ -2885,9 +2885,14 @@ mod tests {
     #[test]
     fn configuration_sums_keep_physical_units_on_switch() {
         for units in ["in", "cm"] {
-            for (typed, kept) in
-                [("100/2", "(100/2) * 1 mm"), ("=45+5", "(45+5) * 1 mm"), ("w + 30", "w + 30 mm"), ("100 mm/2", "100 mm/2"), ("w * 2.5", "w * 2.5")]
-            {
+            for (typed, kept) in [
+                ("100/2", "(100/2) * 1 mm"),
+                ("=45+5", "(45+5) * 1 mm"),
+                ("w + 30", "w + 30 mm"),
+                ("100 mm/2", "100 mm/2"),
+                ("(100) / 2", "(100 mm) / 2"),
+                ("w * 2.5", "w * 2.5"),
+            ] {
                 let mut s = Session::default();
                 run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
                 run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
