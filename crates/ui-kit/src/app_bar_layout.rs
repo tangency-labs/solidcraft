@@ -643,7 +643,11 @@ pub mod default_bar {
             name: 72.0,
             file: 40.0,
             leading: None,
-            actions: vec![ActionMeasure { wide_only: false, menu: false }, ActionMeasure { wide_only: true, menu: true }, ActionMeasure { wide_only: true, menu: true }],
+            actions: vec![
+                ActionMeasure { wide_only: false, menu: false },
+                ActionMeasure { wide_only: true, menu: true },
+                ActionMeasure { wide_only: true, menu: true },
+            ],
             quick: 0,
             report: 80.0,
             report_icon_only: false,

@@ -315,7 +315,15 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 mark: &|painter, at| solidcraft_look::glyphs::brand_mark(painter, at),
                 name: "SolidCraft",
                 leading: crate::parts_library::available(app).then_some(vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT)),
-                home: app_bar::BarButton { id: "home", icon: "home", tip: tr!(app, "ui.start_page"), enabled: idle, narrow: false, wide_only: false, menu: false },
+                home: app_bar::BarButton {
+                    id: "home",
+                    icon: "home",
+                    tip: tr!(app, "ui.start_page"),
+                    enabled: idle,
+                    narrow: false,
+                    wide_only: false,
+                    menu: false,
+                },
                 file: tr!(app, "ui.file"),
                 file_open,
                 actions: vec![
@@ -324,8 +332,24 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     action("redo", "redo", &redo_tip, shown, true, true),
                 ],
                 quick: quick_ids.len(),
-                help: app_bar::BarButton { id: "help", icon: "help", tip: tr!(app, "ui.help"), enabled: true, narrow: false, wide_only: false, menu: false },
-                settings: app_bar::BarButton { id: "settings", icon: "settings", tip: &prefs_tip, enabled: true, narrow: false, wide_only: false, menu: false },
+                help: app_bar::BarButton {
+                    id: "help",
+                    icon: "help",
+                    tip: tr!(app, "ui.help"),
+                    enabled: true,
+                    narrow: false,
+                    wide_only: false,
+                    menu: false,
+                },
+                settings: app_bar::BarButton {
+                    id: "settings",
+                    icon: "settings",
+                    tip: &prefs_tip,
+                    enabled: true,
+                    narrow: false,
+                    wide_only: false,
+                    menu: false,
+                },
                 report: app_bar::Report {
                     label: tr!("ui.report_a_bug"),
                     tip: if crate::issue_report::ticket::enabled(app) {

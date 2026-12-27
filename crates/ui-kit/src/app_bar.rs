@@ -1021,13 +1021,7 @@ enum ActionPress {
 }
 
 /// An icon button of the bar, dimmed and deaf to clicks when disabled (its tip still shows).
-fn action_button(
-    ui: &mut egui::Ui,
-    bar: Rect,
-    slot: application::Span,
-    b: &BarButton,
-    handles: &Handles,
-) -> ActionPress {
+fn action_button(ui: &mut egui::Ui, bar: Rect, slot: application::Span, b: &BarButton, handles: &Handles) -> ActionPress {
     let t = Tokens::get();
     let whole = Rect::from_center_size(pos2(slot.centre(), bar.center().y), vec2(slot.right - slot.left, ITEM_HEIGHT));
     let (icon_rect, menu_rect) = if b.menu {
@@ -1051,11 +1045,7 @@ fn action_button(
         item_opacity(ui.ctx(), b.id),
         if b.id == "overflow" { "more" } else { b.id },
     );
-    let mut press = if b.enabled && resp.backing_on_hover_text(b.tip).clicked() {
-        ActionPress::Main
-    } else {
-        ActionPress::None
-    };
+    let mut press = if b.enabled && resp.backing_on_hover_text(b.tip).clicked() { ActionPress::Main } else { ActionPress::None };
     if let Some(menu_rect) = menu_rect {
         let menu_id = main_id.with("menu");
         let menu_open = crate::Menu::is_open(ui.ctx(), menu_id.with("shared_menu"));
@@ -1130,11 +1120,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         name: ui.painter().layout_no_wrap(data.name.to_string(), crate::type_face::semibold(t.font_heading), t.app_bar_text).size().x,
         file: ui.painter().layout_no_wrap(data.file.to_string(), FontId::proportional(t.font_button), t.app_bar_text).size().x + 16.0,
         leading: data.leading.map(|size| size.x),
-        actions: data
-            .actions
-            .iter()
-            .map(|b| application::ActionMeasure { wide_only: b.wide_only, menu: b.menu })
-            .collect(),
+        actions: data.actions.iter().map(|b| application::ActionMeasure { wide_only: b.wide_only, menu: b.menu }).collect(),
         quick: data.quick,
         report: label_width,
         report_icon_only: data.report.icon_only,
@@ -1374,11 +1360,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     }
     for (b, slot) in data.actions.iter().zip(&geometry.actions) {
         if let Some(slot) = slot {
-            edit_item(
-                b.id.into(),
-                Rect::from_center_size(pos2(slot.centre(), r.center().y), vec2(slot.right - slot.left, ITEM_HEIGHT)),
-                false,
-            );
+            edit_item(b.id.into(), Rect::from_center_size(pos2(slot.centre(), r.center().y), vec2(slot.right - slot.left, ITEM_HEIGHT)), false);
         }
     }
     for &(i, at) in &geometry.quick_slots {
