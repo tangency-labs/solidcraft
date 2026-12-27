@@ -9025,7 +9025,7 @@ Shape { geometry Box { size 2 2 2 } }",
     /// design itself keeps both threads cosmetic and is the same design after the export. A named
     /// list models only those named; a name that is no thread, an unknown name and design JSON are
     /// refused. Before, the key was refused as unknown and a cosmetic thread could only be
-    /// exported by modelling it in the design.
+    /// exported by modeling it in the design.
     #[test]
     fn model_threads_writes_the_threads_modelled_in_the_file_only() {
         let build = |modeled: bool| {

@@ -1,10 +1,10 @@
 {
   "en": {
     "ui.save_mesh.threads": "Threads",
-    "ui.save_mesh.threads_break": "modelling it made {features} fail",
+    "ui.save_mesh.threads_break": "modeling it made {features} fail",
     "ui.save_mesh.threads_cosmetic": "{thread} stays a cosmetic thread in the file: {reason}",
     "ui.save_mesh.threads_design": "As in the design",
-    "ui.save_mesh.threads_failed": "modelling it failed ({error})",
+    "ui.save_mesh.threads_failed": "modeling it failed ({error})",
     "ui.save_mesh.threads_modeled": "Modeled in the file",
     "ui.save_mesh.threads_note": "Cosmetic threads of the design to model for the file: {count}. The design keeps them cosmetic.",
     "ui.save_mesh.threads_own_size": "{thread} is written at its own size, without the clearance: {reason}",

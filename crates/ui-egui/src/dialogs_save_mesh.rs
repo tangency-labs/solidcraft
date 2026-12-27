@@ -2841,8 +2841,8 @@ mod tests {
         crate::i18n::install();
         let reply = json!({"modelled_threads": 1, "warnings": [
             "Rod: face 2 is narrow",
-            "My rod is written at its own size, without the clearance: modelling it failed (no room)",
-            "Post stays a cosmetic thread in the file: modelling it made Fillet1, Shell1 fail",
+            "My rod is written at its own size, without the clearance: modeling it failed (no room)",
+            "Post stays a cosmetic thread in the file: modeling it made Fillet1, Shell1 fail",
             "a tapped hole takes no clearance, so its thread is written at its own size: Tap1, Tap2",
         ]});
         let warnings: Vec<&str> = solidcraft_engine::thread_warnings(&reply).collect();

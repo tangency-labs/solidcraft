@@ -20,9 +20,9 @@ const STAYS_COSMETIC: &str = " stays a cosmetic thread in the file: ";
 /// How the warning that names the tapped holes starts when a clearance was asked for.
 const TAPPED_HOLES: &str = "a tapped hole takes no clearance, so its thread is written at its own size: ";
 /// What stands before and after the error that modelling a thread gave.
-const FAILED: [&str; 2] = ["modelling it failed (", ")"];
+const FAILED: [&str; 2] = ["modeling it failed (", ")"];
 /// What stands before and after the names of the features that fail once a thread is modelled.
-const BREAKS: [&str; 2] = ["modelling it made ", " fail"];
+const BREAKS: [&str; 2] = ["modeling it made ", " fail"];
 
 /// One of the [`thread_warnings`] taken apart, for a window to say in its own language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,7 +526,7 @@ mod tests {
         let path = tmp.path().join("studs.stl");
         let reply = run(&mut build(false), "file.export", json!({"path": path, "model_threads": "all"}));
         assert_eq!(reply["modelled_threads"], json!(3), "{reply}");
-        let kept = "Thread stays a cosmetic thread in the file: modelling it made Round fail";
+        let kept = "Thread stays a cosmetic thread in the file: modeling it made Round fail";
         assert_eq!(thread_warnings(&reply).collect::<Vec<_>>(), [kept], "{reply}");
         let got = triangles(&std::fs::read(&path).unwrap());
         run(&mut build(true), "file.export", json!({"path": path}));
