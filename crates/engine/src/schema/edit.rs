@@ -167,8 +167,8 @@ pub struct CheckpointResult {
     /// True when restoring reattaches or removes a transient Form editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_restored: Option<bool>,
-    /// With `restored`: the design's id from now on. It is another one than before when the design
-    /// was replaced (a new design, a revert) after the checkpoint.
+    /// The id of the design gone back to, when another one had taken its place since the checkpoint
+    /// (a new design, a revert).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

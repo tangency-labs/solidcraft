@@ -769,8 +769,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
+    let shown = s.document_id.clone();
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
-    done(true, form_restored, Some(s.document_id.clone()))
+    done(true, form_restored, (s.document_id != shown).then(|| s.document_id.clone()))
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
