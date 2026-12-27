@@ -251,6 +251,15 @@ impl<'a> MeetingIndex<'a> {
     /// The pairs `(j, gap)` with offset face `i` that the opposite-normals test, the gap test
     /// and the cap test keep, by ascending `j`.
     pub(super) fn pairs_with(&self, i: usize) -> Vec<(usize, f64)> {
+        self.pairs(i, true)
+    }
+
+    /// [`Self::pairs_with`] without the cap test: every pair whose insets land on one plane.
+    pub(super) fn pairs_across(&self, i: usize) -> Vec<(usize, f64)> {
+        self.pairs(i, false)
+    }
+
+    fn pairs(&self, i: usize, cap: bool) -> Vec<(usize, f64)> {
         let Some(a) = self.walls.get(i).filter(|a| a.offset) else {
             return Vec::new();
         };
@@ -273,7 +282,7 @@ impl<'a> MeetingIndex<'a> {
             if !(gap > self.tolerance && (gap - 2.0 * self.wall).abs() <= self.tolerance) {
                 continue;
             }
-            if !self.capped(i, j, pa, ma, gap) {
+            if cap && !self.capped(i, j, pa, ma, gap) {
                 continue;
             }
             kept.push((j, gap));

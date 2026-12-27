@@ -1,0 +1,1 @@
+offset: a shell wall of exactly half the width of a narrow part builds, a hollow that starts one wall under the open face is kept, where it stayed solid, and a shell that lost the walls round a closed hollow is refused (#36836, #38713)
