@@ -1820,6 +1820,12 @@ pub struct Session {
     /// file, whole: saving the design writes each there and leaves it out of the design's own file
     /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
     pub drawing_files: std::collections::BTreeMap<u64, String>,
+    /// While a save runs: whether it saves to the design's own file ([`Session::saves_own_file`]),
+    /// worked out once, so that every part of the save treats the drawing files the same.
+    pub(crate) own_file_save: Option<bool>,
+    /// Whether the last save went to another file than the design's own: what
+    /// [`Session::adopt_save`] goes by.
+    pub(crate) saved_to_another_file: bool,
     /// The extension an unsaved design's first Save offers: `scprt` for New Part, `scasm` for New
     /// Assembly, none (`.sc`) otherwise. Only a label for the file: the design is the same.
     pub save_extension: Option<&'static str>,
@@ -3198,6 +3204,8 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
@@ -5327,7 +5335,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation
+    /// found them ([`solidcraft_doc::Document::copied_bodies`], #41327): the same list its copies take their
+    /// colours by. One that is not built, or whose copies don't pair up with the list, has none.
+    pub(crate) fn note_copied_bodies(&mut self) {
+        if self.model.is_stale() || self.model.is_shown_only() {
+            return;
+        }
+        let mut copied: std::collections::BTreeMap<u64, Vec<String>> = std::collections::BTreeMap::new();
+        for f in self.doc.features.iter().filter(|f| f.copies_by_feature()) {
+            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
+            let made = r.state.bodies.iter().filter(|b| b.feature == f.id).count();
+            if let Some(sources) = cmd::copy_sources_of(self, Some(f.id), &f.kind).filter(|sources| sources.len() == made) {
+                copied.insert(f.id, sources);
+            }
+        }
+        if copied == *self.doc.copied_bodies {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().copied_bodies = Arc::new(copied);
+        self.model.refingerprint_shared(&self.doc, keep);
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
@@ -5418,6 +5451,12 @@ impl Session {
     /// `pin_dropped_link_names` must re-pin against per-feature sketch results on open.
     pub(crate) fn doc_has_dropped_link_names(doc: &Document) -> bool {
         doc.features.iter().filter_map(feature_sketch).any(has_dropped_link)
+    }
+
+    /// Whether `doc` has a Move with Copy of picked features, whose copies have their materials by the
+    /// bodies there were before it ([`Self::note_copied_bodies`]).
+    pub(crate) fn doc_copies_by_feature(doc: &Document) -> bool {
+        doc.features.iter().any(solidcraft_doc::Feature::copies_by_feature)
     }
 
     /// Whether opening `doc` may need per-feature results for body-name pinning (configuration
@@ -6631,6 +6670,10 @@ impl Session {
                 self.background_checks = background;
             }
         }
+        // Before the first edit, while the model still is the one the design was saved with.
+        if spec.undoable {
+            cmd::old_sections::settle(self);
+        }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
         let mut trimmed = params.clone();
         let params = if self.trim_body_names(spec.id, &mut trimmed) { &trimmed } else { params };
@@ -7544,6 +7587,8 @@ impl Session {
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             drawing_files: self.drawing_files.clone(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
@@ -7847,6 +7892,8 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            own_file_save: None,
+            saved_to_another_file: false,
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
@@ -9736,6 +9783,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,
+        copied_bodies: _,
         body_name_log: _,
         newer_file: _,
         render,
