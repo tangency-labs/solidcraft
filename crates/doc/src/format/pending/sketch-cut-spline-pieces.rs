@@ -15,6 +15,7 @@
 //! carry `replaced`, how many times other points were put under its ids, by Replace Sketch with
 //! `keep_ids` or by Repair Link: `source.replaced` has that number of each sketch on the way, and with
 //! others the ids say nothing. Without `cut_order` the shapes tell, and where they don't the piece is
-//! released where it is, with a warning. The last release treats both as `cut_span`: kept in a sketch it
-//! doesn't edit, not followed. Where it stored the projection again from a curve that ran the other
-//! way, the ends aren't where `ends` says, and this build doesn't go by the ids.
+//! released where it is, with a warning. The last release says that it doesn't read them and that
+//! saving keeps them. Where it stored the projection again from a curve that ran the other way, the
+//! ends aren't where `ends` says, and this build doesn't go by the ids. It doesn't count `replaced` on,
+//! though: points that it put under the ids of others are taken for those.

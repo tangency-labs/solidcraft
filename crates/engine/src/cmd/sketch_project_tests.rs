@@ -11591,13 +11591,8 @@ fn a_piece_whose_source_nothing_tells_of_is_released_in_place_with_a_warning() {
     put_inner_point(&mut s, "Station", [-20.0, 8.0]);
     let [start, _] = ends_of_hill(&s, &piece);
     let warned = said(&s);
-    if warned.is_empty() {
-        // Stored again since it was opened, it has the order.
-        assert!(start.dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6, "{start:?}");
-    } else {
-        assert!(warned.iter().any(|w| w.contains(&piece)), "{warned:?}");
-        assert!(start.dist(before[0]) < 1e-6, "{start:?}");
-    }
+    assert!(warned.iter().any(|w| w.contains(&piece)), "{warned:?}");
+    assert!(start.dist(before[0]) < 1e-6, "{start:?}");
     put_inner_point(&mut s, "Station", [-20.0, 16.0]);
     assert_eq!(said(&s), Vec::<String>::new());
     assert!(ends_of_hill(&s, &piece)[0].dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-6);
