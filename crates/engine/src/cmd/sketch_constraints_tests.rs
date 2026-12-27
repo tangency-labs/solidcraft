@@ -2310,6 +2310,40 @@ fn a_radius_of_nothing_is_refused_on_an_arc_a_hair_long() {
     assert_eq!(s.undo.len(), undo);
 }
 
+/// The length of arc `arc` in the evaluated sketch `feature`.
+fn evaluated_arc_length(s: &Session, feature: u64, arc: &str) -> f64 {
+    let state = s.model.state();
+    let sk = &state.sketch(feature).unwrap().sketch;
+    match sk.segs(sk.curve_index(arc).unwrap()).first() {
+        Some(cad_values::Seg2::Arc { radius, sweep, .. }) => radius * sweep,
+        other => panic!("{arc} is no arc: {other:?}"),
+    }
+}
+
+/// #40435: designs saved by SolidCraft 0.72.0, before #35313 refused an arc length of nothing.
+/// The issue's sketch, a quadrilateral and a separate arc of radius 2.08 closed by `al` = 0 to
+/// about 1e-8 turn; and the same quadrilateral with its first corner filleted (radius 2.26,
+/// tangent to both sides), `al` = 0 turning the two sides almost straight (3.9e-7 rad).
+const SAVED_ARC_OF_NOTHING: &str = r#"{"features":[{"id":1,"name":"S","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","p":0,"q":1,"type":"coincident"},{"id":"k2","l":2,"param":"d1","type":"length","value":76.29},{"id":"k3","l":3,"param":"d2","type":"length","value":33.21},{"c":4,"id":"k4","param":"d3","type":"arc_length","value":0.0}],"counters":{"a":1,"k":4},"curves":[{"a":1,"b":2,"construction":false,"id":"a","type":"line"},{"a":2,"b":3,"construction":false,"id":"b","type":"line"},{"a":3,"b":4,"construction":false,"id":"c","type":"line"},{"a":4,"b":1,"construction":false,"id":"d","type":"line"},{"a":6,"b":7,"c":5,"construction":false,"id":"a1","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"a.start","pos":[0.0,0.0]},{"fixed":false,"id":"a.end","pos":[55.85,0.0]},{"fixed":false,"id":"b.end","pos":[75.84848446285173,25.000164041661407]},{"fixed":false,"id":"c.end","pos":[0.0015155444764677023,33.20999996541887]},{"fixed":false,"id":"a1.center","pos":[199.77105530733462,29.77063597369446]},{"fixed":false,"id":"a1.start","pos":[201.2444723930199,31.24468196670304]},{"fixed":false,"id":"a1.end","pos":[201.24447229994163,31.244682060181084]}]},"suppressed":false,"type":"sketch"},{"body_names":["B"],"extent":{"convention":"total_distance","direction":"positive","distance":"th"},"id":2,"name":"Extrude1","operation":"new_body","param_names":["d4"],"profiles":{"type":"all"},"requested_body_names":["B"],"sketch":1,"suppressed":false,"type":"extrude"}],"format":"solidcraft/101","name":"arc","next_component_color_index":0,"next_id":3,"params":[{"expr":"33.21 mm","model":false,"name":"hh","unit":"mm"},{"expr":"76.29 mm","model":false,"name":"lc","unit":"mm"},{"expr":"5 mm","model":false,"name":"th","unit":"mm"},{"expr":"0 mm","model":false,"name":"al","unit":"mm"},{"expr":"lc","model":true,"name":"d1","unit":"mm"},{"expr":"hh","model":true,"name":"d2","unit":"mm"},{"expr":"al","model":true,"name":"d3","unit":"mm"}],"units":"mm"}"#;
+const SAVED_FILLET_OF_NOTHING: &str = r#"{"features":[{"id":1,"name":"S","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","p":0,"q":1,"type":"coincident"},{"a":0,"b":4,"id":"k2","type":"tangent"},{"a":1,"b":4,"id":"k3","type":"tangent"},{"c":4,"id":"k4","param":"d1","type":"radius","value":2.26},{"id":"k5","l":2,"param":"d2","type":"length","value":76.29},{"id":"k6","l":3,"param":"d3","type":"length","value":33.21},{"c":4,"id":"k7","param":"d4","type":"arc_length","value":0.0}],"counters":{"a":1,"k":7,"p":2},"curves":[{"a":1,"b":4,"construction":false,"id":"a","type":"line"},{"a":5,"b":2,"construction":false,"id":"b","type":"line"},{"a":2,"b":3,"construction":false,"id":"c","type":"line"},{"a":3,"b":1,"construction":false,"id":"d","type":"line"},{"a":4,"b":5,"c":6,"construction":false,"id":"a1","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"a.start","pos":[9.843397464379847e-15,-6.900777458196305e-14]},{"fixed":false,"id":"b.end","pos":[79.68040385144998,12.341097360462841]},{"fixed":false,"id":"c.end","pos":[6.139803986569378,32.63750767148899]},{"fixed":false,"id":"p1","pos":[51.971824562363466,8.049517158630774]},{"fixed":false,"id":"p2","pos":[51.97182542401214,8.049517292085401]},{"fixed":false,"id":"a1.center","pos":[51.62591484799336,10.282888258449189]}]},"suppressed":false,"type":"sketch"},{"body_names":["B"],"extent":{"convention":"total_distance","direction":"positive","distance":"th"},"id":2,"name":"Extrude1","operation":"new_body","param_names":["d5"],"profiles":{"type":"all"},"requested_body_names":["B"],"sketch":1,"suppressed":false,"type":"extrude"}],"format":"solidcraft/101","name":"fillet","next_component_color_index":0,"next_id":3,"params":[{"expr":"33.21 mm","model":false,"name":"hh","unit":"mm"},{"expr":"76.29 mm","model":false,"name":"lc","unit":"mm"},{"expr":"5 mm","model":false,"name":"th","unit":"mm"},{"expr":"0 mm","model":false,"name":"al","unit":"mm"},{"expr":"2.26","model":true,"name":"d1","unit":"mm"},{"expr":"lc","model":true,"name":"d2","unit":"mm"},{"expr":"hh","model":true,"name":"d3","unit":"mm"},{"expr":"al","model":true,"name":"d4","unit":"mm"}],"units":"mm"}"#;
+
+/// #40435: giving such an arc a normal length again was refused as "its constraints would
+/// conflict": the solver read the length's slope across the sweep's jump from nothing to a full
+/// turn. The arc now takes 3 mm, and the design rebuilds.
+#[test]
+fn an_arc_saved_with_a_length_of_nothing_takes_a_normal_length_again() {
+    for (case, saved) in [("on its own", SAVED_ARC_OF_NOTHING), ("rounding a corner", SAVED_FILLET_OF_NOTHING)] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(saved).unwrap());
+        let feature = s.doc.find_feature("S").map(|f| f.id).unwrap();
+        let before = evaluated_arc_length(&s, feature, "a1");
+        assert!(before < 1e-6, "{case}: the arc opens {before} long");
+        let r = s.execute("parameters.change", &json!({"name": "al", "expression": "3 mm"})).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(r["errors"].as_array().is_none_or(Vec::is_empty), "{case}: {r}");
+        let after = evaluated_arc_length(&s, feature, "a1");
+        assert!((after - 3.0).abs() < 1e-6, "{case}: {after} {r}");
+    }
+}
+
 /// A sketch as an edit can leave it: the vertical line `l2` is stored 30 mm long, but both its
 /// ends lie on the slanted fixed line `l1`, so it solves (and shows) with no length. `l3` and
 /// `l4` are free lines that nothing ties to it.
