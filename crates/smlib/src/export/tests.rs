@@ -226,6 +226,80 @@ mod native_tests {
         assert!((half.unwrap() + 0.5f64.det_atan()).abs() < 1e-12);
     }
 
+    /// The body made about +Z, its Z axis turned to the unit `axis` and its origin moved to
+    /// `along` mm out along it.
+    #[allow(clippy::unwrap_used)] // test fixture
+    fn turned(body: &Brep, axis: [f64; 3], along: f64) -> Brep {
+        let z = Vec3::from(axis);
+        let x = z.cross(Vec3::new(0.0, 0.0, 1.0));
+        let x = x * (1.0 / x.len());
+        let y = z.cross(x);
+        let [x, y, o] = [x, y, z * along].map(|v| [v.x, v.y, v.z]);
+        let column = |v: [f64; 3], w: f64| [v[0], v[1], v[2], w];
+        body.transformed(&[column(x, 0.0), column(y, 0.0), column(axis, 0.0), column(o, 1.0)]).unwrap()
+    }
+
+    /// Unit directions along no axis of the coordinates.
+    const LEANING: [[f64; 3]; 4] = [
+        [-0.7658445824936209, 0.04838791220892316, 0.6412025307320871],
+        [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0],
+        [-6.0 / 11.0, 2.0 / 11.0, 9.0 / 11.0],
+        [0.36, 0.48, 0.8],
+    ];
+
+    /// A straight edge's record keeps the edge's direction however long the edge and however far
+    /// from the origin it runs: the seam of a leaning cylinder lies on the cylinder at both its
+    /// ends, `radius` from the axis, on one of 50 mm and on one of 100 m. A second point 1 mm from
+    /// the first gave a direction off by the rounding of coordinates of 70 m, and a far end of the
+    /// seam between 1e-9 and 1e-6 mm off the cylinder. The small one keeps its point 1 mm on.
+    #[test]
+    fn a_long_far_line_keeps_its_direction_in_the_record() {
+        for axis in LEANING {
+            for (radius, height) in [(5.0, 50.0), (5000.0, 100_000.0)] {
+                let body = turned(&Brep::make_cylinder([0.0; 3], radius, height).unwrap(), axis, 4000.0 - height);
+                let record = body.to_native().unwrap();
+                let seam = record.edges.iter().find(|e| matches!(e.curve, b::Curve::Line { .. })).unwrap();
+                let b::Curve::Line { start, end } = seam.curve else { panic!("{:?}", seam.curve) };
+                let step = Vec3::from(end).dist(Vec3::from(start));
+                assert!(((seam.interval[1] - seam.interval[0]).abs() * step - height).abs() < 1e-9 * height, "{step} {:?}", seam.interval);
+                if height < 100.0 {
+                    assert!((step - 1.0).abs() < 1e-12, "{step}");
+                }
+                let line = solidcore_ops::eval_curve::ExactCurve::read(&seam.curve).unwrap();
+                let z = Vec3::from(axis);
+                for (t, v) in seam.interval.into_iter().zip(seam.vertices) {
+                    let p = line.point(t).unwrap();
+                    let off = (p - z * p.dot(z)).len() - radius;
+                    assert!(off.abs() < 3e-9, "{axis:?} {height}: {off:e}");
+                    assert!(p.dist(Vec3::from(record.vertices[v as usize].point)) < 3e-9);
+                }
+                // Read back and written again, the record is the same line.
+                let again = Brep::from_record(&record, true).unwrap().to_native().unwrap();
+                assert!(again.edges.iter().any(|e| e.curve == seam.curve && e.interval == seam.interval), "{axis:?} {height}");
+            }
+        }
+    }
+
+    /// A hole of radius 2.5 m down the middle of a leaning disc of radius 10 m and height 2 m, its
+    /// cutter running 50 m on past the disc as a through hole's does, both read from their records:
+    /// pi (R^2 - r^2) h is left. The cutter's seam left the disc a hair beside the wall's seam, and
+    /// the check refused the result.
+    #[test]
+    fn a_long_cutter_leaves_a_large_leaning_disc_its_volume() {
+        let (big, small, height) = (10_000.0, 2500.0, 2000.0);
+        let want = PI * (big * big - small * small) * height;
+        for axis in LEANING {
+            let read = |b: Brep| Brep::from_record(&b.to_native().unwrap(), true).unwrap();
+            let disc = read(turned(&Brep::make_cylinder([0.0; 3], big, height).unwrap(), axis, 0.0));
+            let tool = read(turned(&Brep::make_cylinder([0.0; 3], small, 50_000.0).unwrap(), axis, height + 1.0 - 50_000.0));
+            let cut = disc.boolean(&tool, crate::BooleanOp::Subtract).unwrap().unwrap();
+            let check = cut.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{axis:?}: {check}");
+            let got = cut.mass_properties(MEASURE_ACCURACY).unwrap().volume;
+            assert!((got - want).abs() < 1e-7 * want, "{axis:?}: {got} for {want}");
+        }
+    }
+
     /// A cone whose half angle is within rounding of zero (a52's thread bosses: 1e-13) is exported as
     /// a cylinder; as a cone the portable record's validation refuses it.
     #[test]
