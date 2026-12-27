@@ -1,0 +1,30 @@
+# Scratch workflow for the fork only: runs the tests of the packages a fix touches on a
+# GitHub-hosted runner instead of locally. Lives on ci-offload/* branches, never in a PR.
+name: Offload tests
+
+on:
+  push:
+    branches: ["ci-offload/**"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 \
+            libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev \
+            libgl1-mesa-dev libudev-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Test solidcraft-ui-kit
+        run: cargo nextest run -p solidcraft-ui-kit --no-fail-fast
