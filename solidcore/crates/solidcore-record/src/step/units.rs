@@ -109,11 +109,31 @@ fn measure_params<'a>(ex: &Exchange, m: &'a Entity) -> &'a [Param] {
         .map_or_else(|| m.params(), |r| &r.params[..])
 }
 
+/// Whether `e` is a unit written as a simple instance (`SI_UNIT(*,.CENTI.,.METRE.)`,
+/// `CONVERSION_BASED_UNIT(#dims,'INCH',#factor)`): it holds every attribute itself, the
+/// dimensions of its supertype `NAMED_UNIT` first, and says what it measures by its base alone.
+/// Never for a file read with [`Exchange::short_units_unread`].
+fn is_short(ex: &Exchange, e: &Entity) -> bool {
+    !ex.short_units_unread
+        && !e.is_complex()
+        && matches!(e.name(), "SI_UNIT" | "CONVERSION_BASED_UNIT")
+        && e.params().len() == 3
+}
+
+/// The own attributes of the unit record `name` of `e` (an `SI_UNIT`'s prefix and base, a
+/// `CONVERSION_BASED_UNIT`'s name and factor), without the dimensions a simple instance lists
+/// first.
+fn unit_params<'a>(ex: &Exchange, e: &'a Entity, name: &str) -> Option<&'a [Param]> {
+    e.record(name)
+        .map(|p| if is_short(ex, e) { &p[1..] } else { p })
+}
+
 fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     if depth > MAX_CONVERSION_DEPTH {
         return None;
     }
     let e = ex.get(id)?;
+    let short = is_short(ex, e);
     let kind = if e.has("LENGTH_UNIT") {
         UnitKind::Length
     } else if e.has("PLANE_ANGLE_UNIT") {
@@ -121,19 +141,21 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     } else {
         UnitKind::Other
     };
-    if let Some(si) = e.record("SI_UNIT") {
-        let base = match si.get(1).and_then(Param::as_enum) {
-            Some("METRE") => 1000.0,
-            Some("RADIAN") => 1.0,
+    if let Some(si) = unit_params(ex, e, "SI_UNIT") {
+        let (of, base) = match si.get(1).and_then(Param::as_enum) {
+            Some("METRE") => (UnitKind::Length, 1000.0),
+            Some("RADIAN") => (UnitKind::Angle, 1.0),
             _ => return Some((kind, 1.0)),
         };
+        let kind = if short { of } else { kind };
         return Some((kind, si_prefix(si.first()) * base));
     }
-    if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
+    if let Some(cb) = unit_params(ex, e, "CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
         let mp = measure_params(ex, m);
         let v = mp.first()?.as_f64()?;
-        let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+        let (of, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+        let kind = if short { of } else { kind };
         let x = v * f;
         return (x.is_finite() && x > 0.0).then_some((kind, x));
     }

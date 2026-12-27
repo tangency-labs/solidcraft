@@ -6815,6 +6815,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         sheet_walls,
         closed_surface_models,
         complex_unit_factors,
+        short_form_units,
         kind,
     } = a;
     let (
@@ -6859,6 +6860,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *complex_unit_factors == b.complex_unit_factors
+        && *short_form_units == b.short_form_units
         && file == file_b
         && components == components_b
         && skip == skip_b

@@ -1,0 +1,1 @@
+exchange: a STEP unit written as a simple instance (SI_UNIT(*,.CENTI.,.METRE.)), and an inch defined over one, reads at its size in a new import, not as 1 mm or 10 to 1000 times too small (#42451)

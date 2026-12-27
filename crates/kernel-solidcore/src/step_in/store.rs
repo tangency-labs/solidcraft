@@ -84,7 +84,8 @@ fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: 
         heal,
         rigor,
         mode.closed_surface_models,
-        mode.complex_unit_factors
+        mode.complex_unit_factors,
+        mode.short_form_units
     ]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }

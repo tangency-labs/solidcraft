@@ -587,6 +587,7 @@ fn trial(
         };
         f.closed_surface_models = records.is_none();
         f.complex_unit_factors = records.is_none();
+        f.short_form_units = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();

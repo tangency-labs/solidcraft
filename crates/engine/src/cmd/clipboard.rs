@@ -653,6 +653,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
             nf.complex_unit_factors = f.complex_unit_factors;
+            nf.short_form_units = f.short_form_units;
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;

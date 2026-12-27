@@ -322,6 +322,11 @@ pub struct Exchange {
     /// so then has no size and reads as 1 mm. For the parts of a design saved with that reading,
     /// which keep their size. [`parse`] leaves it off.
     pub first_record_factors: bool,
+    /// A unit written as a simple instance (`SI_UNIT(*,.CENTI.,.METRE.)`, the dimensions first) is
+    /// not sized, as before #42451: its first two attributes are taken as prefix and base, which
+    /// they are not, so it counts as 1 and is no length. For the parts of a design saved with that
+    /// reading, which keep their size. [`parse`] leaves it off.
+    pub short_units_unread: bool,
     /// Ids defined more than once (the first definition is kept).
     pub duplicates: Vec<u64>,
     /// Length of the text this exchange was parsed from, in bytes, counted before a leading

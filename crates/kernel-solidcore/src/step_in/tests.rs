@@ -4221,6 +4221,48 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// #42451: a cube of 1 file unit whose unit is written as a simple instance, the dimensions first,
+/// or is an inch over such a unit. It comes in at its real size without a warning: 25.4 mm on a
+/// side for an inch, 10 mm for a centimetre and 1000 mm for a metre. Read as before, for a part
+/// in a saved design, it keeps the size it came in with then.
+#[test]
+fn a_file_unit_written_as_a_simple_instance_reads_at_its_size() {
+    let inch = |base: &str, per_inch: &str| {
+        format!(
+            "(CONVERSION_BASED_UNIT('INCH',#30)LENGTH_UNIT()NAMED_UNIT(*));\n#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({per_inch}),#31);\n#31={base}"
+        )
+    };
+    let (mm, cm, m) = ("SI_UNIT(*,.MILLI.,.METRE.)", "SI_UNIT(*,.CENTI.,.METRE.)", "SI_UNIT(*,$,.METRE.)");
+    let short_inch = format!(
+        "CONVERSION_BASED_UNIT(#32,'INCH',#30);\n#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#31);\n#31={cm};\n#32=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)"
+    );
+    for (unit, now, before) in [
+        (inch(mm, "25.4"), 25.4, 25.4),
+        (inch(cm, "2.54"), 25.4, 2.54),
+        (inch(m, "0.0254"), 25.4, 0.0254),
+        (short_inch, 25.4, 1.0),
+        (mm.to_owned(), 1.0, 1.0),
+        (cm.to_owned(), 10.0, 1.0),
+        (m.to_owned(), 1000.0, 1.0),
+    ] {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(20, &unit);
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        // The old reading last, so that a read kept from the new one would show.
+        for (short_form_units, edge) in [(true, now), (false, before)] {
+            let imp = step_import_selection_shared_mode(&t, None, StepReadMode { short_form_units, ..Default::default() }).unwrap();
+            assert_eq!(imp.bodies.len(), 1, "{unit}");
+            assert_eq!(imp.warnings.is_empty(), short_form_units, "{unit}: {:?}", imp.warnings);
+            let max = measure(&imp.bodies[0].body).unwrap().bbox.max;
+            assert!(max.dist(Vec3::new(edge, edge, edge)) < 1e-9 * edge, "{unit}, {short_form_units}: {max:?}, not {edge}");
+        }
+    }
+}
+
 /// #33773: a cube of 1 file unit whose unit is the inch, its conversion factor written as a
 /// complex instance in the alphabetical record order ISO 10303-21 gives, an empty
 /// `LENGTH_MEASURE_WITH_UNIT()` before the `MEASURE_WITH_UNIT` that holds 25.4 mm. It comes in as

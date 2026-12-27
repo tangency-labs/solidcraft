@@ -391,6 +391,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.closed_surface_models = feature.closed_surface_models;
             // And its reading of units (#33773).
             added.complex_unit_factors = feature.complex_unit_factors;
+            added.short_form_units = feature.short_form_units;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {

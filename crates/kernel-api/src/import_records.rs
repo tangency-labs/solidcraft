@@ -37,11 +37,14 @@ pub struct StepReadMode {
     /// holds its value, rather than from its first record as before #33773, when an inch written so
     /// came in as 1 mm.
     pub complex_unit_factors: bool,
+    /// A unit written as a simple instance (`SI_UNIT(*,.CENTI.,.METRE.)`) has its size, rather than
+    /// counting as 1 as before #42451, when an inch over it came in 10 or 1000 times too small.
+    pub short_form_units: bool,
 }
 
 impl Default for StepReadMode {
     fn default() -> Self {
-        Self { closed_surface_models: true, complex_unit_factors: true }
+        Self { closed_surface_models: true, complex_unit_factors: true, short_form_units: true }
     }
 }
 

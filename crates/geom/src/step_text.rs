@@ -199,6 +199,41 @@ pub fn complex_measures(text: &str) -> bool {
     })
 }
 
+/// The attributes, as written, of each unit STEP text can hold as a simple instance
+/// (`#5=SI_UNIT(*,.CENTI.,.METRE.);`), and whether it is an `SI_UNIT` rather than a
+/// `CONVERSION_BASED_UNIT`. Never misses one; one inside a string can count too.
+fn short_units(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    ["SI_UNIT", "CONVERSION_BASED_UNIT"].into_iter().flat_map(move |name| {
+        text.match_indices(name).filter_map(move |(at, _)| {
+            // A record of a complex instance follows its opening bracket or another record.
+            let before = text.get(..at)?.trim_end();
+            (!before.ends_with(['(', ')'])).then(|| (name == "SI_UNIT", text[at + name.len()..].split(')').next().unwrap_or_default()))
+        })
+    })
+}
+
+/// Whether STEP text can hold a unit as a simple instance, which imports gave no size before
+/// #42451. Text without any reads the same either way.
+pub fn short_form_units(text: &str) -> bool {
+    short_units(text).next().is_some()
+}
+
+/// Whether a unit STEP text holds as a simple instance ([`short_form_units`]) can have another size
+/// than the 1 imports took it for before #42451: not a millimetre, a radian or a unit of neither
+/// length nor angle.
+pub fn short_form_sizes(text: &str) -> bool {
+    short_units(text).any(|(si, attributes)| {
+        let mut last = attributes.rsplit(',').map(str::trim);
+        let (base, prefix) = (last.next().unwrap_or_default(), last.next().unwrap_or_default());
+        let as_one = match base {
+            ".METRE." => prefix == ".MILLI.",
+            ".RADIAN." => prefix == "$",
+            _ => base.len() > 2 && base.starts_with('.') && base.ends_with('.'),
+        };
+        !(si && as_one)
+    })
+}
+
 /// The FILE_NAME `time_stamp` string of a STEP file, if it has one. Doubled quotes are
 /// unescaped. Reads only the header; anything it cannot parse answers `None`.
 ///
@@ -608,6 +643,24 @@ mod endsec_comment_tests {
             "#6=(A()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));",
         ] {
             assert!(complex_measures(complex), "{complex}");
+        }
+    }
+
+    #[test]
+    fn a_unit_written_as_a_simple_instance_is_found() {
+        for (text, held, sized) in [
+            ("", false, false),
+            ("#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));", false, false),
+            ("#5=(CONVERSION_BASED_UNIT('INCH',#6)LENGTH_UNIT()NAMED_UNIT(*));", false, false),
+            ("#5 = ( LENGTH_UNIT ( )\n SI_UNIT ( .CENTI., .METRE. ) );", false, false),
+            ("#5=SI_UNIT(*,.MILLI.,.METRE.);#6=SI_UNIT(*,$,.RADIAN.);#7=SI_UNIT(*, $, .STERADIAN.);", true, false),
+            ("#5=SI_UNIT(*,.CENTI.,.METRE.);", true, true),
+            ("#5 = /* cm */ SI_UNIT ( * ,\n .CENTI. , .METRE. ) ;", true, true),
+            ("#5=SI_UNIT(*,$,.METRE.);", true, true),
+            ("#5=SI_UNIT(*,.MILLI.,.RADIAN.);", true, true),
+            ("#5=CONVERSION_BASED_UNIT(#7,'INCH',#6);", true, true),
+        ] {
+            assert_eq!((short_form_units(text), short_form_sizes(text)), (held, sized), "{text}");
         }
     }
 }

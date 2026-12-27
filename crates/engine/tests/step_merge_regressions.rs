@@ -302,6 +302,88 @@ fn a_0_73_0_design_with_an_inch_part_scaled_by_hand_keeps_its_size() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #42451: `step-short-inch-scaled-0.75.0.sc`, saved by SolidCraft 0.75.0 (`file.insert_step`,
+/// linked, then `solid.scale` by 10), holds a 2 x 3 x 4 inch block whose file defines the inch over
+/// `SI_UNIT(*,.CENTI.,.METRE.)`. 0.75.0 read that inch as 2.54 mm, so the block came in as
+/// 24 x 2.54³ = 393.289536 mm³ and was scaled by hand to its real 393289.536 mm³. It opens,
+/// rebuilds and takes a changed file by itself at that size. Reading the file again on request
+/// gives the block's real size before the scale, so 10³ times more after it, and says so.
+#[test]
+fn a_0_75_0_design_with_an_inch_part_scaled_by_ten_keeps_its_size() {
+    let (real, twice) = (393289.536, 393289536.0);
+    // The volume of `Block` as it should be, and whether its import reads units as a new one does.
+    let check = |s: &mut Session, want: f64, anew: bool, when: &str| {
+        for r in &s.model.results {
+            assert!(r.error.is_none(), "{when}: feature {}: {:?}", r.id, r.error);
+        }
+        let m = s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+        let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-9 * want, "{when}: {volume}, not {want}");
+        let import = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("an Import");
+        assert_eq!(import.short_form_units, anew, "{when}");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (path, step_path) = (dir.path().join("scaled.sc"), dir.path().join("inch-block.step"));
+    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-short-inch-scaled-0.75.0.sc"), &path).unwrap();
+    let open = || {
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+
+    let mut s = open();
+    check(&mut s, real, false, "as opened");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "it opens unchanged: {said:?}");
+    s.execute("timeline.compute_all", &json!({})).unwrap();
+    check(&mut s, real, false, "rebuilt");
+    let text = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Import { step, .. } => Some(step.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(text.contains("=SI_UNIT(*,.CENTI.,.METRE.);"), "{text}");
+
+    // The file as it was: Update Links reads its units anew, one step to undo.
+    std::fs::write(&step_path, &text).unwrap();
+    let mut s = open();
+    let kept = s.execute("component.update_links", &json!({"keep_units": true})).unwrap();
+    assert_eq!(kept["updated"], json!([]), "{kept}");
+    check(&mut s, real, false, "units kept");
+    let updated = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert!(updated["warnings"].to_string().contains("take out a scale"), "{updated}");
+    check(&mut s, twice, true, "read again");
+    let again = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(again["updated"], json!([]), "{again}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&mut s, real, false, "undone");
+
+    // The file changed: the refresh nobody asked for takes it and keeps the size.
+    std::fs::write(&step_path, text.replacen("DATA;", "DATA;\n#9100=DIRECTION('',(1.,0.,0.));", 1)).unwrap();
+    let mut s = open();
+    let kept = s.execute("component.update_links", &json!({"keep_units": true})).unwrap();
+    assert_eq!(kept["updated"].as_array().map(Vec::len), Some(1), "{kept}");
+    check(&mut s, real, false, "changed file");
+
+    // Inserted anew, and saved and opened again, the part has its real size.
+    let mut fresh = crate::session();
+    fresh.execute("file.insert_step", &json!({"path": step_path})).unwrap();
+    check(&mut fresh, real, true, "inserted anew");
+    let saved = dir.path().join("fresh.sc");
+    fresh.execute("file.save", &json!({"path": saved})).unwrap();
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut fresh = crate::session();
+    fresh.execute("doc.open", &json!({"path": saved})).unwrap();
+    fresh.execute("timeline.compute_all", &json!({})).unwrap();
+    check(&mut fresh, real, true, "saved and opened again");
+}
+
 /// A flawed import reads the same whoever reads its file (#41932). The insert reads it outside any
 /// feature, and the timeline takes that read while it is among the few kept ones. Once it is not,
 /// as in the next session, the rebuild reads the file itself: that read left the check of the

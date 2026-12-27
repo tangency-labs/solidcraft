@@ -482,9 +482,10 @@ pub struct UpdateLinksKeys {
     /// Default `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_failing_features: Option<bool>,
-    /// A STEP part saved by a version that read an inch as 1 mm where the file writes it as a
-    /// complex instance (up to 0.73.0) keeps the size it was saved with, also where its file
-    /// changed. Default `false`: it gets its real size, with a warning.
+    /// A STEP part saved by a version that read its file's unit too small (an inch written as a
+    /// complex instance up to 0.73.0, a unit written as a simple one up to 0.75.0) keeps the size it
+    /// was saved with, also where its file changed. Default `false`: it gets its real size, with a
+    /// warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_units: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
