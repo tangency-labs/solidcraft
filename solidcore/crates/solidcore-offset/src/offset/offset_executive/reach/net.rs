@@ -68,8 +68,8 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
-    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
-    NEWTON_STEPS,
+    inverse_of_columns, inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk,
+    newton, Linearised, NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -142,9 +142,9 @@ pub(super) fn length_bound(a: I3) -> f64 {
 }
 
 /// A net followed along a straight path of its parameters over a piece of an edge
-/// ([`section_nets_touch`]): its foot's root, its point at the piece's middle, its jets over the
-/// piece ([`Net::jets_as_built`]), and its point's rate along the path over the piece.
-type Followed = ([f64; 3], I3, Vec<Jet>, I3);
+/// ([`section_nets_touch`]): its foot's root, its point at the piece's middle, its normals over
+/// the piece ([`Net::normals_over`]), and its point's rate along the path over the piece.
+type Followed = ([f64; 3], I3, Vec<I3>, I3);
 
 /// Where a net's normal line runs through a point ([`Net::normal_foot`]).
 #[derive(Debug, Clone, Copy)]
@@ -785,6 +785,38 @@ impl Net {
         self.jet_as(u, v, Form::Either, self.centred(near))
     }
 
+    /// [`Net::jet_near`], the sides of every knot inside the box enclosed together or apart.
+    /// Apart, it is the hull of what each side's partials are. Together, the second partials an
+    /// offset's partials hold are first boxed over both sides, component by component, and where
+    /// they jump the box is several times as wide as the jump of the partials themselves.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn jet_by(&self, u: Ivl, v: Ivl, near: Vec3, knots: Knots) -> Result<Option<Jet>> {
+        if matches!(knots, Knots::Together) {
+            return self.jet_near(u, v, near);
+        }
+        let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
+            return Ok(None);
+        };
+        let about = self.centred(near);
+        let (us, vs) = (
+            Self::cut_at_knots(&self.cn.u, us),
+            Self::cut_at_knots(&self.cn.v, vs),
+        );
+        let mut out: Option<Jet> = None;
+        for &pu in &us {
+            for &pv in &vs {
+                let Some(jet) = self.part_jet(pu, pv, Form::Either, about)? else {
+                    return Ok(None);
+                };
+                out = Some(out.map_or(jet, |h| h.hull(jet)));
+            }
+        }
+        Ok(out)
+    }
+
     /// The point a revolution's partials are enclosed about ([`Net::jet_near`]): `near`
     /// for a net that continues round an axis ([`Net::continues`]), whose rows' weights vary
     /// round it and whose points lie far from the origin along it, where the quotient's
@@ -1090,6 +1122,34 @@ impl Net {
             &Self::cut_at_knots(&self.cn.v, vs),
             about,
         )
+    }
+
+    /// The net's normals `G_u × G_v` over a box, piece by piece as [`Net::jets_as_built`] cuts it.
+    /// An offset has the tangent planes of the net it is an offset of, so they are the net's own,
+    /// whatever its offset: enclosed from the offset's partials, which hold the net's second ones,
+    /// they are the wider the farther it moved.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn normals_over(&self, u: Ivl, v: Ivl, about: Option<Vec3>) -> Result<Option<Vec<I3>>> {
+        let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
+            return Ok(None);
+        };
+        let (us, vs) = (
+            Self::cut_at_knots(&self.cn.u, us),
+            Self::cut_at_knots(&self.cn.v, vs),
+        );
+        let mut out = Vec::new();
+        for &pu in &us {
+            for &pv in &vs {
+                let Some(jet) = self.part_jet_of(pu, pv, Form::Either, about, None)? else {
+                    return Ok(None);
+                };
+                out.push(cross(jet.su, jet.sv));
+            }
+        }
+        Ok(Some(out))
     }
 
     /// The parts `parts` of a direction of knots `knots`, those on the knots ([`Part::On`]) cut
@@ -1535,6 +1595,44 @@ impl Net {
         Ok(self
             .jet_as(Ivl::from(u), Ivl::from(v), Form::Lines, None)?
             .map(|j| (middle(j.p), middle(j.su), middle(j.sv))))
+    }
+
+    /// [`Net::at`] of the offset by `offset` of the net's base, whatever its own offset.
+    fn at_offset(&self, u: f64, v: f64, offset: f64) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+        let (Some(us), Some(vs)) = (self.parts(0, u, u), self.parts(1, v, v)) else {
+            return Ok(None);
+        };
+        let (Some(&pu), Some(&pv)) = (us.first(), vs.first()) else {
+            return Ok(None);
+        };
+        Ok(self
+            .part_jet_of(pu, pv, Form::Lines, None, Some(offset))?
+            .map(|j| (middle(j.p), middle(j.su), middle(j.sv))))
+    }
+
+    /// The net's point and partials at `(u, v)`, there or on the way ([`Way`]).
+    fn on_the_way(&self, u: f64, v: f64, way: Way) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+        match (way, self.offset) {
+            (Way::Part(from, s), Some(to)) => self.at_offset(u, v, from + (to - from) * s),
+            _ => self.at(u, v),
+        }
+    }
+
+    /// The parameters at which the net stood at `x` before it moved, and its offset then
+    /// ([`Net::normal_foot`]); for a net that is no offset, its foot.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn stood_at(&self, x: Vec3) -> Result<Option<([f64; 2], f64)>> {
+        if self.offset.is_none() {
+            return Ok(self.foot(x, None)?.map(|uv| (uv, 0.0)));
+        }
+        let foot = self.normal_foot(x, Vec3::ZERO, None, self.tolerance)?;
+        Ok(foot.map(|foot| {
+            let [_, _, from] = foot.root;
+            (foot.uv, from)
+        }))
     }
 
     /// The parameters on a grid over the knots whose point is nearest `x` (Newton's first
@@ -2610,27 +2708,26 @@ fn solve_line_root(
             root = newton(g, &at, &inverse_of_columns3)?;
         }
     }
-    // On a closed net (e.g. a periodic spline extrusion), jumping between distant pieces
-    // in `interval_maximum`'s heap can carry a warm start from the opposite side of the
-    // loop and converge to a far crossing. When `|tau|` jumps far past the carried root's,
-    // also try Newton from the nearest point on the net and keep the nearer crossing.
-    if net.is_closed() {
-        if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
-            if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
-                let near_uv = if net.offset.is_some() {
-                    net.foot(mx0, None)?.map(|[a, b]| (a, b))
-                } else {
-                    net.nearest_on_grid(mx0)?
-                };
-                if let Some((a, b)) = near_uv {
-                    if let Some((p, _, _)) = net.at(a, b)? {
-                        if let Some(near) =
-                            newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
-                        {
-                            let [_, _, tau_n] = near;
-                            if tau_n.abs() < tau_r.abs() {
-                                root = Some(near);
-                            }
+    // Jumping between distant pieces in `interval_maximum`'s heap can carry a warm start from
+    // elsewhere along the edge and converge to a far crossing: the opposite side of a closed net
+    // (e.g. a periodic spline extrusion), or, on an open one that turns round (half the wall of a
+    // cup), its other end. When `|tau|` jumps far past the carried root's, also try Newton from
+    // the nearest point on the net and keep the nearer crossing.
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
+        if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
+            let near_uv = if net.offset.is_some() {
+                net.foot(mx0, None)?.map(|[a, b]| (a, b))
+            } else {
+                net.nearest_on_grid(mx0)?
+            };
+            if let Some((a, b)) = near_uv {
+                if let Some((p, _, _)) = net.at(a, b)? {
+                    if let Some(near) =
+                        newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
+                    {
+                        let [_, _, tau_n] = near;
+                        if tau_n.abs() < tau_r.abs() {
+                            root = Some(near);
                         }
                     }
                 }
@@ -2668,6 +2765,119 @@ pub(super) fn line_meets(
     mid: (Vec3, Vec3),
     guess: &Cell<Option<[f64; 3]>>,
 ) -> Result<Option<Ivl>> {
+    if let Some(found) = line_meets_near(net, line, mid, guess)? {
+        return Ok(Some(found));
+    }
+    let Some(start) = line_meeting_followed(net, mid)? else {
+        return Ok(None);
+    };
+    guess.set(Some(start));
+    line_meets_near(net, line, mid, guess)
+}
+
+/// Where the line `x0 + τ u` meets `net`, followed there from the net's own point `x0` as the net
+/// moved ([`crossing_followed`], for a plane's trace): `(u, v, τ)`. A choice of start only. `None`
+/// for a net that is no offset, and where `x0` was not on it before it moved.
+///
+/// # Errors
+///
+/// A cancel.
+fn line_meeting_followed(net: &Net, (x0, along): (Vec3, Vec3)) -> Result<Option<[f64; 3]>> {
+    let Some(to) = net.offset else {
+        return Ok(None);
+    };
+    let Some(foot) = net.normal_foot(x0, Vec3::ZERO, None, net.tolerance)? else {
+        return Ok(None);
+    };
+    let [u, v, from] = foot.root;
+    let moving = |[u, v, tau]: [f64; 3], s: f64| -> Result<Linearised<3>> {
+        Ok(net
+            .at_offset(u, v, from + (to - from) * s)?
+            .map(|(p, su, sv)| {
+                let d = p - x0 - along * tau;
+                (
+                    [d.x, d.y, d.z],
+                    [
+                        [su.x, su.y, su.z],
+                        [sv.x, sv.y, sv.z],
+                        [-along.x, -along.y, -along.z],
+                    ],
+                )
+            }))
+    };
+    followed([u, v, 0.0], &moving, &inverse_of_columns3)
+}
+
+/// Where the point the net carried at `x` before it moved meets the plane through `o` across
+/// `normal` after: `(u, v)` and the point. The net's own point under `x` ([`Net::normal_foot`])
+/// is followed as the net moves, sliding along one of its two parameter lines, the one that
+/// climbs from the plane the more steeply, to stay on the plane. Where a wall leans and is short
+/// or tightly bent, its new edge draws in from the ends of the old one, and the normal sections
+/// there pass it by; the point the wall carried is on it. A choice of direction only. `None` for
+/// a net that is no offset, and where the point does not stay on the plane.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn carried_to_plane(
+    net: &Net,
+    x: Vec3,
+    (o, normal): (Vec3, Vec3),
+) -> Result<Option<([f64; 2], Vec3)>> {
+    let Some(to) = net.offset else {
+        return Ok(None);
+    };
+    let Some(foot) = net.normal_foot(x, Vec3::ZERO, None, net.tolerance)? else {
+        return Ok(None);
+    };
+    let [mut u, mut v, from] = foot.root;
+    let mut along_u = None;
+    let mut met = x;
+    for step in 1..=CROSSING_STEPS {
+        let offset = from + (to - from) * (f64::from(step) / f64::from(CROSSING_STEPS));
+        let mut settled = false;
+        for _ in 0..NEWTON_STEPS {
+            let Some((p, su, sv)) = net.at_offset(u, v, offset)? else {
+                return Ok(None);
+            };
+            let height = normal.dot(p - o);
+            let (climb_u, climb_v) = (normal.dot(su), normal.dot(sv));
+            let by_u = *along_u
+                .get_or_insert_with(|| climb_u.abs() * sv.length() >= climb_v.abs() * su.length());
+            met = p;
+            let (at, climb) = if by_u {
+                (&mut u, climb_u)
+            } else {
+                (&mut v, climb_v)
+            };
+            let moved = -height / climb;
+            if !moved.is_finite() {
+                return Ok(None);
+            }
+            *at += moved;
+            if moved.abs() <= 1e-12 * (1.0 + at.abs()) {
+                settled = true;
+                break;
+            }
+        }
+        if !settled {
+            return Ok(None);
+        }
+    }
+    Ok(Some(([u, v], met)))
+}
+
+/// [`line_meets`] from the start `guess` or the grid gives.
+///
+/// # Errors
+///
+/// A cancel.
+fn line_meets_near(
+    net: &Net,
+    line: (I3, I3),
+    mid: (Vec3, Vec3),
+    guess: &Cell<Option<[f64; 3]>>,
+) -> Result<Option<Ivl>> {
     let (x0, u) = line;
     let (mx0, mu) = mid;
     let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
@@ -2680,13 +2890,13 @@ pub(super) fn line_meets(
             .map(|jet| sub(sub(jet.p, x0), scale(u, tau))))
     };
     let minus_u = scale(u, Ivl::from(-1.0));
-    let jacobian = |y: [Ivl; 3]| -> Result<Option<[[Ivl; 3]; 3]>> {
+    let jacobian = |y: [Ivl; 3], knots: Knots| -> Result<Option<[[Ivl; 3]; 3]>> {
         let [a, b, _] = y;
         Ok(net
-            .jet_near(a, b, mx0)?
+            .jet_by(a, b, mx0, knots)?
             .map(|jet| [jet.su, jet.sv, minus_u]))
     };
-    let Some([a, b, tau]) = krawczyk(root, c, &value, &jacobian)? else {
+    let Some([a, b, tau]) = krawczyk_across(root, c, &value, &jacobian)? else {
         return Ok(None);
     };
     Ok(net.jet_as_built(a, b, mx0)?.map(|_| tau))
@@ -2766,13 +2976,13 @@ pub(super) fn line_meets_piece(
     };
     let minus_u = scale(piece.u_over, Ivl::from(-1.0));
     let value = |_: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> { Ok(Some(f0)) };
-    let jacobian = |z: [Ivl; 3]| -> Result<Option<[[Ivl; 3]; 3]>> {
+    let jacobian = |z: [Ivl; 3], knots: Knots| -> Result<Option<[[Ivl; 3]; 3]>> {
         let [za, zb, _] = z;
         Ok(net
-            .jet_near(a_lin + za, b_lin + zb, mx0)?
+            .jet_by(a_lin + za, b_lin + zb, mx0, knots)?
             .map(|jet| [jet.su, jet.sv, minus_u]))
     };
-    let Some([za, zb, ztau]) = krawczyk([0.0; 3], c, &value, &jacobian)? else {
+    let Some([za, zb, ztau]) = krawczyk_across([0.0; 3], c, &value, &jacobian)? else {
         return Ok(None);
     };
     if has_continued && net.jet_as_built(a_lin + za, b_lin + zb, mx0)?.is_none() {
@@ -2799,6 +3009,18 @@ pub(super) fn line_meets_piece(
     Ok(Some((tau_piece, tau_mid)))
 }
 
+/// Where a corner's search for the point three moved surfaces share starts ([`plane_and_nets_meet`],
+/// [`three_nets_meet`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CornerStart {
+    /// From the vertex's own parameters on each net.
+    Vertex,
+    /// From the point the move carried there, followed from the corner as it stood
+    /// ([`followed`]). Of two walls that touch along their edge it finds a crossing elsewhere, as
+    /// far off as it may be, so it is for a corner that nothing else bounds.
+    Carried,
+}
+
 /// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`:
 /// an upper bound on the distance from `p` of a meeting proved by Krawczyk's test on
 /// `A(ua, va) − B(ub, vb) = 0`, `normal · (A − origin) = 0` (module docs), or `None`.
@@ -2812,10 +3034,13 @@ pub(super) fn plane_and_nets_meet(
     origin: Vec3,
     normal: Vec3,
     p: Vec3,
+    start: CornerStart,
 ) -> Result<Option<f64>> {
-    let at = |y: [f64; 4]| -> Result<Linearised<4>> {
-        let [ua, va, ub, vb] = y;
-        let (Some((pa, au, av)), Some((pb, bu, bv))) = (a.at(ua, va)?, b.at(ub, vb)?) else {
+    let system = |y: [f64; 4], way: [Way; 2]| -> Result<Linearised<4>> {
+        let ([ua, va, ub, vb], [wa, wb]) = (y, way);
+        let (Some((pa, au, av)), Some((pb, bu, bv))) =
+            (a.on_the_way(ua, va, wa)?, b.on_the_way(ub, vb, wb)?)
+        else {
             return Ok(None);
         };
         let d = pa - pb;
@@ -2831,18 +3056,7 @@ pub(super) fn plane_and_nets_meet(
             ],
         )))
     };
-    let (Some(ga), Some(gb)) = (a.nearest_on_grid(p)?, b.nearest_on_grid(p)?) else {
-        return Ok(None);
-    };
-    let Some(root) = newton([ga.0, ga.1, gb.0, gb.1], &at, &inverse_of_columns4)? else {
-        return Ok(None);
-    };
-    let Some((_, j)) = at(root)? else {
-        return Ok(None);
-    };
-    let Some(c) = inverse_of_columns4(&j) else {
-        return Ok(None);
-    };
+    let at = |y: [f64; 4]| system(y, [Way::There; 2]);
     let n = point(normal);
     let o = point(origin);
     let value = |y: [Ivl; 4]| -> Result<Option<[Ivl; 4]>> {
@@ -2853,9 +3067,10 @@ pub(super) fn plane_and_nets_meet(
         let [dx, dy, dz] = sub(ja.p, jb.p);
         Ok(Some([dx, dy, dz, dot(n, sub(ja.p, o))]))
     };
-    let jacobian = |y: [Ivl; 4]| -> Result<Option<[[Ivl; 4]; 4]>> {
+    let jacobian = |y: [Ivl; 4], knots: Knots| -> Result<Option<[[Ivl; 4]; 4]>> {
         let [ua, va, ub, vb] = y;
-        let (Some(ja), Some(jb)) = (a.jet_near(ua, va, p)?, b.jet_near(ub, vb, p)?) else {
+        let (Some(ja), Some(jb)) = (a.jet_by(ua, va, p, knots)?, b.jet_by(ub, vb, p, knots)?)
+        else {
             return Ok(None);
         };
         let zero = Ivl::from(0.0);
@@ -2871,14 +3086,147 @@ pub(super) fn plane_and_nets_meet(
             col(scale(jb.sv, minus), zero),
         ]))
     };
-    let Some([ua, va, ub, vb]) = krawczyk(root, c, &value, &jacobian)? else {
+    // the meeting proved about `root`, and its distance
+    let about = |root: [f64; 4]| -> Result<Option<f64>> {
+        let Some(c) = at(root)?.and_then(|(_, j)| inverse_of_columns4(&j)) else {
+            return Ok(None);
+        };
+        let Some([ua, va, ub, vb]) = krawczyk_across(root, c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        if b.jet_as_built(ub, vb, p)?.is_none() {
+            return Ok(None);
+        }
+        Ok(a.jet_as_built(ua, va, p)?
+            .map(|jet| length_bound(sub(jet.p, point(p)))))
+    };
+    if start == CornerStart::Vertex {
+        let (Some(ga), Some(gb)) = (a.nearest_on_grid(p)?, b.nearest_on_grid(p)?) else {
+            return Ok(None);
+        };
+        return match newton([ga.0, ga.1, gb.0, gb.1], &at, &inverse_of_columns4)? {
+            Some(root) => about(root),
+            None => Ok(None),
+        };
+    }
+    let (Some(([ua, va], from_a)), Some(([ub, vb], from_b))) = (a.stood_at(p)?, b.stood_at(p)?)
+    else {
         return Ok(None);
     };
-    if b.jet_as_built(ub, vb, p)?.is_none() {
-        return Ok(None);
+    let moving = |y: [f64; 4], s: f64| system(y, [Way::Part(from_a, s), Way::Part(from_b, s)]);
+    match followed([ua, va, ub, vb], &moving, &inverse_of_columns4)? {
+        Some(root) => about(root),
+        None => Ok(None),
     }
-    Ok(a.jet_as_built(ua, va, p)?
-        .map(|jet| length_bound(sub(jet.p, point(p)))))
+}
+
+/// Where the nets `a`, `b` and `c` cross at one point, near the vertex `p` (two walls and the
+/// wall above them, a lip's): an upper bound on the distance from `p` of a meeting proved by
+/// Krawczyk's test on `A(ua, va) − B(ub, vb) = 0`, `A(ua, va) − C(uc, vc) = 0` (module docs),
+/// or `None`. Newton starts from the vertex's parameters on each net ([`Net::foot`]), or as
+/// `start` says.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn three_nets_meet(
+    a: &Net,
+    b: &Net,
+    c: &Net,
+    p: Vec3,
+    start: CornerStart,
+) -> Result<Option<f64>> {
+    let system = |y: [f64; 6], way: [Way; 3]| -> Result<Linearised<6>> {
+        let ([ua, va, ub, vb, uc, vc], [wa, wb, wc]) = (y, way);
+        let (Some((pa, au, av)), Some((pb, bu, bv)), Some((pc, cu, cv))) = (
+            a.on_the_way(ua, va, wa)?,
+            b.on_the_way(ub, vb, wb)?,
+            c.on_the_way(uc, vc, wc)?,
+        ) else {
+            return Ok(None);
+        };
+        let (d, e) = (pa - pb, pa - pc);
+        let col = |s: Vec3, t: Vec3| [s.x, s.y, s.z, t.x, t.y, t.z];
+        let minus = |s: Vec3| Vec3::ZERO - s;
+        Ok(Some((
+            col(d, e),
+            [
+                col(au, au),
+                col(av, av),
+                col(minus(bu), Vec3::ZERO),
+                col(minus(bv), Vec3::ZERO),
+                col(Vec3::ZERO, minus(cu)),
+                col(Vec3::ZERO, minus(cv)),
+            ],
+        )))
+    };
+    let at = |y: [f64; 6]| system(y, [Way::There; 3]);
+    let jets = |[ua, va, ub, vb, uc, vc]: [Ivl; 6], knots: Knots| -> Result<Option<[Jet; 3]>> {
+        let (Some(ja), Some(jb), Some(jc)) = (
+            a.jet_by(ua, va, p, knots)?,
+            b.jet_by(ub, vb, p, knots)?,
+            c.jet_by(uc, vc, p, knots)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some([ja, jb, jc]))
+    };
+    let col = |[x, y, z]: I3, [l, m, n]: I3| [x, y, z, l, m, n];
+    let value = |y: [Ivl; 6]| -> Result<Option<[Ivl; 6]>> {
+        Ok(jets(y, Knots::Together)?.map(|[ja, jb, jc]| col(sub(ja.p, jb.p), sub(ja.p, jc.p))))
+    };
+    let jacobian = |y: [Ivl; 6], knots: Knots| -> Result<Option<[[Ivl; 6]; 6]>> {
+        let (zero, minus) = ([Ivl::from(0.0); 3], Ivl::from(-1.0));
+        Ok(jets(y, knots)?.map(|[ja, jb, jc]| {
+            [
+                col(ja.su, ja.su),
+                col(ja.sv, ja.sv),
+                col(scale(jb.su, minus), zero),
+                col(scale(jb.sv, minus), zero),
+                col(zero, scale(jc.su, minus)),
+                col(zero, scale(jc.sv, minus)),
+            ]
+        }))
+    };
+    // the meeting proved about `root`, and its distance
+    let about = |root: [f64; 6]| -> Result<Option<f64>> {
+        let Some(inverse) = at(root)?.and_then(|(_, j)| inverse_of_columns(&j)) else {
+            return Ok(None);
+        };
+        let Some([ua, va, ub, vb, uc, vc]) = krawczyk_across(root, inverse, &value, &jacobian)?
+        else {
+            return Ok(None);
+        };
+        if b.jet_as_built(ub, vb, p)?.is_none() || c.jet_as_built(uc, vc, p)?.is_none() {
+            return Ok(None);
+        }
+        Ok(a.jet_as_built(ua, va, p)?
+            .map(|jet| length_bound(sub(jet.p, point(p)))))
+    };
+    if start == CornerStart::Vertex {
+        let (Some([ua, va]), Some([ub, vb]), Some([uc, vc])) =
+            (a.foot(p, None)?, b.foot(p, None)?, c.foot(p, None)?)
+        else {
+            return Ok(None);
+        };
+        return match newton([ua, va, ub, vb, uc, vc], &at, &inverse_of_columns)? {
+            Some(root) => about(root),
+            None => Ok(None),
+        };
+    }
+    let (Some(([ua, va], from_a)), Some(([ub, vb], from_b)), Some(([uc, vc], from_c))) =
+        (a.stood_at(p)?, b.stood_at(p)?, c.stood_at(p)?)
+    else {
+        return Ok(None);
+    };
+    let moving = |y: [f64; 6], s: f64| {
+        let way = [from_a, from_b, from_c].map(|from| Way::Part(from, s));
+        system(y, way)
+    };
+    match followed([ua, va, ub, vb, uc, vc], &moving, &inverse_of_columns)? {
+        Some(root) => about(root),
+        None => Ok(None),
+    }
 }
 
 /// Where the plane `(origin, normal)`, the quadric `q` and the net meet, near the vertex
@@ -3694,17 +4042,15 @@ pub(super) fn section_nets_meet(
     Ok(best)
 }
 
-/// Whether the tangent planes of two nets, `a` and `b` their jets over the pieces of a box each
-/// ([`Net::jets_as_built`]), are proved within the angle of sine `tangent_sine` of each other at
-/// every two points of the boxes: `|N_a × N_b| <= tangent_sine |N_a| |N_b|` for the normals
-/// `N = S_u × S_v`, enclosed, for every piece of the one with every piece of the other.
-fn tangent_within(a: &[Jet], b: &[Jet], tangent_sine: f64) -> bool {
-    let normals = |jets: &[Jet]| -> Vec<I3> { jets.iter().map(|j| cross(j.su, j.sv)).collect() };
-    let (of_a, of_b) = (normals(a), normals(b));
-    !of_a.is_empty()
-        && !of_b.is_empty()
-        && of_a.iter().all(|&na| {
-            of_b.iter().all(|&nb| {
+/// Whether the tangent planes of two nets, `a` and `b` their normals over the pieces of a box each
+/// ([`Net::normals_over`]), are proved within the angle of sine `tangent_sine` of each other at
+/// every two points of the boxes: `|N_a × N_b| <= tangent_sine |N_a| |N_b|`, enclosed, for every
+/// piece of the one with every piece of the other.
+fn tangent_within(a: &[I3], b: &[I3], tangent_sine: f64) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.iter().all(|&na| {
+            b.iter().all(|&nb| {
                 let across = cross(na, nb);
                 let least = dot(na, na).sqrt() * dot(nb, nb).sqrt();
                 // (a NaN fails)
@@ -3762,8 +4108,11 @@ pub(super) fn section_nets_touch(
         let Some(over) = on.iter().copied().reduce(Jet::hull) else {
             return Ok(None);
         };
+        let Some(normals) = n.normals_over(u + ru * h, v + rv * h, n.centred(x))? else {
+            return Ok(None);
+        };
         let along = add(scale(over.su, ru), scale(over.sv, rv));
-        Ok(Some((foot.root, at.p, on, along)))
+        Ok(Some((foot.root, at.p, normals, along)))
     };
     let [start_a, start_b] = guess.get();
     let Some((root_a, at_a, on_a, along_a)) = followed(a, start_a)? else {
@@ -3790,15 +4139,276 @@ pub(super) fn section_nets_touch(
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
+/// The third surface at a corner where two nets touch ([`touching_nets_meet`]).
+#[derive(Clone, Copy)]
+pub(super) enum Third<'a> {
+    /// A plane or a quadric, by its equation.
+    Implicit(&'a Implicit),
+    /// Another net (a lip's wall above the two).
+    Net(&'a Net),
+}
+
+/// Where an offset net is taken: where it went, or a part of the way there from an earlier
+/// offset ([`Net::on_the_way`]).
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    There,
+    Part(f64, f64),
+}
+
+/// The root of `system` at 1 followed from `root`, one near its root at 0, in steps: a meeting
+/// of nets followed as they move. A choice of start only. `None` where a step finds no root.
+///
+/// # Errors
+///
+/// Those of `system`.
+fn followed<const N: usize>(
+    mut root: [f64; N],
+    system: &dyn Fn([f64; N], f64) -> Result<Linearised<N>>,
+    inverse: &(dyn Fn(&[[f64; N]; N]) -> Option<[[f64; N]; N]> + 'static),
+) -> Result<Option<[f64; N]>> {
+    for step in 1..=CROSSING_STEPS {
+        let s = f64::from(step) / f64::from(CROSSING_STEPS);
+        let Some(next) = newton(root, &|y| system(y, s), inverse)? else {
+            return Ok(None);
+        };
+        root = next;
+    }
+    Ok(Some(root))
+}
+
+/// How a box's partials are enclosed across the knots inside it ([`Net::jet_by`]).
+#[derive(Debug, Clone, Copy)]
+enum Knots {
+    Together,
+    Apart,
+}
+
+/// [`krawczyk`] about `mid`, and where `c`, the inverse of `F′` at that point, proves nothing,
+/// again with the inverse of the middle of `F′` over a small box about it, in unknowns scaled to
+/// how `F′` spreads there. On a knot where a net's curvature jumps, the partials of its offset
+/// jump too, the more the farther it moved, and `F′` at the point is one side's: with it,
+/// `M = I − C F′` does not contract once the sides differ enough, where with the middle of the
+/// two it still does, the sides enclosed each by itself ([`Knots::Apart`]). And the unknowns
+/// differ in how far the jump throws them: a box as wide in each contracts only where every row
+/// of `|M|` sums below 1, one in the proportions `|M|` itself settles to (its Perron vector)
+/// wherever its spectral radius is. Both are choices of centre and shape only: the test is
+/// [`krawczyk`]'s, whatever they are.
+///
+/// # Errors
+///
+/// Those of [`krawczyk`].
+fn krawczyk_across<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N], Knots) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<[Ivl; N]>> {
+    if let Some(found) = krawczyk(mid, c, value, &|y| jacobian(y, Knots::Together))? {
+        return Ok(Some(found));
+    }
+    let beside = mid.map(|m| {
+        let r = KNOT_BOX * (1.0 + m.abs());
+        Ivl::new(m - r, m + r)
+    });
+    let Some(over) = jacobian(beside, Knots::Apart)? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse_of_columns(&over.map(|column| column.map(Ivl::mid))) else {
+        return Ok(None);
+    };
+    // |C| times the half widths of `F′`, by rows: how far each unknown is thrown by each
+    let spread: [[f64; N]; N] = c.map(|row| {
+        over.map(|column| {
+            row.iter()
+                .zip(&column)
+                .map(|(r, x)| r.abs() * 0.5 * (x.hi - x.lo))
+                .sum()
+        })
+    });
+    let mut scale = [1.0_f64; N];
+    for _ in 0..SCALE_STEPS {
+        let thrown = spread.map(|row| row.iter().zip(&scale).map(|(m, s)| m * s).sum::<f64>());
+        let most = thrown.iter().copied().fold(0.0, f64::max);
+        if !(most.is_finite() && most > 0.0) {
+            return Ok(None);
+        }
+        scale = thrown.map(|t| (t / most).max(LEAST_SCALE));
+    }
+    let unscaled = |z: [Ivl; N]| -> [Ivl; N] {
+        core::array::from_fn(|i| {
+            let (m, s) = (
+                mid.get(i).copied().unwrap_or(0.0),
+                scale.get(i).copied().unwrap_or(1.0),
+            );
+            z.get(i)
+                .map_or(Ivl::from(m), |&z| Ivl::from(m) + Ivl::from(s) * z)
+        })
+    };
+    let mut scaled = c;
+    for (row, s) in scaled.iter_mut().zip(&scale) {
+        for x in row.iter_mut() {
+            *x /= s;
+        }
+    }
+    let value = |z: [Ivl; N]| value(unscaled(z));
+    let jacobian = |z: [Ivl; N]| -> Result<Option<[[Ivl; N]; N]>> {
+        Ok(jacobian(unscaled(z), Knots::Apart)?.map(|mut columns| {
+            for (column, &s) in columns.iter_mut().zip(&scale) {
+                *column = column.map(|x| x * Ivl::from(s));
+            }
+            columns
+        }))
+    };
+    Ok(krawczyk([0.0; N], scaled, &value, &jacobian)?.map(unscaled))
+}
+
+/// The half width, against the parameter's size, of the box in which [`krawczyk_across`] takes in
+/// both sides of a knot.
+const KNOT_BOX: f64 = 1e-9;
+
+/// The steps [`krawczyk_across`] settles the proportions of its box in, and the least of them
+/// against the greatest.
+const SCALE_STEPS: u32 = 32;
+const LEAST_SCALE: f64 = 1e-3;
+
+/// The steps [`followed`] and [`carried_to_plane`] move nets in.
+const CROSSING_STEPS: u32 = 16;
+
+/// A straight path of a net's parameters, `w(s) = w_0 + ẇ s` ([`touching_nets_meet`]).
+#[derive(Clone, Copy)]
+struct Path<'a> {
+    net: &'a Net,
+    from: [f64; 2],
+    rate: [f64; 2],
+}
+
+impl Path<'_> {
+    /// The parameters over `s`.
+    fn over(&self, s: Ivl) -> (Ivl, Ivl) {
+        let ([u0, v0], [ru, rv]) = (self.from.map(Ivl::from), self.rate.map(Ivl::from));
+        (u0 + ru * s, v0 + rv * s)
+    }
+
+    /// The point at `s` and its rate, as numbers.
+    fn at(&self, s: f64) -> Result<Option<(Vec3, Vec3)>> {
+        let ([u0, v0], [ru, rv]) = (self.from, self.rate);
+        Ok(self
+            .net
+            .at(u0 + ru * s, v0 + rv * s)?
+            .map(|(x, su, sv)| (x, su * ru + sv * rv)))
+    }
+
+    /// The point over `s` and its rate, enclosed about `p`.
+    fn jet(&self, s: Ivl, p: Vec3) -> Result<Option<(I3, I3)>> {
+        let ((u, v), [ru, rv]) = (self.over(s), self.rate.map(Ivl::from));
+        Ok(self
+            .net
+            .jet_near(u, v, p)?
+            .map(|g| (g.p, add(scale(g.su, ru), scale(g.sv, rv)))))
+    }
+
+    /// Where the path crosses the plane or quadric `q`: a root in `s` alone, proved by
+    /// Krawczyk's test.
+    fn meets_implicit(&self, q: &Implicit, p: Vec3) -> Result<Option<Ivl>> {
+        // the surface's equation and its gradient
+        let third = |x: I3| match *q {
+            Implicit::Plane { origin, normal } => {
+                let n = point(normal);
+                Some((dot(n, sub(x, point(origin))), n))
+            }
+            _ => quadric_value_and_gradient(q, x),
+        };
+        let at = |[s]: [f64; 1]| -> Result<Linearised<1>> {
+            Ok(self.at(s)?.and_then(|(x, rate)| {
+                third(point(x)).map(|(f, g)| ([f.mid()], [[middle(g).dot(rate)]]))
+            }))
+        };
+        let inverse = |j: &[[f64; 1]; 1]| {
+            let [[a]] = *j;
+            (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+        };
+        let Some(root) = newton([0.0], &at, &inverse)? else {
+            return Ok(None);
+        };
+        let Some((_, j)) = at(root)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse(&j) else {
+            return Ok(None);
+        };
+        let value = |[s]: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
+            Ok(self
+                .jet(s, p)?
+                .and_then(|(x, _)| third(x))
+                .map(|(f, _)| [f]))
+        };
+        let jacobian = |[s]: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+            Ok(self
+                .jet(s, p)?
+                .and_then(|(x, rate)| third(x).map(|(_, gradient)| [[dot(gradient, rate)]])))
+        };
+        Ok(krawczyk(root, c, &value, &jacobian)?.map(|[s]| s))
+    }
+
+    /// Where the path crosses the net `n`, on it as built: a root of `A(w(s)) − N(u, v) = 0`,
+    /// proved by Krawczyk's test, Newton started from the vertex's parameters on `n`.
+    fn meets_net(&self, n: &Net, p: Vec3) -> Result<Option<Ivl>> {
+        let at = |[s, u, v]: [f64; 3]| -> Result<Linearised<3>> {
+            let (Some((x, rate)), Some((y, nu, nv))) = (self.at(s)?, n.at(u, v)?) else {
+                return Ok(None);
+            };
+            let d = x - y;
+            Ok(Some((
+                [d.x, d.y, d.z],
+                [
+                    [rate.x, rate.y, rate.z],
+                    [-nu.x, -nu.y, -nu.z],
+                    [-nv.x, -nv.y, -nv.z],
+                ],
+            )))
+        };
+        let Some([u, v]) = n.foot(p, None)? else {
+            return Ok(None);
+        };
+        let Some(root) = newton([0.0, u, v], &at, &inverse_of_columns3)? else {
+            return Ok(None);
+        };
+        let Some((_, j)) = at(root)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse_of_columns3(&j) else {
+            return Ok(None);
+        };
+        let value = |[s, u, v]: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
+            Ok(self
+                .jet(s, p)?
+                .zip(n.jet_near(u, v, p)?)
+                .map(|((x, _), g)| sub(x, g.p)))
+        };
+        let jacobian = |[s, u, v]: [Ivl; 3]| -> Result<Option<[[Ivl; 3]; 3]>> {
+            let minus = Ivl::from(-1.0);
+            Ok(self
+                .jet(s, p)?
+                .zip(n.jet_near(u, v, p)?)
+                .map(|((_, rate), g)| [rate, scale(g.su, minus), scale(g.sv, minus)]))
+        };
+        let Some([s, u, v]) = krawczyk(root, c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        Ok(n.jet_as_built(u, v, p)?.map(|_| s))
+    }
+}
+
 /// Where the nets `a` and `b`, tangent along an edge that ends at the vertex `p` in the
-/// direction `along`, meet the third surface `q` (a plane or a quadric) there: an upper bound
-/// on the distance from `p` of a point proved to be on `a` and `q` and, within `tolerance`, on
-/// `b`, where the tangent planes of `a` and `b` are within `tangent_sine`; or `None`. The three
-/// have no isolated root in the two nets' four parameters for Krawczyk's test to hold
-/// ([`plane_and_nets_meet`]), as along the edge ([`section_nets_touch`]). So `a` is followed
-/// along the path of its parameters that carries the edge on ([`Net::normal_foot`]), whose
-/// crossing with `q` is a root in one unknown, proved by Krawczyk's test; and `b` holds that
-/// point within `tolerance` where its normal line through it does.
+/// direction `along`, meet the third surface `q` there: an upper bound on the distance from
+/// `p` of a point proved to be on `a` and `q` and, within `tolerance`, on `b`, where the
+/// tangent planes of `a` and `b` are within `tangent_sine`; or `None`. The three have no
+/// isolated root in the two nets' four parameters for Krawczyk's test to hold
+/// ([`plane_and_nets_meet`], [`three_nets_meet`]), as along the edge ([`section_nets_touch`]).
+/// So `a` is followed along the path of its parameters that carries the edge on
+/// ([`Net::normal_foot`]), whose crossing with `q` is an isolated root, proved by Krawczyk's
+/// test; and `b` holds that point within `tolerance` where its normal line through it does.
 ///
 /// # Errors
 ///
@@ -3806,74 +4416,40 @@ pub(super) fn section_nets_touch(
 pub(super) fn touching_nets_meet(
     a: &Net,
     b: &Net,
-    q: &Implicit,
+    q: Third,
     p: Vec3,
     along: Vec3,
     tangent_sine: f64,
     tolerance: f64,
 ) -> Result<Option<f64>> {
-    // the third surface's equation and its gradient
-    let third = |x: I3| match *q {
-        Implicit::Plane { origin, normal } => {
-            let n = point(normal);
-            Some((dot(n, sub(x, point(origin))), n))
-        }
-        _ => quadric_value_and_gradient(q, x),
-    };
     let Some(foot) = a.normal_foot(p, along, None, tolerance)? else {
         return Ok(None);
     };
-    let ([u0, v0], [ru, rv]) = (foot.uv, foot.rate);
-    let path = |s: Ivl| {
-        (
-            Ivl::from(u0) + Ivl::from(ru) * s,
-            Ivl::from(v0) + Ivl::from(rv) * s,
-        )
+    let path = Path {
+        net: a,
+        from: foot.uv,
+        rate: foot.rate,
     };
-    let at = |[s]: [f64; 1]| -> Result<Linearised<1>> {
-        let Some((x, su, sv)) = a.at(u0 + ru * s, v0 + rv * s)? else {
-            return Ok(None);
-        };
-        let rate = su * ru + sv * rv;
-        Ok(third(point(x)).map(|(f, g)| ([f.mid()], [[middle(g).dot(rate)]])))
+    let crossing = match q {
+        Third::Implicit(q) => path.meets_implicit(q, p)?,
+        Third::Net(n) => path.meets_net(n, p)?,
     };
-    let inverse = |j: &[[f64; 1]; 1]| {
-        let [[a]] = *j;
-        (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
-    };
-    let Some(root) = newton([0.0], &at, &inverse)? else {
+    let Some(s) = crossing else {
         return Ok(None);
     };
-    let Some((_, j)) = at(root)? else {
-        return Ok(None);
-    };
-    let Some(c) = inverse(&j) else {
-        return Ok(None);
-    };
-    let value = |[s]: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
-        let (u, v) = path(s);
-        Ok(a.jet_near(u, v, p)?
-            .and_then(|g| third(g.p))
-            .map(|(f, _)| [f]))
-    };
-    let jacobian = |[s]: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
-        let (u, v) = path(s);
-        Ok(a.jet_near(u, v, p)?.and_then(|g| {
-            let rate = add(scale(g.su, Ivl::from(ru)), scale(g.sv, Ivl::from(rv)));
-            third(g.p).map(|(_, gradient)| [[dot(gradient, rate)]])
-        }))
-    };
-    let Some([s]) = krawczyk(root, c, &value, &jacobian)? else {
-        return Ok(None);
-    };
-    let (u, v) = path(s);
+    let (u, v) = path.over(s);
     let Some(parts_a) = a.jets_as_built(u, v, a.centred(p))? else {
         return Ok(None);
     };
     let Some(on_a) = parts_a.iter().copied().reduce(Jet::hull) else {
         return Ok(None);
     };
-    if !(matches!(q, Implicit::Plane { .. }) || super::quadric::on_nappe(q, on_a.p)) {
+    // a quadric's own nappe: a cone's squared equation holds on both
+    let on_q = match q {
+        Third::Implicit(Implicit::Plane { .. }) | Third::Net(_) => true,
+        Third::Implicit(q) => super::quadric::on_nappe(q, on_a.p),
+    };
+    if !on_q {
         return Ok(None);
     }
     let Some(foot) = b.normal_foot(middle(on_a.p), along, None, tolerance)? else {
@@ -3886,9 +4462,16 @@ pub(super) fn touching_nets_meet(
     let Some(on_b) = parts_b.iter().copied().reduce(Jet::hull) else {
         return Ok(None);
     };
+    let (u_a, v_a) = path.over(s);
+    let (Some(normals_a), Some(normals_b)) = (
+        a.normals_over(u_a, v_a, a.centred(p))?,
+        b.normals_over(u, v, b.centred(p))?,
+    ) else {
+        return Ok(None);
+    };
     // (a NaN fails)
     let touch = length_bound(sub(on_a.p, on_b.p)) <= tolerance
-        && tangent_within(&parts_a, &parts_b, tangent_sine);
+        && tangent_within(&normals_a, &normals_b, tangent_sine);
     let reach = length_bound(sub(on_a.p, point(p))).max(length_bound(sub(on_b.p, point(p))));
     Ok((touch && reach.is_finite()).then_some(reach))
 }
@@ -3935,9 +4518,81 @@ fn section_nets_cross(
     let Some([ub0, vb0]) = b.foot(mp, None)? else {
         return Ok(None);
     };
-    let Some(root) = newton([ua0, va0, ub0, vb0], &at, &inverse_of_columns4)? else {
+    if let Some(root) = newton([ua0, va0, ub0, vb0], &at, &inverse_of_columns4)? {
+        if let Some(found) = nets_cross_about(a, b, over, mid, h, root, &at)? {
+            return Ok(Some(found));
+        }
+        // proved in the middle section, the crossing is this one: the piece is too long for
+        // it, and no other start proves more
+        if nets_cross_about(a, b, mid, mid, Ivl::from(0.0), root, &at)?.is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(start) = crossing_followed(a, b, mp, mt)? else {
         return Ok(None);
     };
+    let Some(root) = newton(start, &at, &inverse_of_columns4)? else {
+        return Ok(None);
+    };
+    nets_cross_about(a, b, over, mid, h, root, &at)
+}
+
+/// Where the nets `a` and `b` cross in the section through `x` of normal `t`, followed there from
+/// `x` itself, a point both faces held before they moved: `(u, v)` on each.
+///
+/// Each net is taken as the offset of its base that passes through `x` ([`Net::normal_foot`]), and
+/// the two are moved together to where they are now in equal steps, Newton's root of one step the
+/// start of the next. Two walls that overlap as they move lose a strip beside their old edge, so
+/// their crossing leaves the edge's feet by as much as the strip is wide; where they bend tighter
+/// there than they moved, the strip has folded and Newton's steps from those feet do not come out of
+/// it. The crossing itself stays on the part that is kept. A choice of start only: what is proved
+/// is proved about the root. `None` where a step has no root, as for nets tangent at `x`.
+///
+/// # Errors
+///
+/// A cancel.
+fn crossing_followed(a: &Net, b: &Net, x: Vec3, t: Vec3) -> Result<Option<[f64; 4]>> {
+    let (Some(fa), Some(fb)) = (
+        a.normal_foot(x, Vec3::ZERO, None, a.tolerance)?,
+        b.normal_foot(x, Vec3::ZERO, None, b.tolerance)?,
+    ) else {
+        return Ok(None);
+    };
+    let ([ua, va, ea], [ub, vb, eb]) = (fa.root, fb.root);
+    let (da, db) = (a.offset.unwrap_or(0.0), b.offset.unwrap_or(0.0));
+    let moving = |[ua, va, ub, vb]: [f64; 4], s: f64| -> Result<Linearised<4>> {
+        let (Some((pa, au, av)), Some((pb, bu, bv))) = (
+            a.at_offset(ua, va, ea + (da - ea) * s)?,
+            b.at_offset(ub, vb, eb + (db - eb) * s)?,
+        ) else {
+            return Ok(None);
+        };
+        let d = pa - pb;
+        let of_a = |s: Vec3| [s.x, s.y, s.z, t.dot(s)];
+        let of_b = |s: Vec3| [-s.x, -s.y, -s.z, 0.0];
+        Ok(Some((
+            [d.x, d.y, d.z, (pa - x).dot(t)],
+            [of_a(au), of_a(av), of_b(bu), of_b(bv)],
+        )))
+    };
+    followed([ua, va, ub, vb], &moving, &inverse_of_columns4)
+}
+
+/// [`section_nets_cross`]'s proof about `root`, Newton's root of its system `at`.
+///
+/// # Errors
+///
+/// A cancel.
+fn nets_cross_about(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    root: [f64; 4],
+    at: &dyn Fn([f64; 4]) -> Result<Linearised<4>>,
+) -> Result<Option<(f64, f64)>> {
+    let (mp, mt) = (middle(mid.p), middle(mid.t));
     let [ua, va, ..] = root;
     let Some((pa, _, _)) = a.at(ua, va)? else {
         return Ok(None);
@@ -3984,11 +4639,11 @@ fn section_nets_cross(
         section + section_rate * h,
     ];
     let value = |_: [Ivl; 4]| -> Result<Option<[Ivl; 4]>> { Ok(Some(at_zero)) };
-    let jacobian = |y: [Ivl; 4]| -> Result<Option<[[Ivl; 4]; 4]>> {
+    let jacobian = |y: [Ivl; 4], knots: Knots| -> Result<Option<[[Ivl; 4]; 4]>> {
         let [da, db, dc, dd] = y;
         let (Some(ja), Some(jb)) = (
-            a.jet_near(a_ub + da, a_vb + db, mp)?,
-            b.jet_near(b_ub + dc, b_vb + dd, mp)?,
+            a.jet_by(a_ub + da, a_vb + db, mp, knots)?,
+            b.jet_by(b_ub + dc, b_vb + dd, mp, knots)?,
         ) else {
             return Ok(None);
         };
@@ -4002,7 +4657,7 @@ fn section_nets_cross(
             col(scale(jb.sv, minus), zero),
         ]))
     };
-    let Some([da, db, dc, dd]) = krawczyk([0.0; 4], c, &value, &jacobian)? else {
+    let Some([da, db, dc, dd]) = krawczyk_across([0.0; 4], c, &value, &jacobian)? else {
         return Ok(None);
     };
     let (fa_u, fa_v, fb_u, fb_v) = (a_ub + da, a_vb + db, b_ub + dc, b_vb + dd);
@@ -4460,7 +5115,8 @@ mod tests {
     /// Two strips of the plane z = 0 lie over each other about the line y = 0, x in [9, 11],
     /// where the edge between them runs: neither ends there. Moved 0.5 off that plane they touch
     /// all along the line moved with them, 0.5 from the edge; continued past its end (11, 0, 0),
-    /// that line meets the cylinder r 12 about z, and the plane x = 12, `sqrt(1 + 0.25)` from it.
+    /// that line meets the cylinder r 12 about z, and the plane x = 12 (as a plane and as a net),
+    /// `sqrt(1 + 0.25)` from it.
     /// One moved alone, the two moved unlike, or turned to each other by more than the sine
     /// allowed: nothing is proved.
     #[test]
@@ -4521,9 +5177,15 @@ mod tests {
             origin: Vec3::new(12.0, 0.0, 0.0),
             normal: Vec3::X,
         };
-        for q in [cylinder, plane] {
+        // the same plane as a net of its own, a wall past the edge's end
+        let wall = net(&k, &plane_net_at_x(12.0));
+        for q in [
+            Third::Implicit(&cylinder),
+            Third::Implicit(&plane),
+            Third::Net(&wall),
+        ] {
             let meets = |a: &Net, b: &Net| {
-                touching_nets_meet(a, b, &q, end, Vec3::X, sine, tolerance).unwrap()
+                touching_nets_meet(a, b, q, end, Vec3::X, sine, tolerance).unwrap()
             };
             let reach = meets(&moved(&a, 0.5), &moved(&b, 0.5)).unwrap();
             assert!((reach - sqrt(1.25)).abs() < 1e-9, "{reach}");
@@ -4862,8 +5524,8 @@ mod tests {
         );
     }
 
-    /// The plane z = 2, the quarter cylinder and the plane x = 1 as a net meet at
-    /// (1, √3, 2); and the plane x = 1 with the cylinder and the sphere about (0, 0, 1.5) of
+    /// The plane z = 2 (as a plane and as a net), the quarter cylinder and the plane x = 1 as
+    /// a net meet at (1, √3, 2); and the plane x = 1 with the cylinder and the sphere about (0, 0, 1.5) of
     /// radius √5 at (1, √3, 2.5). Each bound holds the distance from `p` within rounding.
     #[test]
     fn a_plane_meets_two_nets_and_a_net_and_a_quadric_where_the_closed_forms_say() {
@@ -4871,10 +5533,30 @@ mod tests {
         let (a, b) = (net(&k, &quarter_cylinder()), net(&k, &plane_net_at_x(1.0)));
         let p = Vec3::new(1.0, 1.5, 2.0);
         let want = 3.0_f64.sqrt() - 1.5;
-        let found = plane_and_nets_meet(&a, &b, Vec3::new(0.0, 0.0, 2.0), Vec3::Z, p)
+        let found = plane_and_nets_meet(
+            &a,
+            &b,
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::Z,
+            p,
+            CornerStart::Vertex,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(found >= want && found <= want + 1e-9, "{found} vs {want}");
+        // the plane z = 2 as a net too; three nets, two of them one plane, meet in no one point
+        let row = |x: f64| [-5.0, 5.0].map(|y| CPoint::new(x, y, 2.0, NOW)).to_vec();
+        let ends = || vec![0.0, 0.0, 1.0, 1.0];
+        let level = Patch::new(vec![row(-5.0), row(5.0)], 1, 1, ends(), ends()).unwrap();
+        let level = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&level)));
+        let found = three_nets_meet(&a, &b, &level, p, CornerStart::Vertex)
             .unwrap()
             .unwrap();
         assert!(found >= want && found <= want + 1e-9, "{found} vs {want}");
+        assert_eq!(
+            three_nets_meet(&a, &b, &b, p, CornerStart::Vertex).unwrap(),
+            None
+        );
         let sphere = Implicit::Sphere {
             centre: Vec3::new(0.0, 0.0, 1.5),
             radius: 5.0_f64.sqrt(),

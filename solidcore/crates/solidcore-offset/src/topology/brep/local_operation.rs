@@ -65,6 +65,8 @@
 //! proved on it exactly: the face's copied UV loops keep their angles there, and its seam
 //! lifts to one edge, where it was refused as a seam opened.
 
+mod unfold;
+
 use crate::math::det;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +80,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::expansion as exact;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
+use crate::heal::curve_cusps::heal_curve_cusps;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::VolumeSign;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
@@ -2512,7 +2515,7 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    refuse_unsound(k, b, &mut input)?;
+    refuse_unsound_but_for_folds(k, b, &mut input)?;
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
@@ -2602,6 +2605,47 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (not upstream) [`refuse_unsound`], once more where the body fails and what its faces do not use
+/// of their surfaces could be unfolded ([`unfold::unfold_unused`]), which moves no point of a face,
+/// or a curve that turns too sharply could be made again within its tolerance ([`cusps_healed`]).
+/// A body that passes as it is built is left alone, and one that fails otherwise is refused as before.
+///
+/// # Errors
+///
+/// Those of [`refuse_unsound`], [`unfold::unfold_unused`] and [`cusps_healed`].
+fn refuse_unsound_but_for_folds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+) -> Result<()> {
+    let refused = match refuse_unsound(k, b, input) {
+        Err(e) if matches!(e.offset_failure(), Some(OffsetFailure::Unsound { .. })) => e,
+        found => return found,
+    };
+    let unfolded = unfold::unfold_unused(k, b)? > 0;
+    if !(cusps_healed(k, b)? || unfolded) {
+        return Err(refused);
+    }
+    refuse_unsound(k, b, input)
+}
+
+/// (not upstream) Whether the kernel's certified heal ([`heal_curve_cusps`]) changed `b`: it makes
+/// again the edge curves and UV trims that turn too sharply for the check (a trim near where its
+/// face's surface starts to fold), within the tolerances `b` has and raising none.
+///
+/// # Errors
+///
+/// A cancel; a heal that fails is no change.
+fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    let healed =
+        crate::topology::brep::p3::edit_brep(k, b, |k, b, scope| heal_curve_cusps(k, b, scope.env));
+    match healed {
+        Ok(healed) => Ok(healed.any_changed()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// (not upstream) The input of a local operation as it was before anything changed, for its

@@ -1002,3 +1002,40 @@ fn a_trace_a_rounding_past_a_clamping_offset_is_clamped_and_charged() {
         Err(TraceSkip::OffDomain { member: 0 })
     ));
 }
+
+/// A trace whose last short span hooks round (its end tangent turned a quarter turn, as past a
+/// crease of the surface it is drawn on) gets one smooth span there: the curve's ends and
+/// parameters stay, the long part is the source's, and the last span leaves the joint along the
+/// path and turns by no more than the path does. A trace with no short end is left alone.
+#[test]
+fn a_hooked_short_run_at_an_end_is_drawn_as_one_smooth_span() {
+    let (_, _, uv) = trace();
+    let source = nl(&uv);
+    let mut pts = source.cpts().to_vec();
+    let n = pts.len();
+    // the end tangent turned: the path runs down and to the right there, the hook straight up
+    let end = pts[n - 1];
+    pts[n - 2] = CPoint::new(end.x, end.y - 1e-6, end.z, end.w);
+    let hooked = NlCurve::new(pts, 3, source.knots().to_vec()).unwrap();
+    let hooked = Curve::from(BSplineCurve::from_nurb(hooked, 2, false));
+    let made = nl(&smooth_short_ends(&hooked, 1e-3).expect("two short ends"));
+    assert!(same_ends(&made, &source));
+    let mut breaks = made.knots().to_vec();
+    breaks.dedup();
+    // each run is the one end span now, as long as the run was; every span between is long
+    let inner = &breaks[1..breaks.len() - 1];
+    assert!(inner.windows(2).all(|w| w[1] - w[0] >= 1e-3), "{breaks:?}");
+    for i in 0..=1000 {
+        let t = f64::from(i) / 1000.0;
+        let (q, d) = path(t);
+        let p = at(&made, t);
+        // (the parabola over a run of 5e-5 to 1e-3 leaves the path by its third-order term, and
+        // the Hermite spans of 1/40 by their fourth: 0.2 * 81 / 384 / 40^4 = 1.7e-8)
+        assert!(det::hypot(p.x - q[0], p.y - q[1]) < 5e-8, "{t}: {p:?}");
+        let v = made.derivs(t, Side::Left, 1).unwrap()[1];
+        assert!(det::hypot(v.x - d[0], v.y - d[1]) < 5e-3, "{t}: {v:?}");
+    }
+    let whole = Curve::from(BSplineCurve::from_nurb(made, 2, false));
+    // (the shortest end run is 4e-5 long)
+    assert!(smooth_short_ends(&whole, 1e-5).is_none());
+}

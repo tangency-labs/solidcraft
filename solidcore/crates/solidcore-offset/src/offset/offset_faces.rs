@@ -161,7 +161,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
-use crate::nurbs::srf_tool::p1::extract_patch;
+use crate::nurbs::srf_tool::p1::{extract_patch, extract_patch_unsnapped};
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
@@ -1789,8 +1789,9 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// Cohen's bound on every Bezier patch of the net, on the side `d` names; an uncertified
 /// patch gives an infinite bound). The net of a face moved onto
 /// `target` stands on `S`'s exact extension, which keeps `S`'s parameters, so its part over
-/// `S`'s own domain ([`extract_patch`]) is a net of `target` itself; what it has past that
-/// domain is the continuation the local operation built, where `target` does not exist.
+/// `S`'s own domain is a net of `target` itself, cut exactly there ([`extract_patch_unsnapped`]:
+/// a cut taken to a knot beside it and scaled back would move the net's other knots off `S`'s,
+/// and its patches across them); what it has past that domain is the continuation the local operation built, where `target` does not exist.
 /// Nothing is sampled. What is proved is where the net lies, the surface the body stores:
 /// within `tol` of `target`. The definition the net keeps is within its own stored bound
 /// of the net, so within `tol` plus that bound of `target`; it is not shown to be
@@ -1874,7 +1875,7 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         return Ok(false);
     }
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(
-        extract_patch(net, Rectangle { ul, ur, vb, vt })?,
+        extract_patch_unsnapped(net, Rectangle { ul, ur, vb, vt })?,
         false,
     );
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= limit)

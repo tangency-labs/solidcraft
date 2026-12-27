@@ -903,6 +903,19 @@ pub trait OffsetExecutive<O> {
     fn is_local_operation(&self) -> bool {
         false
     }
+    /// Not upstream: in a local operation, the farthest from the edges and corners of offset
+    /// face `face` that its new surface meets a neighbour's (`reach::local_extension_reach`);
+    /// `None` (no bound known) unless the adapter says so.
+    fn meeting_reach(&self, face: O) -> Result<Option<f64>> {
+        let _ = face;
+        Ok(None)
+    }
+    /// Not upstream: in a local operation, the farthest from original edge `edge` that its new
+    /// curve runs and ends; `None` (no bound known) unless the adapter says so.
+    fn edge_meeting_reach(&self, edge: O) -> Result<Option<f64>> {
+        let _ = edge;
+        Ok(None)
+    }
     /// Whether a local operation replaces this original face's support.
     fn moves_face_surface(&self, face: O) -> bool {
         let _ = face;
@@ -9046,6 +9059,16 @@ impl OffsetGeometryCreation {
     /// interval; the three curves are trimmed to it and become the offset edge uses'
     /// geometry (`ReplaceEdgeCurves`).
     ///
+    /// Not upstream: in a local operation the lifted edge may drop too far from the other
+    /// surface ([`OffsetFailure::LooseTangentEdge`]), or not at all, the copy of the original UV
+    /// curve in its place ending short of the new edge. It is then extended once more, only as
+    /// far as its faces' new surfaces are proved to meet their neighbours'
+    /// ([`OffsetExecutive::meeting_reach`]), which is where it can end, and held to the same
+    /// checks. The whole surface may run on far past that, to where it bends tighter than it was
+    /// moved and folds over itself (a dome's wall far below the floor the face ends on): the drop
+    /// lands on the wrong sheet there, or its trace stalls. Where that fails too, the first
+    /// failure stands. (Nothing of the edge is replaced before either.)
+    ///
     /// # Errors
     ///
     /// `SM_ERR` when no trim interval is found or the second UV curve is missing;
@@ -9067,7 +9090,59 @@ impl OffsetGeometryCreation {
         other_offset_edgeuse: Option<O>,
         mark: MarkType,
     ) -> Result<()> {
+        let extend = |brep: &mut _, executive: &mut _, reach, undropped: &mut bool| {
+            self.extend_trim_edges_within(
+                k,
+                brep,
+                executive,
+                [Some(edgeuse), other_edgeuse],
+                [offset_edgeuse, other_offset_edgeuse],
+                mark,
+                reach,
+                undropped,
+            )
+        };
+        let mut undropped = false;
+        match extend(brep, executive, None, &mut undropped) {
+            Err(first) if undropped || is_loose_tangent_edge(&first) => {
+                // (the edge's new ends are on both new faces, so within the reach of either)
+                let mut reach: Option<f64> = None;
+                for off in [offset_edgeuse, other_offset_edgeuse].into_iter().flatten() {
+                    if let Some(face) = brep.edgeuse_face(off)? {
+                        if let Some(margin) = executive.meeting_reach(face)? {
+                            reach = Some(reach.map_or(margin, |r| r.min(margin)));
+                        }
+                    }
+                }
+                match reach {
+                    Some(reach) => {
+                        ignore_soft(extend(brep, executive, Some(reach), &mut false))?.ok_or(first)
+                    }
+                    None => Err(first),
+                }
+            }
+            extended => extended,
+        }
+    }
+
+    /// [`Self::extend_trim_edges`] of the edge uses `[edgeuse, other_edgeuse]` and their offset
+    /// ones, the edge extended over its whole new surface or, with a `reach`, only
+    /// [`within_reach`] of its old ends. `undropped`: set where it fails for the lifted edge's
+    /// drop onto the other surface: it gave no curve, and the copy in its place ends short.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn extend_trim_edges_within<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        [edgeuse, other_edgeuse]: [Option<O>; 2],
+        [offset_edgeuse, other_offset_edgeuse]: [Option<O>; 2],
+        mark: MarkType,
+        reach: Option<f64>,
+        undropped: &mut bool,
+    ) -> Result<()> {
         // locals
+        let edgeuse = edgeuse.ok_or(dangling("null edge use"))?;
         let mut uv_curve = brep
             .edgeuse_uv_trim_curve(edgeuse)?
             .ok_or(dangling("edge use without UV trim curve"))?;
@@ -9225,6 +9300,30 @@ impl OffsetGeometryCreation {
             ivl.evaluate(0.5),
             &ext_domain,
         )?;
+        let trim_extended = match reach {
+            Some(reach) => {
+                let used = if use_rad_uv {
+                    brep.edgeuse_radial(edgeuse)?
+                } else {
+                    Some(edgeuse)
+                };
+                let face = brep
+                    .edgeuse_face(used.ok_or(dangling("edge use without radial"))?)?
+                    .ok_or(dangling("edge use without face"))?;
+                let old = brep
+                    .face_surface(face)?
+                    .ok_or(dangling("face without surface"))?;
+                within_reach(
+                    k,
+                    &ext_curve,
+                    [surface_of(brep, ext_surf_h)?, surface_of(brep, old)?],
+                    &ivl,
+                    &trim_extended,
+                    reach,
+                )?
+            }
+            None => trim_extended,
+        };
         // Not upstream (#21743): the piece holds the original curve's midpoint and runs
         // between two crossings of the domain's boundary (or to the curve's ends), so it lies
         // wholly inside the domain or wholly outside it, as that midpoint does (a piece just
@@ -9524,6 +9623,8 @@ impl OffsetGeometryCreation {
         if let Some(other) = other_uv_h {
             curves_to_trim.push(curve_of(brep, other)?);
         }
+        // (until the three are cut)
+        *undropped = extended == Some(true);
         let ti = crate::surface::surface::exact_pieces::common_trim_interval(
             k,
             &curves_to_trim,
@@ -9540,6 +9641,7 @@ impl OffsetGeometryCreation {
                 .ok_or(dangling("curve handle cannot be resolved"))?;
             crate::surface::surface::exact_pieces::trim_unsnapped(k, c, ti, OP_EXTEND)?;
         }
+        *undropped = false;
 
         let lifted_copy = curve_of(brep, lifted_h)?.copy(k)?;
         let lifted_copy_h = store_curve(brep, lifted_copy)?;
@@ -9848,8 +9950,8 @@ impl OffsetGeometryCreation {
             None
         };
 
-        let (ext_surface1, domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
-        let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
+        let (ext_surface1, mut domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
+        let (ext_surface2, mut domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
 
         // locals for surf/surf intersection
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
@@ -9932,9 +10034,10 @@ impl OffsetGeometryCreation {
             _ => None,
         };
         let from_ahead = made.is_some();
-        let mut ssi = match made {
-            Some(ssi) => ssi,
-            None => mate_intersection(
+        let mut ssi = if let Some(ssi) = made {
+            ssi
+        } else {
+            let whole = mate_intersection(
                 k,
                 &mut OffsetSurfaceSolveContext(brep),
                 [Some(ext_surface1), Some(ext_surface2)],
@@ -9942,7 +10045,45 @@ impl OffsetGeometryCreation {
                 [&domain1, &domain2],
                 [march_tol, ssi_tol],
                 section,
-            )?,
+            );
+            // Not upstream: the trace runs over the whole of both surfaces, and in a local
+            // operation it can fail far from the edge, where one of them folds over itself
+            // (see `extend_trim_edges`). The new edge is within the faces' reach of the old
+            // one: there, it is looked for once more.
+            let near = match &whole {
+                Err(e) if is_failed_trace(e) => [
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [offset_edgeuse, edgeuse],
+                        (face1, &s1, &domain1),
+                    )?,
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [other_offset_edgeuse, other_edgeuse],
+                        (face2, other, &domain2),
+                    )?,
+                ],
+                _ => [None, None],
+            };
+            if near.iter().any(Option::is_some) {
+                let [near1, near2] = near;
+                (domain1, domain2) = (near1.unwrap_or(domain1), near2.unwrap_or(domain2));
+                mate_intersection(
+                    k,
+                    &mut OffsetSurfaceSolveContext(brep),
+                    [Some(ext_surface1), Some(ext_surface2)],
+                    [&s1, other],
+                    [&domain1, &domain2],
+                    [march_tol, ssi_tol],
+                    None,
+                )?
+            } else {
+                whole?
+            }
         };
 
         // Not upstream (WR-495; tangency-labs/smlib@fddc366 and @98ab1b0, #1453/#1130):
@@ -12505,6 +12646,169 @@ enum PieceInDomain {
     Outside(f64),
     /// Neither was settled within [`PIECE_SPLIT_DEPTH`] and [`PIECE_SEGMENT_BUDGET`].
     Undecided,
+}
+
+/// The steps, to the length of the edge itself, in which [`within_reach`] follows its extension.
+const REACH_STEPS: f64 = 64.0;
+
+/// The part of `whole`, the interval of an edge's extended UV curve `curve` in the domain of
+/// `surface`, that may hold the edge's new ends. A new end is within `reach` of the old corner, an
+/// end of `own` on the face's `old` surface. The extension is followed from there until it is farther
+/// than that, and is never cut inside `own`. It is not followed past where `surface` folds over
+/// itself either: no face runs on over a fold of its surface, and beyond one the extension turns back
+/// towards the corner. It only bounds where the ends are looked for.
+///
+/// # Errors
+///
+/// The evaluations'.
+fn within_reach(
+    k: &Kernel,
+    curve: &Curve,
+    [surface, old]: [&Surface; 2],
+    own: &Extent1d,
+    whole: &Extent1d,
+    reach: f64,
+) -> Result<Extent1d> {
+    let (surface, old) = (surface.clone_for_evaluation()?, old.clone_for_evaluation()?);
+    // the point, and the normal its partials give, which turns over where the surface folds
+    let at = |t: f64| -> Result<(Point3, Vec3)> {
+        let uv = curve.evaluate_point(k, t)?;
+        let d = surface.evaluate(k, Point2::new(uv.x, uv.y), 1, 1, EvaluateFlags::default())?;
+        let part = |i: usize, j: usize| {
+            let found = d.get(i).and_then(|row| row.get(j)).copied();
+            found.ok_or(dangling("a surface without partials"))
+        };
+        Ok((part(0, 0)?, part(1, 0)?.cross(part(0, 1)?)))
+    };
+    let step = own.length() / REACH_STEPS;
+    let follow = |from: f64, to: f64| -> Result<f64> {
+        let ((start, mut normal), count) = (at(from)?, ((to - from) / step).abs());
+        let uv = curve.evaluate_point(k, from)?;
+        let corner = old.evaluate_point(k, Point2::new(uv.x, uv.y))?;
+        // (the old end as moved is itself no farther than what moved it)
+        let reach = reach.max(start.distance(corner));
+        let step = step.copysign(to - from);
+        let mut steps = 1.0;
+        // (the extension is ten lengths at most, and a NaN count is that many)
+        while steps < count.min(10.0 * REACH_STEPS) {
+            let t = from + steps * step;
+            let (point, next) = at(t)?;
+            if point.distance(corner) > reach || next.dot(normal) < 0.0 {
+                return Ok(t);
+            }
+            normal = next;
+            steps += 1.0;
+        }
+        Ok(to)
+    };
+    let min = follow(own.min(), whole.min().min(own.min()))?;
+    let max = follow(own.max(), whole.max().max(own.max()))?;
+    Ok(Extent1d::from_min_max(
+        min.max(whole.min()),
+        max.min(whole.max()),
+    ))
+}
+
+/// Whether `e` is a surface intersection's failure to trace a curve (not a refusal of the
+/// curves it found, an unported callee or a cancelled run).
+fn is_failed_trace(e: &SolidError) -> bool {
+    matches!(e.failure().map(|f| &f.reason), Some(Reason::Intersect(_))) && !e.is_defect()
+}
+
+/// The points of an edge, and the steps to the width of the whole domain, by which
+/// [`near_edge`] looks for the domain's sides.
+const NEAR_POINTS: u32 = 16;
+const NEAR_STEPS: u32 = 256;
+
+/// The part of `domain`, that of a face's new surface `surface` as extended, that may hold the new
+/// curve of an edge: the UV box of the edge's own trim, each side moved out until the surface
+/// there is farther than twice the edge's own reach ([`OffsetExecutive::edge_meeting_reach`]), or
+/// the face's [`OffsetExecutive::meeting_reach`] where the edge has none, from where it is on the
+/// trim (as [`within_reach`]). `uses` are the edge's use of the new face and of the original
+/// one, whose trim is in the same parameters. `None` without a reach or a trim, and where the
+/// whole domain is that near.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the trim's lookup.
+fn near_edge<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &impl OffsetBrep<O>,
+    executive: &impl OffsetExecutive<O>,
+    uses: [O; 2],
+    (face, surface, domain): (O, &Surface, &Extent2d),
+) -> Result<Option<Extent2d>> {
+    let [_, original] = uses;
+    let own = match brep.edgeuse_edge(original)? {
+        Some(edge) => executive.edge_meeting_reach(edge)?,
+        None => None,
+    };
+    let Some(reach) = (match own {
+        Some(own) => Some(own),
+        None => executive.meeting_reach(face)?,
+    }) else {
+        return Ok(None);
+    };
+    let mut trim = None;
+    for u in uses {
+        if trim.is_none() {
+            trim = brep.edgeuse_uv_trim_curve(u)?;
+        }
+    }
+    let Some(trim) = trim else {
+        return Ok(None);
+    };
+    let trim = curve_of(brep, trim)?;
+    let over = trim.natural_interval();
+    let mut points = Vec::new();
+    for i in 0..=NEAR_POINTS {
+        let t = over.evaluate(f64::from(i) / f64::from(NEAR_POINTS));
+        let q = trim.evaluate_point(k, t)?;
+        points.push((
+            Point2::new(q.x, q.y),
+            surface.evaluate_point(k, Point2::new(q.x, q.y))?,
+        ));
+    }
+    let ends = |f: fn(&Point2) -> f64| {
+        points
+            .iter()
+            .map(|(q, _)| f(q))
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
+                [lo.min(x), hi.max(x)]
+            })
+    };
+    // a side at `from`, moved towards `to` (`at`: a trim point carried to the side)
+    let side = |from: f64, to: f64, at: fn(Point2, f64) -> Point2| -> Result<f64> {
+        for i in 1..NEAR_STEPS {
+            let x = from + (to - from) * f64::from(i) / f64::from(NEAR_STEPS);
+            let mut far = true;
+            for (q, p) in &points {
+                far = far && surface.evaluate_point(k, at(*q, x))?.distance(*p) > 2.0 * reach;
+            }
+            if far {
+                return Ok(x);
+            }
+        }
+        Ok(to)
+    };
+    let ([u0, u1], [v0, v1]) = (ends(|q| q.x), ends(|q| q.y));
+    let at_u = |q: Point2, u: f64| Point2::new(u, q.y);
+    let at_v = |q: Point2, v: f64| Point2::new(q.x, v);
+    let near = Extent2d::from_points(
+        Point2::new(
+            side(u0, domain.u_min().min(u0), at_u)?.max(domain.u_min()),
+            side(v0, domain.v_min().min(v0), at_v)?.max(domain.v_min()),
+        ),
+        Point2::new(
+            side(u1, domain.u_max().max(u1), at_u)?.min(domain.u_max()),
+            side(v1, domain.v_max().max(v1), at_v)?.min(domain.v_max()),
+        ),
+    );
+    let smaller = near.u_min() > domain.u_min()
+        || near.u_max() < domain.u_max()
+        || near.v_min() > domain.v_min()
+        || near.v_max() < domain.v_max();
+    Ok((smaller && near.u_min() < near.u_max() && near.v_min() < near.v_max()).then_some(near))
 }
 
 /// The deepest halving of one Bezier segment by [`uv_piece_in_domain`].

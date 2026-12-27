@@ -3312,16 +3312,17 @@ fn cylinder_section(
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
 /// of the piece (by linear-predictor Krawczyk [`net::line_meets_piece`] on closed nets, and
 /// [`net::line_meets`] on open nets), `√(|x0 − p|² + τ²)` from the edge point; the same at
-/// the middle is the value that steers the halving. `guess` carries Newton's last root from
-/// piece to piece.
+/// the middle is the value that steers the halving. `start` carries Newton's last root from
+/// piece to piece, and whether the pieces need [`plane_net_carried`].
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
     dt: Ivl,
     plane: Tangent,
     net: &net::Net,
-    guess: &std::cell::Cell<Option<[f64; 3]>>,
+    start: &LineStart,
 ) -> PieceBound {
+    let guess = &start.root;
     let (Some(line), Some(mline)) = (
         plane_trace(over.0, over.1, plane.point, plane.raw),
         plane_trace(mid.0, mid.1, plane.point, plane.raw),
@@ -3371,8 +3372,24 @@ fn plane_net_piece(
     } else {
         let at_middle = (numbers(mline.x0), numbers(mline.u));
         let piece = (centred(line.x0, mline.x0), centred(line.u, mline.u));
+        let carried = || plane_net_carried((&line, &mline), piece.0, dt, plane, net);
+        // (beside a piece that needed it the next most often does)
+        let aimed = start.aimed.get();
+        if aimed {
+            if let found @ PieceBound::Value { .. } = carried() {
+                return found;
+            }
+        }
         let Ok(Some(tau)) = net::line_meets(net, piece, at_middle, guess) else {
-            return PieceBound::Unknown;
+            let found = if aimed {
+                PieceBound::Unknown
+            } else {
+                carried()
+            };
+            start
+                .aimed
+                .set(aimed || matches!(found, PieceBound::Value { .. }));
+            return found;
         };
         let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, piece.1);
         // a meeting at the middle, from its own box: its distance only steers the halving (it
@@ -3384,6 +3401,74 @@ fn plane_net_piece(
             };
         (upper, lower)
     };
+    if upper.is_finite() {
+        PieceBound::Value {
+            upper,
+            lower,
+            crosses: false,
+        }
+    } else {
+        PieceBound::Unknown
+    }
+}
+
+/// What [`plane_net_piece`] carries from piece to piece of an edge: Newton's last root, and
+/// whether a piece was proved by [`plane_net_carried`], which is then tried first.
+#[derive(Default)]
+struct LineStart {
+    root: std::cell::Cell<Option<[f64; 3]>>,
+    aimed: std::cell::Cell<bool>,
+}
+
+/// [`plane_net_piece`] where the normal sections pass the moved net by: in place of the plane's
+/// trace in them, the line in the plane from the edge point's foot `x0(s)` towards where the
+/// point the net carried there goes ([`net::carried_to_plane`]), one direction for the piece. It
+/// meets the net for every foot of the piece by the same proof ([`net::line_meets_piece`]), and
+/// what it bounds is the same: a point of the net on the plane, from the edge point. `line` and
+/// `mid` are the traces over the piece and at its middle (their feet are used), `over` the feet
+/// over the piece, centred.
+fn plane_net_carried(
+    (line, mid): (&Trace, &Trace),
+    over: [Ivl; 3],
+    dt: Ivl,
+    plane: Tangent,
+    net: &net::Net,
+) -> PieceBound {
+    let at = Vec3::new(mid.x0.x.v.mid(), mid.x0.y.v.mid(), mid.x0.z.v.mid());
+    let Ok(Some(([a, b], met))) = net::carried_to_plane(net, at, (plane.point, plane.raw)) else {
+        return PieceBound::Unknown;
+    };
+    let to = met - at;
+    let flat = to - plane.raw * (to.dot(plane.raw) / plane.raw.dot(plane.raw));
+    let (Ok(u), distance) = (flat.unitize(), flat.length()) else {
+        return PieceBound::Unknown;
+    };
+    let direction = [u.x, u.y, u.z].map(Ivl::from);
+    let zero = Ivl::from(0.0);
+    let piece = net::LinePiece {
+        x0_mid: [mid.x0.x.v, mid.x0.y.v, mid.x0.z.v],
+        u_mid: direction,
+        x0_over: over,
+        dx0_over: [line.x0.x.d, line.x0.y.d, line.x0.z.d],
+        u_over: direction,
+        du_over: [zero; 3],
+        mid_x0: at,
+        mid_u: u,
+        mid_dx0: Vec3::new(mid.x0.x.d.mid(), mid.x0.y.d.mid(), mid.x0.z.d.mid()),
+        mid_du: Vec3::ZERO,
+        dt,
+    };
+    let guess = std::cell::Cell::new(Some([a, b, distance]));
+    let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, &guess) else {
+        return PieceBound::Unknown;
+    };
+    // the foot's distance from the edge point, and the meeting's from the foot
+    let foot = mean_value(line.foot2, mid.foot2, dt).hi.max(0.0);
+    let along = round_up(tau.mag() * net::length_bound(direction));
+    let upper = round_up(round_up(sqrt(foot)) + along);
+    let lower = tau_mid.map_or(0.0, |tau| {
+        (tau.mig() - round_up(sqrt(mid.foot2.v.hi.max(0.0)))).max(0.0)
+    });
     if upper.is_finite() {
         PieceBound::Value {
             upper,
@@ -5149,6 +5234,7 @@ pub fn local_extension_reach_across(
         }
     }
     let mut found = LocalReach::default();
+    let mut corners: Vec<(crate::topology::VertexId, f64)> = Vec::new();
     // the balls the near-parallel pairs' decisions hold in, checked against the face's
     // extension once its margin is known
     let mut horizons: Vec<Horizon> = Vec::new();
@@ -5171,6 +5257,7 @@ pub fn local_extension_reach_across(
                     tangent_sine,
                     tolerance,
                 };
+                let mut met = LocalReach::default();
                 corner(
                     k,
                     b,
@@ -5178,9 +5265,12 @@ pub fn local_extension_reach_across(
                     &is_moved,
                     &mut class_of,
                     &uncertified,
-                    &mut found,
+                    &mut met,
                     &mut horizons,
                 )?;
+                found.reach = found.reach.max(met.reach);
+                found.shift = found.shift.max(met.shift);
+                corners.push((vertex, met.reach));
             }
             let (radial, seam) = match eu::radial(b, edgeuse)? {
                 Some(r) if r != edgeuse && eu::face(b, r)? != own_face => (Some(r), false),
@@ -5557,6 +5647,13 @@ pub fn local_extension_reach_across(
                         {
                             return Ok(found);
                         }
+                        // (nets proved to cross in the middle section share no row there)
+                        let at = std::cell::Cell::new(guess.get());
+                        let still = Ivl::from(0.0);
+                        let crossing = net_pair_piece(mid, mid, still, first, second, &at)?;
+                        if !matches!(crossing, PieceBound::Unknown) {
+                            return Ok(found);
+                        }
                         let nets = (&**first, &**second);
                         let joined = joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
                         Ok(joined.unwrap_or(found))
@@ -5578,9 +5675,21 @@ pub fn local_extension_reach_across(
                             let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                                 let nets = (&**first, &**second);
                                 let within = (tangent_sine, tolerance);
-                                match touching_nets_piece(over, mid, dt, nets, &feet, within)? {
+                                let touch =
+                                    touching_nets_piece(over, mid, dt, nets, &feet, within)?;
+                                match touch {
                                     // (an edge whose walls are tangent along a part of it)
                                     PieceBound::Unknown => {
+                                        // (walls proved to touch in the middle section do
+                                        // not cross there: the piece is too long)
+                                        let at = std::cell::Cell::new(feet.get());
+                                        let still = Ivl::from(0.0);
+                                        let middle = touching_nets_piece(
+                                            mid, mid, still, nets, &at, within,
+                                        )?;
+                                        if !matches!(middle, PieceBound::Unknown) {
+                                            return Ok(PieceBound::Unknown);
+                                        }
                                         net_pair_piece(over, mid, dt, first, second, &guess)
                                     }
                                     found => Ok(found),
@@ -5603,7 +5712,7 @@ pub fn local_extension_reach_across(
                     }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
-                    let guess = std::cell::Cell::new(None);
+                    let guess = LineStart::default();
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         Ok(plane_net_piece(over, mid, dt, plane, n, &guess))
                     };
@@ -5768,10 +5877,20 @@ pub fn local_extension_reach_across(
             if crosses && !found.crossing.contains(&e) {
                 found.crossing.push(e);
             }
+            if !apart {
+                found.edges.push((e, reach));
+            }
             found.reach = found.reach.max(reach);
             // each meeting lies on the moved net: no farther from the edge point than it
             if net_moved {
                 found.shift = found.shift.max(reach);
+            }
+        }
+    }
+    for (e, reach) in &mut found.edges {
+        for v in edge::vertices(b, *e, None)?.into_iter().flatten() {
+            for (_, corner) in corners.iter().filter(|(at, _)| *at == v) {
+                *reach = reach.max(*corner);
             }
         }
     }
@@ -6285,7 +6404,7 @@ struct Corner {
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
 /// plane, a quadric and a net; a plane and two nets; a quadric and two nets that share a
-/// boundary row; two quadrics and a net, nowhere for
+/// boundary row; three nets; two quadrics and a net, nowhere for
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
@@ -6540,7 +6659,8 @@ fn corner(
                     })
                 }
                 (&[x], [], [m, n]) => {
-                    let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
+                    let cross = |start| net::plane_and_nets_meet(m, n, x.point, x.raw, p, start);
+                    let meeting = cross(net::CornerStart::Vertex)?;
                     // two nets tangent along the row they share: the row crosses the plane
                     // at the corner
                     let meeting = if let Some(reach) = meeting {
@@ -6562,7 +6682,11 @@ fn corner(
                             normal: x.raw,
                         };
                         let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                        touching_corner(b, at, p, &faces, (m, n), &plane)?
+                        touching_corner(b, at, p, &faces, (m, n), net::Third::Implicit(&plane))?
+                    };
+                    let meeting = match meeting {
+                        Some(reach) => Some(reach),
+                        None => cross(net::CornerStart::Carried)?,
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -6576,8 +6700,36 @@ fn corner(
                         joined
                     } else {
                         let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                        touching_corner(b, at, p, &faces, (m, n), q)?
+                        touching_corner(b, at, p, &faces, (m, n), net::Third::Implicit(q))?
                     };
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // three nets (two walls of a shell under a lip's, whose walls meet theirs at
+                // a crease): where the three cross, or, for two of them that touch along
+                // their edge, where that edge carried on crosses the third
+                (&[], [], [l, m, n]) => {
+                    let cross = |start| net::three_nets_meet(l, m, n, p, start);
+                    let mut meeting = cross(net::CornerStart::Vertex)?;
+                    if meeting.is_none() {
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        let &[f, g, h] = faces.as_slice() else {
+                            return Err(refuse());
+                        };
+                        for (pair, nets, third) in [
+                            ([f, g], (*l, *m), n),
+                            ([f, h], (*l, *n), m),
+                            ([g, h], (*m, *n), l),
+                        ] {
+                            let third = net::Third::Net(third);
+                            meeting = touching_corner(b, at, p, &pair, nets, third)?;
+                            if meeting.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if meeting.is_none() {
+                        meeting = cross(net::CornerStart::Carried)?;
+                    }
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
@@ -6789,7 +6941,7 @@ fn touching_corner(
     p: Vec3,
     faces: &[FaceId],
     (m, n): (&net::Net, &net::Net),
-    q: &Implicit,
+    q: net::Third,
 ) -> Result<Option<f64>> {
     let [f, g] = faces else {
         return Ok(None);
@@ -6919,6 +7071,9 @@ pub struct LocalReach {
     /// ([`quadric::Radical::crosses`]): they meet at an angle, even where the faces were
     /// tangent in the input.
     pub crossing: Vec<crate::topology::EdgeId>,
+    /// How far each edge's two new surfaces meet from it, along it and at its corners, where
+    /// something beside it moved: within `reach`. None for an edge of `apart`.
+    pub edges: Vec<(crate::topology::EdgeId, f64)>,
 }
 
 /// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
@@ -8384,7 +8539,7 @@ mod tests {
             normal: Vec3::X,
             raw: Vec3::X,
         };
-        let guess = std::cell::Cell::new(None);
+        let guess = LineStart::default();
         let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
             Ok(plane_net_piece(over, mid, dt, into, &net, &guess))
         };
@@ -8471,7 +8626,7 @@ mod tests {
             normal: n.unitize().unwrap(),
             raw: n,
         };
-        let guess = std::cell::Cell::new(None);
+        let guess = LineStart::default();
         let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
             Ok(plane_net_piece(over, mid, dt, tilted, &net, &guess))
         };
@@ -10824,7 +10979,7 @@ mod tests {
         let mut surfaces = exact_bits(&Exact::Plane(plane)).unwrap();
         surfaces.extend(exact_bits(&Exact::Net(net.clone())).unwrap());
         let calls = std::cell::Cell::new(0_usize);
-        let guess = std::cell::Cell::new(None);
+        let guess = LineStart::default();
         let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
             calls.set(calls.get() + 1);
             Ok(plane_net_piece(over, mid, dt, plane, &net, &guess))

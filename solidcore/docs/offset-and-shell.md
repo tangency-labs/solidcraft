@@ -522,10 +522,15 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. In a local operation the trace can fail far from the edge, where a surface folds
+  over itself: it is then made once more over the part of each surface near the edge
+  (`near_edge`, twice the face's reach).
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
-  offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image
+  offset cuts it. A wall's whole surface can run on to where it bends tighter than it is moved,
+  and folds, and the two offsets part there or the trace between them stalls: in a local operation
+  the trim is then carried on once more, no farther than twice the faces' reach (`within_reach`),
+  and held to the same distance. At a vertex where those cuts are tangential it ends at the vertex's image
   V + d n(V) instead, where the curve passes nearest it: at a lamina edge's vertex, between two
   faces on one plane, and at a smooth vertex, where every edge is a tangent sector (a round's
   rail meeting the tangent edge between its support and the next round) or a sheet's free edge

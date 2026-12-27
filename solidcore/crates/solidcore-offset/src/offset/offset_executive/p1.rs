@@ -289,6 +289,11 @@ pub struct OffsetExecutive {
     /// (not upstream, #37378) whether such skins are taken out ([`Self::set_drop_swallowed`]).
     drop_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
+    /// How far from a face's edges and corners its new surface meets its neighbours' in a local
+    /// operation, by face use: the margin above without the neighbours' own move.
+    faceuse_meeting_reaches: BTreeMap<FaceuseId, f64>,
+    /// The same of one original edge ([`Self::edge_meeting_reach`]).
+    edge_meeting_reaches: BTreeMap<EdgeId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
     /// when the local surfaces are set and when the relations are cleared.
@@ -473,6 +478,8 @@ impl OffsetExecutive {
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
+            faceuse_meeting_reaches: BTreeMap::new(),
+            edge_meeting_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
@@ -1081,6 +1088,8 @@ impl OffsetExecutive {
         self.blend_to_faces.remove_all();
         self.extension_reaches.clear();
         self.faceuse_extension_reaches.clear();
+        self.faceuse_meeting_reaches.clear();
+        self.edge_meeting_reaches.clear();
         self.edge_bounds.clear();
         self.covered_recesses.clear();
         self.crossing_edgeuses.clear();
@@ -1124,6 +1133,7 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
+        let mut meeting = None;
         let reach = if let Some(thread) = &self.thread_reach {
             thread.margin(face)
         } else if self.local_faces.is_empty() {
@@ -1164,18 +1174,27 @@ impl OffsetExecutive {
                 self.crossing_edgeuses
                     .extend(edge::edgeuses(original, e, None, None)?);
             }
+            for &(e, reach) in found.iter().flat_map(|r| &r.edges) {
+                let reach = reach.max(original.tolerance());
+                let held = self.edge_meeting_reaches.entry(e).or_insert(reach);
+                *held = held.max(reach);
+            }
             // A new edge must cross each neighbouring surface's boundary, not sit on it:
             // the mate and the intersection identify points within the body's tolerance,
             // so a crossing shorter than that is indistinguishable from touching the
             // boundary, and the extension reaches at least that far. With nothing moved
             // beside the face (a face given the plane through its own edges), this floor
             // is the only margin (the offset branch's is the offset's size).
+            meeting = found.as_ref().map(|r| r.reach.max(original.tolerance()));
             found.map_or(0.0, |r| (r.reach + r.shift).max(original.tolerance()))
         };
         self.extension_reaches.insert(face, reach);
         let (primary, mate) = crate::topology::face::p2::faceuses(original, face)?;
         for faceuse in [Some(faceuse), primary, mate].into_iter().flatten() {
             self.faceuse_extension_reaches.insert(faceuse, reach);
+            if let Some(meeting) = meeting {
+                self.faceuse_meeting_reaches.insert(faceuse, meeting);
+            }
         }
         Ok(())
     }
@@ -1377,17 +1396,43 @@ impl OffsetExecutive {
     /// The margin the surface of offset face `face` is extended by: the reach of the
     /// original face use it was made from.
     pub(super) fn offset_extension_margin(&self, face: FaceId) -> f64 {
-        let reaches: Vec<f64> = self
-            .faceuse_to_faces
+        self.recorded_reach(face)
+            .unwrap_or_else(|| self.body_extension_reach())
+    }
+
+    /// The largest reach recorded for the original face uses offset face `face` was made from.
+    fn recorded_reach(&self, face: FaceId) -> Option<f64> {
+        self.faceuse_to_faces
             .firsts(face)
             .iter()
             .filter_map(|faceuse| self.faceuse_extension_reaches.get(faceuse).copied())
-            .collect();
-        if reaches.is_empty() {
-            self.body_extension_reach()
-        } else {
-            reaches.into_iter().fold(0.0, f64::max)
-        }
+            .reduce(f64::max)
+    }
+
+    /// [`Self::offset_extension_margin`] of offset face `face` in a local operation where it
+    /// bounds how far from the face's edges and corners its new surface meets a neighbour's:
+    /// `None` for a face no reach was recorded for, and in a thread's operation, whose walls
+    /// meet the caps farther along their turns than the margin
+    /// ([`crate::offset::screw_reach::ThreadReach::turns`]).
+    pub(super) fn proved_meeting_reach(&self, face: FaceId) -> Option<f64> {
+        (!self.has_thread_reach())
+            .then(|| {
+                self.faceuse_to_faces
+                    .firsts(face)
+                    .iter()
+                    .filter_map(|faceuse| self.faceuse_meeting_reaches.get(faceuse).copied())
+                    .reduce(f64::max)
+            })
+            .flatten()
+    }
+
+    /// How far from original edge `edge` its new curve and that curve's ends are, in a local
+    /// operation: the bounds its faces' reaches were proved with, along it and at its corners.
+    /// `None` where none was recorded, and in a thread's operation, as
+    /// [`Self::proved_meeting_reach`].
+    pub(super) fn edge_meeting_reach(&self, edge: EdgeId) -> Option<f64> {
+        let reach = self.edge_meeting_reaches.get(&edge).copied();
+        reach.filter(|_| !self.has_thread_reach())
     }
 
     /// Synchronizes mapped edge ranges, splitting offset edges at the other side's
