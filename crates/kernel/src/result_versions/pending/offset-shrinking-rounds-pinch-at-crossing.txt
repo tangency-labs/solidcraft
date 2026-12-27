@@ -1,1 +1,0 @@
-offset: the round Move/Offset Faces puts back passes no cross-section at a curve knot outside its edge, and rounds it puts back that all shrink to the vertex where they meet end there with no corner patch (#35160)
