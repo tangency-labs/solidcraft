@@ -3218,9 +3218,7 @@ impl Body {
         // lose this answer when an unrelated face had no internal point.
         let form = self.exact_form("face internal point")?;
         let (body, order) = &*form;
-        guard("face internal point", || {
-            body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e))
-        })
+        guard("face internal point", || body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e)))
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
