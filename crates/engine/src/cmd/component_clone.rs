@@ -335,17 +335,20 @@ pub(super) struct Source<'a> {
     /// Another design than the target: the copy can't point at anything outside it (it is
     /// refused, saying what), and the user parameters it uses come along.
     pub other_design: bool,
+    /// The design's configuration table is to come too (Break Link, into a design that has
+    /// none): the parameters it names are copied with those the features use.
+    pub with_configs: bool,
 }
 
 impl<'a> Source<'a> {
     /// The session's own design.
     pub fn of(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false, with_configs: false }
     }
 
     /// Another live session's design (e.g., Break Link).
     pub fn other_design(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true, with_configs: false }
     }
 
     /// What was copied in another design.
@@ -355,6 +358,7 @@ impl<'a> Source<'a> {
             model: SourceModel::Copied(&copy.model),
             pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves),
             other_design: true,
+            with_configs: false,
         }
     }
 }
@@ -368,9 +372,14 @@ enum Destination {
 }
 
 /// What a copy made besides its reply: the names the user parameters it brought got, by their
-/// names in the source.
+/// names in the source, and what each thing of the source became (for its configuration table).
 pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
+    pub config_maps: solidcraft_doc::config::ConfigCloneMaps,
+    pub joints: BTreeMap<u64, u64>,
+    /// Why the parameters only the configuration table names were left behind, and with them
+    /// the table ([`Source::with_configs`]).
+    pub table_refused: Option<String>,
 }
 
 /// The rule a sheet metal feature names; `None` inside: the design's own default.
@@ -476,7 +485,8 @@ fn bring_sheet_rules(
 
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
-/// name is taken. `assigned`: each copy's name with the material its body is made of in `source`.
+/// name is taken. Each brings its contact properties (`material.contact`), and one that differs in
+/// them is another material. `assigned`: each copy's name with the material its body is made of in `source`.
 pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)]) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
     for (new, used) in assigned {
@@ -493,8 +503,12 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                         .and_then(|rest| rest.strip_suffix(')'))
                         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
                 };
+                let contact = source.material_contact(&definition.name);
                 let same_values = |m: &&solidcraft_doc::UserMaterial| {
-                    m.density == definition.density && m.appearance == definition.appearance && m.physical_card == definition.physical_card
+                    m.density == definition.density
+                        && m.appearance == definition.appearance
+                        && m.physical_card == definition.physical_card
+                        && scratch.doc.material_contact(&m.name) == contact
                 };
                 let materials = &scratch.doc.user_materials;
                 // Its own name first, then a numbered copy an earlier paste made.
@@ -515,6 +529,7 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                         }
                         let name = material.name.clone();
                         scratch.doc_mut().user_materials.push(material);
+                        scratch.doc_mut().set_material_contact(&name, contact);
                         name
                     }
                 };
@@ -525,6 +540,18 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
         scratch.doc_mut().materials.insert(new.clone(), name);
     }
     Ok(())
+}
+
+/// The contact properties (`material.contact`) `source` gives the built-in materials its `bodies`
+/// are made of, for each this design has none of its own for.
+pub(super) fn bring_built_in_contacts<'a>(scratch: &mut Session, source: &Document, bodies: impl IntoIterator<Item = &'a String>) {
+    if source.material_contacts.is_empty() {
+        return;
+    }
+    let used: std::collections::BTreeSet<String> = bodies.into_iter().map(|body| source.body_material(body)).collect();
+    for material in used {
+        scratch.doc_mut().take_built_in_contact(source, &material);
+    }
 }
 
 /// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
@@ -1318,6 +1345,7 @@ fn build_to(
     }
     // From another design, the user parameters the copy uses come along (and the ones they use),
     // renamed `w_2` where this design has a `w` already.
+    let mut table_refused = None;
     if origin.other_design {
         // The plastic rules that come along with the bodies use parameters too.
         let rules: Vec<_> = bodies
@@ -1361,16 +1389,14 @@ fn build_to(
                 c.metadata.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).map(solidcraft_doc::text_params::references).unwrap_or_default();
             quantity.into_iter().chain(number)
         });
+        // So does the configuration table, where it comes too.
+        let table_parameters = if origin.with_configs { source.configs.parameter_names() } else { Vec::new() };
         // A design copied into a component (Break Link) brings its joints and motion studies, which
         // follow its parameters, not this design's parameters of the same names.
         let part_expressions = part_expressions.chain(into.map(|_| motion_expressions(source)).unwrap_or_default());
-        copy_user_parameters(
-            &mut scratch,
-            source,
-            &feats,
-            rule_expressions.chain(image_expressions).chain(mirror_expressions).chain(part_expressions).chain(move_expressions).collect(),
-            &mut parameters,
-        )?;
+        let others: Vec<String> =
+            rule_expressions.chain(image_expressions).chain(mirror_expressions).chain(part_expressions).chain(move_expressions).collect();
+        table_refused = copy_parameters_with_table(&mut scratch, source, &feats, others, table_parameters, &mut parameters)?;
         for new in components.values() {
             if into == Some(*new) {
                 continue;
@@ -1676,6 +1702,7 @@ fn build_to(
         let assigned: Vec<(String, String)> =
             bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
         bring_materials(&mut scratch, source, &assigned)?;
+        bring_built_in_contacts(&mut scratch, source, bodies.keys());
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.
@@ -1796,7 +1823,8 @@ fn build_to(
         }
     }
     // Typed configuration and assembly helpers preserve original targets (another design's
-    // configurations stay with it: this design's table has its own targets).
+    // configurations stay with it: this design's table has its own targets; Break Link gives a
+    // design without a table the linked one's afterwards, `with_configs`).
     let config_columns_before = scratch.doc.configs.columns.len();
     let cloned_config_sources: Vec<(usize, solidcraft_doc::config::ConfigFaceTarget)> = if !origin.other_design {
         let mut expected_targets: BTreeMap<(String, u64, String), solidcraft_doc::config::ConfigFaceTarget> = BTreeMap::new();
@@ -2464,8 +2492,9 @@ fn build_to(
         notices,
         param_warnings: Vec::new(),
     })?;
+    let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters }))
+    Ok((scratch, out, Copied { parameters, config_maps, joints: joint_map, table_refused }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`
@@ -2686,6 +2715,31 @@ fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), p
     a.joints.append(&mut copied.joints);
     a.links.append(&mut copied.links);
     a.studies.append(&mut copied.studies);
+}
+
+/// [`copy_user_parameters`] with those a configuration table names (`table`) too. Where only the
+/// table's don't fit, the others are copied without them and the reply says why.
+fn copy_parameters_with_table(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    others: Vec<String>,
+    table: Vec<String>,
+    parameters: &mut BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    if table.is_empty() {
+        return copy_user_parameters(scratch, source, feats, others, parameters).map(|()| None);
+    }
+    let before = parameters.clone();
+    let all = others.iter().cloned().chain(table).collect();
+    // It refuses before it changes `scratch`.
+    let Err(why) = copy_user_parameters(scratch, source, feats, all, parameters) else { return Ok(None) };
+    *parameters = before;
+    copy_user_parameters(scratch, source, feats, others, parameters)?;
+    Ok(Some(match why {
+        crate::EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    }))
 }
 
 /// The user parameters copied features use (their expressions, their dimensions' and those placing

@@ -700,10 +700,11 @@ straight edge N runs onto both. Its rib lies on F0 from one rail to S, where the
 line run on past the vertex, and on F1 from S to the other rail; the cap is split along N's line
 (`notch_split` in `fillet_corner/topology/nx1_end.rs`). A constant convex round takes this way where
 the plain End leaves an open body. A constant concave round takes it wherever a fold between two
-flat faces starts at the vertex and the blended edge crosses both within 45 degrees of square: an
-End on F0 alone would carry F0 across the fold, over the wall beyond it. A face that leans further
-is the underside of an overhang, and the round ends on the first face continued. A chamfer and a
-variable round still end on one face. Test: `blend.rs`
+flat faces starts at the vertex, exactly four edges meet there, and the blended edge crosses both faces
+within 45 degrees of square: an End on F0 alone would carry F0 across the fold, over the wall beyond it.
+It also takes it where N run on enters the blended edge's run (the corner between two chamfers,
+solidcraft#41234). Elsewhere a face that leans further is the underside of an overhang, and the round ends
+on the first face continued. A variable round still ends on one face. Test: `blend.rs`
 `a_round_in_an_inside_corner_ends_on_both_slopes_of_a_fold`.
 
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
@@ -1297,6 +1298,14 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
+A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
+wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
+any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
+Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
+
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
 manifold edges locally concave at those parameters; whole-edge samples cannot establish this
@@ -1326,6 +1335,14 @@ of floor narrower than the tolerance, is built the same way: the sliver is consu
 chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
+
+A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
+groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
+the round of the part with the strip taken out and the sides extended to meet behind it, where
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
 
 ### 3.5 Refusals name the size that fits
 

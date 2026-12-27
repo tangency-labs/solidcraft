@@ -1,0 +1,1 @@
+blend: a round on both floor edges of a narrow groove, too large to touch the floor, builds as one round between the sides, where it was refused (#22150)
