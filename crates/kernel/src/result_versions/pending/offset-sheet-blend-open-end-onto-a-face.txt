@@ -1,0 +1,1 @@
+offset: Move and Offset Faces put the rounds of a surface body back with the same fillet code, which now refuses a round or chamfer whose contact line, run on past an open end of the blend, reaches another face, rather than building it without that face (#41078)
