@@ -192,6 +192,7 @@ impl Preview {
 
     pub(super) fn paint(&self, app: &SolveApp, painter: &egui::Painter, proj: &Proj, frame: Option<u64>) {
         if self.shown
+            && !app.session.model.is_stale()
             && let Some(cache) = &self.cache
             && frame == Some(cache.frame)
             && cache.revision == app.session.revision

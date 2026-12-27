@@ -94,6 +94,7 @@ pub struct Tool {
     pub(crate) fields: Draft,
     /// The placed one being edited.
     pub(crate) editing: Option<u64>,
+    zone: zone::Preview,
     /// Its plane: None follows the screen until it is placed.
     pub(crate) on: Option<On>,
     /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle.
@@ -105,7 +106,6 @@ pub struct Tool {
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
-    zone: zone::Preview,
 }
 
 impl Tool {
@@ -114,12 +114,12 @@ impl Tool {
             what: What::Gdt,
             fields: Draft::new(kind),
             editing: None,
+            zone: Default::default(),
             on: None,
             at: None,
             moving: false,
             clicked: None,
             component: 0,
-            zone: Default::default(),
         }
     }
 
