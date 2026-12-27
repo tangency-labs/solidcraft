@@ -30,6 +30,12 @@ const EXPORT_SVG_CONTRACT: TypedContract<ExportSvgParams> = TypedContract::new()
 
 /// A command's reply as JSON, built from the type its output schema describes so the two can't
 /// drift apart.
+/// An insert's `angle` in degrees, refused when a design file could not hold it as radians (the
+/// group's axis and a text's turn keep it, and the file holds no number past 1e9).
+fn angle_within_file(degrees: f64, cmd: &str) -> Result<f64> {
+    crate::schema::sketch_import::AngleDegrees::within_file(degrees).map_err(|why| bad(cmd, format!("`angle` {why}")))
+}
+
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
@@ -684,7 +690,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             (Some(k), _) | (None, Some(k)) => k,
             (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
         };
-        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let angle = angle_within_file(p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0), cmd)?.to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
         // `at_z` moves the placed drawing up or down, as `at` moves it across.
         let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
@@ -757,7 +763,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     };
     let k = from_size.or_else(|| num(p, "scale")).filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0);
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let pivot = match str_(p, "align") {
@@ -792,6 +800,22 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     } else {
         geom
     };
+    // A text keeps its own turn (an SVG `rotate(90)` is a quarter turn) and takes the insert's `angle`
+    // on top of it; the design stores the sum, and a file holds no angle past 1e9 radians.
+    if let Some(sum) = geom
+        .iter()
+        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + angle) } else { None })
+        .find(|a| a.abs() > solidcraft_doc::format::MAX_REAL)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`angle` {:e} degrees turns a text of the drawing to {sum:e} radians, past the {:e} radians a design file holds: give a smaller angle",
+                angle.to_degrees(),
+                solidcraft_doc::format::MAX_REAL
+            ),
+        ));
+    }
     // A dense SVG/DXF (a floorplan) can yield far more entities than a sketch takes; refuse
     // before adding so the message names the cap and what reduces it (#10874). Scale alone does
     // not shrink the count; `simplify` does.
@@ -1099,7 +1123,9 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let flip = match p.get("flip").filter(|v| !v.is_null()) {
@@ -3133,6 +3159,51 @@ EOF
             p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
             assert!(s.execute("sketch.insert_svg", &p).is_err(), "{bad}");
         }
+        // An angle that a design file cannot hold as radians (1e9) was taken into the group's axis, and
+        // the design then saved but did not open again: "damaged design: the number 1.7e298 is out of
+        // range". It is refused, naming the parameter and the number, and the design is as it was.
+        let before = s.doc.to_json();
+        for (angle, said) in [(1e300, "1e300"), (-1e12, "-1e12")] {
+            for (id, text) in [("sketch.insert_svg", PLATE), ("sketch.insert_dxf", RECT_DXF)] {
+                let e = s.execute(id, &json!({"text": text, "group": true, "angle": angle})).unwrap_err().to_string();
+                assert!(e.contains("`angle`") && e.contains(said) && e.contains("1e9"), "{id}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{id} {said}: the refused insert changed the design");
+            }
+        }
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "group": true, "angle": 5.0e10})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "an angle near the limit opens again");
+    }
+
+    /// A drawing's text keeps its own turn on top of the insert's `angle`, and the design stores the
+    /// sum: an angle that is within 1e9 radians by itself but not with the text's quarter turn was
+    /// accepted, and the saved design did not open again. One of the two signs adds to the quarter
+    /// turn, so it is refused; the other, and any angle of a drawing without text, stays accepted.
+    #[test]
+    fn an_insert_angle_that_with_a_texts_own_turn_passes_the_file_limit_is_refused() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10" transform="rotate(90 5 20)">Hi</text></svg>"#;
+        let edge = solidcraft_doc::format::MAX_REAL.to_degrees();
+        let mut refused = 0;
+        for angle in [edge, -edge] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let before = s.doc.to_json();
+            match s.execute("sketch.insert_svg", &json!({"text": svg, "angle": angle})) {
+                Ok(_) => {
+                    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "angle {angle:e}: the saved design does not open again")
+                }
+                Err(e) => {
+                    refused += 1;
+                    let e = e.to_string();
+                    assert!(e.contains("`angle`") && e.contains("radians"), "{e}");
+                    assert_eq!(s.doc.to_json(), before, "the refused insert changed the design");
+                }
+            }
+        }
+        assert_eq!(refused, 1, "exactly the sign that adds to the text's own turn is refused");
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "angle": edge})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
     }
 
     /// A 20 × 10 rectangle drawn at (10, 10) on a 100 × 50 sheet.
