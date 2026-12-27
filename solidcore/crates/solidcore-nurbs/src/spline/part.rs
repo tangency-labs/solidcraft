@@ -25,7 +25,7 @@ const KNOT_REACH: f64 = 1e-9;
 /// The shortest part, as a share of the domain.
 const SHORTEST: f64 = 1e-9;
 /// The share of a span below which a part of it is one place.
-const ONE_PLACE: f64 = 1.0 / (1_u64 << 50) as f64;
+const ONE_POINT: f64 = 1.0 / (1_u64 << 50) as f64;
 /// Two places this near each other, as a share of a span, are one found from both sides of a joint.
 const SAME_PLACE: f64 = 1e-7;
 /// The most parts looked at for each span, on average. A span is halved at the places where the
@@ -908,7 +908,7 @@ impl CurveSpans {
                 };
                 let (start, end) = (near(a, c.first().copied()), near(b, c.last().copied()));
                 best = best.min(start.off).min(end.off);
-                let run = if b - a <= ONE_PLACE {
+                let run = if b - a <= ONE_POINT {
                     Run::Level
                 } else {
                     run_of(&c, rounding)
