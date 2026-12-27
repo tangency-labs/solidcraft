@@ -2689,6 +2689,206 @@ const UPRIGHT_TAKES: f64 = 2.928_640_141_197_417_4;
 /// A numeric integration of the three forms gives the three values within 1e-13.
 const ARC_AND_UPRIGHT_ADD: f64 = 2.286_113_083_610_301_6;
 
+/// A regular ring with inner apothem 6, outer apothem 10 and height 4. Vertex 0
+/// lies on +x; foot and upright picks lie on straight edges, away from ends.
+fn mitred_foot_ring(n: u32) -> (Body, Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let beta = std::f64::consts::PI / f64::from(n);
+    let polygon = |apothem: f64| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let theta = 2.0 * beta * f64::from(i);
+                [
+                    apothem * det::cos(theta) / det::cos(beta),
+                    apothem * det::sin(theta) / det::cos(beta),
+                ]
+            })
+            .collect()
+    };
+    let inner = polygon(6.0);
+    let body = boolean(
+        prism(&polygon(10.0), 4.0),
+        prism(&inner, 4.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let feet = inner
+        .iter()
+        .zip(inner.iter().cycle().skip(1))
+        .map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0])
+        .collect();
+    let uprights = inner.iter().map(|p| [p[0], p[1], 2.0]).collect();
+    (body, feet, uprights)
+}
+
+/// For beta = pi/n the round's plan R has area A = r^2 (tan beta - beta). Both chamfer faces
+/// run on under the round, so its foot is at z = c + min(s1, s2), s1 and s2 the distances from
+/// the two walls; it adds (h - c) A - m, m the integral of min(s1, s2) over R.
+/// In bisector coordinates the upper half of R is 0 <= v <= r sin beta,
+/// v tan beta <= u <= r sec beta - sqrt(r^2 - v^2), and min = u cos beta - |v| sin beta, so
+/// m = r^3 [(tan beta + 2 sin beta) / 3 - beta]. For a square m/r^3 = 1/3 + sqrt(2)/3 - pi/4.
+fn mitred_foot_round_integrals(n: u32, r: f64) -> (f64, f64) {
+    let beta = std::f64::consts::PI / f64::from(n);
+    (
+        r * r * (det::tan(beta) - beta),
+        r * r * r * ((det::tan(beta) + 2.0 * det::sin(beta)) / 3.0 - beta),
+    )
+}
+
+/// Areas of the chamfer planes (outward normal down at 45 degrees) and the top.
+fn mitred_foot_areas(body: &Body) -> (Vec<f64>, f64) {
+    let order = body.own_order();
+    let mut chamfers = Vec::new();
+    let mut top = 0.0;
+    for face in 0..order.faces.len() {
+        let Some(normal) = body.face_plane_normal(&order, face).unwrap() else {
+            continue;
+        };
+        let [_, _, nz] = normal.value;
+        if (nz + std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9 {
+            chamfers.push(body.face_area(&order, face, 1e-12).unwrap());
+        }
+        if (nz - 1.0).abs() < 1e-9 {
+            top += body.face_area(&order, face, 1e-12).unwrap();
+        }
+    }
+    (chamfers, top)
+}
+
+/// #41234: both lower end planes continue under an inside corner round. Each
+/// chamfer gains half R, with area A/sqrt(2) on its sloping plane; the top gains
+/// all A, exactly as with no bottom chamfers. Reversing the picks changes nothing.
+#[test]
+fn an_inside_corner_round_ends_on_both_mitred_foot_chamfers() {
+    all_fixes();
+    for (n, c, r) in [
+        (4, 0.5, 2.0),
+        (4, 1.0, 1.0),
+        (6, 0.5, 2.0),
+        (6, 1.0, 3.0),
+        (6, 0.5, 4.0),
+    ] {
+        let (area, moment) = mitred_foot_round_integrals(n, r);
+        for reverse in [false, true] {
+            let (body, feet, uprights) = mitred_foot_ring(n);
+            let mut picks = [
+                edge_at(&body, feet[0]),
+                edge_at(&body, *feet.last().unwrap()),
+            ];
+            if reverse {
+                picks.reverse();
+            }
+            blend(&body, Blend::Chamfer, &picks, &[c], &[], Corners::Filled).unwrap();
+            let before = body.volume(1e-12).unwrap();
+            let (old_chamfers, old_top) = mitred_foot_areas(&body);
+            let old_faces = body.own_order().faces.len();
+            assert_eq!(old_chamfers.len(), 2);
+            let picked = edge_at(&body, uprights[0]);
+            blend(&body, Blend::Round, &[picked], &[r], &[], Corners::Filled).unwrap();
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "n={n}, c={c}, r={r}: {report}");
+            let added = body.volume(1e-12).unwrap() - before;
+            let want = (4.0 - c) * area - moment;
+            assert!(
+                (added - want).abs() < 1e-7,
+                "n={n}, c={c}, r={r}: {added} vs {want}"
+            );
+            // the round's own face, and nothing beside the chamfers it ends on
+            assert_eq!(body.own_order().faces.len(), old_faces + 1);
+            let (chamfers, top) = mitred_foot_areas(&body);
+            assert_eq!(chamfers.len(), 2);
+            for got in chamfers {
+                let want = old_chamfers[0] + area * std::f64::consts::FRAC_1_SQRT_2;
+                assert!((got - want).abs() < 1e-7, "chamfer: {got} vs {want}");
+            }
+            assert!(
+                (top - old_top - area).abs() < 1e-7,
+                "top: {top} vs {}",
+                old_top + area
+            );
+        }
+    }
+}
+
+/// Three and four wall corners in one call have disjoint plans, so their
+/// volumes add. Each chamfer gains A/sqrt(2) at each of its two ends.
+#[test]
+fn three_and_four_inside_corners_end_on_all_their_foot_chamfers_together() {
+    all_fixes();
+    for n in [3, 4] {
+        for c in [0.5, 1.0] {
+            let r = 1.0;
+            let (area, moment) = mitred_foot_round_integrals(n, r);
+            for reverse in [false, true] {
+                let (body, feet, uprights) = mitred_foot_ring(n);
+                let mut picks: Vec<_> = feet.iter().map(|&p| edge_at(&body, p)).collect();
+                if reverse {
+                    picks.reverse();
+                }
+                blend(&body, Blend::Chamfer, &picks, &[c], &[], Corners::Filled).unwrap();
+                let before = body.volume(1e-12).unwrap();
+                let (old_chamfers, old_top) = mitred_foot_areas(&body);
+                let mut picks: Vec<_> = uprights.iter().map(|&p| edge_at(&body, p)).collect();
+                if reverse {
+                    picks.reverse();
+                }
+                blend(&body, Blend::Round, &picks, &[r], &[], Corners::Filled).unwrap();
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                let added = body.volume(1e-12).unwrap() - before;
+                let want = f64::from(n) * ((4.0 - c) * area - moment);
+                assert!(
+                    (added - want).abs() < 1e-7,
+                    "n={n}, c={c}: {added} vs {want}"
+                );
+                let (chamfers, top) = mitred_foot_areas(&body);
+                assert_eq!(chamfers.len(), n as usize);
+                for got in chamfers {
+                    let want = old_chamfers[0] + area * std::f64::consts::SQRT_2;
+                    assert!((got - want).abs() < 1e-7, "chamfer: {got} vs {want}");
+                }
+                assert!((top - old_top - f64::from(n) * area).abs() < 1e-7);
+            }
+        }
+    }
+}
+
+/// Convex control: the two planes already cut a box's bottom corner round.
+/// For r=1, min(s1,s2) <= 1-1/sqrt(2) < c, so the removed height is
+/// h-c+min(s1,s2). Its moment is r^3 (1/3-pi/4+sqrt(2)/3), from the two
+/// coordinate moments r^3 (5/6-pi/4) less the max moment above.
+#[test]
+fn an_outside_corner_round_keeps_its_two_chamfer_end_and_top() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let area = 1.0 - pi / 4.0;
+    let moment = 1.0 / 3.0 - pi / 4.0 + std::f64::consts::SQRT_2 / 3.0;
+    for c in [0.5, 1.0] {
+        for reverse in [false, true] {
+            let body = make_box([0.0; 3], [20.0, 20.0, 4.0]).unwrap();
+            let mut picks = [
+                edge_at(&body, [10.0, 0.0, 0.0]),
+                edge_at(&body, [0.0, 10.0, 0.0]),
+            ];
+            if reverse {
+                picks.reverse();
+            }
+            blend(&body, Blend::Chamfer, &picks, &[c], &[], Corners::Filled).unwrap();
+            let before = body.volume(1e-12).unwrap();
+            let (_, old_top) = mitred_foot_areas(&body);
+            let picked = edge_at(&body, [0.0, 0.0, 2.0]);
+            blend(&body, Blend::Round, &[picked], &[1.0], &[], Corners::Filled).unwrap();
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            let removed = before - body.volume(1e-12).unwrap();
+            let want = (4.0 - c) * area + moment;
+            assert!((removed - want).abs() < 1e-7, "c={c}: {removed} vs {want}");
+            let (_, top) = mitred_foot_areas(&body);
+            assert!((old_top - top - area).abs() < 1e-7);
+        }
+    }
+}
+
 /// #35737: each of the two edges alone is chamfered, with the volumes above.
 #[test]
 fn a_hollow_quarter_cylinder_s_arc_and_upright_are_chamfered_alone() {
