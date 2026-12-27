@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A level sheet `Floor`, z = 0 over x from -30 to -5, `width` wide about y = 0, and an upright one,
 /// `Wall`, on x = 0 over y from -30 to 30 and z from `foot` up 20. With `foot` 4 mm they stop 5 and 4
@@ -148,7 +149,7 @@ fn a_curve_cut_short_at_an_edge_that_cant_run_on_is_told() {
     let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
     assert_eq!(wires.len(), 2, "the arc on each side of the notch");
     for p in wires.iter().flat_map(|w| &w.pts) {
-        assert!((p.x.hypot(p.y) - 20.0).abs().max(p.z.abs()) < 1e-3 && p.y.abs() > 5.0 - 1e-3, "{p:?}");
+        assert!((p.x.det_hypot(p.y) - 20.0).abs().max(p.z.abs()) < 1e-3 && p.y.abs() > 5.0 - 1e-3, "{p:?}");
     }
 }
 

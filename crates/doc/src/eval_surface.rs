@@ -949,7 +949,12 @@ pub(super) fn eval(
             } else {
                 crate::plain(faces)
             };
-            let made = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            // A trim at the kept side the match could not keep is named in the warning: the face
+            // is rebuilt without it, as before such trims were carried (#34302).
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            if let Some(trims) = trims {
+                append_warning(warning, trims);
+            }
             // The result is the rebuilt face alone: a body of several faces loses the others.
             let lost = mb.body.face_count().saturating_sub(made.face_count());
             if lost > 0 {
@@ -2931,7 +2936,8 @@ fn round_to_solid_face(
 /// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
 /// written where it is refused). `false`, and nothing written, where they are not sewn along whole
 /// edges and `partway` does not let the round end there. Refused too where a further side of the
-/// surface is left short of several faces ([`SeamSides`]): some may be there for that side alone.
+/// surface is left short of several faces that are cut along it ([`SeamSides`]): some may be there
+/// for that side alone. (Where they aren't cut there, none was taken for it.)
 fn round_to_faces(
     st: &mut ModelState,
     f: &Feature,
@@ -2955,7 +2961,7 @@ fn round_to_faces(
     };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
     let (ts, tf, further, free) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take, true)?;
-    let left_short = further.iter().find_map(kernel::FurtherSide::note);
+    let left_short = further.iter().filter(|side| side.there == kernel::OtherThere::Cut).find_map(kernel::FurtherSide::note);
     sides.told(further, free);
     if let Some(why) = left_short.filter(|_| faces.body.face_count() > 1) {
         return Err(DocError::Invalid(why));
@@ -3195,8 +3201,10 @@ fn several_trim(
 fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, sides: &SeamSides) -> Result<Traced> {
     let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
         for (tool, tool_picks) in tools {
-            // What is left free beside one of several may be joined to another: not said.
-            let (kept, _, further, _) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend, sides.take, false)?;
+            // What is left free beside one of several may be joined to another: not said. Nor is an
+            // end left short where the one it heads toward isn't cut.
+            let (kept, _, mut further, _) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend, sides.take, false)?;
+            further.retain(|side| side.left_short.is_none() || side.there != kernel::OtherThere::Uncut);
             sides.also_told(further);
             cut = Traced::step(kept, &[&cut]);
         }

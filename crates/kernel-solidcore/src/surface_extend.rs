@@ -2223,7 +2223,7 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
 /// inside, or the work was stopped: all of it on this thread (cancelled, or its allowance spent),
 /// or the one call that failed, whose own allowance ran out ([`KernelError::Stopped`]).
-fn halts(e: &KernelError) -> bool {
+pub(crate) fn halts(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || stopped()
 }
 
