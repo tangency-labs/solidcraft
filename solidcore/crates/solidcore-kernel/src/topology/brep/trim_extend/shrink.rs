@@ -311,9 +311,8 @@ fn shared_end(nb: &Use, before: bool) -> f64 {
 /// cut by the moved edge `moved` (module docs): at the moved edge's end `end` (its parameter
 /// `end_t`) where that lies on the neighbour; else at the moved edge's crossing nearest the
 /// shared vertex along the neighbour; else where `carry` (the moved edge carried on past that
-/// end, by a length, made only then) crosses it, nearest the shared vertex: carried on by the
-/// `near` length first, and by the `whole` one where that meets nothing, kept in `carried`. `None`
-/// where none meets it past the tolerance from its far end: the moved edge passes it.
+/// end, made only then) crosses it, nearest the shared vertex. `None` where none meets it past
+/// the tolerance from its far end: the moved edge passes it.
 fn cut(
     k: &Kernel,
     nb: &Use,
@@ -321,8 +320,7 @@ fn cut(
     moved: &Curve,
     (end, end_t): (Point3, f64),
     carried: &mut Option<Curve>,
-    carry: impl Fn(f64) -> Result<Curve>,
-    [near, whole]: [f64; 2],
+    carry: impl FnOnce() -> Result<Curve>,
     tol: f64,
 ) -> Result<Option<Cut>> {
     let shared = shared_end(nb, before);
@@ -368,23 +366,14 @@ fn cut(
             added: None,
         }));
     }
-    let mut found = Vec::new();
-    let mut met = None;
     if carried.is_none() {
-        for long in [near.min(whole), whole] {
-            let on = carry(long)?;
-            found = meetings(k, &nb.curve, &on, tol)?;
-            met = nearest(&found);
-            *carried = Some(on);
-            if met.is_some() || long >= whole {
-                break;
-            }
-        }
-    } else if let Some(on) = carried.as_ref() {
-        found = meetings(k, &nb.curve, on, tol)?;
-        met = nearest(&found);
+        *carried = Some(carry()?);
     }
-    let (Some(met), Some(on)) = (met, carried.as_ref()) else {
+    let Some(on) = carried.as_ref() else {
+        return Ok(None);
+    };
+    let found = meetings(k, &nb.curve, on, tol)?;
+    let Some(met) = nearest(&found) else {
         return Ok(None);
     };
     let (p, t, along) = soonest(&found, met, tol);
@@ -557,7 +546,7 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// a chamfer, a round at the corner, a groove's side) goes. `None` where it
 /// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
 /// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
-/// by, of the lengths `reach` ([`cut`]). A corner past a short edge is read by the chord to the moved edge ([`way_to`]), so past
+/// by. A corner past a short edge is read by the chord to the moved edge ([`way_to`]), so past
 /// half a turn of a curved face it can be misread.
 fn side_met(
     k: &Kernel,
@@ -566,8 +555,7 @@ fn side_met(
     (v, step): (Point3, Vec3),
     moved: &Curve,
     (end, end_t): (Point3, f64),
-    carry: impl Fn(f64) -> Result<Curve>,
-    reach: [f64; 2],
+    carry: impl Fn() -> Result<Curve>,
     tol: f64,
 ) -> Result<Option<Met>> {
     let mut carried: Option<Curve> = None;
@@ -592,17 +580,7 @@ fn side_met(
         if along < -SMOOTH {
             return Ok(Some(Met::Inner(i)));
         }
-        let found = cut(
-            k,
-            u,
-            before,
-            moved,
-            (end, end_t),
-            &mut carried,
-            &carry,
-            reach,
-            tol,
-        )?;
+        let found = cut(k, u, before, moved, (end, end_t), &mut carried, &carry, tol)?;
         // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
         // bends the way the edge moves: up to the cut, or all of it
         if passed == 0 && along <= SMOOTH {
@@ -777,6 +755,31 @@ fn started_at(k: &Kernel, c: &Curve, at: f64) -> Result<Curve> {
         &mut pieces,
         None,
     )?))
+}
+
+/// The geodesic on `s` over `dom` leaving `from` along `along`, `reach` long: a moved edge carried
+/// on past its end. One many times round a tall narrow face does not settle; it is made shorter
+/// then, down to `least`, for it meets the edge it is cut by near its start.
+///
+/// # Errors
+///
+/// Those of [`geodesic`].
+fn settled(
+    k: &Kernel,
+    (s, dom): (&Surface, &Extent2d),
+    (from, along): (Point3, Vec3),
+    [least, reach]: [f64; 2],
+    tol: f64,
+) -> Result<Curve> {
+    let mut long = reach;
+    loop {
+        match geodesic(k, s, dom, from, along, long, tol) {
+            Err(SolidError::NotConverged { .. }) if long > least => {
+                long = (0.25 * long).max(least);
+            }
+            made => return made,
+        }
+    }
 }
 
 /// The plane curve `c` offset `distance` to its right seen from `normal`, within `tol`
@@ -1008,16 +1011,19 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     } else {
         (ivl.max(), ivl.min())
     };
-    let carry = |from: Point3, along: Vec3, long: f64| -> Result<Curve> {
+    let carry = |from: Point3, along: Vec3| -> Result<Curve> {
         if plane {
-            Ok(Curve::from(create_line_segment(from, from + along * long)?))
+            Ok(Curve::from(create_line_segment(from, from + along * size)?))
         } else {
-            geodesic(k, &on, &on_dom, from, along, long, tol)
+            settled(
+                k,
+                (&on, &on_dom),
+                (from, along),
+                [GROWTH * distance, size],
+                tol,
+            )
         }
     };
-    // no farther at first than the surface is continued: a geodesic many times round a tall narrow
-    // face does not settle, and the neighbour is met near by
-    let reach = [if plane { size } else { GROWTH * distance }, size];
 
     // the loop from the edge after the picked one round to the one before it, and the seam a closed
     // edge is joined to it by
@@ -1062,8 +1068,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             (v0, inward(v0, false)?),
             &moved,
             (m0, mt0),
-            |long| carry(m0, away0, long),
-            reach,
+            || carry(m0, away0),
             tol,
         )?;
         let last = side_met(
@@ -1073,8 +1078,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             (v1, inward(v1, true)?),
             &moved,
             (m1, mt1),
-            |long| carry(m1, away1, long),
-            reach,
+            || carry(m1, away1),
             tol,
         )?;
         // both sides cut on one edge, or the walks crossed: nothing of the face between them

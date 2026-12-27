@@ -1034,8 +1034,8 @@ fn an_arc_at_an_inner_corner_of_a_cylinder_is_refused() {
 /// ellipse of semiaxes 10 and sqrt(109), unrolled z = 400 + 3 sin(s / 10), which meets both rulings
 /// at the slope 0.3. Pulled back 1 the moved edge is short of either ruling and carried on to it,
 /// 0.3 along its own line. With a = atan(0.3) the strip's area is the edge's length, less a for its
-/// turn of 2 a, and 0.3 / 2 more at either end. The ruling is met near by: a geodesic as long as
-/// the face's outline would run 80 radians round, and does not settle.
+/// turn of 2 a, and 0.3 / 2 more at either end. A geodesic as long as the face's outline would
+/// run 80 radians round, and does not settle: a shorter one is made, which meets the ruling.
 #[test]
 fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
     let mut k = Kernel::default();
