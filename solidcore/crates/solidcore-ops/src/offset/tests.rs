@@ -26698,6 +26698,7 @@ struct FoldAtRound {
     slopes: [f64; 2],
 }
 
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 impl FoldAtRound {
     /// The half angle between the walls, the unit vector half way between them, and whether the
     /// corner is an inside one.
@@ -26868,6 +26869,7 @@ impl FoldAtRound {
 /// wall beside it. The round kept its end on both halves, and the moved one came out with the
 /// fold still running into the round (150944.654 at 3.608) or the move was refused.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_rounded_inside_corner_follows_the_top_s_fold_off_it() {
     let part = FoldAtRound {
         left: -25.576_630_803_967_86,
@@ -26890,6 +26892,7 @@ fn a_rounded_inside_corner_follows_the_top_s_fold_off_it() {
 
 /// The same at an outside corner, under a valley and under a ridge.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_rounded_outside_corner_follows_the_top_s_fold_off_it() {
     for slopes in [[-0.4, 0.45], [0.35, -0.2]] {
         let part = FoldAtRound {
@@ -26911,6 +26914,7 @@ fn a_rounded_outside_corner_follows_the_top_s_fold_off_it() {
 /// first wall instead of the second, and the round would stop short of the top: such a move is
 /// refused, as before, and never comes out wrong.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_round_beside_a_steep_wall_is_right_or_refused() {
     for (down, slopes) in [(-24.0, [-0.51, 0.25]), (-35.0, [-0.36, -0.06])] {
         let part = FoldAtRound {
