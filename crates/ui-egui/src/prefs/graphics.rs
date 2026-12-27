@@ -163,7 +163,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:dark_parts_shading", response.rect);
             let response = setting::viewport_material_finish(app, ui).backing_on_hover_text(tr!(app, "prefs.viewport_material_finish_help"));
             crate::scenario::publish_target("prefs:viewport_material_finish", response.rect);
-            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui)).response.on_hover_text(format!(
+            ui.add_enabled_ui(app.preferences.viewport_material_finish, |ui| look_choice(app, ui)).response.backing_on_hover_text(format!(
                 "{}\n\n{}",
                 tr!(app, "prefs.viewport_look_help"),
                 tr!(app, "prefs.viewport_look_even_help")

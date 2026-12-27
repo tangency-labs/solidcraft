@@ -5366,7 +5366,14 @@ pub fn set(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Valu
 }
 
 /// All fallible preference checks finish before any application or file write.
-fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn apply_preferences(app: &mut SolveApp, mut new: Prefs, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    // Asked into or out of the even light, ambient occlusion goes with the look, as the look's own
+    // control sets it (#31154): it darkens faces, and that light leaves none dark. One asked for is kept.
+    let even = |look| look == ViewportLook::Even;
+    let asked = p.get("viewport_look").is_some() && p.get("ambient_occlusion").is_none();
+    if asked && even(new.viewport_look) != even(app.preferences.viewport_look) {
+        new.ambient_occlusion = new.viewport_look == ViewportLook::Studio;
+    }
     if new.graphics_backend != app.preferences.graphics_backend {
         save_graphics_backend(app, &new.graphics_backend)?;
     }

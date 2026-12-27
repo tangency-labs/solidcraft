@@ -9531,10 +9531,7 @@ mod glass_tests {
             let lit = (view, [0.0, 0.0, 10.0, 1.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * 100u16)]);
             middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
         };
-        let Some(middle) = seen(0.0, 0.0) else {
-            eprintln!("skipped: no GPU");
-            return;
-        };
+        let Some(middle) = seen(0.0, 0.0) else { return };
         assert!((60..200).contains(&middle[1]), "the face is drawn, not the white behind it: {middle:?}");
         for (x, y) in [(1.0, 0.0), (-1.0, 0.5), (0.0, -1.5)] {
             let off = seen(x, y).unwrap();
@@ -9547,22 +9544,10 @@ mod glass_tests {
     /// under white at 150 %, where a plain scale would show both white. Skipped without a GPU.
     #[test]
     fn a_bright_even_light_keeps_bright_faces_apart() {
-        // The face passes through the origin and rises by `slope` along x.
         let seen = |slope: f32, percent: u16| {
-            let n = [-slope / (1.0 + slope * slope).sqrt(), 0.0, 1.0 / (1.0 + slope * slope).sqrt()];
-            let mut b = BlockBuilder::default();
-            b.triangle([[-9.0, -9.0, -9.0 * slope], [9.0, -9.0, 9.0 * slope], [0.0, 9.0, 0.0]], [n; 3], PaletteIndex(0), TriClass::Opaque);
-            let scene = GpuScene {
-                palette: Arc::new(Palette::with_stable(vec![[255, 255, 255, 255]])),
-                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
-                ..GpuScene::default()
-            };
-            let view = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
-            let lit = (view, [0.0, 0.0, 100.0, 0.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * percent)]);
-            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
+            white_in_the_even_light(slope, [-slope / (1.0 + slope * slope).sqrt(), 0.0, 1.0 / (1.0 + slope * slope).sqrt()], percent)
         };
         if seen(0.0, 100).is_none() {
-            eprintln!("skipped: no GPU");
             return;
         }
         // The light straight on: 0.45 + 0.46 * 0.716 + 0.14 * 0.704 + 0.14 * 0.581 = 0.959. Turned 30
@@ -9574,6 +9559,32 @@ mod glass_tests {
                 assert!((got - want).abs() < 0.012, "{percent} %, slope {slope}: {got}, not {want}");
             }
         }
+    }
+
+    /// #31154: a lamp behind a face takes nothing from its light. A face seen almost from its edge, lit
+    /// down and to the left (n = -0.766, -0.643, 0.01), has the second lamp well behind it, and shows the
+    /// other two alone: 0.45 + 0.46 * 0.004 + 0.14 * 0.529 = 0.526. Were that lamp taken off, it would
+    /// show 0.442, darker than the half the light promises. Skipped without a GPU.
+    #[test]
+    fn a_lamp_behind_a_face_takes_nothing_from_the_even_light() {
+        let Some(got) = white_in_the_even_light(0.0, [-0.766, -0.643, 0.01], 100) else { return };
+        let got = f64::from(got[1]) / 255.0;
+        assert!((got - 0.526).abs() < 0.012, "{got}");
+    }
+
+    /// The middle pixel of a white face shaded with the normal `n`, in the even light at `percent`. The
+    /// face passes through the origin and rises by `slope` along x. `None` without a GPU.
+    fn white_in_the_even_light(slope: f32, n: [f32; 3], percent: u16) -> Option<[u8; 4]> {
+        let mut b = BlockBuilder::default();
+        b.triangle([[-9.0, -9.0, -9.0 * slope], [9.0, -9.0, 9.0 * slope], [0.0, 9.0, 0.0]], [n; 3], PaletteIndex(0), TriClass::Opaque);
+        let scene = GpuScene {
+            palette: Arc::new(Palette::with_stable(vec![[255, 255, 255, 255]])),
+            blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+            ..GpuScene::default()
+        };
+        let view = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
+        let lit = (view, [0.0, 0.0, 100.0, 0.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * percent)]);
+        middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
     }
 
     /// [`middle_pixel_with_layers`] in a view of its own: its matrix, its eye and its sky.
@@ -9590,7 +9601,13 @@ mod glass_tests {
         (view_proj, eye, sky): ([[f32; 4]; 4], [f32; 4], [f32; 4]),
     ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
-        let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(why) => {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &why);
+                return None;
+            }
+        };
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
         let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
         assert!(r.oit.is_some(), "this device does order-independent transparency");

@@ -1206,6 +1206,27 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }
 
+/// #31154: asked for by name, the even light turns ambient occlusion off and leaving it sets it as the
+/// next look has it, as the look's control in Preferences does. One asked for together with the look
+/// stays, and so does one set while the look stays as it is.
+#[test]
+fn asking_for_the_even_light_turns_ambient_occlusion_off() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    assert!(app.preferences.ambient_occlusion, "on in the clean studio");
+    for (asked, occlusion) in [
+        (json!({"viewport_look": "even"}), false),
+        (json!({"viewport_look": "studio"}), true),
+        (json!({"viewport_look": "even"}), false),
+        (json!({"viewport_look": "classic"}), false),
+        (json!({"viewport_look": "even", "ambient_occlusion": true}), true),
+        (json!({"viewport_look": "even", "viewport_even_light": 120}), true),
+        (json!({"viewport_look": "studio", "ambient_occlusion": false}), false),
+    ] {
+        crate::prefs::set(&mut app, &asked).unwrap();
+        assert_eq!(app.preferences.ambient_occlusion, occlusion, "{asked}");
+    }
+}
+
 /// #31154: a saved brightness no version can have set reads as the default, so it does not refuse a
 /// later change of another preference.
 #[test]
