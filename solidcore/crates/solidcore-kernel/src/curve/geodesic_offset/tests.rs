@@ -619,6 +619,68 @@ fn a_geodesic_ends_past_the_seam_however_little() {
     }
 }
 
+/// The same on tubes over an ellipse, where the box's tolerance (1e-4 of the parameter) is a length
+/// that grows with the tube: half axes 12 (the seam's) and 8, the end 0.001 past the seam, and 1200
+/// and 800, 0.1 past. The end lies on the ellipse as far past the seam as the length says (the arc
+/// there is its own height to a hundred-millionth of it).
+#[test]
+fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let k = Kernel::default();
+    for (a, b, past) in [(12.0, 8.0, 1e-3), (12.0, 8.0, 5e-5), (1200.0, 800.0, 0.1)] {
+        // the circle's points and knots, stretched along x and y
+        let circle = crate::primitive::api_curves::create_arc(Vec3::ZERO, 1.0, 0.0, 360.0).unwrap();
+        let (knots, counts) = circle.knots(None).unwrap();
+        let knots: Vec<f64> = knots
+            .iter()
+            .zip(&counts)
+            .flat_map(|(x, m)| (0..*m).map(|_| *x))
+            .collect();
+        let net: Vec<Vec<CPoint>> = circle
+            .control_points()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                [0.0, b]
+                    .map(|z| CPoint::new(p.x * a, p.y * b, z * p.w, p.w))
+                    .to_vec()
+            })
+            .collect();
+        let (n, m) = (net.len() - 1, knots.len() - 1);
+        let up = [0.0, 0.0, 1.0, 1.0];
+        let s = BSplineSurface::from_data(n, 1, 2, 1, m, 3, &net, &knots, &up).unwrap();
+        let s = Surface::from(s);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        // from 20 degrees before the seam: the length to it by Simpson's rule on 2000 parts
+        let h = f64::to_radians(20.0) / 2000.0;
+        let speed = |i: u32| {
+            let th = h * f64::from(i);
+            det::hypot(a * det::sin(th), b * det::cos(th))
+        };
+        let to_seam: f64 = (0..1000)
+            .map(|i| speed(2 * i) + 4.0 * speed(2 * i + 1) + speed(2 * i + 2))
+            .sum::<f64>()
+            * h
+            / 3.0;
+        for way in [1.0, -1.0] {
+            let th = f64::to_radians(20.0);
+            let from = Vec3::new(a * det::cos(th), -way * b * det::sin(th), 0.5 * b);
+            let along = Vec3::new(a * det::sin(th), way * b * det::cos(th), 0.0);
+            let long = to_seam + past;
+            let g = geodesic_from(&k, &s, &dom, from, along, long, 1e-6)
+                .unwrap_or_else(|e| panic!("{a} {past} {way}: {e:?}"));
+            let end = g.curve.evaluate_point(&k, long).unwrap();
+            let y = past / b;
+            let want = Vec3::new(a * (1.0 - y * y).sqrt(), way * past, 0.5 * b);
+            assert!(
+                end.distance(want) <= 5e-6,
+                "{a} {past} {way}: {end:?} not {want:?}"
+            );
+        }
+    }
+}
+
 /// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
 /// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long. The
 /// shortest steps over the whole length, a fiftieth of a radius, are too long to settle the part it
