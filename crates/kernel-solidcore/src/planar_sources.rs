@@ -369,13 +369,13 @@ pub(super) fn descriptor_cost(source: &FaceSource) -> Option<usize> {
 impl Body {
     /// Preserve uniquely certified unchanged planar construction supports.
     pub fn with_preserved_planar_sources(self, input: &Body) -> Result<Self> {
-        self.map_planar_sources(&[input], None, None, &[], false)
+        self.map_planar_sources(&[input], None, None, &[], false, &[])
     }
 
     /// Generate distinct outer/inner roles from the exact original supports of
     /// an inside shell. Generated rims and curved walls are intentionally absent.
     pub(crate) fn with_shell_planar_sources(self, input: &Body, thickness: f64, open: &[Vec3]) -> Result<Self> {
-        self.map_planar_sources(&[input], Some(thickness), None, open, false)
+        self.map_planar_sources(&[input], Some(thickness), None, open, false, &[])
     }
 
     /// Retain exact shell roles, and construction roles for Cut, only on unchanged
@@ -385,7 +385,7 @@ impl Body {
         if !input.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| boolean_source(s, constructed))) {
             return Ok(self_);
         }
-        self_.map_planar_sources(&[input], None, Some(tool), &[], constructed)
+        self_.map_planar_sources(&[input], None, Some(tool), &[], constructed, &[])
     }
 
     /// Retain exact construction and shell roles through a Union from every operand, only on
@@ -396,10 +396,33 @@ impl Body {
         if !operands.iter().any(|input| input.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| boolean_source(s, true)))) {
             return Ok(self_);
         }
-        self_.map_planar_sources(operands, None, None, &[], true)
+        self_.map_planar_sources(operands, None, None, &[], true, &[])
     }
 
-    fn map_planar_sources(mut self, inputs: &[&Body], shell: Option<f64>, blocker: Option<&Body>, open: &[Vec3], constructed: bool) -> Result<Self> {
+    /// The certified planar supports of `input` on the faces an offset of some of its faces left
+    /// where they were: a sketch on a cap keeps its face when a wall beside the cap is moved. The
+    /// faces moved are on `landed` now. They are named by nothing here, and a face they came to
+    /// lie level with keeps no name either, as the two can't be told apart by their plane. The
+    /// body is as it was where the supports can't be carried: an offset that was built is never
+    /// refused for them.
+    pub(crate) fn with_unmoved_planar_sources(self, input: &Body, landed: &[Plane]) -> Self {
+        // The faces stay as the offset made them: pieces of one cap it left side by side are not
+        // joined here, so an offset gives the same faces with or without the names.
+        let protected = self.regularization_protected || input.regularization_protected;
+        let kept = Body { regularization_protected: true, ..self.clone() };
+        kept.map_planar_sources(&[input], None, None, &[], false, landed).map_or(self, |named| Body { regularization_protected: protected, ..named })
+    }
+
+    /// `landed`: planes that name no face of the result, whatever support lies on them.
+    fn map_planar_sources(
+        mut self,
+        inputs: &[&Body],
+        shell: Option<f64>,
+        blocker: Option<&Body>,
+        open: &[Vec3],
+        constructed: bool,
+        landed: &[Plane],
+    ) -> Result<Self> {
         // Every boolean (a Cut's tool, or a Union's second operand) leaves the result with
         // faces whose support no input role describes.
         let boolean = blocker.is_some() || inputs.len() > 1;
@@ -421,7 +444,7 @@ impl Body {
         let at = Resolution::of(&self);
         let opening_tolerance = if shell.is_some() { inputs.iter().map(|input| input.size()).fold(0., f64::max) * 1e-4 + 1e-6 } else { 0. };
         let mapped = guard("exact planar support lineage", || {
-            let mut competing = Vec::new();
+            let mut competing = landed.to_vec();
             for plane in blocker.map(actual_planes).transpose()?.into_iter().flatten().flatten() {
                 // A cut's tool face enters the result turned round (the wall of the hollow it
                 // leaves), so it competes only with a face on its plane facing against it: a
