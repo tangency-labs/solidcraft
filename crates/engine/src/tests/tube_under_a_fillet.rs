@@ -978,6 +978,49 @@ fn a_chamfer_s_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
     assert!((after - before).abs() < 1e-3, "{after} against {before}");
 }
 
+/// #39498, #39580: a countersunk hole that leans by half a degree, in a wall lower than the round or
+/// chamfer at its foot. The opening runs along the hole's axis from the countersink's rim, which lies on
+/// the wall and so is not square to the axis. It started from a circle square to it, which left a
+/// ledge up to a few hundredths of a millimetre wide round the rim. The part is the one with the hole
+/// made last, by volume and by area.
+#[test]
+fn the_opening_over_a_leaning_countersunk_hole_has_no_ledge() {
+    let section = json!([[-60, -22], [4, -22], [4, 6], [0, 6], [0, 0], [-60, 0]]);
+    let lean = 0.5_f64.to_radians();
+    let (sin, cos) = (lean.det_sin(), lean.det_cos());
+    let round = ("solid.fillet", json!({"edges": [[3, 0, 0]], "radius": 9}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 8}));
+    for axis in [[0.0, -cos, sin], [sin, -cos, 0.0]] {
+        for blend in [&round, &chamfer] {
+            let part = |hole_first: bool| {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 100, "operation": "new", "body_name": "B"}));
+                if !hole_first {
+                    run(&mut s, blend.0, blend.1.clone());
+                }
+                // the hole, its countersink 0.5 deep, and the space over that
+                let down = |deep: f64| [50.0 - axis[0] * deep, -axis[1] * deep, 2.5 - axis[2] * deep];
+                let hole = json!({"base": down(2.0), "axis": axis, "radius": 1, "height": 40, "operation": "cut", "targets": ["B"]});
+                run(&mut s, "solid.cylinder", hole);
+                widen_mouth(&mut s, down(0.5), axis, [1.0, 1.5, 0.5], true);
+                let over = json!({"base": down(0.0), "axis": axis, "radius": 1.5, "height": 40, "operation": "cut", "targets": ["B"]});
+                run(&mut s, "solid.cylinder", over);
+                if hole_first {
+                    run(&mut s, blend.0, blend.1.clone());
+                }
+                let body = run(&mut s, "inspect.measure", json!({}))["bodies"][0].clone();
+                (body["volume_mm3"].as_f64().unwrap(), body["area_mm2"].as_f64().unwrap())
+            };
+            let (after, before) = (part(true), part(false));
+            assert!((after.0 - before.0).abs() < 1e-3, "{} {axis:?}: volume {} against {}", blend.0, after.0, before.0);
+            assert!((after.1 - before.1).abs() < 1e-3, "{} {axis:?}: area {} against {}", blend.0, after.1, before.1);
+        }
+    }
+}
+
 /// `steps` (commands with their parameters) on a new design, and its volume.
 fn built(steps: &[(&str, serde_json::Value)]) -> Result<f64> {
     let mut s = Session::default();
