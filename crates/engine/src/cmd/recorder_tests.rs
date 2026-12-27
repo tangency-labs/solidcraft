@@ -443,3 +443,95 @@ fn recorder_strips_view_rebinds_sketch_and_compound_feature_tags() {
     assert!(sweep_ts.contains("face_body: body1"), "{sweep_ts}");
     assert!(sweep_ts.contains("targets: [body1]"), "{sweep_ts}");
 }
+
+#[test]
+fn recorder_rebinds_planes_axes_points_components_origins_and_joints() {
+    let mut rec = crate::recorder::Recorder::default();
+    rec.start(None, None, None, false);
+
+    let plane_spec = crate::find_command("construct.plane.offset").unwrap();
+    let axis_spec = crate::find_command("construct.axis.two_planes").unwrap();
+    let point_spec = crate::find_command("construct.point.three_planes").unwrap();
+    let comp_spec = crate::find_command("component.create").unwrap();
+    let activate_spec = crate::find_command("component.activate").unwrap();
+    let origin_spec = crate::find_command("joint.origin").unwrap();
+    let joint_spec = crate::find_command("joint.create").unwrap();
+    let limits_spec = crate::find_command("joint.limits").unwrap();
+    let sketch_spec = crate::find_command("sketch.create").unwrap();
+    let revolve_spec = crate::find_command("solid.revolve").unwrap();
+
+    rec.note_command(plane_spec, &json!({ "base": "XY", "offset": 12 }), &json!({ "name": "Plane2" }), true, false, None, None, None);
+    rec.note_command(sketch_spec, &json!({ "plane": "Plane2" }), &json!({ "name": "Sketch2" }), true, false, None, None, None);
+    rec.note_command(axis_spec, &json!({ "plane1": "Plane2", "plane2": "XZ" }), &json!({ "name": "Axis2" }), true, false, None, None, None);
+    rec.note_command(revolve_spec, &json!({ "axis": "Axis2", "angle": 180 }), &json!({}), true, false, None, None, None);
+    rec.note_command(
+        point_spec,
+        &json!({ "plane1": "Plane2", "plane2": "XZ", "plane3": "YZ" }),
+        &json!({ "name": "Point2" }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    rec.note_command(
+        point_spec,
+        &json!({ "plane1": "Plane2", "point1": "Point2", "plane2": "XZ", "plane3": "YZ" }),
+        &json!({ "name": "Point3" }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    rec.note_command(comp_spec, &json!({}), &json!({ "name": "Component2" }), true, false, None, None, None);
+    rec.note_command(activate_spec, &json!({ "component": "Component2" }), &json!({}), true, false, None, None, None);
+    rec.note_command(origin_spec, &json!({ "component": "Component2" }), &json!({ "origin": "Origin2" }), true, false, None, None, None);
+    rec.note_command(
+        joint_spec,
+        &json!({ "type": "revolute", "a": "Origin2", "b": "Origin1" }),
+        &json!({ "name": "Revolute Joint2" }),
+        true,
+        false,
+        None,
+        None,
+        None,
+    );
+    rec.note_command(limits_spec, &json!({ "joint": "Revolute Joint2", "min": 0, "max": 90 }), &json!({}), true, false, None, None, None);
+
+    let ts = rec.emit_typescript();
+    assert!(ts.contains("const plane1 = step1.name ?? \"Plane2\";"), "{ts}");
+    assert!(ts.contains("plane: plane1"), "{ts}");
+    assert!(ts.contains("plane1: plane1"), "{ts}");
+    assert!(ts.contains("const axis1 = step3.name ?? \"Axis2\";"), "{ts}");
+    assert!(ts.contains("axis: axis1"), "{ts}");
+    assert!(ts.contains("const point1 = step5.name ?? \"Point2\";"), "{ts}");
+    assert!(ts.contains("point1: point1"), "{ts}");
+    assert!(ts.contains("const comp1 = step7.name ?? \"Component2\";"), "{ts}");
+    assert!(ts.contains("component: comp1"), "{ts}");
+    assert!(ts.contains("const origin1 = step9.origin ?? \"Origin2\";"), "{ts}");
+    assert!(ts.contains("a: origin1"), "{ts}");
+    assert!(ts.contains("const joint1 = step10.name ?? \"Revolute Joint2\";"), "{ts}");
+    assert!(ts.contains("joint: joint1"), "{ts}");
+
+    // Live replay: auto-named construction plane on occupied design replays on empty design.
+    let mut s = strict_session();
+    s.execute("construct.plane.offset", &json!({ "base": "XY", "offset": 5 })).unwrap();
+    s.execute("recorder.start", &json!({ "name": "AutoPlane" })).unwrap();
+    let pl = s.execute("construct.plane.offset", &json!({ "base": "XY", "offset": 15 })).unwrap();
+    let pl_name = pl["name"].as_str().unwrap().to_owned();
+    assert_eq!(pl_name, "Plane2");
+    s.execute("sketch.create", &json!({ "plane": pl_name })).unwrap();
+    s.execute("sketch.circle.center", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({ "distance": 10, "operation": "new" })).unwrap();
+    s.execute("recorder.stop", &json!({})).unwrap();
+    let expected = volume_mm3(&mut s);
+
+    let live_ts = s.recorder.emit_typescript();
+    assert!(live_ts.contains("const plane1 = step1.name ?? \"Plane2\";"), "{live_ts}");
+    assert!(live_ts.contains("plane: plane1"), "{live_ts}");
+    let mut fresh = strict_session();
+    fresh.execute("recorder.replay", &json!({ "source": live_ts })).unwrap();
+    assert!((volume_mm3(&mut fresh) - expected).abs() < 1e-3);
+}

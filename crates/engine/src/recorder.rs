@@ -40,6 +40,46 @@ pub enum RecorderState {
     Paused,
 }
 
+/// Kind of named resource created by a recorded command and rebound in emitted TypeScript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceKind {
+    Sketch,
+    Plane,
+    Axis,
+    Point,
+    Component,
+    Joint,
+    Origin,
+}
+
+impl ResourceKind {
+    const fn var_prefix(self) -> &'static str {
+        match self {
+            Self::Sketch => "sketch",
+            Self::Plane => "plane",
+            Self::Axis => "axis",
+            Self::Point => "point",
+            Self::Component => "comp",
+            Self::Joint => "joint",
+            Self::Origin => "origin",
+        }
+    }
+
+    const fn reply_key(self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Sketch | Self::Plane | Self::Axis | Self::Point | Self::Component | Self::Joint => "name",
+        }
+    }
+}
+
+/// One named resource created by a command (`reply.name` or `reply.origin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedResource {
+    pub kind: ResourceKind,
+    pub name: String,
+}
+
 /// One captured command step in the Recording IR.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedStep {
@@ -53,11 +93,11 @@ pub struct RecordedStep {
     /// TypeScript binds created bodies to local variables instead of hardcoding `Body3`.
     pub created_bodies: Vec<String>,
     /// Feature id created by this command (from `reply.feature`), used so emitted TypeScript
-    /// rebinds topology face/edge tags like `F6:+z` and `F6:+z|F6:-x`.
+    /// rebinds topology face/edge tags like `F6:+z`, `F6:+z|F6:-x`, and `F4:+z@F7.1`.
     pub created_feature: Option<u64>,
-    /// Sketch name created by this command (from `reply.name` on `sketch.create*`), used so
-    /// emitted TypeScript rebinds `sketch: "Sketch2"` when replayed on a different design.
-    pub created_sketch: Option<String>,
+    /// Named resource created by this command (sketch, construction plane/axis/point, component,
+    /// joint, or joint origin), rebound when referenced by later steps.
+    pub created_resource: Option<CreatedResource>,
     /// Stable undo snapshot id created by this command, if it pushed an undo step.
     pub undo_step_id: Option<StepId>,
 }
@@ -261,9 +301,7 @@ impl Recorder {
         self.next_id = self.next_id.saturating_add(1);
         let created_bodies = extract_created_bodies(reply);
         let created_feature = reply.get("feature").and_then(Value::as_u64);
-        let created_sketch = matches!(spec.id, "sketch.create" | "sketch.create3d")
-            .then(|| reply.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
-            .flatten();
+        let created_resource = created_resource_for(spec.id, reply);
         self.steps.push(RecordedStep {
             id,
             enabled: true,
@@ -273,7 +311,7 @@ impl Recorder {
             params: cleaned,
             created_bodies,
             created_feature,
-            created_sketch,
+            created_resource,
             undo_step_id,
         });
         self.bump();
@@ -297,20 +335,21 @@ impl Recorder {
         let _ = writeln!(out);
         let bindable: BTreeSet<&'static str> = script_api::script_commands().into_iter().collect();
 
-        // Collect all body names, sketch names, and `F<id>:` topology references used by later
+        // Collect all body names, named resources (sketches, construction planes/axes/points,
+        // components, joints, joint origins), and `F<id>:` topology references used by later
         // steps so we bind newly created resources to local variables (`step1`, `body1`, `sketch1`).
         let mut referenced_bodies = BTreeSet::new();
-        let mut referenced_sketches = BTreeSet::new();
+        let mut referenced_resources = BTreeSet::new();
         let mut referenced_features = BTreeSet::new();
         for step in &enabled {
             collect_referenced_bodies(&step.params, &mut referenced_bodies);
-            collect_referenced_sketches(&step.params, &mut referenced_sketches);
+            collect_referenced_resources(&step.params, &mut referenced_resources);
             collect_referenced_features(&step.params, &mut referenced_features);
         }
 
         let mut bindings = EmitBindings::default();
         let mut next_body_var: usize = 1;
-        let mut next_sketch_var: usize = 1;
+        let mut next_resource_var: BTreeMap<ResourceKind, usize> = BTreeMap::new();
 
         for (i, step) in enabled.iter().enumerate() {
             if i > 0 {
@@ -329,9 +368,9 @@ impl Recorder {
             let to_bind_bodies: Vec<(usize, &String)> =
                 step.created_bodies.iter().enumerate().filter(|(_, name)| referenced_bodies.contains(name.as_str())).collect();
             let bind_feature = step.created_feature.filter(|fid| referenced_features.contains(fid));
-            let bind_sketch = step.created_sketch.as_ref().filter(|name| referenced_sketches.contains(name.as_str()));
+            let bind_resource = step.created_resource.as_ref().filter(|res| referenced_resources.contains(&(res.kind, res.name.clone())));
 
-            if to_bind_bodies.is_empty() && bind_feature.is_none() && bind_sketch.is_none() {
+            if to_bind_bodies.is_empty() && bind_feature.is_none() && bind_resource.is_none() {
                 let _ = writeln!(out, "{call};");
             } else {
                 let step_var = format!("step{step_num}");
@@ -346,12 +385,13 @@ impl Recorder {
                     let _ = writeln!(out, "const {var} = {step_var}.created_bodies?.[{idx}] ?? {fallback};");
                     bindings.body_vars.insert(body_name.clone(), var);
                 }
-                if let Some(sketch_name) = bind_sketch {
-                    let var = format!("sketch{next_sketch_var}");
-                    next_sketch_var = next_sketch_var.saturating_add(1);
-                    let fallback = serde_json::to_string(sketch_name).unwrap_or_else(|_| "\"Sketch1\"".to_owned());
-                    let _ = writeln!(out, "const {var} = {step_var}.name ?? {fallback};");
-                    bindings.sketch_vars.insert(sketch_name.clone(), var);
+                if let Some(res) = bind_resource {
+                    let counter = next_resource_var.entry(res.kind).or_insert(1);
+                    let var = format!("{}{}", res.kind.var_prefix(), *counter);
+                    *counter = counter.saturating_add(1);
+                    let fallback = serde_json::to_string(&res.name).unwrap_or_else(|_| "\"\"".to_owned());
+                    let _ = writeln!(out, "const {var} = {step_var}.{} ?? {fallback};", res.kind.reply_key());
+                    bindings.resource_vars.insert((res.kind, res.name.clone()), var);
                 }
             }
         }
@@ -394,6 +434,7 @@ fn is_replay_context_command(id: &str) -> bool {
     matches!(
         id,
         "sketch.create"
+            | "sketch.create3d"
             | "sketch.enter"
             | "sketch.finish"
             | "sketch.cancel"
@@ -481,8 +522,48 @@ fn is_body_list_key(key: &str) -> bool {
     matches!(key, "bodies" | "tools" | "solids" | "targets" | "participants")
 }
 
-fn is_sketch_key(key: &str) -> bool {
-    matches!(key, "sketch" | "path_sketch")
+fn created_resource_for(cmd_id: &str, reply: &Value) -> Option<CreatedResource> {
+    let kind = if matches!(cmd_id, "sketch.create" | "sketch.create3d") {
+        ResourceKind::Sketch
+    } else if cmd_id.starts_with("construct.plane.") {
+        ResourceKind::Plane
+    } else if cmd_id.starts_with("construct.axis.") {
+        ResourceKind::Axis
+    } else if cmd_id.starts_with("construct.point.") {
+        ResourceKind::Point
+    } else if cmd_id == "component.create" {
+        ResourceKind::Component
+    } else if matches!(cmd_id, "joint.create" | "joint.as_built") {
+        ResourceKind::Joint
+    } else if cmd_id == "joint.origin" {
+        ResourceKind::Origin
+    } else {
+        return None;
+    };
+    let name = reply.get(kind.reply_key()).and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
+    Some(CreatedResource { kind, name })
+}
+
+fn resource_key_kind(key: &str) -> Option<ResourceKind> {
+    match key {
+        "sketch" | "path_sketch" => Some(ResourceKind::Sketch),
+        "plane" | "base" | "plane1" | "plane2" | "plane3" => Some(ResourceKind::Plane),
+        "axis" | "axis1" | "axis2" => Some(ResourceKind::Axis),
+        "point" | "point1" | "point2" | "point3" => Some(ResourceKind::Point),
+        "component" | "parent" | "from" | "to" => Some(ResourceKind::Component),
+        "joint" | "joint1" | "joint2" => Some(ResourceKind::Joint),
+        "origin" | "a" | "b" => Some(ResourceKind::Origin),
+        _ => None,
+    }
+}
+
+fn resource_list_kind(key: &str) -> Option<ResourceKind> {
+    match key {
+        "planes" => Some(ResourceKind::Plane),
+        "components" => Some(ResourceKind::Component),
+        "joints" => Some(ResourceKind::Joint),
+        _ => None,
+    }
 }
 
 fn collect_referenced_bodies(value: &Value, out: &mut BTreeSet<String>) {
@@ -530,26 +611,34 @@ fn format_ts_key(key: &str) -> String {
 #[derive(Default)]
 struct EmitBindings {
     body_vars: BTreeMap<String, String>,
-    sketch_vars: BTreeMap<String, String>,
+    resource_vars: BTreeMap<(ResourceKind, String), String>,
     feature_vars: BTreeMap<u64, String>,
 }
 
-fn collect_referenced_sketches(value: &Value, out: &mut BTreeSet<String>) {
+fn collect_referenced_resources(value: &Value, out: &mut BTreeSet<(ResourceKind, String)>) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                if is_sketch_key(k)
+                if let Some(kind) = resource_key_kind(k)
                     && let Some(s) = v.as_str()
                 {
-                    out.insert(s.to_owned());
+                    out.insert((kind, s.to_owned()));
+                } else if let Some(kind) = resource_list_kind(k)
+                    && let Some(arr) = v.as_array()
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            out.insert((kind, s.to_owned()));
+                        }
+                    }
                 } else {
-                    collect_referenced_sketches(v, out);
+                    collect_referenced_resources(v, out);
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_referenced_sketches(item, out);
+                collect_referenced_resources(item, out);
             }
         }
         _ => {}
@@ -725,11 +814,27 @@ fn format_ts_field(key: &str, value: &Value, bindings: &EmitBindings, indent_ste
     {
         return var.clone();
     }
-    if is_sketch_key(key)
+    if let Some(kind) = resource_key_kind(key)
         && let Some(name) = value.as_str()
-        && let Some(var) = bindings.sketch_vars.get(name)
+        && let Some(var) = bindings.resource_vars.get(&(kind, name.to_owned()))
     {
         return var.clone();
+    }
+    if let Some(kind) = resource_list_kind(key)
+        && let Some(arr) = value.as_array()
+    {
+        let items: Vec<String> = arr
+            .iter()
+            .map(|item| {
+                if let Some(name) = item.as_str()
+                    && let Some(var) = bindings.resource_vars.get(&(kind, name.to_owned()))
+                {
+                    return var.clone();
+                }
+                format_ts_value(item, bindings, None, depth + 1)
+            })
+            .collect();
+        return format!("[{}]", items.join(", "));
     }
     if is_body_list_key(key)
         && let Some(arr) = value.as_array()
