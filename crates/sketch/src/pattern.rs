@@ -655,8 +655,7 @@ impl Sketch {
             else {
                 continue;
             };
-            let along = far - corner;
-            if (end - corner).dot(along) < 0.0 || (other - end).dot(along) <= 0.0 {
+            if !cad_geom::sketch::cut_leaves_line(corner, far, end, other) {
                 return Err(SketchError::Invalid("a fillet or chamfer of the pattern does not fit its corner at this size".into()));
             }
         }
@@ -732,16 +731,15 @@ impl Sketch {
             else {
                 continue;
             };
-            let Some((u, v)) = (fa - corner).normalized().zip((fb - corner).normalized()) else { continue };
             match kind {
-                CurveKind::Line { .. } => places.extend([(a, corner + u * pa.dist(corner)), (b, corner + v * pb.dist(corner))]),
+                CurveKind::Line { .. } => {
+                    let cut = |far: Vec2, end: Vec2| cad_geom::vec_geom::point_toward(corner, far, end.dist(corner));
+                    places.extend([(a, cut(fa, pa)), (b, cut(fb, pb))]);
+                }
                 CurveKind::Arc { c, .. } => {
-                    let (Some(centre), Some(middle)) = (self.point(*c), (u + v).normalized()) else { continue };
-                    let (r, cos) = (pa.dist(centre), u.dot(v));
-                    // The sine of half the angle between the lines, and the tangent of it.
-                    let (sin, tan) = (((1.0 - cos) / 2.0).max(0.0).sqrt(), ((1.0 - cos) / (1.0 + cos)).max(0.0).sqrt());
-                    if sin > 1e-9 && tan.is_finite() {
-                        places.extend([(a, corner + u * (r / tan)), (b, corner + v * (r / tan)), (*c, corner + middle * (r / sin))]);
+                    let Some(centre) = self.point(*c) else { continue };
+                    if let Some([ea, eb, ec]) = cad_geom::sketch::corner_round_places(corner, fa, fb, pa.dist(centre)) {
+                        places.extend([(a, ea), (b, eb), (*c, ec)]);
                     }
                 }
                 _ => {}
