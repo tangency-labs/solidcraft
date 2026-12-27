@@ -78,6 +78,12 @@
 //!   same lug lies across the wall's seam, its footprint then in the wall's outer loop and no
 //!   feature of this step's. A footprint found on a rail is refused only where some of it lies
 //!   past the rail, on the side of the blended edge (`clear_of_bands`).
+//! - **A boss on a curved face whose foot the ball rolls over onto.** Where a round reaches the
+//!   footprint of a boss with a rounded foot, its ball rolls on across the smooth rim onto that
+//!   foot (`FilletGeomType::TangentRollover`), and the sheet has a rail there too: nothing is to
+//!   be continued. The faces of such a round are not judged against the walls it rolls over
+//!   onto, nor against the footprint's edges on those (`rolls_on`); the footprint's other
+//!   edges and the boss's other walls are judged as before.
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -426,6 +432,8 @@ struct Feature {
     ground: FaceId,
     /// Copies of the footprint's edges.
     rim_curves: Vec<Curve>,
+    /// Per edge of the footprint, the wall beyond it.
+    rim_walls: Vec<FaceId>,
     /// Its walls are continued from its footprint to the round: a boss's down to a round that
     /// takes material off, a cut's up to one that adds it (`fills`). Otherwise its own walls
     /// meet the round.
@@ -1565,6 +1573,7 @@ impl FilletSession<'_> {
             } = site;
             let mut concave = 0usize;
             let mut walls: Vec<FaceId> = Vec::new();
+            let mut rim_walls: Vec<FaceId> = Vec::new();
             let mut manifold = true;
             for &e in &rim {
                 if is_concave_edge(k, self.objects.target, e)? {
@@ -1576,6 +1585,7 @@ impl FilletSession<'_> {
                     break;
                 };
                 let wall = if a == support { b } else { a };
+                rim_walls.push(wall);
                 if !walls.contains(&wall) {
                     walls.push(wall);
                 }
@@ -1665,6 +1675,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: false,
@@ -1694,6 +1705,7 @@ impl FilletSession<'_> {
                     support,
                     ground,
                     rim_curves,
+                    rim_walls,
                     continued,
                     fills,
                     on_curved_face: true,
@@ -1755,6 +1767,7 @@ impl FilletSession<'_> {
                 support,
                 ground,
                 rim_curves,
+                rim_walls,
                 continued,
                 fills,
                 on_curved_face: false,
@@ -1825,11 +1838,20 @@ impl FilletSession<'_> {
                     {
                         continue;
                     }
+                    // the edges the round does not roll over, with their nine points each
+                    let (mut curves, mut points) = (Vec::new(), Vec::new());
+                    let edges = feature.rim_curves.iter().zip(&feature.rim_walls);
+                    for ((curve, &wall), at) in edges.zip(rim_points.chunks(9)) {
+                        if !rolls_on(tangent_to, f, wall) || rolls_on(reach, f, wall) {
+                            curves.push(curve.clone());
+                            points.extend_from_slice(at);
+                        }
+                    }
                     let footprint = Footprint {
                         target: &*self.objects.target,
                         support: feature.support,
-                        rim_curves: &feature.rim_curves,
-                        rim_points: &rim_points,
+                        rim_curves: &curves,
+                        rim_points: &points,
                     };
                     if footprint.reached_by(k, sheet, f, on_tol)? {
                         // (a corner's face blends no one edge: which side its band is on is
