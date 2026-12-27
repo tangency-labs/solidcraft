@@ -5242,9 +5242,8 @@ fn motion_of_support(
 /// middle `centre + radius out` where that point lies on the other side of the moved centre. About a
 /// line through the middle that is so past a right angle and not before it.
 ///
-/// Told only of a face on one side of its ball or cylinder, all of it less than a right angle from
-/// `out`: the whole wall of a pin, or most of a ball, has no side to turn over, and is only moved.
-/// `false` for any other surface.
+/// The whole wall of a pin and a whole ball lie in no direction: they have no side to turn over, and
+/// are only moved. `false` for any other surface.
 ///
 /// # Errors
 ///
@@ -5261,11 +5260,13 @@ fn lands_on_its_far_side(
     use AnalyticSupport as A;
     // the centre, and the axis (none: zero), from which a point's direction is measured
     let centre = |s: &Surface| match A::of(s) {
-        Some(A::Sphere { placement, .. }) => Some((placement.origin(), Vec3::ZERO)),
-        Some(A::Cylinder { placement, .. }) => Some((placement.origin(), placement.z_axis())),
+        Some(A::Sphere { placement, radius }) => Some(((placement.origin(), Vec3::ZERO), radius)),
+        Some(A::Cylinder { placement, radius }) => {
+            Some(((placement.origin(), placement.z_axis()), radius))
+        }
         _ => None,
     };
-    let (Some(was), Some(now)) = (centre(own), centre(moved)) else {
+    let (Some((was, radius)), Some((now, _))) = (centre(own), centre(moved)) else {
         return Ok(false);
     };
     let from = |(origin, axis): (Point3, Vec3), p: Point3| {
@@ -5275,29 +5276,21 @@ fn lands_on_its_far_side(
     let mut sum = Vec3::ZERO;
     for u in SPREAD {
         for v in SPREAD {
-            sum = sum + from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
+            sum += from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
         }
     }
-    let Ok(out) = sum.unitize() else {
+    // the mean direction, nothing but rounding where they cancel
+    if sum.length() <= 16.0 * radius.abs() * EFF_ZERO {
         return Ok(false);
-    };
-    let mut radius = 0.0_f64;
-    for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let at = from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
-            if at.dot(out) <= 0.0 {
-                return Ok(false);
-            }
-            radius = at.length();
-        }
     }
+    let out = sum.unitize_or_z();
     if motion.placement.transform_vector(out).dot(out) >= 0.0 {
         return Ok(false);
     }
     // the face's middle: on a cylinder at the height of its domain's
     let along = |(_, axis): (Point3, Vec3), v: Vec3| axis * v.dot(axis);
     let middle = own.evaluate_point(k, domain.evaluate(0.5, 0.5))?;
-    let middle = was.0 + along(was, middle - was.0) + out * radius;
+    let middle = was.0 + along(was, middle - was.0) + out * radius.abs();
     Ok(from(now, middle).dot(out) < 0.0)
 }
 
