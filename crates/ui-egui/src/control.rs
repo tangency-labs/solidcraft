@@ -3074,7 +3074,8 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "plugin.install"
                 | "plugin.remove"
         );
-    foreground_only.then(|| format!("{} `{id}` requires the design tab to be active", solidcraft_control::NOT_RUN))
+    foreground_only
+        .then(|| format!("{} `{id}` requires the design tab to be active; switch to it first with document.activate", solidcraft_control::NOT_RUN))
 }
 
 fn execute_background(
@@ -3131,7 +3132,10 @@ fn execute_background(
         return Err(solidcraft_ui_text::Locale::for_language(&bg.preferences.language).text(key).into());
     }
     if matches!(id, "file.save" | "file.save_as") && bg.persist_design_present {
-        return Err(format!("{} `{id}` requires the design tab to be active", solidcraft_control::NOT_RUN));
+        return Err(format!(
+            "{} `{id}` requires the design tab to be active; switch to it first with document.activate",
+            solidcraft_control::NOT_RUN
+        ));
     }
     if matches!(id, "file.move" | "file.trash")
         && params.get("path").and_then(Value::as_str).is_some_and(|path| bg.open_paths.iter().any(|open| crate::documents::same_path(open, path)))
@@ -3982,6 +3986,93 @@ pub(crate) mod tests {
         assert_ne!(h.app.session.document_id, original);
         assert!(!h.app.session.is_dirty());
         assert!(h.app.docs.closing.is_none());
+    }
+
+    /// Two designs, the one in front with unsaved work: a request that would drop that work and
+    /// names no design is not run, and one that names the design behind neither. Named, the design
+    /// in front is replaced as before, and the reply gives its new id. (#42238)
+    #[test]
+    fn unsaved_work_in_front_is_dropped_only_by_a_request_that_names_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-unnamed-loss-{}", std::process::id()));
+        let recovery = dir.join("recovery");
+        let mut lost = solidcraft_engine_app::session();
+        lost.execute("solid.box", &json!({"length": 3, "width": 3, "height": 3})).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        let entry = lost.execute("doc.recovery_list", &json!({"dir": recovery})).unwrap()["designs"][0]["id"].clone();
+        assert!(entry.is_string(), "a design to recover");
+
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let requests = [
+            ("engine.execute", step("file.revert_saved", json!({}))),
+            ("engine.execute", step("doc.recover", json!({"dir": recovery, "id": entry}))),
+            ("engine.execute", step("file.new", json!({}))),
+            ("command", step("file.new", json!({"new_tab": false}))),
+            ("engine.execute", step("document.close", json!({"discard": true}))),
+            ("engine.batch", json!({"commands": [step("file.new", json!({}))]})),
+            ("engine.script", json!({"commands": [step("file.revert_saved", json!({}))]})),
+            ("ui.documents", json!({"action": "close", "ask": false, "force": true})),
+        ];
+        for (method, params) in requests {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let behind = h.app.session.document_id.clone();
+            h.app.run("file.new", json!({"name": "Front", "new_tab": true})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            h.app.run("file.save_as", json!({"path": dir.join("front.sc")})).unwrap();
+            h.app.run("solid.box", boxed.clone()).unwrap();
+            let front = h.app.session.document_id.clone();
+            let kept = |h: &crate::scenario::Harness| {
+                h.app.session.document_id == front && h.app.session.doc.features.len() == 2 && h.app.docs.count() == 2 && h.app.session.is_dirty()
+            };
+
+            let refused = h.call_queued(method, params.clone()).0;
+            let why = refused["error"].as_str().unwrap_or_default().to_owned();
+            assert!(why.starts_with(solidcraft_control::NOT_RUN) && why.contains("unsaved changes"), "{method} {params}: {refused}");
+            assert!(kept(&h), "{method} {params}: the work in front is still there");
+            if method == "ui.documents" {
+                continue;
+            }
+            assert!(why.contains("`document`"), "it says what to do: {why}");
+            assert_eq!(why.contains("new_tab: true"), params.to_string().contains("file.new"), "{why}");
+
+            // One design named that is not in front: nothing replaces the one that is.
+            let mut named = params.clone();
+            named["document"] = json!(behind);
+            let closes = params["command"] == "document.close";
+            let other = h.call_queued(method, named.clone()).0;
+            if closes {
+                assert_eq!((other["ok"].as_bool(), h.app.docs.count()), (Some(true), 1), "the named one is closed: {other}");
+                assert_eq!((&h.app.session.document_id, h.app.session.doc.features.len()), (&front, 2), "{other}");
+                continue;
+            }
+            assert_eq!(other["ok"], false, "{method} {params}: {other}");
+            assert!(kept(&h), "{method} {params}: {other}");
+            if method != "engine.execute" && method != "command" {
+                continue;
+            }
+            assert!(other["error"].as_str().unwrap_or_default().contains("switch to it first with document.activate"), "{other}");
+
+            named["document"] = json!(front);
+            let done = h.call_queued(method, named).0;
+            assert_eq!(done["ok"], true, "{method} {params}: {done}");
+            assert_ne!(h.app.session.document_id, front, "{method} {params}");
+            assert_eq!(done["result"]["document_id"], json!(h.app.session.document_id), "{method} {params}: {done}");
+        }
+
+        // Nothing unsaved in front, or no other design open: nobody's work can be hit by mistake.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({}))).0["ok"], true);
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({"new_tab": true}))).0["ok"], true);
+        assert_eq!(h.app.docs.count(), 2);
+        assert_eq!(h.call_queued("engine.execute", step("file.new", json!({}))).0["ok"], true, "the design in front is unchanged");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when

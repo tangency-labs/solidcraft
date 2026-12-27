@@ -10589,9 +10589,8 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert_eq!(ran["results"][0]["saved"], "made-2", "{ran}");
     assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
 
-    // A batch whose first step replaces the design shown runs as before: none of its requests
-    // names this client's tab (its save must reach the new design), and the client then follows
-    // the tab shown.
+    // A batch whose first step replaces the design replaces this client's own, not the one shown:
+    // its save and the client's later calls go on in the new one.
     targets.lock().unwrap().clear();
     let ran = tool(
         &mut s,
@@ -10599,9 +10598,10 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
         json!({"rollback": false, "commands": [{"command": "new_design", "params": {}}, {"command": "file.save", "params": {"path": "c.sc"}}]}),
     );
     assert_eq!(ran["results"][1]["saved"], "made-3", "the save reaches the new design: {ran}");
-    assert!(!targets.lock().unwrap().contains(&json!("made-2")), "{:?}", targets.lock().unwrap());
+    let named: Vec<Value> = targets.lock().unwrap().iter().filter(|t| !t.is_null()).cloned().collect();
+    assert!(named.contains(&json!("made-2")) && named.last() == Some(&json!("made-3")), "{named:?}");
     show("first");
-    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-3");
     tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": "made-2"}}));
 
     // Its tab closed: refused, saying why, rather than saving another design.
@@ -10613,7 +10613,7 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
 }
 
 /// A window with two saved designs, A (`tabs[0]`) and B, each with a box made since. The second
-/// value is the front one. A revert of the design behind is refused, as the app refuses it.
+/// value is the front one. What replaces the design behind is refused, as the app refuses it.
 type TwoSaved = std::sync::Arc<std::sync::Mutex<(Vec<Headless>, usize)>>;
 
 fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
@@ -10647,8 +10647,15 @@ fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
         let Some(on) = on else {
             return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
         };
-        if command == "file.revert_saved" && on != *front {
-            return json!({"ok": false, "error": "not run: `file.revert_saved` requires the design tab to be active"});
+        let replaces =
+            matches!(command.as_str(), "file.revert_saved" | "doc.recover") || (command == "file.new" && params["params"]["new_tab"] != true);
+        if replaces && on != *front {
+            return json!({"ok": false, "error": format!("not run: `{command}` requires the design tab to be active")});
+        }
+        if command == "document.close" {
+            let closed = tabs.remove(on).session.document_id.clone();
+            *front = 0;
+            return json!({"ok": true, "result": {"closed_document_id": closed, "document_id": tabs[0].session.document_id}});
         }
         let res = match method {
             "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
@@ -10666,8 +10673,8 @@ fn bodies_of(h: &Headless) -> Vec<String> {
     h.session.model.state().bodies.iter().map(|b| b.name.clone()).collect()
 }
 
-/// A client works in design A and the user turns to B: the client's revert is meant for A. It went
-/// to the design shown, and took B's unsaved work with nothing left to undo.
+/// A client works in design A and the user turns to B: the client's revert, recovery or new design
+/// is meant for A. It went to the design shown, and took B's unsaved work with nothing left to undo.
 #[test]
 fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
     let dir = tempfile::tempdir().unwrap();
@@ -10677,6 +10684,11 @@ fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
         ("call_command", json!({"id": "file.revert_saved", "params": {}})),
         ("batch", json!({"commands": [step]})),
         ("run_script", json!({"source": "file.revert_saved({});"})),
+        ("execute", json!({"command": "doc.recover", "params": {"id": "1-1"}})),
+        ("execute", json!({"command": "file.new", "params": {}})),
+        ("new_design", json!({"name": "Fresh"})),
+        ("batch", json!({"commands": [{"command": "file.new", "params": {}}]})),
+        ("run_script", json!({"source": "file.new({});"})),
     ] {
         let (addr, app) = two_saved_designs(dir.path());
         let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
@@ -10698,8 +10710,24 @@ fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
     }
 }
 
-/// A reverted design has another id. The call that reverted it, its way back and this client's
-/// later calls go on in it, whichever design the user looks at by then.
+/// A close that drops changes and says which design to show next closes the client's own design,
+/// not the one the user turned to.
+#[test]
+fn a_clients_close_with_discard_closes_its_own_design() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, app) = two_saved_designs(dir.path());
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+    let ids: Vec<String> = app.lock().unwrap().0.iter().map(|t| t.session.document_id.clone()).collect();
+    tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": ids[0]}}));
+    app.lock().unwrap().1 = 1;
+    let reply = raw_tool(&mut s, "execute", json!({"command": "document.close", "params": {"discard": true, "then_activate": ids[1]}}));
+    let app = app.lock().unwrap();
+    assert_eq!(app.0.len(), 1, "{reply}");
+    assert_eq!(bodies_of(&app.0[0]), ["B", "B unsaved"], "{reply}");
+}
+
+/// A reverted or replaced design has another id. The call that did it, its way back and this
+/// client's later calls go on in it, whichever design the user looks at by then.
 #[test]
 fn a_client_goes_on_in_its_design_after_reverting_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -10709,6 +10737,9 @@ fn a_client_goes_on_in_its_design_after_reverting_it() {
     let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
     for (name, args, fails, bodies) in [
         ("execute", revert.clone(), false, vec!["A", "Later"]),
+        ("new_design", json!({"name": "Fresh"}), false, vec!["Later"]),
+        ("batch", json!({"commands": [{"command": "file.new", "params": {}}, boxed("Then")]}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [{"command": "file.new", "params": {}}, boxed("Then"), bad]}), true, vec!["A", "A unsaved", "Later"]),
         ("batch", json!({"commands": [revert, boxed("Then")]}), false, vec!["A", "Then", "Later"]),
         ("run_script", script(""), false, vec!["A", "Then", "Later"]),
         ("batch", json!({"commands": [revert, boxed("Then"), bad]}), true, vec!["A", "A unsaved", "Later"]),

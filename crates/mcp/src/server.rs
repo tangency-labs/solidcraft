@@ -144,30 +144,25 @@ fn document_id_from_tool_result(result: &Value) -> Option<String> {
     parsed.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// The commands that turn the app to another design tab, or replace the design it shows: a new
-/// design, an opened or imported file, a switch, Edit in Place going to the part's tab and back.
-/// (A tab closed on its own keeps its id: a later call that would act on it is refused. A reverted
-/// or recovered design stays in its tab, so these two name it as any command does: sent to the tab
-/// shown, a revert took the unsaved work of another design.)
-const TAB_TURNING_COMMANDS: &[&str] = &[
-    "file.new",
-    "doc.open",
-    "file.import",
-    "document.activate",
-    "view.next_tab",
-    "view.previous_tab",
-    "component.edit_in_place",
-    "component.finish_edit",
-];
+/// The commands that turn the app to another design tab: an opened or imported file, a switch, Edit
+/// in Place going to the part's tab and back. So does a new design in a tab of its own
+/// ([`crate::tools::command_turns_tab`]). (A tab closed on its own keeps its id: a later call that
+/// would act on it is refused. A new design in the same tab, a reverted and a recovered one stay in
+/// their tab, so these name it as any command does: sent to the tab shown, they took the unsaved
+/// work of another design.)
+const TAB_TURNING_COMMANDS: &[&str] =
+    &["doc.open", "file.import", "document.activate", "view.next_tab", "view.previous_tab", "component.edit_in_place", "component.finish_edit"];
 
 /// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
-/// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
+/// design tab: one of [`TAB_TURNING_COMMANDS`], `file.new` in a tab of its own, or `document.close` told which
+/// tab to show next.
 fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
     let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
         return false;
     };
     let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
     TAB_TURNING_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(id))
+        || (id == "file.new" && crate::tools::command_turns_tab(id, params))
         || (id.eq_ignore_ascii_case("document.close") && params.and_then(|p| p.get("then_activate")).is_some_and(|t| !t.is_null()))
 }
 
@@ -177,14 +172,13 @@ fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
 /// its `commands`; one still naming its `path` could not be read here, so its steps are unknown.
 fn turns_tab(name: &str, args: &Value) -> bool {
     match name {
-        "new_design" | "open" => true,
+        "new_design" => args.get("new_tab").and_then(Value::as_bool) == Some(true),
+        "open" => true,
         "documents" => matches!(args.get("action").and_then(Value::as_str), Some("new" | "switch")),
         "execute" | "call_command" => {
             let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
             turns_tab_command(id, args.get("params"))
         }
-        // Any `file.new` too, not only one in a new tab: it replaces the design shown, and the
-        // steps after it act on that design, as before.
         "batch" => {
             args.get("path").is_some_and(|p| !p.is_null())
                 || args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
@@ -198,20 +192,30 @@ fn turns_tab(name: &str, args: &Value) -> bool {
     }
 }
 
-/// Whether `name`/`args` may read a design again from its file, which gives it another id
+/// Whether `name`/`args` may put another design in the place of one, which gives it another id
 /// ([`crate::tools::rereads_design`]). What a script runs is not known before.
 fn may_reread(name: &str, args: &Value) -> bool {
     match name {
         "run_script" => true,
-        "execute" | "call_command" => {
-            args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str).is_some_and(crate::tools::rereads_design)
-        }
-        "batch" => args
-            .get("commands")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, _)| crate::tools::rereads_design(id))),
+        "new_design" => !turns_tab(name, args),
+        "execute" | "call_command" => args
+            .get(if name == "execute" { "command" } else { "id" })
+            .and_then(Value::as_str)
+            .is_some_and(|id| crate::tools::rereads_design(id, args.get("params"))),
+        "batch" => args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
+            steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, params)| crate::tools::rereads_design(id, Some(&params)))
+        }),
         _ => false,
     }
+}
+
+/// Whether `name`/`args` is a `document.close` that says which tab to show next and not which
+/// design to close: that is this client's own, not the one shown.
+fn closes_own(name: &str, args: &Value) -> bool {
+    let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
+    matches!(name, "execute" | "call_command")
+        && id.and_then(solidcraft_engine::find_command).is_some_and(|spec| spec.id == "document.close")
+        && args.get("params").and_then(|p| p.get("document_id")).is_none_or(Value::is_null)
 }
 
 /// `args` with `document` set to this client's own tab `own` (#27584), when the tool takes
@@ -219,8 +223,11 @@ fn may_reread(name: &str, args: &Value) -> bool {
 /// another tab acts as before: its later steps must follow the tab it turns to. So do pictures:
 /// `screenshot` and `compare_picture` show the window unless a `document` is named.
 fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Value> {
-    let own =
-        own.filter(|_| crate::tools::is_document_targeted_tool(name) && !matches!(name, "screenshot" | "compare_picture") && !turns_tab(name, args))?;
+    let own = own.filter(|_| {
+        crate::tools::is_document_targeted_tool(name)
+            && !matches!(name, "screenshot" | "compare_picture")
+            && (!turns_tab(name, args) || closes_own(name, args))
+    })?;
     let map = args.as_object()?;
     if map.get("document").is_some_and(|d| !d.is_null()) {
         return None;

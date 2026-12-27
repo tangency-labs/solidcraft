@@ -1102,6 +1102,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
             | "checkpoint"
             | "restore_checkpoint"
             | "save"
+            | "new_design"
     )
 }
 
@@ -1353,17 +1354,21 @@ struct DocumentScopedBackend<'a> {
     named: Value,
 }
 
-/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
-/// tab. The design then has another id, which the reply names (`document_id`).
-pub(crate) fn rereads_design(id: &str) -> bool {
-    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+/// Whether command `id` with `params` puts another design in the place of the one it runs on, in the
+/// same tab. The design there then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str, params: Option<&Value>) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| match spec.id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !command_turns_tab(spec.id, params),
+        _ => false,
+    })
 }
 
 impl DocumentScopedBackend<'_> {
     /// After command `id` was answered with `reply`: what follows names the design by the id it has
     /// now. Going back to a checkpoint made before a revert gives the design its old id again.
-    fn follow(&mut self, id: &str, reply: &Value) {
-        if rereads_design(id) {
+    fn follow(&mut self, id: &str, params: Option<&Value>, reply: &Value) {
+        if rereads_design(id, params) {
             if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
                 self.document = json!(design);
             }
@@ -1411,10 +1416,10 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let command = params.get("command").and_then(Value::as_str).map(|id| (id.to_owned(), params.get("params").cloned()));
         let reply = self.inner.call(method, params)?;
-        if let Some(id) = command {
-            self.follow(&id, &reply);
+        if let Some((id, params)) = command {
+            self.follow(&id, params.as_ref(), &reply);
         }
         Ok(reply)
     }
@@ -1423,17 +1428,13 @@ impl Backend for DocumentScopedBackend<'_> {
         if let Some(o) = params.as_object_mut() {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let commands: Vec<Option<String>> = params["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
-            .collect();
+        let steps = params["commands"].as_array().cloned().unwrap_or_default();
         let reply = self.inner.call_batch(params)?;
         if reply["rolled_back"] != true {
-            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
-                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
-                    self.follow(id, result);
+            for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+                let params = step.get("params");
+                if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).filter(|id| rereads_design(id, params)) {
+                    self.follow(id, params, result);
                 }
             }
         }

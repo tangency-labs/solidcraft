@@ -537,11 +537,16 @@ A call to a tool that takes `document` and names none (`execute`, `batch`, `save
 `inspect_design` and the others that list it) then acts on that tab, not on a tab that another
 client or the person showed since. When that tab has been closed, such a call is refused and says
 so; it does not act on another design. Naming `document` targets that tab, as before.
+`new_design` without `new_tab`, `file.revert_saved` and `doc.recover` replace the design in that
+tab, which must be in front (`document.activate`); the reply gives the new `document_id`, and that
+design is then the client's own.
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
-`switch`, `view.next_tab`, `new_design` without `new_tab`, Edit in Place, a `batch` with such a
-step, a call that failed or is still running), its calls act on the tab shown, as before. So do
-`screenshot` and `compare_picture` without `document` (they show the window) and resources. Clients
+`switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, a call that failed or is still
+running), its calls act on the tab shown, as before. Only a call that would drop that tab's unsaved
+changes (a new design in its place, a revert, a recovery, a close with `discard`) is not run while
+several designs are open, until it names the design. `screenshot` and `compare_picture` without
+`document` (they show the window) and resources always follow the tab shown. Clients
 of one HTTP server (`--http`) share its session, so none has a tab of its own: their calls act on
 the tab shown.
 

@@ -2532,14 +2532,66 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
     false
 }
 
+fn is_true(params: Option<&Value>, key: &str) -> bool {
+    params.and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// The command `id` with `params` when it drops the unsaved changes of the design it runs on.
+fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(id)?.id;
+    let drops = match id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !is_true(params, "new_tab"),
+        "document.close" => is_true(params, "discard") && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null),
+        _ => false,
+    };
+    drops.then_some(id)
+}
+
+/// Why `req`, which names no design, is not run: it would drop the unsaved changes of the design
+/// in front, and with several designs open its sender may mean another one. The person can turn to
+/// another tab at any time, so being in front does not say which design is meant. An Assistant turn
+/// with a tab of its own runs there, not here.
+fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<String> {
+    if app.docs.slots.len() < 2 || !shown_unsaved(app) || (req.chat_turn.is_some() && !app.preferences.agent_shared_session) {
+        return None;
+    }
+    let p = &req.params;
+    let of =
+        |step: &Value| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(|id| drops_changes(id, step.get("params")));
+    let command = match req.method.as_str() {
+        "engine.execute" | "command" => of(p)?,
+        "document.close" => drops_changes("document.close", Some(p))?,
+        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].is_null() => {
+            return Some(format!(
+                "{} the design in front has unsaved changes and several designs are open; pass `index` to say which one to close",
+                solidcraft_control::NOT_RUN
+            ));
+        }
+        // A dry run puts the design back.
+        "engine.batch" | "engine.script" if !is_true(Some(p), "discard") => {
+            p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?.iter().find_map(of)?
+        }
+        _ => return None,
+    };
+    let instead = if command == "file.new" { ", or pass `new_tab: true` to start the new design in a tab of its own" } else { "" };
+    Some(format!(
+        "{} `{command}` would drop the unsaved changes of the design in front, and several designs are open; name the design it is for in \
+         `document` (document.list names the open designs){instead}",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
     let Some(selector) = req.params.get("document").filter(|v| !v.is_null()) else {
-        return Ok(RequestTab::Active);
+        return unnamed_loss(app, req).map_or(Ok(RequestTab::Active), Err);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && (matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "view.next_tab" | "view.previous_tab")
+            // A new design in a tab of its own replaces none.
+            || (cmd == "file.new" && is_true(req.params.get("params"), "new_tab")))
     {
         return Ok(RequestTab::Active);
     }
