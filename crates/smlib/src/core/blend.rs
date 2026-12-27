@@ -185,6 +185,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
         | Ops::StripEdgeLeftSharp { .. }
+        | Ops::StripEndLeftOver { .. }
         | Ops::ChamferUnderBoss { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }

@@ -58,7 +58,6 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
-pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -394,6 +393,7 @@ pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
+pub use boundary_network::boundary_surface_noted;
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -465,6 +465,7 @@ pub use distance::overlap_witness;
 pub use distance::penetration_at;
 pub use distance::point_closest;
 pub use distance::segment_closest;
+pub use distance::solid_gap_at;
 pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
@@ -543,7 +544,7 @@ pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
-pub use matchsurf::match_surface;
+pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
@@ -634,7 +635,7 @@ pub use prism::offset_planar_regions;
 pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap, section_measure,
+    plane_section_regions, plane_section_regions_within, region_place, region_reach_lower, regions_overlap, section_measure,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
