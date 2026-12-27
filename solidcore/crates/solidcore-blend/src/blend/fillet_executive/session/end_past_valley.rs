@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::plane::Plane;
 use crate::surface::surface::Surface;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -114,9 +115,15 @@ impl Section {
         gradient(to) - gradient(from)
     }
 
-    /// The height of the top of `f`'s box.
+    /// The height of the top of `f`'s box: no point of `f` is higher.
     fn top_of(&self, k: &Kernel, b: &Brep, f: FaceId) -> Result<f64> {
-        let bounds = crate::query::face::p1::calculate_bounding_box(k, b, f, false)?;
+        let mut bounds = crate::query::face::p1::calculate_bounding_box(k, b, f, false)?;
+        // a face straight one way is boxed by its edges alone
+        if !held_by_its_edges(k, b, f)? {
+            if let Some(whole) = crate::query::face::p1::linear_face_surface_box(k, b, f)? {
+                bounds = bounds.union(&whole);
+            }
+        }
         let (lo, hi) = (bounds.min, bounds.max);
         let pick = |a: f64, lo: f64, hi: f64| if a > 0.0 { hi } else { lo };
         Ok(self.height(Point3::new(
@@ -125,6 +132,24 @@ impl Section {
             pick(self.away.z, lo.z, hi.z),
         )))
     }
+}
+
+/// Whether `f` is straight one way all across it, so that its edges reach as high as it does. One
+/// linear that way with a knot inside can bend there and rise between them.
+fn held_by_its_edges(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    let Some(surface) = face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    for way in [SurfParamType::U, SurfParamType::V] {
+        if surface.degree_with_nurb(k, way)? == 1
+            && surface
+                .knots_with_nurb(k, way, None)
+                .is_ok_and(|(knots, _)| knots.len() <= 2)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The part of the convex polygon `part` on the side `out` (unit) of the line through `at`;
@@ -590,4 +615,22 @@ pub(super) fn reach_past_valleys(
         }
     }
     Ok(reach)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The face reaches 1 up while its edges stay at 0: a sheet cut at their height would end in it.
+    #[test]
+    fn the_top_of_a_face_that_bulges_between_its_edges_is_over_the_bulge() {
+        let (k, b, face) = crate::blend::contact_crossings::tests::face_bulging_between_its_edges();
+        let section = Section {
+            origin: Point3::default(),
+            away: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let top = section.top_of(&k, &b, face).unwrap();
+        assert!((1.0..=2.0 + 1e-3).contains(&top), "{top}");
+    }
 }
