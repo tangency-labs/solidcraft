@@ -59,6 +59,16 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
+/// [`ops::union_copies`] of `a` and `b` within [`crate::stop::SECOND_TRY_EVALUATIONS`], for a join that has left
+/// the solid open once: `None` past them.
+fn repeated(a: &Body, b: &Body) -> Option<solidcore_ops::Result<Option<Body>>> {
+    let (made, spent) = crate::stop::within_evaluations(crate::stop::SECOND_TRY_EVALUATIONS, || match crate::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, || ops::union_copies(a, b)),
+        None => ops::union_copies(a, b),
+    });
+    (!spent).then_some(made)
+}
+
 /// The union of `a` and `b` after [`ops::boolean`] refused it with `refused`: after a leak only the
 /// other way round where [`ops::union_copies`] would first repeat the union just tried (#41550),
 /// else [`ops::union_copies`]. Its first union can hold where [`ops::boolean`] placed a face by
@@ -68,9 +78,9 @@ fn union_again(a: &Body, b: &Body, refused: &Error) -> solidcore_ops::Result<Opt
     use solidcore_ops::Error as Ops;
     match refused {
         Error::SolidLeaks { by_rule: false, .. } => ops::union_after_leak(a, b),
-        Error::SolidLeaks { by_rule: true, .. } => match ops::union_copies(a, b) {
+        Error::SolidLeaks { by_rule: true, .. } => match repeated(a, b) {
             // built, stopped, or refused after the other way round
-            answer @ (Ok(Some(_)) | Err(Ops::Cancelled | Ops::OutOfFuel { .. } | Ops::SolidLeaks { .. } | Ops::NotSolid)) => answer,
+            Some(answer @ (Ok(Some(_)) | Err(Ops::Cancelled | Ops::OutOfFuel { .. } | Ops::SolidLeaks { .. } | Ops::NotSolid))) => answer,
             _ => ops::union_after_leak(a, b),
         },
         _ => ops::union_copies(a, b),

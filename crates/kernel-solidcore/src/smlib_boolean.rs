@@ -9,9 +9,10 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, limit_second_tries, refuse_ahead, tries};
 
 mod smlib {
+    use solidcraft_smlib::stop::SECOND_TRY_EVALUATIONS;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
     use crate::body::Body;
@@ -29,12 +30,20 @@ mod smlib {
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// For tests: the answer the next cuts run ahead are to find refused.
         static REFUSE_AHEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// For tests: the evaluations a second try may take ([`near_ends_limited`]).
+        static SECOND_TRY: std::cell::Cell<u64> = const { std::cell::Cell::new(SECOND_TRY_EVALUATIONS) };
     }
 
     /// For tests: the next [`cut_in_turn`] on this thread finds its answer `n` refused.
     #[cfg(test)]
     pub(crate) fn refuse_ahead(n: usize) {
         REFUSE_AHEAD.set(Some(n));
+    }
+
+    /// For tests: second tries on this thread take at most `evaluations`.
+    #[cfg(test)]
+    pub(crate) fn limit_second_tries(evaluations: u64) {
+        SECOND_TRY.set(evaluations);
     }
 
     /// For tests: the count of [`TRIES`].
@@ -454,18 +463,18 @@ mod smlib {
         solidcore_ops::session::settling_doubts(|| near_ends_limited(|| boolean_once(a, b, op)), stands)
     }
 
-    /// The evaluations of blend faces the try with near ends left where they were traced may take.
-    const NEAR_END_EVALUATIONS: u64 = 1 << 60;
-
     /// `attempt`, a try of [`solidcore_ops::session::settling_doubts`]. The one with near ends left
-    /// where they were traced takes no more than [`NEAR_END_EVALUATIONS`], so a join refused after
-    /// long work is not refused after twice as long: past it that try is a failure, and the first
-    /// try's answer stands.
+    /// where they were traced takes no more than [`SECOND_TRY_EVALUATIONS`], so a boolean refused
+    /// after long work is not refused after twice as long: past them that try is a failure, and
+    /// the first try's answer stands.
     fn near_ends_limited<R>(attempt: impl FnOnce() -> Result<R>) -> Result<R> {
         if !solidcore_ops::session::leaves_near_ends() {
             return attempt();
         }
-        let (made, spent) = solidcraft_smlib::stop::within_evaluations(NEAR_END_EVALUATIONS, attempt);
+        let most = SECOND_TRY_EVALUATIONS;
+        #[cfg(test)]
+        let most = most.min(SECOND_TRY.get());
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(most, attempt);
         if spent { Err(KernelError::Failed("the second try of the boolean took too long".into())) } else { made }
     }
 

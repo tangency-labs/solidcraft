@@ -106,6 +106,12 @@ pub fn within_evaluations<R>(evaluations: u64, f: impl FnOnce() -> R) -> (R, boo
     limited(CancelToken::after_evaluations(evaluations), evaluations, f)
 }
 
+/// The evaluations of blend faces a second try of a join that left a solid open may take, about two
+/// seconds of them. Of 2,000 joins of a block and a slab with two rounded edges, the second tries
+/// that build take up to 98,000 and the refused ones up to 211,000, but for two slabs of 28,000,000
+/// and more, which would be refused after twice the time (#42249).
+pub const SECOND_TRY_EVALUATIONS: u64 = 3_000_000;
+
 /// Run `f` under `cancel`, which counts its work and stops it at `most`, and under this thread's
 /// token. Returns `f`'s answer and whether the count, rather than that token, stopped it.
 fn limited<R>(cancel: CancelToken, most: u64, f: impl FnOnce() -> R) -> (R, bool) {
