@@ -20,6 +20,7 @@ crates/cadmpeg/src/tests.rs::a_part_two_creo_subassemblies_share_is_one_part unk
 crates/doc/src/config_shell_tests.rs::saved_former_strip_projection_asks_for_its_face_again_without_expanding_healthy_material PF5388 the message says the name without the marks (`?`), which only the file keeps
 crates/doc/src/display_quality.rs::each_level_has_its_own_plan_and_the_reference_mesh_stays D42 this compared with the proved plan at the reference tolerance
 crates/doc/src/drawing/centre_circle_tests.rs::the_kernel_off_line_key_and_circle_match_the_old_formulas PF5388 scx reads a point on the line as exactly 0, the old formula as its own rounding (-3.6e-15)
+crates/doc/src/drawing/dimension_tests.rs::a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out unknown main writes each disc into solidcore's record; scx has no such record, so the discs come from the kernel's own revolve
 crates/doc/src/end_plate_mating_tests.rs::a_real_miss_of_the_mating_wall_is_no_wall unknown main's test also held the body in a loopback kernel made from its solidcore record
 crates/doc/src/eval.rs::a_blend_without_tangent_propagation_says_which_smooth_continuations_it_left_sharp unknown how many pieces the rim is stored in follows where the sphere's seam crosses it
 crates/doc/src/eval.rs::a_propagated_chain_past_a_smaller_round_builds_its_tight_corner D138+PF7558 the corner is a rolled ball's, 7909.053555 by the test's own integral, where main's patch leaves 7909.022098
@@ -486,6 +487,7 @@ crates/kernel/src/tests.rs::fillet_max_finds_the_largest_radius_that_works D39 t
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_just_meet_are_built PF3326 rule B: past where they meet the two rounds end in a ridge, held to what they leave of the block
 crates/kernel/src/tests.rs::rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left PF3326 rule B: main refuses these; was ..._are_refused_with_the_largest_that_fits
 crates/kernel/src/tspline.rs::sculpted_open_subdivision_charts_sew_into_one_sheet D57+PF5388 a pole is not an edge: it counted eight of them
+crates/kernel/tests/boolean_after_measuring.rs::a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before unknown main also let the part's kernel form go first; a body here holds its scx B-rep as long as it lives
 crates/kernel/tests/chamfer_curved_holder.rs::expected_removed PF2094 the feet were the contacts of a rolling ball (solidcore's wedge offsets)
 crates/kernel/tests/shell_barrel.rs::barrel_shell_opens_either_or_both_caps_keeps_a_lemon_void_at_11_and_refuses_a_vanished_cavity D52 this asserted a shell of 11 opening the bottom cap is refused, as the pin refuses it (LoopGapUncertified,...
 crates/kernel/tests/vertex_chamfer.rs::what_is_not_a_plain_corner_is_refused unknown a distance as long as its edge cuts through the far vertex, and two corners whose distances sum to their...
