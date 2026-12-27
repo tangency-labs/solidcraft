@@ -70,6 +70,37 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
     true
 }
 
+/// Captured positions of occurrence `id` are moves along its parent's axes, so they are worked
+/// out again for the new parent's: `to_new` takes the old parent's frame into the new one. A move
+/// that reads the same along both (a plain translation between parents turned alike) is left as
+/// typed. One that changes is saved as numbers, so one typed with parameters is refused.
+fn reframe_captured_moves(s: &mut Session, id: u64, to_new: solidcraft_doc::Mat) -> std::result::Result<(), &'static str> {
+    use solidcraft_doc::MoveSpace;
+    let from_new = solidcraft_doc::mat_inverse(&to_new).ok_or("has a captured position, and the new parent's frame is not invertible")?;
+    let local = |f: &solidcraft_doc::Feature| matches!(&f.kind, FeatureKind::CapturePosition { moves, .. } if moves.iter().any(|m| m.occurrence == id && m.space == MoveSpace::Local));
+    if !s.doc.features.iter().any(local) {
+        return Ok(());
+    }
+    let (vals, _) = s.doc.param_values();
+    for f in &mut s.doc_mut().features {
+        let FeatureKind::CapturePosition { moves, .. } = &mut f.kind else { continue };
+        for m in moves.iter_mut().filter(|m| m.occurrence == id && m.space == MoveSpace::Local) {
+            let delta = m.eval_delta(&vals).map_err(|_| "has a captured position that can't be read")?;
+            let turned = solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&to_new, &delta), &from_new);
+            let turned = solidcraft_doc::exact_placement(&turned).ok_or("has a captured position out of range along the new parent")?;
+            if turned.iter().flatten().zip(delta.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9) {
+                continue;
+            }
+            let typed = m.translate.iter().chain(m.origin.iter().flatten()).chain(&m.angle);
+            if typed.into_iter().any(|e| !solidcraft_doc::expr::references(e).is_empty()) {
+                return Err("has a captured position typed with parameters, which would have to turn with it: replace them with numbers first");
+            }
+            *m = crate::occurrences::captured_move_from_delta(id, MoveSpace::Local, &turned, None);
+        }
+    }
+    Ok(())
+}
+
 /// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
 /// of the session and taken over only when no feature that worked before fails after it, so a
 /// refusal changes nothing.
@@ -151,6 +182,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    reframe_captured_moves(&mut scratch, id, solidcraft_doc::mat_mul(&inverse, &from_frame)).map_err(|why| bad(cmd, format!("{} {why}", o.name)))?;
     let old_placed = s.placed_document();
     // Once all its placements sit in the new parent, the component belongs there too, so what
     // follows the component tree (the parent's eye, its bodies) takes it along.

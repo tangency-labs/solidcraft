@@ -5662,3 +5662,63 @@ fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move
         }
     }
 }
+
+/// Occurrence `path`'s place in the design.
+fn placed_at(s: &Session, path: &[u64]) -> solidcraft_doc::Mat {
+    s.doc.path_placement(path).unwrap().1
+}
+
+fn same_place(a: solidcraft_doc::Mat, b: solidcraft_doc::Mat, what: &str) {
+    assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{what}: {a:?} != {b:?}");
+}
+
+/// A captured position is a move along the parent's axes. Moved into a turned component and out
+/// again, the part stays where it is in the design, also once the timeline is built again.
+#[test]
+fn a_captured_position_stays_put_when_its_part_moves_into_a_turned_component() {
+    let mut s = Session::default();
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "30 deg", "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (holder, holder_at) = created(&mut s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": holder_at, "translate": [200, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let before = placed_at(&s, &[part]);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "moved in");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [300, 300, 0]}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "after a later feature");
+    let reopened = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    same_place(placed_at(&reopened, &[holder_at, part]), before, "reopened");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": "root"}));
+    same_place(placed_at(&s, &[part]), before, "moved out again");
+}
+
+/// A captured move typed with a parameter keeps it where the move reads the same along the new
+/// parent's axes, and is refused where it would have to turn.
+#[test]
+fn a_captured_position_typed_with_a_parameter_follows_only_an_unturned_parent() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "40 mm"}));
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["gap", "0", "0"]}]}));
+    let (turned, turned_at) = created(&mut s, "Turned");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let (shifted, shifted_at) = created(&mut s, "Shifted");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": shifted_at, "translate": [0, 70, 0]}));
+    let before = placed_at(&s, &[part]);
+    let features = s.doc.features.clone();
+    let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+    assert!(e.contains("typed with parameters"), "{e}");
+    assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": shifted}));
+    same_place(placed_at(&s, &[shifted_at, part]), before, "moved in");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "60 mm"}));
+    near(&json!(placed_at(&s, &[shifted_at, part])[3][0]), 60.0);
+}
