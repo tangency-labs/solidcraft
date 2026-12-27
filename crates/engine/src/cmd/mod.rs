@@ -60,6 +60,8 @@ pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
+mod annotation_sketch;
+mod annotation_zone;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -69,6 +71,8 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
+mod check_body;
+mod clash_review;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
@@ -78,6 +82,7 @@ mod compare_picture;
 mod compare_picture_tests;
 mod component;
 pub(crate) use clipboard_foreign::length_with_unit;
+pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -123,6 +128,7 @@ pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
+mod export_curves;
 mod export_stamp;
 mod extrude_component;
 mod face;
@@ -179,7 +185,6 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
-pub use drawing_centre_mark::outline_rim as drawing_outline_rim;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
@@ -188,6 +193,7 @@ pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
+pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
@@ -281,6 +287,7 @@ pub use joints::automatic_joint_name;
 pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
+pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
@@ -369,6 +376,7 @@ pub mod mass_properties;
 mod material_properties;
 mod materials;
 mod measure_exact;
+mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
@@ -385,6 +393,7 @@ pub mod motion_warm;
 mod named_selection;
 mod net_edits;
 mod notes;
+pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
@@ -393,6 +402,7 @@ mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;
+mod round_names;
 pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
 mod plugin;
 #[cfg(test)]
@@ -409,9 +419,9 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
-pub(crate) use clipboard::CopiedProfile;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
+pub(crate) use clipboard::{CopiedProfile, MadeIn};
 pub(crate) use component::base_transform;
 pub(crate) use component::matrix::rigid as rigid_matrix;
 pub(crate) use component::matrix::tolerance as matrix_tolerance;
@@ -482,13 +492,13 @@ pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
 pub(crate) use sketch::author_path_for_rebind;
-pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
+pub(crate) use sketch::{collapse_reason, round_too_large};
 mod canvas_perspective;
 mod canvas_sketch;
 mod canvas_svg;
@@ -843,6 +853,10 @@ impl CommandSpec {
         {
             return Ok(());
         }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
+        }
         self.allowed(s)
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
@@ -1058,6 +1072,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
+    v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
@@ -1066,6 +1081,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
+    v.extend(clash_review::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(terminals::COMMANDS.iter());
@@ -1090,6 +1106,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_zone::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());

@@ -30,15 +30,22 @@ pub const NATIVE_CAD_EXTS: [&str; 4] = ["fcstd", "3dm", "prt", "asm"];
 const CREO_EXTS: [&str; 2] = ["prt", "asm"];
 
 /// A file name's extension, lower case, as a format is chosen by it: a Creo version number after
-/// it (`part.prt.3`, `top.ASM.12`) is not the extension. `None` without one.
+/// it (`part.prt.3`, `top.ASM.12`) is not the extension, and a STEP file packed with GZip has both
+/// its endings (`part.step.gz` is `step.gz`). `None` without one.
 pub fn cad_extension(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let inner = || Some(std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase());
     if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()) {
-        let inner = std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase();
+        let inner = inner()?;
         if CREO_EXTS.contains(&inner.as_str()) {
             return Some(inner);
         }
+    }
+    if ext == "gz"
+        && let Some(inner) = inner().filter(|e| matches!(e.as_str(), "step" | "stp"))
+    {
+        return Some(format!("{inner}.gz"));
     }
     Some(ext)
 }
@@ -69,9 +76,11 @@ pub fn dialog_extensions(ext: &str) -> Vec<String> {
 
 /// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
 /// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
-/// `part.prt.12`. It matches other files ending in such a number too, and macOS's panel matches
-/// folders, so the app gives that panel no list holding them.
+/// `part.prt.12`, as `gz` is all it sees of `part.step.gz`. It matches other files ending in such
+/// a number too, and macOS's panel matches folders, so the app gives that panel no list holding
+/// them.
 pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let ext = ext.rsplit('.').next().unwrap_or(ext);
     let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
     std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
 }
@@ -720,6 +729,12 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// OpenUSD: how the physics is written for a simulator.
+    pub simulation: Simulation,
+    /// OpenUSD: the root prim's name. Default: the design's name.
+    pub root_name: Option<String>,
+    /// OpenUSD: each placement of a component placed once is named after the component.
+    pub component_names: bool,
     /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
     /// engines have it; Z up, as the design has it, when physics is written.
     pub y_up: bool,
@@ -731,7 +746,7 @@ pub struct CadmpegOptions {
     pub omit_instance_suffix: bool,
 }
 
-pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
+pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
@@ -829,7 +844,8 @@ mod convert {
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
         let history = history(name, bytes)?;
         let mut design = super::design::rebuild(&history, name)?;
-        design.warnings.extend(history.drawings_note);
+        // First: the window names only the first warning, and this one says that something is missing.
+        design.warnings.splice(0..0, history.drawings_note);
         Ok(design)
     }
 
