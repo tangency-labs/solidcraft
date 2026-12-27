@@ -1884,12 +1884,15 @@ fn a_part_that_gets_a_former_name_back_keeps_what_it_has_now() {
 #[cfg(feature = "mesh-convert")]
 fn a_part_past_the_first_can_have_the_name_of_the_mesh() {
     let mut s = mesh_of_blocks(3);
+    // Stored placements place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
     s.doc_mut().body_offsets.insert("Mesh".into(), solidcraft_doc::rigid(Vec3::new(7., 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
     s.refresh();
     run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
     let id = s.doc.features.last().unwrap().id;
     let boxes = |s: &Session| -> Vec<[f64; 6]> {
-        let bounds = |b: &solidcraft_doc::ModelBody| b.body.mesh().bounds();
+        let bounds = |b: &solidcraft_doc::ModelBody| b.mesh().bounds();
         let world = s.world_state().unwrap();
         world.bodies.iter().map(bounds).map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::round)).collect()
     };
