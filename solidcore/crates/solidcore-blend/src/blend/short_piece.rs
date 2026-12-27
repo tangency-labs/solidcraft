@@ -11,9 +11,10 @@
 //!
 //! How far each corner lies from the contact line is read off the body before the blend
 //! ([`told_apart`]). Where a piece is that short and the blend is refused or leaves the piece out,
-//! it is worked once more at the tolerance that sets the piece apart. Every edge and vertex keeps at
-//! least the distance it really lies from its faces: no tolerance is made finer than the body is
-//! ([`WorkedFiner::on`]). The body's own tolerances are put back on it after the blend
+//! it is worked once more at the tolerance that sets the piece apart. No tolerance is made finer than
+//! the body is: an edge keeps at least a proved bound on how far it lies from its faces and trims, or
+//! its own tolerance where there is no such bound, and a vertex at least how far it lies from the
+//! edges it ends ([`WorkedFiner::on`]). The body's own tolerances are put back on it after the blend
 //! ([`WorkedFiner::put_back`]).
 
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -21,6 +22,7 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use crate::blend::chamfer_side::wedge_at_middle;
 use crate::blend::fillet_overflow::distance_to_surface;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -34,6 +36,7 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as brep1;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{edge_face_gap_bound, trim_deviation_bound};
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -331,6 +334,37 @@ pub fn told_apart(
     Ok((finest.tol < own).then_some(finest))
 }
 
+/// The tolerance edge `e` of `b` needs at least, but no less than `finer`: a proved bound over the
+/// whole edge on how far it lies from each of its faces and from its trims on them. Its own where
+/// that is no more than `finer` already, or where a bound is not found or passes it.
+fn off_faces(k: &Kernel, b: &Brep, e: EdgeId, finer: f64) -> Result<f64> {
+    let own = edge::tolerance(b, e)?;
+    let mut most = finer;
+    if own <= finer {
+        return Ok(own);
+    }
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+            let bound = edge_face_gap_bound(k, b, e, f, finer, [finer, own])?;
+            most = most.max(bound.unwrap_or(own));
+            continue;
+        };
+        // (a line is bounded by its B-spline form, which it is evaluated from but for rounding)
+        let spline = match trim.kind() {
+            CurveKind::Line(line) => Some(Curve::from(line.base_with_nurb()?.into_owned())),
+            _ => None,
+        };
+        let trim = spline.as_ref().unwrap_or(trim);
+        // the trim's points lie on the face, so this bounds the way to the face too
+        let bound = trim_deviation_bound(k, b, eu, trim, finer, [finer, own], None)?;
+        most = most.max(bound.unwrap_or(own));
+    }
+    Ok(most.min(own))
+}
+
 /// How far each vertex that edge `e` of `b` ends at lies from the end of its curve there.
 fn off_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<[Option<(VertexId, f64)>; 2]> {
     let mut off = [None; 2];
@@ -394,12 +428,7 @@ impl WorkedFiner {
         let mut off = BTreeMap::new();
         for e in brep1::edges(b, None)? {
             was.edges.insert(e, edge::tolerance(b, e)?);
-            let mut most = finer;
-            for eu in b.edge(e)?.edgeuses.clone() {
-                if let Some(gap) = eu1::max_edge_face_gap(k, b, eu, false)? {
-                    most = most.max(gap.gap_3d);
-                }
-            }
+            let most = off_faces(k, b, e, finer)?;
             for (v, gap) in off_ends(k, b, e)?.into_iter().flatten() {
                 let known: &mut f64 = off.entry(v).or_insert(finer);
                 *known = known.max(gap).max(most);
