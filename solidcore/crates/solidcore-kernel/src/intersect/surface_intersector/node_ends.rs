@@ -1810,10 +1810,14 @@ fn cut_at_near_nodes(
             (&mut *uv1_curves, u1),
             (&mut *uv2_curves, u2),
         ] {
-            let mut from = from;
-            let tails = from.split_off(to.len());
-            put(to, from, &cut);
-            to.extend(tails);
+            let whole = to.len();
+            for (i, piece) in from.into_iter().enumerate() {
+                if i >= whole {
+                    to.push(piece);
+                } else if let Some(old) = to.get_mut(i).filter(|_| cut.contains(&i)) {
+                    *old = piece;
+                }
+            }
         }
         *curve_types = types;
         *deviations = devs;

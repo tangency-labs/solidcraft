@@ -1080,6 +1080,17 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
         .ok_or_else(|| SolidError::invalid_input(OP, "sample index out of range"))
 }
 
+/// Whether two branches of the crossing part at the near node `x`, at more than [`PARTING`]. Where
+/// two surfaces touch along a curve they are a hair apart all the way, and rounding makes two
+/// lines of its one direction ([`branch_lines`]): nothing to cut a curve at.
+fn branches_part(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<bool> {
+    Ok(branch_lines(k, tracer, x)?.is_some_and(|[a, b]| a.cross(b).length() > PARTING))
+}
+
+/// The sine of the angle at which two branches part at a near node ([`branches_part`]), about six
+/// degrees.
+const PARTING: f64 = 0.1;
+
 /// Where a crossing curve passes a near node: a point where the surfaces lie parallel, no more
 /// than the trace's tolerance apart, and two branches of their crossing come together. The curve
 /// passes beside it, not through it, and on which side is settled by a gap under the tolerance.
@@ -1250,8 +1261,13 @@ pub(crate) fn split_curves_at_singular_points(
                     node = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?;
                     if node.is_none() {
                         // the surfaces miss each other there by no more than the tolerance
-                        node = singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, reach)?
-                            .filter(|node| node.gap <= tol_3d);
+                        let near =
+                            singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, reach)?;
+                        if let Some(near) = near.filter(|near| near.gap <= tol_3d) {
+                            if branches_part(k, &wider, &near.x)? {
+                                node = Some(near);
+                            }
+                        }
                     }
                 }
                 let Some(node) = node else {
@@ -1260,7 +1276,7 @@ pub(crate) fn split_curves_at_singular_points(
                     let near =
                         singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, near_reach)?;
                     if let Some(node) = near {
-                        if node.gap <= tol_3d && branch_lines(k, &wider, &node.x)?.is_some() {
+                        if node.gap <= tol_3d && branches_part(k, &wider, &node.x)? {
                             near_passes.push(NearPass {
                                 curve: ii,
                                 t: t_star,
