@@ -5673,6 +5673,46 @@ mod tests {
         }
     }
 
+    /// A separate box in the hole a selection would close: closed, the plate would hold the box
+    /// inside it, its 1 mm³ counted twice (9001 of the plate's 9000). In the middle of the hole and
+    /// at its mouth it is left as it is, in the plate and where the hole crosses the line between
+    /// a round and a wall.
+    #[test]
+    fn a_hole_with_a_separate_box_in_it_is_not_closed_over_the_box() {
+        let boxed = |at: [f64; 3], size: [f64; 3]| {
+            let [x, y, z] = at;
+            let [a, b, c] = size;
+            box_solid(Vec3::new(x, y, z), Vec3::new(x + a, y + b, z + c)).unwrap()
+        };
+        let joined = |a: &crate::Body, b: &crate::Body, op| boolean(a, b, op).unwrap().unwrap();
+        let plate = boxed([0.0; 3], [30.0, 30.0, 10.0]);
+        let drill = cylinder(Vec3::new(15.0, 15.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 20.0).unwrap();
+        let holed = joined(&plate, &drill, BoolOp::Cut);
+        let close = |body: &crate::Body, on_wall: Vec3| {
+            let wall = body.face_at(on_wall, 1e-6).unwrap();
+            let form = body.ops_body().unwrap();
+            let (operand, order) = &*form;
+            let closed = solidcore_ops::trim::remove_closing_openings(operand, order, &[wall]).unwrap();
+            closed.map(|(closed, _)| closed.volume(1e-9).unwrap())
+        };
+        let on_wall = Vec3::new(18.0, 15.0, 5.0);
+        let alone = close(&holed, on_wall).unwrap();
+        assert!((alone - 9000.0).abs() < 1e-6, "{alone}");
+        for z in [4.0, 9.5] {
+            let with_box = joined(&holed, &boxed([14.5, 14.5, z], [1.0; 3]), BoolOp::Union);
+            assert_eq!(close(&with_box, on_wall), None, "box at z {z}");
+        }
+        let foot = joined(&boxed([0.0; 3], [40.0, 30.0, 10.0]), &boxed([0.0, 0.0, 10.0], [8.0, 30.0, 30.0]), BoolOp::Union);
+        let foot = fillet(&foot, &[Vec3::new(8.0, 1.0, 10.0)], 4.0).unwrap();
+        let drill = cylinder(Vec3::new(-1.0, 15.0, 14.0), Vec3::new(1.0, 0.0, 0.0), 2.0, 60.0).unwrap();
+        let holed = joined(&foot, &drill, BoolOp::Cut);
+        for x in [3.0, 7.5] {
+            let with_box = joined(&holed, &boxed([x, 14.5, 13.5], [1.0; 3]), BoolOp::Union);
+            let wall = with_box.face_at(Vec3::new(4.0, 15.0, 16.0), 1e-6).unwrap();
+            assert!(delete_faces(&with_box, &[wall]).is_err(), "box at x {x}");
+        }
+    }
+
     /// A wide hole (r 10) in a 5 mm plate with a 1 mm chamfer: the chamfer is removed.
     #[test]
     fn deleting_a_wide_hole_chamfer_gives_the_plain_hole() {

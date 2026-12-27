@@ -1309,6 +1309,8 @@ pub fn faces_left_without_area(body: &Body, order: &Order, faces: &[usize]) -> R
 /// along it (a round and the wall beside it), which no extension of them finds. `None` where that
 /// does not close the solid. Unlike [`remove_extending_neighbours`] no neighbour grows past the
 /// edges of the opening, so a selection whose neighbours must meet in a new edge is not closed.
+/// Nor is a body of more than one solid: another one could lie in the opening, and would then lie
+/// inside the closed one, its volume counted twice.
 ///
 /// # Errors
 /// [`Error::Argument`] for no face, too many or one twice; [`Error::Cancelled`] when the work is
@@ -1320,6 +1322,9 @@ pub fn remove_closing_openings(
 ) -> Result<Option<(Body, History)>> {
     if faces.is_empty() || faces.len() > MAX_FACES {
         return Err(Error::Argument);
+    }
+    if body.solid_count()? > 1 {
+        return Ok(None);
     }
     let (result, mapped) = body.copy_with_order(order)?;
     let picked = crate::blend::each_once(&mapped.faces, faces)?;
