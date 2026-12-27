@@ -1,0 +1,1 @@
+boolean: a box side a hair inside a bore is cut and joined along the strip where the two run together, and a result that came from a later try can have fewer faces (#41541)
