@@ -7750,7 +7750,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-preset-denied-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("allowed")).unwrap();
         let path = dir.join("project.3mf").to_string_lossy().to_string();
-        std::fs::write(&path, b"not read").unwrap();
+        // A whole project, so a read that passes by the folders succeeds, and is seen.
+        write_slicer_project(&path);
         let scope = solidcraft_io::vfs::PathScope::new([dir.join("allowed")]);
         let e = solidcraft_io::vfs::scoped(Some(scope), || super::slicer_project(&json!({"preset": path}), "file.export_3mf", "out.3mf"));
         let _ = std::fs::remove_dir_all(&dir);
