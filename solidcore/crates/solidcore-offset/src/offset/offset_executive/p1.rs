@@ -426,6 +426,10 @@ pub struct OffsetExecutive {
     /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
     /// of them runs on across the edge, its offset the whole of its closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
+    /// Not upstream (solidcraft#39608): the original's vertices where two concave and two convex
+    /// edges meet by turns and one pair are told to be creases, `true` the convex ones
+    /// (`OffsetGeometryCreation::first_cut_from_far_end`).
+    pub(super) creases_at: BTreeMap<VertexId, bool>,
     /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
     /// (`rebuild_around_open_lenses`).
     pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
@@ -657,6 +661,7 @@ impl OffsetExecutive {
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
+            creases_at: BTreeMap::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
