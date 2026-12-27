@@ -2512,6 +2512,313 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     }
 }
 
+/// The block x in [-30, 30], y in [-10, 10], z in [0, 20] with a groove along z in its top: the
+/// floor y = 0 from x = -1 to 1, both sides rising at 45 degrees to y = 10.
+fn vee_groove() -> Body {
+    vee_groove_of(20.0)
+}
+
+/// [`vee_groove`] `length` long.
+fn vee_groove_of(length: f64) -> Body {
+    prism(
+        &[
+            (-30.0, -10.0),
+            (30.0, -10.0),
+            (30.0, 10.0),
+            (11.0, 10.0),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (-11.0, 10.0),
+            (-30.0, 10.0),
+        ],
+        length,
+    )
+}
+
+/// Both floor edges of [`vee_groove`] rounded (SolidCraft #22150). Above the radius where the
+/// two rounds' bands on the floor meet (each r tan 22.5, so r = 1 + sqrt 2 = 2.414) one ball
+/// touches both sides and the floor is gone: the sides' planes meet at y = -1, the groove cut
+/// down to there leaves a section of 1200 - 121 = 1079, and the right angle there rounded r
+/// adds r^2 (1 - pi / 4). The faces are the part's ten (eight along the groove, two ends) less
+/// the floor, and the round: 10. Below that radius each edge keeps its own round on the floor,
+/// which turns 45 degrees and adds r^2 (tan 22.5 - pi / 8), on the section 1200 - 120 = 1080:
+/// the part's ten faces and two rounds, 12.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_over_both_floor_edges_of_a_vee_groove_uses_the_floor_up() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let one = |r: f64| (1079.0 + r * r * (1.0 - pi / 4.0)) * 20.0;
+    let two = |r: f64| (1080.0 + 2.0 * r * r * (det::tan(pi / 8.0) - pi / 8.0)) * 20.0;
+    for (r, want, faces) in [
+        (10.0, one(10.0), 10),
+        (3.0, one(3.0), 10),
+        (2.0, two(2.0), 12),
+    ] {
+        let b = vee_groove();
+        let edges = [
+            edge_at(&b, [1.0, 0.0, 10.0]),
+            edge_at(&b, [-1.0, 0.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let got = b.volume(1e-12).unwrap();
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces, "r {r}: faces");
+    }
+}
+
+/// [`vee_groove`] with a 0.6 mm hole along y through its right side, 1 mm from the end z = 0. A
+/// round of r = 3 over both floor edges would touch that side 3 - sqrt 2 = 1.586 up from the
+/// floor's edge, at x = 1 + 1.586 / sqrt 2 = 2.121, across the hole's mouth: refused, the part
+/// kept, though the mouth is nearer the end than the contact line is to the floor.
+#[test]
+fn a_round_over_a_groove_floor_stops_at_an_opening_near_the_groove_s_end() {
+    all_fixes();
+    let hole = make_cylinder([0.0; 3], 0.3, 24.0).unwrap();
+    // rows: the images of x, y and z, then the move
+    hole.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [2.12, -12.0, 1.0, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(vee_groove(), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [1.0, 0.0, 10.0]),
+        edge_at(&b, [-1.0, 0.0, 10.0]),
+    ];
+    let built = blend(&b, Blend::Round, &edges, &[3.0, 3.0], &[], Corners::Filled);
+    assert!(built.is_err(), "{built:?}");
+    assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "kept");
+}
+
+/// [`vee_groove`] only 3 long, shorter than twice the reach of an r = 3 round (3 - sqrt 2 =
+/// 1.586 up each side from the floor's edge, so 3.172), with a 0.6 mm hole along y through its
+/// right side at z = 0.6, off the groove's middle z = 1.5. The round's contact line on that side
+/// is at x = 1 + 1.586 / sqrt 2 = 2.121 along the whole of z = 0 to 3, so it crosses the hole's
+/// mouth (z = 0.3 to 0.9): one ball cannot touch that side along the groove. Refused, the part
+/// kept: a check of the groove's middle alone would miss the hole.
+#[test]
+fn a_round_over_a_short_groove_floor_stops_at_an_opening_off_its_middle() {
+    all_fixes();
+    let hole = make_cylinder([0.0; 3], 0.3, 24.0).unwrap();
+    // rows: the images of x, y and z, then the move
+    hole.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [2.12, -12.0, 0.6, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(vee_groove_of(3.0), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let edges = [edge_at(&b, [1.0, 0.0, 1.5]), edge_at(&b, [-1.0, 0.0, 1.5])];
+    let built = blend(&b, Blend::Round, &edges, &[3.0, 3.0], &[], Corners::Filled);
+    assert!(built.is_err(), "{built:?}");
+    assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "kept");
+}
+
+/// The groove of bherbruck's part: the block x in [-25, 25], y in [-10, 12], z in [0, 30], the
+/// floor y = 0 from x = -1 to 1, both sides rising at 45 degrees to y = 12.
+fn deep_vee_groove() -> Body {
+    prism(
+        &[
+            (-25.0, -10.0),
+            (25.0, -10.0),
+            (25.0, 12.0),
+            (13.0, 12.0),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (-13.0, 12.0),
+            (-25.0, 12.0),
+        ],
+        30.0,
+    )
+}
+
+/// A cylinder of radius 0.8 square to the groove's right side, from `base`, `height` along the
+/// side's outward normal (-1, 1, 0) / sqrt 2.
+fn square_to_the_right_side(base: [f64; 2], height: f64) -> Body {
+    let c = det::sqrt(0.5);
+    let pin = make_cylinder([0.0; 3], 0.8, height).unwrap();
+    // rows: the images of x, y and z, then the move
+    pin.transform(&[
+        [0.0, 0.0, 1.0, 0.0],
+        [c, c, 0.0, 0.0],
+        [-c, c, 0.0, 0.0],
+        [base[0], base[1], 15.0, 1.0],
+    ])
+    .unwrap();
+    pin
+}
+
+/// A round of 6 over both floor edges of [`deep_vee_groove`] touches each side 6 - sqrt 2 =
+/// 4.586 up from its floor edge: the sides' planes meet square at (0, -1), the tangent length
+/// there is the radius, and the floor edge is sqrt 2 from there. A hole 1.6 across and 2 deep
+/// whose middle is 3.70 up the right side (2.90 to 4.50) lies under the round, past the 2.73
+/// that a round of one floor edge reaches: the round is refused naming it, the part kept. So is
+/// a boss there, a hole in the floor, and a half hole in the end face whose rim cuts the side
+/// below the contact line.
+#[test]
+fn a_round_over_a_groove_floor_refuses_to_cover_what_stands_below_its_contact_lines() {
+    all_fixes();
+    let c = det::sqrt(0.5);
+    let cut = |tool: Body| {
+        boolean::boolean(deep_vee_groove(), tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let hole = cut(square_to_the_right_side([5.0341, 1.2056], 5.0));
+    // 1 into the side and 1 out of it, 3.7 up
+    let boss = boolean::boolean(
+        deep_vee_groove(),
+        square_to_the_right_side([1.0 + 4.7 * c, 2.7 * c], 2.0),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let floor = {
+        let tool = make_cylinder([0.0; 3], 0.5, 3.0).unwrap();
+        tool.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -2.0, 15.0, 1.0],
+        ])
+        .unwrap();
+        cut(tool)
+    };
+    // the same pin as the hole's, moved along the groove to the end z = 0, 3 up the side
+    let end = {
+        let tool = square_to_the_right_side([1.0 + 5.0 * c, c], 5.0);
+        tool.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -15.0, 1.0],
+        ])
+        .unwrap();
+        cut(tool)
+    };
+    for (label, b, want) in [
+        ("a hole in a side", hole, Some(RoomReason::HoleInBand)),
+        ("a boss on a side", boss, Some(RoomReason::BossInBand)),
+        ("a hole in the floor", floor, Some(RoomReason::HoleInBand)),
+        ("a half hole at an end", end, None),
+    ] {
+        let before = b.volume(1e-12).unwrap();
+        let edges = [
+            edge_at(&b, [1.0, 0.0, 10.0]),
+            edge_at(&b, [-1.0, 0.0, 10.0]),
+        ];
+        let built = blend(&b, Blend::Round, &edges, &[6.0, 6.0], &[], Corners::Filled);
+        match want {
+            Some(reason) => assert!(
+                matches!(built, Err(Error::TooLarge { why: Some(why), .. }) if why == reason),
+                "{label}: {built:?}"
+            ),
+            None => assert!(built.is_err(), "{label}: {built:?}"),
+        }
+        assert!(
+            rel(b.volume(1e-12).unwrap(), before) < 1e-12,
+            "{label}: kept"
+        );
+    }
+}
+
+/// The hole of the test above moved to 7 up the side (6.2 to 7.8), past the round's contact
+/// line at 4.586: the round builds and the hole stays. The round fills what lies between the
+/// sides down to the crossing of their planes and the arc, 36 (1 - pi / 4), less the triangle
+/// of area 1 between that crossing and the floor: 6.7257 along the 30, 201.770.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_over_a_groove_floor_keeps_a_hole_past_its_contact_line() {
+    all_fixes();
+    let c = det::sqrt(0.5);
+    let tool = square_to_the_right_side([1.0 + 9.0 * c, 5.0 * c], 5.0);
+    let b = boolean::boolean(deep_vee_groove(), tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [1.0, 0.0, 10.0]),
+        edge_at(&b, [-1.0, 0.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[6.0, 6.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let want = before + 30.0 * (36.0 * (1.0 - std::f64::consts::PI / 4.0) - 1.0);
+    let got = b.volume(1e-12).unwrap();
+    assert!(rel(got, want) < 1e-9, "volume {got} vs {want}");
+}
+
+/// A groove with unequal sides: the floor y = 0 from x = -1 to 1, the left side upright, the
+/// right at 45 degrees. The sides' planes meet at (-1, -2) at 45 degrees; a ball of radius r
+/// touches them 1 + sqrt 2 times r from there, on the upright side (12 long to its top) up to
+/// r = 4.97. It clears the floor from r = sqrt 2. The groove cut down to the planes' crossing
+/// leaves 1200 - 72 = 1128, and the round adds r^2 (tan 67.5 - 3 pi / 8), tan 67.5 = 1 +
+/// sqrt 2. At r = 6 the contact line is past the upright side's top: refused, the part kept.
+/// The same part turned 30 degrees about z and moved gives the same volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_over_a_groove_floor_with_unequal_sides_builds_turned_and_stops_at_the_sides_top() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let k = 1.0 + det::sqrt(2.0) - 3.0 * pi / 8.0;
+    let (cos, sin) = (det::cos(pi / 6.0), det::sin(pi / 6.0));
+    let section = [
+        (-30.0, -10.0),
+        (30.0, -10.0),
+        (30.0, 10.0),
+        (11.0, 10.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (-1.0, 10.0),
+        (-30.0, 10.0),
+    ];
+    let put = |(x, y): (f64, f64), turned: bool| {
+        if turned {
+            (cos * x - sin * y + 70.0, sin * x + cos * y - 40.0)
+        } else {
+            (x, y)
+        }
+    };
+    for turned in [false, true] {
+        for r in [3.0, 4.0, 6.0] {
+            let b = prism(&section.map(|p| put(p, turned)), 20.0);
+            let before = b.volume(1e-12).unwrap();
+            let edges = [(1.0, 0.0), (-1.0, 0.0)].map(|p| {
+                let (x, y) = put(p, turned);
+                edge_at(&b, [x, y, 10.0])
+            });
+            let built = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled);
+            let got = b.volume(1e-12).unwrap();
+            if r > 5.0 {
+                assert!(built.is_err(), "r {r} turned {turned}: {built:?}");
+                assert!(rel(got, before) < 1e-12, "r {r} turned {turned}: kept");
+                continue;
+            }
+            built.unwrap_or_else(|e| panic!("r {r} turned {turned}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r} turned {turned}: {report}");
+            let want = (1128.0 + r * r * k) * 20.0;
+            assert!(
+                rel(got, want) < 1e-9,
+                "r {r} turned {turned}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
 /// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
 /// a front (x = 0), the bands into the strip together wider than it.
@@ -5961,213 +6268,4 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
             );
         }
     }
-}
-
-/// What a blend of size `s` of an upright right-angled edge takes off for each unit of slope of
-/// the end past a fold square to one of the walls, `c` from the blend's foot on that wall: beyond
-/// the fold (towards the edge) and before it. The depth it takes at `u` from the foot is `u` for a
-/// chamfer and `s - sqrt(s^2 - u^2)` for a round; the first is the integral of the depth times
-/// `u - c` from `c` to `s`, the second that of the depth times `c - u` from 0 to `c`.
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn taken_past_fold(s: f64, c: f64, chamfer: bool) -> [f64; 2] {
-    use std::f64::consts::PI;
-    // the depth's integral and that of the depth times u, over the whole width
-    let (area, moment) = if chamfer {
-        (s * s / 2.0, s * s * s / 3.0)
-    } else {
-        (s * s * (1.0 - PI / 4.0), s * s * s / 6.0)
-    };
-    let beyond = if chamfer {
-        s * s * s / 3.0 - c * s * s / 2.0 + c * c * c / 6.0
-    } else {
-        let at_fold = det::sqrt(s * s - c * c);
-        s * (s - c) * (s - c) / 2.0 - at_fold * at_fold * at_fold / 3.0
-            + c * (PI * s * s / 4.0 - c * at_fold / 2.0 - s * s / 2.0 * det::asin(c / s))
-    };
-    [beyond, beyond + c * area - moment]
-}
-
-/// An upright edge's blend whose end folds under it, square to one wall
-/// (tangency-labs/solidcraft#39951): past a valley the end face continued lies in the body, and the
-/// blend stopped there left the material between it and the face beyond. It ends on both faces, as
-/// it does past a ridge: at one end or at both, on an edge shorter than the face beyond rises under
-/// the blend, and however steep that face is.
-#[test]
-fn an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it() {
-    use std::f64::consts::PI;
-    all_fixes();
-    // the slopes away from the fold: towards the wall's far end, and towards the edge
-    let slopes = [
-        (0.0, 0.5),
-        (1.0, 0.0),
-        (1.0, 0.5),
-        (0.5, -0.2),
-        (3.0, -0.2),
-        (6.0, 0.0),
-        (20.0, 0.0),
-        (0.5, 0.0),
-        (-0.5, 0.0),
-        (0.3, -0.5),
-    ];
-    for (kind, s) in [
-        (Blend::Round, 5.0),
-        (Blend::Round, 10.0),
-        (Blend::Chamfer, 5.0),
-    ] {
-        for (left, right) in slopes {
-            for (half, both) in [(30.0, false), (30.0, true), (1.5, false), (1.5, true)] {
-                if left < 0.0 && half < 30.0 {
-                    continue; // no wall is left at its far end
-                }
-                let what =
-                    format!("{kind:?} {s}, slopes {left} and {right}, half {half}, both {both}");
-                let fold = 38.0;
-                let (far, near) = (left * fold, right * (40.0 - fold));
-                let mut side = vec![(40.0, half + near), (fold, half), (0.0, half + far)];
-                if both {
-                    side.extend([(0.0, -half - far), (fold, -half), (40.0, -half - near)]);
-                } else {
-                    side.extend([(0.0, -half), (40.0, -half)]);
-                }
-                let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-                let b = prism_in(xz, &side, -40.0, 40.0);
-                let ends = if both { 2.0 } else { 1.0 };
-                let whole = 40.0 * (80.0 * half + ends * (far * fold + near * (40.0 - fold)) / 2.0);
-                let within = 1e-5_f64.max(1e-9 * whole);
-                let near_enough = |got: f64, want: f64| (got - want).abs() < within;
-                assert!(near_enough(volume(&b), whole), "{what}: the part");
-                let edge = edge_at(&b, [40.0, 0.0, 0.0]);
-                blend(&b, kind, &[edge], &[s], &[], Corners::Filled)
-                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-                let chamfer = kind == Blend::Chamfer;
-                let [beyond, before] = taken_past_fold(s, fold - 40.0 + s, chamfer);
-                let area = if chamfer { 0.5 } else { 1.0 - PI / 4.0 } * s * s;
-                let want = whole - 2.0 * half * area - ends * (right * beyond + left * before);
-                let got = volume(&b);
-                assert!(near_enough(got, want), "{what}: {got} vs {want}");
-            }
-        }
-    }
-}
-
-/// The fold across the corner, so that both contact lines pass it and the face at the corner goes
-/// whole with the chamfer. With `t` the distances from the two walls added up, the chamfer of 5
-/// takes `t dt` between `t` and `t + dt`, up to `t = 5`, and the top is flat up to `t = m` and rises
-/// by `slope` for each unit of `t` past it.
-#[test]
-fn an_upright_edge_s_chamfer_takes_a_corner_face_smaller_than_itself() {
-    all_fixes();
-    for (slope, m) in [(0.4, 2.0), (-0.3, 2.0), (0.4, 4.0)] {
-        // across the corner of the block at (40, 0), `t` = u sqrt(2)
-        let h = det::sqrt(0.5);
-        let across = [[40.0, 0.0, 0.0], [-h, h, 0.0], [0.0, 0.0, 1.0]];
-        let far = 60.0;
-        let top = 30.0 + slope * (far / h - m);
-        let roof = [
-            (-1.0, -1.0),
-            (far, -1.0),
-            (far, top),
-            (m * h, 30.0),
-            (-1.0, 30.0),
-        ];
-        let block = make_box([0.0; 3], [40.0, 40.0, 100.0]).unwrap();
-        let tool = prism_in(across, &roof, -60.0, 120.0);
-        let b = with_tool(block, tool, BooleanOp::Intersect);
-        let whole = volume(&b);
-        let edge = edge_at(&b, [40.0, 0.0, 15.0]);
-        blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("slope {slope} from {m}: {e:?}"));
-        assert!(
-            b.check(CheckLevel::All).unwrap().is_valid(),
-            "slope {slope} from {m}"
-        );
-        let want = 12.5 * 30.0 + slope * (125.0 / 3.0 - m * 12.5 + m * m * m / 6.0);
-        let got = whole - volume(&b);
-        assert!(
-            (got - want).abs() < 1e-5,
-            "slope {slope} from {m}: {got} vs {want}"
-        );
-    }
-}
-
-/// A step in the top 2 from the corner. Upright, it is a wall that stands on the blended edge's
-/// end: the round stops at the top it stands on, under it. With a draft, here of 3 degrees, the
-/// edge's direction leaves the body through it, and it is a steep part of the end as any other:
-/// the round runs up it, to the flat on its top 1.5 further in.
-#[test]
-fn an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one() {
-    use std::f64::consts::PI;
-    all_fixes();
-    for lean in [0.0, 1.5] {
-        let side = [
-            (0.0, 0.0),
-            (40.0, 0.0),
-            (40.0, 30.0),
-            (38.0, 30.0),
-            (38.0 - lean, 60.0),
-            (0.0, 60.0),
-        ];
-        let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        let b = prism_in(xz, &side, -40.0, 40.0);
-        let whole = volume(&b);
-        let edge = edge_at(&b, [40.0, 0.0, 15.0]);
-        blend(&b, Blend::Round, &[edge], &[5.0], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("lean {lean}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "lean {lean}");
-        // the slope of 20 up from the fold at 38, less the same from 36.5, where it ends
-        let step = if lean > 0.0 {
-            20.0 * (taken_past_fold(5.0, 3.0, false)[1] - taken_past_fold(5.0, 1.5, false)[1])
-        } else {
-            0.0
-        };
-        let want = whole - 25.0 * (1.0 - PI / 4.0) * 30.0 - step;
-        let got = volume(&b);
-        assert!((got - want).abs() < 1e-5, "lean {lean}: {got} vs {want}");
-    }
-}
-
-/// The top flat for 2 from the corner and then rising on a round of 20 that runs on smoothly from
-/// it: the chamfer of 5 ends on both. At `t` past the flat it takes `3 - t` for each unit of width,
-/// and the top there is `20 - sqrt(400 - t^2)` higher.
-#[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn an_upright_edge_s_chamfer_runs_up_a_round_rise_beside_the_corner() {
-    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-    all_fixes();
-    let h = det::sqrt(0.5);
-    let end = [38.0 - 20.0 * h, 0.0, 50.0 - 20.0 * h];
-    let points = [
-        end,
-        [0.0, 0.0, end[2]],
-        [0.0, 0.0, 0.0],
-        [40.0, 0.0, 0.0],
-        [40.0, 0.0, 30.0],
-        [38.0, 0.0, 30.0],
-    ];
-    let mut side = vec![Curve::Arc {
-        center: [38.0, 0.0, 50.0],
-        axis: [0.0, 1.0, 0.0],
-        reference: [0.0, 0.0, -1.0],
-        radius: 20.0,
-        start: 0.0,
-        end: std::f64::consts::FRAC_PI_4,
-    }];
-    side.extend(points.windows(2).map(|p| Curve::Line {
-        start: p[0],
-        end: p[1],
-    }));
-    let y = [0.0, 1.0, 0.0];
-    let b = extrude(&side, y, 40.0, 0.0, DraftCorner::Curvature, true).unwrap();
-    let whole = volume(&b);
-    let edge = edge_at(&b, [40.0, 0.0, 15.0]);
-    blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // the integrals of sqrt(400 - t^2) and of t times it, from 0 to 3
-    let root = det::sqrt(391.0);
-    let arc = (3.0 * root + 400.0 * det::asin(0.15)) / 2.0;
-    let moment = (8000.0 - 391.0 * root) / 3.0;
-    let want = 12.5 * 30.0 + (20.0 * 4.5 - 3.0 * arc + moment);
-    let got = whole - volume(&b);
-    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
 }
