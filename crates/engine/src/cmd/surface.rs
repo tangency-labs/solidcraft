@@ -14799,7 +14799,7 @@ mod tests {
     /// through (0, 10) and by 2 at its top arc: (5π + 3) · 12. Each is the same after the part is moved
     /// back over where it is modelled, far on, and turned; opened again there; after an edit
     /// that gives the picks and places where they are shown by then; with the extension moved
-    /// into the part, and the part then moved; and pasted with its sheet.
+    /// into the part, and the part then moved; with the sheet moved into the root; and pasted with its sheet.
     #[test]
     fn extend_distances_stay_on_the_sheet_when_its_part_moves() {
         let plate = |s: &mut Session| sheet(s, "XY", "Sheet", [0.0, 0.0], [100.0, 60.0]);
@@ -14856,6 +14856,17 @@ mod tests {
             check(&s, "the extension moved into the part");
             move_part(&mut s, [-20.0, 3.0, 0.0], true);
             check(&s, "and the part moved");
+
+            let (mut s, _) = made();
+            let sheets: Vec<u64> = s
+                .doc
+                .features
+                .iter()
+                .filter(|f| f.component == part && !matches!(f.kind, FeatureKind::CapturePosition { .. }))
+                .map(|f| f.id)
+                .collect();
+            run(&mut s, "component.move_features", json!({"features": sheets, "component": 0}));
+            check(&s, "the sheet moved into the root");
 
             let (mut s, _) = made();
             let all: Vec<u64> = s.doc.features.iter().filter(|f| !matches!(f.kind, FeatureKind::CapturePosition { .. })).map(|f| f.id).collect();
