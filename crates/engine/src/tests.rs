@@ -2862,6 +2862,7 @@ mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
+mod old_sections_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2898,6 +2899,7 @@ mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
+mod shell_bar_across_edge_saved;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;

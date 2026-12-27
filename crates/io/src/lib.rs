@@ -3699,7 +3699,7 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
         let mut cur: Vec<[f32; 3]> = Vec::new();
         // A facet has started and its `endfacet` has not come: whether or not its vertices could be read.
         let mut open = false;
-        for l in s.lines() {
+        for l in text_lines(&s) {
             let mut it = l.split_whitespace();
             match it.next().map(stl_keyword) {
                 Some("vertex") => {
@@ -4193,6 +4193,19 @@ mod tests {
         for b in [&b""[..], b"solid", &[0u8; 83], &[0xff; 200], &cube_stl(&[], b"x", Some(u32::MAX), [0.0; 3])[..]] {
             let r = std::panic::catch_unwind(|| read_stl(b).map(|t| t.len()));
             assert!(r.is_ok());
+        }
+    }
+
+    /// An ASCII STL whose lines end in a carriage return alone, as classic Mac OS wrote them, gives the
+    /// triangles it gives with line feeds, and names the same facets as left out.
+    #[test]
+    fn ascii_stl_with_carriage_return_line_ends_is_read() {
+        let lf = "solid t\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\n\
+                  facet normal 0 0 1\n outer loop\n  vertex 0 0 1\n  vertex x 0 1\n  vertex 0 1 1\n endloop\nendfacet\nendsolid t\n";
+        let want = read_stl_counting(lf.as_bytes()).unwrap();
+        assert_eq!((want.0.len(), want.1), (1, StlLeftOut { unusable: 1, missing: 0 }));
+        for end in ["\r\n", "\r"] {
+            assert_eq!(read_stl_counting(lf.replace('\n', end).as_bytes()).unwrap(), want, "{end:?}");
         }
     }
 

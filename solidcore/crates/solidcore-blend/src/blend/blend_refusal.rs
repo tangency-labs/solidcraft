@@ -440,6 +440,155 @@ fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<Face
     Ok(faces.into_iter().find(|&f| f != shared))
 }
 
+/// Perpendicular distance from the rolling-ball rail on `f_common` to a wall face whose
+/// outward normal makes angle `turn` with `f_common`'s outward normal:
+/// `r * (1 - cos(turn))` (`r` at 90°, `0.5 r` at 120° dihedral, `1.5 r` at 60° dihedral,
+/// for both convex and concave edges). `None` for non-positive or non-finite inputs.
+fn wall_band_reach_from_normals(n0: Vec3, n1: Vec3, radius: f64) -> Result<Option<f64>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let turn = n0.angle_between(n1)?;
+    let reach = radius * (1.0 - det::cos(turn));
+    Ok((reach.is_finite() && reach > 0.0).then_some(reach))
+}
+
+/// The unit gradient of [`Implicit::signed_distance`] at `x`; `None` where it has none (on an
+/// axis, at a centre).
+fn distance_gradient(s: &Implicit, x: Point3) -> Option<Vec3> {
+    let radial = |o: Point3, axis: Vec3| {
+        let v = x - o;
+        (v - axis * v.dot(axis)).unitize().ok()
+    };
+    match *s {
+        Implicit::Plane { normal, .. } => Some(normal),
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => (radial(origin, axis)? - axis * tan_angle).unitize().ok(),
+        Implicit::Sphere { centre, .. } => (x - centre).unitize().ok(),
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => (x - (centre + radial(centre, axis)? * major))
+            .unitize()
+            .ok(),
+    }
+}
+
+/// [`wall_band_reach_from_normals`] where a face is curved: the distance to `wall` from the
+/// point where the ball of `radius` rolling along the edge touches `common`. `at` is a point of
+/// the edge, `n0` and `n1` the outward normals of `common` and `wall` there, `into` the
+/// direction square to the edge into the common face.
+///
+/// The ball's centre lies in the plane square to the edge, `radius` from both surfaces: inside
+/// the material at a convex edge, outside at a concave one. Newton's method finds it from the
+/// centre the tangent planes give. `None` where it finds no such ball (one wider than a concave
+/// face it would roll in).
+fn curved_wall_band_reach(
+    [common, wall]: [&Implicit; 2],
+    at: Point3,
+    [n0, n1]: [Vec3; 2],
+    into: Vec3,
+    radius: f64,
+) -> Option<f64> {
+    const MOST_STEPS: usize = 50;
+    let (n0, n1) = (n0.unitize().ok()?, n1.unitize().ok()?);
+    let offset = if into.dot(n1) < 0.0 { -radius } else { radius };
+    // the section's axes: the common face's normal and the direction across it
+    let across = (n1 - n0 * n0.dot(n1)).unitize().ok()?;
+    // each surface's distance, signed as its face's outward normal is
+    let outward = |s: &Implicit, n: Vec3| {
+        distance_gradient(s, at).map(|g| if g.dot(n) < 0.0 { -1.0 } else { 1.0 })
+    };
+    let (o0, o1) = (outward(common, n0)?, outward(wall, n1)?);
+    let close = 1e-12 * (radius + at.length());
+    let mut centre = at + (n0 + n1) * (offset / (1.0 + n0.dot(n1)));
+    for _ in 0..MOST_STEPS {
+        let g0 = distance_gradient(common, centre)? * o0;
+        let g1 = distance_gradient(wall, centre)? * o1;
+        let f0 = common.signed_distance(centre) * o0 - offset;
+        let f1 = wall.signed_distance(centre) * o1 - offset;
+        if f0.abs().max(f1.abs()) <= close {
+            let reach = wall.distance(centre - g0 * offset);
+            return (reach.is_finite() && reach > 0.0).then_some(reach);
+        }
+        let (a, b, c, d) = (g0.dot(n0), g0.dot(across), g1.dot(n0), g1.dot(across));
+        let det = a * d - b * c;
+        let (x, y) = ((b * f1 - d * f0) / det, (c * f0 - a * f1) / det);
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        centre = centre + n0 * x + across * y;
+    }
+    None
+}
+
+/// Wall-band reach of a round of `radius` along `e` at its arriving vertex `vertex`, `common`
+/// and `wall` the faces it rolls on: from the ball's contacts where a face is a cylinder, cone,
+/// sphere or torus ([`curved_wall_band_reach`]), else from the faces' normals there, exact for
+/// two planes and the tangent planes' reach for a free-form face.
+fn wall_band_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    vertex: VertexId,
+    [common, wall]: [FaceId; 2],
+    radius: f64,
+) -> Result<Option<f64>> {
+    let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(other) = eu1::radial(b, eu)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let t = if edge::start_vertex(b, e)? == Some(vertex) {
+        interval.min()
+    } else if edge::end_vertex(b, e)? == Some(vertex) {
+        interval.max()
+    } else {
+        return Ok(None);
+    };
+    let options = BinormalOptions::default();
+    let (eu, other) = if eu1::face(b, eu)? == Some(wall) {
+        (other, eu)
+    } else {
+        (eu, other)
+    };
+    let on_common = evaluate_binormal(k, b, eu, t, false, &options)?;
+    let normals = [
+        on_common.face_normal,
+        evaluate_binormal(k, b, other, t, false, &options)?.face_normal,
+    ];
+    let tol = b.tolerance();
+    let mut analytic = Vec::new();
+    for f in [common, wall] {
+        if let Some(surface) = face::p2::surface(b, f)? {
+            analytic.extend(analytic_of(k, surface, tol)?.map(|found| found.implicit));
+        }
+    }
+    if let [c, w] = analytic.as_slice() {
+        let flat = |s: &Implicit| matches!(s, Implicit::Plane { .. });
+        if radius.is_finite() && radius > 0.0 && !(flat(c) && flat(w)) {
+            let into = on_common.binormal;
+            return Ok(curved_wall_band_reach(
+                [c, w],
+                on_common.point,
+                normals,
+                into,
+                radius,
+            ));
+        }
+    }
+    let [n0, n1] = normals;
+    wall_band_reach_from_normals(n0, n1, radius)
+}
+
 /// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
 /// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
 /// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
@@ -550,8 +699,14 @@ pub fn swallowed_tangent_bridges(
         let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
             continue;
         };
-        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
-            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        let (Some(reach_0), Some(reach_1)) = (
+            wall_band_reach(k, b, a0.edge, a0.vertex, [f_common, f_wall_0], a0.radius)?,
+            wall_band_reach(k, b, a1.edge, a1.vertex, [f_common, f_wall_1], a1.radius)?,
+        ) else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, reach_0, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, reach_1, tol)?
         {
             bridges.push((cand, a0.radius));
         }
@@ -943,5 +1098,115 @@ mod tests {
             chain_continuation(&k, &mut b, &edges, tangency).unwrap(),
             None
         );
+    }
+
+    /// The ball's contacts worked out by hand, in the plane `x = 0` square to an edge along `x`.
+    #[test]
+    fn a_curved_walls_band_reach_is_measured_from_the_balls_contact() {
+        let top = Implicit::Plane {
+            origin: Vec3::ZERO,
+            normal: Vec3::Z,
+        };
+        let reach = |wall: &Implicit, y: f64, n1: Vec3, into: Vec3, r: f64| {
+            let at = Point3::new(0.0, y, 0.0);
+            curved_wall_band_reach([&top, wall], at, [Vec3::Z, n1], into, r)
+        };
+        let cylinder = |radius: f64, z: f64| Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, z),
+            axis: Vec3::X,
+            radius,
+            tan_angle: 0.0,
+        };
+
+        // A bar of radius 5 about z = -0.5, cut flat at z = 0. A ball of 1 inside it stands 4
+        // from the axis at z = -1, so it touches the flat at y² = 16 - 0.25, 4 from the axis: 1
+        // from the wall, where the normals alone give 0.9.
+        let bar = cylinder(5.0, -0.5);
+        let y = 24.75_f64.sqrt();
+        let n1 = Vec3::new(0.0, y, 0.5) / 5.0;
+        let got = reach(&bar, y, n1, -Vec3::Y, 1.0).unwrap();
+        assert!((got - 1.0).abs() < 1e-10, "{got}");
+        let wedge = wall_band_reach_from_normals(Vec3::Z, n1, 1.0)
+            .unwrap()
+            .unwrap();
+        assert!((wedge - 0.9).abs() < 1e-10, "{wedge}");
+
+        // The same bar standing out of the flat z = 0, the ball in the notch beside it: 6 from
+        // the axis at z = 1, touching the flat at y² = 36 - 2.25, sqrt(34) from the axis.
+        let got = reach(&bar, y, n1, Vec3::Y, 1.0).unwrap();
+        assert!((got - (34.0_f64.sqrt() - 5.0)).abs() < 1e-10, "{got}");
+
+        // A round boss square to the flat: the ball touches the flat its radius from the wall.
+        let boss = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 5.0,
+            tan_angle: 0.0,
+        };
+        let got = reach(&boss, 5.0, Vec3::Y, Vec3::Y, 2.0).unwrap();
+        assert!((got - 2.0).abs() < 1e-10, "{got}");
+
+        // A cone's wall is straight in the section, so the normals' reach is its own.
+        let cone = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 20.0,
+            tan_angle: -1.0,
+        };
+        let n1 = Vec3::new(0.0, 0.5_f64.sqrt(), 0.5_f64.sqrt());
+        let got = reach(&cone, 20.0, n1, -Vec3::Y, 2.0).unwrap();
+        let want = 2.0 * (1.0 - 0.5_f64.sqrt());
+        assert!((got - want).abs() < 1e-10, "{got} against {want}");
+
+        // No ball of 6 fits inside a bar of radius 5.
+        assert_eq!(
+            reach(&bar, y, Vec3::new(0.0, y, 0.5) / 5.0, -Vec3::Y, 6.0),
+            None
+        );
+    }
+
+    #[test]
+    fn wall_band_reach_follows_dihedral_angle_not_radius() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let n_common = Vec3::new(0.0, 0.0, 1.0);
+        let radius = 10.0;
+
+        // 90° dihedral (normal turn = 90°): reach == r.
+        let reach_90 = wall_band_reach_from_normals(n_common, Vec3::new(0.0, 1.0, 0.0), radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_90 - 10.0).abs() < 1e-12, "{reach_90}");
+
+        // 120° obtuse dihedral (normal turn = 60°): reach == 0.5 * r.
+        let n_obtuse = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, 0.5);
+        let reach_120 = wall_band_reach_from_normals(n_common, n_obtuse, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_120 - 5.0).abs() < 1e-12, "{reach_120}");
+
+        // 60° acute dihedral (normal turn = 120°): reach == 1.5 * r.
+        let n_acute = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, -0.5);
+        let reach_60 = wall_band_reach_from_normals(n_common, n_acute, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_60 - 15.0).abs() < 1e-12, "{reach_60}");
+
+        // Tangent edge (normal turn = 0°): no positive band reach.
+        assert_eq!(
+            wall_band_reach_from_normals(n_common, n_common, radius).unwrap(),
+            None
+        );
+
+        // Plane y = 0 representing the wall face.
+        let wall = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // On a 120° obtuse wall (reach = 5.0), a bridge at distance 8.0 (0.8 * r) is outside.
+        let at_8 = [Point3::new(0.0, 8.0, 0.0), Point3::new(1.0, 8.0, 0.0)];
+        assert!(!hull_within_wall_band(&k, &at_8, &wall, reach_120, 1e-5).unwrap());
+        // On a 60° acute wall (reach = 15.0), a bridge at distance 12.0 (1.2 * r) is inside.
+        let at_12 = [Point3::new(0.0, 12.0, 0.0), Point3::new(1.0, 12.0, 0.0)];
+        assert!(hull_within_wall_band(&k, &at_12, &wall, reach_60, 1e-5).unwrap());
     }
 }
