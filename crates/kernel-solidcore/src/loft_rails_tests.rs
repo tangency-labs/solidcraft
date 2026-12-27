@@ -1296,6 +1296,39 @@ fn two_curved_rails_beside_one_corner_keep_their_own_points() {
     assert!(corner.iter().flatten().all(|p| matches!(*p, (0, 1.0) | (1, 0.0))), "{corner:?}");
 }
 
+/// (#36832 review) An arc 0.004 mm before a corner and a straight rail between the two, 0.002 mm
+/// before it. Both were taken to the corner; parted again, the arc still reached it (its polyline may
+/// be 0.006 mm off it) and the straight rail went back to its own point, so the arc came after the
+/// straight rail here and before it on the next section. Each keeps its own point, whichever is
+/// given first, and so does the arc beside a connector where the straight rail is.
+#[test]
+fn a_rail_is_not_taken_to_a_corner_past_another_rail() {
+    let sq = square(1.0);
+    let sections = [(at(0.0), sq.segs.as_slice()), (at(1.0), sq.segs.as_slice())];
+    let (a, b) = (Vec3::new(0.996, -1.0, 0.0), Vec3::new(0.5, -1.0, 1.0));
+    // 0.1 mm off the straight line at its middle.
+    let (half, rise) = (0.5 * a.dist(b), 0.1);
+    let r = (half * half + rise * rise) / (2.0 * rise);
+    let center = a.lerp(b, 0.5) + Vec3::Y.cross(b - a) * ((r - rise) / a.dist(b));
+    let seg = crate::PathSeg::Arc { a, center, axis: Vec3::Y, angle: 2.0 * (half / r).det_asin() };
+    assert!(seg.end().dist(b) < 1e-9, "{:?}", seg.end());
+    let arc = crate::guide_rail_points(&crate::PointPath { pieces: vec![crate::PointPiece::Spans(vec![seg])] });
+    let line = vec![Vec3::new(0.998, -1.0, 0.0), Vec3::new(0.9, -1.0, 1.0)];
+    let met = |rails: &[Vec<Vec3>], connectors: &[Vec<crate::LoftPoint>]| -> Vec<Vec<(usize, f64)>> {
+        let found = crate::loft_rails::rail_points(&sections, rails, connectors).unwrap();
+        found.iter().map(|points| points.iter().map(|p| (p.piece, p.fraction)).collect()).collect()
+    };
+    let near = |found: &[(usize, f64)], want: [f64; 2]| found.len() == 2 && found.iter().zip(want).all(|(p, w)| p.0 == 0 && (p.1 - w).abs() < 1e-6);
+    assert_eq!(met(std::slice::from_ref(&arc), &[])[0][0], (0, 1.0), "alone it is taken to the corner");
+    let found = met(&[arc.clone(), line.clone()], &[]);
+    assert!(near(&found[0], [0.998, 0.75]) && near(&found[1], [0.999, 0.95]), "{found:?}");
+    let found = met(&[line, arc.clone()], &[]);
+    assert!(near(&found[0], [0.999, 0.95]) && near(&found[1], [0.998, 0.75]), "{found:?}");
+    let connector = [0.999, 0.95].map(|fraction| crate::LoftPoint { piece: 0, fraction }).to_vec();
+    let found = met(&[arc], &[connector]);
+    assert!(near(&found[0], [0.998, 0.75]), "{found:?}");
+}
+
 /// A straight rail 0.005 mm before a corner, and a connector at that corner that goes to another
 /// place on the next section: taken to the corner, the rail shared the connector's point there and
 /// the loft was refused as crossing. Beside a connector 0.002 mm before the corner it was taken past

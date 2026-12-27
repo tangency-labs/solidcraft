@@ -890,7 +890,9 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
 /// too, and each keeps the point it was found at (pinned by
 /// `two_straight_rails_beside_one_corner_keep_their_own_points`,
 /// `two_curved_rails_beside_one_corner_keep_their_own_points` and
-/// `a_rail_beside_a_connector_keeps_its_own_point`). A rail that does not meet a section is
+/// `a_rail_beside_a_connector_keeps_its_own_point`). Nor is a rail taken to a vertex past another
+/// rail's point or a connector's, which would turn their order round (pinned by
+/// `a_rail_is_not_taken_to_a_corner_past_another_rail`). A rail that does not meet a section is
 /// [`rail`]'s error.
 pub(crate) fn rail_points(
     sections: &[(Plane, &[Seg2])],
@@ -922,21 +924,14 @@ pub(crate) fn rail_points(
         .iter()
         .map(|anchors| anchors.iter().enumerate().map(|(k, a)| point(k, a, a.reach.max(PATH_CHORD))).collect::<Result<Vec<_>>>())
         .collect::<Result<Vec<_>>>()?;
-    // The section's vertex a point is at, the end of one piece being the start of the next.
-    let vertex = |k: usize, p: &crate::LoftPoint| match p.fraction {
-        0.0 => Some(p.piece),
-        1.0 => Some(if sections.get(k).is_some_and(|(_, segs)| p.piece + 1 == segs.len()) { 0 } else { p.piece + 1 }),
-        _ => None,
-    };
-    // The vertex a connector's point on section `k` is within `reach` of.
+    // The vertex of section `k` its point in `points` is within `reach` of, along its piece.
     let held = |k: usize, points: &[crate::LoftPoint], reach: f64| {
         let (p, (plane, segs)) = (points.get(k)?, sections.get(k)?);
-        let place = plane.to_world(segs.get(p.piece)?.point_at(p.fraction));
-        crate::loft_shape::loft_section_point_within(plane, segs, place, reach).ok()?.and_then(|p| vertex(k, &p))
+        crate::loft_shape::loft_section_vertex_within(plane, segs, p, reach).ok()?
     };
     // First without the allowance, then, where two still share a vertex of this section and not of every one, as found.
     for exact in [false, true] {
-        let at: Vec<Vec<Option<usize>>> = found.iter().map(|points| points.iter().enumerate().map(|(k, p)| vertex(k, p)).collect()).collect();
+        let at: Vec<Vec<Option<usize>>> = found.iter().map(|points| (0..points.len()).map(|k| held(k, points, 0.0)).collect()).collect();
         for (i, (anchors, points)) in met.iter().zip(&mut found).enumerate() {
             let Some(mine) = at.get(i) else { continue };
             for (k, (a, p)) in anchors.iter().zip(points).enumerate() {
@@ -955,7 +950,33 @@ pub(crate) fn rail_points(
             }
         }
     }
-    Ok(found)
+    // Then whoever was taken to a vertex past another's point goes back to its own. That one's own
+    // point may lie past a third's, so again until none is passed: each goes back once at most.
+    let own = met
+        .iter()
+        .map(|anchors| anchors.iter().enumerate().map(|(k, a)| point(k, a, 0.0)).collect::<Result<Vec<_>>>())
+        .collect::<Result<Vec<_>>>()?;
+    loop {
+        let passed = found.iter().zip(&own).enumerate().find_map(|(i, (points, own))| {
+            points.iter().zip(own).enumerate().find_map(|(k, (p, from))| {
+                let others = found.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, points)| points).chain(connectors);
+                others.filter_map(|points| points.get(k)).any(|q| passes(from, p, q)).then_some((i, k, *from))
+            })
+        });
+        let Some((i, k, from)) = passed else { return Ok(found) };
+        let Some(p) = found.get_mut(i).and_then(|points| points.get_mut(k)) else { return Ok(found) };
+        *p = from;
+    }
+}
+
+/// Whether taking a rail from its point `from` to `to`, an end of the same piece, passes `other`: a
+/// point of that piece between the two, or where the rail was.
+fn passes(from: &crate::LoftPoint, to: &crate::LoftPoint, other: &crate::LoftPoint) -> bool {
+    let (from, to, at) = match (from.piece == to.piece, other.piece == to.piece) {
+        (true, true) => (from.fraction, to.fraction, other.fraction),
+        _ => return false,
+    };
+    (from <= at && at < to) || (to < at && at <= from)
 }
 
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:

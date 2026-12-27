@@ -6374,6 +6374,29 @@ mod tests {
         assert!(nowhere.is_err(), "{nowhere:?}");
     }
 
+    /// A vertex has one number whichever of its two pieces a point is on, the last piece's end that
+    /// of the first one's start; a point beside it counts within the reach only.
+    #[test]
+    fn a_section_points_vertex_is_the_same_from_both_its_pieces() {
+        let square = at(
+            5.0,
+            poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+        );
+        let vertex = |piece: usize, fraction: f64, reach: f64| {
+            let point = SectionPoint { piece, fraction };
+            points::section_vertex_within(&square, point, reach)
+        };
+        for (corner, before) in [(0, 3), (1, 0), (2, 1), (3, 2)] {
+            for (end, start, reach) in [(1.0, 0.0, 0.0), (0.999, 0.001, 0.011)] {
+                assert_eq!(vertex(before, end, reach).unwrap(), Some(corner));
+                assert_eq!(vertex(corner, start, reach).unwrap(), Some(corner));
+            }
+            assert_eq!(vertex(before, 0.999, 0.009).unwrap(), None);
+        }
+        assert_eq!(vertex(4, 0.0, 1.0).unwrap(), None, "no such piece");
+        assert!(vertex(0, f64::NAN, 1.0).is_err() && vertex(0, 0.5, f64::NAN).is_err());
+    }
+
     /// (#36832 review) On a conic of weight 10000 the length up to a hundredth of its parameter came
     /// out as 22.2 and the whole of it as 4.8, so what was left was less than nothing, and the point
     /// there was taken for the end 22.3 away. It stays, and one beside each end is still that end.

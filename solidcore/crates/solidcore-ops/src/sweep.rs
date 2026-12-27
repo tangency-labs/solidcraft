@@ -2263,6 +2263,25 @@ pub fn loft_section_point_within(
     .map_err(argument_or_status)
 }
 
+/// The vertex of a closed loft section that its point `at` is at, or within `reach` of along its
+/// piece: the end of one piece is the start of the next. `None` for a point farther off (the
+/// kernel's `sweep::loft_sections::points::section_vertex_within`).
+///
+/// # Errors
+/// [`Error::Argument`] for a fraction or a reach that is not a number.
+pub fn loft_section_vertex_within(
+    section: &LoftSection,
+    at: LoftSectionPoint,
+    reach: f64,
+) -> Result<Option<usize>> {
+    solidcore::sweep::loft_sections::points::section_vertex_within(
+        &kernel_section(section),
+        at,
+        reach,
+    )
+    .map_err(argument_or_status)
+}
+
 /// What a loft end's arrows are drawn from, and the directions they stand in (the kernel's
 /// `sweep::loft_sections::handles`).
 pub use solidcore::sweep::loft_sections::handles::{

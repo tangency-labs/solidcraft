@@ -8,6 +8,7 @@
 //! |---------------------------|----------|
 //! | [`section_point_nearest`] | (none)   |
 //! | [`section_point_within`]  | (none)   |
+//! | [`section_vertex_within`] | (none)   |
 //! | [`profile_point`]         | (none)   |
 //! | [`profile_fraction`]      | (none)   |
 //! | [`paired_points`]         | (none)   |
@@ -77,11 +78,6 @@ pub fn section_point_nearest(
 /// The distance is that of the point found. Pinned by
 /// `a_point_within_the_reach_of_a_vertex_is_that_vertex`.
 ///
-/// The lengths along the piece are sums over a few samples, which a conic of a large weight, bent
-/// all but wholly at its two ends, can throw far off. No length is less than the straight way, so
-/// that has to be within `reach` as well (#36832 review). Pinned by
-/// `a_point_far_from_a_vertex_stays_where_the_lengths_along_its_piece_are_wrong`.
-///
 /// # Errors
 /// `InvalidInput` for a point that is not finite or a `reach` that is not a number.
 pub fn section_point_within(
@@ -96,19 +92,7 @@ pub fn section_point_within(
         return Ok(None);
     };
     let fraction = section.segs.get(found.piece).map_or(found.fraction, |s| {
-        let (along, at) = (length_to(s, found.fraction), s.point_at(found.fraction));
-        let straight = |end: f64| dist(s.point_at(end), at);
-        let (before, after) = (
-            along.max(straight(0.0)),
-            (length(s) - along).max(straight(1.0)),
-        );
-        if before.min(after) > reach {
-            found.fraction
-        } else if before <= after {
-            0.0
-        } else {
-            1.0
-        }
+        end_within(s, found.fraction, reach).unwrap_or(found.fraction)
     });
     Ok(Some((
         SectionPoint {
@@ -117,6 +101,63 @@ pub fn section_point_within(
         },
         gap,
     )))
+}
+
+/// The vertex of the closed `section` that its point `at` is at, or within `reach` of along the
+/// piece it is on: the end of one piece is the start of the next, and of the last piece vertex 0.
+/// `None` for a point farther off, and for one of a piece the section has not got. What a loft's
+/// connector and a guide rail beside it are compared by. Pinned by
+/// `a_section_points_vertex_is_the_same_from_both_its_pieces`.
+///
+/// # Errors
+/// `InvalidInput` for a fraction or a `reach` that is not a number.
+pub fn section_vertex_within(
+    section: &LoftSection,
+    at: SectionPoint,
+    reach: f64,
+) -> Result<Option<usize>> {
+    if reach.is_nan() || at.fraction.is_nan() {
+        return Err(not_finite());
+    }
+    let Some(s) = section.segs.get(at.piece) else {
+        return Ok(None);
+    };
+    let next = if at.piece + 1 == section.segs.len() {
+        0
+    } else {
+        at.piece + 1
+    };
+    Ok(end_within(s, at.fraction, reach).map(|end| if end > 0.0 { next } else { at.piece }))
+}
+
+/// The end of the piece `s`, 0 or 1, that its point at `fraction` lies within `reach` of along it:
+/// the nearer of the two.
+///
+/// The lengths along the piece are sums over a few samples, which a conic of a large weight, bent
+/// all but wholly at its two ends, can throw far off. No length is less than the straight way, so
+/// that has to be within `reach` as well (#36832 review). Pinned by
+/// `a_point_far_from_a_vertex_stays_where_the_lengths_along_its_piece_are_wrong`.
+fn end_within(s: &Seg2, fraction: f64, reach: f64) -> Option<f64> {
+    // At an end already, where the lengths may differ in their last digits.
+    if fraction <= 0.0 {
+        return Some(0.0);
+    }
+    if fraction >= 1.0 {
+        return Some(1.0);
+    }
+    let (along, at) = (length_to(s, fraction), s.point_at(fraction));
+    let straight = |end: f64| dist(s.point_at(end), at);
+    let (before, after) = (
+        along.max(straight(0.0)),
+        (length(s) - along).max(straight(1.0)),
+    );
+    if before.min(after) > reach {
+        None
+    } else if before <= after {
+        Some(0.0)
+    } else {
+        Some(1.0)
+    }
 }
 
 /// The piece and its own parameter of `fraction` of a curve drawn as `n` pieces of equal share:

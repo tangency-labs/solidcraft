@@ -13627,6 +13627,29 @@ fn planar_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
     assert_body_matches_fresh(&model, &fresh, "RailedSweep");
 }
 
+/// (#36832 review) An arc that bends by 0.005 mm in 10 mm: a loft's rail along it is followed in at
+/// least four chords, which show its bend, while a sweep's keeps the one or two chords it always had, so
+/// that no sweep changes when it is made again.
+#[test]
+fn a_sweeps_rail_is_followed_as_its_path_is() {
+    let mut doc = Document::new("shallow rail");
+    let (radius, half) = (2500.0_f64, 5.0_f64);
+    let center = Vec2::new(0.0, -(radius * radius - half * half).sqrt());
+    let mut sk = Sketch::new();
+    sk.add_arc(center, Vec2::new(half, 0.0), Vec2::new(-half, 0.0), [None, None, None], Some("arc")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let rails = [SweepRail { sketch: SketchId(id), curves: vec!["arc".into()] }];
+    let start = Vec3::new(half, 0.0, 0.0);
+    let swept = super::rail_polylines(&doc, &model.state(), &rails, 0, start).unwrap();
+    let lofted = super::loft_rail_polylines(&doc, &model.state(), &rails, 0, start).unwrap();
+    assert!(swept[0].len() <= 3, "{swept:?}");
+    assert!(lofted[0].len() >= 5, "{lofted:?}");
+    assert!(swept[0][0].dist(lofted[0][0]) < 1e-9 && swept[0][swept[0].len() - 1].dist(lofted[0][lofted[0].len() - 1]) < 1e-9);
+}
+
 #[test]
 fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
     let mut doc = Document::new("loft rail in C2");
