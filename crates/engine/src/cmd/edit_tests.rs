@@ -7514,7 +7514,7 @@ fn a_new_body_does_not_start_in_the_material_of_a_removed_or_combined_body() {
             assert_eq!(weighed(&mut reopened(s), "Spacer").0, "Default", "used up {used_up}: after a rebuild too");
             // Without the feature that took it, the first body is back as it was.
             run(s, "timeline.delete", json!({"feature": taker}));
-            assert_eq!(weighed(s, "Spacer (2)"), ("Steel".to_string(), 0.0), "used up {used_up}");
+            assert_eq!(weighed(s, "Spacer (old)"), ("Steel".to_string(), 0.0), "used up {used_up}");
             assert_eq!(weighed(s, "Spacer").0, "Default", "used up {used_up}");
             assert_no_errors(s);
         }
@@ -7529,7 +7529,9 @@ fn a_new_body_is_numbered_while_the_body_that_is_gone_can_not_move_aside() {
         let (mut s, taker) = spacer_gone(used_up);
         let other = small_box(&mut s, "Other", 100.0)["feature"].clone();
         run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
-        assert_eq!(small_box(&mut s, "Spacer", 60.0)["created_bodies"], json!(["Spacer (2)"]), "used up {used_up}");
+        let made = small_box(&mut s, "Spacer", 60.0);
+        assert_eq!(made["created_bodies"], json!(["Spacer (2)"]), "used up {used_up}");
+        assert!(made["warning"].as_str().is_some_and(|w| w.contains("`Spacer (2)`")), "the reply says so: {made}");
         assert_eq!(weighed(&mut s, "Spacer (2)").0, "Default", "used up {used_up}");
         run(&mut s, "timeline.delete", json!({"feature": taker}));
         assert_eq!(weighed(&mut s, "Spacer"), ("Steel".to_string(), 0.0), "used up {used_up}");
@@ -7571,7 +7573,83 @@ fn a_body_renamed_to_a_used_up_bodys_name_keeps_its_own_material() {
         assert!(material == "Default" && (mass - 0.774).abs() < 1e-9, "list {list}: {material}, {mass} g");
         assert_no_errors(&s);
         run(&mut s, "timeline.delete", json!({"feature": taker}));
-        assert_eq!(weighed(&mut s, "Spacer (2)"), ("Steel".to_string(), 0.0), "list {list}");
+        assert_eq!(weighed(&mut s, "Spacer (old)"), ("Steel".to_string(), 0.0), "list {list}");
+    }
+}
+
+/// The body that moved aside has a name no numbering gives: a mirrored copy of the new body does not
+/// start in its material.
+#[test]
+fn a_mirrored_copy_of_the_new_body_does_not_start_in_the_old_ones_material() {
+    for used_up in [false, true] {
+        let (mut s, _) = spacer_gone(used_up);
+        small_box(&mut s, "Spacer", 60.0);
+        run(&mut s, "solid.mirror", json!({"bodies": ["Spacer"], "plane": "YZ"}));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        let bodies = r["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 3, "{r}");
+        for body in bodies.iter().filter(|b| b["name"] != "Base") {
+            assert!(body["material"] == "Default" && (body["mass_g"].as_f64().unwrap() - 0.774).abs() < 1e-9, "used up {used_up}: {body}");
+        }
+    }
+}
+
+/// Parts on a joint driven past a captured position stay where they are when a body moves aside,
+/// for a new body and for a rename: the history is rolled on a copy.
+#[test]
+fn moving_a_body_aside_leaves_driven_parts_where_they_are() {
+    for rename in [false, true] {
+        let (mut s, _) = spacer_gone(false);
+        for (part, x) in [("A", 200), ("B", 230)] {
+            run(&mut s, "component.create", json!({"name": part}));
+            let corner = [x, 0, 0];
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": format!("P{part}")}),
+            );
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        let (a, b) = (json!({"occurrence": "B", "face": [235, 5, 10]}), json!({"occurrence": "A", "face": [205, 5, 10]}));
+        run(&mut s, "joint.create", json!({"type": "slider", "name": "Rail", "a": a, "b": b}));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 12}));
+        run(&mut s, "component.capture_position", json!({}));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 25}));
+        let stands = |s: &Session| {
+            let values: Vec<_> = s.doc.assembly.joints.iter().map(|j| j.values.clone()).collect();
+            (values, s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>())
+        };
+        let before = stands(&s);
+        if rename {
+            small_box(&mut s, "New", 60.0);
+            assert_eq!(stands(&s), before);
+            run(&mut s, "body.rename", json!({"body": "New", "name": "Spacer"}));
+        } else {
+            small_box(&mut s, "Spacer", 60.0);
+        }
+        assert_eq!(stands(&s), before, "rename {rename}");
+        assert_eq!(weighed(&mut s, "Spacer").0, "Default", "rename {rename}");
+    }
+}
+
+/// Several bodies renamed at once: they pass over a name whose body can't move aside, and take it
+/// where it can.
+#[test]
+fn several_bodies_renamed_to_a_used_up_bodys_name_keep_their_own_material() {
+    for suppressed in [false, true] {
+        let (mut s, _) = spacer_gone(true);
+        small_box(&mut s, "One", 60.0);
+        small_box(&mut s, "Two", 90.0);
+        if suppressed {
+            let other = small_box(&mut s, "Other", 120.0)["feature"].clone();
+            run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        }
+        run(&mut s, "body.rename", json!({"bodies": ["One", "Two"], "name": "Spacer"}));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, if suppressed { ["Base", "Spacer (2)", "Spacer (3)"] } else { ["Base", "Spacer", "Spacer (2)"] });
+        for name in &names[1..] {
+            assert_eq!(weighed(&mut s, name).0, "Default", "suppressed {suppressed}: {name}");
+        }
     }
 }
 

@@ -250,21 +250,26 @@ fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &Strin
 }
 
 /// The names a new body can't be given: those of later bodies ([`later_body_names`]) and those of
-/// bodies that are gone and that the design still keeps something for (#41597, see
+/// bodies that are gone and keep their settings ([`gone_body_names`]).
+pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let mut names = later_body_names(s);
+    names.extend(gone_body_names(s));
+    names
+}
+
+/// The names of bodies that are gone and that the design still keeps something for (#41597, see
 /// `browser::move_recorded_body_aside`): a new body of that name would start with their material,
 /// mass setting and the rest. A suppressed feature's names are left out: the alternatives of a
 /// configuration table share them on purpose.
-pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
-    let mut names = later_body_names(s);
+pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let recorded = s.doc.recorded_body_names();
     if recorded.is_empty() {
-        return names;
+        return Default::default();
     }
     let state = s.model.state();
     let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
-    names.extend(earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned());
-    names
+    earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned().collect()
 }
 
 fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
