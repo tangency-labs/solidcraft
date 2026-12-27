@@ -1330,6 +1330,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        // Read from the evaluation, never an input.
+        copied_bodies: _,
         body_name_log: _,
         newer_file: _,
         render,
