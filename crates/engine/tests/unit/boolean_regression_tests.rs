@@ -8145,7 +8145,7 @@ fn offset_face_leaves_an_imported_closed_surface_a_surface() {
 #[test]
 fn face_edits_leave_an_imported_closed_surface_a_surface() {
     use std::f64::consts::PI;
-    let (sin, cos) = 2f64.to_radians().sin_cos();
+    let (sin, cos) = 2f64.to_radians().det_sin_cos();
     let r = 20.0 - 10.0 * sin / cos;
     let drafted = PI * (200.0 + 300.0 + (r * r - 100.0) + (20.0 + r) * 10.0 / cos);
     for (command, params, area) in [
