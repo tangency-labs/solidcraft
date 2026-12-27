@@ -620,11 +620,12 @@ pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
     if !p.is_finite() {
         return Err(invalid("no face there: the picked point is not finite"));
     }
-    if body.face_count() == 1 {
-        return Ok(0);
-    }
+    // A mesh body counts as one face, so this is asked before that shortcut.
     if body.is_mesh() {
         return Err(invalid("face pick: a mesh body has no exact faces"));
+    }
+    if body.face_count() == 1 {
+        return Ok(0);
     }
     body.nearest_face_measured(p)?.map(|(_, f)| f).ok_or_else(|| invalid("no face there"))
 }
@@ -1759,11 +1760,50 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return match mitred_walls(body, thickness, &walls) {
                 Ok(Some(whole)) => Ok(whole),
                 Err(e) if crate::watch::stopped() => Err(e),
-                Ok(None) | Err(_) => Ok(walls),
+                Ok(None) | Err(_) => {
+                    if let Some(at) = open_corner(body, &sheets, thickness)? {
+                        crate::validation::notice_once(
+                            format!(
+                                "thicken: the sheets don't touch along the edge at ({:.3}, {:.3}, {:.3}), so each was thickened on its own and \
+                                 the corner between them is left with a notch: extend one sheet to the other to fill it",
+                                at.x, at.y, at.z
+                            ),
+                            vec![crate::failure::location::Site::point(at)],
+                        );
+                    }
+                    Ok(walls)
+                }
             };
         }
     }
     thicken_whole(body, thickness, symmetric)
+}
+
+/// The middle of a free edge of one of the `sheets` of `body` that runs beside a free edge of another
+/// within half the `thickness`, where the two sheets meet at an angle: their centred walls, each
+/// made on its own, end at that edge and leave a notch along the outside of the corner.
+fn open_corner(body: &Body, sheets: &Pieces, thickness: f64) -> Result<Option<Vec3>> {
+    // An edge of one face is free; the face says which sheet it bounds.
+    let free: Vec<(usize, usize)> = (0..body.edge_count())
+        .filter_map(|e| match body.topology().edge_faces(e).as_slice() {
+            [face] => Some((e, *face)),
+            _ => None,
+        })
+        .collect();
+    let reach = thickness.abs() / 2.0;
+    for &(edge, face) in &free {
+        let Some(at) = crate::curvature_comb::edge_middle(body, edge)? else { continue };
+        let others = free.iter().filter(|(_, f)| sheets.piece_of(*f) != sheets.piece_of(face));
+        for &(other, beside) in others {
+            let near = crate::distance::point_closest(at, body, crate::distance::Members::Edges(&[other]))?;
+            let Some(near) = near.filter(|d| d.distance <= reach) else { continue };
+            let normals = body.face_normal_at(face, at)?.zip(body.face_normal_at(beside, near.to)?);
+            if normals.is_some_and(|(a, b)| !crate::point_path::directions_parallel(a, b, 1e-3)) {
+                return Ok(Some(at));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Every sheet of `body` thickened together by scx.
@@ -4540,6 +4580,29 @@ mod tests {
         let apart = open_rectangle(y * g, y, z, 25.0, 18.5);
         check_open_walls(&stitch(&[&a, &b], 1e-5).unwrap(), 1.0, true, (legs + 2.0 * g) * 18.5, (8, 1, 1));
         check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
+    }
+
+    /// Where the sheets were thickened each on its own across an open seam, the feature says that the corner
+    /// has a notch; a corner that is filled, and sheets that stand apart or run on in one plane, say nothing.
+    #[test]
+    fn thicken_across_an_open_corner_says_that_it_left_a_notch() {
+        let g = 0.0001;
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let a = open_rectangle(x * g, x, z, 31.0, 18.5);
+        let b = open_rectangle(y * g, z, y, 18.5, 25.0);
+        let said = |sheets: &[&Body]| {
+            crate::validation::take_feature_notices();
+            let wall = thicken(&stitch(sheets, 1e-5).unwrap(), 1.0, true).unwrap();
+            (measure(&wall).unwrap().volume, crate::validation::take_feature_notices().iter().any(|n| n.contains("left with a notch")))
+        };
+        // Filled, the wall is the two legs to the corner by the height; the notch is a quarter of its square.
+        let (volume, notch) = said(&[&a, &b]);
+        let filled = (56.0 + 2.0 * g) * 18.5;
+        assert_eq!(notch, volume < filled - 1.0, "{volume} of {filled}");
+        let away = open_rectangle(Vec3::new(0.0, 3.0, 0.0), z, y, 18.5, 25.0);
+        assert!(!said(&[&a, &away]).1, "3 mm from the corner");
+        let on = open_rectangle(x * (31.0 + 2.0 * g), x, z, 10.0, 18.5);
+        assert!(!said(&[&a, &on]).1, "in one plane");
     }
 
     /// Opposite L sections, each 20 high. Their four legs total 105. Each inside mitre

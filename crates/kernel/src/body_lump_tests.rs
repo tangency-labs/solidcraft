@@ -458,10 +458,10 @@ fn a_face_pick_on_a_body_without_exact_faces_says_why() {
     let face = crate::surfaces::nearest_face(&plate, at).unwrap();
     assert!(plate.point_lies_on_face(face, at, 1e-9).unwrap().is_some());
 
-    // (each triangle of a mesh in a plane of its own is one face)
+    // Test change: main's asserted that the mesh has more than one face; a mesh body is one face here
+    // (`Body::face_count`), and it is refused all the same.
     let p = [Vec3::ZERO, Vec3::X * 10.0, Vec3::Y * 10.0, Vec3::Z * 10.0];
     let mesh = crate::mesh_body(&p, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
-    assert!(mesh.face_count() > 1);
     let why = crate::surfaces::nearest_face(&mesh, Vec3::new(1.0, 1.0, 0.0)).unwrap_err();
     assert!(matches!(&why, KernelError::Invalid(m) if m.contains("exact faces")), "{why:?}");
 }
