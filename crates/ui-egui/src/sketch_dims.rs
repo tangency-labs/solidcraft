@@ -124,6 +124,11 @@ pub(crate) fn radial_box(t: &Tool) -> Option<bool> {
     })
 }
 
+/// Whether the shape with a size box that is being drawn is an arc (`Some(true)`) or a circle.
+pub(crate) fn radial_shape_is_arc(t: &Tool) -> Option<bool> {
+    radial_box(t).map(|_| t.cmd.starts_with("sketch.arc."))
+}
+
 /// Swap the size box between Radius and Diameter; what was typed stays as typed.
 pub(crate) fn toggle_radial(t: &mut Tool) -> bool {
     let Some(diameter) = radial_box(t) else { return false };
@@ -1203,7 +1208,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             }
         } else {
             if app.preferences.sketch_cursor_coordinates {
-                let shown = ui.painter().text(start, egui::Align2::LEFT_TOP, crate::sketch_cursor_readout::text(app, point), font, grey);
+                let shown = crate::sketch_cursor_readout::paint(ui.painter(), start, crate::sketch_cursor_readout::text(app, point));
                 crate::scenario::publish_rect("viewport:readout", shown);
             }
             quiet = true;

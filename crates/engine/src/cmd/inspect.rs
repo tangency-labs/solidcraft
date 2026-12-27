@@ -24,7 +24,7 @@ use crate::schema::inspect::{
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
+    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult, SketchConstraint, SketchCurve,
     SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceCurvature, SurfaceType,
     SurfaceTypesParams, SurfaceTypesResult, SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
@@ -140,7 +140,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
              history?: bool (also undo_history and redo_history: the labels of the steps edit.undo and edit.redo would take, next first, with how many commands each takes back; nothing is undone); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
-             bodies?: true (default) | \"names\" (only the body names, nothing measured) | false (left out); \
+             bodies?: true (default; each body with visible, false when it is hidden itself, by a placement above it, by its Browser folder or by an Isolate) | \
+             \"names\" (only the body names, nothing measured) | false (left out); \
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
              offset?: integer (>=0, skip this many entries first in bodies and in timeline)",
         ),
@@ -422,7 +423,7 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     let definitions = s.model.state();
     let placements = s.doc.placements();
     let names = |f: &solidcraft_doc::Feature| {
-        f.body_names.iter().any(|own| {
+        f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).any(|own| {
             own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
         })
     };
@@ -523,7 +524,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
             // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
-            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
+            // A body given a mass weighs that.
+            b.mass_g = Some(if s.doc.adds_mass(source) { s.doc.body_mass(source).map_or(v * rho / 1000.0, |kg| kg * 1000.0) } else { 0.0 });
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);
@@ -721,6 +723,12 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             }
         })
         .collect();
+    let piece_reply = |piece: solidcraft_sketch::ProfilePiece| ProfilePiece {
+        curve: piece.curve,
+        start: at2(piece.start),
+        end: at2(piece.end),
+        params: piece.params,
+    };
     let profiles: Vec<SketchProfile> = ss
         .profiles
         .iter()
@@ -733,6 +741,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             centroid_sketch: at2(p.centroid),
             curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
             holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
+            outer_pieces: p.outer_pieces(sk).unwrap_or_default().into_iter().map(piece_reply).collect(),
+            hole_pieces: p.hole_pieces(sk).unwrap_or_default().into_iter().map(|h| h.into_iter().map(piece_reply).collect()).collect(),
         })
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
