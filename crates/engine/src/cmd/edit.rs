@@ -120,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots) → {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
+        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots); held?: bool (true = the one a tool goes back to itself: internal, pushed out by no other and pushing out none; forget it at the end) → {checkpoint: id, held?}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
     CommandSpec::new("edit.restore_checkpoint", "Restore Checkpoint", crate::checked!("edit.restore_checkpoint", restore_checkpoint)).any_part().icon("restore")
         .noundo()
         .doc_only()
@@ -726,8 +726,24 @@ fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &st
 }
 
 fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
-    let checkpoint = if bool_(p, "internal") == Some(true) { s.internal_checkpoint() } else { s.checkpoint() };
-    reply("edit.checkpoint", crate::schema::edit::CheckpointResult { checkpoint, restored: None, form_restored: None, param_warnings: Vec::new() })
+    let held = bool_(p, "held") == Some(true);
+    let checkpoint = if held {
+        s.held_checkpoint()
+    } else if bool_(p, "internal") == Some(true) {
+        s.internal_checkpoint()
+    } else {
+        s.checkpoint()
+    };
+    reply(
+        "edit.checkpoint",
+        crate::schema::edit::CheckpointResult {
+            checkpoint,
+            held: held.then_some(true),
+            restored: None,
+            form_restored: None,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
@@ -738,6 +754,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             crate::schema::edit::CheckpointResult {
                 checkpoint: id,
+                held: None,
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
                 param_warnings: Vec::new(),

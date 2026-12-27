@@ -734,6 +734,63 @@ fn a_script_past_its_time_goes_back_unless_the_user_changed_the_design() {
     }
 }
 
+/// [`app_in_a_script`] as `run_script`, a batch and a dry run do it (#40374): the call holds its
+/// checkpoints, here `count` of them (Conjure holds one around a batch's), then makes two boxes.
+fn app_in_a_call_that_holds(count: usize) -> (SolveApp, Sender<ControlRequest>, Vec<Value>) {
+    let (mut app, tx, call, _) = app_in_a_script(0);
+    call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+    for id in held(&app.session) {
+        app.session.drop_checkpoint(id);
+    }
+    let hold = json!({"command": "edit.checkpoint", "params": {"internal": true, "held": true}});
+    let taken: Vec<Value> = (0..count).map(|_| answered(&mut app, &tx, hold.clone())["result"]["checkpoint"].clone()).collect();
+    for x in [0.0, 20.0] {
+        assert_eq!(answered(&mut app, &tx, boxed(x))["ok"], true);
+    }
+    assert_eq!(held(&app.session).len(), count, "{taken:?}");
+    (app, tx, taken)
+}
+
+/// Stop in the middle of a script, a batch or a dry run goes back to the checkpoint the call holds,
+/// and none stays held: not Conjure's own around a batch's either.
+#[test]
+fn a_stopped_call_goes_back_to_the_checkpoint_it_holds() {
+    for count in [1, 2] {
+        let (mut app, tx, taken) = app_in_a_call_that_holds(count);
+        cancel(&mut app);
+        let (own, around) = taken.split_last().unwrap();
+        let back = answered(&mut app, &tx, restore(own));
+        assert_eq!(back["ok"], true, "{count}: {back}");
+        assert!(app.session.doc.features.is_empty(), "{count}: the steps are undone");
+        for id in around {
+            let mut forget = restore(id);
+            forget["params"]["forget"] = json!(true);
+            let forgot = answered(&mut app, &tx, forget);
+            assert_eq!(forgot["ok"], true, "{count}: {forgot}");
+        }
+        assert_eq!(held(&app.session), Vec::<u64>::new(), "{count}");
+        end_turn(&mut app);
+        assert_eq!(notices(&app), ["Stopped, 2 steps undone"], "{count}");
+    }
+}
+
+/// The user changed the design meanwhile: the call can't go back, so it lets go of its checkpoint,
+/// and the chat still says that the steps stay, once.
+#[test]
+fn a_stopped_call_that_cannot_go_back_holds_nothing_on() {
+    let (mut app, tx, taken) = app_in_a_call_that_holds(1);
+    app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+    cancel(&mut app);
+    let mut back = restore(&taken[0]);
+    assert_eq!(answered(&mut app, &tx, back.clone())["ok"], false);
+    back["params"]["forget"] = json!(true);
+    assert_eq!(answered(&mut app, &tx, back)["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 3, "the user's box and the steps stay");
+    assert_eq!(held(&app.session), Vec::<u64>::new());
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+}
+
 /// A checkpoint of the user's own, taken before the script, is not the script's to go back to.
 #[test]
 fn a_stopped_script_cannot_go_back_to_the_users_checkpoint() {
