@@ -47,6 +47,9 @@ const MAX_HALVINGS: u32 = 16;
 /// Steps of the search for a place by its length; it halves the stretch where Newton's step
 /// leaves it.
 const PLACE_STEPS: usize = 64;
+/// How near a place's length is to the one asked for, as a share of its stretch's: the rounding of
+/// the rule's sum.
+const PLACE_ROUNDING: f64 = 8.0 * f64::EPSILON;
 /// Even stretches of a piece looked at for a farthest point of a smooth loop.
 const LOOKS: u32 = 8;
 /// Two places as far, as high and so on as each other to this share of the loop's size are alike.
@@ -326,7 +329,7 @@ impl LoopShape {
         for _ in 0..PLACE_STEPS {
             let t = s.from + run * x;
             let off = length_of(arc, [s.from, t])? - length;
-            if off.abs() <= f64::EPSILON * s.length {
+            if off.abs() <= PLACE_ROUNDING * s.length {
                 break;
             }
             if off < 0.0 {
