@@ -1405,7 +1405,10 @@ A reviewer checks each of these on a change to offsets or shells.
 1. **The offset of S.** A face's offset is built from its definition: a closed form for the
    analytic kinds, the round of the moved radius for a round, S + d n otherwise. A change never
    offsets a net where a definition exists; the ledger `blend_definition_ledger/offset.md` only
-   shrinks.
+   shrinks. Shell and Thicken are the known exception, not a precedent: they offset the sheet
+   they are given, so where its face keeps an offset definition the new face is the offset of
+   that face's net, certified against the net. Only a sheet offset (Surface Offset) is composed
+   from the definition's base (`first_base_offset`).
 2. **Exact or certified.** An analytic offset is exact; a net standing for S + d n is certified at
    every parameter (`certified_offset`), never fitted and checked at samples. The revolved
    generator's fit (§3) and the round offset as its net (§3.2) are known exceptions, not
