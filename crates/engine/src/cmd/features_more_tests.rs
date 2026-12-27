@@ -654,6 +654,72 @@ fn bracket() -> Session {
 }
 
 #[test]
+fn normal_rib_side_offset_moves_the_center_independently_of_thickness() {
+    for command in ["solid.rib", "solid.web"] {
+        for (offset, y) in [(4, 14.), (-4, 6.), (0, 10.)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":20,"height":2,"corner":[0,0,0],"body_name":"Base"}));
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,12],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Route"}));
+            run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, json!({"sketch":"Route","curves":["line"],"direction":"normal","side_offset":offset,"thickness":2}));
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for thickness in [2., 4.] {
+                if thickness == 4. {
+                    let name = s.doc.features.last().unwrap().param_names[0].clone();
+                    run(&mut s, "parameters.change", json!({"name": name, "expression":"4 mm"}));
+                }
+                let expected = 1600. + 30. * thickness * 10.;
+                assert!((body_volume(&s, "Base") - expected).abs() < 1e-6, "{command} {offset}");
+                let state = s.model.state();
+                let wall = &state.body("Base").unwrap().body;
+                for side in [-1., 1.] {
+                    let inside = |d| wall.classify_point(Vec3::new(20., y + side * d, 7.)).unwrap() == solidcraft_kernel::PointClass::Inside;
+                    assert!(inside(thickness / 2. - 0.1) && !inside(thickness / 2. + 0.1), "{command} {offset} {thickness}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_rib_side_offset_preserves_bare_terms_in_an_inch_formula() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":50,"height":2,"corner":[0,0,0],"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"Route"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":"1 mm","unit":"mm"}));
+        run(&mut s, command, json!({"sketch":"Route","curves":["line"],"direction":"normal","side_offset":"gap + 1","thickness":"2 mm"}));
+        let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let state = s.model.state();
+        let wall = &state.body("Base").unwrap().body;
+        // The bare 1 is an inch. The wall center must be at 10 + 1 + 25.4 mm.
+        for (y, expected) in [(36.4, solidcraft_kernel::PointClass::Inside), (12., solidcraft_kernel::PointClass::Outside)] {
+            assert_eq!(wall.classify_point(Vec3::new(20., y, 7.)).unwrap(), expected, "{command} at Y={y}");
+        }
+    }
+}
+
+#[test]
+fn normal_web_side_offset_follows_each_directed_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":2,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,12],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Route"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["a"]}));
+    run(&mut s, "sketch.line", json!({"points":[[35,30],[5,30]],"ids":["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.web", json!({"sketch":"Route","curves":["a","b"],"direction":"normal","side_offset":4,"thickness":2}));
+    let state = s.model.state();
+    let wall = &state.body("Base").unwrap().body;
+    for y in [14., 26.] {
+        assert_eq!(wall.classify_point(Vec3::new(20., y, 7.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    }
+}
+
+#[test]
 fn rib_to_the_next_face_fills_the_corner() {
     let mut s = bracket();
     run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4}));
