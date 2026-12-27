@@ -2933,6 +2933,8 @@ pub(crate) struct Start {
     pub(crate) anchor: Option<u64>,
     /// The reference occurrence to keep at its current placement for a new face match.
     pub(crate) preferred_anchor: Option<u64>,
+    /// A reference held at its current world placement for an initial placement solve only.
+    pub(crate) held_anchor: Option<u64>,
     /// Whether a joint has a datum plane or axis side. `None`: as the joints solved have.
     pub(crate) datum: Option<bool>,
 }
@@ -5113,20 +5115,27 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
 /// solves still close and check every loop, respect held values and limits, and report errors;
 /// they leave `Solution::dof` empty rather than returning the spanning tree's approximate count.
 pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
-    solve_with_start(doc, st, held, analysis, None)
+    solve_with_start(doc, st, held, analysis, Start::default())
 }
 
 /// Place a new face match with its reference preferred as the hold of a floating group.
 /// Explicitly grounded occurrences and pattern-driven placements still take precedence.
 pub fn solve_preferring_anchor(doc: &Document, st: &ModelState, anchor: u64) -> Solution {
-    solve_with_start(doc, st, &Held::new(), Analysis::DegreesOfFreedom, Some(anchor))
+    solve_with_start(doc, st, &Held::new(), Analysis::DegreesOfFreedom, Start { preferred_anchor: Some(anchor), ..Start::default() })
 }
 
-fn solve_with_start(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis, preferred_anchor: Option<u64>) -> Solution {
+/// Seed a closed-loop face match with its selected reference held at its current world placement.
+/// This placement-only solve adds no Ground designation. Re-solve from its values for real DOFs.
+pub fn place_holding_anchor(doc: &Document, st: &ModelState, anchor: u64) -> Solution {
+    let start = Start { preferred_anchor: Some(anchor), held_anchor: Some(anchor), ..Start::default() };
+    solve_with_start(doc, st, &Held::new(), Analysis::Placement, start)
+}
+
+fn solve_with_start(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis, start: Start) -> Solution {
     let active = doc.active_assembly();
     let doc = &*active;
     // Which part stays is told for a solve that chooses it alone, not for one given a part to keep.
-    let _kept = KeptStillScope::new(preferred_anchor.map(|_| BTreeSet::new()));
+    let _kept = KeptStillScope::new(start.preferred_anchor.map(|_| BTreeSet::new()));
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
@@ -5134,13 +5143,12 @@ fn solve_with_start(doc: &Document, st: &ModelState, held: &Held, analysis: Anal
         Some(expanded) => {
             // It is solved with copies as occurrences: which of the design's own stay is not told for it.
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
-            let start = Start { preferred_anchor, ..expanded.start() };
+            let start = Start { preferred_anchor: start.preferred_anchor, held_anchor: start.held_anchor, ..expanded.start() };
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, start))
         }
         None => {
             let carried = carried::assembly(doc, st);
             let asm = carried.as_ref().unwrap_or(&doc.assembly);
-            let start = Start { preferred_anchor, ..Start::default() };
             placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, start), None)
         }
     };
@@ -6256,6 +6264,12 @@ fn build<'a>(
     let driven_seeds = driven_seeds(doc);
     // Whether every step along a joint tried below is taken ([`Built::stepped`]).
     let mut stepped = true;
+    // A selected reference of a closing face match is a fixed pose for this solve, even
+    // when another occurrence in the group is grounded. A pattern or mirror still places its copy.
+    if let Some(anchor) = start.held_anchor.filter(|id| worlds.has(*id) && !driven_seeds.contains_key(id)) {
+        placed.entry(anchor).or_insert_with(|| worlds.world(anchor));
+        dof.entry(anchor).or_insert(0);
+    }
     let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
     // The container is looked for among what the joints that can be solved lead to: one that only a
     // joint left out joins to `first` would place nothing on `first`'s side.
