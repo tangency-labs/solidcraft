@@ -767,8 +767,8 @@ const LOOSER: [f64; 2] = [10.0, 100.0];
 /// A looser tolerance is at most the loop's shortest side over this. An end's vertices hold four times
 /// its gap ([`hold_gap`]) and it is sewn to the walls at ten times it, so two corners stay apart by more
 /// than what their vertices hold together, and the end is sewn at half the side at most. Only the loop's
-/// own corners count here, since the end is the loop's alone: an edge between two smooth joints, or one
-/// elsewhere on the body, is the sewing's to look after (`loft_space_solid::kept_apart`).
+/// own sides count here, since the end is the loop's alone: corners near each other with no side between
+/// them, smooth joints, and corners elsewhere on the body are the sewing's to look after (`loft_space_solid::kept_apart`).
 const SIDE_PARTS: f64 = 20.0;
 
 /// At how many places along each side of a loop its size and its plane are read.

@@ -562,9 +562,9 @@ const JAGGED: [[f64; 3]; 11] = [
     [85.0, -44.0, 26.0],
 ];
 
-fn too_short(sections: &[SpaceLoftSection], length: &str) {
+fn too_near(sections: &[SpaceLoftSection], apart: &str) {
     let refused = loft(sections).unwrap_err();
-    assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(&format!("the loft has an edge only {length} mm long"))), "{refused:?}");
+    assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(&format!("the loft has two corners only {apart} mm apart"))), "{refused:?}");
 }
 
 /// A small round in a loop has no corners, so it does not hold the end's fit back, but it has two ends
@@ -597,7 +597,7 @@ fn a_round_shorter_than_the_ends_are_sewn_across_is_refused() {
     let cut = (5.0 * r - 0.5 * r * r * (PI - angle)) * u.cross(v).normalized().unwrap().z.abs();
     let got = volume(&b, "rounded by 5");
     assert!(close(got, (24254.5 - cut) * 60.0, 1e-6), "{got}");
-    too_short(&[rounded(0.05, 0.0), rounded(0.05, 60.0)], "0.0969");
+    too_near(&[rounded(0.05, 0.0), rounded(0.05, 60.0)], "0.0969");
 }
 
 /// The ends' sewing reaches the whole body, so a short edge at the other end counts too: [`JAGGED`] is
@@ -610,8 +610,47 @@ fn a_short_side_at_the_other_end_from_a_loose_one_is_refused() {
     assert!(close(between, 24254.5 * 200.0, 1e-6), "{between}");
     let mut cut = JAGGED.to_vec();
     cut.insert(1, [91.94, -12.92, 5.0]);
-    too_short(&[ring(&JAGGED, 0, false), flat(&cut, 60.0)], "0.1000");
-    too_short(&[flat(&cut, -60.0), ring(&JAGGED, 0, false)], "0.1000");
+    too_near(&[ring(&JAGGED, 0, false), flat(&cut, 60.0)], "0.1000");
+    too_near(&[flat(&cut, -60.0), ring(&JAGGED, 0, false)], "0.1000");
+}
+
+/// Two corners of one loop with no side between them are kept apart as well. A notch in the side of
+/// [`JAGGED`] from (37, -66, 17) to (85, -44, 26) is 10 deep, square to the side in plan, 10 wide at its
+/// bottom and `mouth` wide where it opens, about the side's middle (61, -55, 21.5), widths along the side.
+/// Its shortest side is 10, and no grid follows the loop within a tenth of the loosest tolerance. A
+/// mouth of 0.1 is refused by name: nearest are its corners in the flat shadow, 0.1 s = 0.0986 apart, s the
+/// side's length in plan over its length. With a mouth of 10, 200 more of height add the shadow's area
+/// times 200: 24254.5 less the notch's 10 s · 10.
+#[test]
+fn a_notch_with_a_mouth_narrower_than_the_ends_are_sewn_across_is_refused() {
+    let along = Vec3::new(48.0, 22.0, 9.0).normalized().unwrap();
+    let s = Vec3::new(along.x, along.y, 0.0).len();
+    let inwards = Vec3::new(-along.y, along.x, 0.0) * (10.0 / s);
+    let notched = |mouth: f64| {
+        let middle = Vec3::new(61.0, -55.0, 21.5);
+        let notch = [middle - along * (0.5 * mouth), middle + inwards - along * 5.0, middle + inwards + along * 5.0, middle + along * (0.5 * mouth)];
+        let mut corners = JAGGED.to_vec();
+        corners.splice(10..10, notch.map(|p| [p.x, p.y, p.z]));
+        corners
+    };
+    let wide = notched(10.0);
+    let on = |z: f64| volume(&loft(&[ring(&wide, 0, false), flat(&wide, z)]).unwrap().0, "a wide mouth");
+    let between = on(260.0) - on(60.0);
+    assert!(close(between, (24254.5 - 100.0 * s) * 200.0, 1e-6), "{between}");
+    let narrow = notched(0.1);
+    too_near(&[ring(&narrow, 0, false), flat(&narrow, 60.0)], "0.0986");
+}
+
+/// The least distance between two points, whichever axis it is along and whatever order they come in.
+#[test]
+fn the_nearest_two_of_several_points() {
+    let v = Vec3::new;
+    let points = vec![v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0), v(0.5, 40.0, 0.0), v(9.0, 0.0, 3.0), v(1.0, 0.0, 30.0), v(0.25, 40.0, 1.0)];
+    // (0.5, 40, 0) to (0.25, 40, 1): the root of 1/16 + 1
+    let want = 1.0625f64.sqrt();
+    assert!((crate::loft_space_solid::nearest_two(points.clone()) - want).abs() < 1e-15);
+    assert!((crate::loft_space_solid::nearest_two(points.into_iter().rev().collect()) - want).abs() < 1e-15);
+    assert!(crate::loft_space_solid::nearest_two(vec![v(1.0, 2.0, 3.0)]).is_infinite());
 }
 
 /// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no
