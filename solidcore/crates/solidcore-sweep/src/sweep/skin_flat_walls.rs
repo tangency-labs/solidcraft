@@ -10,18 +10,20 @@
 //! [`wall_flatness`]) takes the plane, and its UV trims are made again from its edges' 3D curves
 //! (`ReplaceSurface` with `bCreateUVTrimCurves`).
 
+use crate::blend::blend_corner::on_face::{bezier_pieces, Hom};
 use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
+use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3, EFF_ZERO};
+use crate::math::{Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{replace_surface, with_reused_arena_env, OldSurface};
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId};
 
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
 const MARGIN: f64 = 0.01;
@@ -42,7 +44,7 @@ const FLAT_SHARE: f64 = 0.01;
 /// taking the plane moves it by no more. A skin's edges are its walls' boundary curves, on the
 /// B-spline, so they lie within that hundredth of the tolerance of the plane: far inside their
 /// tolerance (the skin is checked after, in the tests).
-fn wall_flatness(tol: f64) -> f64 {
+pub(crate) fn wall_flatness(tol: f64) -> f64 {
     let share = tol * FLAT_SHARE;
     if share.is_finite() && share > 0.0 {
         share
@@ -195,9 +197,453 @@ pub fn flat_spline_plane_within(k: &Kernel, surface: &Surface, tol_3d: f64) -> O
     )))
 }
 
+const OP_UNFOLDED: &str = "sweep::skin_flat_walls::check_skin_face_unfolded";
+
+/// Checks whether any two distinct boundary edges of a planar face intersect away from
+/// their shared vertices (a self-crossing boundary loop such as a planar bowtie).
+fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
+    let mut edges = Vec::new();
+    let mut prev_loop_edges = Vec::new();
+    for &l in &b.face(face)?.loops {
+        let loop_edges = &b.loop_(l)?.edges;
+        let n = loop_edges.len();
+        for (idx, le) in loop_edges.iter().enumerate() {
+            if prev_loop_edges.contains(&le.edge) {
+                // Two loops of the face along one edge: by itself no proof of a fold.
+                continue;
+            }
+            let next = loop_edges.get((idx + 1) % n.max(1));
+            // (The one edge of a loop, a full circle, is its own next edge.)
+            if n > 1 && next.is_some_and(|nx| nx.edge == le.edge) {
+                // Consecutive traversal of the same edge is a zero-area spike/fin
+                // (e.g. a folded lobe collapsed onto one edge by stitching).
+                return Ok(true);
+            }
+            if edges.contains(&le.edge) {
+                // Allow a legitimate seam/bridge edge traversed once in each direction
+                // inside a single loop (e.g. a closed planar annulus from Ends::Joined),
+                // separating non-trivial outer and inner boundary chains; reject any
+                // same-sense duplicate or >2 uses.
+                let mut same_loop_fwd = 0_usize;
+                let mut same_loop_rev = 0_usize;
+                for other in loop_edges {
+                    if other.edge == le.edge {
+                        if other.forward {
+                            same_loop_fwd += 1;
+                        } else {
+                            same_loop_rev += 1;
+                        }
+                    }
+                }
+                if same_loop_fwd != 1 || same_loop_rev != 1 {
+                    return Ok(true);
+                }
+                continue;
+            }
+            edges.push(le.edge);
+        }
+        for le in loop_edges {
+            if !prev_loop_edges.contains(&le.edge) {
+                prev_loop_edges.push(le.edge);
+            }
+        }
+    }
+    for (ii, &e1) in edges.iter().enumerate() {
+        k.check_cancelled(OP_UNFOLDED)?;
+        for &e2 in edges.get(ii.saturating_add(1)..).unwrap_or(&[]) {
+            if !edges_meet(k, b, e1, e2)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// How two edges of a face meet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meeting {
+    /// They run along each other.
+    Along,
+    /// At one point, given by the parameters of the one's curve and the other's.
+    At(f64, f64),
+}
+
+/// Where the edges `e1` and `e2` of `b` meet away from the vertices they share.
+fn edges_meet(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Vec<Meeting>> {
+    use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
+    use solidcore_kernel::geom::solution_array::SolutionType;
+    use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
+
+    k.check_cancelled(OP_UNFOLDED)?;
+    let (ed1, ed2) = (b.edge(e1)?, b.edge(e2)?);
+    let (Some(c1), Some(c2)) = (ed1.curve.as_ref(), ed2.curve.as_ref()) else {
+        return Ok(Vec::new());
+    };
+    let tol = ed1.tolerance.max(ed2.tolerance).max(b.tolerance());
+    let v1s = tedge::start_vertex(b, e1)?;
+    let v1e = tedge::end_vertex(b, e1)?;
+    let v2s = tedge::start_vertex(b, e2)?;
+    let v2e = tedge::end_vertex(b, e2)?;
+    let mut shared = Vec::new();
+    for v in [v1s, v1e].into_iter().flatten() {
+        if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
+            shared.push(v);
+        }
+    }
+    let Some(found) = solidcore_kernel::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
+        k,
+        &ed1.interval,
+        c2,
+        &ed2.interval,
+        tol,
+        &CurveIntersectOptions::default(),
+    ))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut meetings = Vec::new();
+    for sol in found.as_slice() {
+        if sol.solution_type == SolutionType::RangeOfValues {
+            let s1 = sol.start.param(0)?;
+            let e1_p = sol.end.param(0)?;
+            let Some(p_start) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
+                continue;
+            };
+            let Some(p_end) = solidcore_kernel::error::ignored(c1.evaluate_point(k, e1_p))? else {
+                continue;
+            };
+            if p_start.distance(p_end) > 2.0 * tol {
+                meetings.push(Meeting::Along);
+            }
+            continue;
+        }
+        let s1 = sol.start.param(0)?;
+        let s2 = sol.start.param(1)?;
+        let Some(p1) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
+            continue;
+        };
+        let Some(p2) = solidcore_kernel::error::ignored(c2.evaluate_point(k, s2))? else {
+            continue;
+        };
+        if p1.distance(p2) > 2.0 * tol {
+            continue;
+        }
+        let at_shared_vertex = shared.iter().any(|&v| {
+            b.vertex(v).is_ok_and(|vert| {
+                let vtol = vert.tolerance.max(tol);
+                p1.distance(vert.point) <= 2.0 * (vtol + tol)
+            })
+        });
+        if !at_shared_vertex {
+            meetings.push(Meeting::At(s1, s2));
+        }
+    }
+    Ok(meetings)
+}
+
+/// Whether two edges of the flat wall `face` that lie on the profile curves `sections` cross each
+/// other: the wall is then two pieces that touch where they cross, one the other way up. Its
+/// rulings may cross, as at a step whose edge turns round
+/// ([`crate::sweep::api_surfaces::refuse_folded_wall`]); that is not asked here.
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]), and those of the queries.
+fn sections_cross_on_flat_wall(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    sections: &[Option<&Curve>],
+) -> Result<bool> {
+    let f = b.face(face)?;
+    let Some(surface) = f.surface.as_ref() else {
+        return Ok(false);
+    };
+    let flat = matches!(surface.kind(), SurfaceKind::Plane(_))
+        || surface.is_planar(k, b.tolerance())?.is_planar;
+    if !flat {
+        return Ok(false);
+    }
+    let mut edges = Vec::new();
+    for &l in &f.loops {
+        edges.extend(b.loop_(l)?.edges.iter().map(|le| le.edge));
+    }
+    for (i, &e1) in edges.iter().enumerate() {
+        for &e2 in edges.get(i.saturating_add(1)..).unwrap_or(&[]) {
+            if e1 != e2
+                && edges_cross(k, b, e1, e2)?
+                && on_a_section(k, b, e1, sections)?
+                && on_a_section(k, b, e2, sections)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the edges `e1` and `e2` of `b` cross at a point inside both, going different ways there:
+/// two that only touch leave the wall between them one way up.
+fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
+    let (Some(c1), Some(c2)) = (b.edge(e1)?.curve.as_ref(), b.edge(e2)?.curve.as_ref()) else {
+        return Ok(false);
+    };
+    for meeting in edges_meet(k, b, e1, e2)? {
+        let Meeting::At(t1, t2) = meeting else {
+            continue;
+        };
+        let way = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
+            let along = c.evaluate(k, t, 1, true, true)?;
+            let unit = along.get(1).and_then(|d| d.length_and_unit());
+            Ok(unit.map(|(_, d)| d))
+        };
+        let Some((d1, d2)) = way(c1, t1)?.zip(way(c2, t2)?) else {
+            continue;
+        };
+        if d1.cross(d2).length() > EFF_ZERO_SQRT {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the edge `e` lies on one of the profile curves `sections` ([`straight_on`]).
+fn on_a_section(k: &Kernel, b: &Brep, e: EdgeId, sections: &[Option<&Curve>]) -> Result<bool> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(false);
+    };
+    let ends = [edge.interval.min(), edge.interval.max()];
+    straight_on(k, curve, ends, edge.tolerance.max(b.tolerance()), sections)
+}
+
+/// Whether `curve` between the parameters `ends` is straight within `tol` and the whole of it lies
+/// on one of the curves `sections`, both proved by control points: a rational Bezier piece with positive weights lies
+/// in the hull of its control points, so a piece whose control points all stand within the
+/// tolerance of a line does too. The profile's consecutive pieces along the edge's line join end
+/// to end, so between the first and the last of their ends they pass beside every point of the
+/// line, and the curve is on the profile where its two ends lie between those.
+///
+/// A curved one is not proved on a profile, and answers no. Two profiles in different planes
+/// meet a flat wall in straight lines, so such a wall has only straight ones.
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]), and those of the queries.
+fn straight_on(
+    k: &Kernel,
+    curve: &Curve,
+    ends: [f64; 2],
+    tol: f64,
+    sections: &[Option<&Curve>],
+) -> Result<bool> {
+    let start = curve.evaluate_point(k, ends[0])?;
+    let end = curve.evaluate_point(k, ends[1])?;
+    let Some((length, along)) = (end - start).length_and_unit() else {
+        return Ok(false);
+    };
+    // How far along the edge's line each control point of a piece lies; none if one is off it.
+    let on_line = |piece: &[Hom], tol: f64| -> Option<Vec<f64>> {
+        piece
+            .iter()
+            .map(|h| {
+                let from = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - start;
+                (from.cross(along).length() <= tol).then(|| from.dot(along))
+            })
+            .collect()
+    };
+    let Some(own) = bezier_pieces(k, curve)? else {
+        return Ok(false);
+    };
+    if own.iter().any(|piece| on_line(piece, tol).is_none()) {
+        return Ok(false);
+    }
+    for section in sections.iter().flatten() {
+        let mut reach: Option<[f64; 2]> = None;
+        for piece in bezier_pieces(k, section)?.unwrap_or_default() {
+            let along = on_line(&piece, 2.0 * tol);
+            let ends = along.and_then(|a| Some([*a.first()?, *a.last()?]));
+            reach = ends.map(|[p, q]| {
+                let [low, high] = reach.unwrap_or([p, p]);
+                [low.min(p).min(q), high.max(p).max(q)]
+            });
+            if reach.is_some_and(|[low, high]| low <= 2.0 * tol && high >= length - 2.0 * tol) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether any section curve in `curves_3d` crosses itself away from a simple closed curve's
+/// start/end seam. Used by [`crate::sweep::api_surfaces::refuse_folded_wall`] so a loft from a
+/// curve intentionally drawn with a self-crossing loop still builds while section-pairing folds
+/// (such as a bowtie between two lines) remain refused (#33629 review).
+///
+/// # Errors
+///
+/// A cancellation ([`crate::SolidError::is_cancelled`]).
+pub fn any_section_crosses_itself(
+    k: &Kernel,
+    curves_3d: &[Option<&Curve>],
+    tol: f64,
+) -> Result<bool> {
+    use solidcore_kernel::curve::curve::CurveKind;
+    use solidcore_kernel::geom::solution_array::SolutionType;
+    use solidcore_kernel::topology::ObjectHandle;
+
+    for curve in curves_3d.iter().flatten() {
+        k.check_cancelled(OP_UNFOLDED)?;
+        if matches!(
+            curve.kind(),
+            CurveKind::Line(_) | CurveKind::Conic(_) | CurveKind::Hyperbola(_)
+        ) {
+            continue;
+        }
+        let ivl = curve.natural_interval();
+        let span = ivl.max() - ivl.min();
+        if !(span.is_finite() && span > 0.0) {
+            continue;
+        }
+        let Some(sols) = solidcore_kernel::error::ignored(
+            curve.global_curve_self_intersect::<ObjectHandle>(k, &ivl, tol, None, None),
+        )?
+        else {
+            continue;
+        };
+        let eps_t = EFF_ZERO_SQRT * span.max(1.0);
+        for sol in sols.as_slice() {
+            if sol.solution_type == SolutionType::RangeOfValues {
+                let Ok(s1) = sol.start.param(0) else {
+                    continue;
+                };
+                let Ok(e1) = sol.end.param(0) else {
+                    continue;
+                };
+                let Some(p_start) = solidcore_kernel::error::ignored(curve.evaluate_point(k, s1))?
+                else {
+                    continue;
+                };
+                let Some(p_end) = solidcore_kernel::error::ignored(curve.evaluate_point(k, e1))?
+                else {
+                    continue;
+                };
+                if p_start.distance(p_end) > 2.0 * tol {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let (Ok(t1), Ok(t2)) = (sol.start.param(0), sol.start.param(1)) else {
+                continue;
+            };
+            let lo = t1.min(t2);
+            let hi = t1.max(t2);
+            if hi - lo <= eps_t {
+                continue;
+            }
+            // A simple closed curve meets itself only at its endpoints (`min` and `max`).
+            if lo <= ivl.min() + eps_t && hi >= ivl.max() - eps_t {
+                continue;
+            }
+            let Some(p1) = solidcore_kernel::error::ignored(curve.evaluate_point(k, t1))? else {
+                continue;
+            };
+            let Some(p2) = solidcore_kernel::error::ignored(curve.evaluate_point(k, t2))? else {
+                continue;
+            };
+            if p1.distance(p2) <= 2.0 * tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
+/// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
+/// parameter box) with [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`].
+/// A face the check cannot judge, for whatever reason, is no proof: the skin stays as built.
+///
+/// # Errors
+///
+/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] when a fold or
+/// self-crossing is proved; a cancellation ([`crate::SolidError::is_cancelled`]).
+pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()> {
+    use solidcore_kernel::error::sweep::SweepFailure;
+    use solidcore_kernel::error::SolidError;
+
+    match skin_face_folds(k, b, face) {
+        Ok(true) => Err(SolidError::sweep(
+            OP_UNFOLDED,
+            SweepFailure::LoftWallsFold { section: 0 },
+        )),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(false) | Err(_) => Ok(()),
+    }
+}
+
+/// Refuses a flat side face two of whose profiles (`sections`) cross each other on it
+/// ([`sections_cross_on_flat_wall`]), unless a profile curve was drawn crossing itself. A face the
+/// check cannot judge stays as built.
+///
+/// # Errors
+///
+/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] for such a face; a
+/// cancellation ([`crate::SolidError::is_cancelled`]).
+pub fn refuse_crossed_sections(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    sections: &[Option<&Curve>],
+) -> Result<()> {
+    use solidcore_kernel::error::sweep::SweepFailure;
+    use solidcore_kernel::error::SolidError;
+
+    match sections_cross_on_flat_wall(k, b, face, sections) {
+        Ok(true) if !any_section_crosses_itself(k, sections, b.tolerance())? => Err(
+            SolidError::sweep(OP_UNFOLDED, SweepFailure::LoftWallsFold { section: 0 }),
+        ),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Whether [`check_skin_face_unfolded`]'s proof holds for `face`.
+fn skin_face_folds(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
+    use solidcore_kernel::offset::construction::sheets::surface_folds;
+
+    let Ok(f) = b.face(face) else {
+        return Ok(false);
+    };
+    let Some(surface) = f.surface.as_ref() else {
+        return Ok(false);
+    };
+    match surface.kind() {
+        SurfaceKind::Plane(_) => planar_face_edges_cross(k, b, face),
+        SurfaceKind::BSpline(bs) => {
+            let Some(nurb) = bs.gw_nurb() else {
+                return Ok(false);
+            };
+            let dom = solidcore_kernel::topology::face::p2::uv_domain(b, face)?;
+            let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
+            let (du, dv) = (u1 - u0, v1 - v0);
+            if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
+                return Ok(false);
+            }
+            let plane_normal = surface
+                .is_planar(k, b.tolerance())
+                .ok()
+                .filter(|p| p.is_planar)
+                .and_then(|p| p.normal.unitize().ok());
+            surface_folds(k, nurb, Some([u0, u1, v0, v1]), plane_normal)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::axes;
+    use super::{axes, check_skin_face_unfolded, planar_face_edges_cross, straight_on};
     use crate::blend::fillet_cliff_overflow::PlaneFrame;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -205,7 +651,11 @@ mod tests {
     use crate::math::det;
     use crate::math::Point3;
     use crate::math::Vec3;
-    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::nurbs::b_spline_curve::BSplineCurveForm;
+    use crate::primitive::api_curves::{
+        create_arc, create_canonical_curve, create_line_segment, CanonicalCurveParams,
+    };
+    use crate::primitive::api_primitives::create_planar_circle;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
     use crate::topology::brep::validation::{check_brep, CheckLevel};
@@ -215,6 +665,60 @@ mod tests {
             create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2]))
                 .expect("line"),
         )
+    }
+
+    /// The Bezier curve through the plane z = 0 with the control points `points`.
+    fn bezier(points: &[[f64; 2]]) -> Curve {
+        let points: Vec<Point3> = points
+            .iter()
+            .map(|p| Point3::new(p[0], p[1], 0.0))
+            .collect();
+        Curve::from(
+            create_canonical_curve(&CanonicalCurveParams {
+                points: &points,
+                knots: &[0.0, 1.0],
+                knot_multiplicities: &[points.len(); 2],
+                weights: None,
+                degree: points.len() - 1,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .expect("curve"),
+        )
+    }
+
+    /// #41818: an edge lies on a profile by its control points, not by two points of it. The
+    /// parabola y = (x - 1/4)(x - 5/8) meets the line y = 0 at the two shares of its length that
+    /// once stood for all of it; neither lies on the other. A piece of a line does, whichever way
+    /// it runs, also where the profile's own curve is a spline that is straight.
+    #[test]
+    fn an_edge_that_meets_a_profile_twice_is_not_on_it() {
+        let k = Kernel::default();
+        let on = |curve: &Curve, ends: [f64; 2], section: &Curve| {
+            straight_on(&k, curve, ends, 1e-6, &[None, Some(section)]).expect("answer")
+        };
+        let whole = |c: &Curve| [c.natural_interval().min(), c.natural_interval().max()];
+        let axis = line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let parabola = bezier(&[[0.0, 0.15625], [0.5, -0.28125], [1.0, 0.28125]]);
+        for share in [0.25, 0.625] {
+            let p = parabola.evaluate_point(&k, share).expect("point");
+            assert!((p.x - share).abs() < 1e-15 && p.y.abs() < 1e-15, "{p:?}");
+        }
+        assert!(!on(&axis, whole(&axis), &parabola));
+        assert!(!on(&parabola, whole(&parabola), &axis));
+        // Straight, its points unevenly spaced.
+        let straight = bezier(&[[-1.0, 0.0], [0.0, 0.0], [0.5, 0.0], [3.0, 0.0]]);
+        for long in [&straight, &line([3.0, 0.0, 0.0], [-1.0, 0.0, 0.0])] {
+            assert!(on(&axis, whole(&axis), long));
+            assert!(!on(long, whole(long), &axis));
+        }
+        assert!(on(&straight, whole(&straight), &straight));
+        let ahead = line([0.5, 0.0, 0.0], [1.5, 0.0, 0.0]);
+        assert!(!on(&axis, whole(&axis), &ahead));
+        assert!(!on(
+            &axis,
+            whole(&axis),
+            &line([0.0, 1e-3, 0.0], [1.0, 1e-3, 0.0])
+        ));
     }
 
     /// The square of half side `h` about the Z axis at height `z`, counter-clockwise.
@@ -389,6 +893,65 @@ mod tests {
             assert_eq!((planes, splines), (4, 0), "cw {cw}");
             assert!(near(volume, want), "cw {cw}: {volume} vs {want}");
         }
+    }
+
+    /// A full circle is one edge, its own next one: no fold.
+    #[test]
+    fn a_wall_bounded_by_one_closed_edge_is_unfolded() {
+        let mut k = Kernel::default();
+        let disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let loops = &disc.face(face).expect("face").loops;
+        let edges = &disc
+            .loop_(*loops.first().expect("loop"))
+            .expect("loop")
+            .edges;
+        assert_eq!((loops.len(), edges.len()), (1, 1));
+        assert!(!planar_face_edges_cross(&k, &disc, face).expect("edges"));
+        check_skin_face_unfolded(&k, &disc, face).expect("a disc does not fold");
+    }
+
+    /// Two loops of a face along one edge (here the disc's one loop, listed twice) are by themselves
+    /// no proof of a fold.
+    #[test]
+    fn two_loops_along_one_edge_are_no_fold() {
+        let mut k = Kernel::default();
+        let mut disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let rim = *disc.face(face).expect("face").loops.first().expect("loop");
+        disc.face_mut(face).expect("face").loops.push(rim);
+        assert_eq!(disc.face(face).expect("face").loops.len(), 2);
+        assert!(!planar_face_edges_cross(&k, &disc, face).expect("edges"));
+        check_skin_face_unfolded(&k, &disc, face).expect("no fold is proved");
+    }
+
+    /// A check that fails proves no fold, so the wall stays; a cancellation goes on.
+    #[test]
+    fn a_wall_that_cannot_be_judged_is_not_refused() {
+        let mut k = Kernel::default();
+        let sections = [square(1.0, 0.0), square(1.0, 2.0)];
+        let refs: Vec<Option<&Curve>> = sections.iter().flatten().map(Some).collect();
+        let skin = create_skin_primitive(&mut k, &[4, 4], &refs, 1, true).expect("skin");
+        let mut disc = create_planar_circle(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).expect("disc");
+        let face = *disc.face_list().first().expect("face");
+        let wall = *disc.face(face).expect("face").loops.first().expect("loop");
+        // An edge of the prism, which the disc's B-rep does not have.
+        let strange = skin
+            .side_faces
+            .iter()
+            .flat_map(|&f| &skin.brep.face(f).expect("face").loops)
+            .flat_map(|&l| &skin.brep.loop_(l).expect("loop").edges)
+            .copied()
+            .find(|e| disc.edge(e.edge).is_err())
+            .expect("an edge the disc has not");
+        disc.loop_mut(wall).expect("loop").edges.push(strange);
+        assert!(planar_face_edges_cross(&k, &disc, face).is_err());
+        check_skin_face_unfolded(&k, &disc, face).expect("no fold is proved");
+
+        k.set_cancel_token(crate::CancelToken::after_polls(1));
+        let stopped =
+            check_skin_face_unfolded(&k, &skin.brep, skin.side_faces[0]).expect_err("cancelled");
+        assert!(stopped.is_cancelled(), "{stopped}");
     }
 
     /// The plane's normal follows the B-spline's whichever way `plane_of`'s points: kept along

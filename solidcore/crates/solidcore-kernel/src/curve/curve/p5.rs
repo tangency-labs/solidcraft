@@ -21,6 +21,7 @@
 //! | [`is_arc_base`], [`Curve::is_arc`]           | `SmCurve::IsArc` (virtual: base, circle, line, parabola, hyperbola) |
 //! | [`is_line_base`], [`Curve::is_line`]         | `SmCurve::IsLine` (virtual: base, B-spline, line) |
 //! | [`Curve::is_linear`], [`Linearity`]          | `SmCurve::IsLinear`                            |
+//! | [`Curve::may_be_linear`]                   | `SmCurve::IsLinear`'s samples alone            |
 //! | `Curve::is_linear_after_ends` (crate helper) | general `IsLinear` branch after virtual `GetEnds` |
 //! | [`Curve::is_domain_boundary`]                | `SmCurve::IsDomainBoundary` (virtual: base, ellipse, line) |
 //! | [`is_periodic`], [`Curve::is_periodic`]      | `SmCurve::IsPeriodic`                          |
@@ -138,7 +139,7 @@ use crate::geom::vector3d::{acos, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
-use crate::nurbs::b_spline_curve::p2::ArcData;
+use crate::nurbs::b_spline_curve::p2::{stays_on_line, ArcData};
 use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -814,6 +815,22 @@ impl Curve {
     /// Those of the control point count; [`SolidError::Unported`] from the
     /// evaluations (their other failures are ignored, as upstream).
     pub fn is_linear(&self, k: &Kernel, tol: f64, want_deviation: bool) -> Result<Linearity> {
+        self.linear(k, tol, want_deviation, true)
+    }
+
+    /// Whether the curve may be a line within `tol`: [`Curve::is_linear`]'s samples alone, which a
+    /// narrow bend between them passes. For a caller that must reckon with an edge unless it is
+    /// certain to be curved; one that takes the curve for a line asks [`Curve::is_linear`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::is_linear`].
+    pub fn may_be_linear(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        Ok(self.linear(k, tol, false, false)?.linear)
+    }
+
+    /// [`Curve::is_linear`], or with `whole` not set its samples alone.
+    fn linear(&self, k: &Kernel, tol: f64, want_deviation: bool, whole: bool) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
             line_point: Vec3::UNDEF,
@@ -865,7 +882,8 @@ impl Curve {
             Some(e) => (e.start, e.end),
             None => (Vec3::UNDEF, Vec3::UNDEF),
         };
-        self.is_linear_after_ends(k, tol, want_deviation, domain, start_pt, end_pt)
+        let ends = [start_pt, end_pt];
+        self.linear_after_ends(k, tol, want_deviation, domain, ends, whole)
     }
 
     /// General `IsLinear` branch after `GetEnds`, retaining the interval captured
@@ -878,6 +896,19 @@ impl Curve {
         domain: Extent1d,
         start_pt: Vec3,
         end_pt: Vec3,
+    ) -> Result<Linearity> {
+        self.linear_after_ends(k, tol, want_deviation, domain, [start_pt, end_pt], true)
+    }
+
+    /// [`Curve::is_linear_after_ends`], or with `whole` not set its samples alone.
+    fn linear_after_ends(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        want_deviation: bool,
+        domain: Extent1d,
+        [start_pt, end_pt]: [Vec3; 2],
+        whole: bool,
     ) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
@@ -953,7 +984,12 @@ impl Curve {
         } // end for each sample point.
 
         // Either it's all within tol, or we're calculating pOptActualDeviation.
-        let ret = !want_deviation || out.deviation < tol;
+        let mut ret = !want_deviation || out.deviation < tol;
+        // the points looked at say it may be linear; a B-spline's whole length says whether it
+        // is (not upstream: tangency-labs/solidcraft#36318)
+        if let (true, CurveKind::BSpline(c)) = (ret && whole, self.kind()) {
+            ret = stays_on_line(c, start_pt, base_vec, tol)?;
+        }
         if ret {
             out.linear = true;
             out.line_point = start_pt;

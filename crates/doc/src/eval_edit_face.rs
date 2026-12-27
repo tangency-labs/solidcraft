@@ -6,8 +6,8 @@
 //! changed under a moved side.
 
 use super::*;
-use crate::{EditFaceBase, EditField, NetCounts};
-use kernel::nets::{FaceField, NetEditRefused, NetRefused};
+use crate::{DrivenMove, EditFaceBase, EditField, NetCounts};
+use kernel::nets::{FaceField, FaceNet, NetEditRefused, NetRefused, WeightedMove};
 
 /// The most control points an Edit Face's field holds along u or v, as Rebuild Surface's nets.
 pub(crate) const MAX_FIELD_POINTS: u32 = super::net_edit::MAX_REBUILD_POINTS;
@@ -54,6 +54,23 @@ pub(crate) fn kernel_field(field: &EditField) -> FaceField {
     }
 }
 
+/// The moves given as expressions with the values their expressions have now.
+fn driven_moves(vals: &BTreeMap<String, Value>, driven: &[DrivenMove]) -> Result<Vec<WeightedMove>> {
+    driven
+        .iter()
+        .map(|d| {
+            let mut by = [0.0; 3];
+            for (value, expr) in by.iter_mut().zip(&d.by) {
+                *value = val(vals, expr, Kind::Length)?;
+                if !(value.is_finite() && value.abs() < 1e9) {
+                    return Err(DocError::Invalid(format!("Edit Face: the offset `{expr}` is out of range")));
+                }
+            }
+            Ok(WeightedMove { points: d.points.iter().map(|p| ([p.at[0] as usize, p.at[1] as usize], p.weight)).collect(), by })
+        })
+        .collect()
+}
+
 /// A net's point counts as words: `7 x 7`.
 fn counts(c: NetCounts) -> String {
     format!("{} x {}", c.u, c.v)
@@ -73,6 +90,17 @@ struct NetNow {
     /// Whether its surface is rational: it then takes an edit only on the net it was made on,
     /// whether the edit moves an edge or not.
     rational: bool,
+    /// Whether Untrim makes the whole face again as a body Edit Face takes ([`untrims_whole`]).
+    untrims_whole: bool,
+}
+
+/// Whether Untrim with its outer boundary restored makes, of face `net` of `mb`, a body that is
+/// that face whole and that Edit Face takes, which can then be cut again: the body is a sheet of
+/// that one face (a face of a larger body is copied out, and the copy cut again is not that body),
+/// on a clamped B-spline surface of its own (an analytic face has no such net to be whole on, and
+/// a net that is not clamped is refused whole too).
+fn untrims_whole(mb: &ModelBody, net: &FaceNet) -> bool {
+    mb.body.is_surface() && mb.body.face_count() == 1 && net.same_sense.is_some() && net.clamped == [true, true] && net.periodic == [false, false]
 }
 
 /// Whether the knots `now` are not the knots `then`, both on `[0, 1]`.
@@ -114,13 +142,24 @@ fn followed_face(body: &str, mb: &ModelBody, at: Vec3) -> Result<usize> {
     })
 }
 
-/// Why the face's net, read now, can no longer take the edit, in the words of what changed.
-fn changed_face(why: &NetRefused) -> String {
+/// Why the face's net, read now, can no longer take the edit, in the words of what changed. A
+/// trimmed face names the way on where there is one ([`untrims_whole`]): editing it again is
+/// refused too.
+fn changed_face(why: &NetRefused, untrims_whole: bool) -> String {
     match why {
         NetRefused::NotSpline { kind } => {
             format!("it is now a {kind} surface, which has no control net to edit")
         }
-        NetRefused::Trimmed => "it is now trimmed: an upstream change cut or split it inside its surface".to_owned(),
+        NetRefused::Trimmed => {
+            let now = "it is now trimmed: an upstream feature cut or split it inside its surface, Convert to NURBS put it on a surface larger than the face, or it now keeps a cut that was lost before";
+            if untrims_whole {
+                format!(
+                    "{now}. Edit Face takes only a whole face: use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again"
+                )
+            } else {
+                now.to_owned()
+            }
+        }
         why => why.to_string(),
     }
 }
@@ -135,19 +174,23 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: 
             net_change(made_on, field, now),
             if now.rational { "a rational surface takes an edit only on the net it was made on" } else { "the edit moves its edges" }
         )),
-        NetEditRefused::Net { why, .. } => DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why), why.code())),
+        NetEditRefused::Net { why, .. } => {
+            DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why, now.untrims_whole), why.code()))
+        }
         why => DocError::Invalid(format!("Edit Face: {why} ({})", why.code())),
     }
 }
 
-/// `EditFace`: the face of `body` at the feature's pick displaced by its field.
-pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions } = &f.kind else {
+/// `EditFace`: the face of `body` at the feature's pick displaced by its field and its moves
+/// given as expressions.
+pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions, driven } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
         return Err(DocError::Invalid(format!("Edit Face: {why}")));
     }
+    let moves = driven_moves(vals, driven)?;
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
@@ -158,18 +201,29 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
         )));
     }
     let net = kernel::nets::edit_net(&mb.body, fi, usize::MAX)
-        .map_err(|why| DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why), why.code())))?;
-    if let (Some(then), Some(now)) = (made_on.same_sense, net.same_sense)
-        && then != now
+        .map_err(|why| DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why, false), why.code())))?;
+    let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
+    let now = NetNow {
+        degree: as_counts(net.degree),
+        count: as_counts(net.count),
+        knots: None,
+        rational: net.rational,
+        untrims_whole: untrims_whole(&mb, &net),
+    };
+    if let (Some(then), Some(sense)) = (made_on.same_sense, net.same_sense)
+        && then != sense
     {
+        // A face that is trimmed too is said to be that: edited again, as a reversed face can be,
+        // it would be refused for its trims (#34302).
+        if net.trimmed {
+            return Err(refused(NetEditRefused::Net { face: fi, why: NetRefused::Trimmed }, made_on, field, &now));
+        }
         return Err(DocError::Invalid(
             "Edit Face can't follow its face: it was reversed since the edit was made (its surface now runs the other way); edit the face again"
                 .into(),
         ));
     }
-    let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
-    let now = NetNow { degree: as_counts(net.degree), count: as_counts(net.count), knots: None, rational: net.rational };
-    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field), *keeps_directions).map_err(|why| {
+    let refusal = |why: NetEditRefused| {
         // Only a changed net's message names the knots. A field that moves nothing is on the
         // face's net as it is now, its knots mapped as the saved field's were.
         let knots = match why {
@@ -179,7 +233,9 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
             _ => None,
         };
         refused(why, made_on, field, &NetNow { knots, ..now.clone() })
-    })?;
+    };
+    let whole = kernel::nets::field_plus(&kernel_field(field), &moves).map_err(refusal)?;
+    let edited = kernel::nets::field_face(&mb.body, fi, &whole, *keeps_directions).map_err(refusal)?;
     if now.count != made_on.count || now.degree != made_on.degree {
         let note = format!(
             "Edit Face followed a changed face: its control net {}; the edit's shape is kept over the new net",
@@ -246,7 +302,8 @@ mod tests {
             EditField { degree: base.degree, count: base.count, knots: crate::EditKnots { u: clamped.clone(), v: clamped.clone() }, vectors: vec![] };
         let mut moved = clamped.clone();
         moved[5] += 0.005;
-        let now = NetNow { degree: base.degree, count: base.count, knots: Some([clamped.clone(), clamped.clone()]), rational: false };
+        let now =
+            NetNow { degree: base.degree, count: base.count, knots: Some([clamped.clone(), clamped.clone()]), rational: false, untrims_whole: false };
         let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, &NetNow { count: NetCounts { u: 9, v: 7 }, ..now.clone() });
         assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 x 7 to 9 x 7") && w.contains("net_changed")), "{net:?}");
         // The same counts: never "from 7 x 7 to 7 x 7", but what did change (#36721).
@@ -270,7 +327,15 @@ mod tests {
         let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, &field, &now);
         assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("no control net to edit")), "{plane:?}");
         let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &now);
-        assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed")), "{trimmed:?}");
+        assert!(
+            matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed") && w.contains("Convert to NURBS") && !w.contains("Untrim")),
+            "{trimmed:?}"
+        );
+        // Where Untrim makes the face whole again as a body Edit Face takes, the message says so.
+        let sheet = NetNow { untrims_whole: true, ..now.clone() };
+        let sheet = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, &field, &sheet);
+        let way = "use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again (trimmed)";
+        assert!(matches!(&sheet, DocError::Invalid(w) if w.contains("now trimmed") && w.ends_with(way)), "{sheet:?}");
         assert_eq!(
             refused(NetEditRefused::Stopped("cancelled".into()), &base, &field, &now),
             DocError::Kernel(kernel::KernelError::Stopped("Edit Face: cancelled".into()))
@@ -280,13 +345,15 @@ mod tests {
     /// A sheet from a 2 x 5 net, one of its corners moved by an Edit Face, then its inner knot along
     /// v moved from 0.5 to 0.6 of the way: the counts stay 2 x 5, and the refusal names the knots
     /// along v (#36721). The knots along both run three times as far as before, which moves none.
+    /// The sheet is rational, so its edit is taken only on the net it was made on: on a sheet that
+    /// is not, the edit follows, its moved edges being this face's alone.
     #[test]
     fn a_moved_knot_under_a_moved_side_is_named() {
         let net = |inner: f64, end: f64| crate::NetData {
             degree: NetCounts { u: 1, v: 3 },
             knots: Some(crate::NetKnots { u: vec![0.0, 0.0, end, end], v: vec![0.0, 0.0, 0.0, 0.0, inner * end, end, end, end, end] }),
             control_points: [0.0, 10.0].map(|x| [0.0, 5.0, 10.0, 15.0, 20.0].map(|y| Vec3::new(x, y, 0.1 * y * y)).to_vec()).to_vec(),
-            weights: None,
+            weights: Some(vec![vec![1.0, 1.0, 2.0, 1.0, 1.0]; 2]),
         };
         let mut doc = crate::Document::default();
         let sheet = doc.add_feature(FeatureKind::SurfaceFromNet { net: std::sync::Arc::new(net(0.5, 1.0)) }, Some("Net")).unwrap();
@@ -311,6 +378,7 @@ mod tests {
             made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
             freeform: false,
             keeps_directions: true,
+            driven: Vec::new(),
         };
         doc.add_feature(edit, Some("Edit")).unwrap();
         model.evaluate(&doc);

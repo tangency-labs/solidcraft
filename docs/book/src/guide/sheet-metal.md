@@ -263,6 +263,10 @@ zero or more.
  "start_extension":"4 mm","end_extension":"4 mm"}}
 ```
 
+A flange, a path flange or a hem can be long or steep enough to come down through another wall
+of the sheet once it is folded. It is built as asked, and the feature's warning says where the
+two meet: make it shorter, turn it away, or cut the wall back there.
+
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
 leave nearest the pick, and takes its setback off that stretch only. The base on the other
@@ -576,20 +580,22 @@ modeled cylinder, and the sharp edges that are not picked are cut open. A modele
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
-the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
+the rule's bend radius, whatever the body's (but see `keep_radii` below), and the feature's
+warning says where they differ.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
 
-A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
-thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
-R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
-flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
-option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
-`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
-`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
-`new_rule` does not count.
+A rule has one bend radius, so by default every bend takes it. Take a part 1.5 mm thick with
+three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of R1.5 (of two
+radii that as many bends have, the smaller), all four bends of the sheet and of its flat pattern
+are R1.5, and the warning says where the body differs. With `keep_radii` (Keep Modeled Radii in
+the dialog), each modeled bend keeps its own inside radius instead: the fourth bend stays R2.6 and
+unfolds by R2.6, with the rule's K-factor. A sharp edge picked as a bend has no radius to keep and
+takes the rule's. `sheet.measure_body` lists the radius of each modeled bend in `bend_radii_mm`,
+so a script can check for a mix. It takes no `skip`, so the list can include bends on faces that
+`sheet.recognize` leaves out with `skip`, which `new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
@@ -647,8 +653,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
@@ -658,7 +665,7 @@ or the Sheet Metal ribbon. The choices apply to that export only.
 | `TEXT` | 2 yellow | continuous | the letters that text cut through the sheet, with their counters; only with `"text": "cut"`, the default |
 | `ETCH` | 6 magenta | continuous | letters as single contours, to be marked and not cut: `"text": "etch"`, and always text machined to a depth |
 | `BEND_UP`, `BEND_DOWN` | 1 red, 5 blue | `DASHED` | the bend centre lines, by direction |
-| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
+| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line and formed bead, only with `"bend_notes": true` and not with `"markings": false` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
 | `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |
