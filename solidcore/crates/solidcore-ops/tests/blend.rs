@@ -15288,10 +15288,12 @@ fn slot_section(x: f64, z: f64) -> Vec<Curve> {
 /// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
 /// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
 /// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
-/// tip and no ball wider than it fits. Asked above it, the refusal names the largest grid size
-/// under `tip` that builds (0.635, just below 0.635158), and that size builds. On main every size
-/// asked named another size just below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check
-/// judged off its station.
+/// tip and no ball wider than it fits. Asked above it, the refusal names either the grid step
+/// under `tip` when it builds (0.635 for r >= 1.0, 0.000158 mm below `tip`) or `tip` less the fit
+/// margin of 0.01 (0.625158 for r < 1.0, where the finer 0.0001 grid step 0.6351 sits 58 nm from
+/// the singularity), and the largest named size (0.635) builds. On main every size asked named
+/// another size just below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off
+/// its station.
 #[test]
 fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     all_fixes();
@@ -15304,7 +15306,7 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     let b = loft();
     let before = volume(&b);
     let arc = edge_at(&b, [lean, 14.5, 40.0]);
-    let mut named = 0.0_f64;
+    let mut best_named = 0.0_f64;
     for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
         let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
         let Err(Error::TooLarge {
@@ -15315,12 +15317,24 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
         else {
             panic!("r {r}: {refused:?}");
         };
-        assert!(size < tip && (tip - size) < 1e-3, "r {r}: named {size}");
+        if r >= 1.0 {
+            assert!(size < tip && (tip - size) < 1e-3, "r {r}: named {size}");
+        } else {
+            assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        }
         assert!(rel(volume(&b), before) < 1e-12, "r {r}");
-        named = size;
+        best_named = best_named.max(size);
     }
     let b = loft();
-    let made = blend(&b, Blend::Round, &[arc], &[named], &[], Corners::Filled).unwrap();
+    let made = blend(
+        &b,
+        Blend::Round,
+        &[arc],
+        &[best_named],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     assert_eq!(made.dropped, vec![false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(volume(&b) < before);
