@@ -248,6 +248,12 @@ enum Halving {
 /// facet that is still turned after three passes its side by about a 64th of the tolerance at most.
 const MESH_HALVINGS: u8 = 3;
 
+/// The rounds of splitting in which such a face may ask. The last quarter is left for the faces beside
+/// it to shape round the new nodes. Half of the rounds was too few: the shaping of a thin rim can take
+/// seven of them before the first ask, and the second halving it needs came too late. Pinned by
+/// `a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path`.
+const HALVING_ROUNDS: usize = MAX_SPLIT_ROUNDS - MAX_SPLIT_ROUNDS / 4;
+
 /// The height of a turned triangle the mesh path leaves as it is, as a share of the chord
 /// tolerance: one this flat is turned by rounding, and a node for it would change a mesh nobody
 /// can tell from the one without.
@@ -506,12 +512,11 @@ fn plan_with_stations(
                 // the edges again: on the reporter's ball screw, 17 faces asking round after round
                 // took the display plan from 0.28 s to 9 s, against 0.46 s with one round.
                 // The mesh path's rounds plan faces again anyway, for their shape. A face whose
-                // shaping is done asks up to [`MESH_HALVINGS`] times, and only in the first half of
-                // the rounds, so the faces beside it have rounds left to shape round the new nodes.
+                // shaping is done asks up to [`MESH_HALVINGS`] times, in the first [`HALVING_ROUNDS`].
                 let may_halve = if shape.is_none() {
                     round == 0
                 } else {
-                    round < MAX_SPLIT_ROUNDS / 2
+                    round < HALVING_ROUNDS
                         && capped.get(fi) == Some(&false)
                         && halved.get(fi).is_some_and(|n| *n < MESH_HALVINGS)
                 };
