@@ -9,7 +9,8 @@
 //! precision so the receiver gets the tessellation exactly. Reading: every build item becomes one mesh
 //! (components flattened with their transforms), converted to millimetres. Components and build
 //! items may name an object in another model part of the package (`p:path`, the 3MF Production
-//! extension, which slicers use for multi-part projects); those parts are read too. Only the root
+//! extension, which slicers use for multi-part projects); those parts are read too. A body's
+//! colour comes from base materials or from a colour group (the Materials extension). Only the root
 //! model's build counts (readers must ignore the others), and a part that can't be read fails
 //! only the placements that need it. Bodies are named after their objects; a slicer project whose
 //! objects have no name in the model names them in its settings (Bambu Studio's
@@ -1084,7 +1085,8 @@ struct Object {
 #[derive(Default)]
 struct Model {
     objects: BTreeMap<u32, Object>,
-    materials: HashMap<u32, Vec<Option<[f32; 3]>>>,
+    /// Each base material's colour and alpha, as bytes.
+    materials: HashMap<u32, Vec<Option<[u8; 4]>>>,
     build: Vec<Ref>,
     /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
     /// 2D points of a layer, not the vertices of a mesh.
@@ -1107,10 +1109,20 @@ impl Package {
     }
 }
 
-/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as 0–1 fractions; its alpha isn't read.
+/// A `displaycolor`, or a colour group's `color` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as bytes, opaque without an alpha.
+fn rgba(s: &str) -> Option<[u8; 4]> {
+    let ([r, g, b], a) = solidcraft_color::hex::parse(s.trim())?;
+    Some([r, g, b, a.unwrap_or(u8::MAX)])
+}
+
+/// A colour channel byte as a 0–1 fraction.
+fn fraction(v: u8) -> f32 {
+    f32::from(v) / 255.0
+}
+
+#[cfg(test)]
 fn color(s: &str) -> Option<[f32; 3]> {
-    let (rgb, _) = solidcraft_color::hex::parse(s.trim())?;
-    Some(rgb.map(|v| f32::from(v) / 255.0))
+    rgba(s).map(|[r, g, b, _]| [r, g, b].map(fraction))
 }
 
 fn unit_mm(u: &str) -> Option<f64> {
@@ -1157,7 +1169,7 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                             m.objects.insert(id, o);
                         }
                     }
-                    b"basematerials" => cur_mat = None,
+                    b"basematerials" | b"colorgroup" => cur_mat = None,
                     b"slicestack" => in_slice_stack = false,
                     _ => {}
                 }
@@ -1220,7 +1232,22 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             b"base" => {
                 if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
                     let a = attrs(e);
-                    g.push(a.get("displaycolor").and_then(|c| color(c)));
+                    g.push(a.get("displaycolor").and_then(|c| rgba(c)));
+                }
+            }
+            // A colour group (the Materials extension) is named by `pid` and indexed by `pindex` as
+            // base materials are: a part's resources share one numbering. One without an id can't be
+            // named, so it is passed over.
+            b"colorgroup" => {
+                let id = attrs(e).get("id").and_then(|v| v.trim().parse::<u32>().ok());
+                if let Some(gid) = id {
+                    m.materials.insert(gid, Vec::new());
+                }
+                cur_mat = id.filter(|_| !empty);
+            }
+            b"color" => {
+                if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
+                    g.push(attrs(e).get("color").and_then(|c| rgba(c)));
                 }
             }
             b"object" => {
@@ -1439,8 +1466,11 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
-    if out.color.is_none() {
-        out.color = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()));
+    if out.color.is_none()
+        && let Some([r, g, b, a]) = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()))
+    {
+        out.color = Some([r, g, b].map(fraction));
+        out.transparency = 1.0 - fraction(a);
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1767,6 +1797,19 @@ pub(crate) mod tests {
         assert_eq!(model.matches("p1=\"1\"").count(), 1, "{model}");
     }
 
+    /// The alpha a see-through object is written with reads back as its transparency.
+    #[test]
+    fn a_see_through_colour_reads_back_see_through() {
+        let mut t = tetra("T");
+        t.color = Some([1.0, 0.0, 0.0]);
+        t.transparency = 0.5;
+        let mut solid = tetra("S");
+        solid.color = Some([0.0, 1.0, 0.0]);
+        let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
+        assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
+        assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
+    }
+
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
     /// else does: `from_str_radix` alone would read `+F` as 15.
     #[test]
@@ -1776,6 +1819,32 @@ pub(crate) mod tests {
         for bad in ["#+F0000", "#0000+F", "FF0000", "#FF00", "#FF0000F"] {
             assert_eq!(color(bad), None, "{bad}");
         }
+    }
+
+    /// A body takes its colour from a colour group (the Materials extension) as from base materials:
+    /// `pid` names the group and `pindex` the colour in it, the first when it is left out. A group
+    /// without an id, an index past its end and a colour that can't be read leave the body plain.
+    #[test]
+    fn a_body_takes_its_colour_from_a_colour_group() {
+        let object = |id: u32, look: &str| tet_object(id, "", 1.0).replacen(" type=", &format!(" {look} type="), 1);
+        let model = format!(
+            r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"><resources><m:colorgroup><m:color color="#123456"/></m:colorgroup><m:colorgroup id="1"><m:color color="#FF0000FF"/><m:color color="#0000FF"/><m:color color="blue"/></m:colorgroup><basematerials id="2"><base name="g" displaycolor="#00FF00"/></basematerials>{}</resources><build>{}</build></model>"##,
+            [
+                (10, r#"pid="1""#),
+                (11, r#"pid="1" pindex="1""#),
+                (12, r#"pid="2" pindex="0""#),
+                (13, r#"pid="1" pindex="2""#),
+                (14, r#"pid="1" pindex="9""#),
+                (15, "")
+            ]
+            .map(|(id, look)| object(id, look))
+            .concat(),
+            [10, 11, 12, 13, 14, 15].map(|id| format!(r#"<item objectid="{id}"/>"#)).concat(),
+        );
+        let (objects, warnings) = read_3mf(&package(&model, None)).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let colors: Vec<_> = objects.iter().map(|o| o.color).collect();
+        assert_eq!(colors, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]), Some([0.0, 1.0, 0.0]), None, None, None]);
     }
 
     /// A package of these parts (name, contents).

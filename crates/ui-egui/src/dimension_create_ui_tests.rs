@@ -5069,6 +5069,31 @@ fn after_a_dimension_is_applied_the_status_shows_the_tool_is_still_on() {
     crate::dim_view::cancel();
 }
 
+/// With the Show tool hints preference off, a running tool's guidance is not drawn, while the tool
+/// still runs and the hint is still the status (#27902). The default keeps showing it.
+#[test]
+fn tool_hints_can_be_turned_off_in_preferences() {
+    assert!(crate::prefs::Prefs::default().sketch_tool_hints, "the default keeps showing the hints");
+    let mut h = line([25., 0.]);
+    h.call("ui.prefs", json!({"sketch_tool_hints": false}));
+    assert!(!h.app.preferences.sketch_tool_hints);
+    h.step(&json!({"key":"D"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool runs");
+    assert!(h.app.status_is_tool_hint, "its hint is still the status");
+    assert!(crate::scenario::rect_of("toast").is_none(), "the hint is not drawn");
+    // The confirmation of a dimension still shows: only the next-step guidance is a hint.
+    h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((tr!("sketch.dimension_applied").to_string(), false)));
+    assert!(!h.app.status_is_tool_hint, "the confirmation is an ordinary status");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the confirmation is drawn");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::dim_view::cancel();
+}
+
 /// A 20 mm line near the top of the drawable area: room below its dimension's text whatever
 /// panels dock around the view.
 fn roomy_line() -> Harness {
@@ -6264,6 +6289,29 @@ fn measure_the_window_held_by_a_shown_dimension_value() {
     }
 }
 
+#[test]
+fn focused_only_requires_the_pointer_over_the_dimension_editor() {
+    let mut h = windowed([20., 0.]);
+    h.call("ui.prefs", json!({"step_values": true, "wheel_focused_only": true, "smooth_wheel_zoom": false}));
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+    h.step(&json!({"click":{"world":[10,6,0]}})).unwrap();
+    h.frames(3);
+    for (target, expected) in [("dimwin:up", "20 mm"), ("dimwin:value", "21 mm")] {
+        let p = crate::scenario::handle_at(target).unwrap();
+        let before = h.app.cam;
+        h.call("ui.scroll", json!({"x":p.x, "y":p.y, "delta":40.0}));
+        h.frames(2);
+        assert_eq!(draft_value(), expected, "{target}");
+        if target == "dimwin:up" {
+            assert!(h.app.cam.distance < before.distance, "the wheel over an arrow zooms the view");
+        } else {
+            assert_eq!(h.app.cam, before, "the focused value field keeps the wheel");
+        }
+    }
+    crate::dim_view::cancel();
+}
+
 /// Automatic placement is always the first row under the Sketch palette's More, off by default,
 /// with or without the Dimension tool, so it never moves (#29994). A click there before the tool
 /// starts turns placement on for the next Dimension tool.
@@ -6368,4 +6416,42 @@ fn a_placing_click_away_from_the_automatic_spot_keeps_the_value() {
     h.frames(3);
     assert_eq!(dims(&h), before + 1, "Enter adds the diameter");
     crate::dim_view::set_auto_place(false);
+}
+
+/// Another tab coming in while a dimension's arrowhead is held gives the drag up: its release
+/// used to change the feature with the same id in the design that came in.
+#[test]
+fn another_tab_gives_up_a_held_feature_value_drag() {
+    let (mut h, distance) = plate_values_shown();
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    // A second tab with the same plate.
+    crate::documents::duplicate(&mut h.app, 0);
+    let second = h.app.docs.active;
+    let first = 0;
+    assert_ne!(second, first);
+    crate::documents::switch(&mut h.app, first);
+    h.settle();
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![button(grip, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 10.0 * k as f32))]);
+    }
+    assert!(crate::feature_dims::dragging(), "the arrowhead is held");
+    let undo = h.app.session.undo.len();
+    h.app.run("view.next_tab", json!({})).unwrap();
+    assert_eq!(h.app.docs.active, second);
+    assert!(!crate::feature_dims::dragging(), "the drag stays with its design");
+    h.frame_with(vec![button(grip - egui::vec2(0.0, 40.0), false)]);
+    h.settle();
+    assert_eq!(plate_height(&h), 5.0, "the other plate keeps its height");
+    assert_eq!(h.app.session.undo.len(), 0, "and gets no undo step");
+    crate::documents::switch(&mut h.app, first);
+    h.settle();
+    assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
 }

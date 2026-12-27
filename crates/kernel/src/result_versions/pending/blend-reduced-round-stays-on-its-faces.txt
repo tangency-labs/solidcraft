@@ -1,1 +1,0 @@
-blend: a fillet reduced to fit whose largest radius that builds leaves less than a tenth of the body, its rounds touching no face, is reduced to the largest that stays on both faces beside each edge, where one does (#38866)
