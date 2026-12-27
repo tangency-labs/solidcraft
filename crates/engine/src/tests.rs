@@ -2932,6 +2932,7 @@ mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
+mod stitch_overlapping_solids_saved;
 mod surface_extend_two_points_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
@@ -13321,6 +13322,93 @@ fn shell_directions_and_tangent_chain() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     assert!(s.execute("solid.shell", &json!({"faces": [[20, 15, 20]], "thickness": 2, "direction": "sideways"})).is_err());
+}
+
+/// #41893: `touching-blocks.step` holds a block of 100 x 50 x 50 mm against the middle of a side of a
+/// cube of 100 mm. Shelled 6 mm outward the cube's wall on that side was missing, or not, by the
+/// order of the two in the file: the point that named the cube's side lies on the block's end too.
+#[test]
+fn shell_outward_makes_every_wall_of_solids_that_touch() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let text = std::fs::read_to_string(path).unwrap();
+    let (before, rest) = text.split_once("SHELL_BASED_SURFACE_MODEL('',(").unwrap();
+    let (shells, after) = rest.split_once(')').unwrap();
+    let (block, cube) = shells.split_once(',').unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cubed = |x: f64| x * x * x;
+    // the cube grown and the block grown from there on, less what is inside: the two, or their insets
+    let outside = cubed(112.0) - cubed(100.0) + 62.0 * 62.0 * 100.0 - 50.0 * 50.0 * 100.0;
+    let both = cubed(106.0) + 56.0 * 56.0 * 100.0 - cubed(94.0) - 44.0 * 44.0 * 94.0;
+    // the block's far end open: its walls end there
+    let end_open = cubed(112.0) - cubed(100.0) + 62.0 * 62.0 * 94.0 - 50.0 * 50.0 * 100.0;
+    // the cube's side open round the block: the block's walls end there too
+    let side_open = 112.0 * 112.0 * 106.0 - cubed(100.0) + 62.0 * 62.0 * 106.0 - 50.0 * 50.0 * 100.0;
+    for (name, order) in [("block-first.step", [block, cube]), ("cube-first.step", [cube, block])] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, format!("{before}SHELL_BASED_SURFACE_MODEL('',({}){after}", order.join(","))).unwrap();
+        for (direction, faces, want) in [
+            ("outside", json!([]), outside),
+            ("both", json!([]), both),
+            ("outside", json!([[200, 50, 50]]), end_open),
+            ("outside", json!([[100, 10, 10]]), side_open),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": file}));
+            run(&mut s, "solid.shell", json!({"body": "Import", "faces": faces, "thickness": 6, "direction": direction}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{name} {direction} {faces}: {m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, want) < 1e-6, "{name} {direction} {faces}: {volume}, want {want}");
+        }
+    }
+}
+
+/// #41893: the two blocks of [`shell_outward_makes_every_wall_of_solids_that_touch`] with a gap
+/// between them that is as wide as a wall, or as the walls of both: these meet in it.
+#[test]
+fn shell_outward_fills_a_gap_as_wide_as_its_walls() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
+    let text = std::fs::read_to_string(path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cubed = |x: f64| x * x * x;
+    for (direction, out, inn) in [("outside", 6.0, 0.0), ("both", 3.0, 3.0)] {
+        for gap in [out, 2.0 * out] {
+            // the block's near end, moved off the cube's side at 100 mm
+            let near = 100.0 + gap;
+            let moved = text.replace("(100.0,25.0,", &format!("({near:?},25.0,")).replace("(100.0,75.0,", &format!("({near:?},75.0,"));
+            let file = dir.path().join("gap.step");
+            std::fs::write(&file, moved).unwrap();
+            let (side, end) = (100.0 + 2.0 * out, 50.0 + 2.0 * out);
+            // the cube grown and what of the block grown is past it, less the two or their insets
+            let grown = cubed(side) + end * end * 100.0;
+            let hollow = cubed(100.0 - 2.0 * inn) + (50.0 - 2.0 * inn) * (50.0 - 2.0 * inn) * (100.0 - gap - 2.0 * inn);
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": file}));
+            run(&mut s, "solid.shell", json!({"body": "Import", "faces": [], "thickness": 6, "direction": direction}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{direction}, gap {gap}: {m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, grown - hollow) < 1e-6, "{direction}, gap {gap}: {volume}, want {}", grown - hollow);
+        }
+    }
+}
+
+/// #41893: `shell-outward-wall-missing-0.74.0.sc`, saved by SolidCraft 0.74.0, holds the Shell of
+/// [`shell_outward_makes_every_wall_of_solids_that_touch`] without the cube's wall round the block. It
+/// opens as saved, then says that the body came out differently and shows it with the wall.
+#[test]
+fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-outward-wall-missing-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let missing = 6.0 * (112.0 * 112.0 - 62.0 * 62.0);
+    let got = volume(&mut s);
+    assert!(rel(got, 539_328.0 - missing) < 1e-6, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Import") && said.contains("came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, 539_328.0) < 1e-6, "built again: {got}");
 }
 
 /// #209: selecting a tangent chain must explain why no shell can remain.

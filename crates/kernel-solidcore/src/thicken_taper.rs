@@ -31,7 +31,8 @@ const NO_THICKNESS: f64 = 1e-9;
 /// # Errors
 /// [`KernelError::Invalid`] for a point or thickness not finite, the two points one, a thickness
 /// that reaches zero or changes sign on the sheet, and (not supported yet) a sheet whose faces
-/// are not all on one plane; the constant slab's and the cut's refusals.
+/// are not all on one plane; the constant slab's and the cut's refusals; [`KernelError::Failed`]
+/// where part of the sheet would be missing from the wall, as [`crate::thicken`] has it.
 pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     let ramp = ThicknessRamp::new(from, from_thickness, to, to_thickness)
@@ -73,7 +74,8 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
         let keep_positive = c * largest < 0.0;
         made = cut_back(body, &made, &skin, keep_positive, &skin_origins(faces, front))?;
     }
-    Ok(made)
+    // The slab has every face of the sheet (`thicken_walls`); so must what the cuts leave of it.
+    crate::surfaces::with_every_face(body, &|at| ramp.at(at), symmetric, made)
 }
 
 /// The plane of the open sheet `body` when every face lies on one plane (that of face 0, facing
