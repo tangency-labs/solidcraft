@@ -3480,3 +3480,54 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
 }
+
+/// Counts what a paste says of its checks.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<(usize, usize)>>, std::sync::atomic::AtomicBool);
+
+impl solidcraft_kernel::watch::Watch for Told {
+    fn cancelled(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn progress(&self, stage: &'static str, done: usize, total: usize) {
+        if stage == "checking" {
+            self.0.lock().unwrap().push((done, total));
+        }
+    }
+}
+
+/// The copied bodies are checked on several threads (#35940): each is still measured against its
+/// own original, the first that differs is named, whoever watches is told how many are done, and
+/// a cancelled paste measures nothing more.
+#[test]
+fn copied_bodies_are_checked_together_and_the_one_that_differs_is_named() {
+    let blocks = |sizes: [f64; 5]| {
+        let mut s = Session::default();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let at = 20.0 * i as f64;
+            run(&mut s, "solid.box", json!({"corner":[at, 0, 0], "length": size, "width": 5, "height": 7, "body_name": format!("Block {i}")}));
+            // A round hole, so that nothing but measuring shows the two alike.
+            run(&mut s, "solid.cylinder", json!({"base":[at + 1.5, 2, -1], "axis":[0, 0, 1], "radius": 1, "height": 9, "operation": "cut"}));
+        }
+        s
+    };
+    let (source, same, other) = (blocks([4.0; 5]), blocks([4.0; 5]), blocks([4.0, 4.0, 4.0, 4.5, 4.75]));
+    let check = |design: &Session, told: &std::sync::Arc<Told>| {
+        let (a, b) = (source.model.state(), design.model.state());
+        let pairs: Vec<_> = a.bodies.iter().zip(&b.bodies).collect();
+        assert_eq!(pairs.len(), 5);
+        super::MEASURED.set(0);
+        solidcraft_kernel::watch::watching(told.clone(), || super::check_copies(&source.doc, &design.doc, &pairs))
+    };
+    let told = std::sync::Arc::new(Told::default());
+    check(&same, &told).unwrap();
+    let mut said = told.0.lock().unwrap().clone();
+    said.sort_unstable();
+    assert_eq!(said, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    let error = check(&other, &told).unwrap_err().to_string();
+    assert!(error.contains("copy geometry differs for body Block 3"), "{error}");
+    let stopped = std::sync::Arc::new(Told::default());
+    stopped.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(check(&other, &stopped).unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(*stopped.0.lock().unwrap(), [(0, 5)], "nothing is checked after a cancel");
+}

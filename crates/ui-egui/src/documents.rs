@@ -3641,6 +3641,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         // What it had computing goes with it: the blank design waits for none of it, nor is told
         // which of the closed one's links were broken.
         app.breaking_links.clear();
+        app.pastes.clear();
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
