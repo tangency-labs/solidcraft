@@ -691,8 +691,10 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
+        d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -707,8 +709,10 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
+    d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1017,6 +1021,9 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// The change since which every open settles which piece of a join keeps the body's name: see
 /// [`Document::pieces_named_before`].
 const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which the faces of rounds have the names of today: see
+/// [`Document::rounds_named_before`].
+const ROUNDS_NAMED: &str = "round-face-names-settled";
 /// The change since which a join made in a design stores which piece keeps the body's name.
 const PIECES_STORED: &str = "join-largest-piece-keeps-name";
 
@@ -1045,6 +1052,17 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
         }
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
     }
 }
 
@@ -2683,7 +2701,8 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
@@ -4390,6 +4409,24 @@ mod tests {
         assert!(!d.to_json().contains("pieces_named_before"));
     }
 
+    /// #36528: the open gives the steps on faces of rounds their names of today in a design from
+    /// before that was done, however it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_faces_of_rounds_have_the_names_of_today() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().rounds_named_before
+        };
+        assert!(named_before("22\"") && named_before("98\"") && named_before("99\""), "0.70.0 and older");
+        assert!(named_before(r#"100","format_pending":["join-piece-names-settled"]"#), "a build before this change");
+        let mut d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.rounds_named_before, "saved by this build");
+        // Saved by this build while the open was still to name them.
+        d.rounds_named_before = true;
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.rounds_named_before, "saved unsettled");
+    }
+
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that
     /// release writes them, take more memory as a `Value` than an older design may, and 0.69.0
     /// never needed one to read them.
@@ -4503,10 +4540,15 @@ mod tests {
         assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
         assert!(DESIGN.each_feature_steps(last, None).is_some());
         // A step that takes the design's text could build the whole of it unseen: only these do, and each has a test
-        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`).
+        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`,
+        // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        assert_eq!(on_text, ["patch-3d-loop-arc-names"], "rewrite features one by one instead, or open a large design in a test and name it here");
+        assert_eq!(
+            on_text,
+            ["patch-3d-loop-arc-names", "pattern-combine-names"],
+            "rewrite features one by one instead, or open a large design in a test and name it here"
+        );
     }
 
     /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;
