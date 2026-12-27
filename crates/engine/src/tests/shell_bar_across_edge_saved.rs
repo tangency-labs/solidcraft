@@ -102,6 +102,7 @@ fn a_boss_over_either_edge_of_a_pocket_is_shelled_hollow() {
 /// axis 2 inside the pocket, adds π·2.5²·8 less the 1 mm high segment it shares with the block,
 /// 2.5² · acos(0.8) - 2 · 1.5. The hollows are 57 · 38.5 · 17 - 23 · 13 · 12 and the boss's, π·1²·5.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_boss_that_only_touches_the_wall_is_a_body_of_its_own_beside_a_shelled_one() {
     let pi = std::f64::consts::PI;
     let segment = 6.25 * 0.8_f64.acos() - 3.0;
