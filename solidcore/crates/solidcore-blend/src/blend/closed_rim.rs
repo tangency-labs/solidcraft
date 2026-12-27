@@ -32,11 +32,12 @@
 //! than the one asked for. For the parabola 2 + 2 u (1 - u) the radius would be up to 0.0046 off.
 //!
 //! Open (#29647): the round of the turned rim does not build on every rim. It is refused on some
-//! rims of holes and of revolved arcs, and on a revolved spline wall's, though the same law
-//! started a quarter round on builds.
+//! rims of revolved arcs, and on a revolved spline wall's, though the same law started a quarter
+//! round on builds.
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::chain_seams::uv_exchanged;
 use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
@@ -90,19 +91,30 @@ impl TurnedRim {
     /// `chain_seams::seams_back` finds a cylinder's: the round cuts the wall along its rail and
     /// deletes a piece, so what is left of the wall need not be the face that was turned.
     ///
+    /// Each surface goes back facing the way its face faces now, as `chain_seams::seams_back`
+    /// gives it (tangency-labs/solidcraft#39473): the blend's stitch reverses the wall of a hole,
+    /// whose surface then has U and V exchanged against the one kept from before the blend. Given
+    /// that one as it was, the face would be read inside out, and its seam be made on the parts of
+    /// the surface past the wall's ends, not on the wall.
+    ///
     /// # Errors
-    /// Those of [`turn_seam`] and of comparing the surfaces. After an error the caller gives the
-    /// body up.
+    /// Those of [`turn_seam`], of reversing a surface and of comparing them. After an error the
+    /// caller gives the body up.
     pub fn seams_back(&self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         for turn in &self.turns {
             for f in b.face_list().to_vec() {
-                let on = match b.face(f)?.surface.as_ref() {
-                    Some(s) => !turn.others.contains(&f) && one_placed(k, s, &turn.turned)?,
-                    None => false,
+                let Some(now) = b.face(f)?.surface.as_ref() else {
+                    continue;
                 };
-                if on {
-                    turn_seam(k, b, f, turn.was.clone())?;
+                if turn.others.contains(&f) || !one_placed(k, now, &turn.turned)? {
+                    continue;
                 }
+                let reversed = uv_exchanged(now) != uv_exchanged(&turn.turned);
+                let mut was = turn.was.clone();
+                if reversed {
+                    was.swap_uv(k)?;
+                }
+                turn_seam(k, b, f, was)?;
             }
         }
         Ok(())

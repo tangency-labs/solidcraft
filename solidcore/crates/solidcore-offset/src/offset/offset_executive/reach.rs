@@ -11002,12 +11002,13 @@ mod tests {
             assert!(quadric::Radical::of(&bore, &tilted).is_none(), "{tilt}");
         }
         // (solidcraft#29695) the round's axis a rounding off the bore's, as an
-        // offset's stored axis is (an ulp along, or a few in the 16th digit across): one
-        // direction, the plane built on the bore's with the difference allowed for, and the
+        // offset's stored axis is (an ulp along, or a few in the 16th digit across), or 15 ulps
+        // as two walls of a groove cut with a joined body were: one direction, the plane built on the bore's with the difference allowed for, and the
         // same meetings as on one axis exactly, within the rounding of a double root
         for axis in [
             Vec3::new(0.0, 0.0, 1.0 + f64::EPSILON),
             Vec3::new(4.4e-16, -3.3e-16, -1.0),
+            Vec3::new(3.3e-15, 6.0e-16, 1.0),
         ] {
             let skewed = cylinder(15.5, axis, 3.5);
             let radical = quadric::Radical::of(&bore, &skewed).unwrap();

@@ -500,9 +500,25 @@ struct LooseEdges {
 pub struct AddedCrossings {
     left_out: bool,
     every_dip: bool,
+    shallow: Shallow,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    withheld: Arc<Mutex<Vec<Dip>>>,
     walls: Arc<AtomicBool>,
+}
+
+/// How a curve that runs close to a plane is solved against it
+/// (tangency-labs/solidcraft#41551), each taking more of it than the one before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shallow {
+    /// As before: without its lost crossings where one of them is thin, and as on the plane all
+    /// along where it only touches it at places. Both are noted ([`AddedCrossings::withheld`]).
+    #[default]
+    Noted,
+    /// With its thin crossings ([`AddedCrossings::with_thin`]).
+    Crossings,
+    /// With those, and with its touches in place of the whole ([`AddedCrossings::with_touches`]).
+    Touches,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -540,6 +556,60 @@ impl AddedCrossings {
         }
     }
 
+    /// Such crossings are added, thin ones too: those with the curve close to the plane on both
+    /// sides, and those the solve misses even close by, which are else left out
+    /// ([`AddedCrossings::withheld`]).
+    #[must_use]
+    pub fn with_thin() -> Self {
+        Self {
+            shallow: Shallow::Crossings,
+            ..Self::default()
+        }
+    }
+
+    /// Whether thin crossings are added too ([`AddedCrossings::with_thin`]).
+    pub(crate) fn takes_thin(&self) -> bool {
+        self.shallow != Shallow::Noted
+    }
+
+    /// Such crossings are added, thin ones too, and a curve that only touches a plane at places, with
+    /// no whole span of it on the plane, is solved for those places. It is else taken for on the
+    /// plane all along, waves between two touches too ([`AddedCrossings::withheld`]).
+    #[must_use]
+    pub fn with_touches() -> Self {
+        Self {
+            shallow: Shallow::Touches,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a curve that only touches a plane at places is solved for those
+    /// ([`AddedCrossings::with_touches`]).
+    pub(crate) fn takes_touches(&self) -> bool {
+        self.shallow == Shallow::Touches
+    }
+
+    /// Notes where a curve whose crossings were left out for a thin one among them, or that was
+    /// taken for on the plane all along, is farthest from the plane.
+    pub fn note_withheld(&self, dips: &[Dip]) {
+        self.withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves whose crossings were left out for a thin one among them, or that were taken
+    /// for on the plane all along where they only touch it at places
+    /// (tangency-labs/solidcraft#41551), are farthest from the plane, between each two of their
+    /// crossings: none where there is no such curve.
+    #[must_use]
+    pub fn withheld(&self) -> Vec<Dip> {
+        self.withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
     pub(crate) const fn notes_every_dip(&self) -> bool {
         self.every_dip
@@ -551,6 +621,7 @@ impl AddedCrossings {
         Self {
             left_out: self.left_out,
             every_dip: self.every_dip,
+            shallow: self.shallow,
             ..Self::default()
         }
     }
