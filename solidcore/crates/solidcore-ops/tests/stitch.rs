@@ -727,6 +727,7 @@ enum Side {
 /// - A wall with an arched opening in its foot from x 15 to 25, over a notch of the floor there. The
 ///   arch leaves the foot at 30 degrees: radius 10 about (20, -10 cos 30).
 #[test]
+#[allow(clippy::disallowed_methods)] // the outlines' closed forms, not ops computing geometry
 fn an_outline_that_leads_round_a_sheet_is_no_opening() {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
     // Which sheet runs on past which, and where along x it is told of: all of the places, or some.
