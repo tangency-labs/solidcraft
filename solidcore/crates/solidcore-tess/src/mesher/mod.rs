@@ -5221,9 +5221,20 @@ fn plan_face_split(
                 if !shape.inside.is_empty() && turned_over(&tris, &pos, |i| nodes.get(i).and_then(|q| eval(q[0], q[1])?.1)) {
                     let anew = Purpose::Mesh(Shape { inside: &[], ..shape });
                     let mut named = stats.clone();
-                    if let Ok(face @ Planned::Face(_)) = plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, &mut Halving::No) {
-                        *stats = named;
-                        return Ok(face);
+                    // It asks for its turned sides to be halved as the face itself may: taken with
+                    // them, a strip thinner than its chords' sag stays turned over (#33085). Pinned
+                    // by `a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path`.
+                    let mut asks = *halving;
+                    match plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, &mut asks) {
+                        Ok(face @ Planned::Face(_)) => {
+                            *stats = named;
+                            return Ok(face);
+                        }
+                        Ok(split) if asks == Halving::Asked => {
+                            *halving = asks;
+                            return Ok(split);
+                        }
+                        _ => {}
                     }
                 }
                 for l in more {
