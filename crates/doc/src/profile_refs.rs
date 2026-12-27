@@ -88,10 +88,52 @@ fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -
     whole_profile_indices_in(&ss.profiles, &ss.name, profiles)
 }
 
+/// The complete loop that a projection now draws in place of the saved loop `saved`, some of whose
+/// curves it no longer draws: a release that projects a face's edge as one curve instead of
+/// several, or an edit of the face, gives its outline other curves (#15629). It is the only loop
+/// in `now` drawn wholly by one projection and holding every curve left of the saved one, all of
+/// them that projection's too. `None` where any of that is in doubt.
+fn projected_again<'a>(ss: &SolvedSketch, saved: &[String], now: &BTreeSet<&'a Vec<String>>) -> Option<&'a Vec<String>> {
+    let link_of = |id: &String| {
+        ss.sketch.curves.iter().find(|curve| curve.id == *id && !curve.construction && !curve.centerline).map(|curve| curve.link.as_deref())
+    };
+    let left: Vec<&String> = saved.iter().filter(|id| link_of(id).is_some()).collect();
+    if left.len() == saved.len() {
+        return None;
+    }
+    let link = link_of(left.first()?)??;
+    let projects = |link: &solidcraft_sketch::Link| link.kind == solidcraft_sketch::LinkKind::Project && !link.lost;
+    if !ss.sketch.links.iter().any(|l| l.id == link && projects(l)) || left.iter().any(|id| link_of(id) != Some(Some(link))) {
+        return None;
+    }
+    let mut fits = now.iter().filter(|l| left.iter().all(|id| l.contains(id)) && l.iter().all(|id| link_of(id) == Some(Some(link))));
+    let found = fits.next()?;
+    fits.next().is_none().then_some(*found)
+}
+
+/// The saved boundary `identity` with each loop that a projection draws again named as it is now
+/// ([`projected_again`]). `None` where no loop is.
+fn with_projections_now(
+    ss: &SolvedSketch,
+    identity: &WholeProfileBoundary,
+    current: &[Option<WholeProfileBoundary>],
+) -> Option<WholeProfileBoundary> {
+    let now: BTreeSet<&Vec<String>> = current.iter().flatten().flat_map(|b| std::iter::once(&b.outer).chain(&b.holes)).collect();
+    let renamed = |saved: &Vec<String>| {
+        let again = if now.contains(saved) { None } else { projected_again(ss, saved, &now) };
+        again.unwrap_or(saved).clone()
+    };
+    let mut holes: Vec<Vec<String>> = identity.holes.iter().map(renamed).collect();
+    holes.sort();
+    let boundary = WholeProfileBoundary { outer: renamed(&identity.outer), holes };
+    (boundary != *identity).then_some(boundary)
+}
+
 /// Lenient evaluation of [`ProfileSel::WholeBoundaries`] (#35262): matches exact complete
 /// boundaries first; when a non-offset profile's outer boundary no longer exists after a sketch
 /// edit (trimmed, split, or cut by a chord line), falls back via [`fallback_loop`] with a
-/// localized warning note just like [`ProfileSel::Curves`]. Offset outputs and hole-only changes
+/// localized warning note just like [`ProfileSel::Curves`]. A loop that a projection draws with
+/// other curves now is that loop ([`projected_again`]). Offset outputs and other hole-only changes
 /// remain strictly exact.
 fn whole_profile_indices_lenient(
     ss: &SolvedSketch,
@@ -112,6 +154,19 @@ fn whole_profile_indices_lenient(
                 indices.push(index);
             }
             continue;
+        }
+        if let Some(renamed) = with_projections_now(ss, identity, &current) {
+            let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(&renamed));
+            if let (Some((index, _)), None) = (matches.next(), matches.next()) {
+                let note = format!("a projection in {} draws a picked profile's outline with other curves now; using that outline", ss.name);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+                continue;
+            }
         }
         let has_offset_curve = std::iter::once(&identity.outer)
             .chain(&identity.holes)
