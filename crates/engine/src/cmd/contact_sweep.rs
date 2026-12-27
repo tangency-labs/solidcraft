@@ -1524,6 +1524,8 @@ impl ContactGeometry {
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
+            #[cfg(test)]
+            counts::gap_measured();
             let searched = work.spent < work.budget && !work.given_up.contains(&(*a, *b));
             let allowance = if searched { work.solid_polls.min(work.solid_remaining) } else { 0 };
             let mut remaining = allowance;
@@ -2017,6 +2019,8 @@ pub(crate) mod counts {
         static RESTS: Cell<usize> = const { Cell::new(0) };
         /// Solid gap searches that used up their allowance and left the pair to its triangles.
         static SOLID_RUN_OUTS: Cell<usize> = const { Cell::new(0) };
+        /// Pairs of bodies whose gap was measured, on their solids or their triangles.
+        static GAPS_MEASURED: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn solid_run_out() {
@@ -2026,6 +2030,15 @@ pub(crate) mod counts {
     /// Solid gap searches that used up their allowance since the last call.
     pub(crate) fn take_solid_run_outs() -> usize {
         SOLID_RUN_OUTS.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn gap_measured() {
+        GAPS_MEASURED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Pairs of bodies whose gap was measured since the last call.
+    pub(crate) fn take_gaps_measured() -> usize {
+        GAPS_MEASURED.with(|c| c.replace(0))
     }
 
     pub(crate) fn stretch() {
