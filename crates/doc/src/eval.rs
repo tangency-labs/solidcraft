@@ -27595,15 +27595,28 @@ fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -
             t.body.clone_from(name);
             continue;
         }
+        // A neighbour can come as near the axis as the thread's face does, so the thread's body
+        // is the one that keeps to it all the way round: the farthest of points at the thread's
+        // radius, halfway along it, decides.
+        let middle = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
+        let radius = if t.radius > 0.0 { t.radius } else { t.major_diameter * 0.5 };
+        let x = t.axis.any_perp();
+        let y = t.axis.cross(x);
+        let around = [0.0, std::f64::consts::FRAC_PI_3].map(|from| cad_geom::constraint::vec3::circle_points(middle, x, y, radius, from));
         let mut closest: Option<(f64, &String)> = None;
-        let point = t.axis_point + t.axis * ((t.start + t.end) * 0.5);
         for name in outputs {
             let Some(body) = st.bodies.iter().find(|b| b.name == *name) else { continue };
             let faces: Vec<usize> = (0..body.body.face_count()).collect();
-            if let Some(hit) = kernel::point_closest(point, &body.body, kernel::Members::Faces(&faces))?
-                && closest.is_none_or(|(distance, _)| hit.distance < distance)
+            let mut farthest: Option<f64> = None;
+            for point in around.as_flattened() {
+                if let Some(hit) = kernel::point_closest(*point, &body.body, kernel::Members::Faces(&faces))? {
+                    farthest = Some(farthest.map_or(hit.distance, |d: f64| d.max(hit.distance)));
+                }
+            }
+            if let Some(far) = farthest
+                && closest.is_none_or(|(distance, _)| far < distance)
             {
-                closest = Some((hit.distance, name));
+                closest = Some((far, name));
             }
         }
         t.body = closest.ok_or_else(|| DocError::Invalid("a joined thread has no output body".into()))?.1.clone();

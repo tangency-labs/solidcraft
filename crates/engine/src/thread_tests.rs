@@ -2062,6 +2062,45 @@ fn threads_go_with_the_bodies_a_join_takes_in() {
     }
 }
 
+/// Joined parts that touch only along a line stay two bodies, and a thread is listed on the one
+/// that has its thread face, also where the other body is just as near to its axis.
+#[test]
+fn a_thread_stays_on_its_own_body_where_the_neighbour_is_as_near_its_axis() {
+    let cylinder = |x: f64, y: f64, radius: f64, height: f64, name: &str| {
+        ("solid.cylinder", json!({"base": [x, y, 0], "radius": radius, "height": height, "body_name": name, "operation": "new"}))
+    };
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 40, "corner": [3, -5, 0], "operation": "new", "body_name": "Other"}));
+    for (rod, other, face) in [
+        (cylinder(0.0, 0.0, 3.0, 40.0, "Rod"), block, [-3.0, 0.0, 20.0]),
+        (cylinder(-44.0, -9.4, 3.0, 40.0, "Rod"), cylinder(-35.0, -9.4, 6.0, 32.0, "Other"), [-47.0, -9.4, 20.0]),
+    ] {
+        for (target, tool) in [("Rod", "Other"), ("Other", "Rod")] {
+            let mut s = Session::default();
+            run(&mut s, rod.0, rod.1.clone());
+            run(&mut s, "solid.thread", json!({"face": face, "designation": "M6", "modeled": false}));
+            run(&mut s, other.0, other.1.clone());
+            run(&mut s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "join"}));
+            let threads = listed_threads_at(&mut s);
+            assert_eq!(threads.len(), 1, "{target}: {threads:?}");
+            let (body, ..) = &threads[0];
+            let state = s.model.state();
+            let body = state.bodies.iter().find(|b| b.name == *body).expect("the body listed is there");
+            let lo = body.body.outline_bounds().min;
+            assert!((lo.x - (face[0])).abs() < 1e-3, "{target}: listed on {} from x {}", body.name, lo.x);
+        }
+    }
+
+    // A pin in a tapped bore touches its wall along a line and is nearer the axis than the wall.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "thread": "M6", "depth": 8, "modeled": false}));
+    let listed = run(&mut s, "model.threads", json!({}));
+    let radius = listed["threads"][0]["radius"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+    run(&mut s, "solid.cylinder", json!({"base": [10.0 + radius - 1.0, 20, 2], "radius": 1, "height": 8, "body_name": "Pin", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["Pin"], "operation": "join"}));
+    assert_eq!(listed_threads_at(&mut s), vec![("A".to_string(), 10_000_000, 20_000_000)], "the pin in the bore");
+}
+
 /// A design saved by the last release (format 76) with custom threads opens (#25449) and builds
 /// them as it did. That release wrote a custom V as the `custom` form and `C<d>x<P>x<angle>`, which
 /// now reads as the Custom series and `Custom <d>x<P>x<angle>`, also where a text parameter the
