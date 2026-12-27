@@ -23,7 +23,7 @@ use cad_values::Vec2;
 ///
 /// `None` when that gives no bound: fewer than two or non-finite control points, a derivative with
 /// a control vector that does not advance along the chord (a turn too far, or an end without
-/// speed), or a shift that is not small beside the speed.
+/// speed), a shift that is not small beside the speed, or numbers too large to multiply.
 pub fn moved_end_error(controls: &[Vec2], shift: Vec2, distance: f64) -> Option<f64> {
     if !shift.is_finite() || !controls.iter().all(|p| p.is_finite()) {
         return None;
@@ -43,9 +43,10 @@ pub fn moved_end_error(controls: &[Vec2], shift: Vec2, distance: f64) -> Option<
     if !(slowest > 0.0 && n * moved < 0.5 * slowest) {
         return None;
     }
-    let sine = across / (slowest * (slowest - n * moved));
+    let speeds = slowest * (slowest - n * moved);
+    let sine = across / speeds;
     let error = moved + distance.abs() * 1.01 * sine;
-    (sine <= 0.2 && error.is_finite()).then_some(error)
+    (speeds.is_finite() && sine <= 0.2 && error.is_finite()).then_some(error)
 }
 
 #[cfg(test)]
@@ -117,5 +118,8 @@ mod tests {
             None
         );
         assert_eq!(moved_end_error(&line, small, f64::INFINITY), None);
+        // The product of the speeds is out of range, which would read as no turn at all.
+        let long = v(&[(0.0, 0.0), (1e160, 0.0)]);
+        assert_eq!(moved_end_error(&long, Vec2::new(0.0, 1e-4), 1e160), None);
     }
 }

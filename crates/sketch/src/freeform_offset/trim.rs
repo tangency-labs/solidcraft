@@ -315,14 +315,16 @@ fn join_short_pieces(segs: &mut Vec<Seg2>, kinds: &mut Vec<Kind>, curves: &mut V
                 let shift = to - *end;
                 *end = to;
                 let Some(seg) = segs.get(j) else { continue };
-                let length = seg.length();
-                if [0.0, 1.0].into_iter().any(|t| stationary(seg, t, length)) {
+                // An end without speed is cut back later ([`resolve_stationary_ends`]), by far more
+                // than the end moves here: neither the piece nor what it becomes may have one.
+                let resting = |seg: &Seg2| [0.0, 1.0].into_iter().any(|t| stationary(seg, t, seg.length()));
+                let Some(moved) = bezier_of(seg, &controls).filter(|moved| !resting(seg) && !resting(moved)) else {
                     continue;
-                }
+                };
                 let error = bezier_controls(seg).and_then(|given| moved_end_error(&given, shift, d));
                 let total = error.map(|error| error + spent.get(j).copied().unwrap_or(0.0));
-                if let (Some(total), Some(moved)) = (total.filter(|total| *total <= SHORT), bezier_of(seg, &controls)) {
-                    takers.push((length, j, moved, total));
+                if let Some(total) = total.filter(|total| *total <= SHORT) {
+                    takers.push((seg.length(), j, moved, total));
                 }
             }
         }
@@ -3006,6 +3008,15 @@ mod tests {
             let (joined, segs, _) = join(&[(short, Kind::Free), (next, kind), (open, Kind::Free)]);
             assert!(!joined);
             assert_eq!(segs.len(), 3);
+        }
+        // Nor does a piece whose end would all but stop: its first handle is 4e-6 long, and moved over
+        // a short piece of 1.5e-6 it is left with a speed under a millionth of its length. Such an
+        // end is cut back, here by a quarter of the piece. With a handle twice as long it takes it.
+        let u = 1e-6;
+        let folded = Seg2::Cubic { p0: v(1.5 * u, 0.0), p1: v(u, 0.0), p2: v(0.5 * u, 0.0), p3: v(0.0, 0.0) };
+        for (handle, taken) in [(4.0 * u, false), (8.0 * u, true)] {
+            let next = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(handle, 0.0), p2: v(5.0, 0.0), p3: v(10.0, 0.0) };
+            assert_eq!(join(&[(folded, Kind::Free), (next, Kind::Free)]).0, taken, "{handle}");
         }
     }
 
