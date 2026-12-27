@@ -3474,9 +3474,12 @@ fn a_loft_sheet_between_an_arc_and_a_curve_cut_apart_is_skinned_on_the_knots_the
 /// four cubics, each cut at places of its own: with the radii and heights of
 /// `a_loft_between_close_circles_of_very_different_size_does_not_fold_back` the net is the exact
 /// union's, point for point; with radii that change little it is lighter than the union's.
+/// The end frames stand on the rows the sheet does (`CodeRabbit` on #35144): the first loft's are
+/// the union's, to the bit, with no sheet on common knots beside them, and the second's come with
+/// that lighter sheet. The same through a loft that leaves at an angle.
 #[test]
 fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
-    use solidcore_ops::sweep::{loft_sheet_leaving, UnitedKnots};
+    use solidcore_ops::sweep::{loft_sheet_end_frames, loft_sheet_leaving, UnitedKnots};
     rig_fixes();
     let section = |i: usize, z: f64, r: f64| -> Vec<Curve> {
         let handle = r * 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
@@ -3489,10 +3492,10 @@ fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
             })
             .to_vec()
     };
-    let nets = |z: [f64; 4], r: [f64; 4], united: UnitedKnots| {
-        let sections: Vec<Vec<Curve>> = (0..4).map(|i| section(i, z[i], r[i])).collect();
-        let leaves = [LoftLeave::default(); 2];
-        let (b, _) = loft_sheet_leaving(&sections, 3, leaves, false, united).unwrap();
+    let sections = |z: [f64; 4], r: [f64; 4]| -> Vec<Vec<Curve>> {
+        (0..4).map(|i| section(i, z[i], r[i])).collect()
+    };
+    let net_of = |b: &Body| {
         let (record, _) = b.to_record().unwrap();
         (0..record.faces.len())
             .map(|f| {
@@ -3501,15 +3504,46 @@ fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
             })
             .collect::<Vec<_>>()
     };
+    let leaves = [LoftLeave::default(); 2];
+    let nets = |z: [f64; 4], r: [f64; 4], united: UnitedKnots| {
+        net_of(
+            &loft_sheet_leaving(&sections(z, r), 3, leaves, false, united)
+                .unwrap()
+                .0,
+        )
+    };
+    let frames = |z: [f64; 4], r: [f64; 4], leaves: [LoftLeave; 2], united: UnitedKnots| {
+        let middle = LoftEndAt {
+            curve: 0,
+            fraction: 0.5,
+        };
+        loft_sheet_end_frames(&sections(z, r), 3, leaves, [middle; 2], false, united).unwrap()
+    };
     let (z, r) = (
         [0.0, 1.184637, 2.395514, 5.098547],
         [8.471436, 26.839209, 4.137695, 7.776229],
     );
     assert_eq!(nets(z, r, UnitedKnots::No), nets(z, r, UnitedKnots::Every));
+    let ((own, sheet), (united, _)) = (
+        frames(z, r, leaves, UnitedKnots::No),
+        frames(z, r, leaves, UnitedKnots::Every),
+    );
+    assert!(sheet.is_none());
+    assert_eq!(own, united);
     let (z, r) = ([0.0, 10.0, 20.0, 30.0], [10.0, 9.0, 8.5, 9.0]);
     let points = |united| nets(z, r, united).iter().map(|n| n.2.len()).sum::<usize>();
     let (fewer, every) = (points(UnitedKnots::No), points(UnitedKnots::Every));
     assert!(fewer < every, "{fewer}");
+    let turned = [LoftLeave {
+        angle: 0.2,
+        ..LoftLeave::default()
+    }; 2];
+    for leaves in [leaves, turned] {
+        let built = loft_sheet_leaving(&sections(z, r), 3, leaves, false, UnitedKnots::No).unwrap();
+        let (_, sheet) = frames(z, r, leaves, UnitedKnots::No);
+        assert_eq!(net_of(&sheet.unwrap()), net_of(&built.0));
+        assert!(frames(z, r, leaves, UnitedKnots::Every).1.is_none());
+    }
 }
 
 /// tangency-labs/solidcraft#34057: sections whose joints nearly agree, which a loft has moved
@@ -3580,8 +3614,10 @@ fn a_loft_sheet_between_joints_moved_onto_one_knot_is_one_face() {
             curve: 0,
             fraction: 0.5,
         };
-        loft_sheet_end_frames(&sections, 1, [middle; 2], false, united)
+        let leaves = [LoftLeave::default(); 2];
+        loft_sheet_end_frames(&sections, 1, leaves, [middle; 2], false, united)
             .unwrap()
+            .0
             .map(|f| f.foot[0])
     };
     for (x, want) in feet(UnitedKnots::No).into_iter().zip([5.0, 5.0]) {
@@ -9027,6 +9063,84 @@ fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
         ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
         "expected joined ring volume {want_vol}, got {ring_vol}"
     );
+}
+
+/// A loft between an outline and the same outline turned about the x axis. A line that crosses the
+/// axis makes a wall of two triangles that touch there, one of them the other way up: refused also
+/// with other walls beside it, as a sheet and as a solid (tangency-labs/solidcraft#41818). Lines
+/// that end on the axis or stay on one side of it build, with the areas of flat quadrilaterals
+/// and triangles.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's sections and closed forms
+fn a_loft_whose_line_crosses_the_line_it_turns_about_is_refused_beside_other_walls() {
+    let turn = 0.625_f64;
+    let section = |p: &[[f64; 2]], a: f64| -> Vec<Curve> {
+        let at = |q: &[f64; 2]| [q[0], q[1] * a.cos(), q[1] * a.sin()];
+        p.windows(2).map(|w| line(at(&w[0]), at(&w[1]))).collect()
+    };
+    // the wall of a line from (0, y0) to (dx, y1) on one side of the axis: a trapezoid with the
+    // parallel sides 2 y sin(a / 2)
+    let wall = |dx: f64, y0: f64, y1: f64| {
+        let (s, c) = (turn / 2.0).sin_cos();
+        s * (y0 + y1).abs() * dx.hypot((y1 - y0) * c)
+    };
+    let refused = |r: Result<Body, Error>, what: &str| {
+        let e = r.expect_err(what);
+        assert!(
+            matches!(
+                e,
+                Error::Refused {
+                    operation: "loft",
+                    reason: "the loft's walls fold"
+                }
+            ),
+            "{what}: {e:?}"
+        );
+    };
+    for outline in [
+        vec![[-12.0, -2.8], [-11.0, 1.9], [-7.0, 5.0]],
+        vec![[-7.0, 5.0], [-11.0, 1.9], [-12.0, -2.8]],
+        vec![[-15.0, 3.0], [-12.0, 2.8], [-11.0, -0.1], [-7.0, -5.0]],
+    ] {
+        let two = [section(&outline, 0.0), section(&outline, turn)];
+        refused(loft_sheet(&two, 1).map(|r| r.0), "two sections");
+        let three = [&two[..], &[section(&outline, 2.0 * turn)]].concat();
+        refused(loft_sheet(&three, 1).map(|r| r.0), "three sections");
+    }
+    let box_at = |low: f64| {
+        let corners = [[0.0, low], [10.0, low], [10.0, 6.0], [0.0, 6.0], [0.0, low]];
+        [section(&corners, 0.0), section(&corners, turn)]
+    };
+    refused(loft(&box_at(-1.0), 1, true), "a solid across the axis");
+    let solid = loft(&box_at(1.0), 1, true).expect("a solid beside the axis");
+    let want = 10.0 * 0.5 * turn.sin() * (36.0 - 1.0);
+    let got = solid.volume(1e-9).unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+
+    for (outline, want) in [
+        (
+            [[-12.0, 0.5], [-11.0, 1.9], [-7.0, 5.0]],
+            wall(1.0, 0.5, 1.9) + wall(4.0, 1.9, 5.0),
+        ),
+        (
+            [[-12.0, -2.8], [-11.0, 0.0], [-7.0, 5.0]],
+            wall(1.0, 2.8, 0.0) + wall(4.0, 0.0, 5.0),
+        ),
+    ] {
+        let (sheet, _) = loft_sheet(&[section(&outline, 0.0), section(&outline, turn)], 1)
+            .expect("no line crosses the axis");
+        let got = sheet.area(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+
+    // a step whose edge turns round between the sections still builds
+    let step = |x: f64, w: f64, h: f64| -> Vec<Curve> {
+        let p = [[10.0, 0.0], [10.0, h], [w, h], [w, 10.0]];
+        p.windows(2)
+            .map(|q| line([x, q[0][0], q[0][1]], [x, q[1][0], q[1][1]]))
+            .collect()
+    };
+    loft_sheet(&[step(0.0, 8.0, 5.0), step(30.0, 12.0, 7.0)], 1).expect("a step");
 }
 
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5

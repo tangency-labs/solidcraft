@@ -19,6 +19,10 @@
 //! how far the control points move, too: it is refused on the common-knot rows and made again on
 //! the rows as given.
 //!
+//! A loft's end frames are read on the rows its sheet stands on: their attempt builds the sheet
+//! too (`loft_sheet_end_frames`), so one that goes back to the rows as given takes its frames
+//! along.
+//!
 //! A design saved before this keeps the exact union ([`UnitedKnots`], which the application
 //! passes for a loft it marked), in every column or in the rational ones: what was made on its
 //! net (an Edit Face's field) still finds it.

@@ -112,10 +112,11 @@
 //! knot stays full, as the exact union has it.
 //!
 //! **Work.** The passes that take knots out of a curve poll the caller's cancel token once a knot,
-//! and the removal along the union once for each knot it bounds and each step it takes, so a
-//! cancellation or a spent fuel budget stops the work inside a column, and the certificates once a
-//! row. The knots' multiplicities
-//! are read in one pass ([`inner_knots`]).
+//! and the removal along the union once for each knot it bounds and each step it takes. The
+//! certificates poll it all through their work (`crv_deviation`'s docs): for each knot they put in,
+//! each piece they cut, raise or compare and each they halve. So a cancellation or a spent fuel
+//! budget stops the work inside a column. The knots' multiplicities are read in one pass
+//! ([`inner_knots`]).
 //!
 //! Deviations: none (no upstream counterpart). 3D curves with clamped knots only: a 2D curve, or
 //! a weight that is not positive, gives no result (the caller keeps the exact union).
@@ -125,7 +126,7 @@ use crate::kernel::CancelToken;
 use crate::math::{EFF_ZERO_PARAM, EFF_ZERO_SQRT};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{
-    certified_distance, certified_distance_close, certified_rational_rows_distance,
+    certified_distance_close, certified_distance_polled, certified_rational_rows_distance,
     largest_coordinate, CLOSE,
 };
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
@@ -292,7 +293,7 @@ pub fn common_knots_within(
         if !ends_kept(before.cpts(), after.cpts()) {
             return Ok(None);
         }
-        let d = certified_distance_close(c, &after)? + spent;
+        let d = certified_distance_close(c, &after, cancel)? + spent;
         // (a NaN bound proves nothing)
         if d.is_nan() || d > tol {
             return Ok(None);
@@ -666,7 +667,7 @@ fn smoothed(
             return Ok(None);
         };
         poll(cancel)?;
-        let moved = certified_distance(c, &smooth)?;
+        let moved = certified_distance_polled(c, &smooth, cancel)?;
         // (a NaN bound proves nothing)
         if moved.is_nan() || moved >= tol {
             return Ok(None);
@@ -695,7 +696,7 @@ fn on_their_own_speed(
             (own, _) = thinned(own, k.at, k.times, ROUNDING * f64::EPSILON * size)?;
         }
         poll(cancel)?;
-        let moved = certified_distance(c, &own)?;
+        let moved = certified_distance_polled(c, &own, cancel)?;
         if moved.is_nan() {
             return Ok(None);
         }

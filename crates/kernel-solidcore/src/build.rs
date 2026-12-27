@@ -1418,7 +1418,7 @@ pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails
 /// The refusal of shape control on a loft whose sections' pieces each go as a curve of their own:
 /// the matching that takes connectors is the one of the runs of one curve.
 fn refuse_shape_unjoined(joins: LoftJoins, shape: &LoftShape) -> Result<()> {
-    if joins.is_none() && !shape.is_plain() {
+    if joins.is_none() && shape.needs_runs() {
         return Err(KernelError::Invalid("a loft's connectors and end angles need its sections' runs of one curve".into()));
     }
     Ok(())
