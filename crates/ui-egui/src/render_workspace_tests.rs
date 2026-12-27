@@ -17176,13 +17176,14 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.ui.up_axis, camera.up);
 }
 
-/// #28321: the frame size chip sat on the step bar and hid a step.
+/// #28321: the frame size and lens chips covered the step bar and the Shots strip.
 #[test]
-fn the_frame_size_chip_stays_below_the_step_bar() {
+fn the_frame_chips_stay_clear_of_the_step_bar_and_panels() {
     use crate::ui_kit::LayoutMode;
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
-        for (width, height) in [(1536, 930), (900, 600)] {
+        for (width, height, scale) in [(1536, 930, 2.5), (900, 600, 1.0)] {
             let mut h = frame_editor_fixture();
+            h.screen_scale = Some(scale);
             h.app.ui.layout = mode;
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
@@ -17190,6 +17191,14 @@ fn the_frame_size_chip_stays_below_the_step_bar() {
             let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
             let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
             assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+            let shots = crate::scenario::rect_of("render:shots_strip").unwrap();
+            let lens = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_lens_chip"))).unwrap();
+            assert!(lens.bottom() <= shots.top(), "{mode:?} {width}x{height}: lens {lens:?} over Shots {shots:?}");
+            let navigation = h.app.viewport.layout.as_ref().unwrap().navigation;
+            assert!(!lens.intersects(navigation), "{mode:?} {width}x{height}: lens {lens:?} over navigation {navigation:?}");
+            for panel in crate::shell::left_panels(&h.app) {
+                assert!(!panel.intersects(chip) && !panel.intersects(lens), "{mode:?} {width}x{height}: {panel:?} covers {chip:?} or {lens:?}");
+            }
         }
     }
 }

@@ -2,7 +2,7 @@
 use super::{RenderSelection, Stage, inspector};
 use crate::{SolveApp, ui_kit};
 use cad_geom::det::DetMath;
-use egui::{Rect, pos2, vec2};
+use egui::{Rect, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSettings, RenderSetup, largest_accepted_size};
 use solidcraft_theme::Tokens;
@@ -574,14 +574,16 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     let aspect = ASPECTS.get(index).map(|(key, ..)| *key).unwrap_or("custom");
     let aspect = if aspect == "custom" { tr!(app, "render.frame_custom") } else { aspect };
     let label = format!("{aspect} · {} × {}", saved.width, saved.height);
-    // The frame reaches up behind the step bar: the chip starts where the panels' room does, so
-    // it covers no step (#28321).
-    let top =
-        app.universal_panel_frame().map_or(frame.top(), |panels| frame.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
+    // The frame extends behind the panels. Anchor its labels in the visible part of the
+    // frame without moving the guides or changing the camera projection (#28321).
+    let visible = app.viewport.layout.as_ref().map_or(frame, |layout| frame.intersect(layout.drawable));
+    if !visible.is_positive() {
+        return;
+    }
     ui_kit::Container::navigation_card(
         ui.ctx(),
         egui::Id::unique("render_frame_size_chip"),
-        pos2(frame.left() + t.space_8, top + t.space_8),
+        visible.left_top() + vec2(t.space_8, t.space_8),
         egui::Align2::LEFT_TOP,
         |ui| {
             ui_kit::text(ui, &label, ui_kit::Text::Inline);
@@ -597,7 +599,7 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     ui_kit::Container::navigation_card(
         ui.ctx(),
         egui::Id::unique("render_frame_lens_chip"),
-        pos2(frame.left() + t.space_8, frame.bottom() - t.space_8),
+        visible.left_bottom() + vec2(t.space_8, -t.space_8),
         egui::Align2::LEFT_BOTTOM,
         |ui| {
             ui_kit::text(ui, &lens, ui_kit::Text::Inline);
