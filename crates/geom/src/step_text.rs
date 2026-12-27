@@ -201,14 +201,39 @@ pub fn complex_measures(text: &str) -> bool {
 
 /// The attributes, as written, of each unit STEP text can hold as a simple instance
 /// (`#5=SI_UNIT(*,.CENTI.,.METRE.);`), and whether it is an `SI_UNIT` rather than a
-/// `CONVERSION_BASED_UNIT`. Never misses one; one inside a string can count too.
+/// `CONVERSION_BASED_UNIT`. Such a unit lists its dimensions before the attributes a record of a
+/// complex instance has. Reads a name as the exchange's parser does: in either case, by its ISO
+/// short name too, comments and line ends before its bracket. Never misses one; one that cannot be
+/// told apart, or is inside a string, counts too.
 fn short_units(text: &str) -> impl Iterator<Item = (bool, &str)> {
-    ["SI_UNIT", "CONVERSION_BASED_UNIT"].into_iter().flat_map(move |name| {
-        text.match_indices(name).filter_map(move |(at, _)| {
-            // A record of a complex instance follows its opening bracket or another record.
-            let before = text.get(..at)?.trim_end();
-            (!before.ends_with(['(', ')'])).then(|| (name == "SI_UNIT", text[at + name.len()..].split(')').next().unwrap_or_default()))
-        })
+    let bytes = text.as_bytes();
+    let in_name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < bytes.len() {
+            if !in_name(&bytes[at]) {
+                at += 1;
+                continue;
+            }
+            let end = bytes[at..].iter().position(|b| !in_name(b)).map_or(bytes.len(), |n| at + n);
+            let name = &bytes[at..end];
+            at = end;
+            let is = |names: [&str; 2]| names.iter().any(|n| name.eq_ignore_ascii_case(n.as_bytes()));
+            let si = is(["SI_UNIT", "SUNT"]);
+            if !si && !is(["CONVERSION_BASED_UNIT", "CNBSUN"]) {
+                continue;
+            }
+            let open = skip_ws_comments(bytes, end);
+            if bytes.get(open) != Some(&b'(') {
+                continue;
+            }
+            let attributes = text[open + 1..].split(')').next().unwrap_or_default();
+            let long = if si { attributes.split(',').count() == 2 } else { attributes.trim_start().starts_with('\'') };
+            if !long || attributes.contains("/*") {
+                return Some((si, attributes));
+            }
+        }
+        None
     })
 }
 
@@ -225,10 +250,13 @@ pub fn short_form_sizes(text: &str) -> bool {
     short_units(text).any(|(si, attributes)| {
         let mut last = attributes.rsplit(',').map(str::trim);
         let (base, prefix) = (last.next().unwrap_or_default(), last.next().unwrap_or_default());
-        let as_one = match base {
-            ".METRE." => prefix == ".MILLI.",
-            ".RADIAN." => prefix == "$",
-            _ => base.len() > 2 && base.starts_with('.') && base.ends_with('.'),
+        let is = |value: &str, name: &str| value.eq_ignore_ascii_case(name);
+        let as_one = if is(base, ".METRE.") {
+            is(prefix, ".MILLI.")
+        } else if is(base, ".RADIAN.") {
+            prefix == "$"
+        } else {
+            base.len() > 2 && base.starts_with('.') && base.ends_with('.')
         };
         !(si && as_one)
     })
@@ -659,6 +687,16 @@ mod endsec_comment_tests {
             ("#5=SI_UNIT(*,$,.METRE.);", true, true),
             ("#5=SI_UNIT(*,.MILLI.,.RADIAN.);", true, true),
             ("#5=CONVERSION_BASED_UNIT(#7,'INCH',#6);", true, true),
+            ("#5=si_unit(*,.centi.,.metre.);", true, true),
+            ("#5=si_unit(*,.milli.,.metre.);", true, false),
+            ("#5=SUNT(*,.CENTI.,.METRE.);", true, true),
+            ("#5=CNBSUN(#7,'INCH',#6);", true, true),
+            ("#5=(SI_UNIT(*,.CENTI.,.METRE.));", true, true),
+            ("#5=SI_UNIT/* ( */(*,.CENTI.,.METRE.);", true, true),
+            ("#5=SI_UNIT(*,/* ) */.CENTI.,.METRE.);", true, true),
+            ("#5=(LNGUNT()NMDUNT(*)SUNT(.CENTI.,.METRE.));", false, false),
+            ("#5=(CNBSUN( 'INCH, (US)',#6)LNGUNT()NMDUNT(*));", false, false),
+            ("#5=MY_SI_UNIT(*,.CENTI.,.METRE.);", false, false),
         ] {
             assert_eq!((short_form_units(text), short_form_sizes(text)), (held, sized), "{text}");
         }

@@ -4244,6 +4244,13 @@ fn a_file_unit_written_as_a_simple_instance_reads_at_its_size() {
         (mm.to_owned(), 1.0, 1.0),
         (cm.to_owned(), 10.0, 1.0),
         (m.to_owned(), 1000.0, 1.0),
+        // The other ways the parser takes a name: lower case, the ISO short names, a record in
+        // brackets, a comment before the attributes.
+        (inch("si_unit(*,.centi.,.metre.)", "2.54"), 25.4, 2.54),
+        (inch("SUNT(*,.CENTI.,.METRE.)", "2.54"), 25.4, 2.54),
+        (inch("(SI_UNIT(*,.CENTI.,.METRE.))", "2.54"), 25.4, 2.54),
+        (inch("SI_UNIT /* cm */ (*,.CENTI.,.METRE.)", "2.54"), 25.4, 2.54),
+        ("CNBSUN(#32,'INCH',#30);\n#30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#31);\n#31=SUNT(*,.CENTI.,.METRE.);\n#32=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".to_owned(), 25.4, 1.0),
     ] {
         let mut t = String::from(HEAD);
         t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";

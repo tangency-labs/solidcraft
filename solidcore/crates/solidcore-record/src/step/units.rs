@@ -125,7 +125,7 @@ fn is_short(ex: &Exchange, e: &Entity) -> bool {
 /// first.
 fn unit_params<'a>(ex: &Exchange, e: &'a Entity, name: &str) -> Option<&'a [Param]> {
     e.record(name)
-        .map(|p| if is_short(ex, e) { &p[1..] } else { p })
+        .map(|p| p.get(1..).filter(|_| is_short(ex, e)).unwrap_or(p))
 }
 
 fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {

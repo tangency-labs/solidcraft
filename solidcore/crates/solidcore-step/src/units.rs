@@ -111,7 +111,7 @@ fn is_short(ex: &Exchange, e: &Entity) -> bool {
 /// The own attributes of the unit record `name` of `e` (an `SI_UNIT`'s prefix and base, a
 /// `CONVERSION_BASED_UNIT`'s name and factor), without the dimensions a simple instance lists first.
 fn unit_params<'a>(ex: &Exchange, e: &'a Entity, name: &str) -> Option<&'a [Param]> {
-    e.record(name).map(|p| if is_short(ex, e) { &p[1..] } else { p })
+    e.record(name).map(|p| p.get(1..).filter(|_| is_short(ex, e)).unwrap_or(p))
 }
 
 /// Whether unit `#id` measures `kind`: by the record that says so, or by its base.
@@ -177,11 +177,12 @@ pub fn grams(ex: &Exchange, id: u64) -> Option<f64> {
 }
 
 fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
-    let e = ex.get(id).filter(|e| e.has("MASS_UNIT") && depth <= 4)?;
-    if let Some(si) = e.record("SI_UNIT") {
+    // A unit written as a simple instance is a mass by its base alone.
+    let e = ex.get(id).filter(|e| (e.has("MASS_UNIT") || is_short(ex, e)) && depth <= 4)?;
+    if let Some(si) = unit_params(ex, e, "SI_UNIT") {
         return (si.get(1).and_then(Param::as_enum) == Some("GRAM")).then(|| si_prefix(si.first()));
     }
-    let cb = e.record("CONVERSION_BASED_UNIT")?;
+    let cb = unit_params(ex, e, "CONVERSION_BASED_UNIT")?;
     let factor = ex.get(cb.get(1)?.as_ref_id()?)?;
     let mp = &factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
     let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
@@ -606,6 +607,13 @@ mod tests {
         near(context(&ex, 9).units.ang, 0.0174532925, "a degree");
         assert_eq!(angle_unit_note(&ex, 9), None);
         assert_eq!(context(&read(degree, true), 9).units.ang, 1.0);
+        // A kilogram and a pound over it, for a density.
+        let masses = "#1=SI_UNIT(*,.KILO.,.GRAM.);#2=CONVERSION_BASED_UNIT(#3,'POUND',#6);#6=MASS_MEASURE_WITH_UNIT(MASS_MEASURE(0.45359237),#1);#7=SI_UNIT(*,$,.METRE.);";
+        let ex = read(masses, false);
+        near(grams(&ex, 1).unwrap(), 1000.0, "a kilogram");
+        near(grams(&ex, 2).unwrap(), 453.59237, "a pound");
+        assert_eq!(grams(&ex, 7), None);
+        assert_eq!(grams(&read(masses, true), 1), None);
         // One that names no length is none, and one with a prefix STEP lacks is still said.
         assert_eq!(length_mm(&read("#1=SI_UNIT(*,.CENTI.,.GRAM.);", false), 1), None);
         let odd = length_unit_note(&read(&format!("#1=SI_UNIT(*,.ZENTI.,.METRE.);{RADIAN}"), false), 9).unwrap();
