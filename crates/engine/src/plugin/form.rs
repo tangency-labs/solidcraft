@@ -95,13 +95,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         }
         // Schema validation resolved the applicable alternatives above. Array values contain
         // picks even when the array type is declared inside oneOf/anyOf.
-        if !value.is_array() {
-            continue;
-        }
-        let Some(items) = value.as_array().filter(|items| items.len() <= 4096) else {
-            errors.insert(key.clone(), invalid("at most 4096 picks".into()));
-            continue;
-        };
+        let Some(items) = value.as_array() else { continue };
         for item in items {
             if solidcraft_doc::progress::cancelled() {
                 errors.insert("params".into(), invalid("validation cancelled".into()));

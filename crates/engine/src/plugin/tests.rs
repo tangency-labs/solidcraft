@@ -50,6 +50,21 @@ fn a_form_takes_300_fields_and_the_last_of_300_choices() {
 }
 
 #[test]
+fn a_form_takes_4097_picks_and_still_finds_the_missing_one_at_the_end() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    let schema = json!({"type":"object","properties":{
+        "picks":{"type":"array","x-solidcraft-selection":{"version":1,"accept":["body"]}}
+    }});
+    let mut picks = vec![json!({"type":"body","name":"Block"}); 4097];
+    let errors = form_errors(&s, &schema, &json!({"picks":picks}));
+    assert!(errors.is_empty(), "{errors:?}");
+    picks[4096] = json!({"type":"body","name":"gone"});
+    let errors = form_errors(&s, &schema, &json!({"picks":picks}));
+    assert!(matches!(errors.get("picks"), Some(crate::schema::plugin::FormFieldError::MissingPick)), "{errors:?}");
+}
+
+#[test]
 fn edit_form_prefill_uses_visible_controllers_and_reports_condition_errors() {
     let s = Session::default();
     let mut schema = json!({"type":"object","required":["secret"],"properties":{
