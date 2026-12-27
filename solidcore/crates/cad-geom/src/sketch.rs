@@ -849,21 +849,38 @@ pub fn loop_corners_onto_lines(
     with_junctions_at(segs, moves, on_line, Vec2Geom::dist)
 }
 
+/// Whether all of `s` lies within `reach` of its start: a curve by its controls, which it stays
+/// between, an arc by its far end or, past half a turn, its diameter.
+fn stays_within(s: &Seg2, reach: f64) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    let from = seg_start(s);
+    let near = |p: Vec2| p.dist(from) <= reach;
+    match *s {
+        Seg2::Line { b, .. } => near(b),
+        Seg2::Arc { radius, sweep, .. } => {
+            if sweep.abs() <= std::f64::consts::PI {
+                near(seg_end(s))
+            } else {
+                2.0 * radius <= reach
+            }
+        }
+        Seg2::Cubic { p1, p2, p3, .. } => near(p1) && near(p2) && near(p3),
+        // With a weight below zero it runs outside its controls.
+        Seg2::Conic { apex, b, w, .. } => w >= 0.0 && near(apex) && near(b),
+        Seg2::Bezier { n, p } => p.iter().take(n as usize + 1).all(|c| near(*c)),
+    }
+}
+
 /// `segs`, a closed loop, without the segments no longer than `reach` (their ends, and a curve's
 /// controls, within it of where they start): the one before or after such a segment runs on to its
 /// other end instead. Two walls of a cut that all but meet leave such an edge in its outline, and
 /// planar booleans that take points `reach` apart for one lost a piece of the sheet beside it
 /// (#41748). A segment stays between two arcs, which can't run on and keep their circles, and where
-/// the one before would run on more than `reach` in all. A loop with fewer than two longer ones
-/// stays as it is.
+/// the one before would run on more than `reach` in all or be left as short itself. A loop with fewer
+/// than two longer ones stays as it is.
 pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
     use crate::vec_geom::Vec2Geom;
-    let short = |s: &Seg2| {
-        let from = seg_start(s);
-        [0.25, 0.5, 0.75, 1.0]
-            .iter()
-            .all(|t| seg_point_at(s, *t).dist(from) <= reach)
-    };
+    let short = |s: &Seg2| stays_within(s, reach);
     if !segs.iter().any(short) || segs.iter().filter(|s| !short(s)).nth(1).is_none() {
         return segs.to_vec();
     }
@@ -882,12 +899,22 @@ pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
         if short(s) {
             let near = drawn_to.dist(seg_end(s)) <= reach;
             if let Some(before) = out.last_mut().filter(|b| near && !arc(b)) {
-                *before = seg_with_end_at(before, seg_end(s), false);
-                continue;
+                let on = seg_with_end_at(before, seg_end(s), false);
+                if !short(&on) {
+                    *before = on;
+                    continue;
+                }
             }
-            // The next runs on back from its start, unless it is the loop's first, already laid.
-            if k + 1 < n && next.is_some_and(|t| !arc(t) && !short(t)) {
-                on_from = Some(from);
+            // The next runs on back from its start: the loop's first is laid already.
+            let runs_back =
+                |t: &Seg2| !arc(t) && !short(t) && !short(&seg_with_end_at(t, from, true));
+            if k + 1 < n {
+                if next.is_some_and(runs_back) {
+                    on_from = Some(from);
+                    continue;
+                }
+            } else if let Some(first) = out.first_mut().filter(|t| runs_back(t)) {
+                *first = seg_with_end_at(first, from, true);
                 continue;
             }
         }
@@ -903,9 +930,10 @@ pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
 
 /// `segs`, a closed loop, each starting where the one before ends: where two stand more than `met`
 /// apart and no more than `reach`, the next one's start moves to the end before it, or, where that
-/// one is an arc, which would leave its circle, the one before runs to its start. Two arcs stay.
-/// Planar booleans that take points `reach` apart for one join two outlines there and leave their
-/// curves as they are (#41748).
+/// one is an arc, which would leave its circle, or would be left no longer than `met`, the one
+/// before runs to its start. Two arcs stay, and so does a gap neither can close. Planar booleans
+/// that take points `reach` apart for one join two outlines there and leave their curves as they
+/// are (#41748).
 pub fn loop_with_ends_met(segs: &[Seg2], met: f64, reach: f64) -> Vec<Seg2> {
     use crate::vec_geom::Vec2Geom;
     let mut out = segs.to_vec();
@@ -924,15 +952,16 @@ pub fn loop_with_ends_met(segs: &[Seg2], met: f64, reach: f64) -> Vec<Seg2> {
         if !(gap > met && gap <= reach) {
             continue;
         }
-        let (at, joined) = if !arc(&after) {
-            (next, seg_with_end_at(&after, end, true))
-        } else if !arc(&before) {
-            (k, seg_with_end_at(&before, start, false))
-        } else {
-            continue;
+        let on = |s: &Seg2, to: Vec2, back: bool| {
+            Some(seg_with_end_at(s, to, back)).filter(|on| !arc(s) && !stays_within(on, met))
         };
-        if let Some(slot) = out.get_mut(at) {
-            *slot = joined;
+        let joined = on(&after, end, true)
+            .map(|s| (next, s))
+            .or_else(|| on(&before, start, false).map(|s| (k, s)));
+        if let Some((at, s)) = joined
+            && let Some(slot) = out.get_mut(at)
+        {
+            *slot = s;
         }
     }
     out
@@ -1729,6 +1758,13 @@ mod tests {
         assert_eq!(seg_end(&got[0]), seg_start(&disc[1]));
         let arcs = [half(0.0, 0.0), half(std::f64::consts::PI, 5e-6)];
         assert_eq!(met(&arcs), arcs);
+        // A side as long as the gap before it would be left with no length: the side before runs on.
+        let mut short = square(5e-6);
+        short.insert(2, line(v(4.0 - 5e-6, 4.0), v(4.0, 4.0)));
+        short[3] = line(v(4.0, 4.0), v(0.0, 4.0));
+        let got = met(&short);
+        assert_eq!(got[1], line(v(4.0, 0.0), v(4.0 - 5e-6, 4.0)));
+        assert_eq!(got[2..], short[2..]);
     }
 
     /// A square with an edge 6e-7 long in a side loses it, the side before running on, wherever the
@@ -1777,6 +1813,40 @@ mod tests {
             bare(&[half, line(to, on), line(on, from)]),
             [half, line(to, from)]
         );
+        // The same from the chord on, where the piece comes last and the chord is laid already.
+        assert_eq!(
+            bare(&[line(on, from), half, line(to, on)]),
+            [line(to, from), half]
+        );
+        // A piece beside an arc and a line that would be left as short itself stays.
+        let stub = [
+            half,
+            line(to, to + v(1.5e-5, 0.0)),
+            line(to + v(1.5e-5, 0.0), to - v(1e-5, 0.0)),
+            line(to - v(1e-5, 0.0), from),
+        ];
+        assert_eq!(bare(&stub), stub);
+        // A loop of a curve whose middle lies far off is no short piece, however near its ends.
+        let bow = Seg2::Cubic {
+            p0: to,
+            p1: to + v(-1e-3, 1e-3),
+            p2: to + v(-1e-3, -1e-3),
+            p3: on,
+        };
+        assert_eq!(bare(&[half, bow, line(on, from)]).len(), 3);
+        // Four points on this one, a quarter apart, all lie on its start.
+        let mut p = [to; MAX_BEZIER_CTRL];
+        for (i, c) in [0.0, 1.0, -13.0 / 6.0, 13.0 / 6.0, -1.0, 0.0]
+            .iter()
+            .enumerate()
+        {
+            p[i] = to + v(1e-2 * c, 0.0);
+        }
+        let wave = Seg2::Bezier { n: 5, p };
+        for t in [0.25, 0.5, 0.75, 1.0] {
+            assert!((seg_point_at(&wave, t).x - to.x).abs() < 1e-9, "{t}");
+        }
+        assert_eq!(bare(&[half, wave, line(to, from)]).len(), 3);
         // Two arcs of one circle with a piece between them.
         let (a, b) = (arc(0.0, 3.0), arc(3.0 + 5e-7, 3.0));
         let ends = [seg_end(&a), seg_start(&b), seg_end(&b), seg_start(&a)];

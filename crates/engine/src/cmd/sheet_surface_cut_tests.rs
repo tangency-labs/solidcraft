@@ -4188,3 +4188,42 @@ fn two_holes_that_overlap_through_a_bend_are_both_cut() {
         near(&s, "refolded");
     }
 }
+
+/// #41748, another way to the same message: one cut whose outline has an arc of radius 30 tangent to
+/// the wall's top end and to a line leaning 15 degrees. The arc's end just past the wall's left a
+/// piece in the cut's outline too short to be an edge. The part is an L, 200 by 100 outside and 120
+/// long, 1 thick, its bend of radius 1 to 2; the cut takes a strip from the end z = 0, whose width
+/// grows with the height. In the plate and round the bend it is as wide as at the highest point
+/// within the thickness.
+#[test]
+fn a_cut_whose_arc_is_tangent_to_a_walls_end_is_cut() {
+    let mut s = session();
+    let set = json!({"name": "R", "thickness": 1, "bend_radius": 1, "k_factor": 0.4, "active": true});
+    run(&mut s, "sheet.manage_rules", set);
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let contour = json!({"type": "contour", "sketch": "S", "curves": ["l1", "l2"], "distance": 120, "orientation": "side2", "body_name": "Plate"});
+    run(&mut s, "sheet.flange", contour);
+    run(&mut s, "sketch.create", json!({"name": "T", "plane": {"origin": [200, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}}));
+    let (touch, foot) = ([-51.022225211, 77.764571353], [0.0, -112.652965451]);
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-80, 70], "start": touch, "end": [-80, 100], "clockwise": false}));
+    for points in [[foot, touch], [[-80.0, 100.0], [0.0, 100.0]], [[0.0, 100.0], foot]] {
+        run(&mut s, "sketch.line", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "operation": "cut", "through_all": true, "direction": "negative"}));
+
+    let lean = (PI / 12.0).det_tan();
+    let wide = |y: f64| lean * (y - foot[1]);
+    let bend = PI / 4.0 * 3.0;
+    let whole = (198.0 + 98.0 + bend) * 120.0;
+    // Round the bend the highest point is on its inside, 2 - cos(angle) up.
+    let below = 198.0 * wide(1.0) + bend * wide(2.0 - 2.0 / PI);
+    let line = (wide(2.0) + wide(touch[1])) / 2.0 * (touch[1] - 2.0);
+    // From 15 degrees round the arc to its top, 80 - 30 cos(angle) wide.
+    let arc = 80.0 * (100.0 - touch[1]) - 900.0 * (PI * 5.0 / 24.0 - 0.125);
+    let want = whole - below - line - arc;
+    assert!((want - 25302.110).abs() < 1e-3, "{want}");
+    assert!((exact_volume(&s) - want).abs() < 0.001, "{} vs {want}", exact_volume(&s));
+}
