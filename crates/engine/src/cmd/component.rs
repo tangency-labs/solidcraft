@@ -197,7 +197,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .contract(&properties::BODY_MASS_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
-        .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; saved in the design"),
+        .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; mass?: kg (one body; null takes it off): the body weighs that instead of its volume times its material's density, in all of those and the joint tools, its centre of mass its shape's and its inertia scaled with it; include or mass or both; saved in the design"),
     CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
         .icon("eye")
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
@@ -1231,13 +1231,21 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut groups: std::collections::BTreeMap<(u64, Option<Vec<u64>>), Vec<String>> = std::collections::BTreeMap::new();
     let mut placed_bodies = None;
     for name in &names {
-        if let Some(body) = state.body(name) {
-            groups.entry((s.doc.model_body_component(body), None)).or_default().push(name.clone());
-            continue;
+        let (group, source) = if let Some(body) = state.body(name) {
+            ((s.doc.model_body_component(body), None), name)
+        } else {
+            let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
+            let (_, source, component, path, _) =
+                placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+            ((*component, Some(path.clone())), source)
+        };
+        let copied = groups.entry(group).or_default();
+        // Given twice it would be copied twice in the same place (#41338). The same body in another
+        // placement is another pick.
+        if copied.contains(source) {
+            return Err(bad(cmd, format!("body `{name}` was listed more than once")));
         }
-        let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
-        let (_, source, component, path, _) = placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
+        copied.push(source.clone());
     }
     drop(state);
     // A body copied with the history rolled back skips the names bodies get after the marker.

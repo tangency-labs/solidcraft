@@ -97,6 +97,7 @@ use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
@@ -709,21 +710,27 @@ pub struct LineHit {
 /// can't be drawn, or isn't in the scene, has no lines. A view of another configuration evaluates a
 /// copy of the design; the design is unchanged.
 pub fn line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
-    line_in(s, sheet, point_mm, band_mm, true, false)
+    line_in(s, sheet, point_mm, band_mm, true, LineFor::Any)
 }
 
 /// [`line_at`] as the sheet shows it now, drawing nothing: a view out of date has no lines until
 /// the provider has drawn it beside the window. For a pick that follows the pointer, which must
 /// not draw a view on the window's thread each time the pointer moves.
 pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
-    line_in(s, sheet, point_mm, band_mm, false, false)
+    line_in(s, sheet, point_mm, band_mm, false, LineFor::Any)
+}
+
+/// [`line_shown_at`] for a cutting line: never in a view that shows its cut faces alone, which isn't cut
+/// again. A revolved one lies over the view it cuts, whose lines are then the ones under the pointer.
+pub fn line_shown_to_cut_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<LineHit>> {
+    line_in(s, sheet, point_mm, band_mm, false, LineFor::Cut)
 }
 
 /// A dimension pick on a non-section view. Prefer the nearest hidden stroke in the band,
 /// then a hidden edge covered by a different body. Otherwise use the normal pick.
 /// A hover (draw = false) reads only the sheet as it currently shows.
 pub fn line_preferring_hidden(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
-    line_in(s, sheet, point_mm, band_mm, draw, true)
+    line_in(s, sheet, point_mm, band_mm, draw, LineFor::Dimension)
 }
 
 /// Whether view `view`, as last drawn, has a line a click can pick ([`line_at`]): a stroke a body
@@ -737,21 +744,42 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
     })
 }
 
+/// What a line is picked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFor {
+    Any,
+    /// [`line_preferring_hidden`].
+    Dimension,
+    /// [`line_shown_to_cut_at`].
+    Cut,
+}
+
+/// Where and how [`lines_in`] picks.
+#[derive(Clone, Copy)]
+struct LinePick {
+    point_mm: Vec2,
+    band_mm: f64,
+    draw: bool,
+    pick: LineFor,
+    only_first: bool,
+}
+
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
-fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool) -> Result<Option<LineHit>> {
-    Ok(lines_in(s, sheet, point_mm, band_mm, draw, prefer_hidden, true)?.into_iter().next())
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, pick: LineFor) -> Result<Option<LineHit>> {
+    Ok(lines_in(s, sheet, point_mm, band_mm, draw, pick, true)?.into_iter().next())
 }
 
 /// Every line of the view under `point_mm` within `band_mm`, nearest first (the first is [`line_at`]'s),
 /// drawing the sheet's views out of date first when `draw`. A filleted edge draws strokes almost on top
 /// of each other, so a tool that can use only some of them (Center Mark) takes the nearest it can.
 pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Vec<LineHit>> {
-    lines_in(s, sheet, point_mm, band_mm, draw, false, false)
+    lines_in(s, sheet, point_mm, band_mm, draw, LineFor::Any, false)
 }
 
-/// With `prefer_hidden`, the first is the hidden line there, when there is one. `only_first` leaves out
-/// the others.
-fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, prefer_hidden: bool, only_first: bool) -> Result<Vec<LineHit>> {
+/// Picked for a [`LineFor::Dimension`], the first is the hidden line there, when there is one.
+/// `only_first` leaves out the others. A revolved section lies over its parent on purpose, so where the
+/// view [`hit`] there has no line in reach, the other of the two is picked through it.
+fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, pick: LineFor, only_first: bool) -> Result<Vec<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -760,16 +788,32 @@ fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: boo
     } else {
         extract(s, sheet)?
     };
-    let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
+    let read = |o: &SheetObject| pick != LineFor::Cut || d.cut_only(o.object).is_none();
+    let mut views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View && read(o)).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
+    let how = LinePick { point_mm, band_mm, draw, pick, only_first };
+    let lines = lines_on(s, &d, &answer, sheet, view, how)?;
+    if !lines.is_empty() {
+        return Ok(lines);
+    }
+    views.retain(|o| crate::drawing_view::turned_into(&d, view, o.object));
+    match hit(&views, point_mm, band_mm) {
+        Some(through) => lines_on(s, &d, &answer, sheet, through.object, how),
+        None => Ok(lines),
+    }
+}
+
+/// [`lines_in`] on view `view` of sheet `sheet`, as `answer` holds it.
+fn lines_on(s: &Session, d: &Drawing, answer: &SheetView, sheet: u64, view: u64, how: LinePick) -> Result<Vec<LineHit>> {
+    let LinePick { point_mm, band_mm, draw, pick, only_first } = how;
     // Following the pointer, a view out of date has no lines until it is drawn beside the window.
     // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
     // picked are those the view shows, of the model as it was.
-    let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
+    let drawing_soon = !draw && !held(s, d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(Vec::new());
     }
-    let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
+    let centre = views_on(s, d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
     let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(Vec::new()) };
     let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(Vec::new()) };
     // The group is centred on the view, as it was drawn.
@@ -777,7 +821,7 @@ fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: boo
     // model source compete for a model pick, even when a decoration is painted over that edge.
     let point = point_mm - centre;
     // Section edges belong to the cut solid, not necessarily the original model.
-    let prefer_hidden = prefer_hidden && entry.view.cut.is_none();
+    let prefer_hidden = pick == LineFor::Dimension && entry.view.cut.is_none();
     let hidden = if prefer_hidden {
         // A dashed model stroke has one continuous path, including its gaps.
         let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
@@ -1474,7 +1518,7 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
+    let (text, _) = block_text(record, &lettering, (drawing.dates, drawing.prints_as_saved), &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
@@ -2043,11 +2087,7 @@ struct DrawnDimension {
 /// The dimension lines of each of `drawn` that is a dimension, by its id, as laid out in its view's
 /// paper millimetres: a datum feature on one puts its triangle on them ([`gdt::DimensionLines`]).
 fn dimension_lines<'a>(drawn: impl Iterator<Item = &'a DrawnDimension>) -> gdt::DimensionLines {
-    use crate::drawing_dimension_paper::LineRole;
-    drawn
-        .filter(|one| one.kind == ObjectKind::Dimension)
-        .map(|one| (one.dimension, one.layout.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()))
-        .collect()
+    drawn.filter(|one| one.kind == ObjectKind::Dimension).map(|one| (one.dimension, one.layout.dimension_lines())).collect()
 }
 
 /// What a view's dimensions path reads: a dimension, a note that moves with the view (and the view),
@@ -2114,6 +2154,8 @@ impl Annotation {
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    /// The second unit its dimensions' lengths show (#22084).
+    alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
     language: String,
     font: String,
@@ -2129,6 +2171,7 @@ impl Lettering {
         Lettering {
             units: units.to_string(),
             length_format: d.length_format,
+            alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
             language: d.language.clone(),
             font: d.font.clone(),
@@ -2172,7 +2215,8 @@ fn with_sessions<'a>(sessions: &'a ViewSessions, overlays: Vec<(Choice, std::res
 /// row fails to build `failing` features the design builds: its lines, the hidden ones too
 /// when its style draws them, sampled at
 /// [`CHORD_MM`] on paper, or coarser past 100:1, where that would ask the mesh for chords finer than
-/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). Then each of
+/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). A section of its
+/// cut faces alone draws their outlines instead ([`crate::drawing_view::cut_face_lines`]). Then each of
 /// its `overlays`' visible lines through the same frame, as phantom lines over its own
 /// ([`crate::drawing_view::phantom_items`]); its boundary holds them. Lines past
 /// the paper scene's [`MAX_RECORDS`] are refused here, so no view holds more than a scene takes.
@@ -2273,26 +2317,48 @@ fn draw(
     // A detail view shows only its region: its boundary is the region's.
     let around = view.detail.map_or(around, |region| region.shape().bounds());
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
-        let mut lines = crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?;
+        // A section of its cut faces alone draws their outlines and nothing behind them.
+        let alone = view.cut.as_ref().filter(|cut| cut.faces_only.is_some());
+        let (mut lines, merged, left_out) = match alone {
+            Some(cut) => {
+                let faces = crate::drawing_view::cut_face_lines(&set, cut, &frame, chord_mm);
+                (faces.lines, faces.merged, faces.refused)
+            }
+            None => (crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?, Vec::new(), Vec::new()),
+        };
         styles.leave_shaded_to_pictures(&mut lines);
         let phantom = drawn_overlays().filter(|(_, set)| !set.bodies.is_empty()).map(overlaid).collect::<Result<Vec<_>>>()?;
-        let hatched = match &view.cut {
+        let mut hatched = match &view.cut {
             Some(cut) => crate::drawing_view::hatches(&set, cut, &frame, view.line_group.value),
             None => crate::drawing_view::Hatching::default(),
         };
+        // A body whose cut faces draw nothing isn't also said to have no hatching.
+        hatched.refused.retain(|(at, _)| !left_out.iter().any(|(out, _)| out == at));
         let outlines = if styles.display == VisualStyle::Shaded {
             Vec::new()
         } else {
-            wall_outlines(s, &set, &frame, &request, &hatched.wall_edges, view.line_group.value)?
+            // The outlines of merged cut faces hold their walls' joins already.
+            let edges = if alone.is_some() { &merged } else { &hatched.wall_edges };
+            wall_outlines(s, &set, &frame, &request, edges, view.line_group.value)?
         };
-        Ok((lines, rect, hatched, phantom, outlines))
+        Ok((lines, rect, hatched, phantom, outlines, left_out))
     });
     match lines {
-        Ok((lines, rect, hatched, phantom, outlines)) => {
+        Ok((lines, rect, hatched, phantom, outlines, left_out)) => {
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);
+            // Turned into its parent view, a section is outlined thin, so the view's own lines still read
+            // as the part's (ISO 128). A detail of one stands on its own.
+            if view.detail.is_none() && view.cut.as_ref().is_some_and(Cut::revolved) {
+                let thin = LineKind::Thin.width_mm(view.line_group.value);
+                for item in &mut group.items {
+                    if let Item::Stroke { width_mm, .. } = item {
+                        *width_mm = thin;
+                    }
+                }
+            }
             // The overlays' strokes go over the view's own, and name no body to pick.
             for item in phantom.into_iter().flatten() {
                 group.items.push(item);
@@ -2357,7 +2423,11 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let left_out = left_out.iter().map(|(at, why)| {
+                let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
+                format!("{name} isn't drawn: {why}")
+            });
+            let says = why.clone().into_iter().chain(left_out).chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -3298,7 +3368,10 @@ fn cutting_line_strokes(points: &[Vec2], group: LineGroup) -> Vec<Item> {
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
 /// search's thread (`wait` false).
 fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering: &Lettering, wait: bool) -> (Vec<SetLabel>, bool) {
-    let read = |view: &View| Some((view.id, d.label_text(view.id)?, view.label.as_ref()?.offset.map(Vec2::from)));
+    let read = |view: &View| {
+        let text = d.label_text(view.id, &|words| crate::paper_words::resolve(&lettering.language, words))?;
+        Some((view.id, text, view.label.as_ref()?.offset.map(Vec2::from)))
+    };
     let texts: Vec<(u64, String, Option<Vec2>)> = views.filter_map(read).collect();
     if texts.is_empty() {
         return (Vec::new(), false);
@@ -3418,7 +3491,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let wanted = if label.offset.is_none() { dimensions_on(d, std::iter::once(id)) } else { Vec::new() };
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
-            let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
+            let frame = crate::drawing_view::view_frame(&view, &placed.extents, Vec2::ZERO, CMD).ok();
             // The view's lines, as on the sheet: read only for a dimension laid out from them.
             let reads = |a: &Annotation| matches!(a, Annotation::Dimension(r) if crate::drawing_dimension_paper::reads_view_lines(&r.kind));
             let lines = if wanted.iter().any(reads) { view_shape_now(s, d, id) } else { None };
@@ -4308,13 +4381,15 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
-/// font and language: nothing without a block. Also whether a text waits for a font to fall back
-/// to, which only the window's sheet leaves to the search's thread (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+/// font and language, a date's hint in the drawing's `dates` format (kept out of the lettering, as no dimension or note shows
+/// a date and a change of it draws none of them again): nothing without a block. Also whether a text
+/// waits for a font to fall back to, which only the window's sheet leaves to the search's thread
+/// (`wait` false).
+fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFormat, bool), cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells);
+            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, dates, as_saved);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),
@@ -4447,6 +4522,8 @@ pub struct Cache {
     /// Held only between building a new section and accepting or rolling back its command.
     pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
+    /// The name of the drawing's file its notes were last read under ([`title_block_text::file_name`]).
+    file: Option<String>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
     /// Numbers each view drawn and each read of dimensions, so a scene is assembled again only when
@@ -4957,6 +5034,8 @@ struct Assembled {
     doc: Arc<Document>,
     state: Arc<ModelState>,
     lettering: Lettering,
+    /// The drawing's file, which its fields can name: saving under another name changes nothing else here.
+    file: Option<String>,
     cells: Vec<CellText>,
     text: Arc<Set>,
     /// The sheet's own notes and revision tags, set with its block.
@@ -4978,9 +5057,11 @@ struct Assembled {
 }
 
 impl Assembled {
-    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, all as they are.
-    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering) -> bool {
+    /// Whether it was read from sheet `sheet` of `d`, `doc`, `state` and `lettering`, in the file `file`,
+    /// all as they are.
+    fn reads(&self, sheet: u64, d: &Arc<Drawing>, doc: &Arc<Document>, state: &Arc<ModelState>, lettering: &Lettering, file: Option<&str>) -> bool {
         self.sheet == sheet
+            && self.file.as_deref() == file
             && self.lettering == *lettering
             && Arc::ptr_eq(&self.drawing, d)
             && Arc::ptr_eq(&self.doc, doc)
@@ -5420,7 +5501,8 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
     let reference_statuses: Vec<_> =
         if has_marks { s.model.results.iter().map(|r| (r.id, r.skipped, r.error.clone())).collect() } else { Vec::new() };
     let designs: Vec<Option<Arc<DesignHidden>>> = on.iter().map(|(_, view, _)| view.design.clone()).collect();
-    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering));
+    let file = title_block_text::file_name(s, &d);
+    let last = s.drawing_scenes.last.as_ref().filter(|last| !last.pending && last.reads(sheet, &d, &s.doc, &state, &lettering, file.as_deref()));
     if let Some(last) = last
         && last.serial == s.drawing_scenes.serial
         && last.reference_statuses == reference_statuses
@@ -5431,12 +5513,12 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
     let resolved = resolve_paper(&d, sheet)?;
     let record = resolved.as_ref();
     // The title block's cells, the sheet's notes, its views' labels and its tables are read and set again only for another
-    // sheet, drawing, design, model or lettering (a name or a mass can change them), not for each view drawn.
+    // sheet, drawing, design, file name, model or lettering (a name or a mass can change them), not for each view drawn.
     let (cells, text, notes, labels, tables, pending) = match last {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &cells, wait)?;
+            let (text, block_pending) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &cells, wait)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, wait);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, wait);
             let tables = sheet_tables(s, &d, record, &lettering, wait);
@@ -5489,7 +5571,8 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
                 && (inputs.welds.is_empty() || last.lettering == lettering)
                 && last.inputs == inputs
                 && last.cells == cells
-                && last.text.faces() == text.faces()
+                // The block's text whole: a label's words or a date's hint can change with no cell's value.
+                && (Arc::ptr_eq(&last.text, &text) || last.text.same(&text))
                 && last.notes == notes
                 && last.labels == labels
                 && last.tables == tables
@@ -5615,6 +5698,7 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
         doc,
         state,
         lettering,
+        file,
         cells,
         text,
         notes,
@@ -6781,6 +6865,17 @@ pub(crate) fn forget_closed(s: &mut Session) {
     kept.retain(|drawing| s.doc.drawings.iter().any(|record| record.id == drawing));
     current.parked = parked;
     current.kept = kept;
+    // A note in a view may show the file's name, which a save under another one changes without a change
+    // to the document: what reads the document is read again.
+    if let Some(d) = s.open_drawing.and_then(|drawing| s.doc.drawing(drawing)) {
+        let file = title_block_text::file_name(s, d);
+        if current.file != file {
+            current.file = file;
+            for entry in current.dimensions.values_mut().filter(|entry| entry.record.reads_document()) {
+                entry.revision = u64::MAX;
+            }
+        }
+    }
     s.drawing_scenes = current;
 }
 
