@@ -34,7 +34,7 @@
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, faces_oppose};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -94,7 +94,9 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// body's face, modified, the others kept; a one-face sheet's edges are new. With it comes a
 /// warning where a trim at the kept side could not be kept and the face was rebuilt without it
 /// ([`lost`]), naming it and why, where a face next to the rebuilt one is no longer joined to it
-/// all along their edge, and where the rebuilt face crosses another.
+/// all along their edge, where the rebuilt face crosses another, and where it or the faces joined to
+/// it face another way than one would expect ([`crate::match_sheet::AGAINST`],
+/// [`crate::match_sheet::TURNED`]).
 ///
 /// Without `keep_others` the result is the one 0.74.0 gave, for the matches saved by it and before:
 /// the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
@@ -158,8 +160,7 @@ pub fn match_surface_with_warning(
     // same way round, which is what a stitch, a thicken or a display of the result reads. It is
     // turned where its normal at the seam's middle opposes the target's there.
     let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t);
-    let against = |m: Vec3, n: Option<Vec3>| n.is_some_and(|n| m.dot(n) < 0.0);
-    let opposes = |m: Vec3| against(m, target_normal);
+    let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The stations of the seam: what the target does there along the direction the match leaves
     // in.
     let seam = Seam {
@@ -191,25 +192,33 @@ pub fn match_surface_with_warning(
         // Whether the rebuilt face, which has the target's sense, faces against the one it takes
         // the place of among the sheet's other faces, which are then turned to it: read at the
         // middle of the kept side, where the two share their tangent plane.
-        let sense = |r: &b::Brep, f: usize, at: Vec3| {
-            let (n, _) = Patch::of(r, f).ok()?.normal_near(at)?;
-            Some(if crate::surfaces::face_sides(r).get(f) == Some(&false) { n * -1.0 } else { n })
+        let used = |r: &b::Brep, f: usize| Some((Patch::of(r, f).ok()?.surface, crate::surfaces::face_sides(r).get(f) != Some(&false)));
+        let oppose = |at: Vec3, a: (&b::Brep, usize), b: (&b::Brep, usize)| {
+            let (a, b) = (used(a.0, a.1)?, used(b.0, b.1)?);
+            faces_oppose(at, (&a.0, a.1), (&b.0, b.1))
         };
-        let turn = sense(sheet.record(), 0, mid_far).is_some_and(|m| against(m, sense(record, face, mid_far)));
+        let turn = oppose(mid_far, (sheet.record(), 0), (record, face)) == Some(true);
         let (out, mut notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
         // The faces joined to the rebuilt one turn together, so one of them tells it, read at the
         // middle of an edge it shares with it.
         let o = out.record();
         let origins = crate::match_sheet::origins(&out).unwrap_or_default();
-        let turned = origins.iter().position(|f| *f == face).and_then(|now| {
+        let now = origins.iter().position(|f| *f == face);
+        let turned = now.and_then(|now| {
             crate::surface_extend::neighbours(o, now).into_iter().find_map(|g| {
                 let e = o.edges.get(*crate::surface_extend::shared_edges(o, now, g).first()?)?;
                 let (at, _) = ExactCurve::read(e.parameters()).ok()?.at(e.interval, 0.5)?;
-                Some(against(sense(o, g, at)?, Some(sense(record, *origins.get(g)?, at)?)))
+                oppose(at, (o, g), (record, *origins.get(g)?))
             })
         });
         if turned == Some(true) {
             notes.push(crate::match_sheet::TURNED.into());
+        }
+        // The rebuilt face against the target as the target is used, at the middle of the seam: the
+        // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
+        // used against its surface, whose own normal the rebuilt face takes, as in 0.74.0.
+        if now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
+            notes.push(crate::match_sheet::AGAINST.into());
         }
         let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
         return Ok((out, (!said.is_empty()).then(|| said.join("; "))));

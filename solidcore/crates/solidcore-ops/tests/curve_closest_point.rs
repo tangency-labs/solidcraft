@@ -202,8 +202,8 @@ fn a_point_that_is_not_finite_is_refused() {
 }
 
 /// A polyline through (0, 0), (10, 0), (0, 1) and (9, 0) whose first two legs take a thousandth of
-/// its parameter interval each: the nearest point is found on them as on the third. (5, 3) is 25/√101
-/// from the second leg (on x + 10y = 10, foot (4.752, 0.525)), 2.54 from the third, 3 from the first.
+/// its parameter interval each: the nearest point is found on them as on the third. (5, 3) is
+/// 25/√101 = 2.487592975524973 (√101 = 10.04987562112089) from the second leg (on x + 10y = 10, foot (4.752, 0.525)), 2.54 from the third, 3 from the first.
 #[test]
 fn a_point_on_a_leg_of_little_parameter_is_found_there() {
     let line = Curve::Spline {
@@ -215,7 +215,7 @@ fn a_point_on_a_leg_of_little_parameter_is_found_there() {
         ([3.3, 0.0, 0.0], 0.0),
         ([8.0, 0.2, 0.0], 0.0),
         ([9.0, 0.0, 0.0], 0.0),
-        ([5.0, 3.0, 0.0], 25.0 / 101.0_f64.sqrt()),
+        ([5.0, 3.0, 0.0], 2.487_592_975_524_973),
     ] {
         let r = closest_point(&line, at, TOL).unwrap().unwrap();
         assert!((r.distance - want).abs() < 1e-6, "{at:?}: {r:?}");

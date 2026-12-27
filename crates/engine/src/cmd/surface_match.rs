@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -750,7 +750,7 @@ mod tests {
         };
         let named = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
         let wall = format!("F{}:face:0", named(&s, "Match C"));
-        assert_eq!(names(&mut s), [wall.clone()]);
+        assert_eq!(names(&mut s), std::slice::from_ref(&wall));
         let was = net(&mut s);
         keep_others(&mut s, "Match C");
         assert_eq!(names(&mut s), ["F20:face:0".to_string(), wall], "the floor is patch F20's face");
@@ -905,8 +905,23 @@ mod tests {
     /// of sheets whose lid stops at x = 8: its edge matched onto the plane sheet that starts at the
     /// box's rim x = 10 makes the lid whole, sewn to the rim all round. Six faces of 100 mm², and a
     /// cube's 12 edges, two of them in two pieces where the short lid's corners split the rim.
+    ///
+    /// All faces of the closed sheet face outwards, whichever way the target faces: up, down (its
+    /// sketch plane facing down), or down by Reverse Normal. An Offset of the lid by 2 mm so lies at
+    /// z = 12, and the warning says that the lid faces the other way than the target in the last two.
+    /// The lid alone (`keep_other_faces: false`) follows the target's surface, to z = 8 on the one
+    /// whose plane faces down and not on the reversed one, as in 0.74.0 (its CLI's values).
     #[test]
     fn surface_match_that_closes_the_sheet_leaves_a_surface_body() {
+        for (target, down, alone) in [("up", false, 12.0), ("down", true, 8.0), ("reversed", true, 12.0)] {
+            closes_the_sheet(target, down, alone);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// [`surface_match_that_closes_the_sheet_leaves_a_surface_body`] for one target, facing `down` or
+    /// not; an Offset of the lid alone lies at z = `alone`.
+    fn closes_the_sheet(target: &str, down: bool, alone: f64) {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
@@ -916,12 +931,43 @@ mod tests {
         run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Above"}));
         flat(&mut s, "Above", "Lid", [0.0, 0.0], [8.0, 10.0]);
         run(&mut s, "surface.stitch", json!({"bodies": ["A", "Floor", "Lid"], "allow_open": true}));
-        flat(&mut s, "Above", "Tg", [10.0, 0.0], [20.0, 10.0]);
+        if target == "down" {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 10], "x_dir": [-1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Tg sketch"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Tg sketch", "body_name": "Tg"}));
+        } else {
+            flat(&mut s, "Above", "Tg", [10.0, 0.0], [20.0, 10.0]);
+        }
+        if target == "reversed" {
+            run(&mut s, "surface.reverse_normal", json!({"body": "Tg"}));
+        }
         let (area, edges) = area_and_edges(&mut s);
         assert!((area - 580.0).abs() < 1e-6, "area {area}");
         assert_eq!(edges, 15, "a cube's 12, two split at x = 8, and the lid's free one");
-        let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[4, 5, 10]], "target": "Tg", "edges": [[10, 5, 10]], "order": "g1"}));
-        assert!(r["warning"].is_null(), "{r}");
+        let to_rim = json!({"body": "A", "faces": [[4, 5, 10]], "target": "Tg", "edges": [[10, 5, 10]], "order": "g1"});
+        // Where the Offset of the lid by 2 mm lies.
+        let offset = |s: &mut Session| {
+            run(s, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 2, "body_name": "Off"}));
+            let m = run(s, "inspect.measure", json!({}));
+            let off = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Off")).unwrap_or_else(|| panic!("{m}"));
+            let at = ["min", "max"].map(|end| off["bbox"][end][2].as_f64().expect("a height"));
+            assert!((at[1] - at[0]).abs() < 1e-6, "flat: {at:?}");
+            run(s, "edit.undo", json!({}));
+            at[0]
+        };
+        let mut lone = to_rim.clone();
+        lone["keep_other_faces"] = json!(false);
+        run(&mut s, "surface.match", lone);
+        let z = offset(&mut s);
+        assert!((z - alone).abs() < 1e-6, "target {target}: the lid alone, offset to z = {z}");
+        run(&mut s, "edit.undo", json!({}));
+
+        let r = run(&mut s, "surface.match", to_rim);
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("faces the other way than the target")), down, "target {target}: {r}");
+        assert!(down || r["warning"].is_null(), "{r}");
+        let z = offset(&mut s);
+        assert!((z - 12.0).abs() < 1e-6, "target {target}: the lid of the closed sheet, offset to z = {z}");
         let (area, edges) = area_and_edges(&mut s);
         assert!((area - 600.0).abs() < 1e-6, "area {area}");
         assert_eq!(edges, 14);

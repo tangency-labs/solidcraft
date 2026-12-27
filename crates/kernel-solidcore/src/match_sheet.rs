@@ -26,6 +26,11 @@ type Marked = (Piece, Vec<usize>);
 /// What the user should know where the faces joined to the rebuilt one no longer face as they did.
 pub(crate) const TURNED: &str = "the faces joined to the rebuilt one were turned over with it, so that the sheet faces one way: an Offset or a Thicken made on one of them goes to its other side";
 
+/// What the user should know where the rebuilt face does not face as the target does: the match
+/// closed the sheet, whose faces then all face outwards, or the target was turned over (Reverse
+/// Normal), which a match does not follow.
+pub(crate) const AGAINST: &str = "the rebuilt face faces the other way than the target (as it does where the match closes the sheet, whose faces then all face outwards, or where the target's normal was reversed): an Offset or a Thicken made on it goes to its other side";
+
 /// Whether failure `e` ends the match: the work was stopped (cancelled, or its allowance spent).
 /// Any other, one inside the kernel too, only costs the sheet what it was for, which a note says:
 /// the rebuilt face and the faces beside it are made by then.
