@@ -118,6 +118,32 @@ fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// A cylinder's rim cut open by a slanted wedge, its round growing from 2.112 mm to 3.943 mm along
+/// the two edges left, with "Certify geometry" off and on. The run without proofs refuses the two
+/// edges together. The picked one alone builds there only in a way that is new with #29650, so it
+/// isn't taken (5638.0158 mm3, half the rim, with a warning): the feature runs again certified and
+/// rounds the whole rim, as before #29650.
+#[test]
+fn a_variable_round_of_a_cut_rim_is_whole_without_proofs_too() {
+    let at = [-11.163354548476606, -0.19167739826762134, 15.176];
+    solidcraft_kernel::rigor::following_designs(|| {
+        for certified in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "document.certify_geometry", json!({ "on": certified }));
+            let params = json!({"radius": 11.165, "height": 15.176, "base": [0, 0, 0], "operation": "new", "body_name": "P"});
+            run(&mut s, "solid.cylinder", params);
+            let wedge = json!([[-0.652, 0], [28.954, -15.666], [31.348, -9.894], [-0.652, 0]]);
+            for (name, params) in extruded(wedge, json!({"distance": 16, "operation": "cut", "targets": ["P"]})) {
+                run(&mut s, name, params);
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [at], "type": "variable", "radius": 2.112, "radius2": 3.943, "start": at}));
+            let v = volume(&mut s);
+            assert!((v - 5618.0804).abs() < 1e-3, "certified {certified}: {v}");
+            assert!(s.model.results.iter().all(|r| r.warning.is_none()), "certified {certified}: {:?}", s.model.results);
+        }
+    });
+}
+
 /// `fillet-variable-two-notches-0.69.0.sc`, saved by the 0.69.0 release CLI: a cylinder of radius 22,
 /// 10 tall, with a round notch of radius 2 at each side, and both halves of its rim rounded by a
 /// variable fillet of 0.3 all along (`Fillet1`). 0.69.0 could not run the second half's round along its

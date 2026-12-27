@@ -674,6 +674,8 @@ pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
+/// Variable rounds without the shorter ways past a nearly closed rim's ends, and what it holds.
+pub use solidcore_ops::{NoOtherRunOnsScope, no_other_run_ons};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
