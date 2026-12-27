@@ -54,6 +54,7 @@ use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, Ver
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use crate::blend::band_room::plane_normal;
 use crate::blend::fillet_cliff_overflow::continued_surface;
+use crate::blend::fillet_overflow::cone_at_heights_of;
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
@@ -163,7 +164,7 @@ fn rail_at_end_plane(
 /// Where rail `curve` meets the surface of end face `g` continued exactly as itself (a
 /// cylinder, cone, sphere or torus, [`continued_surface`]), as [`rail_at_end_plane`] does for
 /// a planar end face: the crossing nearest `v_point`. The surface is continued far enough to
-/// hold the feet of the rail's points. `None` where the rail does not reach it, or the end
+/// hold the feet of the rail's points, a cone as deep as the points lie. `None` where the rail does not reach it, or the end
 /// face's surface does not continue exactly (any other kind, which is not judged).
 ///
 /// # Errors
@@ -186,6 +187,7 @@ fn rail_at_end_surface(
         let t = ivl.evaluate(i as f64 / RAIL_SAMPLES as f64);
         points.push(curve.evaluate_point(k, t)?);
     }
+    points.extend(cone_at_heights_of(k, target, g, &points)?);
     let continued = continued_surface(k, target, g, &points, tol)?;
     if !continued.exact {
         return Ok(None);

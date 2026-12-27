@@ -6447,6 +6447,130 @@ fn a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor() {
     }
 }
 
+/// What a blend of size `r` along the edge `y = 0, z = 0` of a bar takes off from `x = 0` to the
+/// conical wall of an upright notch about `(at, centre)`, `top` in radius at the top and narrower by
+/// `taper` for each millimetre down. The blend lies `h(y)` deep, `r - sqrt(r^2 - (r - y)^2)` for a
+/// round and `r - y` for a chamfer, and at depth `d` the wall stands at
+/// `x = at - sqrt((top - taper d)^2 - (y - centre)^2)`. The integral over `d` is closed,
+/// `(F(top) - F(top - taper h)) / taper` with `F(a) = (a x - v^2 ln(a + x)) / 2`, `v = y - centre`
+/// and `x = sqrt(a^2 - v^2)`; the one over `y` is Simpson's in `t`, `y = r t^2`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn taken_beside_a_conical_notch(
+    (kind, r): (Blend, f64),
+    [at, centre]: [f64; 2],
+    [top, taper]: [f64; 2],
+) -> f64 {
+    let f = |t: f64| {
+        let y = r * t * t;
+        let h = if kind == Blend::Round {
+            r - r * t * (2.0 - t * t).sqrt()
+        } else {
+            r - y
+        };
+        let v = y - centre;
+        let area = |a: f64| {
+            let x = (a * a - v * v).sqrt();
+            (a * x - v * v * (a + x).ln()) / 2.0
+        };
+        (at * h - (area(top) - area(top - taper * h)) / taper) * 2.0 * r * t
+    };
+    let n = 2000;
+    let step = 1.0 / f64::from(n);
+    let inner: f64 = (1..n)
+        .map(|i| f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 })
+        .sum();
+    (f(0.0) + inner + f(1.0)) * step / 3.0
+}
+
+/// A blend that ends on a conical notch whose axis does not lie in the bar's front follows the
+/// notch's wall below its floor too: the wall's side edge on the front is a hyperbola there, not a
+/// line, and is continued as one. The volume taken off is
+/// [`taken_beside_a_conical_notch`]'s, for notches centred inside the bar and outside it, narrowing
+/// and widening downwards, much shallower than the blend and barely (the last one, whose wall's own
+/// surface still holds the blend's end).
+#[test]
+fn a_blend_ending_on_a_conical_notch_off_the_front_follows_it_below_the_notch_s_floor() {
+    all_fixes();
+    let (at, side) = (40.0, 17.5);
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (centre, top, depth, taper, r) in [
+            (1.0, 5.0, 2.5, 0.394, 3.0),
+            (0.1, 5.0, 1.0, 0.1, 3.0),
+            (-1.0, 5.0, 2.5, 0.394, 3.0),
+            (-1.3, 5.3, 0.7, 0.438, 2.44),
+            (1.0, 5.0, 2.5, -0.394, 3.0),
+            (2.0, 5.0, 2.5, -0.394, 3.0),
+            (0.234, 4.796, 3.213, -0.41, 3.257),
+        ] {
+            let label = format!("{kind:?} {r}, notch {top} by {depth} at {centre}, taper {taper}");
+            // a millimetre of the tool stands above the top
+            let notch = make_cone(
+                [at, centre, side - depth],
+                top - taper * depth,
+                top + taper,
+                depth + 1.0,
+            )
+            .unwrap();
+            let bar = make_box([0.0; 3], [47.5, side, side]).unwrap();
+            let b = with_tool(bar, notch, BooleanOp::Subtract);
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [at / 4.0, 0.0, side]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = before - b.volume(1e-12).unwrap();
+            let want = taken_beside_a_conical_notch((kind, r), [at, centre], [top, taper]);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{label}: took off {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// A blend that ends on a notch leaning in the bar takes off as much where the notch is shallower
+/// than the blend as where the same notch is cut deeper than it: the wall is the same surface, and
+/// ends the blend in both. A leaning cylinder's side edge on the front is an ellipse's arc.
+#[test]
+fn a_blend_ending_on_a_shallow_leaning_notch_ends_as_on_a_deep_one() {
+    all_fixes();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (radius, taper, centre, [x, y]) in [
+            (3.921, 0.0, -0.051, [-0.07, 0.25]),
+            (5.411, 0.256, 0.099, [0.02, -0.06]),
+        ] {
+            let r = 2.4;
+            let taken = |depth: f64| {
+                let low = [0.0, 0.0, -depth];
+                let notch = if taper == 0.0 {
+                    make_cylinder(low, radius, depth + 2.0).unwrap()
+                } else {
+                    let (foot, head) = (radius - taper * depth, radius + 2.0 * taper);
+                    make_cone(low, foot, head, depth + 2.0).unwrap()
+                };
+                let len = (x * x + y * y + 1.0_f64).sqrt();
+                let notch = placed(notch, [40.0, centre, 17.5], [x / len, y / len, 1.0 / len]);
+                let bar = make_box([0.0; 3], [57.5, 17.5, 17.5]).unwrap();
+                let b = with_tool(bar, notch, BooleanOp::Subtract);
+                let before = b.volume(1e-12).unwrap();
+                let e = edge_at(&b, [22.0, 0.0, 17.5]);
+                let label = format!("{kind:?}, radius {radius}, depth {depth}");
+                blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{label}: {report}");
+                before - b.volume(1e-12).unwrap()
+            };
+            let (shallow, deep) = (taken(1.2), taken(6.0));
+            assert!(
+                (shallow - deep).abs() < 1e-6 * deep,
+                "{kind:?}, radius {radius}: took off {shallow}, not {deep}"
+            );
+        }
+    }
+}
+
 /// SolidCraft #36046: beside a second notch narrower than the blend, the blend follows no wall and
 /// ends flat at both notches, instead of running on past the narrow one along an edge nobody
 /// picked. A 60 x 20 x 20 bar with a wide shallow notch of radius 6.65 about (12, 0) and a narrow

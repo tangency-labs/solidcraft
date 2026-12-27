@@ -1,0 +1,1 @@
+offset: a round or chamfer ending on the conical wall of a notch shallower than itself, or on the wall of a notch that leans, follows that wall below the notch's floor also where the notch's axis does not lie in the face beside the blended edge, where it ended in a flat across its edge (found in review of #42534)

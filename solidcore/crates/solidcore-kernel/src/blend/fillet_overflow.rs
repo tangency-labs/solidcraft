@@ -62,12 +62,14 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::nurbs::math::CPoint;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
+use crate::surface::cone_gap::conic_arc;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
@@ -1029,6 +1031,103 @@ fn sides_on_one_line(
     Ok((!shared).then_some(sides))
 }
 
+/// The side edges of conical or cylindrical wall `f`, continued as `wall`, whose curve run on past
+/// its end holds `point` (on the wall): an edge the wall shares with a planar face, run on along
+/// the section of the two surfaces. Each with its end nearer `point`, which `point` lies past
+/// along the wall's axis, and the section from there to `point`. The edges at both sides of a
+/// notch in one flat face lie on one section; the nearest end is the one the wall runs on from.
+fn side_section_through(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    wall: &ContinuedWall,
+    point: Point3,
+    blended: &[EdgeId],
+    tol: f64,
+) -> Result<Option<(EdgeId, VertexId, Curve)>> {
+    let ContinuedWall::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+        ..
+    } = *wall
+    else {
+        return Ok(None);
+    };
+    let height = |p: Point3| (p - origin).dot(axis);
+    let mut nearest: Option<(f64, EdgeId, VertexId, Point3, Vec3)> = None;
+    for e in face::p4::edges(b, f, None, false, None)? {
+        if blended.contains(&e) {
+            continue;
+        }
+        let mut beside = edge::faces(b, e, None)?.into_iter().filter(|&g| g != f);
+        let (Some(flat), None) = (beside.next(), beside.next()) else {
+            continue;
+        };
+        let Some(surface) = face::p2::surface(b, flat)? else {
+            continue;
+        };
+        let Some((at, normal)) = plane_of(k, surface)? else {
+            continue;
+        };
+        if (point - at).dot(normal).abs() > tol {
+            continue;
+        }
+        let (sv, ev) = ends_of(b, e)?;
+        let (a, bb) = (vertex::point(b, sv)?, vertex::point(b, ev)?);
+        let (foot, foot_at, other) = if point.distance(a) <= point.distance(bb) {
+            (sv, a, bb)
+        } else {
+            (ev, bb, a)
+        };
+        let past = height(point) - height(foot_at);
+        if past * (height(other) - height(foot_at)) >= 0.0 {
+            continue;
+        }
+        let d = point.distance(foot_at);
+        if nearest.is_none_or(|(n, ..)| d < n) {
+            nearest = Some((d, e, foot, foot_at, normal));
+        }
+    }
+    let Some((_, e, foot, foot_at, normal)) = nearest else {
+        return Ok(None);
+    };
+    let off_axis = |p: Point3| (p - origin) - axis * height(p);
+    let arc = conic_arc(
+        |p| {
+            let here = radius + tan_angle * height(p);
+            off_axis(p).dot(off_axis(p)) - here * here
+        },
+        |p| off_axis(p) - axis * (tan_angle * (radius + tan_angle * height(p))),
+        |p, t| wall.distance(p) <= t,
+        normal,
+        foot_at,
+        point,
+        EFF_ZERO,
+    );
+    let curve = match arc {
+        Some(points) => Curve::from(BSplineCurve::from_nurb(
+            crate::nurbs::crv_basic::Curve::new(
+                points
+                    .iter()
+                    .map(|&[x, y, z, w]| CPoint::new(x, y, z, w))
+                    .collect(),
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )?,
+            3,
+            false,
+        )),
+        // a section as flat as a line within `tol`
+        None if wall.distance((foot_at + point) * 0.5) <= tol => {
+            Curve::from(BSplineCurve::create_line_segment(3, foot_at, point)?)
+        }
+        None => return Ok(None),
+    };
+    Ok(Some((e, foot, curve)))
+}
+
 /// `sm_OffRun`: a run of a kept rail off its support face, in the material: its curve, and
 /// at each end the sheet vertex it ends at (where the rail ends there) or the face's edge
 /// it crosses there.
@@ -1534,7 +1633,8 @@ fn ways_round(
 ///
 /// `allow_curved` extends a face that is not planar over its own surface; `end_wall` extends a
 /// cylindrical or conical one over that surface continued along its axis (SolidCraft #36046: the
-/// wall a round ends on, whose foot lies above the round's rail).
+/// wall a round ends on, whose foot lies above the round's rail), its side edges on flat faces run on
+/// along the sections of the two surfaces ([`side_section_through`]).
 ///
 /// Crate-private: its rails come only from the trim at creases, which keeps the sheet's
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
@@ -1795,6 +1895,11 @@ pub fn extend(
         }
     };
     let face_edges = face::p4::edges(target, f, None, false, None)?;
+    let wall = if end_wall {
+        ContinuedWall::of(k, target, f)?
+    } else {
+        None
+    };
 
     let run = |i: usize| -> Result<&OffRun> { runs.get(i).ok_or_else(|| null_defect(CHAIN_RUNS)) };
     let mut extensions = Vec::new();
@@ -1868,11 +1973,27 @@ pub fn extend(
         // where each end meets the face's boundary: its crossing, or its side line's end on
         // the face
         let mut sides: [Vec<Option<(EdgeId, VertexId)>>; 2] = [vec![None], vec![None]];
-        for ((cross, &end), side) in crosses.iter().zip(ends.iter()).zip(sides.iter_mut()) {
+        // the section a side edge that is no line runs on along to the end
+        let mut sections: [Option<Curve>; 2] = [None, None];
+        for (((cross, &end), side), section) in crosses
+            .iter()
+            .zip(ends.iter())
+            .zip(sides.iter_mut())
+            .zip(sections.iter_mut())
+        {
             if cross.is_some() {
                 continue;
             }
-            let found = side_lines_through(k, target, f, end, blended, 10.0 * tol)?;
+            let mut found = side_lines_through(k, target, f, end, blended, 10.0 * tol)?;
+            // a cone's side edge on a flat face its axis is not in is no line
+            if let (true, Some(wall)) = (found.is_empty(), &wall) {
+                if let Some((e, foot, curve)) =
+                    side_section_through(k, target, f, wall, end, blended, 10.0 * tol)?
+                {
+                    found.push((e, foot));
+                    *section = Some(curve);
+                }
+            }
             if found.is_empty() {
                 return Ok(ExtendOutcome::Refused(
                     "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",
@@ -1971,6 +2092,7 @@ pub fn extend(
                                 &boundary,
                                 blended,
                                 fills_void,
+                                wall.as_ref(),
                             )? {
                                 if !ccw {
                                     reverse_loop(&mut ext.lp);
@@ -2003,7 +2125,10 @@ pub fn extend(
                 let piece = if let Some(c) = crosses[1] {
                     edge_piece(k, target, c, here, first_p, tol)?
                 } else {
-                    let line = Curve::from(BSplineCurve::create_line_segment(3, here, first_p)?);
+                    let line = match &sections[1] {
+                        Some(section) => section.copy(k)?,
+                        None => Curve::from(BSplineCurve::create_line_segment(3, here, first_p)?),
+                    };
                     ext.foot_runs.push(line.copy(k)?);
                     Some(line)
                 };
@@ -2037,7 +2162,10 @@ pub fn extend(
                 let piece = if let Some(c) = crosses[0] {
                     edge_piece(k, target, c, last_p, ends[0], tol)?
                 } else {
-                    let line = Curve::from(BSplineCurve::create_line_segment(3, last_p, ends[0])?);
+                    let line = match &sections[0] {
+                        Some(section) => section.copy(k)?,
+                        None => Curve::from(BSplineCurve::create_line_segment(3, last_p, ends[0])?),
+                    };
                     ext.foot_runs.push(line.copy(k)?);
                     Some(line)
                 };
@@ -2088,6 +2216,7 @@ pub fn extend(
                         &boundary,
                         blended,
                         fills_void,
+                        wall.as_ref(),
                     )? {
                         if !ccw {
                             reverse_loop(&mut ext.lp);
@@ -2526,6 +2655,32 @@ fn loop_wraps_periodic(
     }
 }
 
+/// Twice the signed area loop `lp` runs round on a cone or cylinder about `(origin, axis)`, in the
+/// angle about the axis and the height along it, from 16 points of each curve: positive where it
+/// runs anticlockwise seen from outside. For a loop that does not go round the axis.
+fn loop_area_about_axis(k: &Kernel, lp: &[LoopCurve], origin: Point3, axis: Vec3) -> Result<f64> {
+    let mut at: Vec<(Vec3, f64)> = Vec::new();
+    for lc in lp {
+        let ivl = lc.curve.natural_interval();
+        for i in 0..16_u32 {
+            let t = f64::from(i) / 16.0;
+            let t = if lc.orient == OrientType::Same {
+                t
+            } else {
+                1.0 - t
+            };
+            let v = lc.curve.evaluate_point(k, ivl.evaluate(t))? - origin;
+            let height = v.dot(axis);
+            at.push((v - axis * height, height));
+        }
+    }
+    let mut area = 0.0;
+    for (&(a, ha), &(b, hb)) in at.iter().zip(at.iter().cycle().skip(1)) {
+        area -= (ha + hb) * det::atan2(axis.dot(a.cross(b)), a.dot(b));
+    }
+    Ok(area)
+}
+
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
 /// parent face's `OrientType::Same` boundary edgeuses ([`loop_ccw_outside_face`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
@@ -2546,6 +2701,7 @@ fn takes_off_on_surface(
     boundary: &[(EdgeId, usize)],
     blended: &[EdgeId],
     fills_void: bool,
+    end_wall: Option<&ContinuedWall>,
 ) -> Result<Option<bool>> {
     if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
         return Ok(None);
@@ -2631,6 +2787,14 @@ fn takes_off_on_surface(
         } else {
             MaterialLocation::Inside
         };
+    // the wall a blend ends on: of the two ways round, the one that runs outside the face as it
+    // runs round its own inside (the other holds the face). The blended edge lies past the face's
+    // foot, and beside a thin strip of an oblique wall it does not tell the side.
+    if let Some(&ContinuedWall::Cone { origin, axis, .. }) = end_wall {
+        let turns = loop_area_about_axis(k, &ext.lp, origin, axis)?;
+        let outward = normal.dot((p - origin) - axis * (p - origin).dot(axis));
+        return Ok((belongs && (turns * outward > 0.0) == ccw).then_some(ccw));
+    }
     let mut nearest = BIG_DOUBLE;
     let mut toward = Vec3::UNDEF;
     for &e in blended {

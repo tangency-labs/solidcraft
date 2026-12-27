@@ -4319,7 +4319,7 @@ impl FilletSession<'_> {
                 if continued.is_none() && rails.is_empty() {
                     continue;
                 }
-                let outcome = match continued {
+                let mut outcome = match continued {
                     Some(outcome) => outcome,
                     None => extend(
                         k,
@@ -4333,6 +4333,44 @@ impl FilletSession<'_> {
                         false,
                     )?,
                 };
+                // a wall the blend ends on whose own surface holds the blend's end, though the
+                // face stops short of it: continued as such a wall, where its own is refused
+                if to_ends && matches!(outcome, ExtendOutcome::Refused(_)) {
+                    let mut end_wall = None;
+                    for &be in blended_edges {
+                        let walls = curved_end_walls(k, self.objects.target, be)?;
+                        end_wall =
+                            end_wall.or(walls.into_iter().find(|&(g, _)| g == f).map(|(_, w)| w));
+                    }
+                    if let Some(wall) = end_wall {
+                        let continued = if runs_along_an_unpicked_edge(
+                            k,
+                            self.objects.target,
+                            &sheet,
+                            &lamina_edges,
+                            &on_faces,
+                            blended_edges,
+                        )? {
+                            None
+                        } else {
+                            Some(extend(
+                                k,
+                                self.objects.target,
+                                f,
+                                rails,
+                                blended_edges,
+                                tol,
+                                None,
+                                true,
+                                true,
+                            )?)
+                        };
+                        if let Some(made @ ExtendOutcome::Extended(_)) = continued {
+                            end_walls.insert(f, (wall, Vec::new()));
+                            outcome = made;
+                        }
+                    }
+                }
                 match outcome {
                     ExtendOutcome::Refused(why) => {
                         // the fork's NoteFitOnFace(f) (49f393d, WR-696)
