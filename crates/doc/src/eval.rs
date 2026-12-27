@@ -14283,6 +14283,9 @@ impl Model {
                                             apart = Some((detached, replaced(&state, &next)));
                                             Ok(())
                                         } else {
+                                            // For tests, by the rigor of the run whose bodies these are.
+                                            #[cfg(test)]
+                                            overlap::refused_for_test()?;
                                             // At the design's rigor, as a detached check runs: with "Certify
                                             // geometry" off, a certified retry may keep faces that fast features
                                             // before it built, whose stated bounds nothing proved. Checked
