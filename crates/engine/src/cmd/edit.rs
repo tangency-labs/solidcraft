@@ -120,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots) → {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
+        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots); held?: bool (true = the one a tool goes back to itself: internal, pushed out by no other and pushing out none; forget it at the end) → {checkpoint: id, held?}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
     CommandSpec::new("edit.restore_checkpoint", "Restore Checkpoint", crate::checked!("edit.restore_checkpoint", restore_checkpoint)).any_part().icon("restore")
         .noundo()
         .doc_only()
@@ -726,8 +726,24 @@ fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &st
 }
 
 fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
-    let checkpoint = if bool_(p, "internal") == Some(true) { s.internal_checkpoint() } else { s.checkpoint() };
-    reply("edit.checkpoint", crate::schema::edit::CheckpointResult { checkpoint, restored: None, form_restored: None, param_warnings: Vec::new() })
+    let held = bool_(p, "held") == Some(true);
+    let checkpoint = if held {
+        s.held_checkpoint()
+    } else if bool_(p, "internal") == Some(true) {
+        s.internal_checkpoint()
+    } else {
+        s.checkpoint()
+    };
+    reply(
+        "edit.checkpoint",
+        crate::schema::edit::CheckpointResult {
+            checkpoint,
+            held: held.then_some(true),
+            restored: None,
+            form_restored: None,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
@@ -738,6 +754,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             crate::schema::edit::CheckpointResult {
                 checkpoint: id,
+                held: None,
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
                 param_warnings: Vec::new(),
@@ -5726,6 +5743,15 @@ pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// A Rebuild Surface saved before it kept its face's u, v, and sense (`keeps_directions`, #36719)
+/// goes on handing the face back as it did, whatever a redefine changes: the steps after it were
+/// made on that face. Making it again keeps the directions.
+fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::SurfaceRebuild { keeps_directions: was, .. }, FeatureKind::SurfaceRebuild { keeps_directions, .. }) = (before, after) {
+        *keeps_directions = *was;
+    }
+}
+
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
 /// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
 /// feature, so it keeps the default, which leaves construction curves out.
@@ -6889,6 +6915,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
+    keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
