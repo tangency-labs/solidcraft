@@ -5857,7 +5857,7 @@ mod tests {
         let bodies = [ModelBody::new("Block".into(), block, 1), ModelBody::new("Pin".into(), pin, 2)];
         let doc = crate::Document::new("Block and pin");
         for order in [[0, 1], [1, 0]] {
-            let st = ModelState::default().with_bodies(order.map(|i| bodies[i].clone()).into());
+            let st = ModelState::default().with_bodies(Vec::from(order.map(|i| bodies[i].clone())));
             let pick = GeoRef::Face { at: Vec3::new(40.01, 20.0, 5.0), name: None, body: None };
             let (origin, _) = measured_axis(&doc, &st, &pick).unwrap();
             assert!((origin.x - 45.01).abs() < 1e-9 && (origin.y - 20.0).abs() < 1e-9, "{order:?}: {origin}");
