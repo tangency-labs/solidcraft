@@ -4319,9 +4319,9 @@ fn the_points_of_a_source_say_whether_it_was_reversed() {
 }
 
 /// Twelve points round a circle of radius 20, by fit points and by control points, with a piece over
-/// the quarter from the fourth to the seventh. Without the first point the spline starts at another
-/// place, a twelfth of the way on, and reversed as well it runs from there the other way. The piece
-/// stays on its quarter, but for what the point less does to the shape: under 2 mm by control points,
+/// the quarter from the fourth to the seventh. By fit points the spline starts at the first and by
+/// control points at the second. Without that point it starts a twelfth of the way on, and reversed as
+/// well it runs from another place the other way. The piece stays on its quarter, but for what the point less does to the shape: under 2 mm by control points,
 /// where a twelfth is 10.
 #[test]
 fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
@@ -4348,8 +4348,10 @@ fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
         let (from, to) = (place(first), place(first + 0.25));
         let piece = cut(&mut sk, curve, from, to);
         let before = along(&sk, &piece);
-        for reversed in [false, true] {
-            let (mut fewer, mut left) = (points[1..].to_vec(), ids[1..12].to_vec());
+        for (gone, reversed) in [(0, false), (0, true), (1, false), (1, true)] {
+            let (mut fewer, mut left) = (points.clone(), ids[..12].to_vec());
+            fewer.remove(gone);
+            left.remove(gone);
             if reversed {
                 fewer.reverse();
                 left.reverse();
@@ -4362,7 +4364,7 @@ fn a_piece_of_a_closed_source_stays_when_the_point_it_starts_at_goes() {
             let update = now.update_link_detail(&link, &[ring(&fewer, control)]).unwrap();
             assert!(update.released.is_empty(), "{update:?}");
             let miss = along(&now, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
-            assert!(miss < 3.0, "control {control}, reversed {reversed}: {miss} off");
+            assert!(miss < 3.0, "control {control}, without {gone}, reversed {reversed}: {miss} off");
             assert_refreshed(&now, "a point less");
         }
     }

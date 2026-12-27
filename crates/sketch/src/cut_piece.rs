@@ -353,15 +353,16 @@ impl Source {
     fn start_on(&self, new: &Source, was: &SourceOrder, now: &SourceOrder, reversed: bool) -> Option<f64> {
         let (old, fresh) = (was.once(), now.once());
         let at_a_point = was.starts_at_a_point() && now.starts_at_a_point();
-        if old.first() == fresh.first() && (at_a_point || !reversed) {
-            return Some(0.0);
-        }
         // How many points after its first a spline by control points of this degree starts.
         let first = |degree: usize| if at_a_point { 0.0 } else { (degree as f64 - 1.0) * 0.5 };
         let (from, to) = (first(self.degree), first(new.degree));
         let place = |id: &String| fresh.iter().position(|q| q == id).map(|i| i as f64);
         let around = |i: f64| old.get(i as usize % old.len().max(1)).and_then(place);
-        if let (Some(a), Some(b)) = (around(from.floor()), around(from.ceil())) {
+        let there = [around(from.floor()), around(from.ceil())];
+        if (at_a_point || !reversed) && there == [Some(from.floor()), Some(from.ceil())] {
+            return Some(0.0);
+        }
+        if let [Some(a), Some(b)] = there {
             let (apart, round) = ((a - b).abs(), fresh.len() as f64);
             if apart < 1.5 {
                 return new.share_of_point((a + b) * 0.5 - to, fresh.len());
