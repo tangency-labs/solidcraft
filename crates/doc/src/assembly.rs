@@ -826,14 +826,84 @@ impl FeatureKind {
         }
     }
 
+    /// Whether any of its points are kept in the frame of the body they lie on, not in the frame of
+    /// the feature's component ([`Self::transform_geometry_with_bodies`]).
+    pub fn keeps_picks_on_bodies(&self) -> bool {
+        matches!(
+            self,
+            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+        )
+    }
+
+    /// The bodies a feature that [keeps picks on bodies](Self::keeps_picks_on_bodies) keeps them on;
+    /// none for any other.
+    pub fn bodies_picked_on(&self) -> Vec<&str> {
+        if !self.keeps_picks_on_bodies() {
+            return Vec::new();
+        }
+        match self {
+            FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
+            FeatureKind::SurfaceExtend { body, .. }
+            | FeatureKind::SurfaceOffset { body: Some(body), .. }
+            | FeatureKind::SurfaceRuled { body, .. } => {
+                vec![body.as_ref()]
+            }
+            FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
+            FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The body an Offset Surface, Ruled or Untrim keeps its picks on, with those picks in the order
+    /// of [`Self::source_picks_mut`]. `None` for one that keeps them in its component's frame.
+    fn picks_on_source(&mut self) -> Option<(crate::BodyName, Vec<Vec3>)> {
+        let body = match self {
+            FeatureKind::SurfaceOffset { body: Some(body), picks_on_bodies: true, .. }
+            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => body.clone(),
+            FeatureKind::SurfaceUntrim { face, picks_on_bodies: true, .. } => face.body.clone(),
+            _ => return None,
+        };
+        Some((body, self.source_picks_mut().into_iter().map(|p| *p).collect()))
+    }
+
+    /// Every point an Offset Surface, Ruled or Untrim picks on its source body; none for another kind.
+    pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
+        match self {
+            FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
+            FeatureKind::SurfaceRuled { edges, face, far, .. } => {
+                let handles = far.iter_mut().flatten().flatten();
+                edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()
+            }
+            FeatureKind::SurfaceUntrim { face, holes, .. } => {
+                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
     /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
     /// to the new component (re-expressed there), and stays as it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
-    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
+    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let Some((body, kept)) = self.picks_on_source() {
+            let delta = moved(&body);
+            self.transform_geometry(m);
+            let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
+            for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
+                *slot = point;
+            }
+            return;
+        }
         if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
         {
             for face in [a, b] {
@@ -1767,6 +1837,30 @@ impl Document {
         path
     }
 
+    /// Whether the world's name `name` for the body `source` of `component` ([`Self::world_body_name`]) can
+    /// have meant another placement before. A placement that is deleted passes its name on: the next one gets
+    /// the part's own names (`Pin`) from the first, and the next one made can get its number (`Pin (Part:2)`).
+    ///
+    /// Ids are given in order and none twice, so the deleted placement's id was between its component's and
+    /// that of the placement with the name now. While the design has an item for every id between, on each
+    /// level of the path, none was deleted. For an id that is missing there it doesn't keep what the item was,
+    /// so that can have been a placement.
+    pub(crate) fn world_name_may_have_passed(&self, name: &str, source: &str, component: u64) -> bool {
+        let by_id: std::collections::HashMap<u64, &Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect();
+        let path = if name == source {
+            Some(self.first_path(component))
+        } else {
+            self.placements().into_iter().filter(|(c, ..)| *c == component).map(|(_, path, _)| path).find(|path| {
+                let names: Vec<&str> = path.iter().filter_map(|id| by_id.get(id)).map(|o| o.name.as_str()).collect();
+                labelled_name(source, &names) == name
+            })
+        };
+        // Any other name has the ids of its placement in it, so it is never another's.
+        let Some(path) = path else { return false };
+        let kept: std::collections::HashSet<u64> = self.item_ids().collect();
+        !path.iter().all(|id| by_id.get(id).is_some_and(|o| o.component < o.id && (o.component..o.id).all(|id| kept.contains(&id))))
+    }
+
     /// The occurrence path of the first placement of a component that is placed now: the one
     /// the world shows its sketches and construction geometry at ([`crate::world_state`]). The
     /// active configuration can suppress a component's first placement and leave a later one
@@ -2610,6 +2704,11 @@ impl NameLookup for WorldNames<'_> {
     }
 }
 
+/// `Pin (Part:2)`: the body `source` with the names of the occurrences it is placed through.
+fn labelled_name(source: &str, names: &[&str]) -> String {
+    format!("{source} ({})", names.join("/"))
+}
+
 /// The world name of the body `source` of `component` placed through `path` (see
 /// [`Document::world_body_name`]).
 fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) -> String {
@@ -2628,8 +2727,7 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
         return source.to_string();
     }
     let names: Vec<&str> = path.iter().filter_map(|id| l.occurrence(*id)).map(|o| o.name.as_str()).collect();
-    let label = names.join("/");
-    let candidate = format!("{source} ({label})");
+    let candidate = labelled_name(source, &names);
     let mut counts = std::collections::BTreeMap::from([(0, 1usize)]);
     for name in &names {
         let mut next = std::collections::BTreeMap::<u64, usize>::new();
