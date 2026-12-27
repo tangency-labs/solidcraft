@@ -3788,6 +3788,10 @@ mod tests {
         h.frames(3);
         h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
         h.frames(3);
+        // The elongated formats come after the US and architectural sizes, scrolled out of the menu.
+        let row = crate::scenario::handle_at("drawing:paper-size:Legal").unwrap();
+        h.step(&json!({"call":"ui.scroll","params":{"x":row.x,"y":row.y,"delta":-200.0}})).unwrap();
+        h.frames(30);
         h.step(&json!({"click":{"handle":"drawing:paper-size:A0x2"}})).unwrap();
         h.step(&json!({"widget":"Create Drawing"})).unwrap();
         h.frames(4);
@@ -3810,6 +3814,75 @@ mod tests {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         assert_eq!(drawing.sheets[0].sheet.size, extended);
         assert_eq!(drawing.sheets[1].sheet.size, SheetSize::Standard(PaperSize::A5));
+    }
+
+    /// #33835: the order the sizes are listed in doesn't choose one. A blank sheet opens on A3 for a part and on A2
+    /// for an assembly, lying flat.
+    #[test]
+    fn a_blank_sheet_starts_on_a3_for_a_part_and_a2_for_an_assembly() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, Sheet};
+
+        for (parts, size) in [(1, PaperSize::A3), (2, PaperSize::A2)] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            for part in 0..parts {
+                if parts > 1 {
+                    h.app.run("component.create", json!({"name": format!("Part {part}")})).unwrap();
+                }
+                h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[part * 50, 0, 0]})).unwrap();
+                h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            }
+            enter(&mut h.app, true).unwrap();
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"Create Drawing"})).unwrap();
+            h.frames(4);
+            let sheet = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet;
+            assert_eq!(sheet, Sheet::standard(size, Orientation::Landscape), "{parts} parts");
+        }
+    }
+
+    /// #33835: Set up blank sheet lists its sizes as Sheet settings does, largest ISO size first, and its menu
+    /// holds every size without a tile.
+    #[test]
+    fn blank_sheet_paper_sizes_are_in_size_order_and_the_menu_holds_the_rest() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        let rect = |name: &str| crate::scenario::rect_of(&format!("drawing:paper-size:{name}"));
+        let tiles = ["A0", "A1", "A2", "A3", "A4", "A5", "Letter", "AnsiB", "custom"].map(|name| rect(name).unwrap());
+        for pair in tiles.windows(2) {
+            let same_row = pair[0].top() == pair[1].top() && pair[0].right() <= pair[1].left();
+            assert!(same_row || pair[0].bottom() <= pair[1].top(), "the tiles read in size order: {tiles:?}");
+        }
+        assert!(h.widget("Additional sizes").is_some());
+
+        h.step(&json!({"click":{"handle":"drawing:paper-size:extended"}})).unwrap();
+        h.frames(3);
+        let tops = PaperSize::ALL
+            .into_iter()
+            .filter(|size| !matches!(size, PaperSize::Letter | PaperSize::AnsiB) && size.label().len() > 2)
+            .map(|size| rect(&format!("{size:?}")).unwrap_or_else(|| panic!("{size:?} is in the menu")).top())
+            .collect::<Vec<_>>();
+        assert_eq!(tops.len(), 31);
+        assert!(tops.is_sorted_by(|a, b| a < b), "the menu keeps the same order: {tops:?}");
+        assert!(h.widget("ANSI C · 559 × 432 mm").is_some() && h.widget("Arch E1 · 1067 × 762 mm").is_some());
+        assert!(crate::scenario::rect_of("dialog:heading:Additional GOST sizes").is_some(), "the elongated formats keep their standard's heading");
+        h.step(&json!({"click":{"handle":"drawing:paper-size:AnsiC"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("ANSI C · 559 × 432 mm").is_some(), "the menu shows the size chosen in it");
+        h.step(&json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].sheet.size, SheetSize::Standard(PaperSize::AnsiC));
     }
 
     #[test]

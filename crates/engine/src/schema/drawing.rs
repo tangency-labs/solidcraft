@@ -460,7 +460,7 @@ pub struct TemplateEntry {
     pub default: bool,
 }
 
-/// What `drawing.template.list` returns: the built-in templates, ISO A4 to A0 for a part and for
+/// What `drawing.template.list` returns: the built-in templates, ISO A0 to A4 for a part and for
 /// an assembly.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TemplateListResult {

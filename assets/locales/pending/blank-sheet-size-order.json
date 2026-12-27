@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "ui.drawing_panel.additional_sizes": "مقاسات إضافية"
+  },
+  "de": {
+    "ui.drawing_panel.additional_sizes": "Weitere Formate"
+  },
+  "en": {
+    "ui.drawing_panel.additional_sizes": "Additional sizes"
+  },
+  "he": {
+    "ui.drawing_panel.additional_sizes": "מידות נוספות"
+  },
+  "ja": {
+    "ui.drawing_panel.additional_sizes": "その他の用紙サイズ"
+  },
+  "ko": {
+    "ui.drawing_panel.additional_sizes": "추가 용지 크기"
+  },
+  "vi": {
+    "ui.drawing_panel.additional_sizes": "Khổ giấy bổ sung"
+  },
+  "zh": {
+    "ui.drawing_panel.additional_sizes": "其他纸张规格"
+  },
+  "hi": {
+    "ui.drawing_panel.additional_sizes": "अतिरिक्त आकार"
+  }
+}

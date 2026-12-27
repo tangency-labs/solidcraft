@@ -1282,8 +1282,10 @@ pub(super) struct AddSheet {
     title_block: usize,
 }
 
+/// The sizes a sheet dialog shows as tiles, in [`PaperSize::ALL`]'s order as every list of sizes is. Its menu
+/// holds the others.
 const SIZES: &[PaperSize] =
-    &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
+    &[PaperSize::A0, PaperSize::A1, PaperSize::A2, PaperSize::A3, PaperSize::A4, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
 
 pub(super) fn valid_sheet_name(name: &str) -> bool {
     name.is_empty() || (!name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control))
@@ -1294,8 +1296,7 @@ fn size_name(size: PaperSize) -> String {
         PaperSize::AnsiB => tr!("ui.drawing_first.tabloid").to_owned(),
         PaperSize::Letter => tr!("ui.drawing_panel.letter").to_owned(),
         PaperSize::Legal => tr!("ui.drawing_panel.legal").to_owned(),
-        other if PaperSize::GOST_EXTENDED.contains(&other) => format!("{other:?}").replace('x', " × "),
-        other => format!("{other:?}"),
+        other => other.label().replace('×', " × "),
     }
 }
 
@@ -1483,15 +1484,12 @@ impl PaperChoice {
         if let Some(index) = ui_kit::aspect_grid_with_captions(ui, &tiles, &captions, 3) {
             self.size = SIZES.get(index).copied();
         }
-        let extended = tr!("ui.drawing_panel.gost_extended");
-        let current = self.size.filter(|size| !SIZES.contains(size)).map(size_caption).unwrap_or_else(|| extended.to_owned());
+        let additional = |size: &PaperSize| !SIZES.contains(size);
+        let current = self.size.filter(additional).map_or_else(|| tr!("ui.drawing_panel.additional_sizes").to_owned(), size_caption);
         ui.add_space(Tokens::get().space_8);
-        let picker = ui_kit::dropdown_menu(ui, "drawing_gost_extended", &current, |ui| {
-            for &size in PaperSize::GOST_EXTENDED {
-                if paper_option(ui, "drawing:paper-size", size, self.size == Some(size)) {
-                    self.size = Some(size);
-                }
-            }
+        let picker = ui_kit::dropdown_menu(ui, "drawing_additional_sizes", &current, |ui| {
+            let sizes = PaperSize::ALL.into_iter().filter(additional);
+            self.size = paper_options(ui, "drawing:paper-size", sizes, self.size).or(self.size);
         });
         crate::scenario::publish_target("drawing:paper-size:extended", picker.rect);
         ui.add_space(Tokens::get().space_16);
@@ -1513,15 +1511,22 @@ impl PaperChoice {
     }
 }
 
-fn paper_option(ui: &mut egui::Ui, target: &str, size: PaperSize, selected: bool) -> bool {
-    let caption = size_caption(size);
-    let option = ui_kit::list_picker(ui, &caption, &caption, selected);
-    crate::scenario::publish_target(&format!("{target}:{size:?}"), option.rect);
-    if option.clicked() {
-        ui.close();
-        return true;
+/// A menu's rows for `sizes`, the elongated formats under their standard's heading. The size clicked, if any.
+fn paper_options(ui: &mut egui::Ui, target: &str, sizes: impl IntoIterator<Item = PaperSize>, selected: Option<PaperSize>) -> Option<PaperSize> {
+    let mut chosen = None;
+    for size in sizes {
+        if PaperSize::GOST_EXTENDED.first() == Some(&size) {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.gost_extended"));
+        }
+        let caption = size_caption(size);
+        let option = ui_kit::list_picker(ui, &caption, &caption, selected == Some(size));
+        crate::scenario::publish_target(&format!("{target}:{size:?}"), option.rect);
+        if option.clicked() {
+            ui.close();
+            chosen = Some(size);
+        }
     }
-    false
+    chosen
 }
 
 pub(super) fn sheet_columns(ui: &mut egui::Ui, choice: &mut PaperChoice, fields: impl FnOnce(&mut egui::Ui, Option<Paper>)) {
@@ -1919,21 +1924,14 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     }
 
     next_sheet_section(ui, "ui.drawing_panel.paper");
-    let selected = match sheet.sheet.size {
-        SheetSize::Standard(size) => size_caption(size),
-        SheetSize::Custom { sides_mm: [a, b] } => format!("{a} × {b} mm"),
+    let (standard, selected) = match sheet.sheet.size {
+        SheetSize::Standard(size) => (Some(size), size_caption(size)),
+        SheetSize::Custom { sides_mm: [a, b] } => (None, format!("{a} × {b} mm")),
     };
     let mut new_size = None;
     let picker = ui_kit::row(ui, tr!("ui.drawing_panel.size"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_size", &selected, |ui| {
-            for size in PaperSize::ALL {
-                if PaperSize::GOST_EXTENDED.first() == Some(&size) {
-                    ui_kit::section_heading(ui, tr!("ui.drawing_panel.gost_extended"));
-                }
-                if paper_option(ui, "drawing:settings:paper", size, sheet.sheet.size == SheetSize::Standard(size)) {
-                    new_size = Some(size);
-                }
-            }
+            new_size = paper_options(ui, "drawing:settings:paper", PaperSize::ALL, standard);
         })
     });
     crate::scenario::publish_target("drawing:settings:paper", picker.rect);

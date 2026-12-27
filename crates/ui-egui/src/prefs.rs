@@ -4840,7 +4840,7 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// The built-in templates of an assembly's drawings (`assembly`) or a part's, smallest paper first:
+/// The built-in templates of an assembly's drawings (`assembly`) or a part's, largest paper first:
 /// the ones Preferences and Apply Drawing Template list.
 pub(crate) fn templates_for(assembly: bool) -> Vec<&'static str> {
     template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect()

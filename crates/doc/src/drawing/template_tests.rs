@@ -64,6 +64,15 @@ fn every_built_in_is_a_template_on_its_paper() {
     }
 }
 
+/// #33835: the built-ins are listed in the order of every list of paper sizes, largest first, and a size's part
+/// template before its assembly's.
+#[test]
+fn the_built_ins_are_in_the_order_of_the_paper_sizes() {
+    let place = |size| PaperSize::ALL.iter().position(|&s| SheetSize::Standard(s) == size).unwrap();
+    let places = BUILT_INS.iter().map(|name| (place(made(name).sheets[0].sheet.size), assembly(name))).collect::<Vec<_>>();
+    assert!(places.is_sorted(), "{places:?}");
+}
+
 /// A part drawing starts on A3 and an assembly drawing on A2, each with its own note. An older name
 /// (`iso-a3`, before the built-ins came in two kinds) reads as that size's part template.
 #[test]
