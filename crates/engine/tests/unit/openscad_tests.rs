@@ -523,9 +523,13 @@ fn a_plate_with_a_grid_of_holes_is_written_with_its_parameters() {
     );
     let (text, reply) = written(&mut s, "grid");
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
-    for says in
-        ["width = 80;  // along the wall", "pitch = width / 4;", "cube([width, 60, 12]);", "j * 20", "i * pitch", "cylinder(h = 4.01, r = 4.5);"]
-    {
+    for says in [
+        "width = 80;  // along the wall",
+        "pitch = width / 4;",
+        "cube([width, 60, 12]);",
+        "translate([j * pitch, i * 20, 0])",
+        "cylinder(h = 4 + 0.01, r = 9 / 2);",
+    ] {
         assert!(text.contains(says), "no `{says}` in\n{text}");
     }
     let (wide, _) = Reader::read(&text.replace("width = 80;", "width = 100;"));
@@ -558,7 +562,7 @@ fn profiles_turned_and_mirrored_are_written_as_code() {
     run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "XZ"}));
     let (text, reply) = written(&mut s, "turned");
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
-    for says in ["for (i = [1 : 4]) rotate(a = i * 72, v = [0, 0, 1])", "rotate_extrude(angle = 120)", "square([8, 4]);"] {
+    for says in ["for (i = [1 : 5 - 1]) rotate(a = i * (360 / 5), v = [0, 0, 1])", "rotate_extrude(angle = 120)", "square([8, 4]);"] {
         assert!(text.contains(says), "no `{says}` in\n{text}");
     }
 }

@@ -620,7 +620,7 @@ mod tests {
     fn what_cannot_be_written_is_its_value() {
         assert_eq!(written("sinh(n) * wall", Kind::Length, 1.0), number(2.5 * 5.0_f64.det_sinh()));
         assert_eq!(written("3 in + 2", Kind::Length, 1.0), "78.2");
-        assert_eq!(written("mod(width, 7)", Kind::Length, 1.0), "width - 7 * floor(width / 7)");
+        assert_eq!(written("mod(width, 7)", Kind::Length, 1.0), "width - (7 * floor(width / 7))");
         assert_eq!(number(-0.0), "0");
         assert_eq!(number(0.1 + 0.2), "0.3");
     }
