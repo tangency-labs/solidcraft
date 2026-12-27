@@ -753,6 +753,7 @@ fn a_side_moved_off_its_disc_by_0_73_0_is_said_and_kept() {
 /// plate, `49 π` less the strip from the side as drawn to the moved one. The disc's wall ran on
 /// straight past its arc: 57.332 mm³ too large at 12 mm.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
     use std::f64::consts::PI;
     for d in [3.0_f64, 6.0, 8.0, 10.0, 12.0] {
@@ -775,6 +776,7 @@ fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
 /// body one move makes. The bar's cone ran on straight after the first: 1.837 mm³ too large by 0.5
 /// and then 2 mm.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
     let (tan, cos) = (3f64.to_radians().tan(), 3f64.to_radians().cos());
     let bar = |steps: &[f64]| {
