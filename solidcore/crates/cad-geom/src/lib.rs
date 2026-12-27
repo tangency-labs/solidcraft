@@ -13,7 +13,8 @@
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
 //! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), values that vary
-//! together ([`correlation`]) and what a count of failures proves ([`failure_limit`]).
+//! together ([`correlation`]), what a count of failures proves ([`failure_limit`]) and the
+//! clearance a chain of toleranced lengths leaves ([`tolerance_stack`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -73,6 +74,7 @@ pub mod label_place;
 pub mod lay_against;
 pub mod lean_geom;
 pub mod line_pair;
+pub mod linear_range;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
@@ -111,6 +113,7 @@ pub mod rolling_circle;
 pub mod round_step;
 pub mod run;
 pub mod runs_along;
+pub mod scatter;
 pub mod sheet_crossing;
 pub mod sheet_tear;
 pub mod sheet_walls;
@@ -125,6 +128,7 @@ pub mod strip;
 pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;
+pub mod tolerance_stack;
 pub mod torus_view;
 pub mod values;
 pub mod vec_geom;

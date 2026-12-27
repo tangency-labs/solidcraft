@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.tolerance.study.evaluate": "Evaluate Tolerance Study"
+  },
+  "ar": {
+    "cmd.tolerance.study.evaluate": "تقييم دراسة التفاوتات"
+  },
+  "de": {
+    "cmd.tolerance.study.evaluate": "Toleranzstudie auswerten"
+  },
+  "he": {
+    "cmd.tolerance.study.evaluate": "הערכת מחקר סיבולות"
+  },
+  "ja": {
+    "cmd.tolerance.study.evaluate": "公差スタディを評価"
+  },
+  "ko": {
+    "cmd.tolerance.study.evaluate": "공차 스터디 평가"
+  },
+  "vi": {
+    "cmd.tolerance.study.evaluate": "Đánh giá nghiên cứu dung sai"
+  },
+  "zh": {
+    "cmd.tolerance.study.evaluate": "评估公差研究"
+  }
+}

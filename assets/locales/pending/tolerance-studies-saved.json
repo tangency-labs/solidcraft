@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.tolerance.study.create": "Save Tolerance Study",
+    "cmd.tolerance.study.edit": "Edit Tolerance Study",
+    "cmd.tolerance.study.inspect": "Inspect Tolerance Study",
+    "cmd.tolerance.study.list": "List Tolerance Studies",
+    "cmd.tolerance.study.remove": "Remove Tolerance Study"
+  },
+  "ar": {
+    "cmd.tolerance.study.create": "حفظ دراسة التفاوتات",
+    "cmd.tolerance.study.edit": "تحرير دراسة التفاوتات",
+    "cmd.tolerance.study.inspect": "فحص دراسة التفاوتات",
+    "cmd.tolerance.study.list": "سرد دراسات التفاوتات",
+    "cmd.tolerance.study.remove": "إزالة دراسة التفاوتات"
+  },
+  "de": {
+    "cmd.tolerance.study.create": "Toleranzstudie speichern",
+    "cmd.tolerance.study.edit": "Toleranzstudie bearbeiten",
+    "cmd.tolerance.study.inspect": "Toleranzstudie untersuchen",
+    "cmd.tolerance.study.list": "Toleranzstudien auflisten",
+    "cmd.tolerance.study.remove": "Toleranzstudie entfernen"
+  },
+  "he": {
+    "cmd.tolerance.study.create": "שמירת מחקר סיבולות",
+    "cmd.tolerance.study.edit": "עריכת מחקר סיבולות",
+    "cmd.tolerance.study.inspect": "בדיקת מחקר סיבולות",
+    "cmd.tolerance.study.list": "רשימת מחקרי סיבולות",
+    "cmd.tolerance.study.remove": "הסרת מחקר סיבולות"
+  },
+  "ja": {
+    "cmd.tolerance.study.create": "公差スタディを保存",
+    "cmd.tolerance.study.edit": "公差スタディを編集",
+    "cmd.tolerance.study.inspect": "公差スタディを検査",
+    "cmd.tolerance.study.list": "公差スタディを一覧表示",
+    "cmd.tolerance.study.remove": "公差スタディを削除"
+  },
+  "ko": {
+    "cmd.tolerance.study.create": "공차 스터디 저장",
+    "cmd.tolerance.study.edit": "공차 스터디 편집",
+    "cmd.tolerance.study.inspect": "공차 스터디 검사",
+    "cmd.tolerance.study.list": "공차 스터디 목록",
+    "cmd.tolerance.study.remove": "공차 스터디 제거"
+  },
+  "vi": {
+    "cmd.tolerance.study.create": "Lưu nghiên cứu dung sai",
+    "cmd.tolerance.study.edit": "Sửa nghiên cứu dung sai",
+    "cmd.tolerance.study.inspect": "Kiểm tra nghiên cứu dung sai",
+    "cmd.tolerance.study.list": "Liệt kê nghiên cứu dung sai",
+    "cmd.tolerance.study.remove": "Xóa nghiên cứu dung sai"
+  },
+  "zh": {
+    "cmd.tolerance.study.create": "保存公差研究",
+    "cmd.tolerance.study.edit": "编辑公差研究",
+    "cmd.tolerance.study.inspect": "检查公差研究",
+    "cmd.tolerance.study.list": "列出公差研究",
+    "cmd.tolerance.study.remove": "移除公差研究"
+  }
+}
