@@ -410,7 +410,8 @@ pub(super) enum PairedBy {
     /// The names of the faces an Intersect section cuts ([`face_curve_identities`]).
     Face,
     /// The link follows one spline of another sketch by its id: it is that spline however many
-    /// points it has now, its start still the start and its end the end.
+    /// points it has now, and it runs as that does. What is on its ends goes by place
+    /// ([`spline_ends`]).
     SketchCurve,
 }
 
@@ -508,8 +509,7 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 }
 
 /// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
-/// names pair, or the ends of the one spline a link follows (`identities`, from
-/// [`named_curve_identities`]): a point is where its paired curves
+/// names pair (`identities`, from [`face_curve_identities`]): a point is where its paired curves
 /// put it when all of them that run through it agree, and no other point goes there. Where the
 /// curves through a point disagree (a corner between a face that moved and one that did not), the
 /// match by place stands, unless the point it found is another's by its faces. A line whose
@@ -520,7 +520,6 @@ fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identiti
         let pairs: Vec<(usize, usize)> = match (cur.get(*k), lay.curves.get(*j)) {
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(true) => vec![(*a0, *b1), (*a1, *b0)],
             (Some(LCurve::Line(a0, a1)), Some(LCurve::Line(b0, b1))) if *reverse == Some(false) => vec![(*a0, *b0), (*a1, *b1)],
-            (Some(LCurve::Spline(a0, a1, ..)), Some(LCurve::Spline(b0, b1, ..))) => vec![(*a0, *b0), (*a1, *b1)],
             (Some(LCurve::Circle(a, _)), Some(LCurve::Circle(b, _))) => vec![(*a, *b)],
             (Some(LCurve::Arc(a0, a1, a2)), Some(LCurve::Arc(b0, b1, b2))) => vec![(*a0, *b0), (*a1, *b1), (*a2, *b2)],
             _ => Vec::new(),
@@ -548,6 +547,24 @@ fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identiti
             *slot = Some(*new);
         } else if slot.is_some_and(|new| taken.contains(&new)) {
             *slot = None;
+        }
+    }
+}
+
+/// The ends of the one spline a link follows, in `map` (old layout point -> new layout point), where
+/// the match by place left them open: when one end was found, the other is the end that is left, and
+/// when none was, the start is the start. An opened or closed spline has another number of ends, so
+/// only the match by place tells there.
+fn spline_ends(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout) {
+    let ([LCurve::Spline(a0, a1, ..)], [LCurve::Spline(b0, b1, ..)]) = (cur, lay.curves.as_slice()) else { return };
+    if (a0 == a1) != (b0 == b1) {
+        return;
+    }
+    let is = |old: usize, new: usize| map.get(old).copied().flatten() == Some(new);
+    let ends = if is(*a0, *b1) || is(*a1, *b0) { [(*a0, *b1), (*a1, *b0)] } else { [(*a0, *b0), (*a1, *b1)] };
+    for (old, new) in ends {
+        if let Some(slot) = map.get_mut(old) {
+            slot.get_or_insert(new);
         }
     }
 }
@@ -665,7 +682,7 @@ impl Sketch {
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
-                if by != PairedBy::Edge {
+                if by == PairedBy::Face {
                     face_points(&mut map, cur, lay, &identities);
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
@@ -694,6 +711,14 @@ impl Sketch {
                 for (slot, held) in id_points.iter_mut().zip(&map) {
                     if held.is_some() {
                         *slot = *held;
+                    }
+                }
+                if by == PairedBy::SketchCurve {
+                    spline_ends(&mut id_points, cur, lay);
+                    for k in &held {
+                        if let (Some(slot), Some(found)) = (map.get_mut(*k), id_points.get(*k)) {
+                            *slot = *found;
+                        }
                     }
                 }
                 // Past the work bound no point was matched, and the curves are not either.

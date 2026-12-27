@@ -1,1 +1,3 @@
 | `crates/engine/src/tests/fixtures/projection-ids-named-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: closed splines projected into other sketches, lofted and extruded, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/projected-spline-refined-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a spline projected into another sketch, with a post on a point of it, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/refined-projection-used-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a closed spline projected into another sketch, then lofted, extruded and filleted, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
