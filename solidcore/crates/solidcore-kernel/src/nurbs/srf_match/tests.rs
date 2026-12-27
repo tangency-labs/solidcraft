@@ -418,3 +418,102 @@ fn degenerate_planes_and_boundaries_are_refused() {
         rows(1, 0.5)
     )));
 }
+
+/// A sheet leaving `x = 0` (its `u = 0` side) level, that side bent by up to `h` to both sides of
+/// the line it was meant for: a cubic along v, 9 long and 6 wide.
+fn wavering(h: f64) -> Surface {
+    let across = |x: f64| [[x, 0.0, 0.0], [x, 3.0, 0.0], [x, 6.0, 0.0], [x, 9.0, 0.0]];
+    let mut side = across(0.0);
+    side[1][2] = 4.0 * h;
+    side[2][2] = -4.0 * h;
+    bezier(&[&side, &across(2.0), &across(4.0), &across(6.0)])
+}
+
+/// A side a hair off a curve is put on it (solidcraft#41734): on a circle's arc no cubic follows,
+/// so its spans are halved until it lies there between its stations too. Nothing else of the
+/// sheet moves by more than the side did, and its far side not at all.
+#[test]
+fn a_side_off_its_curve_by_a_fit_s_error_is_put_on_it() {
+    // the arc of radius 5000 through the side's ends, 2e-3 off the line at its middle
+    let (r, half) = (5000.0_f64, 4.5_f64);
+    let low = (r * r - half * half).sqrt();
+    let onto = |p: Vec3| -> Result<Option<Vec3>> {
+        let centre = Vec3::new(0.0, half, -low);
+        let out = Vec3::new(0.0, p.y - centre.y, p.z - centre.z);
+        Ok(Some(centre + out * (r / out.length())))
+    };
+    let s = wavering(1e-3);
+    let made = side_onto(&s, Boundary::Left, 5e-3, 1e-9, onto)
+        .unwrap()
+        .unwrap();
+    for i in 0..=200 {
+        let v = f64::from(i) / 200.0;
+        let p = point(&made, 0.0, v).unwrap();
+        let off = (p - onto(p).unwrap().unwrap()).length();
+        assert!(off < 1e-9, "{off:e} off the arc at {v}");
+        for u in [0.0, 0.3, 0.7, 1.0] {
+            let moved = (point(&made, u, v).unwrap() - point(&s, u, v).unwrap()).length();
+            let most = 5e-3 * (1.0 - u).powi(3) + 1e-12;
+            assert!(moved <= most, "{moved:e} at ({u}, {v})");
+        }
+    }
+    // on it already, or farther than asked: left alone
+    assert!(side_onto(&made, Boundary::Left, 5e-3, 1e-9, onto)
+        .unwrap()
+        .is_none());
+    assert!(side_onto(&s, Boundary::Left, 1e-3, 1e-9, onto)
+        .unwrap()
+        .is_none());
+    // no curve there
+    assert!(side_onto(&s, Boundary::Left, 5e-3, 1e-9, |_| Ok(None))
+        .unwrap()
+        .is_none());
+}
+
+/// A sheet that leaves the plane `z = 0` along its side and passes it by 1e-5 beside it is kept
+/// behind it, moving no farther than asked; one that crosses it is not touched, nor is one that
+/// lies along it (solidcraft#41734).
+#[test]
+fn a_sheet_that_passes_a_plane_by_a_hair_is_kept_behind_it() {
+    let row = |x: f64, z: f64| [[x, 0.0, z], [x, 5.0, z], [x, 10.0, z]];
+    let sheet = |first: f64, last: f64| {
+        bezier(&[
+            &row(0.0, 0.0),
+            &row(2.0, first),
+            &row(4.0, last),
+            &row(6.0, 4.0 * last),
+        ])
+    };
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    for down in [up, -up] {
+        let s = sheet(4e-4, -1.0);
+        let made = kept_behind(&s, Vec3::new(0.0, 0.0, 0.0), down, 5e-5)
+            .unwrap()
+            .unwrap();
+        let (mut before, mut after, mut moved) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..=2000 {
+            // the hair is beside the side: within 1e-3 of it
+            let u = (f64::from(i) / 2000.0).powi(3);
+            let (a, b) = (point(&s, u, 0.4).unwrap(), point(&made, u, 0.4).unwrap());
+            before = before.max(a.z);
+            after = after.max(b.z);
+            moved = moved.max((b - a).length());
+        }
+        assert!(before > 1e-8, "the sheet passes the plane: {before:e}");
+        assert!(after <= 1e-12, "{after:e} past the plane");
+        assert!(moved <= 5e-5, "{moved:e}");
+    }
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    // it crosses: 0.4 past the plane
+    assert!(kept_behind(&sheet(1.0, -1.0), origin, up, 5e-5)
+        .unwrap()
+        .is_none());
+    // it lies along it
+    assert!(kept_behind(&sheet(1e-5, -1e-5), origin, up, 5e-5)
+        .unwrap()
+        .is_none());
+    // nothing of it is past it
+    assert!(kept_behind(&sheet(0.0, -1.0), origin, up, 5e-5)
+        .unwrap()
+        .is_none());
+}

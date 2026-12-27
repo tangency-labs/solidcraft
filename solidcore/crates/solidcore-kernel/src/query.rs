@@ -64,6 +64,7 @@ pub mod sheet_bend;
 pub mod tangent_edge;
 pub mod tangent_side;
 pub mod tess;
+pub mod tool_fit;
 pub mod tool_reach;
 pub mod trim_onto_domain;
 pub mod vertex_meet;
