@@ -984,6 +984,19 @@ fn a_kept_measurement_survives_its_bodies_becoming_components() {
     let rows = kept(&mut s);
     assert_eq!(rows.iter().map(|m| m["state"].as_str().unwrap()).collect::<Vec<_>>(), ["ok", "ok", "ok", "lost"], "{rows:?}");
     assert!(rows[2]["items"][0].get("occurrence").is_none(), "{}", rows[2]);
+    // Suppression is independent of undo. The sibling comes back in its own placement even
+    // when the design is opened without the transfer's undo step.
+    let transfer = s.doc.features.last().unwrap().id;
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert_eq!(kept(&mut reopened)[3]["state"], "lost");
+    run(&mut reopened, "timeline.suppress", json!({"feature":transfer,"suppressed":true}));
+    let restored = kept(&mut reopened);
+    assert_eq!(restored[3]["state"], "ok", "{restored:?}");
+    assert_eq!(restored[3]["items"][0]["occurrence"], json!([second]));
+    run(&mut reopened, "timeline.suppress", json!({"feature":transfer,"suppressed":false}));
+    assert_eq!(kept(&mut reopened)[3]["state"], "lost");
+
     // The step that moved the body taken back: where it was picked.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(kept(&mut s)[2]["items"][0]["occurrence"], json!([first]));

@@ -123,6 +123,7 @@ impl Scene {
         let mut there = all().filter(|p| moved(p) && Some(shared(p)) == most);
         if let (Some(found), None) = (there.next(), there.next())
             && item.path.get(shared(found)..).is_some_and(|rest| the_only_way(s, rest))
+            && !self.timeline.transferred_from(s, item.component, &item.body, item.maker)
         {
             return Ok(found);
         }
