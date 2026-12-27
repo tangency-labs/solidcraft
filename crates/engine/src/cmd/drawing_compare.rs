@@ -8,6 +8,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{DimensionKind, DimensionTolerance, LabelKind, Status};
 use solidcraft_doc::drawing::measure::Reading;
 use solidcraft_doc::ids;
+use solidcraft_geom::PlaneGeom;
 use solidcraft_sketch::{ConstraintKind, LinkSource};
 
 use super::CommandSpec;
