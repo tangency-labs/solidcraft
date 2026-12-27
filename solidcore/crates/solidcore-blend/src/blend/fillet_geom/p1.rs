@@ -4222,6 +4222,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
                 });
             };
             edited.def.bound = bound.max(proved);
+            edited.def.proved_with_room = false;
             **pb = edited;
         } else {
             let Some(bs) = b_spline_net_mut(to_surface) else {
