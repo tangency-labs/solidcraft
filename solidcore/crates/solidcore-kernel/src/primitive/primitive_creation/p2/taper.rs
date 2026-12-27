@@ -34,8 +34,8 @@
 //! the face is otherwise made as `CreateFaceFromSurface` makes it.
 
 use super::taper_walls::{
-    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, CornerRefusal,
-    TaperCornerRefusal, WallsInput,
+    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, ClosingPart,
+    CornerRefusal, TaperCornerRefusal, WallClosing, WallsInput,
 };
 use super::{as_bspline, PrimitiveCreationAccess};
 use crate::curve::composite_curve::{
@@ -61,7 +61,7 @@ use crate::primitive::primitive_creation::p3::{
     ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
 };
 use crate::surface::surface::Surface;
-use crate::topology::BrepId;
+use crate::topology::{BrepId, RegionId};
 
 const OP: &str = "primitive::primitive_creation::p2::taper";
 const SURFACE_INTERSECTION_OP: &str =
@@ -186,6 +186,18 @@ struct TaperState {
     missing_faces: bool,
 }
 
+/// How a drafted extrusion matches the edges of walls that meet along exact seams (not
+/// upstream, #32256).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeMatching {
+    /// Within the tolerance itself: a far cap wider than the tolerance keeps its sides.
+    Exact,
+    /// Within twice the tolerance and more, as upstream matches any faces: the sides of a far
+    /// cap narrower than that are taken for one another, and the cap closes to an edge or a
+    /// point.
+    Wide,
+}
+
 impl PrimitiveCreation {
     /// Extrude the chain of `curves` by `height` along `normal` with a draft of
     /// `draft_angle_deg` (`CreateTaperExtrude`): 0 is along the normal; only the sign
@@ -257,6 +269,38 @@ impl PrimitiveCreation {
         normal: &mut Vec3,
         corner: OffsetCornerType,
     ) -> Result<Option<CornerRefusal>> {
+        self.create_taper_extrude_matching(
+            a,
+            brep,
+            curves,
+            height,
+            draft_angle_deg,
+            end_caps,
+            normal,
+            corner,
+            EdgeMatching::Wide,
+        )
+    }
+
+    /// [`Self::create_taper_extrude_with_refusal`] with the way the edges of exact walls are
+    /// matched as an argument (not upstream, #32256). Profiles without exact walls (no sharp
+    /// corner, or a rule that rounds or offsets it) are built the same either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_taper_extrude_with_refusal`].
+    pub fn create_taper_extrude_matching(
+        &mut self,
+        a: &mut impl PrimitiveCreationAccess,
+        brep: BrepId,
+        curves: Vec<Curve>,
+        height: f64,
+        draft_angle_deg: f64,
+        end_caps: i32,
+        normal: &mut Vec3,
+        corner: OffsetCornerType,
+        matching: EdgeMatching,
+    ) -> Result<Option<CornerRefusal>> {
         // init SmPrimitiveCreation memory
         self.init_entity_maps();
         if self.region().is_none() {
@@ -283,6 +327,7 @@ impl PrimitiveCreation {
             end_caps,
             normal,
             corner,
+            matching,
         );
         a.delete_brep(scratch);
         a.set_editing(brep, editing)?;
@@ -301,6 +346,7 @@ fn taper(
     end_caps: i32,
     normal: &mut Vec3,
     corner: OffsetCornerType,
+    matching: EdgeMatching,
 ) -> Result<Option<CornerRefusal>> {
     a.set_editing(scratch, true)?;
 
@@ -446,6 +492,12 @@ fn taper(
 
     let mut empty_offsets = false;
     let mut trim_curves: Vec<Curve> = Vec::new();
+    // Not upstream (#32256): the walls that keep their curvature, or continue as their tangent
+    // planes, are bounded by curves two neighbours share, and the far cap by the walls' own far
+    // edges. Nothing between them is further apart than the tolerance, so they are chained,
+    // capped and stitched within it. At twice it, a far cap 0.00002 wide lost its sides to one
+    // another.
+    let exact_walls = matching == EdgeMatching::Exact && (keep_curvature || tangent_planes);
 
     if (keep_curvature || tangent_planes) && (!height.is_finite() || height.abs() <= brep_tol) {
         // the far end lies on the profile within the tolerance (no walls to build), or
@@ -470,6 +522,7 @@ fn taper(
             offset,
             side: direction,
             tol: brep_tol,
+            exact: exact_walls,
         },
     )?;
     if closes {
@@ -491,15 +544,22 @@ fn taper(
                 offset,
                 side: direction,
                 tol: brep_tol,
+                exact: exact_walls,
             },
         )?;
         match walls {
             Err(refusal) => return Ok(Some(refusal)),
             Ok(far_curves) => trim_curves = far_curves,
         }
-        a.stitch_faces(scratch, brep_tol)?;
-        let faces = a.faces(scratch)?;
-        a.copy_faces_into(scratch, &faces, brep)?;
+        if exact_walls {
+            a.stitch_exact_faces(scratch, brep_tol)?;
+            let faces = a.faces(scratch)?;
+            a.copy_exact_faces_into(scratch, &faces, brep)?;
+        } else {
+            a.stitch_faces(scratch, brep_tol)?;
+            let faces = a.faces(scratch)?;
+            a.copy_faces_into(scratch, &faces, brep)?;
+        }
     } else {
         // offset the composite curve - extend convex joints and intersect concave ones
         let params = OffsetParams {
@@ -524,7 +584,7 @@ fn taper(
         // walls that meet across the profile before the far end (#18452): refused at the
         // lowest height where they meet
         if let Some(at) = offset_junction(a.kernel(brep)?, &trimmed, 2.0 * zone_tol)? {
-            let corner = walls_meet(
+            let (corner, share) = walls_meet(
                 a.kernel(brep)?,
                 &composite,
                 direction,
@@ -536,6 +596,7 @@ fn taper(
             return Ok(Some(CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
                 corner,
+                closes: WallClosing::below_far_end(share, ClosingPart::Other),
             }));
         }
 
@@ -646,8 +707,7 @@ fn taper(
     let region = (brep, a.infinite_region(brep)?);
     if end_caps == 1 || end_caps == 3 {
         crvs_cleanup(a.kernel(brep)?, &mut input, brep_tol)?;
-        let mut face = None;
-        match a.planar_face(region, input, brep_tol, &mut face) {
+        match cap(a, region, input, brep_tol, exact_walls) {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             _ => {}
         }
@@ -657,8 +717,14 @@ fn taper(
         let chained = fix_chain_curves_list(
             a.kernel(brep)?,
             trim_curves.into_iter().map(Some).collect(),
-            2.0 * zone_tol,
-            true,
+            if exact_walls {
+                zone_tol
+            } else {
+                2.0 * zone_tol
+            },
+            // (the exact walls' far edges are one each: the last side of a square cap was taken
+            // for the one before it, their midpoints within the tolerance)
+            !exact_walls,
         )?;
         let mut rest = chained.curves;
         let mut loops = Vec::new();
@@ -679,8 +745,7 @@ fn taper(
             faces = if all.is_empty() { vec![] } else { vec![all] };
         }
         for chain in faces {
-            let mut face = None;
-            match a.planar_face(region, chain, brep_tol, &mut face) {
+            match cap(a, region, chain, brep_tol, exact_walls) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 _ => {}
             }
@@ -689,8 +754,28 @@ fn taper(
 
     // clean up the Brep
     a.shrink_geometry(brep)?;
-    a.stitch_and_orient(brep)?;
+    if exact_walls && end_caps == 3 {
+        a.stitch_and_orient_exact(brep)?;
+    } else {
+        a.stitch_and_orient(brep)?;
+    }
     Ok(None)
+}
+
+/// The planar cap bounded by `curves`, in `region`; with `exact`, curves that run end to end by
+/// construction (`PrimitiveAccess::exact_planar_face`).
+fn cap(
+    a: &mut impl PrimitiveCreationAccess,
+    region: (BrepId, RegionId),
+    curves: Vec<Curve>,
+    tol: f64,
+    exact: bool,
+) -> Result<()> {
+    if exact {
+        return a.exact_planar_face(region, curves, tol).map(drop);
+    }
+    let mut face = None;
+    a.planar_face(region, curves, tol, &mut face)
 }
 
 /// Where three or more of the trimmed offset pieces `pieces` end at one point (within
@@ -726,7 +811,7 @@ const MEETING_HALVINGS: u32 = 100;
 /// fraction `f` of the height is the profile offset by `f` of the far end's offset, so the
 /// lowest fraction whose section has such a junction is halved to, until the bracket is
 /// within the B-rep's tolerance `tol` of the height, and the junction there is moved up by
-/// that fraction of `translation`, the height.
+/// that fraction of `translation`, the height; with that fraction.
 fn walls_meet(
     k: &Kernel,
     composite: &CompositeCurve,
@@ -735,7 +820,7 @@ fn walls_meet(
     at: Point3,
     translation: Vec3,
     tol: f64,
-) -> Result<Point3> {
+) -> Result<(Point3, f64)> {
     let height = translation.length();
     let mut f_lo = 0.0;
     let mut f_hi = 1.0;
@@ -761,7 +846,7 @@ fn walls_meet(
             None => f_lo = f,
         }
     }
-    Ok(point + f_hi * translation)
+    Ok((point + f_hi * translation, f_hi))
 }
 
 /// The missing-face fallback: ruled surfaces of the untrimmed offsets in

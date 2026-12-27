@@ -69,7 +69,9 @@ mod winit_pointers;
 mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
+use solidcraft_ui_egui::recovery_ui::Startup;
 use solidcraft_ui_egui::save_job::SaveAsEnd;
+use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
@@ -312,7 +314,7 @@ impl eframe::App for App {
         // Before the starting page returns, so a signal during the setup closes the app too.
         #[cfg(unix)]
         if system_quit::requested() {
-            self.solve.quit_requested = true;
+            self.solve.force_close();
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);
@@ -380,18 +382,12 @@ impl eframe::App for App {
         self.pointers.attach_x11(window, move || wake.request_repaint());
         self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
-        for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
-            self.solve.open_chosen_file(&f);
+        if !self.solve.file_picker_busy() {
+            self.solve.open_handed_files(open_documents::take().into_iter().map(|f| (f, false)));
         }
         // Files other launches handed over (single_instance.rs).
         if !self.solve.file_picker_busy() {
-            for (f, read_only) in single_instance::take() {
-                if read_only {
-                    self.solve.open_chosen_file_read_only(&f);
-                } else {
-                    self.solve.open_chosen_file(&f);
-                }
-            }
+            self.solve.open_handed_files(single_instance::take());
             // Workshop links: from this launch's command line, another launch or macOS.
             for link in single_instance::take_links() {
                 solidcraft_ui_egui::workshop::open_link(&mut self.solve, ctx, &link);
@@ -447,12 +443,17 @@ impl eframe::App for App {
         #[cfg(target_os = "windows")]
         {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, solidcraft_ui_egui::prefs::BrowserScrollWheel::Automatic) {
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
             }
         }
         // Wayland shows the last program's cursor until the window sets its own again (#16581).
         solidcraft_ui_egui::window_chrome::reapply_cursor_on_return(ctx, raw);
+        // The user may have adjusted the speed in System Settings while we were inactive.
+        #[cfg(target_os = "macos")]
+        if raw.events.contains(&egui::Event::WindowFocused(true)) {
+            macos_double_click_interval(ctx, objc2_app_kit::NSEvent::doubleClickInterval());
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             menu.raw_input_hook(&mut self.solve, ctx, raw);
@@ -558,6 +559,7 @@ impl eframe::App for App {
         // backend retry), and a new graphics API is confirmed only once it drew the view.
         if !self.up && self.frames >= 2 && self.setup.settled() {
             self.up = true;
+            solidcraft_ui_egui::recovery_ui::app_up(&mut self.solve);
             mark("app up (3D view ready)");
             solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
             if let Some((path, attempt)) = self.backend_attempt.take()
@@ -604,6 +606,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // The quit is under way: a crash from here on (a driver tearing down) starts nothing again.
         watchdog::leaving();
+        // Before the picture captures close below: a recent design whose build then finds no renderer is one cut off,
+        // not one without a picture. The mark it leaves has until `start_next` to go.
+        self.solve.stop_home_pictures(std::time::Duration::ZERO);
         // Closed from the start page before the 3D view was ready: as a close from the starting
         // page, a close the user asked for is no failed start (#1210), nor is an OOM loss (#23651).
         if let Some(dir) = self.starting.take() {
@@ -659,6 +664,11 @@ impl eframe::App for App {
         for handle in agent_waits {
             let _ = handle.join();
         }
+        // The background programs quitting ended, so that an update can replace the
+        // installation (update::at_quit): gone before the next start begins.
+        if let Some(handle) = solidcraft_ui_egui::update::at_quit::take_ending(&mut self.solve) {
+            let _ = handle.join();
+        }
         // Before a restart (`App::start_next`) starts the next instance, which would otherwise get
         // nothing from the 3D mouse driver (`solidcraft_3dx_client::stop`).
         #[cfg(target_os = "macos")]
@@ -691,6 +701,7 @@ impl App {
 
     /// The next start, after a lost device or into an update or a graphics restart, if one is due.
     fn start_next(&mut self) {
+        self.solve.stop_home_pictures(std::time::Duration::from_millis(500));
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
@@ -890,7 +901,7 @@ impl App {
         solidcraft_engine::crash::phase(&format!("graphics device lost: {reason}"));
         gpu.lost_at = Some(device_lost::now_secs());
         gpu.reason = reason;
-        self.solve.quit_requested = true;
+        self.solve.force_close();
         // A full-graphics launch that lost its device to a driver reset failed, even after it
         // proved itself. An out-of-memory loss is not a driver failure: clear the trial flag
         // instead of forcing the next launch onto software rendering (#23651).
@@ -1176,6 +1187,21 @@ fn dialog_patterns(ext: &str) -> Vec<String> {
     if cfg!(target_os = "macos") { io::dialog_last_extensions(ext) } else { io::dialog_patterns(ext) }
 }
 
+/// The filters a file dialog is given. macOS's panel (`one_list`) allows the extensions of all of
+/// them together, and takes a folder ending in one (`spring_1.17x0.47`) for a file, which cannot
+/// be browsed. So where they hold a bare number, a Creo file's version, it is given none: every
+/// file can be picked, and opening one says what it is not.
+fn dialog_filters(filters: Vec<(String, Vec<String>)>, one_list: bool) -> Vec<(String, Vec<String>)> {
+    let version = |ext: &String| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit());
+    if one_list && filters.iter().any(|(_, exts)| exts.iter().any(version)) { Vec::new() } else { filters }
+}
+
+/// The dialog with [`dialog_filters`] for this system.
+fn add_dialog_filters(dialog: rfd::AsyncFileDialog, filters: Vec<(String, Vec<String>)>) -> rfd::AsyncFileDialog {
+    let filters = dialog_filters(filters, cfg!(target_os = "macos"));
+    filters.into_iter().fold(dialog, |dialog, (label, exts)| dialog.add_filter(label, &exts))
+}
+
 /// Extensions as given and in lower and upper case, each once (Linux dialogs match case).
 fn any_case(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
@@ -1190,13 +1216,16 @@ fn any_case(exts: &[&str]) -> Vec<String> {
 }
 
 /// Linux file dialogs match patterns by case, so each extension goes in as lower and upper
-/// case, plus FreeCAD's own mixed casing.
+/// case, plus the mixed casing FreeCAD and packed STEP files (`.stpZ`) use.
 fn case_variants(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
         let mut forms: Vec<String> = dialog_patterns(e).iter().flat_map(|p| [p.to_ascii_lowercase(), p.to_ascii_uppercase()]).collect();
         if e.eq_ignore_ascii_case("fcstd") {
             forms.push("FCStd".into());
+        }
+        if let Some(step @ ("stp" | "step")) = e.strip_suffix('z') {
+            forms.push(format!("{step}Z"));
         }
         for v in forms {
             if !all.contains(&v) {
@@ -1208,7 +1237,8 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
 }
 
 /// The open dialog's filters: the command's groups first, then everything the app opens.
-fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+fn with_open_filters(dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+    let mut offered: Vec<(String, Vec<String>)> = Vec::new();
     for filter in filters {
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         let label = if filter.label.is_empty() {
@@ -1216,7 +1246,7 @@ fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_
         } else {
             filter.label.clone()
         };
-        dialog = dialog.add_filter(label, &case_variants(&extensions));
+        offered.push((label, case_variants(&extensions)));
     }
     // The groups come from the format registry, so a new format joins this dialog by itself.
     // Installed importer plugins read more kinds of file: they join "everything" and add
@@ -1226,15 +1256,16 @@ fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_
     for (_, exts) in &plugins {
         everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
     }
-    dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
+    offered.push((solidcraft_ui_egui::tr!("file.open.drawing_filter").to_string(), case_variants(&everything)));
     for (label, exts) in io::formats::import_filters(true) {
-        dialog = dialog.add_filter(label, &case_variants(&exts));
+        offered.push((label.to_string(), case_variants(&exts)));
     }
     for (label, exts) in &plugins {
         let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
-        dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
+        offered.push((label.clone(), case_variants(&exts)));
     }
-    dialog.add_filter("All files", &["*"])
+    offered.push(("All files".to_string(), vec!["*".to_string()]));
+    add_dialog_filters(dialog, offered)
 }
 
 /// egui's root Ui spans the whole viewport, including native safe areas. Lay out the app
@@ -1244,6 +1275,14 @@ fn content_ui(app: &mut SolveApp, ui: &mut egui::Ui) {
     let above = egui::Rect::from_min_max(ui.max_rect().min, egui::pos2(ui.max_rect().right(), content.top()));
     ui.painter().rect_filled(above, 0.0, solidcraft_theme::Tokens::get().app_bar);
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| app.ui(ui));
+}
+
+/// AppKit can return zero without a window server. Keep egui's current interval in that case.
+#[cfg(target_os = "macos")]
+fn macos_double_click_interval(ctx: &egui::Context, seconds: f64) {
+    if seconds.is_finite() && seconds > 0.0 {
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = seconds);
+    }
 }
 
 /// macOS full screen: AppKit moves the title bar (the traffic lights) into a window of its own
@@ -1333,12 +1372,12 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer_all(future.await) })
         })),
         // One kind of file (the agent chat's attachments): only the types it names, as given and in
-        // lower and upper case (Linux dialogs match case; macOS allows just the listed types).
+        // lower and upper case (Linux dialogs match case; macOS allows just the listed types, unless
+        // they hold Creo versions: see `dialog_filters`).
         pick_file: Some(Box::new(move |label: &str, exts: &[&str]| {
-            let all = any_case(exts);
-            let all: Vec<&str> = all.iter().map(String::as_str).collect();
             // Any other file attaches by reference, so the list is not the only choice.
-            let future = file_folder.start(DialogKind::Open, file_parent.clone()).add_filter(label, &all).add_filter("All files", &["*"]).pick_file();
+            let filters = vec![(label.to_string(), any_case(exts)), ("All files".to_string(), vec!["*".to_string()])];
+            let future = add_dialog_filters(file_folder.start(DialogKind::Open, file_parent.clone()), filters).pick_file();
             let folder = file_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
         })),
@@ -1348,9 +1387,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         pick_files: Some(Box::new(move |label: &str, exts: &[&str]| {
             let mut dialog = files_folder.start(DialogKind::Open, files_parent.clone());
             if !exts.is_empty() {
-                let all = any_case(exts);
-                let all: Vec<&str> = all.iter().map(String::as_str).collect();
-                dialog = dialog.add_filter(label, &all);
+                dialog = add_dialog_filters(dialog, vec![(label.to_string(), any_case(exts))]);
             }
             let future = dialog.pick_files();
             let folder = files_folder.clone();
@@ -1455,28 +1492,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
         ticket_secrets: Some(std::sync::Arc::new(Keychain("SolidCraft tickets"))),
-        show_in_folder: Some(Box::new(|path| {
-            let folder = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new("."));
-            let mut command = std::process::Command::new(if cfg!(target_os = "windows") {
-                "explorer"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            });
-            command.arg(folder);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
-            }
-            if let Ok(mut child) = command.spawn() {
-                // The folder is open either way; a reaper thread the system refuses must not crash the app.
-                let _ = std::thread::Builder::new().name("show in folder reaper".into()).spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        })),
+        show_in_folder: Some(Box::new(open_with::show_in_folder)),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),
@@ -1539,7 +1555,7 @@ fn agent_http_response(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest)
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 3600))))
+        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 86_400))))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent("SolidCraft")
         .max_redirects(0)
@@ -1715,7 +1731,7 @@ fn tickets_call(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Res
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 3600))))
+        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 86_400))))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent(concat!("SolidCraft/", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
@@ -1969,9 +1985,11 @@ pub use solidcraft_cli::register_kernel;
 pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
-    // crates, so a new commit rebuilds only the programs.
+    // The commit, build date and evaluation source, stamped in the CLI crate (its build_stamp.rs
+    // and evaluation_source.rs), not in the library crates, so a new commit or modelling edit
+    // rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
@@ -2535,6 +2553,8 @@ pub fn run() -> eframe::Result {
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        macos_double_click_interval(&cc.egui_ctx, objc2_app_kit::NSEvent::doubleClickInterval());
         #[cfg(target_os = "windows")]
         solidcraft_ui_egui::revision_dialog::set_local_offset_source(local_zone::offset_seconds);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
@@ -2733,6 +2753,7 @@ pub fn run() -> eframe::Result {
                 setup = setup.beside(move |a: &mut App, ctx| view_step(a, ctx, &gpu_setup));
             }
         }
+        let mut scan = None;
         let setup = setup
             .then(if opening { "starting.design" } else { "" }, move |a: &mut App, _ctx| {
                 solidcraft_engine::crash::phase("design");
@@ -2752,14 +2773,8 @@ pub fn run() -> eframe::Result {
                 // Lock files next to open designs: a design open on another computer says so (#5467),
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
-                for (i, f) in files.iter().enumerate() {
-                    // After a crash, the files the first start opened read-only open read-only again.
-                    if i < read_only_count || launch_read_only.contains(f) {
-                        app.open_chosen_file_read_only(f);
-                    } else {
-                        app.open_chosen_file(f);
-                    }
-                }
+                // After a crash, the files the first start opened read-only open read-only again.
+                app.open_handed_files(files.iter().enumerate().map(|(i, f)| (f.clone(), i < read_only_count || launch_read_only.contains(f))));
                 // No file and no sample: the empty design takes Units of new designs (#1205).
                 // An opened file and the sample part keep the units they were saved or built with.
                 if files.is_empty() && !sample {
@@ -2772,18 +2787,30 @@ pub fn run() -> eframe::Result {
                     app.home.show(rev);
                 }
             })
-            .then("starting.recovery", move |a: &mut App, _ctx| {
+            .until("starting.recovery", move |a: &mut App, _ctx| {
                 solidcraft_engine::crash::phase("recovery");
                 let app = &mut a.solve;
                 // Autosave, and offer what crashed sessions left behind.
                 if let Some(dir) = recovery_dir.as_ref() {
-                    solidcraft_ui_egui::recovery_ui::start(app, dir, std::time::Duration::MAX);
+                    // Keep drawing the starting page during folder I/O. No autosave or
+                    // restore runs against a partial scan, even on a slow drive.
+                    if scan.is_none() {
+                        match spawn_recovery_scan(dir.clone(), _ctx.clone(), wake.clone()) {
+                            Ok(worker) => scan = Some(worker),
+                            Err(error) => log::warn!("recovery: scanning on the window thread: {error}"),
+                        }
+                    }
+                    let startup = match scan.as_ref().map(Worker::poll) {
+                        Some(Poll::Running) => return false,
+                        Some(Poll::Done(result)) => result,
+                        Some(Poll::Failed) | None => Startup::scan(dir),
+                    };
+                    startup.install(app, std::time::Duration::MAX);
                     solidcraft_ui_egui::prefs::set_autosave(app);
                     // The copies follow every change, so a start after a crash loses nothing.
                     if let Some(autosave) = app.autosave.as_mut() {
                         autosave.keep_current = true;
                     }
-                    solidcraft_engine::recovery::prune_open_designs(dir);
                     // After a crash: its unsaved designs come back without asking.
                     if let Some(runs) = &restore {
                         solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
@@ -2821,6 +2848,7 @@ pub fn run() -> eframe::Result {
                 }
                 mark("app created");
                 solidcraft_engine::crash::phase("first frame");
+                true
             });
         Ok(App {
             // Before `app` moves: the settings as read, already on disk.
@@ -2886,6 +2914,30 @@ pub fn run() -> eframe::Result {
         }
         r => r,
     }
+}
+
+fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: control_server::Wake) -> std::io::Result<Worker<Startup>> {
+    Worker::spawn_with_wake(
+        "recovery scan",
+        move || {
+            // A control request can arrive while setup still blocks app logic. A covered
+            // window may get no frame for a repaint, so resume logic directly too.
+            wake.run_logic_now();
+            ctx.request_repaint();
+        },
+        move || Startup::scan(&folder),
+    )
+}
+
+#[test]
+fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    let h = solidcraft_ui_egui::scenario::Harness::new();
+    let wake = control_server::Wake::default();
+    let (tx, woken) = std::sync::mpsc::channel();
+    wake.set(move || tx.send(()).unwrap());
+    let scan = spawn_recovery_scan(h.dir.join("recovery"), h.ctx.clone(), wake).unwrap();
+    woken.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert!(matches!(scan.poll(), Poll::Done(_)));
 }
 
 /// What the 3D view's setup step needs from the window's graphics device.
@@ -2964,7 +3016,6 @@ fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
 ///
 /// [`Worker`]: solidcraft_ui_egui::starting::Worker
 fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
-    use solidcraft_ui_egui::starting::{Poll, Worker};
     let gpu_meshing = !a.solve.cpu_meshing;
     let (scene_samples, depth_bits) = (gpu.scene_samples, gpu.depth_bits);
     let build = move |rs: &eframe::egui_wgpu::RenderState| {
@@ -3673,7 +3724,7 @@ mod prefs_writer_tests {
         let now = Instant::now();
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
         assert_eq!(disk.flushes, 0, "the settings read at start are not written again");
-        app.preferences.navigator_style = NavigatorStyle::Custom;
+        app.preferences.navigation.navigator_style = NavigatorStyle::Custom;
         app.preferences.display_quality = "fine".into();
         assert!(writer.due(true, now), "a frame with input is checked");
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
@@ -3685,7 +3736,7 @@ mod prefs_writer_tests {
         let mut next = new_app();
         let stored = solidcraft_ui_egui::prefs::stored(|k| disk.flushed.get(k).cloned()).expect("settings on disk");
         next.load_prefs(&stored);
-        assert_eq!(next.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(next.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert_eq!(next.preferences.display_quality, "fine");
         assert!(disk.flushed.contains_key(STORAGE_KEY));
     }
@@ -3828,7 +3879,21 @@ mod dialog_folder_tests {
         }
         assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
         assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
+        assert_eq!(super::case_variants(&["stpz"]), ["stpz", "STPZ", "stpZ"]);
         assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
+    }
+
+    /// #37777: macOS's panel took a folder such as `spring_1.17x0.47` for a file, `47` being one
+    /// of Creo's version numbers among the allowed extensions. It is given no list then.
+    #[test]
+    fn the_macos_dialog_gets_no_list_that_would_close_numbered_folders() {
+        let filters = |ext: &str| vec![("Parts".to_string(), vec!["step".to_string()]), ("Creo".to_string(), vec![ext.to_string()])];
+        assert!(super::dialog_filters(filters("47"), true).is_empty(), "one number anywhere closes folders");
+        assert_eq!(super::dialog_filters(filters("47"), false), filters("47"), "other systems keep their list");
+        // A digit among letters is no version number.
+        for ext in ["3mf", "*", "prt.1*", ""] {
+            assert_eq!(super::dialog_filters(filters(ext), true), filters(ext), "{ext:?}");
+        }
     }
 
     /// #7756: a file dialog opens where the last one left off, not in the home folder.
@@ -3967,6 +4032,18 @@ mod dialog_folder_tests {
 
 #[cfg(test)]
 mod viewport_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uses_the_system_double_click_interval_when_available() {
+        let ctx = eframe::egui::Context::default();
+        for seconds in [0.15, 0.5] {
+            super::macos_double_click_interval(&ctx, seconds);
+            assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), seconds);
+        }
+        super::macos_double_click_interval(&ctx, 0.0);
+        assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), 0.5);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_preserves_the_bundle_icon_instead_of_setting_a_runtime_bitmap() {

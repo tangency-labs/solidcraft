@@ -88,6 +88,7 @@ pub(super) fn clear(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.stage.clear";
     let input: ClearParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    super::require_saved_setup(s, &input.name, command)?;
     setup.stage = Stage::default();
     reply(command, save(s, input.name, setup, command)?)
 }
