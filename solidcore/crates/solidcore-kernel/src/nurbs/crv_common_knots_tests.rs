@@ -1,4 +1,5 @@
 use super::*;
+use crate::nurbs::crv_deviation::certified_distance;
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
 
 fn pt(x: f64, y: f64, z: f64) -> CPoint {
@@ -448,8 +449,8 @@ fn a_knot_vector_not_the_curves_is_refused_before_it_is_moved() {
 /// smooths, once for each of the five knots of the union it bounds, and once for each of its four
 /// removal steps (0.3, 0.5 and 0.6 go, then none is left): 14. Its certificates, two of each row,
 /// poll as they cut: one for each knot put in, each piece and each pair, so with 4 and 3 spans in
-/// the rows at least 2 · (4 + 3) pairs more, 28 at the least. Counting changes nothing; cancelled at any one of its polls it stops there; and fuel for every poll is
-/// enough, one unit less is not.
+/// the rows at least 2 · (4 + 3) pairs more, 28 at the least. Counting changes nothing; cancelled
+/// at any one of its polls it stops there; and fuel for every poll is enough, one unit less is not.
 #[test]
 fn the_reduction_stops_at_any_poll_and_charges_each() {
     let given = [
