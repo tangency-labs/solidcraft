@@ -31,6 +31,7 @@
 //! | [`Ellipse::intersect_with_ellipse`], [`EllipseIntersection`] | `IntersectWithEllipse`                |
 //! | [`Ellipse::intersect_with_line`]                  | `IntersectWithLine`                              |
 //! | [`Ellipse::is_circle`], [`Ellipse::is_degenerate`] | `IsCircle`, `IsDegenerate`                      |
+//! | [`Ellipse::touch_of_circles`]                     | no counterpart (the contact rule)                |
 //! | [`Ellipse::transform`]                            | `Transform`                                      |
 //! | [`Ellipse::is_kind_of`]                           | `IsKindOf`                                       |
 //! | [`Ellipse::TYPE`], [`Ellipse::type_code`], [`Ellipse::class_type`], [`Ellipse::type_string`], [`Ellipse::class_string`] | `GetType`, `GetClassType`, `GetTypeString`, `GetClassString` (`SM_COMMON`) |
@@ -1310,6 +1311,44 @@ impl Ellipse {
 
         // TRUE when radii are equal
         (self.x_radius() - self.y_radius()).abs() < scaled_zero
+    }
+
+    /// Not upstream: where this ellipse and `other` are circles in one plane (normals parallel
+    /// within the angle of the circles' own intersection, the second centre on the first plane
+    /// within `tol`) that the contact rule takes for touching, their touching point
+    /// ([`circle_coplanar_circle_intersect_in_contact`] with the near-miss band `tol` and the
+    /// contact tolerance `contact`); `None` for any other pair.
+    ///
+    /// # Errors
+    ///
+    /// Those of the circles' intersection.
+    pub fn touch_of_circles(&self, other: &Self, tol: f64, contact: f64) -> Result<Option<Point3>> {
+        if !self.is_circle() || !other.is_circle() {
+            return Ok(None);
+        }
+        let (c1, n1, r1) = (
+            self.position.origin(),
+            self.position.z_axis(),
+            self.x_radius(),
+        );
+        let (c2, n2) = (other.position.origin(), other.position.z_axis());
+        if n1.cross(n2).length() > EFF_ZERO_SQRT || (c2 - c1).dot(n1).abs() > tol {
+            return Ok(None);
+        }
+        Ok(
+            match circle_coplanar_circle_intersect_in_contact(
+                n1,
+                c1,
+                r1,
+                c2,
+                other.x_radius(),
+                tol,
+                contact,
+            )? {
+                CircleCircle::Tangent(touch) => Some(touch),
+                _ => None,
+            },
+        )
     }
 
     /// True when the larger radius is below half of `tol` or the arc (larger radius

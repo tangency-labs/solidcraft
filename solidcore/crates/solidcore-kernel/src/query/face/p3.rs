@@ -96,6 +96,13 @@
 //!   reads a point on an edge only within the edge's own: a curve that leaves the vertex along
 //!   an edge to a high order, and that lies on its surfaces only to its own larger tolerance (a
 //!   curvature round's end rib), was classified by the side its fit's error took (#21178).
+//! - **Circles that touch at a vertex.** `SectorClassifyCurveOn` reads the secants of the second
+//!   edge use and of the curve from the first edge use's end at the vertex. Where either one's
+//!   circle and the first edge use's touch by the contact rule (two circles in one plane that
+//!   overlap past touching by up to the contact tolerance touch at one point, as the boolean reads
+//!   them), its ends lie up to that tolerance off the other's, and its secants are read from its
+//!   own end. From the other end the offset leans a secant to the side of the overlap, against the
+//!   touch, and two nested circles part so slowly that the steps never see past it.
 //! - **The turn round a sliver's tip (#10564).** `SectorClassifyCurveOn` reads a sector whose
 //!   bounding tangents lie under 1e-3 rad apart as too small to hold the curve. Upstream takes
 //!   the unsigned angle between them, so the sector that is all the turn but a sliver (the
@@ -179,7 +186,9 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::point_set::PointContainment;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::OperandObject;
-use crate::geom::tol::{is_degenerate_vec3, scaled_zero2, xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{
+    contact_tol_3d, is_degenerate_vec3, scaled_zero2, xsect_tol_3d_from_zones, zone_tol3d,
+};
 use crate::geom::vector2d::Vec2;
 use crate::heal::face_props::{ClassifyLoopIo, ContainmentType, FaceProps, LoopObject, SS_NONE};
 use crate::heal::face_props::{SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -4290,6 +4299,26 @@ fn turns_at(k: &Kernel, curve: &Curve, t: f64) -> Result<bool> {
     Ok(left.distance(right) > EFF_ZERO_SQRT)
 }
 
+/// Not upstream: whether `a` and `b` are circles in one plane that the contact rule takes for
+/// touching ([`Ellipse::touch_of_circles`] with the near-miss band `tol` and
+/// [`contact_tol_3d`], as the boolean reads two edges' circles). A pair whose touch cannot be read
+/// is no touch.
+///
+/// # Errors
+///
+/// An unported or cancelled call, which the circles' intersection makes none of.
+///
+/// [`Ellipse::touch_of_circles`]: crate::curve::ellipse::Ellipse::touch_of_circles
+fn circles_touch(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+    let (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) = (a.kind(), b.kind()) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        ignored(a.touch_of_circles(b, tol, contact_tol_3d(k)))?,
+        Some(Some(_))
+    ))
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -4453,7 +4482,11 @@ pub fn sector_classify_curve_on(
     let mut min_dist = crate::math::BIG_DOUBLE;
     let mut first_max_dist = crate::math::BIG_DOUBLE;
     let mut inside_last = false;
+    // where the later rounds' secants start: the first edge use's end (`sFirstPnt1`), and for
+    // the second edge use and the curve their own ends where those touch it ([`circles_touch`])
     let mut first_pnt1 = Vec3::UNDEF;
+    let mut first_pnt2 = Vec3::UNDEF;
+    let mut first_curve_pnt = Vec3::UNDEF;
 
     // until the classification is complete
     while !done {
@@ -4536,6 +4569,28 @@ pub fn sector_classify_curve_on(
             if all_lines && first_max_dist > curve_zone_tol_3d / 1000.0 {
                 all_lines = false;
             }
+
+            // Not upstream: at a vertex, the second edge use's secants and the curve's run from
+            // their own ends where their circles touch the first edge use's by the contact rule.
+            // The rule takes two circles that overlap past touching by up to the contact
+            // tolerance for touching at one point, the vertex, so their ends lie up to that
+            // tolerance apart. Read from the first end, as upstream reads all three, that offset
+            // leans a secant to the side the overlap is on, and for two nested circles it
+            // outweighs their curvatures over tens of millimetres: a hole a hair wider than a
+            // pocket and 4e-5 beside it was read inside the pocket's rim at the vertex, the rim
+            // stayed outside the hole's circle in the face the circle split, and the cut kept the
+            // pocket's wall and floor (tangency-labs/solidcraft#42187).
+            let at_vertex = cp_eu1 != cp_eu2;
+            first_pnt2 = if at_vertex && circles_touch(k, &eu1_curve, &eu2_curve, xsect_tol)? {
+                eu2_pv[0]
+            } else {
+                first_pnt1
+            };
+            first_curve_pnt = if at_vertex && circles_touch(k, &eu1_curve, cp_curve, xsect_tol)? {
+                curve_pv[0]
+            } else {
+                first_pnt1
+            };
         } // end large endPoint tolerance check
 
         // when asked - project binormal and all tangents vectors onto single projection
@@ -4555,14 +4610,14 @@ pub fn sector_classify_curve_on(
         // after the first iteration - compute tangents with position differences.
         if count > 0 {
             // get EU1 tangent   = sPnt1      - sFirstPnt1
-            // get EU2 tangent   = sPnt2      - sFirstPnt1
-            // get Curve tangent = CurvePoint - sFirstPnt1
+            // get EU2 tangent   = sPnt2      - sFirstPnt1 (or its own end, above)
+            // get Curve tangent = CurvePoint - sFirstPnt1 (or its own end, above)
             tan1 = pnt1 - first_pnt1;
-            eu2_pv[1] = eu2_pv[0] - first_pnt1;
+            eu2_pv[1] = eu2_pv[0] - first_pnt2;
 
             // let CurveTangent = ( sCurvePV[0] - sFirstPnt1 ) unless that vector opposes
             // the computed CurveTangent direction.
-            let tmp_v = curve_pv[0] - first_pnt1;
+            let tmp_v = curve_pv[0] - first_curve_pnt;
             if tmp_v.dot(curve_pv[1]) > 0.0 {
                 curve_pv[1] = tmp_v;
             }

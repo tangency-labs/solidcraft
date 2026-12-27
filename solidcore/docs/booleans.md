@@ -1490,11 +1490,20 @@ What the port does today:
   differ by (γ₃₂ of the largest coordinate), as two points are one unless proved apart ("One
   point or two", §5). Every site that decides a contact reads it: the circle/circle and
   line/circle intersections in contact (`geom/geom_utility/p1.rs`), and through them the walls
-  of parallel cylinders, the edge/curve circles, the classifier's osculating circles and the
-  touching point of two edges (`touch_of_edges`); the plane's section touching a side of its
+  of parallel cylinders, the edge/curve circles, the classifier's osculating circles, the
+  touching point of two edges (`touch_of_edges`) and the sector a curve leaves that point into
+  (`sector_classify_curve_on`, `query/face/p3.rs`); the plane's section touching a side of its
   domain (`surface/plane/p2.rs`); and the plane's tangent line on a cylinder or a cone's
   generator (`surface/cone/p3.rs`, with the faces' zone tolerance). A contact at the tolerance
-  is a touch at every site; one proved past it crosses at every site. What remains open (§10):
+  is a touch at every site; one proved past it crosses at every site. At the touching point the
+  two circles' ends lie up to the contact tolerance apart, half of it off the point each, so the
+  sector reads each circle's steps from its own end: read from the other's, the offset leans
+  them to the side of the overlap. Two nested circles part so slowly that the steps never get
+  past it: a hole 3e-5 wider than a round pocket of radius 73.66 with its axis 4e-5 beside the
+  pocket's overlaps it by 1e-5, and the rim lies outside the hole's circle, by up to that, for
+  53 mm either side of the touch. Read from the rim's end, the hole's circle left the touch
+  inside the rim, it split the top face with the rim outside it, and the cut kept the pocket's
+  wall and floor: the body came out the pocket's volume short. What remains open (§10):
   circles overlapping by more than the contact tolerance and up to the intersection tolerance
   cross at every site, as above, and two such holes are refused as not a solid; and at a small
   zone tolerance the marching intersection of a wall with the other face can trace a curve
