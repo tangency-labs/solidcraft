@@ -62,6 +62,7 @@ pub use offset_backend::transform_face;
 /// first.
 pub use ops::boolean;
 pub use ops::cut_in_turn;
+pub use steps::steps_together;
 pub use point_path::sweep_point_path_with;
 pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
@@ -256,6 +257,7 @@ mod step;
 mod step_crossing;
 mod step_in;
 mod step_out;
+mod steps;
 mod stitch_split;
 mod surface_extend;
 mod surface_kind;
