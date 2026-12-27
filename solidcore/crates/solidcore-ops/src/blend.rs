@@ -141,6 +141,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod fill_to_mitre;
 mod flared_mouths;
 mod past_opening;
 mod past_voids;
@@ -2221,6 +2222,8 @@ fn pass_on(
         // read as the corners are made: every side rolls over, only on a blend's second try
         // (#20018, [`with_joint_sides`])
         s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
+        // read as the features in the bands are kept: the caller joins a tube back (#39741)
+        s.set_tubes_left_to_caller(band_features::bores_unread());
         // read as the blends are prepared
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
@@ -4483,10 +4486,23 @@ fn blend_impl_tried(
     } else {
         None
     };
+    // (not upstream, #41764) constant rounds of an inside corner's edge that ends on two flats,
+    // one at each wall's foot: what each round lacks between the flat it is made to end on and
+    // the other, planned and joined on the same way ([`fill_to_mitre`])
+    let to_mitres = if kind == Blend::Round
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && !any_swept(options.turn, edge_turns)
+    {
+        fill_to_mitre::plan(body, order, edges, sizes)?
+    } else {
+        None
+    };
     let given = body;
-    let (body, order) = match &past_flats {
-        Some(planned) => (&planned.body, planned.order.as_ref()),
-        None => (body, order),
+    let (body, order) = match (&past_flats, &to_mitres) {
+        (Some(planned), _) => (&planned.body, planned.order.as_ref()),
+        (None, Some(planned)) => (&planned.body, planned.order.as_ref()),
+        (None, None) => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_without_knot_stops(|| {
@@ -4661,6 +4677,24 @@ fn blend_impl_tried(
                 return Err(e);
             }
             // the chamfers as they were made
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                blended.clone()
+            }
+        };
+        planned.install(given)?;
+        return Ok(made);
+    }
+    if let (Ok(blended), Some(planned)) = (&made, &to_mitres) {
+        let failed = crate::session::failed_so_far();
+        let made = match crate::attempts::run_opt("ops.blend.fill_to_mitre", || {
+            fill_to_mitre::join(body, blended, &planned.fills, options)
+        }) {
+            Ok(Some(filled)) => filled,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // the rounds as they were made
             Ok(None) | Err(_) => {
                 crate::session::failure_back(failed);
                 blended.clone()
@@ -7659,6 +7693,10 @@ const TURN_MADE_ID: u64 = ids::USER_1 - 3;
 struct TurnMade;
 
 impl AttributeHandlers for TurnMade {}
+
+/// The attribute id, on [`TurnMade`], of a piece's faces that its join onto a round must leave
+/// nothing of ([`fill_to_mitre`]).
+const HIDDEN_ID: u64 = ids::USER_1 - 12;
 
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
