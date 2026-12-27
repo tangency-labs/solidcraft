@@ -625,12 +625,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 explicit_planes(plane);
             }
             kind.transform_geometry_with_bodies(&m, &body_moved);
-        } else if kind.keeps_picks_on_bodies() {
-            kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_moved);
             // A hole, cylinder or cone placed from the design's origin or an axis (#33236) moves
             // with its copy as a Move takes it: its references carry the paste's map, composed
             // onto any frame a Move into a placed component gave them (#34880 review).
             solidcraft_doc::hole_reference::carry_datums(&mut kind, &m);
+        } else if kind.keeps_picks_on_bodies() {
+            kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_moved);
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
         // (#1035): the copy keeps that name, pointed at the pasted features and bodies.
