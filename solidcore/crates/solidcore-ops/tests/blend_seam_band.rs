@@ -4,6 +4,8 @@
 //! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
 //! and a ball, keep main's refusal: the seam is turned on cylinders only.
 //! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
+//! And the round at the foot of a pipe that touches the circle between a tank and its dome, however
+//! the seams lie (SolidCraft #41861).
 #![allow(
     clippy::disallowed_methods, // closed-form placements, not ops geometry
     clippy::unwrap_used,
@@ -17,6 +19,7 @@ mod common;
 use common::*;
 
 use solidcore::blend::chain_seams::seam_turns_off_chain;
+use solidcore::math::det;
 use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, scaling, then, translation};
 use solidcore_ops::boolean::boolean;
@@ -1369,6 +1372,192 @@ fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
         chamfered(35.128, edges[0], true),
         "both pieces of the split edge",
     );
+}
+
+/// The volume the ball of radius `r` fills at the foot of a pipe of radius `a` along x, its axis
+/// `a` above the circle where the wall of a tank of radius `big` along z runs on into a half ball,
+/// integrated from the closed form of the ball's envelope, not from a body.
+///
+/// The ball's centre keeps `r` from both: at angle `t` from straight down round the pipe's axis
+/// it lies `a + r` from that axis and at the x of the tank `r` larger. In the half plane at `phi`
+/// round the pipe's axis, `rho` from it, the ball's reach toward the tank is the least x of its
+/// near side over all `t`, and the fillet is what lies between the tank and that reach, from the
+/// pipe out to where the two meet (the ball touches the tank). `rho = a + r (1 - cos u)` takes the
+/// reach's upright start at the pipe out of the integrand.
+fn touching_pipe_foot_round(big: f64, a: f64, r: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    /// The least value of `f` between `lo` and `hi` and where it is.
+    fn least(f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
+        let g = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for _ in 0..45 {
+            let (m, n) = (hi - g * (hi - lo), lo + g * (hi - lo));
+            if f(m) < f(n) {
+                hi = n;
+            } else {
+                lo = m;
+            }
+        }
+        let at = 0.5 * (lo + hi);
+        (f(at), at)
+    }
+    // the tank grown by `by`, at `rho` from the pipe's axis at the angle `t` round it
+    let tank = |rho: f64, t: f64, by: f64| {
+        let (y, z) = (rho * det::sin(t), a - rho * det::cos(t));
+        let z = z.max(0.0);
+        ((big + by) * (big + by) - y * y - z * z).sqrt()
+    };
+    let out = a + r;
+    let gap = |phi: f64, rho: f64| {
+        let near = |t: f64| {
+            let off = rho * rho + out * out - 2.0 * rho * out * det::cos(phi - t);
+            if off >= r * r {
+                f64::MAX
+            } else {
+                tank(out, t, r) - (r * r - off).sqrt()
+            }
+        };
+        let half = det::acos(((rho * rho + out * out - r * r) / (2.0 * rho * out)).min(1.0));
+        least(&near, phi - half, phi + half).0 - tank(rho, phi, 0.0)
+    };
+    let (turns, steps) = (120, 32);
+    let mut volume = 0.0;
+    for i in 0..turns {
+        let phi = TAU * f64::from(i) / f64::from(turns);
+        let at = |u: f64| gap(phi, a + r * (1.0 - det::cos(u)));
+        let end = least(&at, 0.05, 1.3 * FRAC_PI_2).1;
+        // Simpson's rule; the integrand is zero at both ends
+        for j in 1..steps {
+            let u = end * f64::from(j) / f64::from(steps);
+            let weight = if j % 2 == 1 { 4.0 } else { 2.0 };
+            let rho = a + r * (1.0 - det::cos(u));
+            volume += weight * at(u) * rho * r * det::sin(u) * end / f64::from(steps) / 3.0 * TAU
+                / f64::from(turns);
+        }
+    }
+    volume
+}
+
+/// SolidCraft #41861: a tank of radius 20 with a half ball on top and a pipe through its side at
+/// the height where its foot, on the ball, just touches the circle at which wall and ball meet.
+/// The Join gives the foot and the circle one vertex there, which no corner of a round takes, so
+/// the round of the foot was refused at every length of the pipe (but one, where the Join left an
+/// edge 0.0004 long), however the tank's and the pipe's seams lay. The ball rolls past the point
+/// onto the wall and back: the round is one closed band, its volume the integral's, whichever
+/// piece of the foot is picked, at the issue's radii and at 2.5 and 10 times the size.
+#[test]
+fn the_foot_of_a_pipe_that_touches_the_circle_under_a_dome_is_rounded() {
+    all_fixes();
+    // the size, the pipe's radius and length, the round's radius, the tank's and the pipe's turns
+    let cases = [
+        (1.0, 5.0, 59.0, 2.0, 0.0, 0.0),
+        (1.0, 5.0, 45.0, 1.0, 0.0, 90.0),
+        (1.0, 4.0, 60.0, 2.0, 0.0, 35.0),
+        (1.0, 5.0, 80.0, 1.0, 35.0, 35.0),
+        (1.0, 4.0, 58.0, 1.0, 180.0, 0.0),
+        (1.0, 5.0, 59.0, 2.0, 180.0, 35.0),
+        (2.5, 5.0, 59.0, 1.0, 0.0, 180.0),
+        (10.0, 5.0, 59.0, 2.0, 90.0, 270.0),
+    ];
+    for (size, a, length, r, tank_turn, pipe_turn) in cases {
+        let (tank_turn, pipe_turn): (f64, f64) = (tank_turn, pipe_turn);
+        let what =
+            format!("size {size}, pipe {a} x {length}, r {r}, turns {tank_turn} {pipe_turn}");
+        let z = [0.0, 0.0, 1.0];
+        let wall = make_cylinder([0.0; 3], 20.0 * size, 30.0 * size).unwrap();
+        let ball = make_sphere([0.0, 0.0, 30.0 * size], 20.0 * size).unwrap();
+        let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+        tank.transform(&rotation([0.0; 3], z, tank_turn.to_radians()).unwrap())
+            .unwrap();
+        let pipe = make_cylinder([0.0; 3], a * size, length * size).unwrap();
+        let along = then(
+            &rotation([0.0; 3], z, pipe_turn.to_radians()).unwrap(),
+            &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        )
+        .unwrap();
+        let placed = then(&along, &translation([0.0, 0.0, (30.0 + a) * size]).unwrap()).unwrap();
+        pipe.transform(&placed).unwrap();
+        let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+        let before = part.volume(1e-8).unwrap();
+        // a point of the foot on the ball, a radian from its highest one, where a seam may end
+        let (y, z) = (a * det::sin(2.0), a - a * det::cos(2.0));
+        let x = (400.0 - y * y - z * z).sqrt();
+        let foot = edge_within(&part, [x * size, y * size, (30.0 + z) * size], 1e-4 * size);
+        blend(
+            &part,
+            Blend::Round,
+            &[foot],
+            &[r * size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let added = (part.volume(1e-8).unwrap() - before) / (size * size * size);
+        let want = touching_pipe_foot_round(20.0, a, r);
+        assert!(
+            (added - want).abs() < 2e-5 * want,
+            "{what}: {added}, {want}"
+        );
+    }
+}
+
+/// SolidCraft #41861, the same foot with a radius for each of its three pieces: at the two seams'
+/// ends and at the touch the kernel's vertices cut it into pieces between the same two faces. Two
+/// radii there are refused, the part as it was, where the second one was lost without a word (1,
+/// 2 and 1 mm gave the round of 1 mm all the way round). Of one radius the three make one round.
+#[test]
+fn two_radii_on_a_foot_that_touches_the_circle_are_not_made_one() {
+    all_fixes();
+    let (big, a) = (20.0, 5.0);
+    let wall = make_cylinder([0.0; 3], big, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], big).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], a, 59.0).unwrap();
+    // the pipe's seam to the side, a quarter round from the touch and from the tank's seam
+    let along = then(
+        &rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+    )
+    .unwrap();
+    let placed = then(&along, &translation([0.0, 0.0, 30.0 + a]).unwrap()).unwrap();
+    pipe.transform(&placed).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    let before = part.volume(1e-8).unwrap();
+    // the foot at 45 and 135 degrees round the pipe on both sides, straight down being 0
+    let mut pieces: Vec<usize> = Vec::new();
+    for turn in [45.0_f64, 135.0, 225.0, 315.0] {
+        let (y, z) = (
+            a * det::sin(turn.to_radians()),
+            a - a * det::cos(turn.to_radians()),
+        );
+        let x = (big * big - y * y - z * z).sqrt();
+        let piece = edge_within(&part, [x, y, 30.0 + z], 1e-4);
+        if !pieces.contains(&piece) {
+            pieces.push(piece);
+        }
+    }
+    assert_eq!(pieces.len(), 3);
+    for other in 0..3 {
+        let radii: Vec<f64> = (0..3).map(|i| if i == other { 2.0 } else { 1.0 }).collect();
+        let done = blend(&part, Blend::Round, &pieces, &radii, &[], Corners::Filled);
+        assert!(done.is_err(), "{radii:?}");
+        assert!(
+            (part.volume(1e-8).unwrap() - before).abs() < 1e-6,
+            "{radii:?}"
+        );
+    }
+    blend(
+        &part,
+        Blend::Round,
+        &pieces,
+        &[1.0; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let added = part.volume(1e-8).unwrap() - before;
+    let want = touching_pipe_foot_round(big, a, 1.0);
+    assert!((added - want).abs() < 2e-5 * want, "{added}, {want}");
 }
 
 /// solidcraft#37468: a chamfer of 0.147 on the slanted edge of a cylinder r 20.64, 35.36 tall, with
