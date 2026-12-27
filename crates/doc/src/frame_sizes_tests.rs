@@ -15,7 +15,7 @@ fn built_area(s: &StandardSize) -> f64 {
 #[test]
 fn every_size_builds_with_its_published_area() {
     let all = standard_sizes();
-    for family in Family::ALL {
+    for &family in Family::ALL {
         assert!(all.iter().any(|s| s.family == family), "{family:?} has sizes");
     }
     for s in &all {

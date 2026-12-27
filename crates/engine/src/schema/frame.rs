@@ -206,7 +206,7 @@ impl<'de> Deserialize<'de> for FamilyParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         v.as_str()
-            .and_then(|f| Family::ALL.into_iter().find(|x| x.prefix() == f))
+            .and_then(|f| Family::ALL.iter().copied().find(|x| x.prefix() == f))
             .map(FamilyParam)
             .ok_or_else(|| D::Error::custom(whole(format!("`family` must be {}", Family::listed()))))
     }

@@ -50,7 +50,7 @@ pub enum Family {
 }
 
 impl Family {
-    pub const ALL: [Family; 13] = [
+    pub const ALL: &[Family] = &[
         Family::Rsc,
         Family::Pfc,
         Family::Rsa,

@@ -267,14 +267,15 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_str()
-                .and_then(|f| Family::ALL.into_iter().find(|x| x.prefix() == f))
+                .and_then(|f| Family::ALL.iter().copied().find(|x| x.prefix() == f))
                 .ok_or_else(|| bad(cmd, format!("`family` must be {}", Family::listed())))?,
         ),
     };
     let kinds = frame::profile_kinds().iter().map(ProfileKindInfo::from).collect();
     let all = sizes::standard_sizes();
     let sizes = Family::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|f| only.is_none_or(|o| o == *f))
         .filter_map(|family| {
             let members: Vec<&sizes::StandardSize> = all.iter().filter(|s| s.family == family).collect();
