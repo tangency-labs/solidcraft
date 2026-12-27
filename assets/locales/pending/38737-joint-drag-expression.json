@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.joint_drag_kept_by_expression": "{joint} is set by the expression {expression}, so dragging doesn't move it. Change the parameter, or drive the joint."
+  },
+  "ar": {
+    "ui.joint_drag_kept_by_expression": "يضبط التعبير {expression} قيمة {joint}، لذا لا يحركه السحب. غيّر المعامل، أو استخدم «تحريك المفاصل»."
+  },
+  "he": {
+    "ui.joint_drag_kept_by_expression": "הביטוי {expression} קובע את {joint}, ולכן גרירה לא מזיזה אותו. שנו את הפרמטר, או השתמשו ב\"הנעת מפרקים\"."
+  },
+  "ja": {
+    "ui.joint_drag_kept_by_expression": "{joint} は式 {expression} で設定されているため、ドラッグでは動きません。パラメータを変更するか、「ジョイントを駆動」を使用してください。"
+  },
+  "vi": {
+    "ui.joint_drag_kept_by_expression": "{joint} được đặt bằng biểu thức {expression}, nên kéo không làm nó di chuyển. Hãy thay đổi tham số hoặc dùng \"Dẫn động các khớp nối\"."
+  },
+  "zh": {
+    "ui.joint_drag_kept_by_expression": "{joint} 由表达式 {expression} 设定，因此拖动不会使其移动。请更改参数，或使用“驱动接头”。"
+  }
+}

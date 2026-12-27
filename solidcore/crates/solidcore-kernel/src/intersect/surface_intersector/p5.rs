@@ -1220,10 +1220,11 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 self.base.surface(SrfIndex::Second),
                 self.base.this_approx_tol_3d,
                 self.base.uv_domains,
+                crate::math::min2(root1.size().length(), root2.size().length()),
                 &mut curves_3d,
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
-                &curve_types,
+                &mut curve_types,
                 &mut deviations,
             )?;
         }
