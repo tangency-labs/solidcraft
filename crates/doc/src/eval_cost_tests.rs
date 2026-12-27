@@ -8714,10 +8714,11 @@ fn a_pattern_knows_its_copies_took_material_from_the_cut() {
 }
 
 /// A pattern's copies the cut's history cannot place are probed with the kernel's point
-/// classifications (#11257), the points of a line in one call, not one call a point: the kernel
-/// makes the body's copy and its search structures once for all the points of a call.
+/// classifications (#11257), the points of a line in one call, and those of all the copies in one
+/// call of the body (#27942): the kernel makes the body's copy and its search structures once for
+/// all the points of a call.
 #[test]
-fn a_pattern_probes_the_copies_the_cut_does_not_place_with_one_classification_a_line() {
+fn a_pattern_probes_the_copies_the_cut_does_not_place_together_a_line_at_a_time() {
     let mut doc = Document::new("in the bore");
     let cylinder = |base: Vec3, radius: &str, height: &str, operation: Operation| FeatureKind::Cylinder {
         base: point_expr(base),
@@ -8739,9 +8740,52 @@ fn a_pattern_probes_the_copies_the_cut_does_not_place_with_one_classification_a_
     assert!(result.error.is_none(), "{result:?}");
     assert!(result.warning.as_deref().is_some_and(|w| w.starts_with("15 of 15 cut copies remove no material")), "{result:?}");
     // Each of the 15 copies is probed along 4 lines (its round side's axis and the three lines
-    // through the middle of its box), each line with one call for the peg's points and one for
-    // the ring's points among them (none in the ring): 15 x 4 x 2.
-    assert_eq!(work.classifications, 120, "{work:?}");
+    // through the middle of its box), each line with one call for the peg's points: 15 x 4. The
+    // ring is asked once a line for the points of all the copies (none in the ring), and once
+    // before that for the middle point of each copy's first line: 4 + 1.
+    assert_eq!(work.classifications, 65, "{work:?}");
+}
+
+/// The copies of a pattern that do take material ask the body for one point each, all in one call
+/// (#27942: a second pattern of 484 pockets built the plate's search structures 484 times). The
+/// pockets below stand under those on top, so their walls lie on surfaces the plate has already
+/// and the cut's history places none of them.
+#[test]
+fn a_second_pattern_of_pockets_asks_the_plate_once_for_all_its_copies() {
+    let block = |corner: Vec3, size: [f64; 3], operation: Operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size[0].to_string().into(),
+        width: size[1].to_string().into(),
+        height: size[2].to_string().into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("pockets");
+    doc.add_feature(block(Vec3::ZERO, [30.0, 30.0, 20.0], Operation::NewBody), Some("Plate")).unwrap();
+    let mut pockets = |name: &str, z: f64| {
+        let pocket = doc.add_feature(block(Vec3::new(3.0, 3.0, z), [4.0, 4.0, 5.0], Operation::Cut), Some(name)).unwrap();
+        let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "pattern", "features": [pocket],
+            "pattern": {
+                "type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "10",
+                "dir2": [0, 1, 0], "count2": "3", "spacing2": "10",
+            },
+        }))
+        .unwrap();
+        doc.add_feature(pattern, None).unwrap()
+    };
+    pockets("Top", 15.0);
+    let pattern = pockets("Below", 0.0);
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(pattern).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+    let v: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    // The plate less eighteen pockets of 4 x 4 x 5.
+    assert!((v - (30.0 * 30.0 * 20.0 - 18.0 * 80.0)).abs() < 1e-6, "{v}");
+    // One call for the points of each of the 8 copies' tools, and one of the plate for them all.
+    assert_eq!((work.classifications, work.miss_intersects), (9, 0), "{work:?}");
 }
 
 /// A body of two pieces can lose a whole piece to a copy that leaves none of its faces: that copy
@@ -15422,6 +15466,48 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     model.evaluate(&doc);
     // A length not evaluated before, so the box is built again, not taken from the cache.
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
+}
+
+/// A body moved to another component without turning it stays there when a design is opened and
+/// then edited. The saved model's transfer looked like it had changed nothing (the same solid
+/// under the same key), so the first edit after opening put the body back into the component it
+/// came from, and built again what came after it.
+#[test]
+fn a_body_moved_to_a_component_stays_there_after_opening_and_an_edit() {
+    let mut doc = Document::new("transfer, opened and edited");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    make_box(&mut doc, 30.0, "Moved");
+    let transfer = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY };
+    let transfer = doc.add_feature(transfer, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let mut opened = Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    let owner = |model: &Model| model.state().body("Moved").map(|b| (b.component, b.transferred));
+    assert_eq!(owner(&opened), Some((part, true)), "as saved");
+
+    let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+    *length = "14".into();
+    opened.evaluate(&doc);
+    assert_eq!(owner(&opened), Some((part, true)), "the moved body went back to the component it came from");
+    assert_as_fresh(&opened, &doc, "an edit after opening");
 }
 
 /// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
