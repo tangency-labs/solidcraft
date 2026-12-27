@@ -329,10 +329,12 @@ impl TraceEnds {
     }
 }
 
-/// Where an offset's edges come from (not upstream, tangency-labs/solidcraft#34749): whether a start
-/// point on a boundary is taken by the boundary's own parameter, and whether of two curves beside an
-/// edge the one nearer to the edge's two offset copies is its offset; and whether either gave
-/// another point or curve than without. Close to what a corner may leave open, a wall may build with
+/// Where an offset's edges and corners come from (not upstream, tangency-labs/solidcraft#34749):
+/// whether a start point on a boundary is taken by the boundary's own parameter, whether a piece the
+/// intersection returns twice is taken once, whether of two curves beside an edge the one nearer to
+/// the edge's two offset copies is its offset, and whether a corner is grown over a short gap in
+/// place of a bridge; and whether any of it gave another edge or corner than without. Close to
+/// what a corner may leave open, a wall may build with
 /// them and not without, or the other way round, so an operation that is refused with them, and got
 /// something else by them, is done again without. A clone notes into the same record.
 #[derive(Clone, Debug, Default)]
@@ -342,7 +344,7 @@ pub struct OffsetEdges {
 }
 
 impl OffsetEdges {
-    /// Start points and curves are taken as the intersection gives them.
+    /// Start points and curves are taken as the intersection gives them, and every gap is bridged.
     #[must_use]
     pub fn as_traced() -> Self {
         Self {
@@ -357,8 +359,7 @@ impl OffsetEdges {
         self.as_traced
     }
 
-    /// Notes that a start point or a curve was taken that the intersection's own order would not
-    /// have given.
+    /// Notes that an edge or a corner is not the one that [`Self::as_traced`] gives.
     pub fn note_changed(&self) {
         self.changed.store(true, Ordering::Relaxed);
     }

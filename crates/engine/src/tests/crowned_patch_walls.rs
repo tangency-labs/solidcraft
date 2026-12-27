@@ -124,9 +124,10 @@ const PATCHES: [(f64, f64, f64, [[f64; 2]; 6], &str); 3] = [
 ];
 
 /// Walls whose corners are close to what they may leave open keep building. #34749 takes the start
-/// point of a trace, and the curve an edge is offset onto, by rules that make shells build; at each
-/// of these seven walls the one or the other left a corner more open than allowed, and the wall was
-/// refused, though the curves as traced close it. Such a wall is made once more with those.
+/// point of a trace and the curve an edge is offset onto, and closes a short gap at a corner, by rules
+/// that make shells build. At these walls one of them left a corner more open than allowed, or grew
+/// it until it reached the next one, and the wall was refused, though it builds without them. Such a
+/// wall is made once more without.
 ///
 /// The volume is worked out by hand as above. A patch has one `H`, whatever the wall, so
 /// `(V / |t| - A) / t` is `-H` for every wall `t` thick, on both sides: each wall is held to the
@@ -143,5 +144,20 @@ fn a_crowned_patch_keeps_the_walls_it_had() {
             let left = v - t.abs() * (area + t * want);
             assert!(left.abs() < 1e-5 * v, "patch {patch}, {t} thick: {v}, {left} off, area {area}, bend {want}");
         }
+    }
+}
+
+/// Walls of crowned five-sided patches build on both sides and add up to `2 A t`, as worked out above
+/// (#34749): in small sheets and large ones, thin and thick. Without the start points on the boundary and the
+/// curve nearest to the copies, their corners are left more open than allowed.
+#[test]
+fn walls_of_crowned_five_sided_patches_add_up() {
+    let small = [[1.9864, 3.1557], [-2.487, 2.921], [-3.3194, -1.5128], [0.3579, -3.5886], [4.3431, -0.8884]];
+    let large = [[85.0354, -12.6064], [38.9332, 70.4108], [-56.4365, 56.6156], [-70.1452, -34.5643], [13.3683, -83.2977]];
+    let cases = [(20.0, 47.4072, 51.45325918956067, small, 0.196), (400.0, 1120.0854, 1189.3658916683446, large, 15.8112)];
+    for (half, end, top, hole, thickness) in cases {
+        let (made, area) = walls(half, end, top, hole, "g2", &[thickness, -thickness]);
+        let want = 2.0 * area * thickness;
+        assert!((made[0] + made[1] - want).abs() < 2e-5 * want, "{thickness}: {made:?} against {want}");
     }
 }
