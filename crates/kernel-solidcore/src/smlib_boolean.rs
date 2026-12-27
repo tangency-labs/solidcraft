@@ -451,7 +451,22 @@ mod smlib {
     /// ([`solidcore_ops::session::settling_doubts`]).
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let stands = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref));
-        solidcore_ops::session::settling_doubts(|| boolean_once(a, b, op), stands)
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| boolean_once(a, b, op)), stands)
+    }
+
+    /// The evaluations of blend faces the try with near ends left where they were traced may take.
+    const NEAR_END_EVALUATIONS: u64 = 1 << 60;
+
+    /// `attempt`, a try of [`solidcore_ops::session::settling_doubts`]. The one with near ends left
+    /// where they were traced takes no more than [`NEAR_END_EVALUATIONS`], so a join refused after
+    /// long work is not refused after twice as long: past it that try is a failure, and the first
+    /// try's answer stands.
+    fn near_ends_limited<R>(attempt: impl FnOnce() -> Result<R>) -> Result<R> {
+        if !solidcore_ops::session::leaves_near_ends() {
+            return attempt();
+        }
+        let (made, spent) = solidcraft_smlib::stop::within_evaluations(NEAR_END_EVALUATIONS, attempt);
+        if spent { Err(KernelError::Failed("the second try of the boolean took too long".into())) } else { made }
     }
 
     /// One try of [`boolean_as_read`].
@@ -607,7 +622,7 @@ mod smlib {
     /// [`boolean_as_read`] is.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
         let stands = |r: &Result<Body>| stands(r.as_ref().map(Some));
-        solidcore_ops::session::settling_doubts(|| union_all_once(bodies), stands)
+        solidcore_ops::session::settling_doubts(|| near_ends_limited(|| union_all_once(bodies)), stands)
     }
 
     /// One try of [`union_all_as_read`].

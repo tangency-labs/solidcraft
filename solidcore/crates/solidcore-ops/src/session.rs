@@ -566,6 +566,14 @@ pub fn settling_doubts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     first
 }
 
+/// Whether this thread's operations leave an end of a crossing curve where it was traced beside a
+/// node: in the try [`settling_doubts`] makes with [`ContactReadings::leaving_near_ends`], for a
+/// caller that limits the work of that try.
+#[must_use]
+pub fn leaves_near_ends() -> bool {
+    CONTACTS.with(|c| c.borrow().leaves_near_ends())
+}
+
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
 /// the end of a curve in a way in doubt at a point where two surfaces touch. The first round
 /// ([`settled_node_ends`]) turns such ends as the releases up to 0.72.0 do
