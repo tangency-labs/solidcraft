@@ -52,7 +52,7 @@ fn stopped() -> bool {
 }
 
 /// `None` for an error that is no stop: the caller keeps the kernel's own result.
-fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
+pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(t) => Ok(Some(t)),
         Err(e) if stopped() => Err(e),
@@ -157,6 +157,90 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
         Swept::Trimmed(body) => Some(*body),
         Swept::Right | Swept::Untold => None,
     })
+}
+
+/// The body with its flat face moved by `along`, where the kernel refused the move because an edge
+/// beside the face closes to nothing on the way (#41711): the face goes past the parallel face next
+/// to it, and the wall between the two turns round. Where every face beside it runs along the move,
+/// the body is the old one less (or with) the space the face sweeps. Taken only where that space
+/// lies wholly in the body (or wholly out of it), which the volume tells. `None` for any other move.
+///
+/// # Errors
+/// A stop, or the move cuts the body into more pieces than it had.
+pub(crate) fn past_a_neighbour(body: &Body, faces: &[usize], along: f64) -> Result<Option<Body>> {
+    let &[face] = faces else { return Ok(None) };
+    let Some(plane) = body.planar_face(face) else { return Ok(None) };
+    let way = plane.normal();
+    if body.shell_count() > 1 || !walls_run_along(body, face, way) || a_wall_ends_askew(body, face, &plane, along)? {
+        return Ok(None);
+    }
+    let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, face))? else { return Ok(None) };
+    let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(None) };
+    let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
+    let Some(Some(step)) = unless_stopped(crate::boolean(body, &swept, how))? else { return Ok(None) };
+    let Some(made) = crate::delete_face::on_neighbours(body, step, |g| source(body, face, &sheet, &swept, g))? else { return Ok(None) };
+    let volume = |b: &Body| unless_stopped(b.measured_volume());
+    let (Some(before), Some(space), Some(after)) = (volume(body)?, volume(&swept)?, volume(&made)?) else { return Ok(None) };
+    let clean = (after - before - space.copysign(along)).abs() <= SWEPT_SHARE * space + BODY_SHARE * before;
+    if !clean || made.shell_count() > 1 || pieces(&made, face).is_empty() {
+        return Ok(None);
+    }
+    let history = made.history().cloned();
+    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+}
+
+/// `body` without the flat walls beside its flat face `face` that the face takes in whole when it
+/// moves by `along`, where the kernel refused the move (#41723): a wall between the face and where it
+/// goes is gone after the move, and what the kernel makes of its leftovers can be no solid. The
+/// faces round such a wall are carried on to meet without it, and new corners are allowed on the
+/// face's own plane only, so that nothing changes outside the space the face sweeps. `None` where
+/// there is no such wall or it cannot be taken out so.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Result<Option<Body>> {
+    let Some(plane) = body.planar_face(face) else { return Ok(None) };
+    let (way, tol) = (plane.normal() * along.signum(), body.tolerance());
+    let record = body.record();
+    let edges: Vec<Vec<usize>> = record.edges.iter().map(faces_of).collect();
+    let height = |p: Vec3| plane.height(p) * along.signum();
+    let mut taken = BTreeSet::new();
+    for &wall in edges.iter().filter(|f| f.contains(&face)).flatten().filter(|&&f| f != face).collect::<BTreeSet<_>>() {
+        if body.planar_face(wall).is_none() {
+            continue;
+        }
+        // (every edge of it: a wall may be cut by a round face, whose edge is highest at neither end)
+        let mut highest = 0.0f64;
+        let mut inside = true;
+        for (e, _) in edges.iter().enumerate().filter(|(_, sides)| sides.contains(&wall)) {
+            let Some(points) = body.edge_curve(e).and_then(|c| c.extremes(way)) else {
+                inside = false;
+                break;
+            };
+            for h in points.into_iter().map(height) {
+                inside &= h >= -tol && h <= along.abs() + tol;
+                highest = highest.max(h);
+            }
+        }
+        // (one that lies level with the face is no wall)
+        if inside && highest > tol {
+            taken.insert(wall);
+        }
+    }
+    if taken.is_empty() {
+        return Ok(None);
+    }
+    let taken: Vec<usize> = taken.into_iter().collect();
+    let Some(healed) = unless_stopped(crate::delete_faces(body, &taken))? else { return Ok(None) };
+    let bits = |p: [f64; 3]| p.map(f64::to_bits);
+    let before: BTreeSet<[u64; 3]> = record.vertices.iter().map(|v| bits(v.point)).collect();
+    let kept = |p: [f64; 3]| {
+        height(Vec3::from(p)).abs() <= tol
+            || before.contains(&bits(p))
+            || record.vertices.iter().any(|v| (Vec3::from(v.point) - Vec3::from(p)).length() <= tol)
+    };
+    let same = healed.shell_count() == body.shell_count() && healed.record().vertices.iter().all(|v| kept(v.point));
+    Ok(same.then_some(healed))
 }
 
 /// Refuses `made`, `body` with its one picked face moved, where a second face lies on the picked one
