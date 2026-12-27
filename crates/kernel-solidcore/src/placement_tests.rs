@@ -865,9 +865,9 @@ fn cone_with_its_apex_at_the_origin(s: f64) -> Body {
 
 /// tangency-labs/solidcraft#41119: a placed cone of 2.5 to 10 m in radius is valid and its tip cuts
 /// off flat, `2 s` below an apex at the origin. The placement moves the record's control points, and
-/// those of the apex came out a few 1e-12 apart, more than the body check allows at the origin: 6 of
-/// these sizes gave no cone ("Face Loop has bad orientation"), and two more no tip. The tip's volume
-/// is `pi d^3 (100 / 2197) / K^(3/2)`, `d = 2 s` and `K = 0.64 - 25/169`: the ellipse in which the
+/// those of the apex came out a few 1e-12 apart, more than the body check allows at the origin, so
+/// some sizes gave no cone (5750: "Face Loop has bad orientation"). The tip's volume is
+/// `pi d^3 (100 / 2197) / K^(3/2)`, `d = 2 s` and `K = 0.64 - 25/169`: the ellipse in which the
 /// plane cuts a cone of slope 5/12 that leans by asin 0.6, on a height `d`.
 #[test]
 fn a_large_cone_placed_with_its_apex_at_the_origin_is_cut_flat_at_every_size() {
