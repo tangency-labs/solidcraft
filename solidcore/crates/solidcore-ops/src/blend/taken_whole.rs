@@ -46,8 +46,8 @@ use solidcore::topology::{edge, vertex, FaceId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError};
 
 use super::{
-    blend_expect, blend_impl_in, done, room, rounds_cross, Blend, BlendOptions, Contract, Corners,
-    EdgeOverflow, InTurn, SplitEnds,
+    blend_expect, blend_impl_in, done, room, rounds_cross, Blend, BlendOptions, Blended, Contract,
+    Corners, EdgeOverflow, InTurn, LeftWithout, SplitEnds,
 };
 use crate::body::Expect;
 use crate::session::{answer, with_body};
@@ -278,34 +278,22 @@ fn apart(
             Err(e) if event == Event::Overlap => return Err(e),
             Err(_) => return Ok(None),
         };
-        with_body(call, &alone, |_, b| {
-            let faces = b.face_list().to_vec();
-            for &f in made.iter().filter_map(|&m| faces.get(m)) {
-                mark_made(b, f, pick)?;
-            }
-            Ok(Ok::<_, Error>(()))
-        })??;
+        mark_faces(call, &alone, &made, pick)?;
         out = Some(match out {
             None => alone,
-            Some(so_far) => {
-                match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
-                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
-                })? {
-                    Some(both) => both,
-                    // The half-spaces proved material remains. A missed
-                    // intersection is a construction failure, never that proof.
-                    None if event == Event::Overlap => return Err(Error::NotSolid),
-                    None => return Ok(None),
-                }
-            }
+            Some(so_far) => match intersected(so_far, alone)? {
+                Some(both) => both,
+                // The half-spaces proved material remains. A missed
+                // intersection is a construction failure, never that proof.
+                None if event == Event::Overlap => return Err(Error::NotSolid),
+                None => return Ok(None),
+            },
         });
     }
     let Some(out) = out else {
         return Ok(None);
     };
-    let made = with_body(call, &out, |k, b| {
-        finish_apart(k, b, expect, options.contract, required)
-    })??;
+    let made = finished(call, &out, expect, options.contract, required)?;
     let Some(made) = made else {
         return Ok(None);
     };
@@ -315,8 +303,138 @@ fn apart(
     Ok(Some(made))
 }
 
+/// The blends of `left`'s edges added to `body`, on which a larger blend of the same call, going
+/// first past its faces, took those edges off whole and left material their own blends take off
+/// (#33887): each built alone on the body before the blends, and what is left by it intersected
+/// with `body`. Every asked edge is convex, so a blend only takes material off, and the
+/// intersection is the part less what each takes: a 10 x 10 x 3 block with a top edge and the
+/// upright at its end both rounded at 3.5 keeps 269.975402 of its 300, where the top edge's round
+/// alone leaves 273.770982. `body` takes the result; the faces all the blends made, by index in its
+/// face list (`made` are those it has now). `None`, `body` untouched, where one alone is refused
+/// or an intersection gives nothing, or where the blends `body` has took more off than each of them
+/// takes alone: two rounds wider than the face between them can run through each other and come out
+/// wrong (tangency-labs/solidcraft#40783), and taking more off would put the part further off.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, a kernel failure of the
+/// intersection or the check, and [`Error::ChangedMeanwhile`] where `body` changed meanwhile.
+pub(super) fn with_taken_edges(
+    body: &Body,
+    kind: Blend,
+    made: &[usize],
+    left: LeftWithout,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let (mut out, seen) = body.copy_counted()?;
+    // These marks only track membership. All operands share one mark.
+    let call = "taken_whole_at_limit";
+    mark_faces(call, &out, made, 0)?;
+    let input = Body::new(left.input);
+    let expect = with_body("taken_edges", &input, |k, b| {
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(expect))
+    })??;
+    let inner = BlendOptions {
+        judge: None,
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    let alone_at = |edge: usize, size: f64| -> Result<(Body, Blended)> {
+        let alone = input.copy()?;
+        let blended = crate::attempts::run("ops.blend.taken_edge_alone", || {
+            blend_impl_in(
+                &alone,
+                None,
+                kind,
+                &[edge],
+                &[size],
+                &[],
+                &[],
+                Corners::Filled,
+                inner,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        })?;
+        Ok((alone, blended))
+    };
+    if !left.together.is_empty() {
+        let mut alone = Vec::with_capacity(left.together.len());
+        for &(edge, size) in &left.together {
+            alone.push(alone_at(edge, size)?.0.volume(VOLUME_ACCURACY)?);
+        }
+        let (whole, made) = (input.volume(VOLUME_ACCURACY)?, out.volume(VOLUME_ACCURACY)?);
+        if takes_more_than_each(whole, made, &alone) {
+            return Ok(None);
+        }
+    }
+    for (_, edge, size) in left.edges {
+        let (alone, blended) = alone_at(edge, size)?;
+        mark_faces(call, &alone, &blended.made, 0)?;
+        out = match intersected(out, alone)? {
+            Some(both) => both,
+            None => return Ok(None),
+        };
+    }
+    let Some(made) = finished(call, &out, expect, options.contract, None)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The relative accuracy [`with_taken_edges`] measures its volumes to.
+const VOLUME_ACCURACY: f64 = 1e-6;
+
+/// Whether a part of volume `whole`, blended to `made` by blends that alone would leave `alone`, has
+/// lost more than all of them take off together. A blend of convex edges takes no more beside others
+/// than it does alone (a corner's ball takes less than its rounds one by one), so such a part is
+/// wrong. By more than a thousandth of what they take: the volumes are measured, not exact.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "measured volumes compared with one another, not a geometric quantity (docs/layers.md)"
+)]
+fn takes_more_than_each(whole: f64, made: f64, alone: &[f64]) -> bool {
+    let each: f64 = alone.iter().map(|v| whole - v).sum();
+    whole - made > each * 1.001
+}
+
+/// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].
+fn mark_faces(call: &'static str, body: &Body, made: &[usize], pick: usize) -> Result<()> {
+    with_body(call, body, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &f in made.iter().filter_map(|&m| faces.get(m)) {
+            mark_made(b, f, pick)?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// The intersection of two blended copies of one part; `None` where nothing is left.
+fn intersected(a: Body, b: Body) -> Result<Option<Body>> {
+    crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
+        crate::boolean::boolean(a, b, BooleanOp::Intersect)
+    })
+}
+
+/// `body` finished as a blend's result, `expect` of it: the faces marked by [`mark_made`], by index in
+/// its face list, their marks taken off; `None` where it has none.
+fn finished(
+    call: &'static str,
+    body: &Body,
+    expect: Expect,
+    contract: Contract,
+    required: Option<[bool; 2]>,
+) -> Result<Option<Vec<usize>>> {
+    with_body(call, body, |k, b| {
+        finish_apart(k, b, expect, contract, required)
+    })?
+}
+
 /// For overlapping cuts, `required` identifies the picks proved to bound the
-/// result. A polygon at its limit has no such per-pick requirement.
+/// result. Polygon limits and taken edges have no such per-pick requirement.
 fn finish_apart(
     k: &mut Kernel,
     b: &mut Brep,

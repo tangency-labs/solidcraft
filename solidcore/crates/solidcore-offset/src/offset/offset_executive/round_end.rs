@@ -12,7 +12,9 @@
 //!
 //! **How it is decided.** A point of S at depth `h` under E, with outward normal `n`, moves to the
 //! depth `h + d n·e` (`e` the outward normal of E, `d` the wall), and lies beyond E' where
-//! `h < d (1 - n·e)`. For a radius that runs straight between its corners, S is rolled out by balls
+//! `h < d (1 - n·e)`. That inequality is the wall only where the point is under E: a point on
+//! the outward side has `h < 0`, which satisfies it without the wall holding the piece. For a
+//! radius that runs straight between its corners, S is rolled out by balls
 //! whose contacts keep one angle to the round's direction: `n·e` is one number all over S and `h`
 //! is greatest on its edge with the zone or with R. On the zone, a ball of centre depth `c` and
 //! radius `r`, `h = c - r n·e`, and the rule reads `c < d + (r - d) n·e`, which is linear in `n·e`
@@ -116,6 +118,34 @@ fn before(b: &Brep, e: EdgeId, g: FaceId) -> Result<Option<(Option<FaceId>, Face
     Ok(None)
 }
 
+/// Whether `f` runs smoothly into `wall` along their edge at the vertex `at`. A face that only
+/// crosses the round there is no piece of it: a tube's rounded side ends on its flat end, and
+/// where that end stands out of another tube by less than the wall, the strip of the side between
+/// them has all else a last piece has.
+fn smooth_at(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    wall: FaceId,
+    at: VertexId,
+    tangency_degrees: f64,
+) -> Result<bool> {
+    let Some(fu) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for lu in b.faceuse(fu)?.loopuses.clone() {
+        for u in eu::loopuse_edgeuses(b, lu)? {
+            let Some((e, across)) = neighbour(b, f, u)? else {
+                continue;
+            };
+            if across == wall && ends(b, e)?.is_some_and(|both| both.contains(&at)) {
+                return eu2::is_tangent_sector(k, b, u, tangency_degrees, false, true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Face `piece` read as the last piece of a round on a plane, none of the faces beside it in
 /// `open`; `None` for any other face.
 fn last_piece(
@@ -154,7 +184,12 @@ fn last_piece(
         if before == piece || before == end || plane(b, before)?.is_some() {
             continue;
         }
-        if [end, before].iter().any(|f| open.contains(f)) || face_edges(b, before)?.contains(&outer)
+        // (an open face stays where it is, whatever the plane's offset passes: an open zone too)
+        if [Some(end), Some(before), zone]
+            .iter()
+            .flatten()
+            .any(|f| open.contains(f))
+            || face_edges(b, before)?.contains(&outer)
         {
             continue;
         }
@@ -189,6 +224,10 @@ fn last_piece(
             let mut others = vertex::faces(b, far)?;
             others.extend(vertex::faces(b, near)?);
             if others.iter().any(|f| !known.contains(&Some(*f))) {
+                break;
+            }
+            // the piece before is of the same round: smooth to the same wall
+            if !smooth_at(k, b, before, wall, near, tangency_degrees)? {
                 break;
             }
             along.push((e, near, far));
@@ -235,7 +274,10 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
                     return Ok(false);
                 }
                 let depth = (end.origin - at.point).dot(end.normal);
-                if depth + wall * n.dot(end.normal) > wall - margin {
+                // The wall holds the piece only where the piece lies under E. A point on
+                // the outward side has a negative depth, and the offset rule below then
+                // holds for every wall, so the piece would be left out and its offset refused.
+                if depth < -margin || depth + wall * n.dot(end.normal) > wall - margin {
                     return Ok(false);
                 }
             }

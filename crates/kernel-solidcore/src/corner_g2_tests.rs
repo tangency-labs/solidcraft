@@ -355,8 +355,9 @@ fn a_concave_corner_takes_the_g2_patch_too() {
     assert!(clear <= CURVATURE_SHARE / 5.0 && ball_clear > 0.19, "{clear} {ball_clear}");
 }
 
-/// The notch's outer corner, two convex rounds and a concave one: SMLib sets back only a corner
-/// of one convexity, so the G2 corner is refused as not supported (the rolling ball builds).
+/// The notch's outer corner, two convex rounds and a concave one: SMLib sets back a corner of
+/// mixed convexity only for its order-2 fill, which circular rounds do not take, so the G2 corner
+/// is refused as not supported (the rolling ball builds).
 #[test]
 fn a_mixed_convexity_corner_is_refused() {
     let body = notched();
@@ -389,6 +390,217 @@ fn curvature_rounds_meet_at_a_g2_corner() {
     // Both differ only within the setback cube (side 1.5 r = 7.5) at the corner.
     let (a, b) = (measure(&g2).unwrap().volume, measure(&smlib_corner).unwrap().volume);
     assert!((a - b).abs() < 7.5f64.det_powi(3), "{a} vs {b}");
+}
+
+/// The largest curvature jump (per mm) across a seam of solidcore's setback fill: it meets its
+/// neighbours to the second order exactly, so its jumps are rounding (about 1e-13 measured);
+/// 1e-9 leaves room for that and fails the patch fitted to the neighbours (jumps of 1e-4 and up)
+/// and any corner only tangent to its rounds (about 1 / r).
+const EXACT_JUMP: f64 = 1e-9;
+
+/// The faces of `rec` within the setback cube of side `s` at the box's corner (60, 40, 20) (the
+/// corner's fill: a round runs along its whole edge, out of the cube), and how far past the box
+/// their control nets reach: the highest `max(x - 60, y - 40, z - 20)` over the control points
+/// of each such face's net (its `nurbs`, which solidcore's setback fill is exactly). A B-spline,
+/// or a NURBS with positive weights, lies in the convex hull of its control points, and that
+/// function is convex, so it bounds the face from above exactly, with no sampling. `None` where
+/// such a net has a weight that is not positive (no bound).
+fn fill_past_the_box(rec: &b::Brep, s: f64) -> Option<(usize, f64)> {
+    let corner = [60.0, 40.0, 20.0];
+    let past = |p: [f64; 3]| (p[0] - 60.0).max(p[1] - 40.0).max(p[2] - 20.0);
+    let inside = |p: [f64; 3]| (0..3).all(|i| p[i] >= corner[i] - s - 1e-9);
+    let (mut faces, mut worst) = (0, f64::NEG_INFINITY);
+    for f in &rec.faces {
+        let points: Vec<[f64; 3]> = match f.parameters() {
+            b::Surface::Spline { points, .. } => points.iter().flatten().copied().collect(),
+            b::Surface::RationalSpline { homogeneous, .. } => {
+                let mut out = Vec::new();
+                for h in homogeneous.iter().flatten() {
+                    if !(h[3] > 0.0) {
+                        return None;
+                    }
+                    out.push([h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
+                }
+                out
+            }
+            _ => continue,
+        };
+        if points.iter().all(|p| inside(*p)) {
+            faces += 1;
+            worst = points.iter().map(|p| past(*p)).fold(worst, f64::max);
+        }
+    }
+    Some((faces, worst))
+}
+
+/// Curvature rounds set back further, 7.5 to 15 (1.5 to 3 r): solidcore's setback fill is G2 to
+/// every neighbour at each setback (jumps within [`EXACT_JUMP`] clear of the hole's corners),
+/// and stays inside the box, which
+/// the fitted patch beside circular rounds does not past about 2 r
+/// ([`a_long_setback_keeps_the_g2_patch_inside_the_box`]): its six patches (a setback patch per
+/// round and three interior parts) lie in the setback cube, and each one's control net, whose
+/// hull holds the patch, reaches past none of the box's planes (up to rounding, 1e-9); the body
+/// is one closed valid solid whose volume differs from the rounds' run whole only within the
+/// setback cube: outside the cube `[60 - s, 60] x [40 - s, 40] x [20 - s, 20]` each round takes
+/// its whole section off along its edge, area `(1 - pi/4) r^2` (the curvature section at the
+/// equal-area thumbweight takes what the ball's circle does), over `L - s` of each edge of
+/// length L = 60, 40, 20; inside it the body is part of the cube. So the volume is
+/// `V_box - s^3 - A (120 - 3 s)` plus between 0 and `s^3`.
+#[test]
+fn curvature_rounds_set_back_further_stay_g2_and_inside_the_box() {
+    let (body, edges) = box_corner();
+    let area = (1.0 - std::f64::consts::FRAC_PI_4) * 25.0;
+    let mut wrong = Vec::new();
+    for s in [7.5f64, 10.0, 12.0, 15.0] {
+        let g2 = fillet_g2_with_g2_corners(&body, &edges, 5.0, &[(Vec3::new(60.0, 40.0, 20.0), s)]).unwrap();
+        assert!(g2.validity().is_empty(), "{s}: {:?}", g2.validity());
+        let v = crate::validity::validity(&g2);
+        assert!(v.ok(), "{s}: {v:?}");
+        let past = fill_past_the_box(&brep_record(&g2).unwrap(), s);
+        let (_, clear, n) = corner_seams(&g2, 0.15);
+        let volume = measure(&g2).unwrap().volume;
+        let cube = s.det_powi(3);
+        let outside = 60.0 * 40.0 * 20.0 - cube - area * (120.0 - 3.0 * s);
+        eprintln!(
+            "curvature corner set back {s}: control net past the box by {past:?}, jump clear of the corners {clear:.3e} ({n} stations), volume {volume:.4} in [{outside:.4}, {:.4}]",
+            outside + cube
+        );
+        if !(past.is_some_and(|(faces, p)| faces == 6 && p <= 1e-9) && n > 0 && clear <= EXACT_JUMP && volume > outside && volume < outside + cube) {
+            wrong.push(format!("set back {s}: past {past:?}, jump {clear:.3e} over {n}, volume {volume}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The notch's inner corner (three concave edges) between curvature rounds: solidcore's setback
+/// fill there too, one closed valid solid, curvature-continuous across every seam round the
+/// corner clear of the hole's corners (within [`EXACT_JUMP`]); the rolling ball's corner is one
+/// sphere face, the setback fill 2n = 6 faces (a setback patch per round and three interior
+/// parts), so five more.
+#[test]
+fn curvature_rounds_meet_at_a_concave_g2_corner() {
+    let body = notched();
+    let edges = [Vec3::new(50.0, 20.0, 10.0), Vec3::new(40.0, 30.0, 10.0), Vec3::new(40.0, 20.0, 15.0)];
+    let ball = fillet(&body, &edges, 5.0).unwrap();
+    let g2 = fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]).unwrap();
+    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+    let v = crate::validity::validity(&g2);
+    assert!(v.ok(), "{v:?}");
+    let (_, clear, n) = corner_seams(&g2, 0.15);
+    let (faces, ball_faces) = (measure(&g2).unwrap().faces, measure(&ball).unwrap().faces);
+    eprintln!("concave curvature corner: {faces} faces (ball {ball_faces}), jump clear of the corners {clear:.3e} ({n} stations)");
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
+    assert_eq!(faces, ball_faces + 5);
+}
+
+/// The notch's outer corner, two convex rounds and a concave one, between curvature rounds:
+/// circular rounds' G2 corner is refused there ([`a_mixed_convexity_corner_is_refused`]), but
+/// solidcore sets back a corner of mixed convexity for the order-2 fill, a saddle certified by
+/// its normal and kept off the faces, and that is the fill between curvature rounds: one closed
+/// valid solid, curvature-continuous across every seam round the corner clear of its hole's
+/// corners (within [`EXACT_JUMP`], which only the exact fill meets).
+#[test]
+fn curvature_rounds_meet_at_a_mixed_g2_corner() {
+    let body = notched();
+    let edges = [Vec3::new(50.0, 20.0, 10.0), Vec3::new(60.0, 30.0, 10.0), Vec3::new(60.0, 20.0, 15.0)];
+    let g2 = fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]).unwrap();
+    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+    let v = crate::validity::validity(&g2);
+    assert!(v.ok(), "{v:?}");
+    let (_, clear, n) = corner_seams(&g2, 0.15);
+    eprintln!("mixed curvature corner: jump clear of the corners {clear:.3e} ({n} stations)");
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
+}
+
+/// Every edge of a box between curvature rounds (r 3): eight corners, each solidcore's setback
+/// fill of six faces, one closed valid solid of 6 planes, 12 rounds and 8 x 6 fill faces, G2
+/// across every seam round each corner clear of its hole's corners (within [`EXACT_JUMP`]).
+#[test]
+fn a_box_with_every_edge_a_curvature_round_has_eight_g2_corners() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+    let mut edges = Vec::new();
+    for (y, z) in [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0)] {
+        edges.push(Vec3::new(30.0, y, z));
+    }
+    for (x, z) in [(0.0, 0.0), (60.0, 0.0), (0.0, 20.0), (60.0, 20.0)] {
+        edges.push(Vec3::new(x, 20.0, z));
+    }
+    for (x, y) in [(0.0, 0.0), (60.0, 0.0), (0.0, 40.0), (60.0, 40.0)] {
+        edges.push(Vec3::new(x, y, 10.0));
+    }
+    let g2 = fillet_g2_with_g2_corners(&body, &edges, 3.0, &[]).unwrap();
+    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+    let v = crate::validity::validity(&g2);
+    assert!(v.ok(), "{v:?}");
+    let faces = measure(&g2).unwrap().faces;
+    let (_, clear, n) = corner_seams(&g2, 0.15);
+    eprintln!("eight curvature corners: {faces} faces, jump clear of the corners {clear:.3e} ({n} stations)");
+    assert_eq!(faces, 6 + 12 + 8 * 6);
+    assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
+}
+
+/// Runs `f` with solidcore's setback attempt alone (`crate::blend::setback_attempt`) given
+/// `fuel`, everything else with the fuel it has outside; the attempt's own fuel taken away after,
+/// also on a panic.
+fn with_attempt_fuel<R>(fuel: solidcore_ops::fuel::Fuel, f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::blend::SETBACK_ATTEMPT_FUEL.with(|c| c.set(None));
+        }
+    }
+    crate::blend::SETBACK_ATTEMPT_FUEL.with(|c| c.set(Some(fuel)));
+    let _restore = Restore;
+    f()
+}
+
+/// solidcore's setback attempt run out of its fuel (one work unit; tangency-labs/solidcraft#34784's
+/// review) is no refusal of the corner: each ops call fills a tank of its own, so the fitted
+/// patch tried after it, as main tries it, has all of its own and builds the box corner between
+/// curvature rounds as main does ([`curvature_rounds_meet_at_a_g2_corner`]): one closed valid
+/// solid, G2 within the patch's tolerance (`CURVATURE_SHARE / r`) across every seam round the
+/// corner clear of the hole's corners, and not solidcore's exact fill (jumps above
+/// [`EXACT_JUMP`]). The attempt alone, given that fuel, gives up for want of it.
+#[test]
+fn a_setback_attempt_out_of_fuel_falls_back_to_the_fitted_patch() {
+    use solidcore_ops::fuel::Fuel;
+    let (body, edges) = box_corner();
+    let set_back = [(Vec3::new(60.0, 40.0, 20.0), crate::corner_g2::DEFAULT_SETBACK_FACTOR * 5.0)];
+    let alone = solidcore_ops::fuel::within(Fuel::Limit(1), || crate::blend_smlib::fillet_g2_setback(&body, &edges, 5.0, &set_back));
+    eprintln!("setback attempt with one work unit: {alone:?}");
+    assert!(alone.as_ref().is_err_and(|e| format!("{e:?}").contains("work units")), "{alone:?}");
+    let g2 = with_attempt_fuel(Fuel::Limit(1), || fillet_g2_with_g2_corners(&body, &edges, 5.0, &[])).unwrap();
+    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+    let v = crate::validity::validity(&g2);
+    assert!(v.ok(), "{v:?}");
+    let (_, clear, n) = corner_seams(&g2, 0.15);
+    eprintln!("curvature corner, attempt out of fuel: jump clear of the corners {clear:.3e} ({n} stations)");
+    assert!(n > 0 && clear > EXACT_JUMP && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
+}
+
+/// A cancel is passed on, never read as the setback attempt's answer nor followed by the fitted
+/// patch: under a stopped stop token the G2 corner is a stop; with the caller's watch cancelled
+/// and the attempt out of its fuel (which alone falls back to the patch,
+/// [`a_setback_attempt_out_of_fuel_falls_back_to_the_fitted_patch`]), the fillet is cancelled
+/// rather than built.
+#[test]
+fn a_cancel_during_the_setback_attempt_is_passed_on() {
+    let (body, edges) = box_corner();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]));
+    assert!(matches!(&stopped, Err(KernelError::Stopped(m)) if m.contains("cancelled")), "{stopped:?}");
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let watched = crate::watch::watching(std::sync::Arc::new(Cancelled), || {
+        with_attempt_fuel(solidcore_ops::fuel::Fuel::Limit(1), || fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]))
+    });
+    assert!(watched.as_ref().is_err_and(|e| e.to_string().contains("fillet cancelled")), "{watched:?}");
 }
 
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5 (tangency-labs/solidcraft#13913):
