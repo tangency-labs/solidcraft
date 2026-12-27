@@ -170,6 +170,7 @@ const NO_KERNEL: &[&str] = &[
     // whether a chamfer since the scope cut past an edge it was to keep: a count too
     "cut_past",
     // whether a round since the scope rolled past an edge it was to keep: a count too
+    "on_worker",
     "rolled_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
