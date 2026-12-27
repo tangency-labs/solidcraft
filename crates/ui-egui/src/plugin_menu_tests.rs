@@ -3836,7 +3836,9 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
     h.frames(4);
     let narrow = h.ctx.memory(|m| m.area_rect(window)).unwrap();
     assert!(narrow.width() < wide.width() - 20.0, "hiding long dropdown narrows card: {wide:?} -> {narrow:?}");
-    assert!(h.frames_at_rest(1.0, 0.016) <= 2, "narrowed card settles at rest");
+    // Seen only in full test runs (#42219): name the count and who asked for the frames.
+    let rest = h.frames_at_rest(1.0, 0.016);
+    assert!(rest <= 2, "narrowed card settles at rest ({rest} frames, asked by {:?})", h.ctx.repaint_causes());
 }
 
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
