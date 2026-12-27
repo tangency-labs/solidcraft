@@ -553,6 +553,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 web: bool,
                 thickness: String,
                 depth: String,
+                fillet: String,
                 draft: String,
                 pull: String,
                 flip: bool,
@@ -997,7 +998,7 @@ struct HolePlacementDraft {
 /// The viewport picks before a command distributed them among its inputs (#32769).
 /// A dialog may convert a face to a body, skip a pick or replace it during editing.
 #[derive(Clone, Debug)]
-struct Preselection {
+pub(crate) struct Preselection {
     design: solidcraft_engine::plugin::DesignToken,
     history: u64,
     sketch: Option<u64>,
@@ -1009,7 +1010,7 @@ struct Preselection {
 pub struct Dialog {
     pub kind: Kind,
     /// Preview copies of the dialog share the original selection until Cancel or Apply.
-    preselection: Option<std::sync::Arc<Preselection>>,
+    pub(crate) preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
     pub inputs: Vec<SelInput>,
     pub active: usize,
@@ -1132,6 +1133,9 @@ pub struct Dialog {
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
     pub press_pull: bool,
+    /// Press Pull opened this window in place of another and kept that one's distance, which is then
+    /// no start value, whatever it reads.
+    pub(crate) distance_kept: bool,
     /// The operation the window chooses by itself (#6901).
     pub op_auto: crate::op_auto::OpAuto,
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
@@ -1646,6 +1650,7 @@ impl Dialog {
             parting_flat_back: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
+            distance_kept: false,
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
@@ -1830,6 +1835,7 @@ impl Dialog {
                     new_body: false,
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
+                    fillet: String::new(),
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
@@ -3115,6 +3121,12 @@ impl Dialog {
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
+    /// Does the active input take sketch points, but not the origin of a finished sketch, which
+    /// isn't drawn? The view then offers a point drawn on that origin first (#40483).
+    pub(crate) fn refuses_sketch_origins(&self) -> bool {
+        self.active == 0 && matches!(self.kind, Kind::Loft { .. })
+    }
+
     /// Does the active input pick component occurrences rather than bodies?
     pub(crate) fn takes_components(&self) -> bool {
         self.active == 0
@@ -3354,8 +3366,7 @@ impl Dialog {
         // Finished sketches do not draw their origin. Do not let that invisible
         // hit steal a loft section pick from the face or profile behind it.
         // Explicit sketch points (including circle centres) remain apex picks.
-        if self.active == 0
-            && matches!(self.kind, Kind::Loft { .. })
+        if self.refuses_sketch_origins()
             && let Hit::SketchPoint { sketch, id, .. } = h
             && id == "origin"
             && s.active_sketch != Some(*sketch)
@@ -5598,10 +5609,10 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
     sync_feature_edit(app);
 }
 
-/// Whether the dialog is an extrude opened by Press Pull (the Q shortcut), which says
-/// PRESS PULL, not EXTRUDE (#11705).
+/// Whether the dialog is an extrude or a flat face's offset opened by Press Pull (the Q shortcut),
+/// which says PRESS PULL, not EXTRUDE or OFFSET FACE (#11705, #20226).
 fn press_pull_extrude(d: &Dialog) -> bool {
-    d.press_pull && matches!(d.kind, Kind::Extrude { .. })
+    d.press_pull && matches!(d.kind, Kind::Extrude { .. } | Kind::OffsetFaces { .. })
 }
 
 /// The dialog's title: an extrude opened by Press Pull (the Q shortcut) says PRESS PULL, not
@@ -8782,6 +8793,7 @@ pub(crate) fn takes_full_height(kind: &Kind) -> bool {
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::press_pull::sync(app);
     // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
     let opacity_card = crate::opacity_menu::asking(app);
     let escape_routed_here =
@@ -13118,7 +13130,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { new_body, web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
+        Kind::Rib { new_body, web, thickness, depth, fillet, draft, pull, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -13130,6 +13142,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["symmetric"] = json!(true);
             }
             put(&mut p, &[("depth", depth), ("draft", draft)]);
+            // A wall kept as a body of its own has no root on the part.
+            if !*new_body {
+                put(&mut p, &[("fillet", fillet)]);
+            }
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
             }
@@ -17761,12 +17777,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, fillet, draft, pull, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 new_body: *new_body,
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
+                fillet: fillet.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
