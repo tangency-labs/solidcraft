@@ -13,15 +13,25 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     values.next().is_none().then_some(first)
 }
 
+/// The face called `name`, when only one can be meant. A whole face that was split since has no such
+/// face: any of its pieces could be. A face that was a piece already when it was picked (one step of
+/// a lip, one side of a slotted top) has a name of its own, from the faces around that piece, and is
+/// found by it until it is split again; pieces only a number tells apart are not.
+fn named_face(names: &[String], name: &str) -> Option<usize> {
+    let stem = naming::strip_piece(name);
+    let piece = stem != name && name.ends_with(']');
+    let same = |n: &str| {
+        if piece { n.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('#')) } else { naming::strip_piece(n) == stem }
+    };
+    let i = unique(names.iter().enumerate().filter(|(_, n)| same(n)))?.0;
+    (!name.is_empty() && names.get(i)? == name).then_some(i)
+}
+
 fn topology(body: &ModelBody, geometry: &Geometry) -> Option<Plane> {
     let axis = |(origin, dir)| Plane::from_normal(origin, construct::canonical_dir(dir));
     match geometry {
         Geometry::Face(name) | Geometry::Bore(name) => {
-            let names = naming::face_names(body);
-            let i = unique(names.iter().enumerate().filter(|(_, n)| naming::strip_piece(n) == naming::strip_piece(name)))?.0;
-            if name.is_empty() || names.get(i)? != name || !naming::face_name_exact(body, i) {
-                return None;
-            }
+            let i = named_face(&naming::face_names(body), name).filter(|&i| naming::face_name_exact(body, i))?;
             if matches!(geometry, Geometry::Face(_)) {
                 return body.body.face_plane(i);
             }
