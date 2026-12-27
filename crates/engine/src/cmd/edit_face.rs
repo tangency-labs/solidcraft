@@ -462,11 +462,23 @@ pub(super) fn picked_face(
     }
     // A pick the viewport mapping took into the frame of the body under it (the one `body`
     // names, an occurrence included) is already on that body: it is never looked for again among
-    // the placed bodies, where another occurrence can have a face at the same point.
+    // the placed bodies, where another occurrence can have a face at the same point. With no `body`
+    // named, the placement it was taken into the frame of must be shown: the pick is on what is
+    // shown, so a hidden one is passed over (#41753).
     let under = match face {
         RebuildFace::Point(at) => crate::frames::picked_nth(*at, 0)
             .and_then(|bodies| bodies.into_iter().next())
-            .and_then(|under| world.bodies.iter().find(|b| b.name == under))
+            .and_then(|under| {
+                if body.is_some() {
+                    return world.bodies.iter().find(|b| b.name == under);
+                }
+                // `under` is the body's name in its part, the same for every placement of it.
+                let seen = crate::frames::picked_world(*at, 0)?;
+                world
+                    .bodies
+                    .iter()
+                    .find(|b| b.definition_name() == under && s.body_visible(&b.name) && crate::frames::in_body_frame(s, &b.name, seen) == Some(*at))
+            })
             .map(|b| (b.definition_name().to_owned(), *at, b.name.clone())),
         RebuildFace::Name(_) => None,
     };
