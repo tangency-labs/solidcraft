@@ -2643,3 +2643,39 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     println!("constant {constant}, variable {variable}");
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
+
+/// #19788: a slot through a ball, its rims rounded, then the edge of the slot's floor at one end
+/// and after it the one at the other end, each a fillet of its own, as the app runs them. The
+/// second needs the rims' rounds carried on once more, after the first has carried them on: it
+/// was refused past 0.574 mm on the reported ball. Each end takes the volume that the ball, the
+/// slot and the rolling ball give by hand, the same at both ends.
+#[test]
+fn both_ends_of_a_slotted_balls_floor_round_one_after_the_other() {
+    let cases = [
+        (50.0, 33.752, 22.0, 2.0, &[(0.5, 0.664155), (0.58, 0.893751), (2.0, 10.75922), (3.0, 24.558369)][..]),
+        (25.0, 15.0, 16.0, 2.0, &[(2.0, 2.689612), (3.0, 6.240449)][..]),
+        (40.0, 18.0, 5.0, 4.0, &[(1.2, 6.433487), (3.0, 40.498351)][..]),
+    ];
+    for (ball, width, floor, rim, rounds) in cases {
+        let half: f64 = 0.5 * width;
+        let ring = f64::sqrt(ball * ball - floor * floor);
+        // a point of the floor's edge clear of its middle, where the ball's seam is
+        let end = [0.5 * half, f64::sqrt(ring * ring - 0.25 * half * half), floor];
+        let top = f64::sqrt(ball * ball - half * half - 25.0);
+        for &(radius, takes) in rounds {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center":[0, 0, 0], "radius":ball, "body_name":"Block"}));
+            let slot = json!({"corner":[-half, -2.0 * ball, floor], "length":width, "width":4.0 * ball, "height":2.0 * ball, "operation":"cut", "targets":["Block"]});
+            run(&mut s, "solid.box", slot);
+            run(&mut s, "solid.fillet", json!({"edges":[[-half, 5, top], [half, 5, top]], "radius":rim}));
+            let mut before = volume(&mut s);
+            for y in [end[1], -end[1]] {
+                run(&mut s, "solid.fillet", json!({"edges":[[end[0], y, floor]], "radius":radius}));
+                let after = volume(&mut s);
+                let took = before - after;
+                assert!((took - takes).abs() < 1e-3 * takes, "ball {ball}, round {radius}, end {y}: took {took}, by hand {takes}");
+                before = after;
+            }
+        }
+    }
+}
