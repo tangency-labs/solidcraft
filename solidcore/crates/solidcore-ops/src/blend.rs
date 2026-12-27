@@ -93,8 +93,9 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    band_seams_asked, chain_off_short_seam_pieces, poles_asked, short_seam_piece_faces,
+    swept_walls, watching_poles, watching_seams_to_clear, with_band_seams, with_poles_off,
+    with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -4269,6 +4270,7 @@ fn blend_impl_tried(
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
         Ok(None) => held_or_one_offset(
+            kind,
             body,
             || build(body, order, sizes),
             || round_the_rim(body, order, sizes),
@@ -4501,7 +4503,12 @@ fn blend_impl_tried(
         // only so is one that builds. How narrow it came out is not noted: the copy is dropped
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each), || Ok(None))
+                held_or_one_offset(
+                    kind,
+                    &copy,
+                    || build(&copy, mapped.as_ref(), &each),
+                    || Ok(None),
+                )
             })
         });
         tried.end(&verified);
@@ -5566,7 +5573,9 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// All of that runs with a cylinder's seam that lies inside the blend's band left where it is, as
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
 /// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
-/// first refusal, or of two size refusals the one whose largest fit is larger.
+/// first refusal, or of two size refusals the one whose largest fit is larger. Refused still, and
+/// beside a ball whose poles can lie farther off: all of it once more on the ball placed so
+/// ([`or_with_poles_off`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -5589,20 +5598,58 @@ fn blend_impl_in(
     if band_seams_asked() {
         return or_split_at_crossings(run);
     }
-    let stops = |e: &Error| {
-        matches!(
-            e,
-            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-        )
-    };
-    match with_band_seams(false, || or_split_at_crossings(run)) {
-        (Err(refused), true) if !stops(&refused) => {
-            match with_band_seams(true, || or_split_at_crossings(run)).0 {
-                Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
-                made => made,
+    or_with_poles_off(None, || {
+        match with_band_seams(false, || or_split_at_crossings(run)) {
+            (Err(refused), true) if !stops(&refused) => {
+                match with_band_seams(true, || or_split_at_crossings(run)).0 {
+                    Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
+                    made => made,
+                }
             }
+            (made, _) => made,
         }
-        (made, _) => made,
+    })
+}
+
+/// Whether `e` ends a blend at once: no other way is tried after it.
+fn stops(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+    )
+}
+
+/// What `run` makes, and where it is refused beside a ball whose poles can lie farther off the
+/// blend's chain, what it makes on the ball placed so ([`with_poles_off`]): a ball's pole is only
+/// its parameterisation, and refuses a blend at any size past it. Refused both times: the first
+/// refusal, or of two size refusals the one whose largest fit is larger.
+///
+/// `unchanged`: a body whose failed `run` leaves it as open to change as it was, with that count.
+/// The second run is then kept only where no other call changed it meanwhile
+/// ([`crate::body::expecting_unchanged`]).
+fn or_with_poles_off<T>(unchanged: Option<(&Body, u64)>, run: impl Fn() -> Result<T>) -> Result<T> {
+    if poles_asked() {
+        return run();
+    }
+    let (first, pole) = watching_poles(&run);
+    let refused = match first {
+        Err(refused) if pole && !stops(&refused) => refused,
+        made => return made,
+    };
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    let again = || with_poles_off(run);
+    let made = match unchanged {
+        Some((body, edits)) => crate::body::expecting_unchanged(body, edits, again),
+        None => again(),
+    };
+    match made {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Err(larger_fit(refused, e))
+        }
+        made => made,
     }
 }
 
@@ -13860,7 +13907,7 @@ fn chamfer_sides_impl_in(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset(body, once, || {
+        InTurn::No => held_or_one_offset(Blend::Chamfer, body, once, || {
             let sizes = apex_cone::Sizes::Sides {
                 along,
                 distance,
@@ -13894,7 +13941,26 @@ fn chamfer_sides_impl_in(
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
+///
+/// Refused in all of these beside a ball whose poles can lie farther off, all of them run once
+/// more on the ball placed so ([`or_with_poles_off`]). Another `kind` of blend has none of them,
+/// and [`blend_impl_in`] places the ball for it.
 fn held_or_one_offset<T>(
+    kind: Blend,
+    body: &Body,
+    attempt: impl Fn() -> Result<T>,
+    round_the_rim: impl Fn() -> Result<Option<T>>,
+) -> Result<T> {
+    if kind != Blend::Chamfer {
+        return held_or_one_offset_as_placed(body, attempt, round_the_rim);
+    }
+    or_with_poles_off(Some((body, body.edits_now())), || {
+        held_or_one_offset_as_placed(body, &attempt, &round_the_rim)
+    })
+}
+
+/// [`held_or_one_offset`] with the balls beside the rim as they are placed.
+fn held_or_one_offset_as_placed<T>(
     body: &Body,
     attempt: impl Fn() -> Result<T>,
     round_the_rim: impl Fn() -> Result<Option<T>>,
