@@ -166,7 +166,6 @@ impl Sketch {
                 curve_edges: Vec::new(),
                 omit_edges: Vec::new(),
                 profile_boundary: Vec::new(),
-                earlier_curves: BTreeMap::new(),
                 ..was.clone()
             }),
         }

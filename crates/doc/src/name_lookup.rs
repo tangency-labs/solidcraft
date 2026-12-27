@@ -229,7 +229,11 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             if numbered && !on {
                 return Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"));
             }
-            exact(*i, on)
+            // One of several sides that took the place of the one named, the others gone since: the
+            // edge meant can be gone with them.
+            let pair = lookup.faces_of(*i).and_then(|fs| <[u32; 2]>::try_from(fs).ok()).map(|pair| pair.map(|f| f as usize));
+            let one_of_several = pair.and_then(|pair| earlier_side(&faces, wanted, pair)).is_some_and(|(_, alone)| !alone);
+            exact(*i, on).map(|hit| EdgeHit { verified: hit.verified && !one_of_several, ..hit })
         }
         _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
@@ -1153,22 +1157,48 @@ pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     numbered.then_some(whole)
 }
 
-/// The names of the edges of `b` between faces that answer exactly to the two that edge name `name`
-/// names, as they are named now: one or more, where the sides those faces stand on were drawn on
-/// other curves when the name was saved. None for a name with a number (`~k`), which only a place
-/// can tell from its siblings.
-pub(crate) fn edge_names_now(b: &ModelBody, name: &str) -> Vec<String> {
-    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+/// Which part of edge name `name` faces `p` and `q` had as an earlier name, a side beside the edge
+/// having taken the place of others ([`crate::history_names::took_place_of`]): the face, and
+/// whether it alone took that place.
+fn earlier_side(faces: &Names, name: &str, pair: [usize; 2]) -> Option<(usize, bool)> {
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let found = pair.into_iter().flat_map(|f| parts.iter().map(move |part| (f, *part)));
+    found.filter_map(|(f, part)| Some((f, crate::history_names::took_place_of(faces, f, part)?))).min_by_key(|(_, alone)| *alone)
+}
+
+/// Whether some face of `b` had one of the two names in edge name `name` before its sketch laid the
+/// curve it stands on out anew, and no face has that name now. Such a name says which edge of the
+/// model was meant, but not which of the pieces the sketch held it in.
+pub(crate) fn named_by_earlier_side(b: &ModelBody, name: &str) -> bool {
+    let faces = naming::names(b);
+    split_top_level_bars(strip_edge_number(name))
+        .into_iter()
+        .any(|part| faces.info.iter().any(|i| i.earlier.contains_key(part)) && !faces.faces.iter().any(|f| f == part))
+}
+
+/// The names now of the edges of `b` that `names` named before a side beside them took the place of
+/// others: for each edge, which of `names` it had, and its name. Only the edges beside such a side
+/// are looked at, so a body without one costs nothing.
+pub(crate) fn edges_renamed(b: &ModelBody, names: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
+    let faces = naming::names(b);
+    let had = |f: usize| faces.info.get(f).is_some_and(|i| !i.earlier.is_empty());
+    if b.body.is_mesh() || !(0..faces.info.len()).any(had) {
         return Vec::new();
     }
-    let faces = naming::names(b);
+    let wanted: Vec<(&String, WantedEdge)> = names.iter().map(|name| (name, WantedEdge::read(name))).collect();
     let edges = naming::edge_name_index(b);
     let topology = b.body.topology();
-    let read = WantedEdge::read(name);
-    (0..topology.edge_count())
-        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| read.matches(&faces, p as usize, q as usize).is_some_and(exactly)))
-        .filter_map(|i| edges.names.get(i).cloned())
-        .collect()
+    let mut renamed = Vec::new();
+    for i in 0..topology.edge_count() {
+        let Some([p, q]) = topology.edge_face_pair(i).map(|pair| pair.map(|f| f as usize)).filter(|pair| pair.iter().any(|f| had(*f))) else {
+            continue;
+        };
+        let Some(now) = edges.names.get(i) else { continue };
+        let named =
+            wanted.iter().filter(|(name, read)| earlier_side(&faces, name, [p, q]).is_some() && read.matches(&faces, p, q).is_some_and(exactly));
+        renamed.extend(named.map(|(name, _)| ((*name).clone(), now.clone())));
+    }
+    renamed
 }
 
 /// The pieces of a saved whole edge that a later feature split by putting a vertex on it
@@ -1246,14 +1276,11 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     // witness, a pick on another rim must ask for the saved edge again. Open chains
     // can also be recovered after a parameter edit moves them away from the pick. So can the rim
     // of walls made from one projected edge that its sketch holds in other pieces since (#26530):
-    // each piece is on a wall of its own, and each of those walls has the lost wall's name.
+    // each piece is on a wall of its own, and each of those walls had the lost wall's name.
     let laid_out_anew = || {
-        split_top_level_bars(name).into_iter().any(|part| {
-            let has_name = |f: &u32| faces.info.get(*f as usize).is_some_and(|i| i.synonyms.iter().any(|s| s == part));
-            let walls: Option<std::collections::BTreeSet<u32>> =
-                pieces.iter().map(|&i| topology.edge_face_pair(i).and_then(|pair| pair.into_iter().find(has_name))).collect();
-            walls.is_some_and(|walls| walls.len() == pieces.len())
-        })
+        let walls: Option<std::collections::BTreeSet<usize>> =
+            pieces.iter().map(|&i| Some(earlier_side(&faces, name, topology.edge_face_pair(i)?.map(|f| f as usize))?.0)).collect();
+        walls.is_some_and(|walls| walls.len() == pieces.len())
     };
     if tips == 0 && !on.iter().any(|on| *on) && !laid_out_anew() {
         return None;
@@ -4249,7 +4276,10 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let found = |(body, b, face): (usize, &ModelBody, usize)| {
         let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
         // A number says only which place the face has in the kernel's order, however it is named.
-        let verified = naming::names(b).verified(face) && !naming::is_own_number(b, name);
+        // Nor does a name say it that several sides took over, one of them this one.
+        let names = naming::names(b);
+        let one_of_several = crate::history_names::took_place_of(&names, face, name) == Some(false);
+        let verified = names.verified(face) && !naming::is_own_number(b, name) && !one_of_several;
         Some(FaceHit { body, face, point, verified, on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {

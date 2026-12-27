@@ -836,7 +836,6 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         scan_fit: false,
         section: crate::SectionReading::Exact,
         read_planes: None,
-        earlier_curves: Default::default(),
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
     assert_eq!(ids.len(), 2, "the saved link holds the pair");
@@ -3000,7 +2999,7 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
         (geom, names)
     };
     let ids = |sk: &Sketch, link: &str| -> Vec<String> { sk.link_curves(link).iter().map(|c| sk.curves[*c].id.clone()).collect() };
-    let earlier = |sk: &Sketch, id: &str| -> BTreeSet<String> { sk.earlier_curves(id).iter().cloned().collect() };
+    let earlier = |sk: &Sketch, id: &str| -> BTreeSet<String> { sk.earlier_curves.get(id).into_iter().flatten().cloned().collect() };
     let set = |ids: &[String]| -> BTreeSet<String> { ids.iter().cloned().collect() };
 
     let (geom, names) = read(10.0, 3);
@@ -3012,7 +3011,7 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
     // The same reading again.
     sk.update_link_named(&link, &geom, &names).unwrap();
     assert_eq!(ids(&sk, &link), first);
-    assert!(sk.links[0].earlier_curves.is_empty());
+    assert!(sk.earlier_curves.is_empty());
 
     // Three pieces, then one, then two.
     let (geom, names) = read(4.0, 1);
@@ -3021,8 +3020,7 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
     assert!(!first.contains(&one[0]), "{one:?}");
     assert_eq!(one[1], first[3], "the line is the one edge of its name");
     assert_eq!(earlier(&sk, &one[0]), set(&first[..3]));
-    assert!(sk.earlier_curves(&one[1]).is_empty());
-    assert!(sk.is_earlier_curve(&first[0]) && !sk.is_earlier_curve(&one[0]) && !sk.is_earlier_curve(&one[1]));
+    assert!(!sk.earlier_curves.contains_key(&one[1]));
     let (geom, names) = read(7.0, 2);
     sk.update_link_named(&link, &geom, &names).unwrap();
     let two = ids(&sk, &link);
@@ -3031,6 +3029,25 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
     // Kept with the sketch.
     let saved: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
     assert_eq!(earlier(&saved, &two[1]), gone);
+    // The latest come first: past the most that are kept, the oldest go.
+    assert_eq!(sk.earlier_curves[&two[0]][0], one[0]);
+    // A broken link leaves its curves, and what they stand for.
+    sk.break_link(&link).unwrap();
+    assert_eq!((earlier(&sk, &two[0]), ids(&sk, &link).len()), (gone.clone(), 0));
+
+    // The curves of a link to one edge are all that edge, though such a link names no pieces.
+    let edge = LinkSource::Edge { body: "Case".into(), at: Vec3::ZERO };
+    let arcs = |n: usize| read(10.0 / n as f64, n).0[..n].to_vec();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, edge, &arcs(2)).unwrap();
+    let first = ids(&sk, &link);
+    sk.update_link_named(&link, &arcs(3), &[]).unwrap();
+    let three = ids(&sk, &link);
+    assert!(three.iter().all(|c| !first.contains(c)), "{first:?} {three:?}");
+    assert!(three.iter().all(|c| earlier(&sk, c) == set(&first)), "{:?}", sk.earlier_curves);
+    // Another edge picked for the link is not the one its curves were made from.
+    sk.relink(&link, &arcs(2), &[]).unwrap();
+    assert!(ids(&sk, &link).iter().all(|c| !sk.earlier_curves.contains_key(c)), "{:?}", sk.earlier_curves);
 
     // A section's curves are named after the faces they lie on.
     let (geom, names) = read(10.0, 3);
@@ -3039,5 +3056,5 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
     sk.set_link_curve_edges(&link, &geom, &names);
     let (geom, names) = read(4.0, 1);
     sk.update_link_named(&link, &geom, &names).unwrap();
-    assert!(sk.links[0].earlier_curves.is_empty());
+    assert!(sk.earlier_curves.is_empty());
 }

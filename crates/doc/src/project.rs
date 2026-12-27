@@ -2788,18 +2788,14 @@ fn held_edges_now(st: &ModelState, source: &LinkSource, held: Vec<(String, Strin
     if gone.is_empty() {
         return None;
     }
-    let bodies: Vec<&crate::ModelBody> = source.bodies().into_iter().filter_map(|body| st.body(body)).collect();
-    let now: BTreeMap<String, Vec<String>> = gone
-        .into_iter()
-        .map(|edge| {
-            let mut named: Vec<String> = bodies.iter().flat_map(|b| crate::name_lookup::edge_names_now(b, &edge)).collect();
-            named.retain(|n| read.contains(n.as_str()));
-            named.sort_unstable();
-            named.dedup();
-            (edge, named)
-        })
-        .filter(|(_, named)| !named.is_empty())
-        .collect();
+    let mut now: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for body in source.bodies().into_iter().filter_map(|body| st.body(body)) {
+        for (edge, name) in crate::name_lookup::edges_renamed(body, &gone) {
+            if read.contains(name.as_str()) {
+                now.entry(edge).or_default().insert(name);
+            }
+        }
+    }
     if now.is_empty() {
         return None;
     }

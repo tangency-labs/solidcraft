@@ -141,12 +141,20 @@ that point for every face.
 
 A sketch curve holds at most 500 points, so a long projected edge (the outline a round leaves on a
 face) is held in pieces, cut where the points run out. When the edge moves, its pieces are laid out
-anew under ids of their own, as many as before or not. The link then records which curves took the
-place of which (`Link::earlier_curves`; all of them carry the same exact edge name in
-`curve_edges`), and a side built from a new curve also answers to the names it would have had from
-the ones that are gone (`F6:side:s4` to `F6:side:s1`), as do the rounds on it. The new ids stay the
-names, so a reference saved after the move is found as well. An edge saved on such a side that is in
-several pieces now is all of them.
+anew under ids of their own, as many as before or not. The sketch then records which curves took the
+place of which (`Sketch::earlier_curves`; all pieces of an edge carry its exact name in the link's
+`curve_edges`). A side built from a new curve keeps the names it would have had from the ones that
+are gone as earlier names (`FaceInfo::earlier`), and so do the rounds on it and the inside of a shell
+along it. The new ids stay the names, so a reference saved after the move is found as well.
+
+- One side that took the place alone is the face the earlier name named.
+- One of several is a piece of it: an edge saved on such a side is all the edges they have now, and
+  a single one left is reported as found by geometry.
+- A fillet or chamfer without its tangent chain is on the picked piece alone, which no new piece is:
+  it asks for its edge again.
+
+Lofted sides, and pieces of a face told apart by such a side (`F2:top#[F6:side:s1]`), keep no earlier
+names.
 
 ### Profiles picked by their curves
 

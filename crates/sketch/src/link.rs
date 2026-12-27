@@ -8,7 +8,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::edge_ends::same_place;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -547,11 +547,6 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
-    /// For a curve that took the place of others when a projected edge was laid out anew: the ids
-    /// of those, which are no curve of the sketch any more ([`Sketch::earlier_curves`]). What was
-    /// named after them while the sketch had them is found by its own id's name too (#26530).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub earlier_curves: BTreeMap<String, Vec<String>>,
 }
 
 /// Most members one link may leave out.
@@ -621,7 +616,6 @@ impl Link {
             scan_fit: false,
             section: SectionReading::Exact,
             read_planes: None,
-            earlier_curves: BTreeMap::new(),
         }
     }
 }
@@ -2263,7 +2257,9 @@ impl Sketch {
     fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
         let before = self.curves_by_edge(id);
         let update = self.read_link_from(id, geom, names, pieces, picked)?;
-        if update.rebuilt {
+        // An edge picked in place of the link's old one is another edge.
+        let replaced = picked && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::Edge { .. }));
+        if update.rebuilt && !replaced {
             self.note_earlier_curves(id, &before);
         }
         Ok(update)
