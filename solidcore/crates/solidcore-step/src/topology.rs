@@ -2287,27 +2287,54 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
         matches_profile(&line).then_some(line)
     };
     let displacement = |moved: f64, weights: f64| next_up(moved + if weights == 0.0 { 0.0 } else { next_up(weights * size) });
+    // One line for both ends, with the weights of `scaled`. Where the ends lie apart, a surface
+    // smooth across its seam has the seam's control in line with the two beside it: that end is
+    // kept if it is so and the other is not, else both move half way.
+    let joined = |scaled: &[[f64; 4]]| -> Option<Vec<[f64; 4]>> {
+        let (after, before) = (net.get(1)?, net.get(net.len().checked_sub(2)?)?);
+        let line = a.iter().zip(b).zip(scaled).zip(after.iter().zip(before)).map(|(((x, y), own), (u, v))| {
+            let (p, q, w) = (point(x)?, point(y)?, own[3]);
+            let gap = p.dist(q);
+            if gap <= 4.0 * f64::EPSILON * p.len().max(q.len()) {
+                return Some(*own);
+            }
+            let (u, along) = (point(u)?, point(v)? - point(u)?);
+            let in_line = |p: Vec3| (p - u).cross(along).len() <= 0.1 * gap * along.len();
+            let to = match (in_line(p), in_line(q)) {
+                (true, false) => p,
+                (false, true) => q,
+                _ => (p + q) * 0.5,
+            };
+            Some([to.x * w, to.y * w, to.z * w, w])
+        });
+        line.collect()
+    };
     // A straight seam has no interior control to anchor its weight scale.
-    // Keep the end whose weight ratio matches a strict majority of the
+    // Keep the weights of the end whose ratio matches a strict majority of the
     // interior rows, so one noisy interior row cannot veto the clean end.
     // If both ends are noisy, require a common interior ratio and a unique
-    // pair of interior weights bracketed by the two ends.
+    // pair of interior weights bracketed by the two ends, or none bracketed:
+    // then that ratio at the ends' mean scale.
     let straight = || {
         let supported = |line: &[[f64; 4]]| interior().filter(|row| proportional(line, row)).count() > interior().len() / 2;
         let line = match (supported(a), supported(b)) {
-            (true, false) => a.clone(),
-            (false, true) => b.clone(),
+            (true, false) => joined(a)?,
+            (false, true) => joined(b)?,
             (false, false) if matches_profile(mid) => {
                 let mut candidates =
                     interior().filter(|row| a.iter().zip(b).zip(*row).all(|((x, y), w)| x[3].min(y[3]) <= w[3] && w[3] <= x[3].max(y[3])));
-                let profile = candidates.next()?;
-                if candidates.any(|row| row.iter().zip(profile).any(|(p, q)| p[3] != q[3])) {
+                let first = candidates.next();
+                if first.is_some_and(|profile| candidates.any(|row| row.iter().zip(profile).any(|(p, q)| p[3] != q[3]))) {
                     return None;
                 }
+                let factor = match first {
+                    Some(_) => 1.0,
+                    None => a.iter().zip(b).zip(mid).map(|((x, y), m)| 0.5 * (x[3] + y[3]) / m[3]).sum::<f64>() / a.len() as f64,
+                };
                 let mut line = Vec::new();
-                for ((x, y), w) in a.iter().zip(b).zip(profile) {
-                    let p = point(&mean(x, y))?;
-                    line.push([p.x * w[3], p.y * w[3], p.z * w[3], w[3]]);
+                for ((x, y), w) in a.iter().zip(b).zip(first.unwrap_or(mid)) {
+                    let (p, w) = (point(&mean(x, y))?, w[3] * factor);
+                    line.push([p.x * w, p.y * w, p.z * w, w]);
                 }
                 line
             }

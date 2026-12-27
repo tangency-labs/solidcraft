@@ -3573,6 +3573,33 @@ fn tube_corner_weight_and_shift_fillet() {
     check_tube_operation(&noisy_tube(1e-9, &[]), 0., true);
 }
 
+/// The end with the clean weights is the one that lies off the rims' vertices. Moving the other
+/// end there took the seam off them by the whole gap, and the round left no closed solid.
+#[test]
+fn tube_corner_weight_opposite_a_shift_near_the_uncertainty() {
+    let extra = [(0, 1, 1. - TUBE_WEIGHT), (8, 1, 1.4e-9)];
+    for reverse in [false, true] {
+        for shift in [-4.6e-7, 4.6e-7] {
+            let solid = spline_tube((false, reverse), (0., shift), (TUBE_R, TUBE_R), &extra);
+            for round in [false, true] {
+                check_tube_operation(&solid, 0., round);
+            }
+        }
+    }
+}
+
+/// Both ends are off the same way at one corner, so no interior row lies between them.
+#[test]
+fn tube_corner_weights_both_reduced_at_the_top() {
+    let extra = [(0, 1, 1. - TUBE_WEIGHT - 1.14e-10), (8, 1, -7.72e-10)];
+    for swap in [false, true] {
+        let solid = spline_tube((swap, false), (0., 0.), (TUBE_R, TUBE_R), &extra);
+        for round in [false, true] {
+            check_tube_operation(&solid, 0., round);
+        }
+    }
+}
+
 #[test]
 fn tube_corner_weight_on_a_cone() {
     let solid = spline_tube((false, false), (0., 0.), (TUBE_R, 0.), &[]);
