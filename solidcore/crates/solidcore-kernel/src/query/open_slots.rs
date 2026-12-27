@@ -405,9 +405,10 @@ pub(super) fn heights(
 }
 
 /// Whether the point a height was taken of lies off the surface by more than a gap that runs in
-/// the surface would.
+/// the surface would. Its distance would not do: past a side of a B-spline, where the surface goes
+/// on, that is the distance to the side.
 fn leaves(height: &SurfaceHeight, gap: f64, tolerance: f64) -> bool {
-    height.distance > tolerance.max(LEAVES_SURFACE * gap)
+    height.height > tolerance.max(LEAVES_SURFACE * gap)
 }
 
 /// The runs of waiting rims, with what was already asked of them.

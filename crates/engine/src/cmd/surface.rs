@@ -7832,6 +7832,30 @@ mod tests {
         assert!(sides.len() == 1 && sides[0].1[1] == 18.0 && width == 2.0, "{said}");
     }
 
+    /// A flat sheet from x -10 to 0 beside one made from a net, a B-spline surface: 1 off in the same
+    /// plane it is a sheet beside another, whose surface the gap runs in, and no gap is told, in
+    /// either order; standing at x 1 the net's sheet is one the flat sheet stops 1 short of.
+    #[test]
+    fn a_stitch_beside_a_sheet_from_a_net_tells_only_a_gap_that_leaves_its_surface() {
+        let of = |standing: bool, bodies: [&str; 2]| {
+            let mut s = Session::default();
+            rectangle(&mut s, "Flat", [[-10.0, 0.0, 0.0], X, Y], 10.0, 20.0);
+            let at = |along: f64, y: f64| if standing { [1.0, y, along] } else { [1.0 + along, y, 0.0] };
+            let points: Vec<Vec<[f64; 3]>> = [0.0, 5.0, 10.0].iter().map(|x| [0.0, 10.0, 20.0].iter().map(|y| at(*x, *y)).collect()).collect();
+            run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 2, "v": 2}}, "body_name": "Net"}));
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string()
+        };
+        for bodies in [["Flat", "Net"], ["Net", "Flat"]] {
+            let open = format!("Stitch result `{}` remains open (boundary edges: 8).", bodies[0]);
+            assert_eq!(of(false, bodies), open);
+            let said = of(true, bodies);
+            assert!(said.starts_with(&format!("{open} The side of `Flat` near ")) && said.contains("short of `Net`"), "{said}");
+            let (sides, width) = gap_named(&said);
+            assert!(sides.len() == 1 && sides[0].1[0] == 0.0 && width == 1.0, "{said}");
+        }
+    }
+
     /// The same three sheets drawn on the base and stitched: free are the base's far two sides and the
     /// 3 of each near one the sheets leave, and three of each sheet, 10. The Stitch names the gap
     /// after them, where SheetB is shown from a part moved 7 along x too, and one told to stay open

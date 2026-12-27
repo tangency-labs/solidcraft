@@ -414,15 +414,15 @@ fn left_open_note(locale: Locale, text: &str) -> Option<String> {
     while let Some(found) = left_open_parts(rest) {
         let message = match found.said {
             LeftOpenText::One { body, at, width, other } => {
-                let (body, other) = (locale.given_name(body), locale.given_name(other));
+                let (body, other) = (locale.given_name(&body), locale.given_name(&other));
                 tr!(locale, "diagnostic.side_left_short", body = &body, at = at, width = width, other = &other)
             }
             LeftOpenText::Both { body, at, other, other_at, width } => {
-                let (body, other) = (locale.given_name(body), locale.given_name(other));
+                let (body, other) = (locale.given_name(&body), locale.given_name(&other));
                 tr!(locale, "diagnostic.sides_left_short", body = &body, at = at, other = &other, other_at = other_at, width = width)
             }
             LeftOpenText::Past { count, body, base, at } => {
-                let (body, base) = (locale.given_name(body), locale.given_name(base));
+                let (body, base) = (locale.given_name(&body), locale.given_name(&base));
                 match count {
                     1 => tr!(locale, "diagnostic.side_past_one", body = &body, base = &base, at = at),
                     count => tr!(locale, "diagnostic.side_past", count = &count.to_string(), body = &body, base = &base, at = at),
@@ -439,43 +439,21 @@ fn left_open_note(locale: Locale, text: &str) -> Option<String> {
 }
 
 /// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
-/// where it stands: a pattern of a Stitch says so of each of its results, joined as
-/// `append_warning` joins notes. `None` where there is none.
+/// where it stands: a pattern of a Stitch says so of each of its results. `None` where there is none.
 fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
-    const JOIN: &str = "; ";
+    // The edges' note first: it adds no name, so the names are still as written for the gaps' note.
+    let beside = |text: &str| {
+        let text = shared_edge_note(locale, text).unwrap_or_else(|| text.to_string());
+        left_open_note(locale, &text).unwrap_or(text)
+    };
     let (mut out, mut rest) = (String::new(), text);
-    // One result's part of the text ends where the next one's starts. A body's name can hold the
-    // words a result starts with, so the text is parted only behind a result that is complete.
-    while let Some((one, after)) = rest.match_indices("; Stitch result `").find_map(|(at, _)| {
-        let (one, more) = rest.split_at_checked(at)?;
-        Some((stitch_result_open(locale, one)?, more.strip_prefix(JOIN)?))
-    }) {
-        out.push_str(&one);
-        out.push_str(JOIN);
-        rest = after;
+    while let Some(found) = solidcraft_engine::doc::stitch_text::stitch_open_parts(rest) {
+        let body = locale.given_name(&found.body);
+        out.push_str(&beside(found.before));
+        out.push_str(&tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = found.count));
+        rest = found.after;
     }
-    match stitch_result_open(locale, rest) {
-        Some(last) => out.push_str(&last),
-        None if out.is_empty() => return None,
-        None => out.push_str(rest),
-    }
-    Some(out)
-}
-
-/// The one Stitch result `text` says remains open ([`stitch_results_open`]).
-fn stitch_result_open(locale: Locale, text: &str) -> Option<String> {
-    let (before, detail) = text.split_once("Stitch result `")?;
-    let (body, detail) = detail.rsplit_once("` remains open (boundary edges: ")?;
-    let (count, after) = detail.split_once(").")?;
-    let counted = !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && count.parse::<usize>().is_ok_and(|count| count > 0);
-    if body.is_empty() || !counted {
-        return None;
-    }
-    let body = locale.given_name(body);
-    let message = tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = count);
-    let after = shared_edge_note(locale, after).unwrap_or_else(|| after.to_string());
-    let after = left_open_note(locale, &after).unwrap_or(after);
-    Some(format!("{before}{message}{after}"))
+    (rest.len() < text.len()).then(|| out + &beside(rest))
 }
 
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
@@ -1867,9 +1845,14 @@ mod tests {
         install();
         let names = ["A", "Plate ` {body} {count}", "Plate` remains open (boundary edges: 2). {body}", "Plate; Stitch result `Insert"];
         for body in names {
-            for (before, after) in [("", ""), ("surface.stitch: ", "; another warning")] {
-                let message = format!("{before}Stitch result `{body}` remains open (boundary edges: 14).{after}");
-                assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // The backticks in a name are doubled; a design saved before that has them single.
+            for ((before, after), written) in [("", ""), ("surface.stitch: ", "; another warning")]
+                .into_iter()
+                .flat_map(|around| [body.to_string(), body.replace('`', "``")].map(|written| (around, written)))
+            {
+                let message = format!("{before}Stitch result `{written}` remains open (boundary edges: 14).{after}");
+                let shown = format!("{before}Stitch result `{body}` remains open (boundary edges: 14).{after}");
+                assert_eq!(Locale::for_language("en").diagnostic(&message), shown);
                 for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
                     let translated = Locale::for_language(language).diagnostic(&message);
                     assert_ne!(translated, message, "{language}");
@@ -1920,16 +1903,22 @@ mod tests {
             assert_eq!(locale.diagnostic(&text), expected, "{language}");
             assert!(!expected.contains("remains open") && !expected.contains("two other faces"), "{language}: {expected}");
         }
-        // The same where a result's name holds the words another result starts with.
-        let named = "Stitch result `Plate; Stitch result `Insert` remains open (boundary edges: 9).";
-        for (first, second) in [(named, open), (open, named)] {
-            let text = format!("a warning; {first}; {second}; another warning");
-            assert_eq!(Locale::for_language("en").diagnostic(&text), text);
-            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
-                let locale = Locale::for_language(language);
-                let said = |name: &str, count: &str| locale.format("diagnostic.stitch_open_edges", &[("body", name), ("count", count)]);
-                let of = |result: &str| if result == named { said("Plate; Stitch result `Insert", "9") } else { said("A", "16") };
-                assert_eq!(locale.diagnostic(&text), format!("a warning; {}; {}; another warning", of(first), of(second)), "{language}");
+        // The same where a result's name holds the words another result starts with, or a whole result.
+        for name in ["Plate; Stitch result `Insert", "Lid` remains open (boundary edges: 1).; Stitch result `Base"] {
+            let named = format!("Stitch result `{}` remains open (boundary edges: 9).", name.replace('`', "``"));
+            for named_first in [true, false] {
+                let both = |named: &str, open: &str| {
+                    let (first, second) = if named_first { (named, open) } else { (open, named) };
+                    format!("a warning; {first}; {second}; another warning")
+                };
+                let text = both(&named, open);
+                let english = both(&format!("Stitch result `{name}` remains open (boundary edges: 9)."), open);
+                assert_eq!(Locale::for_language("en").diagnostic(&text), english);
+                for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                    let locale = Locale::for_language(language);
+                    let said = |name: &str, count: &str| locale.format("diagnostic.stitch_open_edges", &[("body", name), ("count", count)]);
+                    assert_eq!(locale.diagnostic(&text), both(&said(name, "9"), &said("A", "16")), "{language}");
+                }
             }
         }
     }
@@ -1993,6 +1982,25 @@ mod tests {
             assert_eq!(locale.diagnostic(&text), expected, "{language}");
             let kept = [at, "Wall", "Base"].iter().all(|s| one.contains(s) && two.contains(s)) && two.contains("27");
             assert!(kept && !expected.contains("runs on") && !expected.contains("run on"), "{language}: {expected}");
+        }
+        // A body named with a whole Stitch result, or with the words of these sentences: each stays the
+        // name it is, in a result and in the gap and the sides said of it.
+        for name in
+            ["Stitch result `A` remains open (boundary edges: 1).", "Wall` runs on past `Inset", "Lid` near (1, 2, 3) stops up to 2 mm short of `B"]
+        {
+            let written = name.replace('`', "``");
+            let gap = format!("The side of `{written}` near {at} stops up to 3 mm short of `Base`: the gap between them is left open.");
+            let side = format!("1 edge of `Wall` runs on past `{written}`, near {at}: it is left open there.");
+            let result = format!("Stitch result `{written}` remains open (boundary edges: 16).");
+            for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let gap_said = locale.format("diagnostic.side_left_short", &[("body", name), ("at", at), ("width", "3"), ("other", "Base")]);
+                let side_said = locale.format("diagnostic.side_past_one", &[("body", "Wall"), ("base", name), ("at", at)]);
+                let result_said = locale.format("diagnostic.stitch_open_edges", &[("body", name), ("count", "16")]);
+                assert_eq!(locale.diagnostic(&format!("{gap} {side}")), format!("{gap_said} {side_said}"), "{language}");
+                let all = locale.diagnostic(&format!("{result} {gap} {side}; another warning"));
+                assert_eq!(all, format!("{result_said} {gap_said} {side_said}; another warning"), "{language}");
+            }
         }
     }
 

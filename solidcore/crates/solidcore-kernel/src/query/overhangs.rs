@@ -353,14 +353,18 @@ fn at_vertex(
                 continue;
             }
             let end = vertex::point(brep, v)?;
-            let turns_off = !lies_on(k, brep, h.edge, past, tolerance)?;
+            let Some(on) = lies_on(k, brep, h.edge, past, tolerance)? else {
+                continue;
+            };
+            let turns_off = !on;
             if turns_off {
+                // One of theirs that may go on is passed over with as one that does.
                 let mut theirs_goes_on = false;
                 for c in spokes.iter().filter(|c| goes_on(c, b)) {
                     let side = sides.all.get(&c.edge);
                     theirs_goes_on = theirs_goes_on
                         || (side.is_some_and(|s| s.free && s.of(m).is_some())
-                            && lies_on(k, brep, c.edge, face, tolerance)?);
+                            && lies_on(k, brep, c.edge, face, tolerance)? != Some(false));
                 }
                 if theirs_goes_on {
                     continue;
@@ -390,21 +394,28 @@ fn at_vertex(
 }
 
 /// Whether edge `id` goes on along face `f`'s surface continued: its points at [`ALONG`] lie on it
-/// within `tolerance`. Not where the kernel can't say.
-fn lies_on(k: &Kernel, brep: &Brep, id: EdgeId, f: FaceId, tolerance: f64) -> Result<bool> {
+/// within `tolerance`. One point measured off it is enough for no; `None` where none is and the
+/// kernel can't say it of them all.
+fn lies_on(k: &Kernel, brep: &Brep, id: EdgeId, f: FaceId, tolerance: f64) -> Result<Option<bool>> {
     let interval = edge::interval(brep, id)?;
     let mut points = Vec::new();
     for s in ALONG {
-        match known(point_and_tangent(k, brep, id, interval.evaluate(s)))? {
-            Some((at, _)) => points.push(at),
-            None => return Ok(false),
+        if let Some((at, _)) = known(point_and_tangent(k, brep, id, interval.evaluate(s)))? {
+            points.push(at);
         }
     }
     let over = heights(k, brep, f, &points)?;
-    Ok(over.len() == points.len()
-        && over
-            .iter()
-            .all(|h| h.is_some_and(|h| h.height <= tolerance)))
+    let measured: Vec<f64> = over.iter().flatten().map(|h| h.height).collect();
+    Ok(all_within(&measured, tolerance))
+}
+
+/// Whether the points at [`ALONG`] are all within `tolerance` of a surface, by the heights that
+/// were `measured`; `None` where those are, and not every point has one.
+fn all_within(measured: &[f64], tolerance: f64) -> Option<bool> {
+    if measured.iter().any(|h| *h > tolerance) {
+        return Some(false);
+    }
+    (measured.len() == ALONG.len()).then_some(true)
 }
 
 /// The point of edge `id` at the middle of its interval; `None` where the kernel has none.
@@ -494,6 +505,7 @@ mod tests {
     use super::*;
     use crate::primitive::api_primitives::create_plane;
     use crate::query::api_queries::forced;
+    use crate::topology::face;
 
     /// A square 10 x 10 in the plane z = 0. A point 1 over its middle is clear of it at 0.1 and not
     /// at 2, one 50 over it is clear unasked, and where the square could not be measured a point its
@@ -531,5 +543,41 @@ mod tests {
         );
         assert_eq!(runs_through(k, &mut b, on, 0.1).unwrap(), None);
         assert_eq!(runs_through(k, &mut b, far, 0.1).unwrap(), Some(false));
+    }
+
+    /// The sides of a square in z = 0 go on along its plane; one moved 1 up is off that by more than
+    /// 0.1 and within 2. Where the face has no surface to measure on, that is not known, and is not
+    /// taken for off. One height over the tolerance is enough for no, and one missing only for a yes.
+    #[test]
+    fn a_surface_that_was_not_measured_is_not_one_left() {
+        let mut k = Kernel::default();
+        let k = &mut k;
+        let mut b = create_plane(k, Point3::ZERO, 10.0, 10.0).unwrap();
+        let face = get_faces(&b).unwrap()[0];
+        let sides = get_edges(&b).unwrap();
+        assert_eq!(sides.len(), 4);
+        let of = |k: &Kernel, b: &Brep, tolerance: f64| -> Vec<Option<bool>> {
+            let on = sides.iter().map(|e| lies_on(k, b, *e, face, tolerance));
+            on.map(Result::unwrap).collect()
+        };
+        assert_eq!(of(k, &b, 0.1), [Some(true); 4]);
+        let up = create_plane(k, Point3::new(0.0, 0.0, 1.0), 10.0, 10.0).unwrap();
+        let plane = |b: &Brep| {
+            let id = get_faces(b).unwrap()[0];
+            face::surface(b, id)
+                .unwrap()
+                .unwrap()
+                .clone_for_evaluation()
+        };
+        b.face_mut(face).unwrap().surface = Some(plane(&up).unwrap());
+        assert_eq!(of(k, &b, 0.1), [Some(false); 4]);
+        assert_eq!(of(k, &b, 2.0), [Some(true); 4]);
+        b.face_mut(face).unwrap().surface = None;
+        assert_eq!(of(k, &b, 0.1), [None; 4]);
+
+        assert_eq!(all_within(&[0.0, 0.0, 0.0, 0.05], 0.1), Some(true));
+        assert_eq!(all_within(&[0.0, 0.0, 0.05], 0.1), None);
+        assert_eq!(all_within(&[0.0, 0.2], 0.1), Some(false));
+        assert_eq!(all_within(&[], 0.1), None);
     }
 }

@@ -262,7 +262,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             note_divided_faces(&cut, |i| idx.get(i).and_then(|&i| st.bodies.get(i)).map(|b| b.name.to_string()), warning);
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
-                append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
+                append_warning(warning, crate::stitch_text::stitch_open(&name, open));
                 note_shared_edges(&sewn, distance, *divide_faces && !cut.solid, warning)?;
                 let names: Vec<&str> = idx.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
                 let gaps = if *divide_faces { said_of_gaps(&left.slots, &names) } else { gaps_left_open(&sewn, distance, &names)? };
