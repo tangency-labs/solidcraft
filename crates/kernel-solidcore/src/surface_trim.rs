@@ -1022,8 +1022,8 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
 /// extended, heads toward the other ([`heads_toward`]) and meets `sheet` itself, not only its
 /// surface past its ends ([`lands_on`]), is extended too, and `further` says so, and where one of
 /// those can't be. A side that would only pass beside `sheet`, meeting none of its faces, does not
-/// reach it, though Surface Extend takes it there ([`crate::surface_extend::extend_onto_body`]). A
-/// refused extension (no side reaches) says which surface it was.
+/// reach it, and nothing is worked out for it there, though Surface Extend takes it there
+/// ([`crate::surface_extend::extend_onto_body`]). A refused extension (no side reaches) says which surface it was.
 fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, mut further: Option<&mut Further>, name: &str) -> Result<Option<Body>> {
     if !matches!(m, Meet::Short) {
         return Ok(None);

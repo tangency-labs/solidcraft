@@ -8,7 +8,8 @@
 #![allow(deprecated)]
 
 use solidcore::curve::from_parameters;
-use solidcore::error::EntityRef;
+use solidcore::error::query::QueryFailure;
+use solidcore::error::{EntityRef, Failure, Site, TargetEdge};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
@@ -178,6 +179,21 @@ impl TrimmedFace<'_> {
     pub fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>> {
         self.0.boundary_samples(samples_per_curve).ok()
     }
+}
+
+/// The curve of edge `e` of the caller's body `b`; without one, `operation`'s refusal of that
+/// input, naming the edge.
+fn curve_of<'b>(
+    b: &'b Brep,
+    e: EdgeId,
+    operation: &'static str,
+) -> solidcore::Result<&'b solidcore::curve::curve::Curve> {
+    edge::curve(b, e)?.ok_or_else(|| {
+        Failure::new(operation, QueryFailure::EdgeWithoutCurve)
+            .at(EntityRef::Edge(e))
+            .or_at(Site::edge(TargetEdge::of_target(e)))
+            .into_error()
+    })
 }
 
 fn array(v: Vec3) -> [f64; 3] {
@@ -1592,8 +1608,7 @@ impl Body {
         let e = order::edge(order, edge)?;
         read_body("edge_meets_curve", self, |k, b| {
             let interval = edge::interval(b, e)?;
-            let own = edge::curve(b, e)?
-                .ok_or_else(|| solidcore::SolidError::null_pointer("ops::edge_meets_curve"))?;
+            let own = curve_of(b, e, "ops::edge_meets_curve")?;
             let met = curve_contacts(k, own, &interval, &curve.curve, &curve.interval, tol)?;
             let mut at = met.points;
             at.extend(met.stretches.into_iter().flatten());
@@ -1605,7 +1620,7 @@ impl Body {
                     Ok(EdgePoint {
                         point: array(point),
                         parameter: t,
-                        distance: point.distance(there),
+                        distance: q::point_distance(point, there)?.value,
                     })
                 })
                 .collect()
@@ -3848,8 +3863,7 @@ impl Body {
         let e = order::edge(order, edge)?;
         let points = read_body("edge_points_between", self, |k, b| {
             let interval = edge::interval(b, e)?;
-            let curve = edge::curve(b, e)?
-                .ok_or_else(|| solidcore::SolidError::null_pointer("ops::edge_points_between"))?;
+            let curve = curve_of(b, e, "ops::edge_points_between")?;
             let (lo, hi) = (interval.min(), interval.max());
             let mut at: Vec<f64> = at
                 .iter()
@@ -5083,6 +5097,22 @@ pub(crate) mod tests {
         assert_eq!(
             block.edge_points_between(&bo, near, &[f64::NAN]),
             Err(Error::Argument)
+        );
+    }
+
+    /// An edge without a curve is refused as the caller's input, by the edge it is.
+    #[test]
+    fn an_edge_without_a_curve_is_named() {
+        let body = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let e = kernel_order(&body).edges[3];
+        let mut b = body.lock();
+        assert!(curve_of(&b, e, "ops::test").is_ok());
+        b.edge_mut(e).unwrap().curve = None;
+        let refused = curve_of(&b, e, "ops::test").unwrap_err();
+        assert_eq!(refused.kind(), solidcore::error::ErrorKind::InvalidInput);
+        assert_eq!(
+            refused.site().and_then(|s| s.edge).map(TargetEdge::id),
+            Some(e)
         );
     }
 
