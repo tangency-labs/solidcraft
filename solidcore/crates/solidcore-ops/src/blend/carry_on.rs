@@ -391,6 +391,12 @@ pub enum OverHoles<B, E> {
     Built(Carried<B>),
 }
 
+/// What the steps of [`blend_over_holes`] give with the operations `O`.
+type OverHolesOf<O> = Result<
+    OverHoles<<O as CarryOnOps>::Body, <O as CarryOnOps>::Error>,
+    StepFailure<<O as CarryOnOps>::Error>,
+>;
+
 /// A concave blend on one straight edge where a flat face beside it ends before the blend's contact
 /// line (a wall lower than its round) and either of those faces has a hole. Without the hole the
 /// blend rolls on over what the face ends at; the hole makes the kernel refuse that, and with the
@@ -414,7 +420,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     found: &[CarriedFace],
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
-) -> Result<OverHoles<O::Body, O::Error>, StepFailure<O::Error>> {
+) -> OverHolesOf<O> {
     let faces = found
         .iter()
         .map(|c| ops.raised(c).map(|r| (c, r)))
@@ -518,7 +524,7 @@ fn over_holes<O: CarryOnOps>(
     faces: &[(&CarriedFace, Raised)],
     size: f64,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
-) -> Result<OverHoles<O::Body, O::Error>, StepFailure<O::Error>> {
+) -> OverHolesOf<O> {
     let plane = |c: &CarriedFace| Plane {
         origin: v(c.origin),
         x: v(c.along),
