@@ -43521,7 +43521,14 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
 /// named after the source's.
+///
+/// A look the source carries from an import is the copy's too. It goes by the names of the source's
+/// faces, which are not the copy's, so the copy is painted with it: its faces are in the same order.
 fn moved_copy(source: &ModelBody, copy: Body, instance: usize) -> Traced {
+    let copy = match &source.imported {
+        Some(look) if copy.paint().is_none() && copy.color().is_none() => look.painted_on(source, copy),
+        _ => copy,
+    };
     Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })])
 }
 

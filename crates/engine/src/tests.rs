@@ -10632,6 +10632,56 @@ fn split_face_keeps_the_face_colours_of_an_imported_body_with_a_colour_of_its_ow
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #42376: a copy, a mirror image and a pattern's copy of an imported body show its look, face by
+/// face, also where a feature changed the body first: the look then goes by the names of its faces,
+/// and a copy's faces have names of their own.
+#[test]
+fn copies_of_a_changed_imported_body_show_its_colour_opacity_and_face_colours() {
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut source, "appearance.assign", json!({"bodies": ["B"], "color": "#336699", "opacity": 0.5}));
+    run(&mut source, "appearance.assign", json!({"body": "B", "faces": [[15, 10, 10]], "color": "#ff0000"}));
+    run(&mut source, "appearance.assign", json!({"body": "B", "faces": [[0, 10, 5]], "color": "#00ff00"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-copied-colours-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("in.step").to_string_lossy().into_owned();
+    run(&mut source, "file.export_step", json!({"path": path}));
+
+    let split = ("solid.split_face", json!({"body": "B", "faces": [[15, 10, 10]], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let fillet = ("solid.fillet", json!({"edges": [[30, 20, 5]], "radius": 2}));
+    let copies = [
+        ("solid.move", json!({"bodies": ["B"], "translate": [100, 0, 0], "copy": true}), 100.0, 1.0),
+        ("solid.mirror", json!({"bodies": ["B"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}}), -20.0, -1.0),
+        ("solid.pattern.rectangular", json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}), 50.0, 1.0),
+    ];
+    for first in [None, Some(split), Some(fillet)] {
+        for (copy, params, shift, side) in &copies {
+            let case = format!("{first:?}, {copy}");
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            if let Some((command, params)) = &first {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, copy, params.clone());
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 2, "{case}");
+            for (body, shift, side) in [(&state.bodies[0], 0.0, 1.0), (&state.bodies[1], *shift, *side)] {
+                let look = s.doc.model_display_look(body).unwrap();
+                assert_eq!((look.color, look.opacity), ([0x33, 0x66, 0x99], 0.5), "{case}: {}", body.name);
+                let on = |x: f64, y: f64, z: f64| solidcraft_doc::appearance::face_index_at(body, Vec3::new(shift + side * x, y, z)).unwrap();
+                let mut colours = s.doc.face_colors(body);
+                colours.sort_by_key(|(face, _)| *face);
+                let mut painted: Vec<(usize, [u8; 3])> =
+                    vec![(on(5.0, 5.0, 10.0), [255, 0, 0]), (on(20.0, 5.0, 10.0), [255, 0, 0]), (on(0.0, 5.0, 5.0), [0, 255, 0])];
+                painted.sort_unstable();
+                painted.dedup();
+                assert_eq!(colours.iter().map(|(face, look)| (*face, look.color)).collect::<Vec<_>>(), painted, "{case}: {}", body.name);
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A face look on a counterbore's floor does not move to the top face, which lies within pick
 /// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
 #[test]

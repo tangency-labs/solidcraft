@@ -163,6 +163,19 @@ impl ImportedLook {
             face_names,
         }))
     }
+
+    /// `copy`, a copy of `source` with its faces in the same order, painted with this look.
+    pub(crate) fn painted_on(&self, source: &crate::ModelBody, copy: solidcraft_kernel::Body) -> solidcraft_kernel::Body {
+        let painted = |(face, name): (usize, &String)| {
+            let name = crate::naming::strip_piece(name);
+            let (color, opacity) = *self.faces.get(name)?;
+            Some(solidcraft_kernel::FacePaint { face, color, opacity, name: self.face_names.get(name).cloned() })
+        };
+        let faces: Vec<_> =
+            if self.faces.is_empty() { Vec::new() } else { crate::naming::face_names(source).iter().enumerate().filter_map(painted).collect() };
+        let paint = solidcraft_kernel::Paint { opacity: self.opacity.unwrap_or(1.0), faces, name: self.name.clone(), layer: None };
+        copy.with_color(self.color).with_paint(Some(paint))
+    }
 }
 
 /// The design's appearances.
