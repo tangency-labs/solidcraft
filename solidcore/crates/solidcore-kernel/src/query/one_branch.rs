@@ -178,7 +178,8 @@ impl OneBranch<'_> {
             return Ok(None);
         }
         let mut widest = least;
-        while 4.0 * widest <= most && self.over(boxes, along, 4.0 * widest)? {
+        // (four times nought is nought: there is no next gap to ask for)
+        while widest > 0.0 && 4.0 * widest <= most && self.over(boxes, along, 4.0 * widest)? {
             widest *= 4.0;
         }
         Ok(Some(widest))
@@ -415,6 +416,24 @@ mod tests {
             );
         }
         assert!(!one(&k, &flat, &flat, [0.45, 0.55], 0.0));
+    }
+
+    /// (#40645 review) The widest gap from nought on is nought: four times it is no wider, and the
+    /// search ends there. From a gap above nought it goes on.
+    #[test]
+    fn the_widest_gap_from_nought_ends() {
+        let k = Kernel::default();
+        let (flat, tilted) = (sheet([0.0; 3]), sheet([-0.05, 0.1, 0.0]));
+        let at = [Point2::new(0.5, 0.5)];
+        let both = OneBranch::of(&k, [&flat, &tilted], [&at, &at]);
+        let both = both.unwrap().unwrap();
+        let widest = |least: f64| {
+            let boxes = [[[0.4, 0.6], [0.45, 0.55]]; 2];
+            both.widest(boxes, (ALONG_X, [[0.4, 0.6]; 2]), [least, 1.0])
+                .unwrap()
+        };
+        assert_eq!(widest(0.0), Some(0.0));
+        assert!(widest(1e-6).is_some_and(|w| w > 1e-6));
     }
 
     /// #34749 review: the surface `z = ((y - 1/2)^2 - a^2) / 100` lies within `a^2 / 100` of the

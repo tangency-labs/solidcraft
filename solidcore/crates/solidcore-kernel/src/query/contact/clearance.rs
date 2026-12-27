@@ -63,7 +63,7 @@
 use super::own_inset::{apart_at_most, is_plane, keeps_off, Lines};
 use super::parts::{cos_of_sum, Cone, Hull, Leaf, Part};
 use super::{
-    boxes_apart, gap_along, surface_of, trim_segments, uv_classified, FacePieces, PiecesFor,
+    boxes_apart, gap_along, surface_of, trim_segments_polled, uv_classified, FacePieces, PiecesFor,
     MAX_PAIRS,
 };
 use crate::blend::fillet_section::station::as_b_spline;
@@ -109,7 +109,10 @@ pub(super) type Box3 = ([f64; 3], [f64; 3]);
 struct Trims(Option<Vec<Vec<[f64; 3]>>>);
 
 impl Trims {
-    fn of(b: &Brep, f: FaceId) -> Result<Self> {
+    /// # Errors
+    ///
+    /// Those of reading the face; a cancellation.
+    fn of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Self> {
         let Some(fu) = b.face(f)?.faceuse else {
             return Ok(Self(None));
         };
@@ -117,7 +120,11 @@ impl Trims {
         for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
             for eu in loopuse::edgeuses(b, lu, None, None)? {
                 let curve = eu1::uv_trim_curve(b, eu)?.0;
-                match curve.map(trim_segments).transpose()?.flatten() {
+                match curve
+                    .map(|c| trim_segments_polled(c, || k.check_cancelled(OP)))
+                    .transpose()?
+                    .flatten()
+                {
                     Some(segments) => all.extend(segments),
                     None => return Ok(Self(None)),
                 }
@@ -190,7 +197,7 @@ impl Grouped {
     fn of(k: &Kernel, b: &Brep, f: FaceId, surface: Surface, origin: Point3) -> Result<Self> {
         let face = FacePieces::of(k, b, f, surface, origin, PiecesFor::Wall)?;
         Ok(Self {
-            trims: Trims::of(b, f)?,
+            trims: Trims::of(k, b, f)?,
             all: Part::of(&face.pieces, face.weight_err)?,
             face,
         })

@@ -98,6 +98,9 @@ const SETTLED: f64 = 1e-3;
 /// The cosine between a strip's rail and the normal of the face at its end under which the strip
 /// does not end on that face: it runs on into it.
 const ENDS: f64 = 0.1;
+/// The cosine of the angle between two opposite edges of a face, at either end, under which they do
+/// not run side by side and are no rails: an eighth of a turn.
+const SIDE_BY_SIDE: f64 = core::f64::consts::FRAC_1_SQRT_2;
 /// How many times the body's tolerance long a part at a strip's end must be to be a piece of its
 /// own. A shorter one is no wider than the tolerance unless its rails part at once.
 const SHORTEST: f64 = 10.0;
@@ -723,6 +726,20 @@ impl Shape {
             .all(|side| matches!(side.surface.kind(), SurfaceKind::Plane(_)))
     }
 
+    /// Whether a strip between planes ([`Self::is_flat`]) has an inset by `wall` whose width at one
+    /// end is another than at the other end, by more than the body's tolerance.
+    fn is_askew(&self, k: &Kernel, b: &mut Brep, wall: f64) -> Result<bool> {
+        if !self.is_flat() {
+            return Ok(false);
+        }
+        let tol = b.tolerance();
+        let ends = (
+            self.width(k, b, wall, 0.0, tol)?,
+            self.width(k, b, wall, 1.0, tol)?,
+        );
+        Ok(matches!(ends, (Some(from), Some(to)) if (from - to).abs() > tol))
+    }
+
     /// How nearly the strip's two rails run side by side at the end of the first, or at its start:
     /// the cosine of the angle between them there, 0 where one has no direction.
     fn side_by_side(&self, k: &Kernel, last: bool) -> Result<f64> {
@@ -1107,12 +1124,17 @@ fn count_once(k: &Kernel, found: &mut [(Shape, Vec<Extent1d>)]) -> Result<()> {
 ///
 /// - Closed along a part of its length and not all of it: the offset leaves a face out or keeps it,
 ///   never half of it.
+/// - Closed along all of it, between planes and wider at one end than at the other: the neighbours'
+///   insets then meet in a line that runs askew to the strip, and the offset, which mates them
+///   straight across it, refused every chamfer of a block that an oblique plane had cut.
 /// - Closed along all of it, on a B-spline that keeps no definition ([`is_free`]): the foot of the
 ///   dome of #25995 from a 3.75 mm wall up. The offset leaves out by itself a plane, a band round an
 ///   axis or a ball's strip (`eliminated_strip`), as the chamfers of a block at a wall 1.71 times as
 ///   wide, and bridges the gap at a chamfer kept as one by its definition (#20432).
 ///
-/// Pinned by `a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity` and
+/// Pinned by `closed_shells_tell_a_strip_from_a_side_whose_edges_lean_apart` (the engine's
+/// `shell_regressions`), by
+/// `a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity` and
 /// `a_coiled_rounded_square_with_a_chamfered_rim_shells_three_millimetres` (solidcore-ops): split for
 /// those strips too, both are refused with a gap in their loops; and by
 /// `the_dome_of_25995_shells_at_every_wall` (the engine's `shell_regressions`).
@@ -1131,9 +1153,13 @@ pub(super) fn any(
     for f in b.face_list().to_vec() {
         for strip in strips(k, &mut b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
-            let runs = closing(k, &mut b, strip, open, wall)?.map(|(_, runs)| runs);
-            let in_part = |runs: &[Extent1d]| runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0);
-            if runs.is_some_and(|runs| in_part(&runs) || is_free(&b, f)) {
+            let Some((shape, runs)) = closing(k, &mut b, strip, open, wall)? else {
+                continue;
+            };
+            if runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)
+                || is_free(&b, f)
+                || shape.is_askew(k, &mut b, wall)?
+            {
                 return Ok(true);
             }
         }
@@ -1323,6 +1349,19 @@ fn closing(
     let Some(shape) = ignored_unless_defect(Shape::of(k, b, strip, open))?.flatten() else {
         return Ok(None);
     };
+    // Two opposite edges that lean away from each other bound no strip: a section square to the one
+    // need not come near the other, and its width there says nothing. The slanted sides of a
+    // triangle extruded with a taper, 53 mm wide between edges 89 degrees apart, looked closed
+    // beside their foot at any wall, and the shell was split there and refused. Pinned by
+    // `closed_shells_tell_a_strip_from_a_side_whose_edges_lean_apart` (the engine's
+    // `shell_regressions`).
+    if shape
+        .side_by_side(k, false)?
+        .max(shape.side_by_side(k, true)?)
+        < SIDE_BY_SIDE
+    {
+        return Ok(None);
+    }
     let runs = ignored_unless_defect(shape.closed(k, b, wall, tol))?.unwrap_or_default();
     Ok((!runs.is_empty()).then_some((shape, runs)))
 }

@@ -900,6 +900,21 @@ fn connected_over(curve: &Curve, a: f64, b: f64) -> Result<bool> {
     }
 }
 
+/// Whether the products of the curve's weights stay far from the smallest numbers, below which a
+/// rounding is no share of what it rounds and the bounds of a hull do not hold: of two weights of
+/// 2e-162 nothing is left. A curve without weights has no such products.
+fn weights_leave_room(curve: &Curve) -> bool {
+    use crate::nurbs::math::NOW;
+    let Some(Form::Spline(c, _)) = form(curve) else {
+        return true;
+    };
+    c.gw_nurb().is_some_and(|nurb| {
+        nurb.cpts()
+            .iter()
+            .all(|q| q.w == NOW || (q.w > 1e-100 && q.w < 1e100))
+    })
+}
+
 impl Curve {
     /// Proves that two native curves have no common point. Each parameter rectangle
     /// is discarded only when outward native hull boxes separate it on a coordinate axis.
@@ -1109,6 +1124,9 @@ impl Curve {
     ) -> Result<Option<f64>> {
         k.check_cancelled(OP_LEAVING)?;
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
+            return Ok(None);
+        }
+        if !(weights_leave_room(self) && weights_leave_room(other)) {
             return Ok(None);
         }
         let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
@@ -2490,6 +2508,29 @@ mod tests {
         let joined = line.leaving_sine(&k, along, &two_pieces([0.0, 1.0]), whole);
         let joined = joined.unwrap();
         assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
+    }
+
+    /// (#40645 review) One segment written twice leaves its start at no angle, also where the
+    /// weights of the one are so small that their products are lost.
+    #[test]
+    fn a_leaving_angle_is_not_read_off_weights_too_small_to_multiply() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let end = Point3::new(1.0, 0.5, 0.0);
+        let line = Curve::from(Line::from_points(Point3::ZERO, end, 3));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let sine = |w: f64, y: f64| {
+            let points = vec![CPoint::new(0.0, 0.0, 0.0, w), CPoint::new(w, w * y, 0.0, w)];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            let same = Curve::from(BSplineCurve::from_nurb(net, 3, true));
+            line.leaving_sine(&Kernel::default(), along, &same, ([0.0, 1.0], true))
+                .unwrap()
+        };
+        assert_eq!(sine(1.0, 0.5), None, "one segment twice");
+        assert_eq!(sine(2e-162, 0.5), None, "the same with small weights");
+        assert!(sine(1.0, 0.0).is_some_and(|s| s > 0.44), "two segments");
     }
 
     /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of

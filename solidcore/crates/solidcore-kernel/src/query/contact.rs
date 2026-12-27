@@ -447,8 +447,16 @@ fn trim_nurb(c: &Curve) -> Option<&crate::nurbs::crv_basic::Curve> {
 /// The homogeneous control points of each Bézier segment of a UV trim curve's NURBS form; `None`
 /// for a curve without one, or with weights that are not positive (no hull).
 pub fn trim_segments(c: &Curve) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
+    trim_segments_polled(c, || Ok(()))
+}
+
+/// [`trim_segments`], stopped by the error of `poll`, which is asked at every segment.
+fn trim_segments_polled(
+    c: &Curve,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
     match trim_nurb(c) {
-        Some(nurb) => nurb_segments(nurb, || Ok(())),
+        Some(nurb) => nurb_segments(nurb, poll),
         None => Ok(None),
     }
 }

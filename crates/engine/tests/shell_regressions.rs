@@ -1466,3 +1466,52 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
     }
 }
+
+/// #40645: which strips of a part close under a wall is read off its faces before anything is offset, and
+/// two kinds were read wrong. The slanted sides of a triangle on an upright foot, whose edges lean 89
+/// degrees apart, were taken for strips that close beside the foot, and the shell was refused at each of
+/// these walls. And the chamfer that an oblique plane cuts off a block, 2.4 mm wide at one end and 4.9 at
+/// the other, closes along all of its length under 8.02 mm, and nobody was told.
+///
+/// Each volume is worked out without the kernel, from the planes of the faces and the same planes moved in
+/// by the wall.
+#[test]
+fn closed_shells_tell_a_strip_from_a_side_whose_edges_lean_apart() {
+    let walls = [(2.0, 19_794.961_945), (3.0, 27_382.740_413), (4.0, 33_606.084_298), (5.0, 38_596.518_917), (7.0, 45_413.803_091)];
+    let outline = json!([[0, 0], [60, 0], [20, 50]]);
+    let shelled = |mut commands: Vec<(&'static str, serde_json::Value)>, wall: f64, want: f64| {
+        let mut s = crate::session();
+        commands.push(("solid.shell", json!({"body": "Foot", "faces": [], "thickness": wall})));
+        for (command, params) in commands {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "a wall of {wall}: {errors:?}");
+        let st = s.model.state();
+        let body = &st.bodies.iter().find(|b| b.name == "Foot").expect("the shell").body;
+        assert_eq!(body.shell_count(), 2, "a wall of {wall}: the outside and the cavity");
+        assert!(body.validity().is_empty(), "a wall of {wall}: {:?}", body.validity());
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let foot = measured["bodies"].as_array().expect("bodies").iter().find(|b| b["name"] == "Foot").expect("the shell");
+        let got = foot["volume_mm3"].as_f64().expect("a volume");
+        assert!((got - want).abs() < 1e-3, "a wall of {wall}: {got}, not {want}");
+    };
+    for (wall, want) in walls {
+        let commands = vec![
+            ("sketch.create", json!({"plane": "XY", "name": "A"})),
+            ("sketch.line", json!({"points": outline, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "A", "distance": 4, "body_name": "Foot"})),
+            ("sketch.create", json!({"plane": "XY", "offset": 4, "name": "B"})),
+            ("sketch.line", json!({"points": outline, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "B", "distance": 15, "taper": "40 deg", "operation": "join"})),
+        ];
+        shelled(commands, wall, want);
+    }
+    let block = vec![
+        ("solid.box", json!({"length": 40, "width": 35.04, "height": 30.87, "body_name": "Foot"})),
+        ("solid.split_body", json!({"body": "Foot", "plane": {"origin": [0, 2.44, 0], "normal": [-0.06175, 1, 1]}})),
+    ];
+    shelled(block, 8.02, 36_235.902_133);
+}
