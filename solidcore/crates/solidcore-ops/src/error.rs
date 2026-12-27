@@ -633,10 +633,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -2098,6 +2101,12 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2155,6 +2164,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }
