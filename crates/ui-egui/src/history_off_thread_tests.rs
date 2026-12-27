@@ -3068,6 +3068,10 @@ fn an_agents_change_stays_in_the_design_it_names_when_a_file_opens_meanwhile() {
         assert!(h.app.agent_computing().is_some(), "computed off the window thread");
         crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
         assert!(h.app.file_load_holds(), "the file is opening");
+        h.app.wait_control_job_for_test();
+        let ctx = h.ctx.clone();
+        h.app.poll_control_jobs(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
         let reply = reply_to(&mut h, &reply);
         until_settled(&mut h);
         assert_ne!(h.app.session.document_id, named, "the opened file is in front");
