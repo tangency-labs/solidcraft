@@ -192,16 +192,17 @@ fn picked_direction(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         return None;
     }
     let picked = items(d, 1).first()?;
-    if let Some((_, along)) = axis_line(app, d, picked) {
-        return along.normalized();
-    }
-    let Sel::Face { body, index, .. } = picked else { return None };
-    let (_, out) = crate::dialogs::planar_face(&app.session, body, *index)?;
-    match chain(d) {
-        Some(c) if on_moved(&bodies_of(app, d), picked) => apply_vector(&c, out),
-        _ => out,
-    }
-    .normalized()
+    let along = if let Some((_, axis)) = axis_line(app, d, picked) {
+        axis
+    } else {
+        let Sel::Face { body, index, .. } = picked else { return None };
+        let (_, out) = crate::dialogs::planar_face(&app.session, body, *index)?;
+        match chain(d) {
+            Some(c) if on_moved(&bodies_of(app, d), picked) => apply_vector(&c, out),
+            _ => out,
+        }
+    };
+    cad_geom::affine::directed_unit(along.into()).map(Vec3::from)
 }
 
 /// `distance` along the unit `direction` as X, Y and Z lengths. A parameter in it stays, so the
@@ -2355,12 +2356,12 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
         // One arrow along the picked direction; none until it is picked.
         MoveConstraint::Free if along_picked(&d.kind, &d.inputs) => {
             let direction = picked_direction(app, d)?;
-            let side = direction.any_perp().normalized()?;
+            let [side, across, _] = cad_geom::frame::z_frame(direction.into(), None).ok()?.map(Vec3::from);
             Some(gizmo::Triad {
                 center: bodies_center(app, d)? + direction * len(app, x).unwrap_or(0.0),
                 translate: true,
                 rotate: false,
-                frame: [direction, side, direction.cross(side)],
+                frame: [direction, side, across],
                 axes: [true, false, false],
                 rings: [false; 3],
             })
@@ -2578,7 +2579,8 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::Free) if along_direction.is_some() => {
-            let delta = along_direction.flatten().map_or(0.0, |direction| t.dot(direction));
+            let delta =
+                along_direction.flatten().map_or(0.0, |direction| cad_geom::affine::distance_along(Vec3::ZERO.into(), direction.into(), t.into()));
             if delta != 0.0 {
                 *x = fmt_drag(v0[0] + delta);
             } else if let Some([typed, ..]) = &f0 {
