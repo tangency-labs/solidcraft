@@ -1983,7 +1983,7 @@ fn read_design_file_for(
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = crate::design_lock::FileStamp::from_file(&source);
+    let disk = crate::design_lock::FileStamp::from_file(&source.0);
     #[cfg(target_arch = "wasm32")]
     let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
@@ -2039,7 +2039,7 @@ fn read_design_file_for(
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source.0));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
 }
 
