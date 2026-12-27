@@ -1,4 +1,4 @@
-//! `solid.extrude`'s New Component operation, made and edited.
+//! `solid.extrude`'s New Component operation, made and edited, and Extrude Cut.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -793,4 +793,41 @@ fn editing_a_new_component_form_to_join_joins_in_the_parent() {
     assert_eq!(s.doc.feature(feature).unwrap().component, 0);
     assert!(s.doc.components.iter().all(|c| c.id != component));
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// Extrude Cut (#9507) is Extrude with its operation set to Cut: the hole, the body and the feature
+/// are the ones `solid.extrude` makes with `operation: "cut"`, also on a body in a moved component,
+/// and the feature is edited as an Extrude. The block is 40 x 30 x 10 mm and the hole 20 x 10.
+#[test]
+fn extrude_cut_is_extrude_with_its_operation_set_to_cut() {
+    let made = |command: &str, params: Value| {
+        let mut s = one_profile();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, -4]}));
+        run(&mut s, command, params);
+        assert_eq!(errors(&s), Vec::<String>::new(), "{command}");
+        s
+    };
+    let cut = made("solid.extrude_cut", json!({"distance": 3, "targets": ["Block"]}));
+    let extrude = made("solid.extrude", json!({"distance": 3, "targets": ["Block"], "operation": "cut"}));
+    assert!(close(volume(&cut, "Block"), 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 3.0), "{}", volume(&cut, "Block"));
+    assert!(close(volume(&cut, "Block"), volume(&extrude, "Block")));
+    let last = |s: &Session| serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(last(&cut), last(&extrude));
+}
+
+/// An operation given to Extrude Cut must be `cut`. Another one is refused and changes nothing, so
+/// a script that asked for a join never gets a hole.
+#[test]
+fn extrude_cut_refuses_another_operation_and_leaves_the_design_alone() {
+    let mut s = one_profile();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    let before = s.doc.clone();
+    for operation in ["join", "new", "intersect"] {
+        let refused = s.execute("solid.extrude_cut", &json!({"distance": 3, "operation": operation})).unwrap_err().to_string();
+        assert!(refused.contains("always cut") && refused.contains("solid.extrude"), "{operation}: {refused}");
+        assert_eq!(s.doc, before, "{operation}");
+    }
+    run(&mut s, "solid.extrude_cut", json!({"distance": 3, "operation": "Cut"}));
+    assert!(close(volume(&s, "Block"), 40.0 * 30.0 * 10.0 - 20.0 * 10.0 * 3.0));
 }

@@ -1,0 +1,1902 @@
+[
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "$V",
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".distance",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048767999.234,
+        "text": 1048767999.234,
+        "unit": 1048767999.234
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "distance2": "$V",
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".distance2",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048751612.17,
+        "text": 1048751612.17,
+        "unit": 1048751612.17
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "face": [
+          "$V",
+          50,
+          25.4
+        ],
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".face",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048509902.976,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: `face` must be a point [x, y, z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "faces": [
+          [
+            "$V",
+            50,
+            25.4
+          ]
+        ],
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".faces<Faces>[]",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048509902.976,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: faces must be points [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "from": [
+          "$V",
+          12.7,
+          -25.4
+        ],
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048755708.936,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: `from` must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "F",
+          "corner": [
+            0,
+            0,
+            "-2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        },
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from.plane<Plane>.origin",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 550589124.626,
+        "text": 550589124.626,
+        "unit": 550593060.102
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "from": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              1
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        },
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.x",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 550580931.094,
+        "text": 550580931.094,
+        "unit": 550584866.57
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        },
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.y",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 550580931.094,
+        "text": 550580931.094,
+        "unit": 550584866.57
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        },
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>.z",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 550589124.626,
+        "text": 550589124.626,
+        "unit": 550593060.102
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "from": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        },
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".from.plane<Plane>.origin<PointExpr3>[]",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 550589124.626,
+        "text": 550589124.626,
+        "unit": 550593060.102
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "profiles": [
+          {
+            "point": [
+              "$V",
+              12.7
+            ]
+          }
+        ],
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048739321.872,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "2 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "3 in",
+        "start_offset": "$V",
+        "targets": [
+          "Stock"
+        ]
+      }
+    },
+    "field": ".start_offset",
+    "note": "cuts out through the top of the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 550593060.102,
+        "text": 550593060.102,
+        "unit": 550593060.102
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "21 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "targets": [
+          "Stock"
+        ],
+        "thickness": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048767999.234,
+        "text": 1048767999.234,
+        "unit": 1048767999.234
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "side": "two_sides",
+        "targets": [
+          "Stock"
+        ],
+        "thickness": "0.1 in",
+        "thickness2": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness2",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048766360.5276,
+        "text": 1048766360.5276,
+        "unit": 1048766360.5276
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": [
+          "$V",
+          12.7,
+          50.8
+        ]
+      }
+    },
+    "field": ".to",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048739321.872,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: `to` must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1048771934.71,
+        "text": 1048771934.71,
+        "unit": 1048767999.234
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              1
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": "2 in"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.x",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1048747354.114,
+        "text": 1048747354.114,
+        "unit": 1048743418.638
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              1,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": "2 in"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.y",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1048747354.114,
+        "text": 1048747354.114,
+        "unit": 1048743418.638
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>.z",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1048771934.71,
+        "text": 1048771934.71,
+        "unit": 1048767999.234
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": {
+          "plane": {
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "origin": [
+              0,
+              0,
+              "$V"
+            ]
+          }
+        }
+      }
+    },
+    "field": ".to.plane<Plane>.origin<PointExpr3>[]",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1048771934.71,
+        "text": 1048771934.71,
+        "unit": 1048767999.234
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "direction": "positive",
+        "distance": "1 in",
+        "targets": [
+          "Stock"
+        ],
+        "to2": [
+          "$V",
+          12.7,
+          -50.8
+        ]
+      }
+    },
+    "field": ".to2",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1048722934.808,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.extrude_cut): invalid parameters for `solid.extrude`: `to2` must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "targets": [
+          "Stock"
+        ],
+        "to": [
+          12.7,
+          12.7,
+          50.8
+        ],
+        "to_offset": "$V"
+      }
+    },
+    "field": ".to_offset",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048735225.106,
+        "text": 1048735225.106,
+        "unit": 1048735225.106
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.extrude_cut",
+      "params": {
+        "distance": "1 in",
+        "targets": [
+          "Stock"
+        ],
+        "to2": [
+          12.7,
+          12.7,
+          -50.8
+        ],
+        "to_offset2": "$V"
+      }
+    },
+    "field": ".to_offset2",
+    "note": "cuts the block Stock and reads the volume left of it",
+    "read": {
+      "path": "bodies.[name=Stock].volume_mm3",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 1048718838.042,
+        "text": 1048718838.042,
+        "unit": 1048718838.042
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Stock",
+          "corner": [
+            "-20 in",
+            "-20 in",
+            "-20 in"
+          ],
+          "height": "40 in",
+          "length": "40 in",
+          "width": "40 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "U",
+          "corner": [
+            0,
+            0,
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "D",
+          "corner": [
+            0,
+            0,
+            "-3 in"
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]
