@@ -165,6 +165,26 @@ fn a_command_that_changes_nothing_leaves_a_design_of_0_74_0_unmarked() {
     assert_eq!(s.doc.features, file.features);
 }
 
+/// A body renamed by the first command of such a design stays hidden.
+#[test]
+fn a_hidden_body_of_a_design_of_0_74_0_stays_hidden_under_its_new_name() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "browser.visibility", json!({"items": ["Pin (2)", "Post (2)"], "visible": false}));
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    // A later step lifts the first body by its name, none is on the second.
+    for (body, name) in [("Pin (2)", "Bolt"), ("Post (2)", "Stud")] {
+        run(&mut s, "body.rename", json!({"body": body, "name": name}));
+        assert_eq!(marked(&s), ["PostPad"]);
+        assert!(s.visibility.hidden_bodies.iter().any(|b| b == name), "{:?}", s.visibility);
+        assert_eq!(failing(&s), []);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(marked(&s), Vec::<&str>::new());
+        assert!(s.visibility.hidden_bodies.iter().any(|b| b == body), "{:?}", s.visibility);
+    }
+}
+
 /// The first command of an older design that drops a body tells which steps fail for it: the one on the
 /// body that is gone, not the one on a later body.
 #[test]
