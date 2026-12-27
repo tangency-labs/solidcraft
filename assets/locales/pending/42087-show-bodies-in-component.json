@@ -2,7 +2,22 @@
   "en": {
     "browser.bodies_all_in_component_tip": "Shows every hidden body in this component and in the components inside it. Bodies elsewhere stay as they are; the menu of the design's own row shows them all."
   },
+  "ar": {
+    "browser.bodies_all_in_component_tip": "يُظهر كل جسم مخفي في هذا المكوّن وفي المكوّنات التي بداخله. تبقى الأجسام في الأماكن الأخرى كما هي؛ وقائمة سطر التصميم نفسه تُظهرها كلها."
+  },
+  "he": {
+    "browser.bodies_all_in_component_tip": "מציג כל גוף מוסתר ברכיב הזה וברכיבים שבתוכו. גופים במקומות אחרים נשארים כפי שהם; התפריט של שורת העיצוב עצמו מציג את כולם."
+  },
+  "ja": {
+    "browser.bodies_all_in_component_tip": "このコンポーネントとその中のコンポーネントにある非表示のボディをすべて表示します。ほかの場所のボディはそのままです。デザイン自体の行のメニューでは、すべてのボディを表示できます。"
+  },
   "pl": {
     "browser.bodies_all_in_component_tip": "Pokazuje wszystkie ukryte bryły w tym komponencie i w komponentach wewnątrz niego. Pozostałe bryły zostają bez zmian; wszystkie pokazuje menu wiersza projektu."
+  },
+  "vi": {
+    "browser.bodies_all_in_component_tip": "Hiện mọi khối đang ẩn trong thành phần này và trong các thành phần bên trong nó. Các khối ở nơi khác giữ nguyên; trình đơn ở hàng của chính thiết kế sẽ hiện tất cả."
+  },
+  "zh": {
+    "browser.bodies_all_in_component_tip": "显示此零部件及其内部零部件中所有隐藏的实体。其他位置的实体保持不变；设计自身所在行的菜单可显示全部实体。"
   }
 }
