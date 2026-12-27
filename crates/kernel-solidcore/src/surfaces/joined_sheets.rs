@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_geom::close_points::{Within, joined_within};
 use solidcore_record::brep::{self as b, Brep};
 
-use super::{Canonical, Parts, index, join, root};
+use super::{Canonical, Parts, index, join, root, unchecked_among};
 use crate::body::Body;
 use crate::history::{BodyHistory, EdgeProv, History};
 use crate::{KernelError, Result};
@@ -40,7 +40,9 @@ pub(crate) struct Rebuilt {
 
 impl Rebuilt {
     /// The record `c` as a body; `c`'s parts are the faces and edges of the body before, in order.
-    fn of(c: Canonical) -> Result<Rebuilt> {
+    /// Its regions are those of `before`, whose face `face` gives for a part ([`in_regions`]).
+    fn of(c: Canonical, before: &Brep, face: impl Fn(usize) -> Option<usize>) -> Result<Rebuilt> {
+        let c = in_regions(c, before, face)?;
         Ok(Rebuilt { body: c.body()?, faces: c.faces, edges: c.edges })
     }
 
@@ -65,6 +67,67 @@ impl Rebuilt {
     pub fn order_after(&self, order: solidcraft_smlib::history::Order) -> solidcraft_smlib::history::Order {
         renumbered(order, &inverse(&self.faces), &inverse(&self.edges))
     }
+}
+
+/// `c` with the regions of `before`, the record its faces are from: `face` gives the face of
+/// `before` that a part is, `None` or an index past its faces for a part from elsewhere.
+/// [`Parts::canonical`] sees faces alone, so it takes every closed shell to hold material and to lie
+/// in the outside region. Here a closed shell encloses empty space where it did (a closed surface),
+/// and lies in the region it lay in (a cavity in its solid). A shell from elsewhere lies outside.
+/// `c` as it is where the outer shell of a region is not one shell here.
+fn in_regions(c: Canonical, before: &Brep, face: impl Fn(usize) -> Option<usize>) -> Result<Canonical> {
+    let mut shell_of: Vec<Option<u32>> = vec![None; before.faces.len()];
+    for (s, shell) in (0..).zip(&before.shells) {
+        for f in faces_of(shell) {
+            if let Some(slot) = shell_of.get_mut(f) {
+                *slot = Some(s);
+            }
+        }
+    }
+    // The shell of `before` that each shell here is, or is a part of.
+    let was = |shell: &b::Shell| faces_of(shell).find_map(|f| shell_of.get(face(*c.faces.get(f)?)?).copied().flatten());
+    let from: Vec<(u32, Option<u32>)> = (0..).zip(c.brep.shells.iter().map(was)).collect();
+    let mut regions: Vec<b::Region> = Vec::with_capacity(before.regions.len());
+    for region in &before.regions {
+        let mut shells: Vec<u32> = Vec::new();
+        let mut inner = region.shells.as_slice();
+        // A bounded region's first shell is its outer one.
+        if !regions.is_empty()
+            && let Some((outer, rest)) = region.shells.split_first()
+        {
+            shells.extend(from.iter().filter(|(_, s)| *s == Some(*outer)).map(|(k, _)| *k));
+            if shells.len() != 1 {
+                return Ok(c);
+            }
+            inner = rest;
+        }
+        let elsewhere = regions.is_empty();
+        shells.extend(from.iter().filter(|(_, s)| s.map_or(elsewhere, |s| inner.contains(&s))).map(|(k, _)| *k));
+        regions.push(b::Region { shells, void: region.void });
+    }
+    if regions == c.brep.regions {
+        return Ok(c);
+    }
+    let part = Brep { regions, ..c.brep }.canonical().map_err(|e| KernelError::Failed(format!("sheets joined at a corner: regions: {e}")))?;
+    let at = |list: &[u32]| list.iter().map(|i| *i as usize).collect::<Vec<_>>();
+    let (faces, edges) = (at(&part.faces), at(&part.edges));
+    Ok(Canonical {
+        unchecked: unchecked_among(&faces, &c.unchecked),
+        faces: named(&faces, &c.faces, "a face")?,
+        edges: named(&edges, &c.edges, "an edge")?,
+        brep: part.brep,
+    })
+}
+
+/// The faces of `shell`, by index.
+fn faces_of(shell: &b::Shell) -> impl Iterator<Item = usize> + '_ {
+    let faces = if let b::Shell::Faces { faces, .. } = shell { faces.as_slice() } else { &[] };
+    faces.iter().map(|f| f.face as usize)
+}
+
+/// What `list` has at each of `at`, of `what`.
+fn named(at: &[usize], list: &[usize], what: &str) -> Result<Vec<usize>> {
+    at.iter().map(|i| list.get(*i).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| reference(what))
 }
 
 /// Where each index is in `list`, a permutation.
@@ -129,7 +192,8 @@ impl Aside {
         let (parts, offsets) = Parts::joined(&[out.kernel_record(), &self.sheets.brep])?;
         let mut parts = parts.with_unchecked(&offsets, &[out.unchecked_faces(), self.sheets.unchecked.clone()]);
         share(&mut parts, &held_after(h, &[body]))?;
-        let rebuilt = Rebuilt::of(parts.canonical()?)?;
+        // `out`'s faces come first.
+        let rebuilt = Rebuilt::of(parts.canonical()?, out.kernel_record(), Some)?;
         let h = rebuilt.history(h).ok_or_else(|| reference("a face's or an edge's history"))?;
         Ok((rebuilt, h))
     }
@@ -156,19 +220,17 @@ pub(crate) fn apart(body: &Body, picked: &[usize]) -> Result<Option<(Rebuilt, Op
     let away: BTreeSet<usize> =
         if sheets.iter().any(|s| taken(&s)) { sheets.iter().filter(|s| !taken(s) && held(s)).flatten().copied().collect() } else { BTreeSet::new() };
     if away.is_empty() {
-        return if own_corners(&mut parts)? { Ok(Some((Rebuilt::of(parts.canonical()?)?, None))) } else { Ok(None) };
+        return if own_corners(&mut parts)? { Ok(Some((Rebuilt::of(parts.canonical()?, r, Some)?, None))) } else { Ok(None) };
     }
     let (away, kept): (Vec<usize>, Vec<usize>) = (0..r.faces.len()).partition(|f| away.contains(f));
     let of = |faces: &[usize]| Parts::of_body(body, r, &faces.iter().map(|f| (*f, false)).collect::<Vec<_>>());
-    // The body's face of each face of a record made from the faces `list`.
-    let named =
-        |faces: &[usize], list: &[usize]| faces.iter().map(|f| list.get(*f).copied()).collect::<Option<Vec<_>>>().ok_or_else(|| reference("a face"));
     let mut parts = of(&kept)?;
     own_corners(&mut parts)?;
-    let mut rebuilt = Rebuilt::of(parts.canonical()?)?;
-    rebuilt.faces = named(&rebuilt.faces, &kept)?;
+    let mut rebuilt = Rebuilt::of(parts.canonical()?, r, |f| kept.get(f).copied())?;
+    // A record made from the faces `kept` names them by their place there.
+    rebuilt.faces = named(&rebuilt.faces, &kept, "a face")?;
     let sheets = of(&away)?.canonical()?;
-    let faces = named(&sheets.faces, &away)?;
+    let faces = named(&sheets.faces, &away, "a face")?;
     Ok(Some((rebuilt, Some(Aside { sheets, faces }))))
 }
 
@@ -258,7 +320,7 @@ fn rejoin(out: &Body, h: &History, operands: &[&Body]) -> Result<Option<Rebuilt>
     if !share(&mut parts, &held)? {
         return Ok(None);
     }
-    Rebuilt::of(parts.canonical()?).map(Some)
+    Rebuilt::of(parts.canonical()?, out.kernel_record(), Some).map(Some)
 }
 
 /// Shares the corners of `parts` that sheets `held` to each other both have at one point, within
@@ -751,5 +813,76 @@ mod tests {
         let two = star(&[0, 1]);
         let (same, h, rebuilt) = whole_again(two.clone(), None, (false, None), &two, "fillet").unwrap();
         assert!(counts(&same) == counts(&two) && h.is_none() && rebuilt.is_none());
+    }
+
+    /// A box away from the walls, in one body with them, stays what it is: a closed surface with
+    /// nothing inside (stitched to stay a surface), or a solid. That is through taking the walls
+    /// apart and putting them together again, with one set aside and with none, and through a round
+    /// and a chamfer on their line.
+    #[test]
+    fn a_closed_surface_beside_the_walls_stays_empty() {
+        let cube = box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(120.0, 20.0, 20.0)).unwrap();
+        let sides = [(110.0, 10.0, 0.0), (110.0, 10.0, 20.0), (100.0, 10.0, 10.0), (120.0, 10.0, 10.0), (110.0, 0.0, 10.0), (110.0, 20.0, 10.0)];
+        let sides: Vec<Body> = sides.iter().map(|&(x, y, z)| crate::surfaces::copy_faces(&cube, &[Vec3::new(x, y, z)]).unwrap()).collect();
+        for box_first in [false, true] {
+            let mut sheets: Vec<Body> = (0..3).map(|k| wall((0.0, 0.0), TIPS[k])).collect();
+            sheets.extend(sides.iter().cloned());
+            if box_first {
+                sheets.rotate_left(3);
+            }
+            let sheets: Vec<&Body> = sheets.iter().collect();
+            let empty = crate::surfaces::stitch_as_surface(&sheets, 0.0, true).unwrap();
+            for (body, solids) in [(empty, 0), (stitch(&sheets, 0.0).unwrap(), 1)] {
+                let what = format!("box first {box_first}, {solids} solids");
+                let is = |b: &Body, want: (usize, usize, usize), op: &str| {
+                    assert_eq!(counts(b), want, "{what}, {op}: (shells, faces, vertices)");
+                    let inside: Vec<bool> = b.record().regions.iter().skip(1).map(|region| region.void).collect();
+                    assert_eq!((inside, b.material_region_count()), (vec![solids == 0], solids), "{what}, {op}");
+                };
+                is(&body, (2, 9, 16), "stitched");
+                let shared = through(&body, on_the_line()).iter().find(|(_, faces)| *faces == 2).unwrap().0;
+                for (picked, taken_apart) in [(vec![shared], (2, 8, 14)), (Vec::new(), (3, 9, 18))] {
+                    let (taken, aside) = apart(&body, &picked).unwrap().unwrap();
+                    is(&taken.body, taken_apart, "apart");
+                    let h = taken.history(&History::identity(&body)).unwrap();
+                    let h = if let Some(aside) = &aside { aside.after(&taken.body, h, &body).unwrap() } else { h };
+                    let (whole, h, _) = whole_again(taken.body.clone(), Some(h), (true, aside.as_ref()), &body, "fillet").unwrap();
+                    is(&whole, (2, 9, 16), "whole again");
+                    h.unwrap().check(&whole, &[&body]).unwrap();
+                }
+                is(&crate::fillet(&body, &[on_the_line()], 2.0).unwrap(), (3, 10, 20), "fillet");
+                is(&crate::chamfer(&body, &[on_the_line()], 2.0).unwrap(), (3, 10, 20), "chamfer");
+            }
+        }
+    }
+
+    /// A cavity stays in the solid it is in: a hollow box beside the walls keeps its two regions,
+    /// the solid between its two shells and the empty space in the inner one, and its faces are
+    /// named as they were.
+    #[test]
+    fn a_cavity_beside_the_walls_stays_in_its_solid() {
+        let cube = box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(120.0, 20.0, 20.0)).unwrap();
+        let hollow = crate::surfaces::thicken(&cube, 2.0, false).unwrap();
+        let (parts, _) = Parts::joined(&[hollow.record(), star(&[0, 1, 2]).record()]).unwrap();
+        let mut r = parts.canonical().unwrap().brep;
+        // The regions of the hollow box, the walls (the third shell) outside it.
+        r.regions = hollow.record().regions.clone();
+        r.regions[0].shells.push(2);
+        let body = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        let shape = |b: &Body| -> Vec<(usize, bool)> { b.record().regions.iter().map(|region| (region.shells.len(), region.void)).collect() };
+        assert_eq!(shape(&body), [(2, false), (2, false), (1, true)]);
+        let shared = through(&body, on_the_line()).iter().find(|(_, faces)| *faces == 2).unwrap().0;
+        for (picked, outside) in [(vec![shared], 2), (Vec::new(), 3)] {
+            let (taken, aside) = apart(&body, &picked).unwrap().unwrap();
+            assert_eq!(shape(&taken.body), [(outside, false), (2, false), (1, true)], "{picked:?}");
+            for (now, was) in taken.body.record().faces.iter().zip(&taken.faces) {
+                assert_eq!(format!("{:?}", now.surface), format!("{:?}", body.record().faces[*was].surface), "{picked:?}");
+            }
+            let h = taken.history(&History::identity(&body)).unwrap();
+            let h = if let Some(aside) = &aside { aside.after(&taken.body, h, &body).unwrap() } else { h };
+            let (whole, h, _) = whole_again(taken.body.clone(), Some(h), (true, aside.as_ref()), &body, "fillet").unwrap();
+            assert_eq!(shape(&whole), shape(&body), "{picked:?}");
+            h.unwrap().check(&whole, &[&body]).unwrap();
+        }
     }
 }

@@ -7,6 +7,8 @@
 //! vertices have, among the points the caller says may be one.
 use std::collections::HashMap;
 
+use crate::interval::{Ivl, norm3_upper};
+
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
 /// takes the last number on its side.
 #[must_use]
@@ -77,8 +79,32 @@ pub struct Within {
     pub tolerance: f64,
 }
 
+/// The root of `at` in `up`, where each entry is its parent and a root its own. Every other entry
+/// on the way is moved up to its parent's parent, so each look-up halves the way for the next. An
+/// entry's root stays the one it was.
+fn root(up: &mut [usize], mut at: usize) -> usize {
+    while let Some(&next) = up.get(at).filter(|&&next| next != at) {
+        let above = up.get(next).copied().unwrap_or(next);
+        if let Some(slot) = up.get_mut(at) {
+            *slot = above;
+        }
+        at = above;
+    }
+    at
+}
+
+/// How far from `from` the point `to` may be, its tolerance included: an upper bound, every
+/// step rounded up, and exact for a point at `from`.
+fn reach(from: [f64; 3], to: &Within) -> f64 {
+    let [x, y, z] = to.at;
+    let along = |a: f64, b: f64| Ivl::from(a).sub_ulp(Ivl::from(b)).mag();
+    let apart = norm3_upper([along(x, from[0]), along(y, from[1]), along(z, from[2])]);
+    Ivl::from(apart).add_ulp(Ivl::from(to.tolerance)).hi
+}
+
 /// For each point, the first point of its group and the tolerance that covers the group from
-/// there: at least the first point's own, and every member's distance from it plus the member's.
+/// there: at least the first point's own, and every member's distance from it plus the member's,
+/// rounded up, so that no member reaches past it.
 ///
 /// Each of `sets` lists points (by index) with the side each is of, a point at most once a side.
 /// Two points of one set and of different sides are one where their distance is at most their two
@@ -92,12 +118,6 @@ pub fn joined_within(
     sets: &[Vec<(usize, usize)>],
     ends: &[[usize; 2]],
 ) -> Vec<(usize, f64)> {
-    fn root(up: &[usize], mut at: usize) -> usize {
-        while let Some(&next) = up.get(at).filter(|&&next| next != at) {
-            at = next;
-        }
-        at
-    }
     let mut up: Vec<usize> = (0..points.len()).collect();
     for set in sets {
         let mut listed: Vec<(Within, usize, usize)> = set
@@ -113,7 +133,7 @@ pub fn joined_within(
             for (q, j, other) in listed.iter().skip(k + 1).take_while(|(q, ..)| near(q)) {
                 let apart = distance_squared(p.at, q.at).sqrt();
                 if side != other && i != j && apart <= p.tolerance + q.tolerance {
-                    let (a, b) = (root(&up, *i), root(&up, *j));
+                    let (a, b) = (root(&mut up, *i), root(&mut up, *j));
                     if let Some(slot) = up.get_mut(a.max(b)) {
                         *slot = a.min(b);
                     }
@@ -121,7 +141,7 @@ pub fn joined_within(
             }
         }
     }
-    let first: Vec<usize> = (0..up.len()).map(|i| root(&up, i)).collect();
+    let first: Vec<usize> = (0..up.len()).map(|i| root(&mut up, i)).collect();
     let mut whole = vec![true; first.len()];
     for [a, b] in ends {
         if let (Some(one), Some(two)) = (first.get(*a), first.get(*b))
@@ -138,7 +158,7 @@ pub fn joined_within(
             continue;
         }
         if let (Some(kept), Some((_, covers))) = (points.get(*first), made.get_mut(*first)) {
-            *covers = covers.max(distance_squared(kept.at, p.at).sqrt() + p.tolerance);
+            *covers = covers.max(reach(kept.at, p));
         }
         if let Some((to, _)) = made.get_mut(i) {
             *to = *first;
@@ -239,6 +259,15 @@ mod tests {
         points.iter().map(within).collect()
     }
 
+    /// The first point of a group reaches `want`, and past it only by the rounding.
+    fn covered((to, tolerance): (usize, f64), want: f64) {
+        assert_eq!(to, 0);
+        assert!(
+            tolerance >= want && tolerance <= want * (1.0 + 1e-14),
+            "{tolerance} for {want}"
+        );
+    }
+
     #[test]
     fn points_join_within_their_two_tolerances_and_the_first_covers_the_others() {
         // 1 lies 0.5 from 0, whose tolerance and its own make exactly 0.5: one point, and 0 must
@@ -246,11 +275,13 @@ mod tests {
         let points = on_x(&[(0.0, 0.375), (0.5, 0.125), (1.25, 0.5)]);
         let all = vec![(0, 0), (1, 1), (2, 2)];
         let made = joined_within(&points, std::slice::from_ref(&all), &[]);
-        assert_eq!(made, [(0, 0.625), (0, 0.125), (2, 0.5)]);
+        assert_eq!((made[1], made[2]), ((0, 0.125), (2, 0.5)));
+        covered(made[0], 0.625);
         // With 0.625 it reaches 1, and 0 through it: 1.25 + 0.625 from 0.
         let points = on_x(&[(0.0, 0.375), (0.5, 0.125), (1.25, 0.625)]);
         let made = joined_within(&points, std::slice::from_ref(&all), &[]);
-        assert_eq!(made, [(0, 1.875), (0, 0.125), (0, 0.625)]);
+        assert_eq!((made[1], made[2]), ((0, 0.125), (0, 0.625)));
+        covered(made[0], 1.875);
         // The first keeps a tolerance that covers the others already.
         let points = on_x(&[(0.0, 2.0), (0.5, 0.125)]);
         let made = joined_within(&points, &[vec![(0, 0), (1, 1)]], &[]);
@@ -336,5 +367,40 @@ mod tests {
         let to: Vec<usize> = made.into_iter().map(|(to, _)| to).collect();
         assert_eq!(to, [0, 1, 2, 0]);
         assert!(joined_within(&[], &[vec![(0, 0)]], &[[0, 1]]).is_empty());
+    }
+
+    #[test]
+    fn the_tolerance_that_covers_a_group_is_rounded_up() {
+        // sqrt(3) + 1 = 2.732050807568877293..., and the nearest double is 1.0e-16 below it: a
+        // point as far away as its tolerance allows would lie outside the first point's.
+        let corner = |x: f64| Within {
+            at: [x; 3],
+            tolerance: 1.0,
+        };
+        let sets = [vec![(0, 0), (1, 1)]];
+        let made = joined_within(&[corner(0.0), corner(1.0)], &sets, &[]);
+        let nearest = 3.0_f64.sqrt() + 1.0;
+        assert!(made[0].1 > nearest, "{:?}", made[0]);
+        covered(made[0], nearest);
+        // Points at one place add nothing to round: the larger tolerance as it is.
+        let made = joined_within(&on_x(&[(0.3, 0.1), (0.3, 0.7)]), &sets, &[]);
+        assert_eq!(made, [(0, 0.7), (0, 0.7)]);
+    }
+
+    #[test]
+    fn looking_up_a_root_shortens_the_way_to_it() {
+        // Each entry on the one before: 8 steps from the last to 0. Every other entry on the way
+        // is moved to its parent's parent, which halves the steps each time.
+        let mut up: Vec<usize> = (0..9_usize).map(|i| i.saturating_sub(1)).collect();
+        assert_eq!(root(&mut up, 8), 0);
+        assert_eq!(up, [0, 0, 0, 2, 2, 4, 4, 6, 6]);
+        assert_eq!(root(&mut up, 8), 0);
+        assert_eq!(up, [0, 0, 0, 2, 0, 4, 4, 6, 4]);
+        // The first of the points is still the one a chain of them goes by, listed from its end.
+        let chain: Vec<(f64, f64)> = (0..100_u32).rev().map(|x| (f64::from(x), 0.5)).collect();
+        let sides = (0..100).map(|i| (i, i % 2)).collect();
+        let made = joined_within(&on_x(&chain), &[sides], &[]);
+        assert!(made.iter().all(|(to, _)| *to == 0));
+        covered(made[0], 99.5);
     }
 }
