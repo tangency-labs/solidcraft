@@ -221,15 +221,15 @@ struct Skew {
 }
 
 /// `b` in the sense of `a` (`b` or `−b`, negated exactly) where the two stored axes agree
-/// within the rounding of a unit vector: every component within `8 ε` (`ε` the machine
+/// within the rounding of a unit vector: every component within `64 ε` (`ε` the machine
 /// epsilon) of `a`'s. A unit axis computed in a few rounded operations is off by a few ulps
-/// in each component, so two axes of one direction computed apart (a face's and its
-/// offset's, or two faces' about one axis) differ by that much and no more. `8 ε` is that
-/// rounding of the stored vectors, not a geometric tolerance: an axis tilted by 1e-13 or 1e-9
-/// is never taken, and the difference that is taken is carried into the plane as a certified
-/// bound ([`Radical::allowance`]).
+/// in each component (a face's and its offset's, or two faces' about one axis), one read off
+/// a face's points by more: the rounded walls of a groove cut with a joined body were 15 `ε`
+/// apart. `64 ε` (1.4e-14) is that rounding of the stored vectors, not a geometric tolerance:
+/// an axis tilted by 1e-13 or 1e-9 is never taken, and the difference that is taken is carried
+/// into the plane as a certified bound ([`Radical::allowance`]).
 fn within_rounding(a: Vec3, b: Vec3) -> Option<Vec3> {
-    const ROUNDING: f64 = 8.0 * f64::EPSILON;
+    const ROUNDING: f64 = 64.0 * f64::EPSILON;
     let close = |c: Vec3| {
         (a.x - c.x).abs() <= ROUNDING
             && (a.y - c.y).abs() <= ROUNDING

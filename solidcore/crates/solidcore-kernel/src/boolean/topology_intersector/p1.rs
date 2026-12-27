@@ -559,6 +559,15 @@ pub trait IntersectorBrep<O>:
     ///
     /// Those of the topology walk.
     fn face_edges(&self, face: O) -> Result<Vec<O>>;
+    /// Not upstream: [`Self::face_edges`], for a question asked at every pair of the face:
+    /// from its kept outline where the B-rep keeps one (`query::face::outline_memo`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::face_edges`].
+    fn face_edges_kept(&self, _k: &Kernel, face: O) -> Result<Vec<O>> {
+        self.face_edges(face)
+    }
     /// `SmEdge::GetPrimaryEdgeuse()->GetOrientation()`
     /// (`topology::edgeuse::p1::primary_edgeuse`, `orientation`): `None` without a
     /// primary edge use (upstream dereferences null).
@@ -2511,6 +2520,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let pvs = mgr.proto_vertices().to_vec();
         for pv in pvs {
             k.check_cancelled("boolean::topology_intersector::p1::resolve_intersections")?;
+            // Not upstream (solidcraft#29806): two edges that touch are one point first
+            if let Some(d) = ignore_soft(mgr.resolve_edge_touch(k, brep, pv))? {
+                deleted.extend(d);
+            }
             // resolve ProtoVertex; a problem only warns
             ignore_soft(mgr.resolve_proto_vertex(k, brep, pv))?;
         }
