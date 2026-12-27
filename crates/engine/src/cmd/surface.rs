@@ -14918,14 +14918,21 @@ mod tests {
     }
 
     /// #34041, the distances of an extension's edges stay on their edges when the sheet's part moves
-    /// again, as an Offset's picks stay on its source (#41126). Two sheets in a part that is moved and
-    /// turned, each extended with the root active, picked where it is shown: the 100 × 60 plane of
-    /// [`extend_by_a_varying_distance_in_a_moved_and_turned_part`] (6852.083…), its varying distance's
-    /// places given there too, and the quarter cylinder of radius 10, 10 high, by 3 at its straight side
-    /// through (0, 10) and by 2 at its top arc: (5π + 3) · 12. Each is the same after the part is moved
-    /// back over where it is modelled, far on, and turned; opened again there; after an edit
-    /// that gives the picks and places where they are shown by then; with the extension moved
-    /// into the part, and the part then moved; with the sheet moved into the root; and pasted with its sheet.
+    /// again, as an Offset's picks stay on its source (#41126). Sheets in a part that is moved and
+    /// turned, extended with the root active, picked where they are shown. The 100 × 60 plane's edge
+    /// x = 100 by 0 at y = 0 to 10 at y = 60, the places given there too: with its edge y = 60 by 5
+    /// (`corner`, 6852.083…, as in [`extend_by_a_varying_distance_in_a_moved_and_turned_part`]), and
+    /// with its edge x = 0 by 5 (`sides`, (105 + 115) / 2 · 60 = 6600). The quarter cylinder of radius
+    /// 10, 10 high, by 3 at its straight side through (0, 10) and by 2 at its top arc: (5π + 3) · 12.
+    /// Each is the same after the part is moved back over where it is modelled, far on, and turned;
+    /// opened again there; after an edit that gives the picks and places where they are shown by then;
+    /// with the extension moved into the part, and the part then moved; with the sheet moved into the
+    /// root; and pasted with its sheet.
+    ///
+    /// The last two turn the sheet itself in its frame. A patch's edges are named by where they lie,
+    /// and a quarter turn gives its edges y = 0 and y = 60 each other's names: an extension of one,
+    /// also by one plain distance, then finds the other, and the move is refused (0.74.0 does so). So
+    /// for `corner` the part is turned back first; the edges x = 0 and x = 100 keep their names.
     #[test]
     fn extend_distances_stay_on_the_sheet_when_its_part_moves() {
         let plate = |s: &mut Session| sheet(s, "XY", "Sheet", [0.0, 0.0], [100.0, 60.0]);
@@ -14936,33 +14943,47 @@ mod tests {
             run(s, "sketch.finish", json!({}));
             run(s, "surface.extrude", json!({"sketch": "Q", "curves": made["created"]["curves"], "distance": 10, "body_name": "Sheet"}));
         };
-        let on_plate = |f: &solidcraft_doc::Mat| {
+        // the plane's edge x = 100 by a varying distance, and the edge through `other` by 5
+        let on_plate = |f: &solidcraft_doc::Mat, other: [f64; 3]| {
             let place = |y: f64, size: i64| json!({"at": shown_at(f, [100.0, y, 0.0]), "size": size});
-            let edges = [shown_at(f, [100.0, 30.0, 0.0]), shown_at(f, [50.0, 60.0, 0.0])];
+            let edges = [shown_at(f, [100.0, 30.0, 0.0]), shown_at(f, other)];
             json!({"body": "Sheet", "edges": edges, "distance": [{"sizes": [place(0.0, 0), place(60.0, 10)]}, 5]})
         };
         let on_quarter = |f: &solidcraft_doc::Mat| {
             let r = 10.0 / 2f64.sqrt();
             json!({"body": "Sheet", "edges": [shown_at(f, [0.0, 10.0, 5.0]), shown_at(f, [r, r, 10.0])], "distance": [3, 2]})
         };
-        let reach = 100.0 + 65.0 / 6.0;
-        for flat in [true, false] {
-            let want = if flat { (100.0 + reach) / 2.0 * 65.0 } else { (5.0 * std::f64::consts::PI + 3.0) * 12.0 };
-            let params = |f: &solidcraft_doc::Mat| if flat { on_plate(f) } else { on_quarter(f) };
+        for (case, want) in
+            [("corner", (200.0 + 65.0 / 6.0) / 2.0 * 65.0), ("sides", 6600.0), ("quarter cylinder", (5.0 * std::f64::consts::PI + 3.0) * 12.0)]
+        {
+            let flat = case != "quarter cylinder";
+            let params = |f: &solidcraft_doc::Mat| match case {
+                "corner" => on_plate(f, [50.0, 60.0, 0.0]),
+                "sides" => on_plate(f, [0.0, 30.0, 0.0]),
+                _ => on_quarter(f),
+            };
             let made = || {
                 let (mut s, frame) = quarter_turned_part(|s| if flat { plate(s) } else { quarter(s) }, "root");
                 let id = run(&mut s, "surface.extend", params(&frame))["feature"].as_u64().unwrap();
                 (s, id)
             };
+            let made_to_turn = || {
+                let (mut s, id) = made();
+                if case == "corner" {
+                    let back = json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "-90 deg", "origin": [37, -12, 5]});
+                    run(&mut s, "occurrence.move", back);
+                }
+                (s, id)
+            };
             // the plane's area is exact, the cylinder's with its corner filled is measured on a mesh
             let first = own_area_and_box(&made().0, "Sheet").0;
-            assert!((first - want).abs() < want * if flat { 1e-9 } else { 1e-3 }, "flat {flat}: {first} vs {want}");
+            assert!((first - want).abs() < want * if flat { 1e-9 } else { 1e-3 }, "{case}: {first} vs {want}");
             let check = |s: &Session, when: &str| {
                 for (s, how) in [(s, "as it is"), (&reopened(s), "opened again")] {
                     let (own, shown) = (own_area_and_box(s, "Sheet").0, area(s, "Sheet"));
                     assert!(
                         (own - first).abs() < first * 1e-9 && (shown - first).abs() < first * 1e-6,
-                        "flat {flat}, {when}, {how}: {own}, {shown} vs {first}"
+                        "{case}, {when}, {how}: {own}, {shown} vs {first}"
                     );
                 }
             };
@@ -14983,7 +15004,8 @@ mod tests {
             move_part(&mut s, [-20.0, 3.0, 0.0], true);
             check(&s, "and the part moved");
 
-            let (mut s, _) = made();
+            let (mut s, _) = made_to_turn();
+            let shown = bbox(&s, "Sheet");
             let sheets: Vec<u64> = s
                 .doc
                 .features
@@ -14993,16 +15015,21 @@ mod tests {
                 .collect();
             run(&mut s, "component.move_features", json!({"features": sheets, "component": 0}));
             check(&s, "the sheet moved into the root");
+            let now = bbox(&s, "Sheet");
+            assert!(now.min.dist(shown.min) < 1e-6 && now.max.dist(shown.max) < 1e-6, "{case}, the sheet moved into the root: {shown:?} to {now:?}");
 
-            let (mut s, _) = made();
+            let (mut s, _) = made_to_turn();
             let all: Vec<u64> = s.doc.features.iter().filter(|f| !matches!(f.kind, FeatureKind::CapturePosition { .. })).map(|f| f.id).collect();
             run(&mut s, "timeline.copy", json!({"features": all}));
             let r = run(&mut s, "timeline.paste", json!({"translate": [0, 0, 50]}));
             assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
             let sheets: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
             assert_eq!(sheets.len(), 2, "{sheets:?}");
-            for name in &sheets {
-                assert!((area(&s, name) - first).abs() < first * 1e-6, "flat {flat}, pasted, {name}: {}", area(&s, name));
+            let up = cad_values::Vec3::new(0.0, 0.0, 50.0);
+            for (name, by) in sheets.iter().map(|name| (name, if name == "Sheet" { cad_values::Vec3::ZERO } else { up })) {
+                assert!((area(&s, name) - first).abs() < first * 1e-6, "{case}, pasted, {name}: {}", area(&s, name));
+                let now = bbox(&s, name);
+                assert!(now.min.dist(shown.min + by) < 1e-6 && now.max.dist(shown.max + by) < 1e-6, "{case}, pasted, {name}: {shown:?} to {now:?}");
             }
         }
     }
