@@ -482,14 +482,14 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
 /// [`Error::Unsupported`] where no two front faces go together, and for parts that do not join;
 /// those of [`parts_from_cut`].
 fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
-    let sorted = sort(cut, motion)?;
+    let sorted = sort(cut, motion, true)?;
     let groups = fronts_together(&sorted, motion);
     if groups.iter().all(|g| g.len() == 1) {
         return Err(Error::Unsupported(NOT_JOINED));
     }
     // a slide folds no wall, so none lies on a sphere
     let bodies = parts_from_cut(cut, &sorted, motion, &groups, false)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
@@ -647,7 +647,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
     let (cut, _) = cut_at_characteristics(body, &motion)?;
-    let sorted = sort(&cut, &motion)?;
+    let sorted = sort(&cut, &motion, true)?;
     // a wall that folds at an end closes its own part as it is: only the joined shell needs the
     // sphere it lies on
     parts_from_cut(&cut, &sorted, &motion, &one_each(&sorted), false)
@@ -656,7 +656,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
 /// [`swept_volume`] of `body`, given as `cut` at its characteristics, under the checked `motion`;
 /// `spheres` as [`assemble`]'s.
 fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Result<Body> {
-    let sorted = sort(cut, motion)?;
+    let sorted = sort(cut, motion, true)?;
     if !sorted.front.contains(&true) {
         // only of a solid: a sheet that runs along itself still sweeps the sheet beyond it
         // and only where no face moves in either: as much of a solid moves out through its
@@ -678,7 +678,7 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
     }
     // otherwise the solid united with the prism of each front face
     let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted), spheres)?;
-    joined(bodies, cut, motion)
+    joined(&bodies, cut, motion)
 }
 
 /// The front faces of `s`, each a group of its own.
@@ -687,12 +687,30 @@ fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
     front.map(|(f, _)| vec![f]).collect()
 }
 
-/// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
-fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
+/// `bodies`, the parts `cut` sweeps under `motion`, united and checked ([`united_parts`]).
+fn joined(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
+    // near a corner of a part the union may build by one reading of a curve's end and not by the
+    // other (#38274)
+    crate::session::settling_corners(
+        || united_parts(bodies, cut, motion),
+        |swept| swept.as_ref().err().is_none_or(stops),
+    )
+}
+
+/// The union of `bodies`, [`parts_from_cut`]'s of `cut`, in their order or else backwards: the
+/// first that bounds what `cut` sweeps and that the kernel can read back.
+///
+/// # Errors
+/// [`Error::Unsupported`] ([`NOT_JOINED`]); those of [`crate::boolean::union_all`] and of the
+/// tests of its result.
+fn united_parts(bodies: &[Body], cut: &Body, motion: &Motion) -> Result<Body> {
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
-    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
-    for order in [bodies, backwards] {
+    for backwards in [false, true] {
+        let mut order = bodies.iter().map(Body::copy).collect::<Result<Vec<_>>>()?;
+        if backwards {
+            order.reverse();
+        }
         match crate::boolean::union_all(order).and_then(|swept| {
             let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
             Ok(whole.then_some(swept))
@@ -782,6 +800,9 @@ fn read_back(swept: Body) -> Result<Body> {
 /// - so is a face of the solid where it ends that moves into it;
 /// - no point of the boundary is inside the solid, where it starts or where it ends.
 ///
+/// A sliver beside a characteristic can leave the solid by less than the tolerance before it
+/// turns back: a union that left that out lost nothing ([`left_within_tolerance`]).
+///
 /// Every face of the union lies in one face of its operands, so which of them it lies in is the
 /// same all over it, and one point tells. The walls the edges sweep are on neither boundary
 /// between their ends, though a wall next to where the motion runs along a face stays within
@@ -825,8 +846,12 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
         if on(start) == on(end) || record.faces.get(i).is_some_and(|f| screw_wall(f, motion)) {
             continue;
         }
+        let mut normal = None;
         let side = match swept.face_normal_at_point(&order, i, p) {
-            Ok(Some(normal)) => motion.side(p, normal.value),
+            Ok(Some(n)) => {
+                normal = Some(n.value);
+                motion.side(p, n.value)
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // the point is singular (a cone's apex): another of the face's tells
             Ok(None) | Err(_) => {
@@ -844,10 +869,82 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             Side::Along => false,
         };
         if left {
-            return Ok(false);
+            let face = record.faces.get(i).ok_or(Error::Exception)?;
+            let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
+            let face = (i, face, outward);
+            let at = normal.map(|n| (p, n));
+            match left_within_tolerance(swept, &order, face, at, solid, motion, side) {
+                Ok(true) => {}
+                Err(e) if stops(&e) => return Err(e),
+                // deeper, or not to be measured
+                _ => return Ok(false),
+            }
         }
     }
     Ok(true)
+}
+
+/// Whether what the sweep of `solid` under `motion` holds over a face of `swept` is nowhere
+/// deeper than the tolerance of `swept`. The face `(i, face, outward)` is one of the solid's own
+/// that moves to `side`: a front face where the solid starts, a back face where it ends. Judged
+/// at `at`, a point of it with its outward normal, and at the points of a grid over it: a point
+/// the tolerance off the face there must stay clear of the solid all along the motion.
+///
+/// A point that cannot be placed counts as deeper, and so does a face with no point to judge at.
+///
+/// # Errors
+/// Those of finding the grid's points, a cancel and spent fuel.
+fn left_within_tolerance(
+    swept: &Body,
+    order: &solidcore_convert::brep::Order,
+    (i, face, outward): (usize, &Face, bool),
+    at: Option<([f64; 3], [f64; 3])>,
+    solid: &Body,
+    motion: &Motion,
+    side: Side,
+) -> Result<bool> {
+    use crate::measure::PointClass;
+    let tolerance = swept.to_record()?.0.tolerance;
+    let clear = |points: &[([f64; 3], [f64; 3])]| -> Result<bool> {
+        let met: Vec<[f64; 3]> = points
+            .iter()
+            .flat_map(|&(p, n)| kernel::met_beyond(motion, p, n, tolerance, side == Side::Back))
+            .collect();
+        match solid.classify_points(&met) {
+            Err(e) if stops(&e) => Err(e),
+            Err(_) => Ok(false),
+            Ok(placed) => Ok(placed
+                .iter()
+                .all(|at| matches!(at, Ok(PointClass::Outside | PointClass::OnBoundary)))),
+        }
+    };
+    // a real dent mostly shows at the first point, which spares it the grid
+    if !at.map_or(Ok(true), |at| clear(&[at]))? {
+        return Ok(false);
+    }
+    let id = *order.faces.get(i).ok_or(Error::Exception)?;
+    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+    let found = crate::session::with_body("swept_volume::left", swept, |k, b| {
+        let mut points = Vec::new();
+        for uv in kernel::grid(face.domain) {
+            let class = solidcore::query::api_queries::face_classify_uv(
+                k,
+                b,
+                id,
+                solidcore::math::Point2::new(uv[0], uv[1]),
+            )?;
+            if class == solidcore::intersect::point_class::PointClassType::Face {
+                points.extend(
+                    kernel::point_and_normal(&surface, uv, outward)
+                        .filter(|&(p, n)| motion.side(p, n) == side),
+                );
+            }
+        }
+        Ok(Some(points))
+    })?;
+    let mut points = found.unwrap_or_default();
+    points.extend(at);
+    Ok(!points.is_empty() && clear(&points)?)
 }
 
 /// Whether `face` lies on a surface the screw `motion` itself sweeps, so that it moves along itself
@@ -1150,8 +1247,9 @@ fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
 struct Sorted {
     /// The cut body's record.
     record: Record,
-    /// The same body moved to the motion's end, in the same order.
-    moved: Record,
+    /// The same body moved to the motion's end, in the same order, where it was asked for
+    /// (only [`assemble`] reads it).
+    moved: Option<Record>,
     /// Whether each face leaves the solid.
     front: Vec<bool>,
     /// Whether any face enters it.
@@ -1164,18 +1262,26 @@ struct Sorted {
     order: solidcore_convert::brep::Order,
 }
 
-/// `cut` (every face moving one way) sorted under `motion`.
-fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
+/// `cut` (every face moving one way) sorted under `motion`; with the body moved to the
+/// motion's end when `with_moved` (what [`assemble`] builds from). Moving a body proves its
+/// trims again after the move, so a caller that never assembles (the screw cut by the
+/// shadow) does not ask for it.
+fn sort(cut: &Body, motion: &Motion, with_moved: bool) -> Result<Sorted> {
     let (record, order) = cut.to_record()?;
-    let moved_body = cut.copy()?;
-    moved_body.transform(&motion.end_matrix())?;
-    let (moved, _) = moved_body.to_record()?;
-    if moved.faces.len() != record.faces.len()
-        || moved.edges.len() != record.edges.len()
-        || moved.vertices.len() != record.vertices.len()
-    {
-        return Err(Error::Exception);
-    }
+    let moved = if with_moved {
+        let moved_body = cut.copy()?;
+        moved_body.transform(&motion.end_matrix())?;
+        let (moved, _) = moved_body.to_record()?;
+        if moved.faces.len() != record.faces.len()
+            || moved.edges.len() != record.edges.len()
+            || moved.vertices.len() != record.vertices.len()
+        {
+            return Err(Error::Exception);
+        }
+        Some(moved)
+    } else {
+        None
+    };
     // each face's side, at an interior point by its outward normal
     let points = cut.face_internal_points(&order)?;
     let shell_side = face_sides(&record);
@@ -1380,7 +1486,7 @@ fn assemble(
     spheres: bool,
 ) -> Result<Body> {
     let record = &s.record;
-    let moved = &s.moved;
+    let moved = s.moved.as_ref().ok_or(Error::Exception)?;
     let ne = record.edges.len();
     let nv = record.vertices.len();
     let (mut edge_kept, mut edge_carried) = (vec![false; ne], vec![false; ne]);
@@ -2709,7 +2815,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let read = rounds_read(tool)?;
     let tool = read.as_ref().unwrap_or(tool);
     let (cut, _) = cut_at_characteristics(tool, motion)?;
-    let sorted = sort(&cut, motion)?;
+    let sorted = sort(&cut, motion, false)?;
     let record = &sorted.record;
     // the angles the tool spans, from one of its points on
     let Some(first) = record
@@ -3182,6 +3288,53 @@ mod tests {
     fn polygon(points: &[[f64; 2]]) -> Vec<Curve> {
         let next = points.iter().cycle().skip(1);
         points.iter().zip(next).map(|(a, b)| line(*a, *b)).collect()
+    }
+
+    /// Whether the check lets the sweep of a 4 by 4 by 4 box, slid 1,000 along X while it rises
+    /// `rise`, be the box alone, seen at its top where it starts or its bottom where it ends.
+    ///
+    /// A point `x` in from the box's trailing side is under the box until it has moved `x`, so
+    /// the sweep covers it `x · rise / 1000` deep: at most `rise / 250` anywhere on the face.
+    fn left_as_it_is(rise: f64, at_end: bool) -> bool {
+        let by = [1000.0, 0.0, rise];
+        let solid = crate::body::make_box([0.0; 3], [4.0; 3]).unwrap();
+        let swept = solid.copy().unwrap();
+        if at_end {
+            swept
+                .transform(&crate::affine::translation(by).unwrap())
+                .unwrap();
+        }
+        let (record, order) = swept.to_record().unwrap();
+        let up = if at_end { -1.0 } else { 1.0 };
+        let points = swept.face_internal_points(&order).unwrap();
+        let normal = |i: usize| {
+            let n = swept.face_normal_at_point(&order, i, points[i]).unwrap();
+            n.unwrap().value
+        };
+        let i = (0..6).find(|&i| normal(i)[2] * up > 0.9).unwrap();
+        let outward = face_sides(&record)[&i].1;
+        left_within_tolerance(
+            &swept,
+            &order,
+            (i, &record.faces[i], outward),
+            Some((points[i], normal(i))),
+            &solid,
+            &Motion::Slide { by },
+            if at_end { Side::Back } else { Side::Front },
+        )
+        .unwrap()
+    }
+
+    /// The check of a swept volume passes over what is thinner than the tolerance, 2e-5, and
+    /// nothing else: 4e-6 deep it is left, 4e-3 and 4e-4 deep it is a dent (issue 40583).
+    #[test]
+    fn only_a_dent_deeper_than_the_tolerance_counts() {
+        for at_end in [false, true] {
+            assert!(left_as_it_is(1e-3, at_end), "at the end: {at_end}");
+            for rise in [1.0, 0.1] {
+                assert!(!left_as_it_is(rise, at_end), "{rise}, at the end: {at_end}");
+            }
+        }
     }
 
     /// A section's area, the squares of the radii its arcs run between, and the distances of its
