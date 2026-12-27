@@ -289,37 +289,37 @@ fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, rules: ShellRules) -
     let first = made(false);
     let refused = match &first {
         Err(e) => crate::validation::is_result_only_check_refusal(e),
-        Ok(done) => deferred_check_refuses(b, done, "rim joints", |s| s.has_rim_joints())?,
+        Ok(done) => deferred_check_refusal(b, done, "rim joints", |s| s.has_rim_joints())?.is_some(),
     };
     if !refused {
         return first;
     }
     match made(true) {
-        Ok(done) if !deferred_check_refuses(b, &done, "rim joints", |_| Ok(true))? => Ok(done),
+        Ok(done) if deferred_check_refusal(b, &done, "rim joints", |_| Ok(true))?.is_none() => Ok(done),
         Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
         _ => first,
     }
 }
 
-/// Whether a check left to the end of the feature, run here, refuses `done`, the thicken of the
-/// sheet `b`: only asked for a sheet that has another way to be built (`other_way`, named by
-/// `asking` where it fails), and `false` where the check is not left to the end.
-fn deferred_check_refuses(
+/// The refusal of `done`, the thicken of the sheet `b`, by a check left to the end of the feature
+/// and run here: only asked for a sheet that has another way to be built (`other_way`, named by
+/// `asking` where it fails), and `None` where it passes or the check is not left to the end.
+fn deferred_check_refusal(
     b: &Body,
     (body, history): &(Body, Option<History>),
     asking: &str,
     other_way: impl FnOnce(&Brep) -> std::result::Result<bool, SmError>,
-) -> Result<bool> {
+) -> Result<Option<KernelError>> {
     if crate::validation::step() != crate::validation::Step::Defer {
-        return Ok(false);
+        return Ok(None);
     }
     let (sb, _) = smlib_operand_ordered(b)?;
     if !sb.try_clone().and_then(|c| other_way(&c)).map_err(|e| failed("thicken", asking, e))? {
-        return Ok(false);
+        return Ok(None);
     }
     match check_result("thicken", b, &sb, body, history) {
-        Ok(()) => Ok(false),
-        Err(e) if crate::validation::is_result_only_check_refusal(&e) => Ok(true),
+        Ok(()) => Ok(None),
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => Ok(Some(e)),
         Err(e) => Err(e),
     }
 }
@@ -333,10 +333,13 @@ fn faces_touch(b: &Brep) -> std::result::Result<bool, SmError> {
     }
 }
 
-/// `first`, the thicken of the open sheet `b` by the usual rules, or where it is refused and two
-/// faces of the sheet touch at an end of a sharp edge (a loft's walls at its round rim), `again`,
-/// the same by the rules for such faces ([`ShellRules::TouchingWalls`], #41241), if that one
+/// `first`, the thicken of the open sheet `b` by the usual rules, or where it is refused for a kink
+/// in a curve and two faces of the sheet touch at an end of a sharp edge (a loft's walls at its round
+/// rim), `again`, the same by the rules for such faces ([`ShellRules::TouchingWalls`], #41241), if that one
 /// stands; else `first` as it was, with its own failure code.
+///
+/// Such faces fail for the kink their offsets' crossing gets where they touch. A sheet refused for
+/// anything else has a fault those rules leave as it is, and would only be refused later.
 ///
 /// As a shell does, a fast run leaves this to the certified run, which may build the wall without
 /// those rules, and says so: what builds without them keeps its body.
@@ -346,9 +349,9 @@ fn touching_walls(
     again: impl FnOnce() -> Result<(Body, Option<History>)>,
 ) -> Result<(Body, Option<History>)> {
     let refused = match &first {
-        Err(e) if crate::smlib_boolean::stopped(e) => false,
+        Err(e) if crate::smlib_boolean::stopped(e) || !crate::validation::refused_for_a_kink(e) => false,
         Err(_) => faces_touch(&smlib_operand_ordered(b)?.0).map_err(|e| failed("thicken", "touching faces", e))?,
-        Ok(done) => deferred_check_refuses(b, done, "touching faces", faces_touch)?,
+        Ok(done) => deferred_check_refusal(b, done, "touching faces", faces_touch)?.is_some_and(|e| crate::validation::refused_for_a_kink(&e)),
     };
     if !refused {
         return first;
@@ -359,7 +362,7 @@ fn touching_walls(
     }
     let code = first.as_ref().err().and_then(crate::failure::code_for);
     match again() {
-        Ok(done) if !deferred_check_refuses(b, &done, "touching faces", |_| Ok(true))? => Ok(done),
+        Ok(done) if deferred_check_refusal(b, &done, "touching faces", |_| Ok(true))?.is_none() => Ok(done),
         Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
         _ => first.map_err(|e| crate::failure::remember(e, code)),
     }
