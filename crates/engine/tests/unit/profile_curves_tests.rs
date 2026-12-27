@@ -980,3 +980,83 @@ fn an_extrude_of_every_profile_of_a_large_simple_outline_is_quiet() {
     assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
     assert!(elapsed < std::time::Duration::from_secs(10), "extrude of every profile of a {n}-line outline took {elapsed:?}");
 }
+
+/// The volume and face count of every body, smallest first.
+fn measured(s: &mut Session) -> Vec<(f64, u64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().expect("bodies");
+    let mut all: Vec<(f64, u64)> = bodies.iter().map(|b| (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all
+}
+
+fn same_bodies(what: &str, got: &[(f64, u64)], want: &[(f64, u64)]) {
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-3 && g.1 == w.1);
+    assert!(same, "{what}: {got:?}, wanted {want:?}");
+}
+
+/// The regions of the spline (0, 0), (80, 40), (-50, 40), (30, 0) and the line that closes it, 10 mm
+/// thick: under the crossing (five faces) and the loop above it (three). From the curve's integral.
+const UNDER_THE_CROSSING: (f64, u64) = (1222.089663, 5);
+const LOOP_ABOVE_IT: (f64, u64) = (3622.089663, 3);
+
+/// #41751: extruding a sketch whose spline crosses itself makes both of its regions, and each is
+/// picked by a point in it, by its curves or by its place in the list, the larger first. The one
+/// under the crossing was not there, and the loop had 341 faces.
+#[test]
+fn a_sketch_whose_spline_crosses_itself_extrudes_both_regions() {
+    let (both, low, high) = ([UNDER_THE_CROSSING, LOOP_ABOVE_IT], [UNDER_THE_CROSSING], [LOOP_ABOVE_IT]);
+    let picks: [(Value, &[(f64, u64)]); 7] = [
+        (json!(null), &both),
+        (json!([{"point": [15, 3]}]), &low),
+        (json!([{"point": [15, 20]}]), &high),
+        (json!([{"curves": ["s1", "base"]}]), &low),
+        (json!([{"curves": ["s1"]}]), &high),
+        (json!([0]), &high),
+        (json!([1]), &low),
+    ];
+    for (profiles, want) in picks {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [80, 40], [-50, 40], [30, 0]], "degree": 3}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]], "ids": ["base"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"sketch": "S", "distance": 10, "body_name": "B"});
+        if !profiles.is_null() {
+            extrude["profiles"] = profiles.clone();
+        }
+        run(&mut s, "solid.extrude", extrude);
+        same_bodies(&profiles.to_string(), &measured(&mut s), want);
+    }
+}
+
+/// Designs the SolidCraft 0.74.0 release CLI saved with the sketch of #41751, when it had only the
+/// loop, as chords (3621.931912 mm³, 341 faces). They open as saved and say what came out
+/// differently; Undo shows them rebuilt:
+/// - `extrude-self-crossing-spline-0.74.0.sc`, the whole sketch extruded: both regions.
+/// - `extrude-self-crossing-spline-picked-0.74.0.sc`, the loop picked by a point in it, which is
+///   saved as its curve: still the loop.
+/// - `loft-self-crossing-spline-0.74.0.sc`, a loft from the whole sketch to a circle: refused, as
+///   from any sketch of two regions, so the open says that it no longer builds.
+#[test]
+fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved() {
+    let saved = [(3621.931912280391, 341)];
+    for (file, was, says, rebuilt) in [
+        ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, LOOP_ABOVE_IT]),
+        ("extrude-self-crossing-spline-picked-0.74.0.sc", saved, "B came out differently", vec![LOOP_ABOVE_IT]),
+        ("loft-self-crossing-spline-0.74.0.sc", [(6767.729882527476, 341)], "no longer builds in this version", vec![]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        same_bodies(&format!("{file} at once"), &measured(&mut opened), &was);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains(says), "{file}: {said}");
+        let kept = measured(&mut opened);
+        assert!(kept.iter().any(|b| (b.0 - was[0].0).abs() < 1e-3 && b.1 == was[0].1), "{file}: {kept:?} after {said}");
+        run(&mut opened, "edit.undo", json!({}));
+        same_bodies(&format!("{file} rebuilt"), &measured(&mut opened), &rebuilt);
+    }
+    crate::wait_for_kept_designs();
+}
