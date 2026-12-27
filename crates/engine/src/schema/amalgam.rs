@@ -57,9 +57,10 @@ pub struct AmalgamateParams {
     #[serde(default)]
     #[schemars(length(min = 1, max = 256))]
     pub tag: Option<String>,
-    /// Where the tool goes: frames on this design, each as `solid.align`'s `from_frame` takes one,
-    /// found again whenever the design changes. A seed is told apart by what it is found by (a
-    /// sketch point, a face, a circle or an edge), so a bare point or frame can't be one.
+    /// Where the tool goes: sketch points, circle centres or joint origins, found again whenever
+    /// the design changes. A saved joint origin takes its name or stable id; an inline origin
+    /// between two faces is also allowed. Direct face centres, ordinary edges and bare points
+    /// are refused. Copies are named by their seed, never their list position.
     #[serde(deserialize_with = "seeds")]
     #[schemars(with = "Vec<SeedSchema>", length(min = 1, max = 256))]
     pub seeds: Vec<Value>,
@@ -92,8 +93,20 @@ impl JsonSchema for SeedSchema {
         "AmalgamSeed".into()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let frame = generator.subschema_for::<FrameSchema>();
-        schemars::json_schema!({"anyOf": [frame, {"type": "integer", "minimum": 1}]})
+        let sketch = generator.subschema_for::<super::types::SketchRef>();
+        let origin = generator.subschema_for::<super::joints::JointOriginArg>();
+        let id = serde_json::json!({"type": "string", "minLength": 1, "maxLength": 256});
+        schemars::json_schema!({
+            "description": "Pick a sketch point, a circle centre or a joint origin. Direct face centres, ordinary edges and bare points are refused.",
+            "anyOf": [
+                {"type": "object", "properties": {"sketch": sketch, "point": id, "curve": id}, "required": ["sketch"],
+                 "anyOf": [{"required": ["point"], "not": {"required": ["curve"]}}, {"required": ["curve"], "not": {"required": ["point"]}}],
+                 "not": {"anyOf": [{"required": ["face"]}, {"required": ["edge"]}, {"required": ["origin"]}]}},
+                {"allOf": [origin], "type": "object", "anyOf": [{"required": ["circle"]}, {"required": ["faces"]}],
+                 "not": {"anyOf": [{"required": ["sketch"]}, {"required": ["face"]}, {"required": ["edge"]}, {"required": ["point"]}, {"required": ["origin"]}]}},
+                {"type": "integer", "minimum": 1}, {"type": "string", "minLength": 1, "maxLength": 256}
+            ]
+        })
     }
 }
 
@@ -104,8 +117,16 @@ fn seeds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
         _ => return Err(D::Error::custom("must be a list of 1 to 256 frames")),
     };
     for (i, v) in list.iter().enumerate() {
-        if v.as_u64().is_some_and(|id| id > 0) {
+        if v.as_u64().is_some_and(|id| id > 0) || v.as_str().is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= 256) {
             continue;
+        }
+        if v.get("sketch").is_none() && v.get("circle").is_none() && v.get("faces").is_none()
+            || ["face", "edge", "origin"].iter().any(|key| v.get(key).is_some())
+            || v.get("sketch").is_none() && v.get("point").is_some()
+        {
+            return Err(D::Error::custom(format!(
+                "seeds[{i}]: pick a sketch point, a circle centre or a joint origin; direct face centres and ordinary edges are refused; a bare point is not a seed"
+            )));
         }
         if let Some(problem) = frame_problem(v, &format!("seeds[{i}]")) {
             return Err(D::Error::custom(problem));

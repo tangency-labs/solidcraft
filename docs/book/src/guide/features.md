@@ -1060,9 +1060,10 @@ Tags can be edited with the timeline commands and are checked again on rebuild.
 
 `solid.amalgamate` reads a tagged `.sc` tool at `path` (optionally selecting a
 `configuration` row and named `tag`, otherwise the last active tag) and places it at
-`seeds`. A seed is a sketch point or circle centre, an inline joint origin on named
-geometry, or a saved joint origin's name or stable `id`. Seeds may lie anywhere in the
-design. A bare clicked point is refused. Moving a seed moves its tool copy; a saved
+`seeds`. Pick sketch points, circle centres (including circular arcs), or joint origins.
+A saved joint origin takes its name or stable `id`; an inline origin between two faces
+is also allowed. Seeds may lie anywhere in the design. Direct face centres, ordinary
+edges, ellipse centres and bare clicked points are refused. Moving a seed moves its tool copy; a saved
 origin keeps that relationship when renamed or edited.
 
 Every role in the tool needs targets: `remove_from` for Remove and `add_to` for Add.

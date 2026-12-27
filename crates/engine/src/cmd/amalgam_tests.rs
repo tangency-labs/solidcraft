@@ -387,6 +387,36 @@ fn amalgamate_refuses_what_it_cannot_place() {
     assert!(refused(json!({"path": file, "seeds": [seed("a")], "remove_from": "Plate", "turns": 4})).contains("turns"));
 }
 
+/// A direct face/edge pick has no allowed place identity. A circle centre at (25,25,10)
+/// is the same place as sketch point a: the cup removes 144π and adds 90π mm³ there.
+#[test]
+fn amalgamate_refuses_direct_faces_and_edges_but_builds_at_circle_centres() {
+    let dir = crate::tests::Folder::new("amalgamate-place-kinds");
+    let file = dir.path("tool.sc");
+    tool_design(&file);
+    let mut s = target();
+    for place in [json!({"face": [50,50,10]}), json!({"edge": [0,50,10]})] {
+        let before = s.doc.to_json();
+        let error = s
+            .execute("solid.amalgamate", &json!({"path": file, "tag": "Cup", "seeds": [place], "remove_from": "Plate", "add_to": "Plate"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sketch point") && error.contains("circle centre") && error.contains("joint origin"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert!((volume(&s, "Plate") - 100_000.0).abs() < 1e-6);
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0,0,10], "x_dir": [1,0,0], "y_dir": [0,1,0]}, "name": "Round place"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [25,25], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.amalgamate",
+        json!({"path": file, "tag": "Cup", "seeds": [{"sketch": "Round place", "curve": "c1"}], "remove_from": "Plate", "add_to": "Plate"}),
+    );
+    assert!((volume(&s, "Plate") - (100_000.0 - 54.0 * PI)).abs() < 1e-3);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
 #[test]
 fn amalgamate_refuses_bad_sources_without_changing_the_timeline() {
     let dir = crate::tests::Folder::new("amalgamate-sources");

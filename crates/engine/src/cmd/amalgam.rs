@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .enabled(not_in_sketch)
-        .params("path: the tool design (.sc); configuration?: its row, by name or id (null or left out: its saved state); parameters?: {name: expression | number} values on top of that row, checked by the tool design's rules and saved with this feature; tag?: the Amalgam Tag to place, by name (default: the last one there); seeds: [frame] (1 to 256, each as solid.align's from_frame takes one: {sketch, point|curve}, or a joint origin on a face, circle or edge: {face | circle | edge: [x, y, z]}); turns?: 0-3 quarter turns about each seed's z; flip?: bool (each copy turned over); remove_from?: [body] (required when the tool has Remove bodies, refused when it has none); add_to?: [body] (the same for Add bodies): places the tool, read from the file now and kept in this design, at every seed, its seat on the seed. At every seed the tool's Remove bodies are cut from remove_from first; only then are its Add bodies joined into add_to. Each copy's faces are named after its seed, so removing a seed renames nothing at the others. Not yet: a tool with New bodies."),
+        .params("path: the tool design (.sc); configuration?: its row, by name or id (null or left out: its saved state); parameters?: {name: expression | number} values on top of that row, checked by the tool design's rules and saved with this feature; tag?: the Amalgam Tag to place, by name (default: the last one there); seeds: [place] (1 to 256 sketch points {sketch, point}, circle centres {sketch, curve} or {circle: [x, y, z]}, or saved joint origins by name or id; an inline between-faces joint origin {faces: [pick, pick]} is also allowed; direct face centres, non-circular edges and bare points are refused); turns?: 0-3 quarter turns about each seed's z; flip?: bool (each copy turned over); remove_from?: [body] (required when the tool has Remove bodies, refused when it has none); add_to?: [body] (the same for Add bodies): places the tool, read from the file now and kept in this design, at every seed, its seat on the seed. At every seed the tool's Remove bodies are cut from remove_from first; only then are its Add bodies joined into add_to. Each copy's faces are named after its seed, so removing a seed renames nothing at the others. Not yet: a tool with New bodies."),
 ];
 
 fn amalgam_tag(s: &mut Session, p: &Value) -> Result<Value> {
@@ -83,8 +83,8 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
         let at = format!("seeds[{i}]");
         let seed = if let Some(named) = s.doc.assembly.origins.iter().find(|o| v.as_u64() == Some(o.id) || v.as_str() == Some(o.name.as_str())) {
             AmalgamSeed::SavedOrigin { origin: named.id }
-        } else if let Some(id) = v.as_u64() {
-            return Err(bad(cmd, format!("`{at}`: no joint origin {id}")));
+        } else if v.is_u64() || v.is_string() {
+            return Err(bad(cmd, format!("`{at}`: no joint origin {v}; pick a sketch point, a circle centre or a saved joint origin")));
         } else {
             let (frame, _) = super::features_more::frame_param(s, v, cmd, &at, true)?;
             AmalgamSeed::Frame { frame }

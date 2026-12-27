@@ -233,6 +233,15 @@ impl AmalgamSeed {
     pub fn placement(&self, doc: &Document, st: &ModelState) -> Result<crate::Mat> {
         self.key()?;
         let frame = self.frame(doc)?;
+        if let Self::Frame { frame: AlignFrame::SketchCurve { sketch, curve } } = self {
+            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            let kind = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind);
+            if !matches!(kind, Some(solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. })) {
+                return Err(DocError::Invalid(format!(
+                    "sketch curve `{curve}` is not circular: pick a sketch point, a circle centre or a joint origin for Amalgamate"
+                )));
+            }
+        }
         let local = frame.placement(doc, st)?;
         let world = match &frame {
             AlignFrame::Origin { origin } => crate::joints::occurrence_world_as_designed(doc, origin.occurrence),
@@ -260,16 +269,22 @@ pub fn seed_key(seed: &AlignFrame) -> Result<String> {
                 let inner = snap.as_ref().map(|s| snap_key(s)).transpose()?.unwrap_or_default();
                 format!("between:{a}|{b}/{inner}")
             }
-            _ => return Err(DocError::Invalid(
-                "a seed needs named geometry or a saved joint origin: pick a face centre, circle, edge or sketch point; a bare point is not a seed"
-                    .into(),
-            )),
+            _ => {
+                return Err(DocError::Invalid(
+                    "pick a sketch point, a circle centre or a joint origin for Amalgamate; a bare point is not a seed".into(),
+                ));
+            }
         })
     }
     Ok(match seed {
         AlignFrame::SketchPoint { sketch, point } => format!("S{}.point:{point}", sketch.0),
         AlignFrame::SketchCurve { sketch, curve } => format!("S{}.curve:{curve}", sketch.0),
         AlignFrame::Origin { origin } => {
+            if matches!(origin.snap, crate::joints::Snap::FaceCenter { .. } | crate::joints::Snap::Edge { .. }) {
+                return Err(DocError::Invalid(
+                    "pick a sketch point, a circle centre or a joint origin for Amalgamate, rather than a face centre or an edge".into(),
+                ));
+            }
             let path: Vec<String> = origin.occurrences().map(|o| o.to_string()).collect();
             format!("o{}/{}", path.join("/"), snap_key(&origin.snap)?)
         }

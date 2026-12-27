@@ -6067,6 +6067,61 @@ mod tests {
         assert_ne!(AmalgamSeed::SavedOrigin { origin: 27 }.key().unwrap(), AmalgamSeed::SavedOrigin { origin: 28 }.key().unwrap());
     }
 
+    #[test]
+    fn amalgamate_refuses_direct_faces_and_edges_but_keeps_between_faces_origins() {
+        use crate::amalgam::seed_key;
+        let joint = |snap| crate::AlignFrame::Origin { origin: Box::new(JointOrigin::new(0, snap)) };
+        let wall = |face: &str| FacePick { face: face.into(), pick: Vec3::ZERO };
+        for (snap, key) in [
+            (Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top".into()), x: None }, "face:F2:top"),
+            (Snap::Edge { pick: Vec3::ZERO, edge: Some("F2:left|F2:top".into()), face: None, corner: None, axis: None }, "edge:F2:left|F2:top|"),
+        ] {
+            let error = seed_key(&joint(snap.clone())).unwrap_err().to_string();
+            assert!(error.contains("sketch point") && error.contains("circle centre") && error.contains("joint origin"), "{error}");
+            // The outer joint origin names both walls; its nested snap still contributes the
+            // same identity after the walls' names have been sorted.
+            let between = joint(Snap::BetweenFaces { a: wall("F2:right"), b: wall("F2:left"), snap: Some(Box::new(snap)) });
+            assert_eq!(seed_key(&between).unwrap(), format!("o0/between:F2:left|F2:right/{key}"));
+        }
+    }
+
+    #[test]
+    fn saved_amalgamate_seeds_refuse_ellipses_and_lines_but_keep_circle_centres() {
+        use crate::amalgam::AmalgamSeed;
+        use cad_values::Vec2;
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut sketch = Sketch::new();
+        let c = sketch.add_point(Vec2::new(3.0, 4.0), Some("centre")).unwrap();
+        let a = sketch.add_point(Vec2::new(5.0, 4.0), Some("a")).unwrap();
+        let b = sketch.add_point(Vec2::new(3.0, 6.0), Some("b")).unwrap();
+        sketch.add_curve(CurveKind::Circle { c, r: 2.0 }, Some("circle")).unwrap();
+        sketch.add_curve(CurveKind::Arc { c, a, b }, Some("arc")).unwrap();
+        sketch.add_curve(CurveKind::Ellipse { c, m: a, r: 1.0 }, Some("ellipse")).unwrap();
+        sketch.add_curve(CurveKind::Line { a, b }, Some("line")).unwrap();
+        let mut doc = Document::default();
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Seeds")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        for curve in ["ellipse", "line", "circle", "arc"] {
+            // Deserialising a saved seed bypasses command and schema validation.
+            let seed: AmalgamSeed = serde_json::from_value(serde_json::json!({
+                "type": "frame", "frame": {"type": "sketch_curve", "sketch": id, "curve": curve}
+            }))
+            .unwrap();
+            if matches!(curve, "circle" | "arc") {
+                // Both circular curves have centre (3,4,0) on XY, with unchanged XY axes.
+                let mut expected = IDENTITY;
+                expected[3] = [3.0, 4.0, 0.0, 1.0];
+                assert_eq!(seed.placement(&doc, &state).unwrap(), expected);
+                assert_eq!(seed.key().unwrap(), format!("S{id}.curve:{curve}"));
+            } else {
+                let error = seed.placement(&doc, &state).unwrap_err().to_string();
+                assert!(error.contains("not circular") && error.contains("circle centre"), "{error}");
+            }
+        }
+    }
+
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;

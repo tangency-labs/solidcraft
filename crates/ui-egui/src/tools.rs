@@ -13,12 +13,20 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[|| {
-    Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-        command: "solid.amalgam_tag",
-        reason: "The tag is made by command only until Amalgamate has its dialog",
-    })
-}];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "solid.amalgam_tag",
+            reason: "The tag is made by command only until Amalgamate has its dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "solid.amalgamate",
+            reason: "A tool is placed by command only until Amalgamate has its dialog",
+        })
+    },
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 

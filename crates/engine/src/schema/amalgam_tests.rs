@@ -96,3 +96,34 @@ fn the_reply_is_a_feature_result() {
     let schema = output_schema_for::<FeatureResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }
+
+/// Direct face/edge picks have no allowed identity; saved and between-faces joint origins
+/// remain places. Sketch curve geometry is checked by the model.
+#[test]
+fn amalgamate_seed_contract_only_advertises_points_circles_and_joint_origins() {
+    let schema = input_schema_for::<AmalgamateParams>();
+    for seed in [
+        json!({"face": [1,2,3]}),
+        json!({"edge": [1,2,3]}),
+        json!({"point": [1,2,3]}),
+        json!({"origin": [1,2,3]}),
+        json!({"sketch": "Seeds", "point": "p1", "edge": [1,2,3]}),
+    ] {
+        let params = json!({"path": "tool.sc", "seeds": [seed]});
+        assert!(!conforms(schema.as_value(), schema.as_value(), &params), "{params}");
+        let error = serde_json::from_value::<AmalgamateParams>(params).unwrap_err().to_string();
+        assert!(error.contains("sketch point") && error.contains("circle centre") && error.contains("joint origin"), "{error}");
+    }
+    for seed in [
+        json!({"sketch": "Seeds", "point": "p1"}),
+        json!({"sketch": "Seeds", "curve": "c1"}),
+        json!({"circle": [1,2,3]}),
+        json!({"faces": [[1,2,0], [1,2,10]]}),
+        json!("Seat"),
+        json!(27),
+    ] {
+        let params = json!({"path": "tool.sc", "seeds": [seed]});
+        assert!(conforms(schema.as_value(), schema.as_value(), &params), "{params}");
+        assert!(serde_json::from_value::<AmalgamateParams>(params).is_ok());
+    }
+}
