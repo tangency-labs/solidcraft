@@ -1655,6 +1655,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *kind == 2 {
                 enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
             }
+            // The least wall to leave round the hole, checked on every rebuild; empty for none.
+            enter |= render(host, [Field::expr("min_wall", "ui.hole_min_wall", &mut opts.min_wall, tr!("None"))]);
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
             // A seat on the far side, where a hole that comes out of the part comes out (#17908);

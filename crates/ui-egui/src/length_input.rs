@@ -346,6 +346,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 cb_depth,
                 cs_diameter,
                 &mut opts.head_clearance,
+                &mut opts.min_wall,
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,

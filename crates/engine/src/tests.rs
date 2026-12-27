@@ -4037,6 +4037,7 @@ fn hostile_params_never_panic() {
         "measure",
         "members",
         "mid",
+        "min_wall",
         "minor",
         "minor_radius",
         "mode",

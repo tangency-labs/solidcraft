@@ -1160,6 +1160,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "cs_diameter",
     "cs_angle",
     "head_clearance",
+    "min_wall",
     "far",
     "tip_angle",
     "bridge",

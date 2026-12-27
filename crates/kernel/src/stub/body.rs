@@ -1860,6 +1860,23 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// What a hole leaves standing, where it is less than was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoleWall {
+    /// The thinnest wall beside the hole, in mm; 0 where the hole breaks out through its side.
+    pub side: Option<f64>,
+    /// The thinnest floor past the end of a blind hole, in mm.
+    pub floor: Option<f64>,
+}
+
+/// The least material `body` has beside and under a hole of this `outline`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn hole_wall(_body: &Body, _start: Vec3, _dir: Vec3, _outline: &[[f64; 2]], _through: bool, _least: f64) -> Result<HoleWall> {
+    refused("the wall beside a hole")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).

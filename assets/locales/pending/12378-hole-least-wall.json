@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.hole_min_wall": "Least wall"
+  },
+  "ar": {
+    "ui.hole_min_wall": "أقل سماكة للجدار"
+  },
+  "de": {
+    "ui.hole_min_wall": "Mindestwandstärke"
+  },
+  "fr": {
+    "ui.hole_min_wall": "Paroi minimale"
+  },
+  "he": {
+    "ui.hole_min_wall": "עובי דופן מזערי"
+  },
+  "ja": {
+    "ui.hole_min_wall": "最小肉厚"
+  },
+  "vi": {
+    "ui.hole_min_wall": "Thành tối thiểu"
+  },
+  "zh": {
+    "ui.hole_min_wall": "最小壁厚"
+  }
+}

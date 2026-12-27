@@ -930,6 +930,8 @@ pub struct HoleOpts {
     pub bridge: String,
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
+    /// The least wall the hole must leave round it (#12378); empty: not checked.
+    pub min_wall: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
     /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
     pub far: usize,
@@ -975,6 +977,7 @@ impl Default for HoleOpts {
             drill_overrides: Default::default(),
             bridge: String::new(),
             head_clearance: String::new(),
+            min_wall: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
@@ -13677,6 +13680,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     }
                     _ => {}
                 }
+                let min_wall = opts.min_wall.trim();
+                if !min_wall.is_empty() {
+                    if !app.session.doc.eval(min_wall, ValueKind::Length).is_ok_and(|t| t.is_finite() && t > 0.0) {
+                        return Err("the least wall must be a length over 0, such as 1.6 mm, or empty for no check".into());
+                    }
+                    params["min_wall"] = json!(min_wall);
+                }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
                         put_bodies_and_features(&mut params, &targets_input.items, "targets", "target_features", None);
@@ -16393,6 +16403,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             far,
             // The bolt a clearance hole was sized for: it reopens as one (#17948).
             clearance,
+            min_wall,
         } => {
             let mut d = start("solid.hole")?;
             let free_start = *from_position || *position_in_component;
@@ -16417,6 +16428,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     None => {}
                 }
                 opts.all = depth.is_none();
+                opts.min_wall = min_wall.as_ref().map(ToString::to_string).unwrap_or_default();
                 opts.angled = matches!(hole, HoleKind::Drilled { .. });
                 opts.multiple = points.as_ref().is_some_and(|sp| !sp.single);
                 if let Some(th) = thread {
