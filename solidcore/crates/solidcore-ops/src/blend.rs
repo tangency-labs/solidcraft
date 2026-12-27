@@ -93,7 +93,7 @@ use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, join_law_edges, short_seam_piece_faces,
-    swept_walls, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    swept_walls, with_band_seams, with_seams_cleared, with_swept_walls, LawRim, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -13851,6 +13851,22 @@ fn variable_chain(
     or_with_corners_after_the_trim(body, run, once)
 }
 
+/// Check the requested rim before accepting a solid from either variable-round entry point.
+fn done_variable(
+    k: &mut Kernel,
+    b: &mut Brep,
+    expect: Expect,
+    contract: Contract,
+    rim: &LawRim,
+) -> solidcore::Result<Result<()>> {
+    if rim.left_sharp(k, b)? {
+        return Ok(Err(Error::Unsupported(
+            "a variable round left part of its rim sharp",
+        )));
+    }
+    done(k, b, expect, contract)
+}
+
 /// [`variable_chain`]'s one attempt.
 fn variable_chain_once(
     body: &Body,
@@ -13889,7 +13905,7 @@ fn variable_chain_once(
                         ids.push(e);
                     }
                     let expect = blend_expect(k, b, contract)?;
-                    join_law_edges(k, b, &mut ids)?;
+                    let rim = join_law_edges(k, b, &mut ids, degree, knots, radii)?;
                     curved.set(beside_a_curved_face(b, &ids)?);
                     let [x, y, z] = start;
                     let Some(laws) = FilletLaw::chain_of_radii(
@@ -13934,7 +13950,7 @@ fn variable_chain_once(
                     if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
                         return Ok(Err(e));
                     }
-                    done(k, b, expect, contract)
+                    done_variable(k, b, expect, contract, &rim)
                 })?
             })
         })
@@ -14203,7 +14219,7 @@ fn fillet_variable_once(
                     };
                     let expect = blend_expect(k, b, contract)?;
                     let mut chain = vec![e];
-                    join_law_edges(k, b, &mut chain)?;
+                    let rim = join_law_edges(k, b, &mut chain, degree, knots, radii)?;
                     let [e] = *chain.as_slice() else {
                         return Ok(Err(Error::Argument));
                     };
@@ -14352,7 +14368,7 @@ fn fillet_variable_once(
                     if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
                         return Ok(Err(named(e)));
                     }
-                    Ok(done(k, b, expect, contract)?.map_err(named))
+                    Ok(done_variable(k, b, expect, contract, &rim)?.map_err(named))
                 })?
             })
         })

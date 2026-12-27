@@ -2695,13 +2695,33 @@ impl VariableRadiusFs {
             None => offset_evaluate_point(k, self.surface_mut(rail_index)?, uv)?,
         };
 
-        let curve: Curve = match &self.curve_based.extended {
-            Some(e) => Curve::from(e.clone()),
-            None => self
-                .curve_based
-                .original
-                .clone()
-                .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?,
+        // A major arc's extension can wrap back towards the opposite
+        // end. Use the continued curve only on the side of the nearer
+        // end if that end was extended. Otherwise drop on the trim and
+        // let law_station carry the foot along that end's tangent.
+        let curve = match (&self.curve_based.original, &self.curve_based.extended) {
+            (Some(c), Some(ext))
+                if matches!(c.kind(), CurveKind::Ellipse(arc)
+                    if arc.end_angle_deg() - arc.start_angle_deg() > 180.0) =>
+            {
+                let trim = c.natural_interval();
+                let first = c.evaluate_point(k, trim.min())?;
+                let last = c.evaluate_point(k, trim.max())?;
+                let extended = ext.natural_interval();
+                let near_extension = if pnt.distance(last) < pnt.distance(first) {
+                    extended.max() > trim.max()
+                } else {
+                    extended.min() < trim.min()
+                };
+                if near_extension {
+                    Curve::from(ext.clone())
+                } else {
+                    c.clone()
+                }
+            }
+            (_, Some(e)) => Curve::from(e.clone()),
+            (Some(c), None) => c.clone(),
+            (None, None) => return Err(SolidError::invalid_input(OP, "no original curve")),
         };
         let ivl = curve.natural_interval();
         let mut sols = curve.global_point_solve(
