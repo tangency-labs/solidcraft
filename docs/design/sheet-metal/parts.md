@@ -76,6 +76,7 @@ If main's engine passes one of these, the test is wrong.
 | Closed tube, radius 30, 100 long, cut 1 wide, measured along the tube, on a line that climbs 40 for each turn, from one end to the other. The same going down | 7.8, Rule 5 | 35,531.41. One strip is left. Each side is one cylinder |
 | Rip between a tube of radius 20 and a lid at 45° | Rule 3 | 6.13 back on one side, 1.37 on the other |
 | Rip between a tube of radius 6 and a lid at 45° | Rule 3 | no metal is nearer than 1.00. The widest gap is 1.10 |
+| Box 60 x 40 x 20 with rounded corners, open at the bottom, and a flat lid on it. The outside radius of the corners is 4, then 2.5. The metal is inside. Seams join the flat walls to the round corners. A rip goes all around, between the lid and the walls | Rule 3 | 10,235.25, then 10,327.75, each in two pieces. With the radius of 4, both panels stop 2.71 from the sharp edge all around. With the radius of 2.5, the corners of the lid are sharp, and the walls stop 2.67 to 2.71 from the sharp edge |
 | Tray corner, one bend of radius 3 and one of radius 8 | Rule 3 | between the two bends, no metal is nearer than 1.00. The widest gap is 1.04 |
 | Tray with six sides, corners ripped, inside radius 0.98, then 1.02 | 4.8, Rule 2 | no loose metal in a corner, both times |
 | Lap with a shelf of 50 %, at turns of 20°, 44° and 120°, with gaps of 0.5, 1 and 2 | 3.1 | the shelf is 0.176, 0.404 and 1.155, for each gap |
