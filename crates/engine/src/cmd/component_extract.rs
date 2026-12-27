@@ -30,7 +30,6 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
-use crate::cmd::open_saved_model::{difference, divided_otherwise};
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
@@ -101,12 +100,14 @@ impl Solid {
 
     /// Whether two solids are the same: they measure the same, and then their corners, edges and
     /// faces lie in the same places, compared as an opened design's rebuild is with its saved model
-    /// ([`difference`]). A round face's seam is an edge there, and where it lies follows from how the
+    /// ([`difference`](crate::cmd::open_saved_model::difference)). A round face's seam is an edge there, and where it lies follows from how the
     /// face was made: from the plane of the sketch, the side it was drilled from, a turn of the
     /// component. The solid has no edge there, so two that differ are compared once more by what
-    /// their faces cover and the edges between different faces ([`divided_otherwise`]). A mesh, and
-    /// a solid the kernel cannot measure, is compared by [`Shape::matches`] alone.
+    /// their faces cover and the edges between different faces
+    /// ([`divided_otherwise`](crate::cmd::open_saved_model::divided_otherwise)). A mesh, and a solid
+    /// the kernel cannot measure, is compared by [`Shape::matches`] alone.
     fn same(&self, other: &Solid) -> bool {
+        use crate::cmd::open_saved_model::{difference, divided_otherwise};
         let by_measure = |s: &Solid| s.body.is_mesh() || matches!(s.shape, Shape::Unmeasured { .. });
         let model = |s: &Solid| ModelBody::new(String::new(), s.body.clone(), 0);
         self.shape.matches(&other.shape)
@@ -5253,6 +5254,7 @@ mod tests {
     /// told apart whatever its seam.
     #[test]
     fn the_seam_of_a_hole_is_no_part_of_the_solid() {
+        use crate::cmd::open_saved_model::difference;
         let holes = [[20.0, 15.0], [80.0, 45.0]];
         let body = |s: &Session| s.model.state().bodies[0].body.clone();
         let drawn = |holes: &[[f64; 2]], quarter: bool| {
