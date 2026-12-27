@@ -1913,6 +1913,14 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn side_parted(_before: &Body, _at: &[Vec3], _after: &Body, _beside: &Body) -> Result<Option<crate::SidePart>> {
+    refused("measuring beside an extended surface")
+}
+
 /// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
 ///
 /// # Errors
@@ -2011,7 +2019,7 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
 /// the sections, and its ends leave as it says (an end angle or strength refused with rails;
-/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// ends above g0 taken along rails, #7830). With one or two rails, each rail's point
 /// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
 /// without cutting any.
 ///
