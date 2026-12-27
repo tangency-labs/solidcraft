@@ -16490,8 +16490,8 @@ fn join_pattern_copies(
 
 /// The `pieces` that joining the bodies `group` of a Pattern of several bodies left (those before `before` are
 /// the picked ones), put in their place: a piece that holds a picked body is that body, with its name and place;
-/// where it holds several, it is the first of them and the others go. The pieces that hold none are named as
-/// copies of the first. Returns the names of all pieces.
+/// where it holds several, it is the first of them in the model, in whatever order they were picked, and the others
+/// go. The pieces that hold none are named as copies of the first. Returns the names of all pieces.
 #[allow(clippy::too_many_arguments)]
 fn join_kept_bodies(
     st: &mut ModelState,

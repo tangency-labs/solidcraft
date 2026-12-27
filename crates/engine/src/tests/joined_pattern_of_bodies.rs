@@ -115,7 +115,7 @@ fn the_picked_bodies_keep_their_names_through_edits_of_the_pattern() {
 }
 
 /// Three bodies: the first two grow into one, which is the first; the third stays the third. Copies that bridge the
-/// gap between two bodies make them one as well.
+/// gap between two bodies make them one as well. The first is the one made first, in whatever order they are picked.
 #[test]
 fn picked_bodies_that_grow_together_are_the_first_of_them() {
     let mut s = rail_and_bar();
@@ -133,8 +133,8 @@ fn picked_bodies_that_grow_together_are_the_first_of_them() {
     block(&mut s, "Cap", [120, 0, 0]);
     material(&mut s, "Cap", "Copper");
     row(&mut s, &["Bar", "Rail", "Cap"], ALONG_X, 2, 20);
-    // The copy of `Rail` reaches `Bar`: they are `Bar`, which was picked first.
-    holds(&mut s, &[("Bar", "Steel", 16000.0, [0.0, 0.0, 0.0]), ("Cap", "Copper", 8000.0, [120.0, 0.0, 0.0])], "bridged");
+    // The copy of `Rail` reaches `Bar`: they are `Rail`, which was made first, though `Bar` was picked first.
+    holds(&mut s, &[("Rail", PLAIN, 16000.0, [0.0, 0.0, 0.0]), ("Cap", "Copper", 8000.0, [120.0, 0.0, 0.0])], "bridged");
 }
 
 /// A name given before the pattern, and names given to a kept body and to a copy after it.
