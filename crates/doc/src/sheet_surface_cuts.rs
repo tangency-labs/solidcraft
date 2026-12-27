@@ -33,8 +33,8 @@
 //! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
 //! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
 //! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
-//! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
-//! across a bend (not supported yet).
+//! square to its axis, and, folded, a cut through the sheet's outline at a slant or across a
+//! bend, or on a roll with a wall there that does not run square through it (not supported yet).
 //! A piece a cut parts from a panel that holds none of its joints (a letter's counter, the end
 //! of a flange cut off beside its bend) stays where it was, a loose piece of the sheet: in the
 //! folded body, in the flat and in its DXF. A cut that parts a panel into pieces that each hold
@@ -440,6 +440,44 @@ fn flares_from(b: &Body, group: &[usize], cone: &[usize], frame: &Rigid3, t: f64
         })
 }
 
+/// Whether the walls `group` of `q`'s body lie where bends end: they `reach` only zones of bends
+/// among the flat's `pieces`, and each of their edges runs along a tangent line of one, within
+/// `near`, at its points and its middle.
+fn ends_bends(
+    q: &Query,
+    folded: &Folded,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    (group, reach): (&[usize], &BTreeSet<usize>),
+    sag: f64,
+    near: f64,
+) -> bool {
+    let mut lines: Vec<[Vec2; 2]> = Vec::new();
+    for k in reach {
+        let Some((Piece::Zone(z), _)) = pieces.get(*k) else { return false };
+        let Some(zone) = dev.zones.get(*z) else { return false };
+        lines.extend([zone.near, zone.far]);
+    }
+    // Walls that reach no piece (a ball's, with no edges to read) end nothing.
+    if lines.is_empty() {
+        return false;
+    }
+    let on_line = |p: Vec3| folded.read(p).is_some_and(|(_, d)| lines.iter().any(|&[a, b]| to_segment(d.at, a, b) <= near));
+    let runs_on = |e: usize| {
+        let (Some(points), Some([t0, t1])) = (q.edge_points(e, sag), q.edge_interval(e)) else { return false };
+        let Some((middle, _)) = q.edge_at(e, 0.5 * (t0 + t1)) else { return false };
+        on_line(middle) && points.iter().all(|(_, p)| on_line(*p))
+    };
+    group.iter().all(|f| {
+        q.face_loops(*f).is_some_and(|loops| {
+            loops.iter().all(|l| match l {
+                TopoLoop::Edges(edges) => edges.iter().all(|&(e, _)| runs_on(e as usize)),
+                TopoLoop::Vertex(_) => false,
+            })
+        })
+    })
+}
+
 /// A round that gives a flat panel material back can grow both broad faces. The face comparison
 /// includes these grown faces in `walls`, even though they are the rims of the round. Their
 /// outlines can reach the bend. The other faces must run square through the panel, meeting one
@@ -630,6 +668,80 @@ fn coplanar_flat_panel_wall(
     matched == 1
 }
 
+/// Whether `u` and `v` run parallel within `tol` over a body of size `size`.
+fn parallel(u: Vec3, v: Vec3, size: f64, tol: f64) -> bool {
+    cad_geom::affine::lines_angle_deg(u.into(), v.into()).is_some_and(|a| a.to_radians() * size <= tol)
+}
+
+/// Which of the panel's two faces the walls `group` reach, and whether they reach any other face
+/// but their own.
+fn meets(now: &Body, q: &Query, frame: &Rigid3, t: f64, group: &[usize], tol: f64) -> (bool, bool, bool) {
+    let size = now.size();
+    let (mut near, mut far, mut stray) = (false, false, false);
+    for &f in group {
+        let Some(face) = q.face_loops(f) else { continue };
+        for l in &face {
+            let TopoLoop::Edges(edges) = l else { continue };
+            for g in edges.iter().flat_map(|oe| q.edge_faces(oe.0 as usize)) {
+                if g == f || group.contains(&g) {
+                    continue;
+                }
+                let depth = match face_surface(now, g) {
+                    Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), frame.z, size, tol) => {
+                        Some(cad_geom::vector::distance_along(point.into(), frame.shift.into(), frame.z.into()))
+                    }
+                    _ => None,
+                };
+                match depth {
+                    Some(d) if d.abs() <= tol => near = true,
+                    Some(d) if (d - t).abs() <= tol => far = true,
+                    _ => stray = true,
+                }
+            }
+        }
+    }
+    (near, far, stray)
+}
+
+/// The cut's walls as they are read: those joined to each other, each with the pieces of the flat
+/// it reaches. An older cut can part the walls of one bore along a panel in two, one of them on
+/// that panel alone. Where it runs to the sheet's edge, the outline closes only between the two,
+/// so it is read with the walls that cross from that panel (#41033).
+fn wall_groups(
+    now: &Body,
+    q: &Query,
+    folded: &Folded<'_>,
+    pieces: &[(Piece, Region2)],
+    frames: &[Option<Rigid3>],
+    walls: &[usize],
+    t: f64,
+    tol: f64,
+    sag: f64,
+) -> std::result::Result<Vec<(Vec<usize>, BTreeSet<usize>)>, String> {
+    let (mut crossing, mut parted) = (Vec::new(), Vec::new());
+    for group in components(q, walls).map_err(|e| e.to_string())? {
+        let reach = reached(q, folded, &group, sag).map_err(|e| e.to_string())?;
+        let alone = match reach.iter().map(|k| pieces.get(*k).map(|p| p.0)).collect::<Vec<_>>().as_slice() {
+            [Some(Piece::Panel(p))] => frames.get(*p).copied().flatten(),
+            _ => None,
+        };
+        let runs_off = alone.is_some_and(|frame| {
+            group.iter().any(|f| matches!(lean(now, *f, &frame, t, tol), Lean::Lying(..))) && meets(now, q, &frame, t, &group, tol).2
+        });
+        if runs_off { &mut parted } else { &mut crossing }.push((group, reach));
+    }
+    for (group, reach) in parted {
+        match crossing.iter_mut().find(|(_, r): &&mut (Vec<usize>, BTreeSet<usize>)| r.len() > 1 && !r.is_disjoint(&reach)) {
+            Some((with, r)) => {
+                with.extend(group);
+                r.extend(reach);
+            }
+            None => crossing.push((group, reach)),
+        }
+    }
+    Ok(crossing)
+}
+
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
 /// lying in it, and the walls of `here` (faces of `now`, the cut's in the panel) it is read from.
 /// A bore lying in the panel is a cylinder along it, ended by planes square to its axis. Its walls
@@ -655,7 +767,7 @@ fn lying(
         return Ok((bands, read));
     }
     let size = now.size();
-    let parallel = |u: Vec3, v: Vec3| u.cross(v).len() * size <= tol;
+    let parallel = |u: Vec3, v: Vec3| parallel(u, v, size, tol);
     for group in components(q, here).map_err(|e| e.to_string())? {
         let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame, t, tol) {
             Lean::Lying(o, a, r) => Some((o, a, r)),
@@ -663,31 +775,7 @@ fn lying(
         }) else {
             continue;
         };
-        // Which of the panel's two faces it reaches, and whether it reaches any other face but
-        // its own walls.
-        let (mut near, mut far, mut stray) = (false, false, false);
-        for &f in &group {
-            let Some(face) = q.face_loops(f) else { continue };
-            for l in &face {
-                let TopoLoop::Edges(edges) = l else { continue };
-                for oe in edges {
-                    for g in q.edge_faces(oe.0 as usize) {
-                        if g == f || group.contains(&g) {
-                            continue;
-                        }
-                        let depth = match face_surface(now, g) {
-                            Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), frame.z) => Some((point - frame.shift).dot(frame.z)),
-                            _ => None,
-                        };
-                        match depth {
-                            Some(d) if d.abs() <= tol => near = true,
-                            Some(d) if (d - t).abs() <= tol => far = true,
-                            _ => stray = true,
-                        }
-                    }
-                }
-            }
-        }
+        let (near, far, stray) = meets(now, q, frame, t, &group, tol);
         if !(near && far) {
             return Err(format!(
                 "{NOT_SQUARE} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
@@ -1940,6 +2028,9 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 pub(crate) enum Absorbed {
     Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
+    /// The change stays on the body, which is kept as it was saved (see
+    /// [`SurfaceSheet::kept_as_saved`]).
+    OnSavedBody,
 }
 
 pub(crate) fn absorb(
@@ -1982,6 +2073,9 @@ pub(crate) fn absorb(
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
         // what later features change of it stays on it.
         if sk.altered_by.is_some() {
+            if sk.kept_as_saved.is_some() {
+                out.push((i, Absorbed::OnSavedBody));
+            }
             continue;
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
@@ -2479,8 +2573,10 @@ fn shadow_step<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> std::re
 /// face merges with it, so the shadow includes that panel even though the panel is still there
 /// (#34075). Where both faces still show a piece of the shadow, and that piece is the whole of
 /// what they show, it is the panel, however narrow, and it goes. A bore along the panel is only
-/// a thin band past either face, no wider than the sheet is thick, and that band stays. A bend
-/// the shadow squared through is not a panel face, and stays. A panel the shadow only shares an
+/// a thin band past either face, no wider than the sheet is thick, and that band stays. A loose
+/// piece of the panel (a strip of a flange beside an older cut) can be as thin: it goes where
+/// its metal stands through the thickness, which a bore's band never does. A bend the shadow
+/// squared through is not a panel face, and stays. A panel the shadow only shares an
 /// edge with is left alone: cutting it out would rewrite the shadow's loops. A region step that
 /// cannot be worked out leaves the shadow as it was; a cancel still fails the cut.
 #[allow(clippy::too_many_arguments)]
@@ -2527,6 +2623,14 @@ fn without_surviving_panels(
             // twice the area over the perimeter is that width.
             let whole = area(&seen) - area(&overlap) <= slack;
             if !whole && 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
+                for (piece, laid) in seen.iter().zip(flat) {
+                    let beside = shadow_step(planar_regions_boolean(std::slice::from_ref(&laid), through, BoolOp::Cut, tol))?;
+                    if area(&beside) <= tol * 10.0 * perimeter(std::slice::from_ref(piece)).max(1.0)
+                        && stands(now, piece, frame, t).map_err(ShadowStep::Cancel)?
+                    {
+                        keep.push(laid);
+                    }
+                }
                 continue;
             }
             keep.extend(flat);
@@ -2545,6 +2649,9 @@ fn without_surviving_panels(
 
 /// How deep a fiber of a bend is looked at, in thicknesses: just within both faces, and between.
 const DEPTHS: [f64; 9] = [0.5, 0.001, 0.999, 0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
+
+/// The grid of fibers over a stretch: along the longer way of its box and across it.
+const STRETCH_GRID: (u32, u32) = (64, 7);
 
 /// A fiber of a bend: its place in the flat, and its points in the body before the cut, at
 /// [`DEPTHS`].
@@ -2577,11 +2684,18 @@ impl Stretch {
     }
 }
 
+/// Whether the metal of `region` of the flat panel in `frame` stands whole through its thickness
+/// in `body`, by the fibers of a grid over it. A cancel fails.
+fn stands(body: &Body, region: &Region2, frame: &Rigid3, t: f64) -> std::result::Result<bool, String> {
+    let b = loop_box(&region.outer);
+    let grid = cad_geom::sketch::points_over(b.min, b.max, STRETCH_GRID).into_iter().filter(|p| region_holds(region, *p));
+    let fibers: Vec<Fiber> = grid.map(|p| (p, DEPTHS.map(|d| frame.point(Vec3::new(p.x, p.y, d * t))))).collect();
+    Ok(!fibers.is_empty() && Stretch::standing(fibers.iter(), body)?.is_some_and(|whole| whole.len() == fibers.len()))
+}
+
 /// The stretches of bends among the flat's `pieces` that the regions `across` of the flat reach,
 /// by their boxes.
 fn stretches(sk: &SurfaceSheet, dev: &Development, fold: Option<&Fold>, pieces: &[(Piece, Region2)], across: &[Region2], t: f64) -> Vec<Stretch> {
-    // Along the longer way of a stretch's box and across it.
-    const GRID: (u32, u32) = (64, 7);
     let boxes: Vec<_> = across.iter().map(|r| loop_box(&r.outer)).collect();
     let mut out = Vec::new();
     for (k, (piece, region)) in pieces.iter().enumerate() {
@@ -2598,7 +2712,7 @@ fn stretches(sk: &SurfaceSheet, dev: &Development, fold: Option<&Fold>, pieces: 
             None => None,
         };
         let at = |p: Vec2, w: f64| bent.map_or_else(|| sk.flat.point(Vec3::new(p.x, p.y, w)), |b| b.point(p, w));
-        let grid = cad_geom::sketch::points_over(b.min, b.max, GRID).into_iter().filter(|p| region_holds(region, *p));
+        let grid = cad_geom::sketch::points_over(b.min, b.max, STRETCH_GRID).into_iter().filter(|p| region_holds(region, *p));
         out.push(Stretch { bend: names(sk, pieces, &BTreeSet::from([k])), fibers: grid.map(|p| (p, DEPTHS.map(|d| at(p, d * t)))).collect() });
     }
     out
@@ -2730,9 +2844,16 @@ fn onto_panels(
             Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
-            let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
+        let groups = if flat.is_none() { wall_groups(now, &qb, &folded, &pieces, &frames, walls, t, tol, sag)? } else { Vec::new() };
+        for (group, reach) in groups {
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
+            // Walls that lie where bends end are the ends of the panels beside them, whichever of
+            // the two a rounding reads them in: the panels' own reading takes them, and whether
+            // the cut took the bend is read below.
+            if !sk.unfolded && ends_bends(&qb, &folded, &dev, &pieces, (group.as_slice(), &reach), sag, tol * 10.0) {
+                taken.shadowed = true;
+                continue;
+            }
             let mut panels = reach.iter().map(|k| match piece(k) {
                 Some(Piece::Panel(i)) => Some(i),
                 _ => None,
@@ -2836,7 +2957,7 @@ fn onto_panels(
         if sk.unfolded && !plane {
             continue;
         }
-        let slab = Slab::new(&panel.surface, *frame, t);
+        let slab = Slab::new(&panel.surface, *frame, t).within_outline(&panel.region);
         // Where the panel's metal is looked for: an overlap at a corner runs it on past its outline.
         let sight = if plane { with_overlaps(sk, &dev, p, &panel.region, tol)? } else { panel.region.clone() };
         let here =
@@ -3121,24 +3242,37 @@ fn onto_panels(
     // Folded, a stretch of a bend beside which the cut took both panels' material, with no wall
     // of its own (the cut went through it whole), would come back with the sheet. A stretch that
     // a wall of the cut reaches was read with its walls (above). Whether a panel still holds one
-    // that no wall reaches is read by region (see [`held`]); where neither does, whether the body
-    // still has it is read at one point of it; where it has not, the stretch is a cut of the
-    // sheet's.
+    // that no wall reaches is read by region (see [`held`]), and whether the body still has it at
+    // one point of it; where it has not, the stretch is a cut of the sheet's. A cut that ends
+    // where the bend does takes the stretch and nothing of the panel beside it, which by region
+    // holds it still (#39520): there it went if the body had it before the cut.
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
             let Some(zone) = dev.zones.get(z) else { continue };
-            if held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)? {
-                continue;
-            }
+            let holds = held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)?;
             let Some(bent) = fold.bends.get(zone.joint).copied().flatten() else { continue };
             // One point answers for the whole stretch, exactly: no wall of the cut reaches it, so
             // no face of the body runs through its material, which the cut took all of or none of.
             // The point is inside it by construction, not by a chosen offset: halfway through the
             // thickness, at the region's inner point (its centroid, or the middle of a span across
             // it), so no face of the body lies at it.
-            let middle = bent.point(region.interior_point(), t / 2.0);
-            if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
+            let inner = region.interior_point();
+            let middle = bent.point(inner, t / 2.0);
+            if holds {
+                // Read already with a cut across it, or not there to take (or not to be told).
+                let is = |b: &Body, class: solidcraft_kernel::PointClass| match shadow_step(b.classify_point(middle)) {
+                    Ok(c) => Ok(c == class),
+                    Err(ShadowStep::Cancel(why)) => Err(why),
+                    Err(ShadowStep::Keep) => Ok(false),
+                };
+                if across.iter().any(|r| region_holds(r, inner))
+                    || !is(now, solidcraft_kernel::PointClass::Outside)?
+                    || !is(was, solidcraft_kernel::PointClass::Inside)?
+                {
+                    continue;
+                }
+            } else if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
                 continue;
             }
             let anchor = holder(pieces, region).ok_or("leaves no panel of the sheet any material: not supported yet")?;
