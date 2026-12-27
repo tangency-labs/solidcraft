@@ -522,6 +522,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     if let Frames::Applied { step: Some((len, doc)), .. } = &d.frames
         && !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)))
     {
+        if let Err(e) = app.session.end_joint_value_hold() {
+            app.set_status(e.to_string(), true);
+        }
         return;
     }
     let (o, dir) = proj.ray(p);

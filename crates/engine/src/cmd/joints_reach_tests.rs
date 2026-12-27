@@ -1645,6 +1645,40 @@ fn joint_value_frames_on_the_design_do_not_rebuild_readers_and_the_ui_release_do
     assert!((reader(&s) - 16.0 * 3.0).abs() < 1e-6, "{}", reader(&s));
 }
 
+/// Copies a Pattern gains when a drag is let go look like their source, as after any command: its
+/// count reads the slider's value, which the drag's frames held.
+#[test]
+fn joint_value_copies_added_at_the_release_look_like_their_source() {
+    for by_command in [true, false] {
+        let mut s = rail_and_reader();
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 1}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Reader"], "color": "#ff8000"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Reader"], "dir1": [0, 1, 0], "count1": "round(slide / 1 mm) + 1", "spacing1": "10 mm", "body_name_template": "peg_{i}", "body_name_start": 2}),
+        );
+        let orange = s.doc.appearances.bodies.get("Reader").cloned().expect("the source is orange");
+        let pegs = |s: &Session| s.model.state().bodies.iter().filter(|b| b.name.starts_with("peg_")).map(|b| b.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(pegs(&s).len(), 1, "{:?}", pegs(&s));
+        for v in [2.0, 3.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+            assert_eq!(pegs(&s).len(), 1, "a frame builds no copy");
+        }
+        if by_command {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3, "continuous": true, "quiet": true}));
+        } else {
+            s.end_joint_value_hold().unwrap();
+        }
+        assert_eq!(pegs(&s).len(), 3, "{:?}", pegs(&s));
+        for name in pegs(&s) {
+            assert_eq!(s.doc.appearances.bodies.get(&name), Some(&orange), "{name} looks like its source (release by a command: {by_command})");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(pegs(&s).len(), 1, "one undo step takes the drag back");
+    }
+}
+
 /// The check that refuses a conflicting parameter edit before the rebuild leaves out what reads a
 /// named joint value, straight or through a parameter: the joints are not solved yet, so the
 /// value it would read may be the old one.
