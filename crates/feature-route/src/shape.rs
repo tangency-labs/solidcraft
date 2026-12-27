@@ -14,7 +14,7 @@ use cad_geom::arc_fit::biarc;
 use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
 pub use cad_geom::rigid::Rigid3;
-use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between, unit_ortho_vectors};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
@@ -946,10 +946,56 @@ fn turn_bow(anchors: &[ShapeAnchor], sp: &mut SpanShape, wall: Wall, node: usize
     Some(())
 }
 
+/// The free bow `free` moved a little along the plane `wall`, out of its own plane, to one side
+/// (`side` 1) or the other (-1): every clamped direction and both ends as they were.
+fn slipped_aside(free: &Shape, wall: Wall, side: f64) -> Option<Shape> {
+    // The most each direction leans, as a share of its length: a bump of about 3% of the span.
+    const LEAN: f64 = 0.1;
+    let Wall::Plane { normal, .. } = wall else { return None };
+    let mut out = free.clone();
+    for sp in out.spans.iter_mut().filter(|sp| !sp.pulled_straight()) {
+        let (Some(a), Some(b)) = (sp.points.first(), sp.points.last()) else { continue };
+        // Square to the span, in the wall.
+        let Ok([_, _, along]) = unit_ortho_vectors(normal.into(), Some((*b - *a).into())) else { continue };
+        let along = Vec3::from(along);
+        let last = sp.tangents.len().saturating_sub(1).max(1) as f64;
+        for (i, t) in sp.tangents.iter_mut().enumerate() {
+            let turn = std::f64::consts::TAU * i as f64 / last;
+            *t = unit_direction(*t + along * (side * LEAN * turn.det_sin()))?;
+        }
+    }
+    Some(out)
+}
+
+/// [`lean_from`] the way the cable came in. A bow pressed flat at its top by a plane can balance
+/// there without resting: it would slip aside along the wall, and the solve in the bow's own plane
+/// does not settle. It is then tried from a bow already moved a little to either side, and the
+/// one that bends less is the answer (#36971).
+fn lean(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    current: Shape,
+    surface: Support,
+    options: ShapeOptions,
+    seed: Option<&Shape>,
+) -> Result<WallShape, WallError> {
+    let Support::Wall(wall @ Wall::Plane { .. }) = surface else { return lean_from(anchors, lengths, current, surface, options, seed) };
+    let first = lean_from(anchors, lengths, current.clone(), surface, options, seed);
+    if !matches!(first, Err(WallError::Unsettled { .. })) {
+        return first;
+    }
+    [1.0, -1.0]
+        .into_iter()
+        .filter_map(|side| lean_from(anchors, lengths, current.clone(), surface, options, Some(&slipped_aside(&current, wall, side)?)).ok())
+        // Two sides alike differ by rounding: the first one, at every pose.
+        .reduce(|a, b| if b.shape.energy < a.shape.energy * (1.0 - 1e-9) { b } else { a })
+        .map_or(first, Ok)
+}
+
 /// Active-set Newton on the original mesh. Follow the last settled shape
 /// when a node enters or leaves the set: the same set on a new branch need
 /// not answer the same way. There is no nested search over fictitious clamps.
-fn lean(
+fn lean_from(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
     mut current: Shape,
@@ -2495,6 +2541,33 @@ mod tests {
         // Count work, not wall time. The rotated minimum needs only a
         // stationarity check, not another search over possible landings.
         assert!(w.shape.iterations <= free.iterations + 2);
+    }
+
+    /// A wall that just meets the top of a clamped bow. Held in its own plane the bow is pressed
+    /// flat there and is not at rest: it slips aside along the wall, by 3.4% of its length, and
+    /// bends less (#36971). Before, the solve ended unsettled.
+    #[test]
+    fn a_bow_met_at_its_top_by_a_plane_slips_aside() {
+        let (cos, sin) = (0.8, 0.6);
+        let ends = [(0.0, v(cos, sin, 0.0)), (100.0, v(cos, -sin, 0.0))].map(|(x, d)| ShapeAnchor {
+            point: v(x, 0.0, 0.0),
+            hold: Hold::Tied,
+            direction: Some(d),
+        });
+        let length = 130.0;
+        let options = ShapeOptions::default();
+        let free = shape(&ends, &[length], None, options).unwrap();
+        let top = free.spans[0].points.iter().fold(0.0_f64, |h, p| h.max(p.y));
+        let wall = Wall::Plane { point: v(0.0, 0.98 * top, 0.0), normal: v(0.0, -1.0, 0.0) };
+        let held = shape_with_wall(&ends, &[length], None, &wall, options).unwrap();
+        // The bend times the length: 6.962 free, 7.148 slipped aside, 7.175 pressed flat in its plane.
+        let bend = held.shape.energy * length;
+        assert!((bend - 7.148).abs() < 0.005, "{bend}");
+        let aside = held.shape.spans[0].points.iter().fold(0.0_f64, |m, p| m.max(p.z.abs())) / length;
+        assert!((aside - 0.034).abs() < 0.002, "{aside}");
+        assert!(held.contact.is_some());
+        assert!(heights(&held.shape, &wall).into_iter().all(|h| h >= -1e-6));
+        closes(&held.shape, &ends, &[length]);
     }
 
     #[test]

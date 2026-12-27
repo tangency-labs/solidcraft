@@ -123,6 +123,12 @@ const FIRST_REACH: f64 = 0.1;
 /// sheet's own ([`added_corners`]).
 const CLOSING: f64 = 1e-3;
 
+/// Where along its far edge an extension is asked whether it lies over the sheet it grew from
+/// ([`over_itself`]), as fractions of the edge: its middle, and both ways to just short of its ends,
+/// one of which gets there first where the edge runs aslant. The ends themselves may lie on the
+/// face's other edges by right: a slot's floor grows up along its walls.
+const ALONG_FAR_EDGE: [f64; 5] = [1.0 / 64.0, 0.25, 0.5, 0.75, 63.0 / 64.0];
+
 /// The length at which an extension closes on the sheet it grew from, once the kernel names it.
 #[derive(Default)]
 struct Closes(Option<f64>);
@@ -2084,12 +2090,12 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
 
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
 /// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
-fn halts(e: &KernelError) -> bool {
+pub(crate) fn halts(e: &KernelError) -> bool {
     matches!(e, KernelError::Internal(_)) || stopped()
 }
 
 /// Whether the work on this thread was stopped (cancelled, or its allowance spent).
-fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()
 }
 
@@ -2117,9 +2123,11 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// or at the gap its edges need. Joined there, the extension has no far edge that would tell a
 /// target it runs past from one it ends at. So with the sheet [`Crossed::Kept`] that length, and any
 /// as near it as [`CLOSING`] says, is too long, and the search goes on between the longest that missed
-/// and it. Nor is a cut that keeps part of the far edge taken at any length: the plane through a
-/// point is never narrower than the extension, so there the extension never ends at it. Where some of the
-/// extension meets the target and no length ends at it all along, up to the longest or till the extension
+/// and it. The kernel names none for a curvature extension, which goes on over the sheet's own start: a
+/// length whose far edge lies on the face it grew from ([`over_itself`]) is too long just the same. Its
+/// pieces past the start could not be told from the sheet's own. Nor is a cut that keeps part of the far
+/// edge taken at any length: the plane through a point is never narrower than the extension, so there the
+/// extension never ends at it. Where some of the extension meets the target and no length ends at it all along, up to the longest or till the extension
 /// closes round on the sheet, that is said ([`never_all_along`]). One that can go no farther for another
 /// reason (a pole, an apex, a length that can't be measured) might have got there: the kernel's reason is given.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode, crossed: Crossed) -> Result<Body> {
@@ -2143,6 +2151,9 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
                 closes.note(r);
             }
         })?;
+        if crossed == Crossed::Kept && over_itself(body, &long, &grown)? {
+            return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
+        }
         let cut = match cut_back(body, &long, &grown, tool, crossed) {
             Ok(Ok(cut)) => cut,
             Ok(Err(not)) => {
@@ -2326,6 +2337,41 @@ fn pieces_at(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool, crosse
     }
     let kept: Vec<bool> = region.iter().map(|r| wanted.get(*r).copied().unwrap_or(false)).collect();
     Ok(Some(Pieces { split, map, kept, parts, faces, origin }))
+}
+
+/// Whether `long`, `body` with its faces `grown` continued, has run round onto the sheet it grew
+/// from: a far edge of a grown face (a free edge neither end of which `body` had) lies on that face
+/// as it was, somewhere along it ([`ALONG_FAR_EDGE`]), within the bodies' tolerance
+/// ([`on_tolerance`]). Only the face's own old extent counts: another sheet or another face it runs
+/// over may be the very one it goes up to.
+fn over_itself(body: &Body, long: &Body, grown: &[usize]) -> Result<bool> {
+    let (r, tol) = (long.record(), on_tolerance(body, long));
+    let had = |v: u32| {
+        r.vertices.get(v as usize).is_some_and(|v| {
+            let p = Vec3::new(v.point[0], v.point[1], v.point[2]);
+            body.record().vertices.iter().any(|w| (Vec3::new(w.point[0], w.point[1], w.point[2]) - p).len() <= tol)
+        })
+    };
+    for (face, was) in r.faces.iter().zip(face_origins(long)?).filter(|(_, was)| grown.contains(was)) {
+        for l in &face.loops {
+            let brep::Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                let edge = record_edge(r, u.edge as usize)?;
+                if edge.uses.len() != 1 || edge.vertices.iter().any(|v| had(*v)) {
+                    continue;
+                }
+                let curve = ExactCurve::read(edge.parameters()).map_err(|err| failed("far edge", format!("edge {}'s curve: {err}", u.edge)))?;
+                for fraction in ALONG_FAR_EDGE {
+                    let (p, _) =
+                        curve.at(edge.interval, fraction).ok_or_else(|| failed("far edge", format!("edge {} has no point there", u.edge)))?;
+                    if body.faces_within(p, tol)?.iter().any(|(g, _)| *g == was) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Why an extension of one length is not cut at the target ([`cut_back`]): another length may be.
@@ -2746,6 +2792,10 @@ fn up_to_faces_beside(to: &ToBody, stops: &Stops, lengths: (f64, f64)) -> Result
     let found = searched(lengths.0, lengths.1, "body", |length| -> Attempted<Option<(Body, Vec<usize>)>> {
         closes.short_of(length, body)?;
         let (long, grown, ..) = continued(body, at, picked, length, mode, false).inspect_err(|r| closes.note(r))?;
+        // Run round onto the sheet's own start, what it adds there could not be told from the sheet.
+        if over_itself(body, &long, &grown)? {
+            return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
+        }
         let Some(mut cut) = cut_by_passing(body, &long, inside, target, &stops.passing)? else { return Ok(None) };
         for (face, _) in &stops.beside {
             let tool = SplitTool::Face { body: target, face: *face };

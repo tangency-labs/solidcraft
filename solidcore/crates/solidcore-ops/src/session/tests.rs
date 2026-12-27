@@ -660,6 +660,22 @@ fn a_threads_fixes_do_not_reach_other_threads() {
     assert!(beside_is_the_process);
 }
 
+/// Work run under a thread's settings ([`ThreadSettings`]) runs with the process's fixes where
+/// that thread named none, also on a thread that named its own, which has them back after it.
+#[test]
+fn settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own() {
+    let process = FIXES.lock().unwrap().unwrap_or_default();
+    let none = std::thread::spawn(ThreadSettings::here).join().unwrap();
+    std::thread::spawn(move || {
+        all_fixes();
+        let reads = || run("reads its fixes", |k| Ok(k.fixes == process)).unwrap();
+        assert!(none.within(reads));
+        assert_eq!(fixes(), UpstreamFixes::NAMES);
+    })
+    .join()
+    .unwrap();
+}
+
 /// Setting the fixes from inside a kernel call (an application's provenance rule runs in one)
 /// is refused, not a wait on the kernel the call holds.
 #[test]
@@ -1394,6 +1410,35 @@ fn a_second_try_does_not_leave_the_crossings_out() {
     assert_eq!(ran, 1);
 }
 
+/// solidcraft#29806: an operation that fails after a short line was taken as running along its
+/// edge runs again with such lines crossing, and that answer is taken where it stands; one that
+/// stands, or fails without such a line, runs once.
+#[test]
+fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
+    let run = |doubt: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_short_lines(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.crosses_short_lines(), ran == 2);
+                    if doubt {
+                        c.note_short_line();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
@@ -1554,6 +1599,10 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
                 ran += 1;
                 let seen = map_parallel(vec![(); 4], |()| Ok(grazes().are_shared())).unwrap();
                 assert_eq!(seen, [ran == 2; 4]);
+                assert!(
+                    ran == 1 || later_try(),
+                    "no other later try inside the second"
+                );
                 if kept {
                     grazes().note_kept_apart();
                 }
