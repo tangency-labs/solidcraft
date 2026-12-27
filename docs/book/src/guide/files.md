@@ -133,6 +133,11 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File â€
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP file holds the parts where they stand, not how they move. When the exported parts have moving
+joints or cable routes between them, the status line says how many the file does not hold, and the
+reply of `file.export_step` and `file.export` counts them in `not_in_file`. A route with a Cable body
+is written as that body.
+
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.

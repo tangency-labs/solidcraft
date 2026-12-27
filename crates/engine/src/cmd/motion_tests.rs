@@ -4443,6 +4443,88 @@ fn arm() -> Session {
     s
 }
 
+/// A STEP export says which joint and which cable route the file does not hold (#39234): those
+/// between parts it writes, and neither a suppressed or rigid joint nor a cable that is a body.
+#[test]
+fn a_step_export_counts_the_moving_joints_and_cable_routes_it_leaves_out() {
+    let dir = out_dir("step-not-in-file");
+    let path = dir.join("hinge.step").to_string_lossy().into_owned();
+    let mut s = arm();
+    let anchors = json!([{"occurrence": "A", "point": [0, 0, 10]}, {"occurrence": "B", "point": [0, 25, 7]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "od": 3, "anchors": anchors}));
+    let both = json!({"moving_joints": 1, "cable_routes": 1});
+    for (command, params) in [
+        ("file.export_step", json!({"path": path})),
+        ("file.export_step", json!({"path": path, "structure": "products"})),
+        ("file.export", json!({"path": path})),
+        ("file.export", json!({"path": path, "writer": "cadmpeg"})),
+    ] {
+        assert_eq!(run(&mut s, command, params.clone())["not_in_file"], both, "{command} {params}");
+    }
+    // One side of the hinge alone has neither; another format says nothing about them.
+    let pivot = s.occurrence_bodies(&[occ(&s, "A")], true).unwrap();
+    for command in ["file.export_step", "file.export"] {
+        let reply = run(&mut s, command, json!({"path": path, "bodies": pivot}));
+        assert!(reply.get("not_in_file").is_none(), "{command}: {reply}");
+    }
+    let mesh = run(&mut s, "file.export", json!({"path": dir.join("hinge.stl").to_string_lossy()}));
+    assert!(mesh.get("not_in_file").is_none(), "{mesh}");
+
+    // The cable as a body is in the file.
+    run(&mut s, "route.body", json!({"route": "Cable", "body_name": "Wire"}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path}));
+    assert_eq!(reply["not_in_file"], json!({"moving_joints": 1}), "{reply}");
+    s.doc_mut().assembly.joints[0].suppressed = true;
+    let reply = run(&mut s, "file.export_step", json!({"path": path}));
+    assert!(reply.get("not_in_file").is_none(), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A joint inside a sub-assembly placed twice is one joint, and is said for either placement
+/// alone; a hinge or a cable to a place of the design itself goes with the part at its other end,
+/// also when only some bodies are written (#39234).
+#[test]
+fn a_step_export_counts_joints_in_any_placement_and_to_the_design_itself() {
+    let dir = out_dir("step-not-in-file-placements");
+    let path = dir.join("part.step").to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub"}))["component"].clone();
+    for (name, x) in [("P", 0), ("Q", 20)] {
+        run(&mut s, "component.activate", json!({"component": sub}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let end = |occurrence: Value| json!({"occurrence": occurrence, "point": [0, 0, 0]});
+    let (p, q, first) = (occ(&s, "P"), occ(&s, "Q"), occ(&s, "Sub"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": end(json!(p)), "b": end(json!(q))}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+    let lost = |s: &mut Session, bodies: Vec<String>| run(s, "file.export_step", json!({"path": path, "bodies": bodies}))["not_in_file"].clone();
+    let one = json!({"moving_joints": 1});
+    assert_eq!(lost(&mut s, Vec::new()), one, "both placements");
+    for placement in [first, second] {
+        let bodies = s.occurrence_bodies(&[placement], true).unwrap();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert_eq!(lost(&mut s, bodies), one, "placement {placement}");
+    }
+    // P of one placement and Q of the other are not joined to each other.
+    let crossed = [vec![first, p], vec![second, q]].iter().flat_map(|path| s.occurrence_bodies(path, true).unwrap()).collect();
+    assert_eq!(lost(&mut s, crossed), Value::Null);
+
+    // A part hinged and wired to the design's own origin, where the design has no body.
+    run(&mut s, "component.create", json!({"name": "Lid"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let lid = occ(&s, "Lid");
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": end(json!(0)), "b": end(json!(lid))}));
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": [], "point": [0, 0, 30]}, {"occurrence": "Lid", "point": [60, 0, 5]}]}));
+    let bodies = s.occurrence_bodies(&[lid], true).unwrap();
+    assert_eq!(lost(&mut s, bodies), json!({"moving_joints": 1, "cable_routes": 1}), "the lid alone");
+    let bodies = s.occurrence_bodies(&[first], true).unwrap();
+    assert_eq!(lost(&mut s, bodies), one, "the lid's hinge and cable stay with the lid");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn route_check_current_pose_measures_a_saved_cable_without_a_joint() {
     let mut s = Session::default();
