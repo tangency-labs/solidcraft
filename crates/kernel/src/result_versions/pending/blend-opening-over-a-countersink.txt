@@ -1,1 +1,0 @@
-blend: a chamfer or a round at a wall's foot opens over a countersink as wide as its mouth, not as wide as the countersink's cone run on (#40756)
