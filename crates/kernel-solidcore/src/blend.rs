@@ -433,8 +433,8 @@ fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
         _ => {}
     }
     let pick_of = |w: &ShortWall| edges.get(w.pick).copied();
-    let with_rolled = |(b, gone, smlibs): (Body, Vec<Vec3>, bool), on_top: Vec<Vec3>| {
-        let rolled = short.iter().filter(|w| smlibs || keeps_top_edge(&b, &w.wall)).filter_map(pick_of).chain(on_top).collect::<Vec<Vec3>>();
+    let with_rolled = |b: Body, gone: Vec<Vec3>, on_top: Vec<Vec3>| {
+        let rolled = short.iter().filter(|w| keeps_top_edge(&b, &w.wall)).filter_map(pick_of).chain(on_top).collect::<Vec<Vec3>>();
         (b, gone, rolled)
     };
     match fillet_carrying(body, edges, radius, turn) {
@@ -447,20 +447,17 @@ fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
             or_refused(e, || {
                 attempts::run_opt("app.fillet.lone_rounds_in_turn", || {
                     lone_blends_in_turn(body, edges, radius, |out, at, stands_for| {
-                        let (b, gone, made) = attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))?;
-                        if made == Made::OnTopEdge {
+                        let (b, gone, holed_on_top) = attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))?;
+                        if holed_on_top {
                             on_top.borrow_mut().extend(stands_for.iter().filter_map(|&i| edges.get(i)));
                         }
                         Ok((b, gone))
                     })
                 })
             })
-            .map(|(b, gone)| with_rolled((b, gone, false), on_top.into_inner()))
+            .map(|(b, gone)| with_rolled(b, gone, on_top.into_inner()))
         }
-        out => out.map(|(b, gone, made)| {
-            let on_top = if made == Made::OnTopEdge { edges.to_vec() } else { Vec::new() };
-            with_rolled((b, gone, made == Made::Smlibs), on_top)
-        }),
+        out => out.map(|(b, gone, holed_on_top)| with_rolled(b, gone, if holed_on_top { edges.to_vec() } else { Vec::new() })),
     }
 }
 
@@ -564,34 +561,27 @@ fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
         && pairs.any(|(a, b)| opposite_rounds::rounds_overlap(&sides, &vertices, &a.1, &b.1, radius, tol))
 }
 
-/// Which rounds [`fillet_carrying`] built.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Made {
-    /// SMLib's of the body as it is.
-    Smlibs,
-    /// With a flat face carried on or its holes closed for the round.
-    CarriedOn,
-    /// As [`Made::CarriedOn`], on the top edge of a low wall with a hole, which can't be carried on
-    /// ([`round_past_closed_holes`]).
-    OnTopEdge,
-}
-
 /// The round of radius `radius` of the edge at `pick` of `closed`, a body with the holes in the
-/// flat faces beside the edge closed, past a wall lower than its contact line: the wall carried on
-/// as without the holes. `None` where it can't be.
-fn round_past_closed_holes(closed: &Body, pick: Vec3, radius: f64, turn: FilletTurn) -> Option<Body> {
+/// flat faces beside the edge closed, past a wall lower than its contact line, and whether it ends
+/// on the wall's top edge: the wall carried on as without the holes, or where it can't be, `round`.
+fn round_past_closed_holes(closed: &Body, pick: Vec3, radius: f64, turn: FilletTurn, round: impl Fn(&Body) -> Result<Body>) -> Result<(Body, bool)> {
     let walls = walls_to_carry_on(closed, &[pick], radius);
-    let [w] = walls.as_slice() else { return None };
-    w.wall.carry.as_ref()?;
-    carried_wall_round(closed, pick, radius, turn, w)
+    let wall = walls.first();
+    if let Some(b) = wall.filter(|w| w.wall.carry.is_some()).and_then(|w| carried_wall_round(closed, pick, radius, turn, w)) {
+        return Ok((b, false));
+    }
+    let b = round(closed)?;
+    let on_top = wall.is_none_or(|w| keeps_top_edge(&b, &w.wall));
+    Ok((b, on_top))
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
-/// of a single edge or of a closed loop carried on past its flat face; and which of them it is.
-fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Made)> {
+/// of a single edge or of a closed loop carried on past its flat face; and whether it ends on the
+/// top edge of a low wall with a hole that can't be carried on ([`round_past_closed_holes`]).
+fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, bool)> {
     let first = attempts::run("app.fillet.smlib", || crate::blend_smlib::fillet_removing(body, edges, radius, turn));
     match first {
-        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone, Made::Smlibs)),
+        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone, false)),
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
@@ -608,17 +598,18 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 };
                 // a low wall without a hole is carried on before this, or can't be
                 let holed = carries_low_walls() && short_walls(body, edges, radius).is_empty();
-                let past_holes = |closed: &Body| match round_past_closed_holes(closed, *pick, radius, turn).filter(|_| holed) {
-                    Some(b) => {
-                        on_top.set(false);
-                        Ok(b)
+                let past_holes = |closed: &Body| {
+                    if !holed {
+                        return round(closed);
                     }
-                    None => round(closed).inspect(|_| on_top.set(holed)),
+                    let (b, kept) = round_past_closed_holes(closed, *pick, radius, turn, round)?;
+                    on_top.set(kept);
+                    Ok(b)
                 };
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || concave_rolling_round(body, *pick, radius, &past_holes, round))
                 })
-                .map(|b| (b, Vec::new(), if on_top.get() { Made::OnTopEdge } else { Made::CarriedOn }))
+                .map(|b| (b, Vec::new(), on_top.get()))
             }
             _ if loop_may_carry(&e) => {
                 if crate::watch::cancelled() {
@@ -629,7 +620,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                         concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))
                     })
                 })
-                .map(|b| (b, Vec::new(), Made::CarriedOn))
+                .map(|b| (b, Vec::new(), false))
             }
             _ => Err(e),
         },
@@ -1347,9 +1338,11 @@ pub(crate) fn short_wall_picks(body: &Body, picks: &[Vec3], radius: f64) -> Vec<
 /// other picks together first, then each of those alone, each step as [`fillet_removing_rolled`]
 /// builds it ([`rounds_removing`]), the result's history composed over `body` through every
 /// step, with every step's gone and rolled picks. Their edges apart, the rounds meet nothing of
-/// each other's. `None` where no pick is such or a step fails: the picks are rounded together.
+/// each other's. `None` where no pick is such, where a step fails, or where an earlier round moved
+/// or took a step's edge (the wall's own top edge, rounded as far as its foot): the picks are
+/// rounded together.
 fn carried_in_turn(body: &Body, picks: &[Vec3], short: &[ShortWall], radius: f64, turn: FilletTurn) -> Option<(Body, Vec<Vec3>, Vec<Vec3>)> {
-    let (picked, _) = crate::blend_smlib::picked_edges(body, picks).ok()?;
+    let (picked, middles) = crate::blend_smlib::picked_middles(body, picks).ok()?;
     let faces = Faces::of(body).ok()?;
     let ends = |e: usize| faces.rec.edges.get(e).map(|x| x.vertices);
     let apart = |w: &ShortWall| {
@@ -1361,19 +1354,32 @@ fn carried_in_turn(body: &Body, picks: &[Vec3], short: &[ShortWall], radius: f64
     if alone.is_empty() {
         return None;
     }
-    let others: Vec<Vec3> = picks.iter().enumerate().filter(|(i, _)| !alone.contains(i)).map(|(_, p)| *p).collect();
-    let steps = std::iter::once(others).filter(|o| !o.is_empty()).chain(alone.iter().filter_map(|&i| picks.get(i)).map(|p| vec![*p]));
+    // each step: its picks, a lone edge's by its middle, and the pick each stands for
+    let (others, at): (Vec<usize>, Vec<Vec3>) = picks.iter().copied().enumerate().filter(|(i, _)| !alone.contains(i)).unzip();
+    let mut steps = if others.is_empty() { Vec::new() } else { vec![(at, others)] };
+    for i in alone {
+        steps.push((vec![*middles.get(i)?], vec![i]));
+    }
     let (mut out, mut history, mut gone, mut rolled): (Option<Body>, Option<crate::history::History>, Vec<Vec3>, Vec<Vec3>) =
         (None, None, Vec::new(), Vec::new());
-    for (k, step) in steps.enumerate() {
-        let (next, g, r) = rounds_removing(out.as_ref().unwrap_or(body), &step, radius, turn).ok()?;
+    for (k, (at, stands_for)) in steps.iter().enumerate() {
+        let on = out.as_ref().unwrap_or(body);
+        if let [mid] = at.as_slice()
+            && k > 0
+            && !crate::blend_smlib::edge_still_at(on, *mid)
+        {
+            return None;
+        }
+        let (next, g, r) = rounds_removing(on, at, radius, turn).ok()?;
+        let picks_of =
+            |found: Vec<Vec3>| at.iter().zip(stands_for).filter(move |(p, _)| found.contains(p)).filter_map(|(_, &i)| picks.get(i).copied());
         history = match (k, next.history(), history) {
             (0, Some(h), _) => Some(h.clone()),
             (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
             _ => None,
         };
-        gone.extend(g);
-        rolled.extend(r);
+        gone.extend(picks_of(g));
+        rolled.extend(picks_of(r));
         out = Some(next);
     }
     out.map(|b| (b.with_checked_history(history, &crate::record::counts(&[body])), gone, rolled))

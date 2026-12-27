@@ -981,6 +981,59 @@ fn rounds_carry_both_sides_of_a_rib_with_blind_bores_on() {
     assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
 }
 
+/// A step `h` high along x, 30 long, its wall at y = 0 over the floor at z = 0.
+fn step_along_x(h: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    let outline = [[-40.0, -12.0], [12.0, -12.0], [12.0, h], [0.0, h], [0.0, 0.0], [-40.0, 0.0]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 30, "operation": "new", "body_name": "Main"}));
+    s
+}
+
+/// A low wall's foot and its top edge in one fillet rolling past: the top edge's round takes the
+/// wall away and moves the foot, so the two are rounded together, as with the wall's edge kept. Made
+/// after it, the foot's round went to the edge now nearest the pick, the floor's end edge.
+#[test]
+fn a_low_walls_foot_and_top_edge_in_one_fillet_round_no_other_edge() {
+    for (h, r) in [(1.0, 5.0), (1.0, 10.0), (6.0, 10.0)] {
+        for x in [2.0, 15.0, 28.0] {
+            let built = |overflow: &str| {
+                let mut s = step_along_x(h);
+                let before = volume(&mut s);
+                let made = s.execute("solid.fillet", &concave_round_with(json!([[x, 0, 0], [x, 0, h]]), r, overflow));
+                made.map(|_| volume(&mut s) - before).ok()
+            };
+            let (rolled, kept) = (built("roll_past"), built("roll_past_keep_wall_edges"));
+            let same = match (rolled, kept) {
+                (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            assert!(same, "wall {h}, round {r}, picked at {x}: {rolled:?} against {kept:?}");
+        }
+    }
+}
+
+/// A wall 6 high whose top edge has a round of 1: a round of 10 along its foot is tangent to that
+/// round and the floor, so no warning says that it ends on the wall's top edge. By hand: its centre
+/// is 10 up and sqrt(11^2 - 5^2) from the top round's axis, and it adds the polygon of the two
+/// centres, the floor's contact, the foot and the wall's end less both circles' sectors.
+#[test]
+fn a_round_tangent_to_a_low_walls_rounded_top_has_no_warning() {
+    let mut s = step_along_x(6.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 6]], "radius": 1}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", round_rolling_past(json!([[2, 0, 0]]), 10.0));
+    let across = 96.0_f64.sqrt();
+    let turn = (5.0 / 11.0_f64).det_asin();
+    let polygon = (across - 1.0) * 10.0 - (across - 1.0) * 5.0 / 2.0 + 5.0 / 2.0;
+    let want = 30.0 * (polygon - 100.0 * (std::f64::consts::FRAC_PI_2 - turn) / 2.0 - turn / 2.0);
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+}
+
 /// A 60 x 40 x 6 block with a pocket 1 deep cut into its top, x from `x0` to 50 and y from 8 to
 /// 32: walls 1 high, lower than a round of 2's contact line. With `x0` 0 the pocket runs out
 /// through the block's end, a notch.
