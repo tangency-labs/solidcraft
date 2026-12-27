@@ -381,6 +381,10 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     parameters(scratch.doc_mut(), &copy.doc, &independent, &mut mapped)?;
     let source_values = copy.doc.param_values().0;
+    let mut d_names = scratch.doc.new_d_names();
+    for name in mapped.values() {
+        d_names.keep(name);
+    }
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
@@ -400,7 +404,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
-            reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
+            reframe_wires(sketch, scratch.doc_mut(), &mut d_names, transform, &world_shift)?;
             clone_sketch_word_and_pattern_expressions(sketch, &mapped);
             if !solidcraft_doc::is_identity(transform) {
                 super::clipboard::explicit_planes(plane);
@@ -425,8 +429,15 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// Move pasted 3D wires and their constraints in their own coordinate spaces.
-pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Document, transform: &Mat, world_shift: &Mat) -> Result<()> {
+/// Move pasted 3D wires and their constraints in their own coordinate spaces. A distance this makes
+/// takes its name from `d_names`, which knows the names the copy got: the copy is not in `doc` yet.
+pub(super) fn reframe_wires(
+    sketch: &mut solidcraft_sketch::Sketch,
+    doc: &mut Document,
+    d_names: &mut solidcraft_doc::NewDNames,
+    transform: &Mat,
+    world_shift: &Mat,
+) -> Result<()> {
     // 3D wires carry their own coordinate space, independently of the sketch plane.
     for wire in &mut sketch.wires {
         let matrix = if wire.space == solidcraft_sketch::WireSpace::Component { transform } else { world_shift };
@@ -546,9 +557,8 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
             param.expr = expr.replace("{old}", &param.expr);
         }
     }
-    let mut d_names = doc.new_d_names();
     for (id, expr) in to_param {
-        let name = doc.new_model_param_from(&mut d_names, &expr, "mm")?;
+        let name = doc.new_model_param_from(d_names, &expr, "mm")?;
         if let Some(c) = sketch.wire_constraints.iter_mut().find(|c| c.id == id) {
             c.param = Some(name);
         }
