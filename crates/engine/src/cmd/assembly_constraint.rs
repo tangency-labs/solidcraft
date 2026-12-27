@@ -292,16 +292,25 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
     if !o.snap.is_finite() || o.inside.len() > s.doc.occurrences.len() {
         return Err("a saved reference needs a finite snap".into());
     }
+    // A point past what a design file holds is taken, and the design then saves but does not open again.
+    if let Some(why) = serde_json::to_value(&o).ok().as_ref().and_then(crate::params::real_beyond_the_file) {
+        return Err(why);
+    }
     Ok(o)
+}
+
+/// The part before the number in the rule's saved name.
+pub(super) fn default_name_prefix(c: Constraint) -> String {
+    let mut label = c.name().replace('_', " ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
-    let word = c.name().replace('_', " ");
-    let mut label = word.clone();
-    if let Some(first) = label.get(..1) {
-        label = first.to_ascii_uppercase() + label.get(1..).unwrap_or("");
-    }
+    let label = default_name_prefix(c);
     let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
     let n = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
     format!("{label}{n}")
@@ -312,6 +321,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
     let a = constraint_origin_param(s, p.get("a"), cmd)?;
     let b = constraint_origin_param(s, p.get("b"), cmd)?;
+    let picked = super::border_picks(s, p, Some(&a), Some(&b));
     // The numbers are read before the references are checked, in the order the contract reads them.
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {
@@ -359,5 +369,5 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     j.constraint = Some(c);
     j.center_faces = bool_(p, "center_faces") == Some(true);
-    add_joint(s, j, &q, cmd)
+    add_joint(s, j, &q, picked, cmd)
 }

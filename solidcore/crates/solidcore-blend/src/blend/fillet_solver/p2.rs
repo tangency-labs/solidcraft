@@ -152,7 +152,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -232,7 +232,7 @@ fn fail(cause: SolverFailure) -> SolidError {
 
 /// Whether this solver's offset equations are affine over the whole parameter plane.
 /// Analytic planes retain their affine parameterization on their exact extensions.
-fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
+pub(crate) fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
     if !ops.uses_constant_offset_equations() {
         return Ok(false);
     }
@@ -270,6 +270,38 @@ pub struct RolloverSideEdge {
     pub rollover_corner_eu: Option<EdgeuseId>,
     /// `rpRolloverCornerV`.
     pub rollover_corner_v: Option<VertexId>,
+    /// Not upstream (#38009), read only: on a sheet, the use of the rail's original face on the
+    /// side where the fillet's own convexity is judged, so the side edges are judged there too.
+    /// `None` on a solid.
+    pub sheet_side: Option<FaceuseId>,
+}
+
+impl RolloverSideEdge {
+    /// Whether `side_edge` is convex: judged on [`Self::sheet_side`] where there is one, except
+    /// where the rail is off its face at an end of the blend (`off_at_end`).
+    ///
+    /// Not upstream (#41078): there the corner at that end has put the rail's end off its face
+    /// (an open end of a sheet runs its rails on to the open edges), and the ball rolls up to the
+    /// end and no further, so no part of the blend meets the face beyond `side_edge`. Judged on
+    /// the ball's side, a face standing across that run-on read as one the blend crashes into;
+    /// nothing trimmed it there, and the trim of the faces the rails enclose walked round the
+    /// rail's end and took the face the rail rolls on with every face behind it. Judged as
+    /// upstream judges it, on any of its sides, an edge between two faces is a cliff there: the
+    /// rail leaves its face, and a concave blend is refused as larger than its faces, naming the
+    /// size whose end stays on them.
+    fn is_side_edge_convex(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        side_edge: EdgeId,
+        off_at_end: bool,
+    ) -> Result<bool> {
+        let tangential = self.is_tangential_side_edge;
+        match self.sheet_side.filter(|_| !off_at_end) {
+            Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
+            None => test_side_edge_convexity(k, b, side_edge, tangential),
+        }
+    }
 }
 
 // ---- function-object adapters ---------------------------------------------------------
@@ -1457,7 +1489,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -2080,7 +2120,14 @@ impl FilletSolver {
         // `sqrt(r^2 + e^2)` from the arc's centre and the other end still `r`, which differ by
         // more than an arc's two radii may. The arc keeps its ends and its radius: its centre
         // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
-        if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
+        // Not upstream (solidcraft#40886): so it is where the solver left the centre a few 1e-11 off:
+        // both ends within its tolerance of the radius, their distances apart by more than an
+        // arc's may be (3 mm off a turned post 8 mm round, 13 mm up: 2.9e-11 over 2.7e-11).
+        let (r0, r1) = (p0.distance(arc_center), p1.distance(arc_center));
+        let uneven = (r0 - r1).abs()
+            > EFF_ZERO * (1.0 + p0.max_dimension() + arc_center.max_dimension())
+            && (r0 - radius).abs().max((r1 - radius).abs()) < center_tol;
+        if (moved || uneven) && section == FilletSurfaceGeneratorType::Circular && !linear_section {
             arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
         }
 
@@ -2102,7 +2149,20 @@ impl FilletSolver {
         // the origin, and the turn and the axis's sense were taken from that point. On the
         // axis is within the solver's tolerance (`center_tol`), as WR-592 snaps a rail point
         // above, not within an absolute 1e-8, which rounding far from the origin exceeds
-        let mut vec = p0 - origin;
+        // Not upstream (#32353): where rail 0's point is so near the axis that its rounding would
+        // show, the turn is read at rail 1 in both sections. Rounding `d` in a point `r` off the
+        // axis turns its direction by `d / r`, which the section carries out to rail 1, `R` off
+        // the axis, as a gap `d R / r` there: past the solver's tolerance where a round runs
+        // round one hardly wider than itself (`d` 2e-8, `r` 2e-5, `R` 4000). Rails on opposite
+        // sides of the axis turn opposite ways: rail 0's is kept.
+        let off_axis = |p: Point3| {
+            let v = p - axis_pnt;
+            v - unit_axis * v.dot(unit_axis)
+        };
+        let (off0, off1) = (off_axis(p0), off_axis(p1));
+        let carried = EFF_ZERO * (1.0 + p0.max_dimension()) * off1.length();
+        let turn_at_1 = carried > center_tol * off0.length() && off0.dot(off1) > 0.0;
+        let mut vec = if turn_at_1 { p1 } else { p0 } - origin;
         if axis_of_revolution.cross(vec).length() < center_tol {
             vec = p1 - origin;
         }
@@ -2157,7 +2217,8 @@ impl FilletSolver {
             (_, end_p0, end_p1) = class_section(class, end_centre)?;
         }
 
-        let mut end_vec = end_p0 - origin;
+        // (#32353: at the start section's rail)
+        let mut end_vec = if turn_at_1 { end_p1 } else { end_p0 } - origin;
 
         // If sEndVec is zero or parallel to sAxisOfRev, use sEndP1.
         // (#17594: on the axis within the solver's tolerance, as the start section's)
@@ -2284,7 +2345,8 @@ impl FilletSolver {
         } else {
             (360.0 - angle_span) / 4.0
         };
-        if angle_span < 350.0 {
+        // (a round that runs on to the one facing it closes the gap however short it is)
+        if angle_span < 350.0 || s.extend_to_facing_end {
             if s.extend_after {
                 angle_span += extension_angle;
             }
@@ -2304,7 +2366,10 @@ impl FilletSolver {
         let move_seam = if e0_curve.is_closed(k, &edge::interval(b, e0)?, 0.0)? {
             false
         } else {
-            angle_span > 360.0 - EFF_ZERO
+            // (not of a round run on to the one facing it: its seam is in the middle of the gap
+            // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
+            angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 
         if move_seam {
@@ -2319,12 +2384,17 @@ impl FilletSolver {
         }
 
         // create surface of revolution
-        let mut torus = SurfOfRevolution::create_canonical(
+        // Not upstream (#31451): with the tolerance a rail point was put on the axis within
+        // above. Such a point is on the axis only to rounding (1e-11 at 5e4 from the origin),
+        // and a frame facing it took its direction from that rounding: its axis leaned by up to
+        // 4e-6, and the pole of a corner between equal rounds became a circle 2e-5 across.
+        let mut torus = SurfOfRevolution::create_canonical_off_axis(
             k,
             Curve::from(arc),
             origin,
             axis_of_revolution,
             false,
+            center_tol,
         )?;
 
         // extend the torus uvDomain as needed
@@ -2896,7 +2966,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver_mut().stamp_station_ratio(k, tsect)?;
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3157,7 +3227,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver_mut().stamp_station_ratio(k, tsect)?;
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 
@@ -4043,8 +4113,11 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge =
-                test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+            // the rail comes onto its face here from off it at the blend's start (a start
+            // vertex no corner has processed was skipped above)
+            let off_at_end =
+                io.curr_index == 0 && start_pc.point_class() == PointClassType::Unknown;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4201,8 +4274,10 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge =
-            test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+        // the rail leaves its face here and is off it at the blend's end (an end vertex no
+        // corner has processed returned above)
+        let off_at_end = end_pc.point_class() == PointClassType::Unknown;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {
@@ -5140,5 +5215,40 @@ mod tests {
         let at = run_on.evaluate_point(&k, 1.0 + past).unwrap();
         assert!((at.x - 1.5).abs() < 1e-12, "{at:?}");
         assert_eq!(trim_runs_on_in(&k, &trim, 0.0, -1.0, &domain).unwrap(), 0.0);
+    }
+
+    /// #41078: a side edge the rail crosses before the blend's end is judged on the side asked,
+    /// one past an end of it as upstream judges it, whichever side is asked. A box's edge is a
+    /// quarter turn seen from inside (not convex) and three quarters from outside (convex);
+    /// upstream judges it on the side of the box's material.
+    #[test]
+    fn a_side_edge_past_the_blend_s_end_is_judged_as_upstream_on_either_side() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let e = target.edges().ids().next().unwrap();
+        let outside_region = target.infinite_region();
+        let upstream = test_side_edge_convexity(&k, &mut target, e, false).unwrap();
+        assert!(!upstream);
+        let mut seen = [0, 0];
+        for edge_use in edge::edgeuses(&target, e, None, None).unwrap() {
+            let shell = eu::shell(&target, edge_use).unwrap().unwrap();
+            let outside = target.shell(shell).unwrap().region == outside_region;
+            let io = RolloverSideEdge {
+                sheet_side: eu::faceuse(&target, edge_use).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, false).unwrap(),
+                outside
+            );
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, true).unwrap(),
+                upstream
+            );
+            seen[usize::from(outside)] += 1;
+        }
+        assert_eq!(seen, [2, 2]);
     }
 }

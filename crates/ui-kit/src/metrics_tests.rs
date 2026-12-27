@@ -36,7 +36,7 @@ fn a_growing_form_widens_past_the_cap_and_publishes_the_card_extra() {
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(300.0);
-            scope_grow(ui, key, |ui| {
+            scope_grow(ui, key, 300.0, |ui| {
                 let mut value = String::new();
                 row(ui, long, |ui| field(ui, &mut value));
             });
@@ -180,16 +180,33 @@ fn compact_table_row_height_drops_space_8_and_regular_is_unchanged() {
 
 #[test]
 fn a_growing_form_with_a_nested_scope_card_settles_without_discarding_every_frame() {
-    let ctx = crate::test_support::context();
     let t = Tokens::get();
-    let key = egui::Id::unique("grow-nested-scope");
-    let long = "Ghost Frame Members";
     let base_card = t.form_card_width + 2.0 * t.space_24;
-    for _ in 0..4 {
+    // The first label fits the wide card's column; the second one makes the card grow.
+    for (long, grows) in [("Ghost Frame Members", false), ("Ghost Frame Members of the Selected Section", true)] {
+        let ctx = crate::test_support::context();
+        let key = egui::Id::unique("grow-nested-scope");
+        for _ in 0..4 {
+            let grow = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(base_card + grow);
+                scope_grow(ui, key, base_card, |ui| {
+                    let mut v = String::new();
+                    row(ui, "Section Source", |ui| field(ui, &mut v));
+                    scope(ui, |ui| {
+                        ui.set_width((base_card + grow - t.space_16).max(120.0));
+                        row(ui, "Anchor", |ui| field(ui, &mut v));
+                    });
+                    row(ui, long, |ui| field(ui, &mut v));
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let before = ctx.cumulative_pass_nr();
         let grow = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(base_card + grow);
-            scope_grow(ui, key, |ui| {
+            scope_grow(ui, key, base_card, |ui| {
                 let mut v = String::new();
                 row(ui, "Section Source", |ui| field(ui, &mut v));
                 scope(ui, |ui| {
@@ -200,21 +217,7 @@ fn a_growing_form_with_a_nested_scope_card_settles_without_discarding_every_fram
             });
         });
         out.textures_delta.clear();
+        assert_eq!(ctx.cumulative_pass_nr() - before, 1, "nested scope must not trigger infinite request_discard");
+        assert_eq!(grow > 0.0, grows, "{long}: grown by {grow}");
     }
-    let before = ctx.cumulative_pass_nr();
-    let grow = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        ui.set_width(base_card + grow);
-        scope_grow(ui, key, |ui| {
-            let mut v = String::new();
-            row(ui, "Section Source", |ui| field(ui, &mut v));
-            scope(ui, |ui| {
-                ui.set_width((base_card + grow - t.space_16).max(120.0));
-                row(ui, "Anchor", |ui| field(ui, &mut v));
-            });
-            row(ui, long, |ui| field(ui, &mut v));
-        });
-    });
-    out.textures_delta.clear();
-    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "nested scope must not trigger infinite request_discard");
 }
