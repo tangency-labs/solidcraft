@@ -2752,19 +2752,36 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
 /// 50 with no tolerance. The session and the ids of those four.
 fn toleranced_plate() -> (Session, [String; 4]) {
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
-    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
-    run(&mut s, "sketch.line", outline);
-    let bore = run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10}))["created"].clone();
-    run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
-    run(&mut s, "sketch.dimension", json!({"entities": [bore["curves"][0]], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
-    run(&mut s, "sketch.dimension", json!({"entities": [bore["points"][0], "left"], "value": 40}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["right"], "value": 50}));
-    let ids: [String; 4] = sketch_dimensions(&s, "Plate").try_into().unwrap();
-    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": ids[2], "role": "exact"}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate", "name": "Slab"}));
+    let ids = draw_toleranced_plate(&mut s);
     (s, ids)
+}
+
+/// [`toleranced_plate`] in the component `s` has active.
+fn draw_toleranced_plate(s: &mut Session) -> [String; 4] {
+    let ids = draw_toleranced_sketch(s);
+    extrude_toleranced_sketch(s);
+    ids
+}
+
+/// The plate of [`toleranced_plate`] from its sketch, in the component `s` has active.
+fn extrude_toleranced_sketch(s: &mut Session) {
+    run(s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate", "name": "Slab"}));
+}
+
+/// The sketch of [`toleranced_plate`] alone, in the component `s` has active.
+fn draw_toleranced_sketch(s: &mut Session) -> [String; 4] {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(s, "sketch.line", outline);
+    let bore = run(s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10}))["created"].clone();
+    run(s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(s, "sketch.dimension", json!({"entities": [bore["curves"][0]], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(s, "sketch.dimension", json!({"entities": [bore["points"][0], "left"], "value": 40}));
+    run(s, "sketch.dimension", json!({"entities": ["right"], "value": 50}));
+    let ids: [String; 4] = sketch_dimensions(s, "Plate").try_into().unwrap();
+    run(s, "sketch.dimension_tolerance", json!({"dimension": ids[2], "role": "exact"}));
+    run(s, "sketch.finish", json!({}));
+    ids
 }
 
 /// The ids of the dimensions of the sketch named `sketch`, in its order.
@@ -2896,6 +2913,60 @@ fn a_sketch_dimensions_tolerance_is_in_the_pmi_list_and_in_step_on_the_parts_fac
     run(&mut s, "parameters.change", json!({"name": param, "expression": "25"}));
     assert_eq!(pmi_listed(&mut s)[1].1, "⌀25 H7");
     assert_eq!(pmi_written(&mut s, json!({})).1.iter().find(|(n, _)| n == "diameter").unwrap().1, ["CYLINDRICAL_SURFACE 12.5"]);
+}
+
+/// The plate of [`toleranced_plate`] as a part placed twice, 200 apart: its STEP assembly has the
+/// three sketch dimensions once, on the part's own faces, as the plate by itself has them. The curves
+/// of its sketch are written beside them when they are asked for, and change none.
+#[test]
+fn a_placed_parts_sketch_dimensions_are_written_once_on_the_part() {
+    let (mut alone, _) = toleranced_plate();
+    let (_, mut want, _) = pmi_written(&mut alone, json!({}));
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    draw_toleranced_plate(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Holder"}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "to": {"position": [200, 0, 0]}}));
+    want.sort();
+    assert_eq!(want.len(), 3);
+    for (sketch_curves, sets) in [(json!(false), 0), (json!(["Plate"]), 1)] {
+        let (reply, mut written, text) = pmi_written(&mut s, json!({"sketch_curves": sketch_curves}));
+        assert_eq!(reply, json!({"datums": 0, "tolerances": 0, "dimensions": 3}));
+        written.sort();
+        assert_eq!(written, want);
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2, "{text}");
+        assert_eq!(text.matches("=GEOMETRIC_CURVE_SET(").count(), sets, "{text}");
+    }
+}
+
+/// The sketch of [`toleranced_plate`] is the design's own and its extrude is in the part Holder: the
+/// assembly has none of its three dimensions, and says so for each, naming the part whose body it is
+/// on. A flat file, of what is shown or of the named body, has all three as the plate by itself.
+#[test]
+fn a_sketch_dimension_on_another_components_body_is_listed_and_only_in_a_flat_file() {
+    let (mut alone, _) = toleranced_plate();
+    let (_, mut want, _) = pmi_written(&mut alone, json!({}));
+    want.sort();
+    let mut s = Session::default();
+    let [width, bore, across, _] = draw_toleranced_sketch(&mut s);
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    extrude_toleranced_sketch(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (reply, written, text) = pmi_written(&mut s, json!({}));
+    let line = |id: &String| {
+        format!(
+            "the design: dimension {id} of sketch Plate: it is on body `Plate` of Holder; a requirement on another component's body is not written yet"
+        )
+    };
+    assert_eq!(reply, json!({"datums": 0, "tolerances": 0, "dimensions": 0, "not_written": [line(&width), line(&bore), line(&across)]}));
+    assert_eq!((written.len(), text.matches("SHAPE_ASPECT(").count()), (0, 0), "{text}");
+    for flat in [json!({"visible_only": true}), json!({"bodies": ["Plate"]})] {
+        let (reply, mut written, _) = pmi_written(&mut s, flat);
+        assert_eq!(reply, json!({"datums": 0, "tolerances": 0, "dimensions": 3}));
+        written.sort();
+        assert_eq!(written, want);
+    }
 }
 
 /// A later cut that takes the bore's wall away loses its ⌀20 H7, which moves to no other round face:
