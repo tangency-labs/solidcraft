@@ -45,7 +45,7 @@ use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
-use solidcore::{EntityRef, Point3, SolidError};
+use solidcore::{EntityRef, Point3};
 
 use super::{BlendOptions, TurnMade, TURN_MADE_ID};
 use crate::body::Body;
@@ -400,9 +400,7 @@ pub(super) fn round_over(
         let mut found = islands_in_band(k, b, &picked)?;
         match passages_in_band(k, b, &picked) {
             Ok(passages) => found.extend(passages),
-            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                return Err(e)
-            }
+            Err(e) if e.is_cancelled() => return Err(e),
             // the islands are watched all the same
             Err(_) => {}
         }
@@ -587,7 +585,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use solidcore::blend::band_islands::islands_in_band;
+    use solidcore::blend::band_islands::{islands_in_band, passages_in_band};
+    use solidcore::kernel::CancelToken;
 
     use super::{round_over, AFTER_SEARCH_COPY};
     use crate::blend::{Blend, BlendOptions, Blended};
@@ -693,5 +692,41 @@ mod tests {
                 "{inner} to {outer}"
             );
         }
+    }
+
+    /// The search for holes through a rib, given ever more fuel: stopped, or the hole found, and
+    /// never an answer without it.
+    #[test]
+    fn a_stopped_search_never_says_a_rib_has_no_hole_through_it() {
+        let join = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+        let block = |at, size| crate::make_box(at, size).unwrap();
+        let rib = join(
+            block([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]),
+            block([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]),
+            BooleanOp::Union,
+        );
+        let hole = block([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]);
+        let b = join(rib, hole, BooleanOp::Subtract);
+        let feet = crate::pick::edges(&b, &[[3.0, 10.0, 0.0], [3.0, 14.0, 0.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        let order = b.own_order();
+        let picked = [(order.edges[feet[0]], 4.0), (order.edges[feet[1]], 4.0)];
+        let (stopped, found) = crate::session::with_body("test", &b, |k, kb| {
+            let mut stopped = 0;
+            loop {
+                k.set_cancel_token(CancelToken::with_fuel(stopped));
+                let read = passages_in_band(k, kb, &picked);
+                k.clear_cancel_token();
+                match read {
+                    Err(e) if e.is_cancelled() => stopped += 1,
+                    read => return Ok(Some((stopped, read?.len()))),
+                }
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert!(stopped > 0, "the search polls");
+        assert_eq!(found, 1, "after {stopped} stops");
     }
 }

@@ -231,11 +231,15 @@ fn in_void(
     let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
         return Ok(None);
     };
-    let Ok(p) = face_internal_point(k, b, wall) else {
-        return Ok(None);
+    let p = match face_internal_point(k, b, wall) {
+        Ok(p) => p,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
     };
-    let Ok(Some(normal)) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu) else {
-        return Ok(None);
+    let normal = match face_normal_at_point(k, b, wall, p, b.tolerance(), fu) {
+        Ok(Some(normal)) => normal,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
     };
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = normal.value * probe_step(near, zone);
