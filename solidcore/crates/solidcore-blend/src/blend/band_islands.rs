@@ -196,14 +196,16 @@ fn bored_on(
     let Some((height, far)) = top else {
         return Ok(None);
     };
-    let (bores, brim) = bored(k, b, far, (height, up), zone)?;
+    // (the top alone: a hole's floor is not looked for, since it may lead on to the rest)
+    let faces = BTreeSet::from([far]);
+    let (bores, brim) = bored(k, b, (&faces, far), (height, up), zone)?;
     // from over the boss, by its top's edge, to a little inside it
     let off = up * -probe_step(height, zone);
     let Some(&[_, over]) = brim.first() else {
         return Ok(None);
     };
     Ok(Some(BandIsland {
-        faces: BTreeSet::from([far]),
+        faces,
         at,
         probe: over + off * 2.0,
         around: Vec::new(),
