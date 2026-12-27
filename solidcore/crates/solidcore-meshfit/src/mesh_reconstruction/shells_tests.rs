@@ -95,6 +95,66 @@ fn parts_apart_touching_and_crossing_are_each_one_part_in_file_order() {
     assert!(parts.iter().all(|part| part.positions.len() == 8));
 }
 
+/// (#36008) Parts that share a whole face, with the same corners and the same diagonal or not, are parts
+/// of their own: two in a row, three, four round one edge, and a small one beside one with a hollow. Each side of a
+/// shared face has four facets, which says nothing of which belong together; where the material lies does.
+/// It holds for a mesh written inside out, one turned in space, and one with a corner rounded apart.
+#[test]
+fn parts_that_share_a_whole_face_are_told_apart() {
+    let ten = |x: f64, y: f64| ([x, y, 0.], [x + 10., y + 10., 10.], false);
+    let row = |n: usize| boxes(&[ten(0., 0.), ten(10., 0.), ten(20., 0.)][..n]);
+    let round = boxes(&[ten(0., 0.), ten(10., 0.), ten(0., 10.), ten(10., 10.)]);
+    let hollow = boxes(&[
+        ten(0., 0.),
+        ([2., 2., 2.], [8., 8., 8.], true),
+        ten(10., 0.),
+    ]);
+    // the second box's half of the shared face, split along the other diagonal
+    let mut crossed = row(2);
+    let corners: Vec<u32> = (0..crossed.positions.len() as u32)
+        .filter(|&i| i >= 36 && crossed.positions[i as usize].x == 10.)
+        .collect();
+    let on_face = |t: &[u32; 3]| t.iter().all(|i| corners.contains(i));
+    let halves: Vec<usize> = (0..crossed.triangles.len())
+        .filter(|&i| on_face(&crossed.triangles[i]))
+        .collect();
+    let &[one, other] = &halves[..] else {
+        panic!("{halves:?}")
+    };
+    // quad a b c d in halves a b c and a c d, now a b d and b c d
+    let ([a, b, c], [_, _, d]) = (crossed.triangles[one], crossed.triangles[other]);
+    (crossed.triangles[one], crossed.triangles[other]) = ([a, b, d], [b, c, d]);
+    let thousand = |n: usize| vec![vec![1000.]; n];
+    for (name, mesh, expected) in [
+        ("two", row(2), thousand(2)),
+        ("three", row(3), thousand(3)),
+        ("four round an edge", round, thousand(4)),
+        ("two diagonals", crossed, thousand(2)),
+        ("a hollow", hollow, vec![vec![1000., -216.], vec![1000.]]),
+    ] {
+        assert_eq!(volumes(&parts_of(&mesh).unwrap()), expected, "{name}");
+        let mut inside_out = mesh.clone();
+        for t in &mut inside_out.triangles {
+            t.swap(1, 2);
+        }
+        let parts = parts_of(&inside_out).unwrap();
+        assert_eq!(volumes(&parts), expected, "{name}, inside out");
+        // turned by the 3-4-5 triangle about z and then about x
+        let mut turned = mesh.clone();
+        for p in &mut turned.positions {
+            let q = Vec3::new(0.6 * p.x - 0.8 * p.y, 0.8 * p.x + 0.6 * p.y, p.z);
+            *p = Vec3::new(q.x, 0.6 * q.y - 0.8 * q.z, 0.8 * q.y + 0.6 * q.z);
+        }
+        assert_eq!(
+            volumes(&parts_of(&turned).unwrap()),
+            expected,
+            "{name}, turned"
+        );
+        let parts = parts_of(&rounded_apart(&mesh)).unwrap();
+        assert_eq!(volumes(&parts), expected, "{name}, rounded apart");
+    }
+}
+
 /// A hollow belongs to the smallest part around it, and a part inside a hollow is a part: a box
 /// with a hollow, in it a smaller box with a hollow of its own, beside a box with two hollows,
 /// whichever comes first in the file.

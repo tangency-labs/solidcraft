@@ -46,8 +46,8 @@ pub struct MeshPart {
 /// together: the parts still have their corners as written, for the fitter to join on their own
 /// scale, and every facet, also the ones that joining folds away ([`owners`]).
 ///
-/// Parts that touch along an edge are told apart; so are parts that pass through each other,
-/// which share no corner.
+/// Parts that touch along an edge or share a whole face are told apart; so are parts that pass
+/// through each other, which share no corner.
 ///
 /// # Errors
 /// A hollow that crosses the outside of a part and lies in no other, a shell wound as a hollow
@@ -242,7 +242,7 @@ fn loses_a_shell(positions: &[Vec3], folded: &[[u32; 3]]) -> bool {
         positions: positions.to_vec(),
         triangles: same.kept,
     };
-    let Some(shells) = shells_of(&mesh) else {
+    let Some(shells) = shells_of(&mesh, Across::Nothing) else {
         return false;
     };
     shells.iter().any(|(shell, closed)| {
@@ -420,18 +420,115 @@ fn encloses(positions: &[Vec3], facets: &[[u32; 3]]) -> bool {
 }
 
 /// The shells of `mesh` where they are all closed ([`shells_of`]), `None` where one is not.
+///
+/// Parts that share a whole face meet with four facets at each side of it. Only where that leaves a shell
+/// open are such sides told apart by where the material lies ([`Across`]): inside the facets, or, for a
+/// mesh written inside out, outside them. The wrong one of the two folds the shared face flat on itself.
+/// Pinned by `parts_that_share_a_whole_face_are_told_apart`.
 fn closed_shells(mesh: &TriMesh) -> Option<Vec<Vec<usize>>> {
-    shells_of(mesh)?
-        .into_iter()
-        .map(|(shell, closed)| closed.then_some(shell))
-        .collect()
+    let closed = |across| -> Option<Vec<Vec<usize>>> {
+        shells_of(mesh, across)?
+            .into_iter()
+            .map(|(shell, closed)| closed.then_some(shell))
+            .collect()
+    };
+    closed(Across::Nothing).or_else(|| {
+        [Across::Inside, Across::Outside]
+            .into_iter()
+            .filter_map(closed)
+            .find(|shells| {
+                shells.iter().all(|shell| {
+                    let facets = shell.iter().filter_map(|&i| mesh.triangles.get(i).copied());
+                    encloses(&mesh.positions, &facets.collect::<Vec<_>>())
+                })
+            })
+    })
+}
+
+/// How [`shells_of`] joins the facets of a side that more than two have.
+#[derive(Clone, Copy, PartialEq)]
+enum Across {
+    /// Not at all: shells that touch along an edge stay apart.
+    Nothing,
+    /// Each with the next one behind it, so that a part's own facets go together.
+    Inside,
+    /// Each with the next one in front of it: the same for a mesh written inside out.
+    Outside,
+}
+
+/// Facets round a side whose directions differ by less than this, in quarter turns, lie on each other.
+const ON_EACH_OTHER: f64 = 1e-9;
+
+/// The facets of `side` in pairs, each with the first facet the turn round the side meets behind it (or in
+/// front of it) that runs the other way along the side: the two bound one wedge of material. Where two
+/// facets lie on each other, the one that ends a wedge comes first. Empty where they do not pair up.
+fn paired(
+    mesh: &TriMesh,
+    side: &[((u32, u32), bool, usize)],
+    across: Across,
+) -> Vec<(usize, usize)> {
+    let all = || -> Option<Vec<(usize, usize)>> {
+        let &((from, to), ..) = side.first()?;
+        let at = |i: u32| mesh.positions.get(i as usize).copied();
+        let (start, end) = (at(from)?, at(to)?);
+        let along = normalize(end - start)?;
+        // which way a facet lies from the side, square to it
+        let lies = |facet: usize| {
+            let corners = mesh.triangles.get(facet)?;
+            let third = *corners.iter().find(|&&c| c != from && c != to)?;
+            let to_it = at(third)? - start;
+            normalize(to_it - along * to_it.dot(along))
+        };
+        let opens = |forward: bool| forward == (across == Across::Inside);
+        let &(_, _, first) = side.iter().find(|&&(_, forward, _)| opens(forward))?;
+        let zero = lies(first)?;
+        // behind a facet that runs forward is `lies x along`; one that runs back, in front of it, turns
+        // the same way
+        let quarter = zero.cross(along);
+        let mut round = side
+            .iter()
+            .filter(|&&(_, _, i)| i != first)
+            .map(|&(_, forward, i)| {
+                let lies = lies(i)?;
+                let (c, s) = (lies.dot(zero), lies.dot(quarter));
+                let s = s / (c.abs() + s.abs());
+                // 0 to 4 in one turn, even near each quarter
+                let turn = match (c >= 0., s >= 0.) {
+                    (false, _) => 2. - s,
+                    (true, true) => s,
+                    (true, false) => 4. + s,
+                };
+                let on_first = !(ON_EACH_OTHER..4. - ON_EACH_OTHER).contains(&turn);
+                let turn = match (on_first, opens(forward)) {
+                    (true, true) => 0.,
+                    (true, false) => 4.,
+                    _ => turn,
+                };
+                Some((turn, opens(forward), i))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        round.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
+        for same in round.chunk_by_mut(|x, y| y.0 - x.0 < ON_EACH_OTHER) {
+            same.sort_by_key(|&(_, opens, _)| opens);
+        }
+        let (mut open, mut pairs) = (vec![first], Vec::new());
+        for (_, opens, i) in round {
+            if opens {
+                open.push(i);
+            } else {
+                pairs.push((open.pop()?, i));
+            }
+        }
+        open.is_empty().then_some(pairs)
+    };
+    all().unwrap_or_default()
 }
 
 /// The shells of `mesh`, each as its triangles, in the order of their first ones, and whether it
 /// is closed: whether it runs along each of its sides as often one way as the other. Else it is
 /// open, or its facets do not agree on which way is out. A side two facets share joins them; one
-/// of more facets, where shells touch along an edge, does not.
-fn shells_of(mesh: &TriMesh) -> Option<Vec<(Vec<usize>, bool)>> {
+/// of more facets, where shells touch along an edge, does as `across` says.
+fn shells_of(mesh: &TriMesh, across: Across) -> Option<Vec<(Vec<usize>, bool)>> {
     // Each facet's sides (the two corners in order, whether the facet runs from the lower one),
     // sorted so that the facets of a side stand together.
     let mut sides: Vec<((u32, u32), bool, usize)> = mesh
@@ -445,11 +542,12 @@ fn shells_of(mesh: &TriMesh) -> Option<Vec<(Vec<usize>, bool)>> {
     sides.sort_unstable();
     let mut beside: Vec<(usize, usize)> = sides
         .chunk_by(|x, y| x.0 == y.0)
-        .filter_map(|side| match side {
-            &[(_, _, a), (_, _, b)] => Some([(a, b), (b, a)]),
-            _ => None,
+        .flat_map(|side| match side {
+            &[(_, _, a), (_, _, b)] => vec![(a, b)],
+            _ if across == Across::Nothing => Vec::new(),
+            _ => paired(mesh, side, across),
         })
-        .flatten()
+        .flat_map(|(a, b)| [(a, b), (b, a)])
         .collect();
     beside.sort_unstable();
     let mut shell_of = vec![None; mesh.triangles.len()];

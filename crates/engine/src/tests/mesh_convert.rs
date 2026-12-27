@@ -1612,6 +1612,24 @@ fn the_parts_of_a_moved_mesh_stand_where_the_mesh_was_shown() {
     }
 }
 
+/// #36008: blocks that stand wall to wall, each side of the shared wall written for both, are bodies of
+/// their own. Such a mesh was refused as "2 separate bodies", which says nothing of what is wrong with it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_of_a_mesh_that_share_a_whole_wall_are_a_body_each() {
+    let block = |x: f64, length: f64| (solidcraft_kernel::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + length, 30., 20.)).unwrap(), false);
+    let mut s = mesh_of_parts(&[block(0., 40.), block(40., 25.), block(65., 10.)]);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","tolerance":"0.01 mm","method":"reconstruct"}));
+    assert_no_errors(&s);
+    let state = s.model.state();
+    let made = state.bodies.iter().map(|b| {
+        let of = solidcraft_kernel::measure(&b.body).unwrap();
+        assert!(!b.body.is_mesh() && b.body.validity().is_empty(), "{}", b.name);
+        (b.name.as_str(), of.volume.round(), of.merged.face_types.get("plane").copied())
+    });
+    assert_eq!(made.collect::<Vec<_>>(), [("Mesh", 24_000., Some(6)), ("Mesh (2)", 15_000., Some(6)), ("Mesh (3)", 6_000., Some(6))]);
+}
+
 /// #36008: every part is made of what the mesh was, as the pieces of a split body are (#30359):
 /// the physical material and the appearance given to the mesh go to each of them. Left with the
 /// first alone, the others would be weighed as the default material. Undo takes them back.

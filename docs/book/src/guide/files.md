@@ -448,8 +448,8 @@ mesh's planar facets when no primitive holds it, or when its neighbours' surface
 near the mesh; the feature's warning counts the facets of both kinds. A mesh of several separate
 parts becomes a solid for each: the first takes the mesh's place and name, the others are new
 bodies named after it (`Mesh (2)`, `Mesh (3)`), with its material and appearance. A hollow closed
-inside a part stays a hollow in its solid. Parts are never joined, also where they touch or pass
-through each other, and when one of them cannot be rebuilt the conversion is refused, naming it.
+inside a part stays a hollow in its solid. Parts are never joined, also where they touch, share a
+whole face or pass through each other, and when one of them cannot be rebuilt the conversion is refused, naming it.
 The painting and fitting come from
 [untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
 
