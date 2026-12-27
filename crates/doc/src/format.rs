@@ -2701,7 +2701,8 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");

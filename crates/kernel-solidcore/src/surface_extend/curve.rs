@@ -38,7 +38,7 @@ use solidcore_record::{Plane, Vec3, brep};
 
 use super::{Attempted, Crossed, ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, FIRST_ROOM, GROW_SAMPLES, REACH, Refusal};
 use super::{
-    connected_faces, continued, edge_middle, extend_meeting, extend_surface, failed, far_edges, grown_in, halts, nearest_boundary_edge, off_seams,
+    connected_faces, continued, edge_middle, extend_meeting, extend_surface, face_origins, failed, halts, nearest_boundary_edge, off_seams,
     on_tolerance, picked_edges, searched,
 };
 use crate::body::Body;
@@ -209,6 +209,25 @@ fn short_of_a_turn(r: Refusal, picked: &[(usize, usize)]) -> Refusal {
     }
 }
 
+/// The far edges of the extension `long` of `body`: those of its faces `faces` with neither end on
+/// `body` within `tol` (as [`super::keeps_far_edge`] tells them of an extension that is cut).
+fn far_edges(body: &Body, long: &Body, faces: &BTreeSet<usize>, tol: f64) -> Result<Vec<crate::EdgeInfo>> {
+    let r = long.record();
+    let edges: BTreeSet<usize> = faces
+        .iter()
+        .filter_map(|f| r.faces.get(*f))
+        .flat_map(|f| &f.loops)
+        .flat_map(|l| match l {
+            brep::Loop::Edges { edges } => edges.as_slice(),
+            brep::Loop::Vertex { .. } => &[],
+        })
+        .map(|u| u.edge as usize)
+        .collect();
+    let off = |p: &Vec3| body.face_at(*p, tol).is_none();
+    let far = long.edges(tol)?.into_iter().filter(|e| edges.contains(&e.index));
+    Ok(far.filter(|e| e.points.first().is_some_and(off) && e.points.last().is_some_and(off)).collect())
+}
+
 /// Whether the curve runs on past the end of the extension `long` of `body`: one of `beside`, the
 /// nearest points of its faces `faces` to the curve's points that lie beside them, is inside a far
 /// edge. One at the end of a far edge is past the extension's side, where no length helps.
@@ -345,7 +364,7 @@ fn why(e: &KernelError) -> String {
 fn lengthened(body: &Body, at: &[Vec3], picked: &[(usize, usize)], length: f64, mode: ExtendMode) -> Attempted<(Body, Vec<usize>)> {
     match continued(body, at, picked, length, mode, false) {
         Ok((long, grown, ..)) => {
-            let faces = grown_in(&long, &grown)?.into_iter().collect();
+            let faces = face_origins(&long)?.into_iter().enumerate().filter(|(_, was)| grown.contains(was)).map(|(f, _)| f).collect();
             Ok((long, faces))
         }
         Err(Refusal::Other(KernelError::Invalid(m))) if mode == ExtendMode::Tangent && m.contains(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
