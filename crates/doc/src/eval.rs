@@ -28953,11 +28953,14 @@ fn combine_copy_leaves_out(doc: &Document, f: &Feature, st: &ModelState, name: &
     split_beside_seed || body_made_by_suppressed_feature(doc, f, name)
 }
 
-/// How far past the box round a part a tool is kept when it is grown, in offsets ([`near_part`]).
+/// How far past the box round a part a tool is kept when it is grown, in offsets, or in rounding
+/// radii where those are larger ([`near_part`]).
 const NEAR_PART: f64 = 10.0;
 
 /// The piece of `tool` near `part`, to be grown by `offset` in its place (#23706): `tool` within
-/// the box round `part` and [`NEAR_PART`] offsets more. `None` where the whole tool is to be grown.
+/// the box round `part` and [`NEAR_PART`] times what moves its ends more: the offset, or the radius
+/// `round` its edges are rounded with where that is larger, as the piece's own ends are rounded
+/// too and must not reach back into the part. `None` where the whole tool is to be grown.
 ///
 /// A modeled thread longer than the part it goes through costs an offset of every turn, and its
 /// ends, where its crest and root run out into slivers, refused the whole cut, though they lie
@@ -28966,20 +28969,18 @@ const NEAR_PART: f64 = 10.0;
 /// tool with such an edge or cone is grown whole.
 ///
 /// Only a tool with a face that is no plane, cylinder, cone, sphere or torus is asked: the offset
-/// of the others is cheap, and stays as it was. Edges rounded with a radius `round` larger than the
-/// offset are asked for on the whole tool too: rounded so, the piece's own ends would reach back
-/// past the margin into the part.
+/// of the others is cheap, and stays as it was.
 ///
 /// # Errors
 /// Only a stop or an internal failure of the kernel ([`ends_the_offset`]); a refusal is `None`.
 fn near_part(tool: &Traced, part: &kernel::Body, offset: f64, round: Option<f64>) -> Result<Option<Traced>> {
     use kernel::{FaceSurface, FaceSurfaceKind};
-    if offset <= 0.0 || round.is_some_and(|r| r > offset) || tool.body.is_mesh() || part.is_mesh() {
+    if offset <= 0.0 || tool.body.is_mesh() || part.is_mesh() {
         return Ok(None);
     }
     let answer = |e: kernel::KernelError| if ends_the_offset(&e) { Err(DocError::Kernel(e)) } else { Ok(None) };
     let near = match part.exact_bounds() {
-        Ok(bounds) => bounds.inflated(NEAR_PART * offset),
+        Ok(bounds) => bounds.inflated(NEAR_PART * offset.max(round.unwrap_or(0.0))),
         Err(e) => return answer(e),
     };
     let all = match tool.body.exact_bounds() {
