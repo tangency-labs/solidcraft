@@ -354,7 +354,7 @@ fn end_net(b: &Body, last: bool) -> Vec<Vec3> {
 /// kernel's same-point tolerance.
 fn one_end(a: &[Vec3], b: &[Vec3], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}");
-    let off = a.iter().zip(b).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+    let off = a.iter().zip(b).map(|(p, q)| (*p - *q).len()).fold(0.0, f64::max);
     assert!(off <= 1e-6, "{what}: {off}");
 }
 
