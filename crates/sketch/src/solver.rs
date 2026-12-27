@@ -5774,7 +5774,9 @@ fn solve_inner(
         if let Some(locks) = locks.as_ref().filter(|l| l.locked_rank > 0) {
             let moves = matches!(pin, Pin::Floating(_));
             for (c, &v) in rest.iter().enumerate() {
+                let near_ok = nearby.as_ref().is_none_or(|n| n.determined.get(c).copied().unwrap_or(true));
                 if !rest_det.get(c).copied().unwrap_or(false)
+                    && near_ok
                     && !(moves && lay.is_point(v))
                     && locks.remaining_null.iter().all(|nv| nv.get(c).copied().unwrap_or(0.0).abs() <= 1e-7)
                     && let Some(slot) = det.get_mut(v)

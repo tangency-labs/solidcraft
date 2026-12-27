@@ -548,7 +548,7 @@ fn duplicate_constraint_beside_second_order_lock_stays_redundant() {
 }
 
 #[test]
-fn line_on_two_equal_circles_with_extra_free_lines_keeps_free_dofs() {
+fn line_on_two_equal_circles_with_extra_free_circles_keeps_free_dofs() {
     let mut sk = Sketch::new();
     let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
     let c2 = sk.add_circle(v(0.0, -20.0), 5.0, None, Some("c2")).unwrap();
@@ -565,11 +565,14 @@ fn line_on_two_equal_circles_with_extra_free_lines_keeps_free_dofs() {
     sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: c2 }, None).unwrap();
     sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
 
-    // Two free lines attached to l1.start add 4 free DOFs in the same connected component.
-    let f1 = sk.add_line(v(-5.0, 0.0), v(-12.0, 4.0), Some(a), None, Some("f1")).unwrap();
-    let f2 = sk.add_line(v(-5.0, 0.0), v(-14.0, -6.0), Some(a), None, Some("f2")).unwrap();
-    let CurveKind::Line { b: p1, .. } = sk.curves[f1].kind else { panic!("line") };
-    let CurveKind::Line { b: p2, .. } = sk.curves[f2].kind else { panic!("line") };
+    // Two free-radius circles constrained through `a` add 2*(3 - 1) = 4 free DOFs directly
+    // inside the same connected residual-block component as `l1` and the tangent constraint.
+    let fc1 = sk.add_circle(v(-15.0, 0.0), 10.0, None, Some("fc1")).unwrap();
+    let fc2 = sk.add_circle(v(-5.0, 12.0), 12.0, None, Some("fc2")).unwrap();
+    let CurveKind::Circle { c: p1, .. } = sk.curves[fc1].kind else { panic!("circle") };
+    let CurveKind::Circle { c: p2, .. } = sk.curves[fc2].kind else { panic!("circle") };
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: fc1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: fc2 }, None).unwrap();
 
     let rep = solve(&mut sk);
     assert!(rep.ok(), "{rep:?}");
@@ -577,6 +580,6 @@ fn line_on_two_equal_circles_with_extra_free_lines_keeps_free_dofs() {
     assert!(rep.redundant.is_empty(), "{rep:?}");
     assert!(rep.point_determined[a], "l1.start determined");
     assert!(rep.point_determined[b], "l1.end determined");
-    assert!(!rep.point_determined[p1], "free endpoint 1 not determined");
-    assert!(!rep.point_determined[p2], "free endpoint 2 not determined");
+    assert!(!rep.point_determined[p1], "free circle center 1 not determined");
+    assert!(!rep.point_determined[p2], "free circle center 2 not determined");
 }
