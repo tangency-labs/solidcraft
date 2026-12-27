@@ -31402,13 +31402,20 @@ fn is_hole_target(st: &ModelState, f: &Feature, b: &ModelBody) -> bool {
 /// the history does not trace, or a face it traces to anything else (a tool's face, edge,
 /// profile or cap), says nothing.
 fn no_face_from_tools(mb: &ModelBody) -> bool {
+    faces_from_tools(mb).is_some_and(|mut faces| faces.next().is_none())
+}
+
+/// The faces of `mb`, in face order, that the feature that made it does not trace to `mb` as it
+/// was before the feature alone ([`no_face_from_tools`]). `None` for a body the history does not
+/// trace face for face.
+fn faces_from_tools(mb: &ModelBody) -> Option<impl Iterator<Item = usize> + '_> {
     use solidcraft_kernel::history::FaceOrigin;
-    let crate::lineage::Made::Traced(lineage) = &mb.made else { return false };
+    let crate::lineage::Made::Traced(lineage) = &mb.made else { return None };
     if lineage.history.faces.len() != mb.body.face_count() {
-        return false;
+        return None;
     }
     let own: Vec<bool> = lineage.operands.iter().map(|op| matches!(op.as_ref(), crate::lineage::Operand::Body(n) if *n == mb.name)).collect();
-    lineage.history.faces.iter().all(|face| {
+    let from_itself = move |face: &solidcraft_kernel::history::FaceProv| {
         !face.origins.is_empty()
             && face.origins.iter().all(|origin| match *origin {
                 FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => {
@@ -31416,6 +31423,24 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
                 }
                 _ => false,
             })
+    };
+    Some(lineage.history.faces.iter().enumerate().filter(move |(_, face)| !from_itself(face)).map(|(fi, _)| fi))
+}
+
+/// The most faces [`a_tool_face_lies_off`] asks about.
+const TOOL_FACES_ASKED: usize = 8;
+
+/// Whether a face a tool left on `new` lies off the boundary of `old`, the body before the
+/// feature, proved at one point inside the face ([`Body::classify_point`], at the body's own
+/// tolerance): the boundary of the material is now where it was not, so `new` is not the same
+/// material. `false` proves nothing: the faces asked about lie on `old`'s own faces, or the
+/// kernel places no point.
+fn a_tool_face_lies_off(old: &Body, new: &ModelBody) -> bool {
+    use kernel::PointClass as P;
+    faces_from_tools(new).is_some_and(|faces| {
+        faces
+            .take(TOOL_FACES_ASKED)
+            .any(|fi| new.body.point_inside_face(fi).and_then(|p| old.classify_point(p)).is_ok_and(|class| matches!(class, P::Inside | P::Outside)))
     })
 }
 
@@ -31567,7 +31592,9 @@ fn new_surface_test<'a>(old: &'a Body, new: &'a Body, hints: &'a [Option<usize>]
 /// Whether a cut left every body in `before` with the same material as before: identical body,
 /// or no new face surface and either every face traced to the body itself or the exact same
 /// volume (#9969, #18825). Measuring volumes takes far longer than the cut, so it runs only when
-/// a body was rebuilt without a new surface and with a tool-traced face.
+/// a body was rebuilt without a new surface and with a tool-traced face, and no such face proves
+/// the change by itself (#35894): a slot in line with an earlier one has its walls in the earlier
+/// slot's planes, but where there was material before ([`a_tool_face_lies_off`]).
 fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
     if before.is_empty() || st.bodies.len() != before.len() {
         return false;
@@ -31589,7 +31616,7 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
                 && !old.is_mesh()
                 && !has_a_new_surface(old, &b.body, &own_face_hints(b))
                 && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
-                    || same_volume(old, &b.body)))
+                    || !a_tool_face_lies_off(old, b) && same_volume(old, &b.body)))
     })
 }
 
