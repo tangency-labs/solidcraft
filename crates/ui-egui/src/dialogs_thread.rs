@@ -287,6 +287,13 @@ fn group_label(group: ThreadGroup) -> &'static str {
     }
 }
 
+/// The Designation row: a thread's name typed out (`M5`, `1/4-20 UNC`), with its tooltip.
+fn designation_text(host: &mut impl ToolBody, id: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
+    let mut changed = false;
+    let enter = render(host, [Field::tracked_text(id, "Designation", value, placeholder, &mut changed).with_help(tr!("thread.designation_tip"))]);
+    (enter, changed)
+}
+
 fn tracked_text(host: &mut impl ToolBody, id: &str, label: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
     let mut changed = false;
     let enter = render(host, [Field::tracked_text(id, label, value, placeholder, &mut changed)]);
@@ -314,7 +321,8 @@ fn series_row(host: &mut impl ToolBody, id: &str, offered: &[ThreadItem], series
     // A long list under its groups' headings, opening at its choice (`dropdown` opens at the top).
     render(
         host,
-        [Field::content(id, Content::GroupedChoice { label: "thread.series", selected: &mut selected, options: &labels, headings: &headings })],
+        [Field::content(id, Content::GroupedChoice { label: "thread.series", selected: &mut selected, options: &labels, headings: &headings })
+            .with_help(tr!("thread.series_tip"))],
     );
     match listed.get(selected).filter(|_| selected != before) {
         Some(c) => {
@@ -394,11 +402,21 @@ impl HoleThreadDraft {
     /// The size of the draft's diameter and pitch, as the thread service writes a size of its
     /// series by its numbers (`write_size`: the listed size where one matches, `M8` and not
     /// M8x1.25, else the family's spelling, `M8.5x1`), into `authored`; or why there is none.
-    /// Authored designation text is never rewritten just by displaying a dialog.
+    /// Authored designation text is never rewritten just by displaying a dialog. A bare number is in
+    /// the design's unit, and a parameter without a unit is in mm, as in the Custom series' rows
+    /// ([`CustomRows`]).
     fn update(&mut self, doc: &Document, authored: &mut String) {
         let candidate = || -> Result<String, String> {
-            let d = doc.eval(&self.diameter, solidcraft_engine::doc::expr::Kind::Length).map_err(|e| format!("nominal diameter: {e}"))?;
-            let p = doc.eval(&self.pitch, solidcraft_engine::doc::expr::Kind::Length).map_err(|e| format!("pitch: {e}"))?;
+            use solidcraft_engine::doc::expr::{self, Kind as Quantity};
+            let length = |text: &str| {
+                if expr::references(text).is_empty() {
+                    crate::length_input::eval(doc, text, Quantity::Length)
+                } else {
+                    doc.eval(text, Quantity::Length)
+                }
+            };
+            let d = length(&self.diameter).map_err(|e| format!("nominal diameter: {e}"))?;
+            let p = length(&self.pitch).map_err(|e| format!("pitch: {e}"))?;
             let refused = "use a positive nominal diameter and a pitch smaller than it";
             let text = kernel_threads::write_size(self.series, d, p).map_err(|_| refused)?;
             thread(&text).ok_or(refused)?;
@@ -485,7 +503,7 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         enter |= size_rows(host, doc, series, opts);
     }
     let hint = if custom { tr!("thread.custom_hint") } else { "M5, M5x0.5, 1/4-20 UNC" };
-    let (submitted, changed) = tracked_text(host, "hole_thread_designation", "Designation", &mut opts.thread, hint);
+    let (submitted, changed) = designation_text(host, "hole_thread_designation", &mut opts.thread, hint);
     enter |= submitted;
     if changed {
         if evaluated_designation(doc, &opts.thread) != opts.thread {
@@ -587,7 +605,8 @@ fn size_rows(host: &mut impl ToolBody, doc: &Document, series: ThreadItem, opts:
         let shown = selected;
         render(
             host,
-            [Field::content("hole_thread_size", Content::GroupedChoice { label: "Size", selected: &mut selected, options: &labels, headings: &[] })],
+            [Field::content("hole_thread_size", Content::GroupedChoice { label: "Size", selected: &mut selected, options: &labels, headings: &[] })
+                .with_help(tr!("thread.size_tip"))],
         );
         if selected != shown {
             match selected.checked_sub(first).and_then(|i| listed.get(i)) {
@@ -727,7 +746,7 @@ fn class_choice(host: &mut impl ToolBody, id: &str, offered: &[String], class: &
     labels.extend(other.as_deref());
     let mut selected = class.as_deref().and_then(|c| labels.iter().skip(1).position(|l| *l == c)).map_or(0, |i| i + 1);
     let before = selected;
-    render(host, [Field::choice(id, "thread.class", &mut selected, &labels).enabled(!written)]);
+    render(host, [Field::choice(id, "thread.class", &mut selected, &labels).enabled(!written).with_help(tr!("thread.class_tip"))]);
     if selected != before {
         *class = labels.get(selected).filter(|_| selected > 0).map(|c| (*c).to_string());
     }
@@ -1209,9 +1228,13 @@ pub(crate) fn rows(
 
     let before = designation.trim().is_empty() || suggested.as_deref() == Some(designation.as_str());
     let mut automatic = before;
-    let mut options = vec![Field::toggle("modeled", "Modeled", modeled)];
+    let mut options = vec![Field::toggle("modeled", "Modeled", modeled).with_help(tr!("thread.modeled_tip"))];
     if !custom {
-        options.push(Field::toggle("automatic", "Automatic size", &mut automatic).enabled(!designation.trim().is_empty()));
+        options.push(
+            Field::toggle("automatic", "Automatic size", &mut automatic)
+                .enabled(!designation.trim().is_empty())
+                .with_help(tr!("thread.automatic_tip")),
+        );
     }
     render(host, [Field::section("thread_options", "Options", true, options)]);
     reset |= automatic && !before;
@@ -1239,7 +1262,7 @@ pub(crate) fn rows(
         }
         tr!("thread.fits_the_face", example = &example(s, internal == Some(true)))
     };
-    let (submitted, changed) = tracked_text(host, "thread_designation", "Designation", designation, &hint);
+    let (submitted, changed) = designation_text(host, "thread_designation", designation, &hint);
     enter |= submitted;
     if let Some(at) = crate::scenario::handle_at("dialog:Designation") {
         crate::scenario::publish_handle("dialog:thread_size", at);
@@ -1276,7 +1299,7 @@ pub(crate) fn rows(
 
     let extents: Vec<&str> = EXTENTS.iter().map(|x| x.0).collect();
     let extent = o.extent;
-    render(host, [Field::choice("thread_extent", "Extent", &mut o.extent, &extents).reveals(&[UP_TO])]);
+    render(host, [Field::choice("thread_extent", "Extent", &mut o.extent, &extents).reveals(&[UP_TO]).with_help(tr!("thread.extent_tip"))]);
     if o.extent == LENGTH {
         if extent != LENGTH && length.trim().is_empty() {
             *length = "10 mm".into();
@@ -2073,6 +2096,35 @@ mod contribution_tests {
         }
         assert!(apply_commands(&app, &dialog).is_err());
     }
+    /// A bare number in the Nominal diameter and Pitch of a tapped hole's Custom size is in the
+    /// design's unit, as the Custom series' rows and every other length field read it: `0.25` in an
+    /// inch design is a quarter inch, not 0.25 mm.
+    #[test]
+    fn a_custom_hole_thread_size_reads_bare_numbers_in_the_design_unit() {
+        for (units, diameter, pitch, major, step) in [
+            ("in", "0.25", "0.05", 6.35, 1.27),
+            ("in", "1/4", "1/20", 6.35, 1.27),
+            ("mm", "8.5", "1", 8.5, 1.0),
+            ("in", "8.5 mm", "1 mm", 8.5, 1.0),
+            // A parameter without a unit is in mm in a thread's size, whatever the design's unit.
+            ("in", "BoltD", "BoltP", 8.5, 1.0),
+            ("in", "BoltD", "0.05", 8.5, 1.27),
+        ] {
+            let (mut app, mut dialog) = hole();
+            app.run("document.units", json!({"units": units})).unwrap();
+            app.run("parameters.add", json!({"name": "BoltD", "expression": "8.5", "unit": ""})).unwrap();
+            app.run("parameters.add", json!({"name": "BoltP", "expression": "1", "unit": ""})).unwrap();
+            let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("not a hole") };
+            let mut draft = HoleThreadDraft::new(&opts.thread);
+            draft.diameter = diameter.into();
+            draft.pitch = pitch.into();
+            draft.update(&app.session.doc, &mut opts.thread);
+            assert_eq!(draft.error, None, "{units}: {diameter} x {pitch}");
+            let t = thread(&opts.thread).unwrap();
+            assert!((t.major_diameter - major).abs() < 1e-9 && (t.pitch - step).abs() < 1e-9, "{units}: {diameter} x {pitch}: {t:?}");
+        }
+    }
+
     #[test]
     fn contribution_tapped_holes_derive_the_drill_from_the_catalogue() {
         for (designation, expected) in [("M5", 4.2), ("M6x1", 5.0), ("M5x0.5", 4.5)] {

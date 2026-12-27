@@ -647,6 +647,80 @@ fn a_hair_step_heals_where_the_tolerance_covers_a_real_gap() {
     assert!(after.edges.iter().all(|e| e.tolerance < TOLS.edge));
 }
 
+/// A 10 mm box whose top has `steps` hair steps ([`hair_step_box`]), up and down in turn, and
+/// whose bottom is a zigzag of `teeth` ridges: the body grows with `teeth` while the faces
+/// around each step, the tops and risers beside it and the two sides, stay the same.
+fn hair_steps_on_ridges(step: f64, steps: usize, teeth: usize, tols: Tols) -> Record {
+    // the top's outline from front to back
+    let mut top = vec![[0.0, 10.0]];
+    for i in 0..steps {
+        let y = 10.0 * (i + 1) as f64 / (steps + 1) as f64;
+        let (from, to) = if i % 2 == 0 { (0.0, step) } else { (step, 0.0) };
+        top.extend([[y, 10.0 + from], [y, 10.0 + to]]);
+    }
+    let end = if steps.is_multiple_of(2) { 0.0 } else { step };
+    top.push([10.0, 10.0 + end]);
+    let mut corners: Vec<[f64; 3]> = [0.0, 10.0]
+        .iter()
+        .flat_map(|&x| top.iter().map(move |&[y, z]| [x, y, z]))
+        .collect();
+    // the folds of the bottom, along the front and then the back
+    let (n, folds) = (top.len(), 2 * teeth + 1);
+    let (front, back) = (corners.len(), corners.len() + folds);
+    for y in [0.0, 10.0] {
+        for i in 0..folds {
+            let x = 10.0 * i as f64 / (folds - 1) as f64;
+            corners.push([x, y, if i % 2 == 0 { 0.0 } else { 1.0 }]);
+        }
+    }
+    let mut cycles: Vec<Vec<usize>> = (0..n - 1)
+        .map(|j| vec![j, n + j, n + j + 1, j + 1])
+        .collect();
+    // (each starts between two square sides, so its plane is read from a square corner)
+    let right = [back - 1, back + folds - 1].into_iter();
+    cycles.push(right.chain((n..2 * n).rev()).collect());
+    cycles.push([front].into_iter().chain(0..n).chain([back]).collect());
+    cycles.push([0].into_iter().chain(front..back).chain([n]).collect());
+    let behind = [2 * n - 1].into_iter().chain((back..back + folds).rev());
+    cycles.push(behind.chain([n - 1]).collect());
+    cycles.extend((0..folds - 1).map(|i| vec![front + i, back + i, back + i + 1, front + i + 1]));
+    let cycles: Vec<&[usize]> = cycles.iter().map(Vec::as_slice).collect();
+    polyhedron(&corners, &cycles, tols)
+}
+
+/// The heal of three hair steps copies, to be able to put a refused edit back, the records its
+/// nine edits write and not the body for each of them (#36256). A body with 112 faces more
+/// adds only the two uses of each of these faces, copied once for the whole heal: the first
+/// face a shell loses gives every face use of the shell its links
+/// (`topology::shell::faceuse_sibling_links`). The steps heal the same way on both bodies:
+/// their six end edges squeezed, the three risers collapsed.
+#[test]
+fn the_records_a_heal_copies_to_undo_its_edits_do_not_grow_with_edits_times_body() {
+    use solidcore::heal::tolerance_defects::heal_short_edges_and_slivers;
+    use solidcore::topology::brep::p3::edit_brep;
+    let heal = |teeth: usize| {
+        let rec = hair_steps_on_ridges(3e-4, 3, teeth, TOLS);
+        let mut k = solidcore::Kernel::default();
+        let (mut b, _) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let faces = b.faces().len();
+        k.work_counters.reset();
+        let healed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_short_edges_and_slivers(k, b, scope.env)
+        })
+        .unwrap();
+        assert_eq!((healed.squeezed.len(), healed.collapsed.len()), (6, 3));
+        assert_eq!(b.faces().len(), faces - 3);
+        (faces as u64, k.work_counters.heal_undo_records())
+    };
+    let (small, copied) = heal(8);
+    let (large, copied_large) = heal(64);
+    assert_eq!((small, large), (27, 139));
+    assert!(copied > 0);
+    assert_eq!(copied_large - copied, 2 * (large - small));
+    // and the whole heal: three faces fewer, the check passes
+    heals(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), [24, 66, 44]);
+}
+
 /// The hair step ending in a 45° cap at the right face: four short edges squeezed (the cap's
 /// sides and the riser's ends), and two slivers collapsed (the cap, then the riser).
 #[test]
@@ -3632,11 +3706,10 @@ fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
     assert_eq!(after, before);
 }
 
-#[test]
-fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
-    // Closed unit cube where one bottom-front edge carries a short foldback hook near its end
-    // vertex (amplitude ~0.5 * solidcore edge_tol, shorter than edge_tol so splitting is invalid).
-    // Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13 initially.
+/// Closed unit cube where one bottom-front edge carries a short foldback hook near its end
+/// vertex (amplitude about half the edge tolerance: shorter than the tolerance, so splitting is
+/// invalid). Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13.
+fn cube_with_a_hooked_edge() -> Record {
     let tols = Tols {
         body: 1e-4,
         edge: 1e-2,
@@ -3651,7 +3724,7 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
                 if (start == [0.0, 0.0, 0.0] && end == [1.0, 0.0, 0.0])
                 || (start == [1.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
         })
-        .expect("bottom-front edge") as u32;
+        .unwrap() as u32;
     let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
         unreachable!()
     };
@@ -3709,7 +3782,12 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
             }
         }
     }
+    rec
+}
 
+#[test]
+fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
+    let rec = cube_with_a_hooked_edge();
     let (body, order) = Body::from_record(&rec, true).unwrap();
     let before_chk = body.check(CheckLevel::All).unwrap();
     assert!(
@@ -5996,4 +6074,144 @@ fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
         cusp_rec.edges.iter().any(|e| e.tolerance < 0.012),
         "expected at least one non-cusp edge to tighten below 0.012"
     );
+}
+
+/// A caller that runs a heal's work beside it on a thread of its own ([`solidcore_ops::heal::Join`]).
+struct OnAThread;
+
+impl solidcore_ops::heal::Join for OnAThread {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        std::thread::scope(|s| {
+            let beside = s.spawn(there);
+            here();
+            beside.join().unwrap();
+        });
+    }
+}
+
+/// A caller that never runs the work beside: the heal works it out itself.
+struct NotBeside;
+
+impl solidcore_ops::heal::Join for NotBeside {
+    fn join(&self, here: &mut dyn FnMut(), _there: &mut (dyn FnMut() + Send)) {
+        here();
+    }
+}
+
+/// The tolerance heal and the cusp heal, given a caller that runs their check and the proof of
+/// their result beside their edit (or one that does not run it), answer as without: the same
+/// report, record and face sources, for a body they heal, one they heal nothing on (the work
+/// beside is then dropped), and one that passes.
+#[test]
+fn a_heal_whose_check_is_worked_out_beside_it_answers_as_without() {
+    let bodies = [
+        hair_step_box(3e-4, TOLS),
+        hair_step_box_with_cap(3e-4, TOLS),
+        polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS),
+    ];
+    for rec in bodies {
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let alone = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        // With no work beside anywhere (a stop that counts its polls declines the kernel's
+        // workers too): the same answer.
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let serial = solidcore_ops::cancel::within(&counted, || {
+            solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap()
+        });
+        assert_eq!(serial.1, alone.1);
+        assert_eq!(
+            serial.0.as_ref().map(|h| (&h.record, &h.face_source)),
+            alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+        );
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_tolerance_defects_beside(&body, &order, Some(join))
+                    .unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+        let alone = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_curve_cusps_beside(&body, &order, Some(join)).unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+    }
+}
+
+/// [`OnAThread`], counting the times a heal asks for it.
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl solidcore_ops::heal::Join for Counted {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OnAThread.join(here, there);
+    }
+}
+
+/// Work beside a heal would spend a fuel tank of its own, so under a fuel limit neither heal asks
+/// its caller for any: each answers as without a caller that runs it, and runs out of fuel at the
+/// same limit.
+#[test]
+fn a_heal_under_a_fuel_limit_asks_for_no_work_beside_it() {
+    use solidcore_ops::fuel::{within, Fuel};
+    use solidcore_ops::heal::{
+        heal_curve_cusps_beside, heal_tolerance_defects_beside, HealedBody, Join,
+    };
+    use solidcore_ops::Error;
+
+    type Told = Result<(bool, String), Error>;
+    fn told<R: std::fmt::Debug>(made: Result<(Option<HealedBody>, R), Error>) -> Told {
+        made.map(|(healed, report)| {
+            let healed = healed.map(|h| (h.record, h.face_source));
+            (healed.is_some(), format!("{healed:?} {report:?}"))
+        })
+    }
+    let (wide, wide_order) = Body::from_record(&hair_step_box(3e-4, TOLS), true).unwrap();
+    let (hooked, hooked_order) = Body::from_record(&cube_with_a_hooked_edge(), true).unwrap();
+    let tolerances =
+        |join: Option<&dyn Join>| told(heal_tolerance_defects_beside(&wide, &wide_order, join));
+    let cusps =
+        |join: Option<&dyn Join>| told(heal_curve_cusps_beside(&hooked, &hooked_order, join));
+
+    for heal in [&tolerances as &dyn Fn(Option<&dyn Join>) -> Told, &cusps] {
+        let beside = |fuel| {
+            let join = Counted::default();
+            let made = within(fuel, || heal(Some(&join)));
+            (made, join.0.into_inner())
+        };
+        let alone = |limit| within(Fuel::Limit(limit), || heal(None));
+        let runs_out = |limit| matches!(alone(limit), Err(Error::OutOfFuel { .. }));
+        // the least limit the heal fits in
+        let (mut short, mut fits) = (0, 1);
+        while runs_out(fits) {
+            (short, fits) = (fits, 2 * fits);
+        }
+        while fits - short > 1 {
+            let mid = (short + fits) / 2;
+            if runs_out(mid) {
+                short = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        let whole = alone(fits);
+        assert!(whole.as_ref().unwrap().0, "healed at the limit {fits}");
+        for limit in [1, short / 2, short, fits, 2 * fits] {
+            assert_eq!(
+                beside(Fuel::Limit(limit)),
+                (alone(limit), 0),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(beside(Fuel::Unlimited), (whole, 1));
+    }
 }
