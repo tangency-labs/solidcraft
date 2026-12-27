@@ -15432,3 +15432,32 @@ fn a_corner_off_its_edges_ends_stays_sound_in_our_own_export() {
         }
     }
 }
+
+/// A ball whose seam and pole vertices lie off its sphere, by less than its file states but more
+/// than a quarter of it, stays sound in our own export (#42543): that leaves the seam out, so the
+/// accuracy it states has to cover the lone pole vertex by itself.
+#[test]
+fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
+    let (r, accuracy) = (10.0, 1e-3);
+    for off in [2e-4, 5e-4] {
+        let text = seam_sphere_step(Vec3::ZERO, r + off, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+        let sphere = format!("SPHERICAL_SURFACE('',#4,{:.16})", r + off);
+        assert!(text.contains(&sphere) && text.contains("(#21),$)"), "{text}");
+        let context = format!(
+            "#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#41=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#42=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n#43=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({accuracy:?}),#40,'distance_accuracy_value','');\n#44=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#43))GLOBAL_UNIT_ASSIGNED_CONTEXT((#40,#41,#42))REPRESENTATION_CONTEXT('',''));\n"
+        );
+        let mut text = text
+            .replace(&sphere, &format!("SPHERICAL_SURFACE('',#4,{r:?})"))
+            .replace("(#21),$)", "(#21),#44)")
+            .replace(TAIL, &format!("{context}{TAIL}"));
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed && imp.bodies[0].refused.is_none(), "{off}, trip {trip}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{off}, trip {trip}: {:?}", imp.warnings);
+            assert!(rel(measure(body).unwrap().volume, 4.0 / 3.0 * std::f64::consts::PI * r * r * r) < 1e-3, "{off}, trip {trip}");
+            text = step_export(&[body], "ball").unwrap();
+            assert_eq!((text.matches("VERTEX_LOOP(").count(), text.matches("EDGE_CURVE(").count()), (1, 0), "{off}, trip {trip}: {text}");
+        }
+    }
+}

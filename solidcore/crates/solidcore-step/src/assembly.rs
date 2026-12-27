@@ -101,7 +101,7 @@ struct UseEndNeed {
 
 /// The least record tolerance the record check takes for a vertex at `at` with a gap of `gap`: the
 /// kernel's zone is half of it.
-pub(crate) fn least_vertex_tolerance(gap: f64, at: Vec3) -> f64 {
+fn least_vertex_tolerance(gap: f64, at: Vec3) -> f64 {
     2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, solidcore::geom::vector3d::Vec3::new(at.x, at.y, at.z))
 }
 
@@ -152,7 +152,8 @@ const STATED_GAP_MARGIN: f64 = 1.02;
 /// check asks: `own`, or more where a vertex lies off its edges' ends, or a lone vertex loop's off
 /// its face, by a gap the reader covers only up to the stated accuracy ([`cover_use_ends`]). A
 /// use ends at the nearest point of its face's surface here: the reader makes the pcurves again.
-/// Every edge counts as written; the writer leaves a ball's seam out only where it is not needed.
+/// A whole ball's seam may be left out of the file, so its ends count by their distance from the
+/// poles alone, not by what the seam's own gap would cover.
 pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
     let nearest = |surface: &SurfaceEval, p: Vec3, near: Option<[f64; 2]>| surface.project(p, near, f64::INFINITY).and_then(|q| surface.point(q));
     let at_ends =
@@ -163,7 +164,25 @@ pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
         let surface = SurfaceEval::new(face.parameters()).ok()?;
         Some(least_vertex_tolerance(nearest(&surface, p, None)?.dist(p), p))
     });
-    at_ends.chain(alone).filter(|least| *least > own).map(|least| STATED_GAP_MARGIN * least).fold(own, f64::max)
+    let poles = brep.faces.iter().filter_map(|face| ball_seam(brep, face)).flat_map(|(ends, poles)| {
+        ends.into_iter().filter_map(move |v| {
+            let p = v3(brep.vertices.get(v as usize)?.point);
+            Some(least_vertex_tolerance(poles.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min), p))
+        })
+    });
+    at_ends.chain(alone).chain(poles).filter(|least| *least > own).map(|least| STATED_GAP_MARGIN * least).fold(own, f64::max)
+}
+
+/// The ends of the one edge that bounds a face on a whole sphere, run there and back, and the
+/// sphere's two poles.
+fn ball_seam(brep: &Brep, face: &Face) -> Option<([u32; 2], [Vec3; 2])> {
+    let (BSurface::Sphere { frame, radius }, [Loop::Edges { edges }]) = (&face.surface, face.loops.as_slice()) else { return None };
+    let [first, second] = edges.as_slice() else { return None };
+    if first.edge != second.edge {
+        return None;
+    }
+    let (o, z) = (v3(frame.origin), v3(frame.x_axis).cross(v3(frame.y_axis)));
+    Some((brep.edges.get(first.edge as usize)?.vertices, [o + z * *radius, o - z * *radius]))
 }
 
 /// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the

@@ -634,7 +634,7 @@ const LOOSEST_OVER_ACCURACY: f64 = 100.0;
 /// body. The loosest tolerance itself merged every detail smaller than one loose corner's gap
 /// (#42543). The record's alone may be so much finer than a loose edge (#11997), or than a
 /// vertex's gap (#22579), that a reader refuses the body.
-pub(super) fn accuracy(r: &Brep) -> f64 {
+fn accuracy(r: &Brep) -> f64 {
     let own = if r.tolerance.is_finite() { r.tolerance.max(MIN_UNCERTAINTY) } else { MIN_UNCERTAINTY };
     let loosest = r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).filter(|t| t.is_finite()).fold(own, f64::max);
     if loosest <= own {

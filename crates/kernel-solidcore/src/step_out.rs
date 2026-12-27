@@ -365,39 +365,6 @@ mod tests {
         assert_eq!(stated(&text), vec![own]);
     }
 
-    /// A ball whose seam ends lie off its poles reads back whole and sound (#42543): its seam is
-    /// left out for a lone pole vertex only where the stated accuracy covers that vertex. The ends
-    /// lie off with the seam (the edge off the sphere) and without it; the last ball's by less
-    /// than the accuracy it states, but more than a quarter of it.
-    #[test]
-    fn a_ball_with_loose_poles_reads_back_whole() {
-        let r = 10.0;
-        for (off, tolerance, seam_too) in [(1e-3, None, true), (1e-3, None, false), (5e-4, Some(1e-3), true)] {
-            let what = format!("off {off}, body {tolerance:?}, seam {seam_too}");
-            let mut record = crate::sphere(Vec3::ZERO, r).unwrap().record().clone();
-            record.tolerance = tolerance.unwrap_or(record.tolerance);
-            for v in &mut record.vertices {
-                v.point = v.point.map(|x| x * (1.0 + off / r));
-                v.tolerance = 6.0 * off;
-            }
-            for e in &mut record.edges {
-                e.tolerance = 3.0 * off;
-                let solidcore_record::brep::Curve::Circle { radius, .. } = &mut e.curve else { panic!("{:?}", e.curve) };
-                if seam_too {
-                    *radius += off;
-                }
-            }
-            let ball = crate::Body::from_record(record).unwrap();
-            assert_eq!(crate::validation::failing_check(&ball).unwrap(), crate::validation::Checked::Passed, "{what}: as made");
-            let read = crate::step_import(&crate::step_export(&[&ball], "test").unwrap()).unwrap();
-            assert!(read.bodies.len() == 1 && read.bodies[0].closed && read.bodies[0].refused.is_none(), "{what}: {:?}", read.warnings);
-            let back = &read.bodies[0].body;
-            assert_eq!(crate::validation::failing_check(back).unwrap(), crate::validation::Checked::Passed, "{what}: {:?}", read.warnings);
-            let (volume, want) = (crate::measure(back).unwrap().volume, 4.0 / 3.0 * std::f64::consts::PI * r * r * r);
-            assert!((volume / want - 1.0).abs() < 1e-3, "{what}: {volume} for {want}");
-        }
-    }
-
     /// Each body comes back as accurate as it was written, whatever is beside it: a box written
     /// beside a box whose edge may lie 0.3 mm off its faces was read back at 0.3 mm (the file
     /// stated one uncertainty, the loosest), and so was every body of an Insert Design beside
