@@ -69,13 +69,9 @@ struct Refusal {
 
 fn round(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64) -> Result<(), Refusal> {
     let e = pick(k, b, at);
-    round_edges(k, b, &[e], r)
-}
-
-fn round_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], r: f64) -> Result<(), Refusal> {
     let mut session = FilletSession::new(k, b).unwrap();
     session
-        .prepare_constant_radius_edges(k, edges, r, 1, 2, 0.0)
+        .prepare_constant_radius_edges(k, &[e], r, 1, 2, 0.0)
         .unwrap();
     session.do_fillet(k).map_err(|_| {
         let info = session.error_info();
@@ -84,9 +80,20 @@ fn round_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], r: f64) -> Result
             reason: info.no_room_reason(),
             fit: session
                 .fit_size()
-                .map(|f| (f.size, f.kind, f.edge.is_some_and(|e| edges.contains(&e)))),
+                .map(|f| (f.size, f.kind, f.edge == Some(e))),
         }
     })
+}
+
+/// The same round on several edges at once; the refusal's words where there is one.
+fn round_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], r: f64) -> Result<(), String> {
+    let mut session = FilletSession::new(k, b).unwrap();
+    session
+        .prepare_constant_radius_edges(k, edges, r, 1, 2, 0.0)
+        .unwrap();
+    session
+        .do_fillet(k)
+        .map_err(|_| session.error_info().comment.clone())
 }
 
 /// A round wider than the rim it rounds: a ball of r2 inside a pin of radius R < 2 (the
@@ -268,7 +275,7 @@ fn a_pin_joined_from_a_cylinder_and_a_cone_takes_the_round_of_a_turned_one() {
                     rim.reverse();
                 }
                 round_edges(&mut k, &mut b, &rim, radius)
-                    .map_err(|r| format!("r{radius}, turn {turn}: {}", r.comment))
+                    .map_err(|why| format!("r{radius}, turn {turn}: {why}"))
                     .unwrap();
                 assert!(is_manifold_solid(&b).unwrap());
                 let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
