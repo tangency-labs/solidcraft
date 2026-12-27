@@ -171,6 +171,15 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
 }
 
 impl RimRound {
+    /// The same rim with its ring's seam on the other side, in the middle of the picked pieces.
+    #[must_use]
+    pub fn seam_across(&self) -> Self {
+        Self {
+            seam: self.seam * -1.0,
+            ..*self
+        }
+    }
+
     /// Which of the rim's surfaces face `f` of `b` lies on, and whether its material is on the
     /// rim's side of it.
     ///

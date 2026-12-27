@@ -14,7 +14,7 @@ use super::{
     blend_expect, chamfer_sides_once, done, first_faces, run_out_mark, solids_and_shells,
     without_run_out_marks, Along, InTurn, RunOutMade, RUN_OUT_MADE_ID,
 };
-use crate::body::{make_box, Body, Contract, FinishJudge};
+use crate::body::{make_box, Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
@@ -95,6 +95,53 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
     Ok(marked.then_some(taken))
 }
 
+/// `part` less what the chamfer of the whole of `rim` takes off its ring, with the faces made by
+/// index in the result's native face list. `None` where that is not the chamfer asked for
+/// ([`chamfer_round_the_rim`]).
+///
+/// # Errors
+/// The kernel's errors from the ring and the booleans; the refusals of the ring's chamfer; the
+/// contract's refusals.
+fn cut_round(
+    part: &Body,
+    rim: &RimRound,
+    on: [f64; 2],
+    expect: Expect,
+    contract: Contract,
+    turned_over: usize,
+) -> Result<Option<(Body, Vec<usize>)>> {
+    let Some(taken) = taken(rim, on)? else {
+        return Ok(None);
+    };
+    match boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? {
+        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
+        _ => return Ok(None),
+    }
+    let whole = solids_and_shells(part)?;
+    let Some(out) = boolean(part.copy()?, taken, BooleanOp::Subtract)? else {
+        return Ok(None);
+    };
+    if solids_and_shells(&out)? != whole {
+        return Ok(None);
+    }
+    let made = with_body("rim_round", &out, |k, b| {
+        if rim.turned_over(k, b)? != turned_over {
+            return Ok(Ok(None));
+        }
+        if let Err(e) = done(k, b, expect, contract)? {
+            return Ok(Err(e));
+        }
+        let faces = b.face_list().iter().copied().enumerate();
+        let made: Vec<usize> = faces
+            .filter(|&(_, f)| run_out_mark(b, f).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        without_run_out_marks(b)?;
+        Ok(Ok::<_, Error>(Some(made)))
+    })??;
+    Ok(made.filter(|made| !made.is_empty()).map(|made| (out, made)))
+}
+
 /// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
 /// `sizes`, as what the chamfer of the whole rim they lie on takes off ([`plan`]). The faces made
 /// are returned by index in `body`'s native face list. `None`, `body` untouched, where that is
@@ -103,6 +150,11 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
 /// ([`RimRound::has_room`]); the ring's chamfer takes two separate pieces off
 /// the part, or none; the part has material standing past an end of the rim, which the chamfer
 /// would run in under ([`RimRound::turned_over`]); the part comes apart, or a hollow in it opens.
+///
+/// The ring's seam goes where the part has none of the rim. Where the chamfer's two ends only just
+/// meet, they meet there, and what the chamfer keeps of the seam is a point or an edge too short to
+/// be one. So where the part made with it fails, it is made once more with the seam across, in the
+/// middle of the picked pieces ([`RimRound::seam_across`]).
 ///
 /// # Errors
 /// The kernel's errors from the reads, the ring and the booleans; the refusals of the ring's
@@ -179,36 +231,18 @@ pub(super) fn chamfer_round_the_rim(
     let Some((rim, on, expect, turned_over)) = planned else {
         return Ok(None);
     };
-    let Some(taken) = taken(&rim, on)? else {
-        return Ok(None);
+    let build = |rim: &RimRound| cut_round(&snapshot, rim, on, expect, contract, turned_over);
+    let first = build(&rim);
+    let ends = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let made = match first {
+        Err(e) if !ends(&e) => match build(&rim.seam_across()) {
+            Err(again) if ends(&again) => return Err(again),
+            Ok(Some(made)) => Ok(Some(made)),
+            Ok(None) | Err(_) => Err(e),
+        },
+        first => first,
     };
-    match boolean(snapshot.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
-        _ => return Ok(None),
-    }
-    let whole = solids_and_shells(&snapshot)?;
-    let Some(out) = boolean(snapshot, taken, BooleanOp::Subtract)? else {
-        return Ok(None);
-    };
-    if solids_and_shells(&out)? != whole {
-        return Ok(None);
-    }
-    let made = with_body("rim_round", &out, |k, b| {
-        if rim.turned_over(k, b)? != turned_over {
-            return Ok(Ok(None));
-        }
-        if let Err(e) = done(k, b, expect, contract)? {
-            return Ok(Err(e));
-        }
-        let faces = b.face_list().iter().copied().enumerate();
-        let made: Vec<usize> = faces
-            .filter(|&(_, f)| run_out_mark(b, f).is_some())
-            .map(|(i, _)| i)
-            .collect();
-        without_run_out_marks(b)?;
-        Ok(Ok::<_, Error>(Some(made)))
-    })??;
-    let Some(made) = made.filter(|made| !made.is_empty()) else {
+    let Some((out, made)) = made? else {
         return Ok(None);
     };
     if !body.take_from_unchanged(&out, seen) {
@@ -320,6 +354,108 @@ mod tests {
         let notched = cut(round(slanted(), true), groove, BooleanOp::Subtract);
         for (what, body) in [("wall", walled), ("groove", split), ("notch", notched)] {
             left(what, &body, Sizes::Equal(0.6));
+        }
+    }
+
+    /// The rim of a round recess, radius 3 at x = ±11.5, y = 0.6, 1 deep in a plate's top z = 10,
+    /// that runs into the chamfer of 1 round a pocket 16 by 10, its corners sharp or rounded by
+    /// `corner`. The chamfer of `d` on the recess's rim takes what the plate has inside its cone:
+    /// at `rho` from the recess's axis, from `10 - (3 + d - rho)` up to the top, or up to the
+    /// pocket's chamfer, which lies at `9 + q` where `q < 1` is the distance to the pocket's
+    /// outline; over the pocket itself, 5 deep, it has nothing there. Integrated over the ring in plan by the midpoint rule, without the kernel.
+    #[allow(clippy::disallowed_methods)] // the test's own integral, apart from the kernel
+    fn recess_takes(d: f64, corner: f64) -> f64 {
+        let (turns, steps) = (3000, 100);
+        let mut sum = 0.0;
+        for i in 0..turns {
+            let t = std::f64::consts::TAU * (f64::from(i) + 0.5) / f64::from(turns);
+            for j in 0..steps {
+                let rho = 3.0 + d * (f64::from(j) + 0.5) / f64::from(steps);
+                let (x, y) = (11.5 + rho * t.cos(), (0.6 + rho * t.sin()).abs());
+                // a sharp corner is mitred: the larger of the distances to its two sides
+                let q = if x > 8.0 - corner && y > 5.0 - corner && corner > 0.0 {
+                    (x - (8.0 - corner)).hypot(y - (5.0 - corner)) - corner
+                } else {
+                    (x - 8.0).max(y - 5.0)
+                };
+                let top = if q < 0.0 { -5.0 } else { q.min(1.0) - 1.0 };
+                sum += (top + 3.0 + d - rho).max(0.0) * rho;
+            }
+        }
+        sum * std::f64::consts::TAU / f64::from(turns) * d / f64::from(steps)
+    }
+
+    /// The chamfer's ends stop on the pocket's chamfer up to 0.5, meet there, and from there on
+    /// the chamfer goes on round. With rounded corners an end runs from the flat part of the
+    /// pocket's chamfer onto its round corner from 0.466 up. At 0.5001 the two ends have only
+    /// just met. The plate and its mirror image come out the same.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // where the picked points lie on the rim
+    fn a_recess_rim_that_ends_on_a_chamfer_is_chamfered_on_both_sides() {
+        let at = |b: &Body, points: &[[f64; 3]]| crate::pick::edges(b, points, 1e-3).unwrap();
+        for corner in [0.0, 2.0] {
+            for side in [-1.0, 1.0] {
+                let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+                let pocket = make_box([-8.0, -5.0, 5.0], [16.0, 10.0, 10.0]).unwrap();
+                let plate = cut(block, pocket, BooleanOp::Subtract);
+                let corners = [[8.0, 5.0], [8.0, -5.0], [-8.0, 5.0], [-8.0, -5.0]];
+                let mut rim = vec![
+                    [0.0, 5.0, 10.0],
+                    [0.0, -5.0, 10.0],
+                    [8.0, 0.0, 10.0],
+                    [-8.0, 0.0, 10.0],
+                ];
+                if corner > 0.0 {
+                    let upright = at(&plate, &corners.map(|[x, y]| [x, y, 7.5])).unwrap();
+                    blend(
+                        &plate,
+                        Blend::Round,
+                        &upright,
+                        &[corner],
+                        &[],
+                        Corners::Filled,
+                    )
+                    .unwrap();
+                    let back = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+                    rim.extend(corners.map(|[x, y]: [f64; 2]| {
+                        [x - back * x.signum(), y - back * y.signum(), 10.0]
+                    }));
+                }
+                let recess = make_cylinder([side * 11.5, 0.6, 9.0], 3.0, 2.0).unwrap();
+                let plate = cut(plate, recess, BooleanOp::Subtract);
+                let first = at(&plate, &rim).unwrap();
+                blend(&plate, Blend::Chamfer, &first, &[1.0], &[], Corners::Filled).unwrap();
+                let before = volume(&plate);
+                for d in [0.4, 0.47, 0.5, 0.5001, 0.7, 0.95] {
+                    let part = plate.copy().unwrap();
+                    let mut picked = Vec::new();
+                    for up in [-2.8, 2.8] {
+                        let x = 11.5 + (9.0_f64 - up * up).sqrt();
+                        let found = at(&part, &[[side * x, 0.6 + up, 10.0]]).unwrap();
+                        for e in found {
+                            if !picked.contains(&e) {
+                                picked.push(e);
+                            }
+                        }
+                    }
+                    let what = format!("corner {corner}, side {side}, {d}");
+                    if let Err(e) =
+                        blend(&part, Blend::Chamfer, &picked, &[d], &[], Corners::Filled)
+                    {
+                        panic!("{what}: {e:?}");
+                    }
+                    let (took, want) = (before - volume(&part), recess_takes(d, corner));
+                    assert!(
+                        (took - want).abs() < 2e-4 * want,
+                        "{what}: took {took}, not {want}"
+                    );
+                    // the sizes only built round the whole rim, with no seam left across it
+                    if side < 0.0 && corner == 0.0 && d >= 0.5 {
+                        let [faces, more] = [&plate, &part].map(|b| b.counts().unwrap()[0]);
+                        assert_eq!(more, faces + 1, "{what}: the chamfer is one face");
+                    }
+                }
+            }
         }
     }
 

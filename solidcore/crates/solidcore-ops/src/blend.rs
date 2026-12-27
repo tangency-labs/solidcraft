@@ -14146,8 +14146,10 @@ fn chamfer_sides_impl_in(
 /// ([`watching_seams_to_clear`]) that run is left out, as it would only be refused again after
 /// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
-/// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
-/// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
+/// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). That is also
+/// tried after a refusal of a chamfer that was not chamfered station by station, whose refusal
+/// then stands where it gives nothing. Where that gives nothing or fails, the rest goes as if
+/// neither had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(
     body: &Body,
@@ -14177,10 +14179,25 @@ fn held_or_one_offset<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    if seam_to_clear {
+    // where the wedge is the same all along (a flat face square to the wall) the chamfer is not held
+    // station by station and has no other retry here than round the rim, for a refusal the
+    // geometry gives (solidcraft#42389)
+    let stationwise = open_chains_held_stationwise() != before;
+    let by_the_geometry = refused.is_generic_kernel_failure()
+        || matches!(
+            refused,
+            Error::NoRoom
+                | Error::TooLarge { .. }
+                | Error::BlendFailed { .. }
+                | Error::NotSolid
+                | Error::NotSolidBecause(_)
+        );
+    if !stationwise && !by_the_geometry {
+        return Err(refused);
+    }
+    if stationwise && seam_to_clear {
         match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
             Ok(built) => return Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -14190,7 +14207,7 @@ fn held_or_one_offset<T>(
         }
     }
     let note = crate::session::note();
-    let code = crate::session::code_now();
+    let failed = crate::session::failed_so_far();
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
         if rim_chamfers == RimChamfers::Never {
             return Ok(None);
@@ -14203,8 +14220,11 @@ fn held_or_one_offset<T>(
         }
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
-            crate::session::code_back(code);
+            crate::session::failure_back(failed);
         }
+    }
+    if !stationwise {
+        return Err(refused);
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
