@@ -1,0 +1,1 @@
+sketch: an Offset Curve that ends just past the seam of a closed face, by up to 0.0001 mm, is made there, where it was left on the seam (#34042)
