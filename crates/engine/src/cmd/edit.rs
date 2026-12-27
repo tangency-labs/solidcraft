@@ -3335,9 +3335,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
-    if f.names_by_pick && nf.kind != f.kind {
+    // Names the edit gives are those of the picks it gives.
+    if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
+        s.flush_deferred_edits();
         let (made, left_out) = names_and_empty_slots(s, id);
-        nf.close_empty_pick_slots(&f, &made, &left_out, set.get("body_names").is_some());
+        nf.close_empty_pick_slots(&f, &made, &left_out, false);
     }
     // Before the names: a point that keeps or loses its reference names a face or not.
     keep_object_refs(

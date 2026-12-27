@@ -136,10 +136,25 @@ pub(crate) fn of_faces(body: &Body, f: &Feature, made: usize) -> Option<PickSlot
 }
 
 impl Feature {
+    /// Whether this feature has several picks and counts its bodies (no `names_by_pick`).
+    pub fn counts_bodies_of_picks(&self) -> bool {
+        !self.names_by_pick && picks(self).is_some_and(|picks| picks > 1)
+    }
+
     /// Whether this feature is not marked `names_by_pick` and made as many bodies as it has picks,
     /// several.
     pub fn makes_a_body_per_pick(&self, made: usize) -> bool {
-        made > 1 && !self.names_by_pick && picks(self) == Some(made)
+        self.counts_bodies_of_picks() && picks(self) == Some(made)
+    }
+
+    /// Whether the picks of `old`, this feature before an edit, are still the first ones, in their places.
+    pub fn keeps_places_of_picks(&self, old: &Feature) -> bool {
+        match (profile_picks(old), profile_picks(self)) {
+            (Some((was_in, was, others)), Some((is_in, is, now))) => {
+                was_in == is_in && others == now && (was == is || others == 0 && is.starts_with(was))
+            }
+            _ => face_picks(old).zip(face_picks(self)).is_some_and(|(was, is)| is.starts_with(was)),
+        }
     }
 
     /// Before an edit gives this feature other picks: while a pick of `old`, the feature before the
@@ -151,16 +166,7 @@ impl Feature {
     /// ones, an empty slot's among them: the edit window sends the names of the old picks along with a
     /// changed first one, and those of the empty slots go.
     pub fn close_empty_pick_slots(&mut self, old: &Feature, made: &[String], left_out: &[usize], given: bool) {
-        if !self.names_by_pick || left_out.is_empty() || made.is_empty() {
-            return;
-        }
-        let stays = match (profile_picks(old), profile_picks(self)) {
-            (Some((was_in, was, others)), Some((is_in, is, now))) => {
-                was_in == is_in && others == now && (was == is || others == 0 && is.starts_with(was))
-            }
-            _ => face_picks(old).zip(face_picks(self)).is_some_and(|(was, is)| is.starts_with(was)),
-        };
-        if stays {
+        if !self.names_by_pick || left_out.is_empty() || made.is_empty() || self.keeps_places_of_picks(old) {
             return;
         }
         if given {

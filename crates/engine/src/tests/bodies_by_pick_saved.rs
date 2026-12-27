@@ -95,6 +95,24 @@ fn a_design_with_a_body_missing_since_0_74_0_keeps_its_names() {
     assert_eq!(posts, are(&[("Post", -3.0), ("Post (3)", 44.0)]));
 }
 
+/// The same design, where the first command is the one that drops a body: the set with nothing missing
+/// keeps its names, the others count theirs, and undo takes the mark back.
+#[test]
+fn the_first_command_on_a_design_of_0_74_0_may_drop_a_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bodies-by-pick-0.74.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (file, saved) = (s.doc.features.clone(), at(&mut s));
+    run(&mut s, "sketch.delete", json!({"sketch": "Posts", "entities": ["b"]}));
+    assert_eq!(marked(&s), ["PostPad"]);
+    let left: Vec<(String, f64)> = saved.iter().filter(|(name, _)| name != "Post (2)").cloned().collect();
+    assert_eq!(at(&mut s), left);
+    assert_eq!(s.doc.find_feature("PostPad").unwrap().body_names, ["Post", "Post (2)", "Post (3)"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features, file);
+    assert_eq!(at(&mut s), saved);
+}
+
 /// The design of #42077: three pins of one Extrude, the middle one removed, then its circle deleted.
 /// The pin at x = 40 stays `Pin (3)`, and the Remove says that it has nothing to remove.
 #[test]
@@ -196,6 +214,33 @@ fn a_pad_that_grows_into_another_leaves_the_third_its_name() {
     assert_eq!(at(&mut s), apart);
 }
 
+/// In a design with configurations a feature that counts its bodies goes on counting: another row may
+/// have merged two of its picks, with later steps on the names it has there. One made now is marked.
+#[test]
+fn a_design_with_configurations_marks_only_what_is_made_in_it() {
+    let mut s = three_pads("5 mm");
+    run(&mut s, "config.configure", json!({"params": ["wide"]}));
+    run(&mut s, "config.row", json!({"name": "Apart", "values": {"param:wide": "5 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Joined", "values": {"param:wide": "7 mm"}}));
+    // As a release without the mark saved it.
+    let pads = s.doc.find_feature("Pads").unwrap().id;
+    s.doc_mut().feature_mut(pads).unwrap().names_by_pick = false;
+    s.refresh();
+    run(&mut s, "parameters.add", json!({"name": "spare", "expression": "1 mm"}));
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    run(&mut s, "config.activate", json!({"row": "Joined"}));
+    assert_eq!(marked(&s), Vec::<&str>::new());
+    assert_eq!(at(&mut s), are(&[("Pad", 3.0), ("Pad (2)", 40.0)]));
+    run(&mut s, "config.activate", json!({"row": "Apart"}));
+    let profiles = json!([{"point": [5, 5]}, {"point": [15, 5]}, {"point": [45, 5]}]);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Layout", "profiles": profiles, "distance": -5, "operation": "new", "body_name": "Foot", "name": "Feet"}),
+    );
+    assert_eq!(marked(&s), ["Feet"]);
+}
+
 /// Picks that touch from the start are one body, and the bodies are counted as before.
 #[test]
 fn pads_that_touch_from_the_start_are_counted() {
@@ -256,9 +301,32 @@ fn names_given_with_new_picks_are_kept() {
         json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
     );
     run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["b"]}));
-    let set = json!({"profiles": [{"point": [0, 0]}, {"point": [40, 0]}], "body_names": ["First", "Last"]});
-    run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": set}));
-    assert_eq!(at(&mut s), are(&[("First", -5.0), ("Last", 35.0)]));
+    // Also where one is the name the lost pin had.
+    for last in ["Last", "Pin (2)"] {
+        let set = json!({"profiles": [{"point": [0, 0]}, {"point": [40, 0]}], "body_names": ["First", last]});
+        run(&mut s, "timeline.edit", json!({"feature": "Pins", "set": set}));
+        assert_eq!(at(&mut s), are(&[("First", -5.0), (last, 35.0)]));
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// In a run of edits that evaluates once, an edit of the picks reads which of them the edits before it
+/// left without a body.
+#[test]
+fn an_edit_of_the_picks_reads_the_edits_left_before_it() {
+    let mut s = Session::default();
+    for (x, height, name) in [(0, 10, "Stair"), (10, 12, "Middle"), (20, 20, "Right")] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": height, "body_name": name, "name": name}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "Stair", "tools": ["Middle", "Right"], "operation": "join"}));
+    let faces = json!([[5, 5, 10], [15, 5, 12], [25, 5, 20]]);
+    run(&mut s, "surface.unstitch", json!({"body": "Stair", "faces": faces, "body_name": "Top", "name": "Tops"}));
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": "Middle", "set": {"height": "10 mm"}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "timeline.edit", json!({"feature": "Tops", "set": {"faces": [[5, 5, 10], [25, 5, 20]]}}));
+    let tops: Vec<(String, f64)> = at(&mut s).into_iter().filter(|(name, _)| name.starts_with("Top")).collect();
+    assert_eq!(tops, are(&[("Top", 0.0), ("Top (3)", 20.0)]));
 }
 
 /// The edit window sends the picks still there, and with a changed Body Name the stored names of all

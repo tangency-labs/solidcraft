@@ -5343,35 +5343,69 @@ impl Session {
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
-    /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, so that its bodies keep
-    /// the names just pinned when one drops out (`Feature::names_by_pick`, #42077). Part of a command
-    /// that can be undone, never of opening a design. One with a body already missing, or picks that
-    /// merged, is left as it is: its later features go by the names it has.
-    fn name_bodies_by_pick(&mut self) {
-        if self.model.is_stale() {
-            return;
-        }
-        let marked: Vec<u64> = self
-            .doc
-            .features
-            .iter()
-            .filter(|f| {
-                let made = self.made_bodies.get(&f.id).map_or(0, |(_, made, _)| made.len());
-                f.makes_a_body_per_pick(made)
-                    && self.model.result(f.id).is_some_and(|r| r.error.is_none() && solidcraft_doc::each_pick_makes_a_body(&r.state, f))
-            })
-            .map(|f| f.id)
-            .collect();
-        if marked.is_empty() {
-            return;
-        }
-        let keep = self.model.pinned_prefix(&self.doc, &marked);
+    /// The Extrudes, Patches and Extract Faces that count their bodies (no `Feature::names_by_pick`)
+    /// while each of their picks makes one of its own.
+    fn counted_with_a_body_per_pick(&self) -> Vec<u64> {
+        let own = |f: &&solidcraft_doc::Feature| {
+            f.counts_bodies_of_picks()
+                && self.model.result(f.id).is_some_and(|r| {
+                    let made = || r.state.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
+                    r.error.is_none()
+                        && !r.skipped
+                        && !r.stale
+                        && !r.is_unkept()
+                        && f.makes_a_body_per_pick(made())
+                        && solidcraft_doc::each_pick_makes_a_body(&r.state, f)
+                })
+        };
+        self.doc.features.iter().filter(own).map(|f| f.id).collect()
+    }
+
+    fn mark_names_by_pick(&mut self, features: Vec<u64>) {
         let doc = self.doc_mut();
-        for id in marked {
+        for id in features {
             if let Some(f) = doc.feature_mut(id) {
                 f.names_by_pick = true;
             }
         }
+    }
+
+    /// Before the names are pinned: mark those of the features `were`, which had a body for each pick
+    /// before this command ([`Session::counted_with_a_body_per_pick`]), that have lost one by it, and
+    /// evaluate them again, so the bodies left keep their names also where this is the first command
+    /// on an older design (#42077). Where the design is evaluated later, all of them are marked.
+    fn keep_names_of_lost_picks(&mut self, were: Vec<u64>) {
+        let later = self.model.is_stale() || self.deferred_dirty || self.sketch_finish_pending;
+        let now = if later { Vec::new() } else { self.counted_with_a_body_per_pick() };
+        let counts = |id: &u64| self.doc.feature(*id).is_some_and(|f| f.counts_bodies_of_picks());
+        let lost: Vec<u64> = were.into_iter().filter(|id| !now.contains(id) && counts(id)).collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.mark_names_by_pick(lost);
+        if !later {
+            self.refresh();
+        }
+    }
+
+    /// Mark each Extrude, Patch and Extract Faces whose picks make a body each, so that its bodies keep
+    /// the names just pinned when one drops out (`Feature::names_by_pick`, #42077). Part of a command
+    /// that can be undone, never of opening a design. One with a body already missing, or picks that
+    /// merged, is left as it is: its later features go by the names it has. So is one that was in the
+    /// design `previous` with configurations: in another row its picks may have merged.
+    fn name_bodies_by_pick(&mut self, previous: &Document) {
+        if self.model.is_stale() {
+            return;
+        }
+        let mut marked = self.counted_with_a_body_per_pick();
+        if !self.doc.configs.rows.is_empty() {
+            marked.retain(|id| previous.feature(*id).is_none());
+        }
+        if marked.is_empty() {
+            return;
+        }
+        let keep = self.model.pinned_prefix(&self.doc, &marked);
+        self.mark_names_by_pick(marked);
         // By pick or counted, the bodies have the same names: no result changes, so none is evaluated.
         self.model.refingerprint_shared(&self.doc, keep);
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
@@ -6818,6 +6852,18 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
+        // The bodies a command drops are known only after it ([`Session::keep_names_of_lost_picks`]).
+        let by_pick_before = if outermost
+            && live.is_none()
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+            && self.doc.configs.rows.is_empty()
+            && !self.sketch_finish_pending
+            && !self.deferred_dirty
+        {
+            self.counted_with_a_body_per_pick()
+        } else {
+            Vec::new()
+        };
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
@@ -7088,6 +7134,9 @@ impl Session {
                         }
                         None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")),
                     }
+                    if saves && !drawing_step && !render_only && !display_only && !is_save && self.replacements == replacements {
+                        self.keep_names_of_lost_picks(by_pick_before);
+                    }
                     // Undo and redo put back the names with the design.
                     if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") || self.replacements != replacements {
                         self.renote_patterns();
@@ -7132,8 +7181,8 @@ impl Session {
                         }
                         self.pin_body_names();
                         // Undo takes the mark back with the command that set it.
-                        if saves && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
-                            self.name_bodies_by_pick();
+                        if saves && !drawing_step && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            self.name_bodies_by_pick(&previous_doc);
                         }
                         self.pin_dropped_link_names();
                         self.settle_cap_names();
