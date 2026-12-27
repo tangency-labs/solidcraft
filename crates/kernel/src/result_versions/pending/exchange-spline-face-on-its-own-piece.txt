@@ -1,0 +1,1 @@
+exchange: a spline face of a STEP file that lies on one piece of a piecewise surface is read on that piece, cut at the knots beside it of the degree's multiplicity (where the surface can turn) however little it turns there, so its body offsets (a block with cubic corners turning there by under a degree shells, and its top moves with Offset Face)
