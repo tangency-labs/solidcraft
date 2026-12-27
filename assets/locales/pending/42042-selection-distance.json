@@ -3,8 +3,28 @@
     "prefs.selection_distance": "Selection distance",
     "prefs.selection_distance_help": "How near the pointer must be to an edge or a sketch curve to select it. A small distance helps where lines lie close together. Points reach a little further and axes a little less."
   },
+  "ar": {
+    "prefs.selection_distance": "مسافة التحديد",
+    "prefs.selection_distance_help": "مدى القرب المطلوب بين المؤشر وحافة أو منحنى رسم تخطيطي لتحديده. تفيد المسافة الصغيرة حيث تتقارب الخطوط. يمتد مدى النقاط أكثر قليلاً ومدى المحاور أقل قليلاً."
+  },
+  "he": {
+    "prefs.selection_distance": "מרחק בחירה",
+    "prefs.selection_distance_help": "כמה קרוב צריך הסמן להיות לקצה או לעקומת סקיצה כדי לבחור אותם. מרחק קטן עוזר במקום שבו הקווים צפופים. לנקודות הטווח גדול מעט יותר ולצירים קטן מעט יותר."
+  },
+  "ja": {
+    "prefs.selection_distance": "選択距離",
+    "prefs.selection_distance_help": "エッジやスケッチ曲線を選択するために、ポインターをどこまで近づける必要があるかを指定します。線が密集している場所では小さい値が便利です。点の範囲は少し広く、軸の範囲は少し狭くなります。"
+  },
   "pl": {
     "prefs.selection_distance": "Odległość zaznaczania",
     "prefs.selection_distance_help": "Jak blisko krawędzi lub krzywej szkicu musi być wskaźnik, aby ją zaznaczyć. Mała odległość pomaga, gdy linie leżą blisko siebie. Punkty sięgają trochę dalej, a osie trochę bliżej."
+  },
+  "vi": {
+    "prefs.selection_distance": "Khoảng cách chọn",
+    "prefs.selection_distance_help": "Con trỏ phải gần một cạnh hoặc đường cong phác thảo đến mức nào để chọn được nó. Khoảng cách nhỏ hữu ích khi các đường nằm sát nhau. Với điểm thì phạm vi rộng hơn một chút, với trục thì hẹp hơn một chút."
+  },
+  "zh": {
+    "prefs.selection_distance": "选择距离",
+    "prefs.selection_distance_help": "指针需要离边或草图曲线多近才能将其选中。线条密集时，较小的距离更方便。点的范围稍大，轴的范围稍小。"
   }
 }
