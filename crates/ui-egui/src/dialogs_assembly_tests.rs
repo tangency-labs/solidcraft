@@ -7720,7 +7720,8 @@ fn edit_joint_scrolls_only_to_a_section_that_was_asked_for() {
         let id = slider_rail(&mut h.app);
         h.app.dialog = make(&h.app, id);
         h.settle();
-        h.frames(4);
+        // The scroll to the limits is animated.
+        h.frames(30);
         let card = crate::scenario::rect_of("dialog:card").expect("the dialog");
         // A label out of view is not drawn, so what is drawn is in view: here one of the first rows.
         let top = harness_text(&h).iter().any(|t| t == "Alignment 1 (optional)");
