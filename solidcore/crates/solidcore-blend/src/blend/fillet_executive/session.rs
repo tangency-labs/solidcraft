@@ -127,6 +127,7 @@ mod trace_reach;
 mod trim_at_creases;
 pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
+pub(in crate::blend) use two_offsets::edge_section;
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
@@ -134,8 +135,30 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_features_kept_in_fills`] is running on this thread.
+    static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
+/// start (solidcraft#36808). For a caller whose blend was made without it and lost a boss or a
+/// hole.
+pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            FEATURES_KEPT_IN_FILLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(FEATURES_KEPT_IN_FILLS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_features_kept_in_fills`] is running on this thread.
+pub(super) fn features_kept_in_fills() -> bool {
+    FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
 }
 
 /// Where this thread has chamfered a closed rim with one offset
@@ -568,6 +591,10 @@ struct SessionObjects<'target> {
     /// target's faces before filleting, which the clean-up reads to leave the target's own
     /// faces, and which are removed when filleting ends.
     cleanup_face_marks: Vec<AttributeHandle>,
+    /// (not upstream, tangency-labs/solidcore#3771) Each marked target face's own tolerance, at
+    /// the place its mark names, as it was before the fillet's faces were merged into the
+    /// target's; empty until then.
+    target_face_tolerances: Vec<f64>,
     /// WR-661: the target's boundary (lamina edges) and faces before filleting, which an
     /// open result must keep to be kept ([`finish::OpenInput`]).
     open_input: finish::OpenInput,
@@ -2427,6 +2454,7 @@ impl<'target> FilletSession<'target> {
                 attributes_before,
                 merge_attributes: None,
                 cleanup_kept: None,
+                target_face_tolerances: Vec::new(),
                 cleanup_face_marks: Vec::new(),
                 open_input: finish::OpenInput::default(),
                 vertices_before: BTreeSet::new(),
@@ -4403,6 +4431,22 @@ impl<'target> FilletSession<'target> {
     /// refusal it had before the trim. Set it before [`Self::do_filleting`].
     pub fn set_concave_overflow_trim(&mut self, on: bool) {
         self.executive.concave_overflow_trim = on;
+    }
+
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by that rim's wall and the end wall
+    /// together. Off by default: a caller turns it on only to build again a blend that failed
+    /// after [`Self::passed_end_rim`], so every blend that builds without it keeps its faces.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_end_rim_trim(&mut self, on: bool) {
+        self.executive.end_rim_trim = on;
+    }
+
+    /// Whether a rail of this session's blends left its face across a rim that
+    /// [`Self::set_end_rim_trim`] would have trimmed it by, whatever the session's outcome.
+    #[must_use]
+    pub fn passed_end_rim(&self) -> bool {
+        self.executive.passed_end_rim
     }
 
     /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
@@ -8142,6 +8186,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
     }
+    fn trims_end_rims(&self) -> bool {
+        self.executive.end_rim_trim
+    }
     fn rides_edges(&self) -> bool {
         self.executive.ride_edges
     }
@@ -9676,17 +9723,24 @@ fn inside_band_past_run_end(
     if !across.success || !across_other.success {
         return Ok(false);
     }
+    let across_pt = rail.evaluate_point(k, across.parameter)?;
     // the run-on: from the point across from the end to the kept end on the side away from
-    // the point across from the edge's other end
-    let (lo, hi) = if across_other.parameter <= across.parameter {
-        (across.parameter, t1)
+    // the point across from the edge's other end. Because the caller classifies any foot
+    // within `tol` of `end` as `at_run_end` (skipping the interior band test), a sample right
+    // on the end section — or up to `tol` on its interior side (e.g. a round equal to an
+    // adjacent chamfer, SolidCraft #35578) — lands at or within `tol` of `across_pt` while
+    // `across` still lies strictly inside the kept rail `(t0, t1)`.
+    let on_run_on = if across_other.parameter <= across.parameter {
+        t >= across.parameter && t < t1
     } else {
-        (t0, across.parameter)
+        t > t0 && t <= across.parameter
     };
-    if !(t > lo && t < hi) {
+    let on_end_section =
+        t0 < across.parameter && across.parameter < t1 && (r - across_pt).length() <= tol;
+    if !(on_run_on || on_end_section) {
         return Ok(false);
     }
-    let section = end - rail.evaluate_point(k, across.parameter)?;
+    let section = end - across_pt;
     let width = section.length();
     if !matches!(
         width.partial_cmp(&(2.0 * apart)),
