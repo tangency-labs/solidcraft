@@ -93,7 +93,7 @@ contributors without write access can't push to them. To update one:
 
 ## Get it running (about 10 minutes on a fast machine)
 
-You need [rustup](https://rustup.rs/). The repository pins Rust 1.100.0 in
+You need [rustup](https://rustup.rs/). The repository pins Rust 1.100.1 in
 `rust-toolchain.toml`, the version CI builds with, and rustup installs it with rustfmt, clippy and
 the `wasm32-unknown-unknown` target the first time you run `cargo` here. The code itself builds on
 Rust 1.100 or newer (`rust-version` in Cargo.toml). For the web build
