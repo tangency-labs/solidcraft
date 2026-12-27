@@ -33,6 +33,9 @@ use crate::union_find::{find, union};
 mod carried;
 #[cfg(test)]
 pub(crate) use carried::switch as carried_switch;
+#[path = "corner_walk.rs"]
+mod corner_walk;
+pub use corner_walk::turns_a_corner;
 #[path = "cursor.rs"]
 mod cursor;
 pub use cursor::{move_line_towards, move_point_towards};
@@ -3186,7 +3189,8 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     let mut budget = Budget::full().for_edit(edit_work());
     let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
     let report = if report.keeps_orientation() {
-        report
+        // Solved, but a corner of two lines may have turned over, which no constraint sees.
+        before.and_then(|before| corner_walk::keep_corners(sk, &before, &old, analysis, &mut budget)).unwrap_or(report)
     } else {
         match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
             Some((stepped, stepped_report)) => {

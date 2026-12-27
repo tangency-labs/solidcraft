@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -634,6 +634,18 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         };
         if !solved {
             continue;
+        }
+        // Holding the start can turn a corner over (a bevel beside the line, #41635) that the
+        // solve without it keeps: then that one places the sketch, when the design evaluates.
+        if turns_a_corner(&trial, &reference) {
+            let mut free = stored.clone();
+            let keeps = s
+                .doc
+                .solve_sketch_with_analysis(&vals, &mut free, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation());
+            if keeps && !turns_a_corner(&free, &reference) {
+                continue;
+            }
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of

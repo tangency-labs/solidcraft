@@ -3894,3 +3894,39 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// #41635: a plate with a dimensioned bevel at each end of its top line. Making that line shorter
+/// turned both bevels over, so the top sank into the plate, with no message. By hand the volume is
+/// `thick * ((L + 2 c) r - c^2)`. The length is a user parameter, or the line's own dimension.
+#[test]
+fn a_shorter_line_keeps_the_bevels_at_its_ends() {
+    let (r, c, thick) = (40.0, 8.0, 6.0);
+    for own in [false, true] {
+        for to in [70.0, 40.0, 20.0, 160.0] {
+            let mut s = Session::default();
+            for (name, value) in [("r", r), ("c", c), ("L", 80.0)] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+            let points = json!([[0, 0], [0, 32], [8, 40], [88, 40], [96, 32], [96, 0]]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+            for (line, mode) in [("l1", "vertical"), ("l3", "horizontal"), ("l5", "vertical"), ("l6", "horizontal")] {
+                run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+            }
+            for (line, value) in [("l1", "r-c"), ("l2", "c*sqrt(2)"), ("l4", "c*sqrt(2)"), ("l5", "r-c")] {
+                run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+            }
+            let top = run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": if own { "80 mm" } else { "L" }}));
+            let length = if own { top["param"].as_str().unwrap().to_string() } else { "L".to_string() };
+            run(&mut s, "sketch.dimension", json!({"entities": ["l6"], "value": format!("{length}+2*c")}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": thick, "operation": "new", "body_name": "Q"}));
+            let by_hand = |l: f64| thick * ((l + 2.0 * c) * r - c * c);
+            assert!(rel(volume(&mut s), by_hand(80.0)) < 1e-9);
+            run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{to} mm")}));
+            let got = volume(&mut s);
+            assert!(rel(got, by_hand(to)) < 1e-9, "own {own}, 80 to {to}: {got}, not {}", by_hand(to));
+        }
+    }
+}

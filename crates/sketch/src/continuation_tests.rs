@@ -614,3 +614,95 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
         }
     }
 }
+
+/// A profile with a bevel of `c` at each end of its top line, held by lengths alone (#41635): the
+/// sketch at the length `from` with the values for `to`, and the values it is solved for. With
+/// `apart` each line has end points of its own, held coincident.
+fn beveled(r: f64, c: f64, from: f64, to: f64, apart: bool) -> (Sketch, DrivingValues) {
+    let at = |l: f64| [(0.0, 0.0), (0.0, r - c), (c, r), (c + l, r), (l + 2.0 * c, r - c), (l + 2.0 * c, 0.0)].map(|(x, y)| Vec2::new(x, y));
+    let corners = at(from);
+    let mut sk = Sketch::new();
+    let shared = corners.map(|p| sk.add_point(p, None).unwrap());
+    sk.add_constraint(ConstraintKind::Fix { p: shared[0] }, None).unwrap();
+    let lines: Vec<usize> = (0..6)
+        .map(|i| {
+            let (a, b) = (i, (i + 1) % 6);
+            if !apart {
+                return sk.add_line_pts(shared[a], shared[b], None).unwrap();
+            }
+            let l = sk.add_line(corners[a], corners[b], None, None, None).unwrap();
+            let (p, q) = sk.curves[l].kind.ends().unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p, q: shared[a] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Coincident { p: q, q: shared[b] }, None).unwrap();
+            l
+        })
+        .collect();
+    for (i, upright) in [(0, true), (2, false), (4, true), (5, false)] {
+        let l = lines[i];
+        sk.add_constraint(if upright { ConstraintKind::Vertical { l } } else { ConstraintKind::Horizontal { l } }, None).unwrap();
+    }
+    for (i, &l) in lines.iter().enumerate() {
+        sk.add_constraint(ConstraintKind::Length { l, value: corners[i].dist(corners[(i + 1) % 6]) }, None).unwrap();
+    }
+    let old = sk.driving_values();
+    for (i, value) in [(2, to), (5, to + 2.0 * c)] {
+        let l = lines[i];
+        let dimension = sk.constraints.iter_mut().find(|x| matches!(x.kind, ConstraintKind::Length { l: of, .. } if of == l)).unwrap();
+        dimension.kind.set_value(value);
+    }
+    (sk, old)
+}
+
+/// #41635: the top line made shorter or longer in one edit, with the bottom line following: the
+/// corners are where the lengths put them with both bevels leaning out, worked out by hand.
+#[test]
+fn a_dimensioned_bevel_at_each_end_keeps_its_side_when_the_line_between_changes() {
+    for apart in [false, true] {
+        for (r, c, from, to) in [
+            (30.0, 5.0, 50.0, 40.0),
+            (30.0, 5.0, 50.0, 25.0),
+            (40.0, 8.0, 80.0, 40.0),
+            (40.0, 8.0, 80.0, 20.0),
+            (40.0, 8.0, 80.0, 1.0),
+            (40.0, 0.5, 80.0, 20.0),
+            (300.0, 5.0, 400.0, 60.0),
+            (40.0, 8.0, 80.0, 160.0),
+        ] {
+            let case = format!("apart {apart}, r {r}, c {c}, {from} to {to}");
+            let (mut sk, old) = beveled(r, c, from, to, apart);
+            let report = solve_after_value_edit(&mut sk, &old);
+            assert!(report.keeps_orientation() && report.fully_constrained(), "{case}: {report:?}");
+            let want = [(0.0, 0.0), (0.0, r - c), (c, r), (c + to, r), (to + 2.0 * c, r - c), (to + 2.0 * c, 0.0)];
+            for (i, (x, y)) in want.into_iter().enumerate() {
+                let at = sk.points[i + 1].pos;
+                assert!(at.dist(Vec2::new(x, y)) < 1e-6, "{case}: corner {i} at {at:?}, not ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// An edit that has to turn a corner still does: a step down in a profile whose right side grows
+/// past the left one becomes a step up.
+#[test]
+fn a_corner_that_has_to_turn_over_still_turns() {
+    let mut sk = Sketch::new();
+    let corners = [(0.0, 0.0), (0.0, 20.0), (10.0, 20.0), (10.0, 12.0), (30.0, 12.0), (30.0, 0.0)].map(|(x, y)| Vec2::new(x, y));
+    let points = corners.map(|p| sk.add_point(p, None).unwrap());
+    sk.add_constraint(ConstraintKind::Fix { p: points[0] }, None).unwrap();
+    let lines: Vec<usize> = (0..6).map(|i| sk.add_line_pts(points[i], points[(i + 1) % 6], None).unwrap()).collect();
+    for (i, &l) in lines.iter().enumerate() {
+        sk.add_constraint(if i % 2 == 0 { ConstraintKind::Vertical { l } } else { ConstraintKind::Horizontal { l } }, None).unwrap();
+    }
+    for (i, value) in [(0, 20.0), (1, 10.0), (4, 12.0), (5, 30.0)] {
+        sk.add_constraint(ConstraintKind::Length { l: lines[i], value }, None).unwrap();
+    }
+    let old = sk.driving_values();
+    let right = sk.constraints.iter_mut().find(|x| matches!(x.kind, ConstraintKind::Length { l, .. } if l == lines[4])).unwrap();
+    right.kind.set_value(28.0);
+    let report = solve_after_value_edit(&mut sk, &old);
+    assert!(report.keeps_orientation(), "{report:?}");
+    for (i, (x, y)) in [(0.0, 0.0), (0.0, 20.0), (10.0, 20.0), (10.0, 28.0), (30.0, 28.0), (30.0, 0.0)].into_iter().enumerate() {
+        let at = sk.points[i + 1].pos;
+        assert!(at.dist(Vec2::new(x, y)) < 1e-6, "corner {i} at {at:?}, not ({x}, {y})");
+    }
+}
