@@ -11693,11 +11693,10 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
 /// #36645: the second long edge of a step 20 wide and 1 high on a 60 x 60 x 19 block, after the
 /// first: the first chamfer 10.5 keeps the step's foot (10.5 x 1 / 2 x 60 = 315 of 69600) and
 /// leaves the top 9.5 wide, so the second, of the same size, cuts past and says so. Across the
-/// step (y from the second edge at 20, z up) it is the chord of the ball of radius 10.5 touching
-/// the side y = 20 and the first chamfer's plane z = 20 - (y - 29.5) / 10.5 from below: its centre
-/// is at y = 30.5, z = zc = 20 - 1 / 10.5 - l, `l` = sqrt(10.5^2 + 1), and it touches the plane
-/// at (30.5 + 10.5 / l, zc + 10.5^2 / l). The quadrilateral (20, zc), that contact, (29.5, 20),
-/// (20, 20) comes off.
+/// step (y from the second edge at 20, z up) its flat runs through the points 10.5 from the edge
+/// along both sides, (20, 9.5) and, on the top carried on, (30.5, 20) (#37509): z = y - 10.5. It
+/// meets the first chamfer's plane z = 20 - (y - 29.5) / 10.5 at y = 349.75 / 11.5. The
+/// quadrilateral (20, 9.5), that point, (29.5, 20), (20, 20) comes off.
 #[test]
 fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
     let mut s = Session::default();
@@ -11712,9 +11711,8 @@ fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
     assert!(rel(volume(&mut s), 69_285.0) < 1e-6, "{}", volume(&mut s));
     assert_eq!(warning(&s), "");
     run(&mut s, "solid.chamfer", chamfer(20));
-    let l = 111.25_f64.sqrt();
-    let zc = 20.0 - 1.0 / 10.5 - l;
-    let section = [[20.0, zc], [30.5 + 10.5 / l, zc + 110.25 / l], [29.5, 20.0], [20.0, 20.0]];
+    let met = 349.75 / 11.5;
+    let section = [[20.0, 9.5], [met, met - 10.5], [29.5, 20.0], [20.0, 20.0]];
     let twice: f64 = section.iter().zip(section.iter().cycle().skip(1)).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
     let want = 69_285.0 - 0.5 * twice * 60.0;
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));

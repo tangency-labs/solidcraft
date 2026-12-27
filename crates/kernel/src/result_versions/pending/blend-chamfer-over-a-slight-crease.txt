@@ -1,0 +1,1 @@
+blend: a chamfer wider than a flat side beside its edge keeps its flat where the next side turns from it by less than 10 degrees (#37509)
