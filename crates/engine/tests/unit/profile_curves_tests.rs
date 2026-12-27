@@ -231,7 +231,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     if let Some(f) = s.doc_mut().feature_mut(id)
         && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
     {
-        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new(), holes: Vec::new() };
     }
     s.refresh();
     assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
@@ -268,7 +268,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
         if let Some(f) = s.doc_mut().feature_mut(id)
             && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
         {
-            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
         }
         s.refresh();
     };
@@ -597,7 +597,7 @@ fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
     let first = solidcraft_doc::profile_selection_indices(
         s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
-        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new(), holes: Vec::new() },
     )
     .unwrap()[0];
     run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
@@ -710,7 +710,8 @@ const TWIN_PICKS: [[f64; 2]; 4] = [[-1.26, 19.7], [1.26, 19.7], [-0.5, 16.5], [0
 
 /// Mirror twins picked by a mixed list (an index beside points) are still the regions under
 /// those picks after a parameter change renumbers the regions: the points are kept as a list of
-/// points keeps them (#22390), not turned into region numbers that name other regions.
+/// points keeps them (#22390, by the sides of their curves since #35324), not turned into region
+/// numbers that name other regions.
 #[test]
 fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     let mixed = |r: &str| {
@@ -737,8 +738,9 @@ fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     assert_eq!(last_error(&s), None);
     let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(picks.len(), 5);
-    // Each point is kept as it is alone in a list; the ellipse's region is saved by its boundary.
-    assert!(matches!(&picks[1..4], [ProfileSel::Points { .. }, ProfileSel::Points { .. }, ProfileSel::Points { .. }]), "{picks:?}");
+    // Each point is kept as it is alone in a list, by the sides of the curves its twin region lies
+    // on (#35324); the ellipse's region is saved by its boundary.
+    assert!(matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]), "{picks:?}");
     assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
     assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);
