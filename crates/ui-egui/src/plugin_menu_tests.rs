@@ -5014,6 +5014,8 @@ mod native {
         let chosen = folder_plugins(&mut h, &[("lesson-parts", "Lesson Parts"), ("more-parts", "Lesson Parts")]);
         let asker = h.app.plugin_menu.listed.iter().find(|plugin| plugin.id == "more-parts").unwrap().clone();
         assert_eq!(h.app.plugin_menu.listed[0].id, "lesson-parts", "the other one is found first");
+        // An action runs its entry by the command's own id, which a plugin without a panel has once inspected.
+        h.app.run("plugin.inspect", json!({"path":asker.path})).unwrap();
         run_panel(&mut h.app, "more-parts.make".into(), json!({"approval":asker.approval,"params":{}})).unwrap();
         frames_until(&mut h, "the window asks", |h| h.app.plugin_menu.folder_ask.is_some());
         no_error_shows(&h);
