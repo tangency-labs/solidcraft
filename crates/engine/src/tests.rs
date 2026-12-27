@@ -13452,6 +13452,53 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
     assert!(rel(got, 539_328.0) < 1e-6, "built again: {got}");
 }
 
+/// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
+/// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
+/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+#[test]
+fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session, name: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
+        let got = volume(&mut s, name);
+        assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
+        let got = volume(&mut s, name);
+        assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    // Grown by 4 with the opened wall at x = 40 in place, less the part.
+    let got = volume(&mut s, "Slot");
+    assert!(rel(got, 83.0 * (108.0 * 48.0 - 16.0 * 30.0) - 75.0 * (100.0 * 40.0 - 20.0 * 30.0)) < 1e-6, "built again: {got}");
+}
+
+/// #42475: a Shell to both sides that was right comes out to the last digit as it did in 0.74.0, so
+/// a design saved then, with a round, a chamfer, an offset face and a cut on the Shell, is not taken
+/// for a changed one: nothing is said, no base feature is put in, and every face keeps its name.
+#[test]
+fn a_shell_saved_by_0_74_0_keeps_the_names_of_its_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-names-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(s.doc.features.len(), 7, "no base feature for a body kept as saved");
+    let faces = run(&mut s, "model.faces", json!({"body": "P"}));
+    let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names.len(), 36, "{names:?}");
+    assert!(names.iter().all(|n| !n.contains(":face:")), "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.starts_with("F3:inner(")).count(), 9, "the cavity's walls and floor: {names:?}");
+}
+
 /// #209: selecting a tangent chain must explain why no shell can remain.
 #[test]
 fn shell_tangent_chain_that_opens_every_face_explains_how_to_keep_walls() {
