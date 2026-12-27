@@ -2195,6 +2195,145 @@ fn edge_is_straight(
     Ok(false)
 }
 
+/// Edge `e` of `sheet` as a rail [`extend`] takes.
+fn rail_of(k: &Kernel, sheet: &Brep, e: EdgeId) -> Result<Rail> {
+    let start = edge::start_vertex(sheet, e)?
+        .ok_or_else(|| input_missing(OverflowInput::EdgeStartVertex))?;
+    let end =
+        edge::end_vertex(sheet, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeEndVertex))?;
+    Ok(Rail {
+        curve: edge_curve(k, sheet, e)?,
+        start,
+        end,
+        start_point: vertex::point(sheet, start)?,
+        end_point: vertex::point(sheet, end)?,
+    })
+}
+
+/// The cylindrical and conical walls that blended edge `e` of `target` ends on: the faces at its
+/// ends other than its own two, each with its surface continued.
+fn curved_end_walls(k: &Kernel, target: &Brep, e: EdgeId) -> Result<Vec<(FaceId, ContinuedWall)>> {
+    let own = edge::faces(target, e, None)?;
+    let (start, end) = edge::start_end_vertices(target, e)?;
+    let mut walls: Vec<(FaceId, ContinuedWall)> = Vec::new();
+    for v in [start, end].into_iter().flatten() {
+        for at_end in vertex::edges(target, v, None)? {
+            for f in edge::faces(target, at_end, None)? {
+                if own.contains(&f) || walls.iter().any(|&(g, _)| g == f) {
+                    continue;
+                }
+                if let Some(wall @ ContinuedWall::Cone { .. }) = ContinuedWall::of(k, target, f)? {
+                    walls.push((f, wall));
+                }
+            }
+        }
+    }
+    Ok(walls)
+}
+
+/// Whether both ends of edge `e` of `sheet` lie on the surface of one of the faces `own`.
+fn returns_to_its_face(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    own: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(sheet, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(sheet, e)?;
+    let (a, b) = (
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.max())?,
+    );
+    for &f in own {
+        if distance_to_surface(k, target, f, a)? <= tol
+            && distance_to_surface(k, target, f, b)? <= tol
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the sheet runs on past an end of a blended edge and along an edge of `target` nobody
+/// picked: one between the same two faces as the blended edge, beyond a gap such as a notch
+/// narrower than the blend, with a rail of the sheet beside its middle on both faces. A rail
+/// further off than twice the blended edge's own is not beside it: the faces meet again there.
+/// `on_faces` are the faces of `target` each of `lamina_edges` lies on.
+fn runs_along_an_unpicked_edge(
+    k: &Kernel,
+    target: &Brep,
+    sheet: &Brep,
+    lamina_edges: &[EdgeId],
+    on_faces: &[Vec<FaceId>],
+    blended_edges: &[EdgeId],
+) -> Result<bool> {
+    // the distance from the middle of `e` to the nearest rail on `f` that passes beside it
+    let beside = |e: EdgeId, f: FaceId| -> Result<Option<f64>> {
+        let mid = edge_curve(k, target, e)?
+            .evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+        let mut nearest: Option<f64> = None;
+        for (&rail, on) in lamina_edges.iter().zip(on_faces) {
+            if !on.contains(&f) {
+                continue;
+            }
+            let (c, ivl) = (edge_curve(k, sheet, rail)?, edge::interval(sheet, rail)?);
+            let Some((t, d)) = drop_on(k, &c, &ivl, mid)? else {
+                continue;
+            };
+            if t > ivl.min() && t < ivl.max() && nearest.is_none_or(|n| d < n) {
+                nearest = Some(d);
+            }
+        }
+        Ok(nearest)
+    };
+    let edges = crate::topology::brep::p1::edges(target, None)?;
+    for &blended in blended_edges {
+        let own = edge::faces(target, blended, None)?;
+        for &e in edges.iter().filter(|e| !blended_edges.contains(e)) {
+            let sides = edge::faces(target, e, None)?;
+            if sides.len() != 2 || !sides.iter().all(|f| own.contains(f)) {
+                continue;
+            }
+            let mut along = true;
+            for &f in &sides {
+                along &= match (beside(e, f)?, beside(blended, f)?) {
+                    (Some(d), Some(own)) => d <= 2.0 * own,
+                    _ => false,
+                };
+            }
+            if along {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether edge `e` of `sheet`, on `wall`, runs past the end of face `f`'s own surface: at one
+/// of the five points [`edge_on_surface`] looks at, farther from that surface than from the wall
+/// continued by more than `tol`.
+fn edge_leaves_wall_surface(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    f: FaceId,
+    wall: &ContinuedWall,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(sheet, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(sheet, e)?;
+    for i in 0..=4_u32 {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        if distance_to_surface(k, target, f, p)? > wall.distance(p) + tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// For a convex blend's open end on a planar `end_face` that slopes past the blended edge's
 /// end vertex `v` (`(p_far - p_v) · away > tol`) and ends at a straight concave boundary edge
 /// lying in the cross-section plane square to the blended edge through `p_far`: returns that
@@ -4020,6 +4159,10 @@ impl FilletSession<'_> {
         // rail, not the face's ([`RailReading::near_lines`]).
         let mut on_faces: Vec<Vec<FaceId>> = Vec::new();
         let mut only_near: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
+        // #36046: the curved walls a blend ends on past their own surface's end (a round
+        // reaching below the floor of a notch), each continued along its axis to the blend's end
+        // and with the sheet's edges on it
+        let mut end_walls: BTreeMap<FaceId, (ContinuedWall, Vec<EdgeId>)> = BTreeMap::new();
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
@@ -4067,7 +4210,48 @@ impl FilletSession<'_> {
             if on.iter().any(|f| own.contains(f)) {
                 on.retain(|f| own.contains(f));
             }
+            // (a blend that ends there crosses the wall from one of its faces to the other: one
+            // wider than the notch comes back to the face it left, and does not end on it)
+            if !on.iter().any(|f| own.contains(f))
+                && !returns_to_its_face(k, &sheet, e, self.objects.target, &own, on_tol)?
+            {
+                for s in edge::faces(&sheet, e, None)? {
+                    let round = piece_round.get(&s).or_else(|| round_of.get(&s));
+                    let Some(&be) = round.and_then(|&i| blended_edges.get(i)) else {
+                        continue;
+                    };
+                    for (f, wall) in curved_end_walls(k, self.objects.target, be)? {
+                        if edge_on_continued_wall(k, &sheet, e, &wall, on_tol)?
+                            && edge_leaves_wall_surface(
+                                k,
+                                &sheet,
+                                e,
+                                self.objects.target,
+                                f,
+                                &wall,
+                                tol,
+                            )?
+                        {
+                            end_walls.entry(f).or_insert((wall, Vec::new())).1.push(e);
+                        }
+                    }
+                }
+            }
             on_faces.push(on);
+        }
+        // a sheet that runs on past an end of its blended edge (past a notch narrower than the
+        // blend there) takes off an edge nobody picked: such a blend follows no wall
+        if !end_walls.is_empty()
+            && runs_along_an_unpicked_edge(
+                k,
+                self.objects.target,
+                &sheet,
+                &lamina_edges,
+                &on_faces,
+                blended_edges,
+            )?
+        {
+            end_walls.clear();
         }
         // such lines that an extension of the wall runs along whole: the extension ends the wall
         // there. Imprinted on the wall, one this near its rim would cut the rim in pieces.
@@ -4081,17 +4265,7 @@ impl FilletSession<'_> {
             let rim = continued_walls.get(&f);
             for (&e, on) in lamina_edges.iter().zip(&on_faces) {
                 if on.contains(&f) {
-                    let start = edge::start_vertex(&sheet, e)?
-                        .ok_or_else(|| input_missing(OverflowInput::EdgeStartVertex))?;
-                    let end = edge::end_vertex(&sheet, e)?
-                        .ok_or_else(|| input_missing(OverflowInput::EdgeEndVertex))?;
-                    let rail = Rail {
-                        curve: edge_curve(k, &sheet, e)?,
-                        start,
-                        end,
-                        start_point: vertex::point(&sheet, start)?,
-                        end_point: vertex::point(&sheet, end)?,
-                    };
+                    let rail = rail_of(k, &sheet, e)?;
                     // A shared target face can carry an ordinary rail from a
                     // different span. Only this span's crease extends into void.
                     let fills_void = rim.is_some()
@@ -4112,20 +4286,51 @@ impl FilletSession<'_> {
                     }
                 }
             }
-            for (rails, rim) in [(&rails, None), (&cliff_rails, rim)] {
-                if rails.is_empty() {
+            for (rails, rim, to_ends) in [(&rails, None, true), (&cliff_rails, rim, false)] {
+                // a wall that does not continue to the blend's end is left at its own end
+                let mut continued = None;
+                if let (true, Some((_, edges))) = (to_ends, end_walls.get(&f)) {
+                    let mut to_end = rails.clone();
+                    for (&e, on) in lamina_edges.iter().zip(&on_faces) {
+                        if edges.contains(&e) && !on.contains(&f) {
+                            to_end.push(rail_of(k, &sheet, e)?);
+                        }
+                    }
+                    let outcome = extend(
+                        k,
+                        self.objects.target,
+                        f,
+                        &to_end,
+                        blended_edges,
+                        tol,
+                        None,
+                        true,
+                        true,
+                    )?;
+                    if matches!(outcome, ExtendOutcome::Refused(_)) {
+                        end_walls.remove(&f);
+                    } else {
+                        continued = Some(outcome);
+                    }
+                }
+                if continued.is_none() && rails.is_empty() {
                     continue;
                 }
-                match extend(
-                    k,
-                    self.objects.target,
-                    f,
-                    rails,
-                    blended_edges,
-                    tol,
-                    rim,
-                    rim.is_some() || all_obstacle_walls.contains(&f),
-                )? {
+                let outcome = match continued {
+                    Some(outcome) => outcome,
+                    None => extend(
+                        k,
+                        self.objects.target,
+                        f,
+                        rails,
+                        blended_edges,
+                        tol,
+                        rim,
+                        rim.is_some() || all_obstacle_walls.contains(&f),
+                        false,
+                    )?,
+                };
+                match outcome {
                     ExtendOutcome::Refused(why) => {
                         // the fork's NoteFitOnFace(f) (49f393d, WR-696)
                         let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
@@ -4202,9 +4407,12 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                if !only_near.contains(&(e, f))
-                    && !extended_to.contains(&(e, f))
-                    && edge_lies_along_face(
+                let on_wall = if only_near.contains(&(e, f)) || extended_to.contains(&(e, f)) {
+                    false
+                } else if let Some((wall, _)) = end_walls.get(&f) {
+                    edge_on_continued_wall(k, &sheet, e, wall, on_tol)?
+                } else {
+                    edge_lies_along_face(
                         k,
                         &sheet,
                         e,
@@ -4214,7 +4422,8 @@ impl FilletSession<'_> {
                         tol,
                         on_tol,
                     )?
-                {
+                };
+                if on_wall {
                     on.push(edge_curve(k, &sheet, e)?);
                 }
             }
