@@ -83,7 +83,9 @@ pub struct SaveMeshKeys {
     pub objects: Option<MeshObjects>,
     /// 3MF only: a Bambu Studio or OrcaSlicer project 3MF whose print settings the file keeps, as
     /// `file.export_3mf`'s `preset` does: the printer, filament and process it was saved with. The
-    /// file opens in that slicer as its project, the objects on the middle of its bed. Refused with
+    /// file opens in that slicer as its project, the objects on the middle of its bed (where
+    /// they are across it, with a warning, when the project gives no printable area). Never the file
+    /// at `path` itself. Refused with
     /// another format, and with `slicer` (save the file with `preset`, then open it in the slicer).
     /// Default: none.
     #[serde(default)]

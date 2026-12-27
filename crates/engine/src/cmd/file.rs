@@ -319,7 +319,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "quality?: standard|fine|finest (default standard); ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
             "objects?: body|component (as file.export); ",
-            "preset?: path (a Bambu Studio or OrcaSlicer project 3MF: the file keeps its printer, filament and process settings and opens in that slicer as its project, the objects on the middle of its bed; its own objects, plates and thumbnails are left out); ",
+            "preset?: path (a Bambu Studio or OrcaSlicer project 3MF: the file keeps its printer, filament and process settings and opens in that slicer as its project, the objects on the middle of its bed, or where they are across it, with a warning, when the project gives no bed; never the file at `path` itself; its own objects, plates and thumbnails are left out); ",
             "lay_on_print_faces?: bool (default false: as file.export) → {path, bytes, format, print_faces?, skipped?, warnings?}: 3MF, whatever the path's extension",
         )),
     CommandSpec::new("file.export_obj", "Export OBJ", |s, p| explicit_export(s, p, crate::checked!("file.export_obj", export_obj_cmd)))
@@ -5689,8 +5689,10 @@ fn mesh_file(
 }
 
 /// `preset` of `file.export_3mf` (#34951), read: the slicer project (a project 3MF that Bambu
-/// Studio or OrcaSlicer saved) whose print settings the file keeps; none without it.
-fn slicer_project(p: &Value, cmd: &str) -> Result<Option<solidcraft_io::SlicerProject>> {
+/// Studio or OrcaSlicer saved) whose print settings the file at `dest` keeps; none without it.
+/// The project itself as `dest`, however it is spelled or linked to, is refused: the file keeps
+/// only its settings, so its own objects and plates would be lost (#36103 review).
+fn slicer_project(p: &Value, cmd: &str, dest: &str) -> Result<Option<solidcraft_io::SlicerProject>> {
     let path = match p.get("preset") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(x)) if usable_path(x) => x.as_str(),
@@ -5698,7 +5700,25 @@ fn slicer_project(p: &Value, cmd: &str) -> Result<Option<solidcraft_io::SlicerPr
     };
     let bytes = solidcraft_io::vfs::read(path, solidcraft_io::MAX_3MF_BYTES)
         .map_err(|e| bad(cmd, format!("preset {}", solidcraft_io::vfs::named(path, &e))))?;
+    // (once it could be read: a file outside the folders an agent may use is refused as that)
+    if solidcraft_io::vfs::same_file(path, dest) {
+        return Err(bad(cmd, "`preset` is the file this would write: the project's own objects and plates would be lost, so give another `path`"));
+    }
     solidcraft_io::SlicerProject::read(&bytes).map(Some).map_err(|e| bad(cmd, format!("preset {}", solidcraft_io::vfs::named(path, &e))))
+}
+
+/// The reply of an export into `project` (#34951), saying so when the project gives no printable
+/// area: the objects then stand where they are across the bed, not on the middle of it.
+fn with_bed_note(mut reply: Value, project: Option<&solidcraft_io::SlicerProject>) -> Value {
+    if project.is_some_and(|p| !p.gives_bed())
+        && let Some(reply) = reply.as_object_mut()
+        && let Some(warnings) = reply.entry("warnings").or_insert_with(|| json!([])).as_array_mut()
+    {
+        warnings.push(json!(
+            "the preset gives no printable area, so the objects were not moved to the middle of its bed: arrange them in the slicer, or save the project again with its printer chosen"
+        ));
+    }
+    reply
 }
 
 /// Write the bodies as a mesh file (STL or 3MF), each laid on its print face, a 3MF as `layout`
@@ -6398,16 +6418,16 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let parts = mesh_parts(s, p, cmd, Format::THREE_MF)?;
     let (bodies, quality) = (export_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     // (#34951) the slicer project whose print settings the file keeps
-    let project = slicer_project(p, cmd)?;
+    let project = slicer_project(p, cmd, path)?;
     let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
     if lay_on_print_faces(p, cmd, Format::THREE_MF)? {
-        return export_laid(s, path, Format::THREE_MF, &bodies, &parts, quality, layout);
+        return export_laid(s, path, Format::THREE_MF, &bodies, &parts, quality, layout).map(|r| with_bed_note(r, project.as_ref()));
     }
     if project.is_none() {
         return export_to(s, cmd, path, Format::THREE_MF, &bodies, &parts, quality, true);
     }
     let (bytes, warnings) = mesh_file(s, &export_name(s, path), Format::THREE_MF, &bodies, &parts, quality, layout)?;
-    write_export_reply(path, Format::THREE_MF, &bytes, warnings, Vec::new(), None)
+    write_export_reply(path, Format::THREE_MF, &bytes, warnings, Vec::new(), None).map(|r| with_bed_note(r, project.as_ref()))
 }
 
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7206,7 +7226,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     if wants_preset && p.get("slicer").is_some_and(|x| !x.is_null()) {
         return Err(bad(cmd, "`preset` is not sent with `slicer` yet: save the file with `preset` and no `slicer`, then open it in the slicer"));
     }
-    let project = slicer_project(p, cmd)?;
+    let project = slicer_project(p, cmd, path)?;
     if let Some(spec) = str_(p, "slicer") {
         #[cfg(target_arch = "wasm32")]
         {
@@ -7238,13 +7258,13 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies = named_bodies(s, cmd, p)?;
     let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
     if lay {
-        return export_laid_as(s, path, format, &bodies, &parts, quality, layout);
+        return export_laid_as(s, path, format, &bodies, &parts, quality, layout).map(|r| with_bed_note(r, project.as_ref()));
     }
     if project.is_none() {
         return export_to(s, cmd, path, format, &bodies, &parts, quality, true);
     }
     let (bytes, warnings) = mesh_file(s, &export_name(s, path), format, &bodies, &parts, quality, layout)?;
-    write_export_reply(path, format, &bytes, warnings, Vec::new(), None)
+    write_export_reply(path, format, &bytes, warnings, Vec::new(), None).map(|r| with_bed_note(r, project.as_ref()))
 }
 
 /// The browser build can't start a program.
@@ -7731,7 +7751,7 @@ mod tests {
         let path = dir.join("project.3mf").to_string_lossy().to_string();
         std::fs::write(&path, b"not read").unwrap();
         let scope = solidcraft_io::vfs::PathScope::new([dir.join("allowed")]);
-        let e = solidcraft_io::vfs::scoped(Some(scope), || super::slicer_project(&json!({"preset": path}), "file.export_3mf"));
+        let e = solidcraft_io::vfs::scoped(Some(scope), || super::slicer_project(&json!({"preset": path}), "file.export_3mf", "out.3mf"));
         let _ = std::fs::remove_dir_all(&dir);
         let e = e.expect_err("a file outside the folders is refused").to_string();
         assert!(e.contains("preset ") && e.matches(&path).count() == 1, "{e}");
@@ -8752,6 +8772,11 @@ Shape { geometry Box { size 2 2 2 } }",
     /// A Bambu Studio project 3MF at `at`: an old model of its own (an object named OldLid) and the
     /// print settings [`PROJECT_SETTINGS`], for the `preset` tests (#34951).
     fn write_slicer_project(at: &str) {
+        write_slicer_project_with(at, PROJECT_SETTINGS);
+    }
+
+    /// [`write_slicer_project`] with other print settings.
+    fn write_slicer_project_with(at: &str, settings: &str) {
         use std::io::Write as _;
         let model = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
@@ -8762,7 +8787,7 @@ Shape { geometry Box { size 2 2 2 } }",
 </model>
 "#;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for (name, data) in [("3D/3dmodel.model", model), ("Metadata/project_settings.config", PROJECT_SETTINGS)] {
+        for (name, data) in [("3D/3dmodel.model", model), ("Metadata/project_settings.config", settings)] {
             zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             zip.write_all(data.as_bytes()).unwrap();
         }
@@ -8807,6 +8832,68 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(e.contains("not sent with `slicer`"), "{e}");
         for refused in ["refused.stl", "sent.3mf"] {
             assert!(!std::path::Path::new(&path(refused)).exists(), "{refused}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36103 review: an export into the preset itself would keep its settings and lose its own
+    /// objects and plates, so both commands refuse it, also spelled another way, through a link and
+    /// with the bodies laid on their print faces, and the project stays as it was, byte for byte.
+    #[test]
+    fn an_export_never_overwrites_the_project_it_takes_its_settings_from() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-preset-itself-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let project = path("project.3mf");
+        write_slicer_project(&project);
+        let before = std::fs::read(&project).unwrap();
+        let mut others = vec![project.clone(), dir.join("sub").join("..").join("project.3mf").to_string_lossy().to_string()];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&project, dir.join("link.3mf")).unwrap();
+            others.push(path("link.3mf"));
+        }
+        if cfg!(windows) {
+            others.push(path("PROJECT.3mf"));
+        }
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+        for cmd in ["file.export_3mf", "file.save_mesh"] {
+            for to in &others {
+                for lay in [false, true] {
+                    let e = s.execute(cmd, &json!({"path": to, "preset": project, "lay_on_print_faces": lay})).unwrap_err().to_string();
+                    assert!(e.contains("`preset` is the file this would write") && e.contains("give another `path`"), "{cmd} {to}: {e}");
+                    assert!(std::fs::read(&project).unwrap() == before, "{cmd} {to}: the project changed");
+                }
+            }
+            // a copy of the project under another name is another file, and is replaced as asked
+            std::fs::copy(&project, path("copy.3mf")).unwrap();
+            s.execute(cmd, &json!({"path": path("copy.3mf"), "preset": project})).unwrap();
+            assert!(!zip_part(&path("copy.3mf"), "3D/3dmodel.model").contains("OldLid"), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36103 review: a project whose settings give no printable area has no middle to stand the
+    /// objects on. They stay where they are across the bed, and the reply says so, laid on their
+    /// print faces or not; with a bed there is no such warning.
+    #[test]
+    fn an_export_into_a_project_without_a_bed_says_that_nothing_was_centred() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-preset-no-bed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        write_slicer_project(&path("bed.3mf"));
+        write_slicer_project_with(&path("no-bed.3mf"), r#"{"layer_height": "0.12"}"#);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+        for cmd in ["file.export_3mf", "file.save_mesh"] {
+            for lay in [false, true] {
+                for (preset, warned) in [("no-bed.3mf", 1), ("bed.3mf", 0)] {
+                    let reply = s.execute(cmd, &json!({"path": path("out.3mf"), "preset": path(preset), "lay_on_print_faces": lay})).unwrap();
+                    let said = reply["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| w.to_string().contains("no printable area")).count());
+                    assert_eq!(said, warned, "{cmd}, {preset}, laid {lay}: {reply}");
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

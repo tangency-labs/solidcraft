@@ -970,6 +970,12 @@ pub struct SlicerProject {
 }
 
 impl SlicerProject {
+    /// Whether the project's settings give the printer's bed (`printable_area`), whose middle
+    /// [`write_3mf_into_project`] stands the objects on; without it they keep their place across it.
+    pub fn gives_bed(&self) -> bool {
+        self.bed_centre.is_some()
+    }
+
     /// Reads `bytes`, a project 3MF that Bambu Studio or OrcaSlicer saved.
     ///
     /// # Errors

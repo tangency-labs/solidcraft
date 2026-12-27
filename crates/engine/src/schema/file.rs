@@ -364,7 +364,8 @@ pub struct Export3mfParams {
     pub objects: Option<ObjectsParam>,
     /// A Bambu Studio or OrcaSlicer project 3MF whose print settings the file keeps: the printer,
     /// filament and process it was saved with. The file opens in that slicer as its project, the
-    /// objects on the middle of its bed; the project's own objects, plates, thumbnails and model
+    /// objects on the middle of its bed (where they are across it, with a warning, when the project
+    /// gives no printable area). Never the file at `path` itself. The project's own objects, plates, thumbnails and model
     /// metadata are left out. Default: none, a 3MF of no slicer's project.
     #[serde(default)]
     pub preset: Option<String>,
