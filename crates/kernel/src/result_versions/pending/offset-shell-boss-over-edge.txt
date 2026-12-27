@@ -1,1 +1,1 @@
-offset: Shell hollows a round boss that stands over an edge, as over a pocket's, on its own, where it was left solid or refused; and taking a feature off a solid (Delete Face and the like) builds where the faces run on over the hole left a patch bounded by an arc, which was dropped
+offset: Shell hollows a round boss that stands over an edge, as over a pocket's, on its own, where it was left solid or refused; and the step that takes a feature off a solid, which Delete Face uses too, no longer drops a patch bounded by an arc
