@@ -270,9 +270,7 @@ fn a_plate_side_moves_along_the_disc_it_ends_on() {
 }
 
 /// A side drawn 3 in already, whose wall leaves less than a quarter turn open, moves on and makes
-/// the body that one move from the start makes. That is what the second of two moves in SolidCraft
-/// starts from: it reads the wall the first one leaves back as a cylinder. No moves are chained
-/// here, as the kernel by itself keeps that wall as a spline.
+/// the body that one move from the start makes.
 #[test]
 fn a_plate_side_drawn_further_in_moves_along_the_disc() {
     let mut failed = Vec::new();
@@ -357,6 +355,45 @@ fn a_drafted_plate_side_moves_along_the_cone_it_ends_on() {
         );
         let side = [0.5, 32.0 - 3.0 * slope, 3.0];
         failed.extend(moves_to("drafted", &b, &[side], d, volume(d)));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Moves one after the other make the body one move makes, on the disc's round wall and on its cone
+/// when drafted: the first leaves that wall a spline without its label, and the next carried it on
+/// straight past its end (#41816, #41831).
+#[test]
+fn moves_one_after_the_other_stay_on_the_round_wall() {
+    let lean = det::cos(0.05);
+    let mut failed = Vec::new();
+    for draft in [0.0, 0.05] {
+        for steps in [&[-2.0, -5.0][..], &[-1.0, -2.0, -3.0], &[-5.0, 1.0, -3.0]] {
+            let (b, one) = (
+                plate_with_disc(9.0, 1.0, draft),
+                plate_with_disc(9.0, 1.0, draft),
+            );
+            let side = |b: &Body, moved: f64| {
+                let order = b.to_record().unwrap().1;
+                let at =
+                    32.0 - 3.0 * det::tan(draft) + if draft > 0.0 { moved / lean } else { moved };
+                let side = b.face_at(&order, [0.5, at, 3.0], 1e-3).unwrap();
+                (order, side.expect("the side"))
+            };
+            let mut moved = 0.0;
+            for d in steps {
+                let (order, face) = side(&b, moved);
+                if let Err(e) = offset_faces(&b, &order, &[face], *d) {
+                    failed.push(format!("{draft} {steps:?} by {d}: {e}"));
+                }
+                moved += d;
+            }
+            let (order, face) = side(&one, 0.0);
+            offset_faces(&one, &order, &[face], moved).unwrap();
+            let (got, want) = (b.volume(1e-10).unwrap(), one.volume(1e-10).unwrap());
+            if (got - want).abs() > 1e-6 || !b.check(CheckLevel::All).unwrap().is_valid() {
+                failed.push(format!("{draft} {steps:?}: {got}, not {want}"));
+            }
+        }
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }

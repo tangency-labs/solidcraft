@@ -791,9 +791,10 @@ the face's own (`LocalReach::runs`, `offset_executive/reach/turns.rs`), and the 
 runs (`Surface::extended_sides_to_hold`). Where the quarter share holds them all, the extension is
 the same as without them; runs that together take the whole open turn ask nothing. On a torus they
 are held only where each end stays within its share of the open turn (`turn_share`, `runs_within`).
-A wall with no label, as a revolved arc that is no torus or a torus an earlier move carried on, has
-no runs. They only say
-how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
+A revolved arc that is no torus, or a torus an earlier move carried on, has no runs. An earlier move
+leaves a cylinder or cone a B-spline without its label too; it is read off its form again
+(`ConeForm`), so it has runs and goes on round its axis, not straight (#41816, #41831). The runs only
+say how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
 the whole open turn has grown until its two ends meet, so it cannot have shrunk to nothing. Where
 the result has no face of it (the side touches the disc from inside, along one line), the body is
 refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
