@@ -440,7 +440,8 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     })
 }
 
-/// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
+/// A solidcore-ops stop run under this call's cancellation, its errors as this crate's: a refused
+/// argument in the kernel's own words, the rest as [`crate::body::ops_failure`].
 fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     match solidcraft_smlib::stop::token() {
         Some(token) => solidcore_ops::cancel::within(&token, stop),
@@ -448,9 +449,9 @@ fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Re
     }
     .map_err(|e| match e {
         solidcore_ops::Error::Unsupported(_) | solidcore_ops::Error::Argument => KernelError::Invalid(e.to_string()),
-        // a panic the session caught stays the kernel's internal error, as SMLib's do
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{name}: {m}")),
-        e => KernelError::Failed(format!("{name}: {e}")),
+        // a panic the session caught stays the kernel's internal error, as SMLib's do; work
+        // cancelled or out of fuel is told as stopped, never as a failure of the stop
+        e => crate::body::ops_failure(name, e),
     })
 }
 
@@ -2955,5 +2956,32 @@ mod tests {
         let wall = wall_at(5.0, -10.0, 10.0, -5.0, 40.0);
         let e = trim(&wall, &SplitTool::Face { body: &triangle, face: 0 }, Vec3::new(5.0, 5.0, 30.0)).unwrap_err().to_string();
         assert!(e.contains("can't be continued past that edge: the edge closes to a point there"), "{e}");
+    }
+
+    /// Work cancelled or out of fuel in a stop, or in a check after one, is told as stopped, never
+    /// as a failure of the extension (#36283's review); a refusal and a caught panic keep their
+    /// kinds. The square 0…10 extended to a wall x 13…20: ended at the wall it is neither behind the
+    /// wall nor through it, ended at x = 30 it runs through. Cancelled, neither check answers.
+    #[test]
+    fn a_stop_that_is_cancelled_or_out_of_fuel_is_told_as_stopped() {
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "imprint", spent: 10, limit: 5 }] {
+            let words = format!("a check: {e}");
+            assert_eq!(stopped::<()>("a check", || Err(e)), Err(KernelError::Stopped(words)));
+        }
+        assert!(matches!(stopped::<()>("a check", || Err(solidcore_ops::Error::Unsupported("no"))), Err(KernelError::Invalid(_))));
+        assert!(matches!(stopped::<()>("a check", || Err(solidcore_ops::Error::Argument)), Err(KernelError::Invalid(_))));
+        assert!(matches!(stopped::<()>("a check", || Err(solidcore_ops::Error::Internal("x".into()))), Err(KernelError::Internal(_))));
+        assert!(matches!(stopped::<()>("a check", || Err(solidcore_ops::Error::Degenerate)), Err(KernelError::Failed(_))));
+
+        let [was, at_wall, through] = [10.0, 13.0, 30.0].map(|x| rect(&Plane::XY, 0.0, 0.0, x, 10.0));
+        let wall = crate::box_solid(Vec3::new(13.0, -5.0, -5.0), Vec3::new(20.0, 15.0, 5.0)).unwrap();
+        assert_eq!(runs_behind(&at_wall, &was, &wall), Ok(false));
+        assert_eq!(crosses_body_interior(&at_wall, &wall), Ok(false));
+        assert_eq!(crosses_body_interior(&through, &wall), Ok(true));
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let (behind, crosses) = stop.within(|| (runs_behind(&at_wall, &was, &wall), crosses_body_interior(&through, &wall)));
+        assert!(matches!(behind, Err(KernelError::Stopped(_))), "{behind:?}");
+        assert!(matches!(crosses, Err(KernelError::Stopped(_))), "{crosses:?}");
     }
 }

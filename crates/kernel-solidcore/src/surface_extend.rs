@@ -2073,9 +2073,10 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
 }
 
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
-/// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
+/// inside, `e` says the work was stopped (cancelled, or a call out of its fuel), or the work on
+/// this thread was.
 pub(crate) fn halts(e: &KernelError) -> bool {
-    matches!(e, KernelError::Internal(_)) || stopped()
+    matches!(e, KernelError::Internal(_) | KernelError::Stopped(_)) || stopped()
 }
 
 /// Whether the work on this thread was stopped (cancelled, or its allowance spent).
@@ -3770,6 +3771,23 @@ mod tests {
             })
         });
         assert_eq!((got, calls), (Err(stopped), 4));
+    }
+
+    /// A call out of its fuel ends the search too, though nothing over the thread was cancelled:
+    /// its failure is the answer, at the attempt that met it, never taken as a fold.
+    #[test]
+    fn an_up_to_search_stops_where_a_call_runs_out_of_fuel() {
+        let spent = KernelError::Stopped("the extension: out of fuel".into());
+        let mut calls = 0;
+        let got = searched(20.0, 20.0, "target", |l| {
+            calls += 1;
+            match calls {
+                1 => Err(too_far_for(ExtendRefusal::Folds, l)),
+                2 => Ok(None::<f64>),
+                _ => Err(spent.clone().into()),
+            }
+        });
+        assert_eq!((got, calls), (Err(spent), 3));
     }
 
     fn rel(a: f64, b: f64) -> f64 {
