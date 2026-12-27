@@ -12,7 +12,7 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 
 use cad_geom::det::DetMath;
 
@@ -475,52 +475,6 @@ impl WireConstraintKind {
             | WireConstraintKind::PlaneDistance { plane, .. }
             | WireConstraintKind::PlaneAngle { plane, .. } => Some(plane),
             _ => None,
-        }
-    }
-
-    /// The linked 3D curves `wires` run the other way now, in place: what names one of them by its
-    /// start or its end names the same place on it. Such a curve has two points here, its start (0)
-    /// and its end (1); as a line it also has a direction. A tangency's own end is on a drawn curve,
-    /// and what it is tangent to has no direction there.
-    pub(crate) fn follow_turned_wires(&mut self, wires: &BTreeSet<String>) {
-        let turn = |p: &mut WirePoint| {
-            if wires.contains(&p.wire) && p.index < 2 {
-                p.index = 1 - p.index;
-            }
-        };
-        match self {
-            WireConstraintKind::Coincident { a, b } | WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => {
-                turn(a);
-                turn(b);
-            }
-            WireConstraintKind::PointOnLine { p, .. }
-            | WireConstraintKind::Midpoint { p, .. }
-            | WireConstraintKind::Fix { p, .. }
-            | WireConstraintKind::OnPlane { p, .. }
-            | WireConstraintKind::PlaneDistance { p, .. }
-            | WireConstraintKind::PointOnCurve { p, .. } => turn(p),
-            WireConstraintKind::Angle { a, b, a_reversed, b_reversed, .. } => {
-                *a_reversed ^= wires.contains(a);
-                *b_reversed ^= wires.contains(b);
-            }
-            WireConstraintKind::PlaneAngle { line, reversed, .. } => *reversed ^= wires.contains(line),
-            WireConstraintKind::Tangent { line, line_end, .. } => {
-                if wires.contains(line) && *line_end < 2 {
-                    *line_end = 1 - *line_end;
-                }
-            }
-            WireConstraintKind::AlongAxis { .. }
-            | WireConstraintKind::Radius { .. }
-            | WireConstraintKind::Diameter { .. }
-            | WireConstraintKind::ArcLength { .. }
-            | WireConstraintKind::Parallel { .. }
-            | WireConstraintKind::Perpendicular { .. }
-            | WireConstraintKind::Collinear { .. }
-            | WireConstraintKind::Equal { .. }
-            | WireConstraintKind::ParallelToPlane { .. }
-            | WireConstraintKind::PerpendicularToPlane { .. }
-            | WireConstraintKind::TangentCurve { .. }
-            | WireConstraintKind::TangentToPlane { .. } => {}
         }
     }
 

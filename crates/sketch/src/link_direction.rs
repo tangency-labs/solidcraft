@@ -11,9 +11,12 @@
 //!   to the copy meanwhile (it was frozen, or pasted).
 //! - Where they don't, the shape tells and then the places of the ends: for a copy that a release up
 //!   to 0.74.0 stored with other points than its source has now, and for a source whose sketch was
-//!   replaced by another one with the same ids ([`Sketch::replaced`]). Not for 3D curves: what is held
-//!   on those goes by the ids alone ([`Sketch::turn_link_wires`]).
+//!   replaced by another one with the same ids ([`Sketch::replaced`]).
 //! - For a curve picked in place of the old one (Repair Link) the places tell.
+//!
+//! All of this is for copies in the plane of the sketch. A 3D copy (Include 3D, a curve on a face) is
+//! taken start to start and piece by piece, as it is read, and keeps no record: its points have no
+//! ids, and a hole can cut it into pieces that come in another order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,9 +47,9 @@ pub struct MadeFrom {
     pub source: SourcePoints,
     /// Where the copy started and ended then. A release that doesn't know this record keeps it when
     /// it stores the copy again, from the source as that is by then: the copy is elsewhere if the
-    /// source ran the other way, and the record says nothing any more.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ends: Option<[Vec2; 2]>,
+    /// source ran the other way, and the record says nothing any more. A copy without such ends has
+    /// no record, as nothing could tell whether that still holds.
+    pub ends: [Vec2; 2],
 }
 
 impl SourcePoints {
@@ -234,38 +237,34 @@ pub(super) fn spline_of(lay: &Layout, j: usize) -> Option<LinkGeom> {
 
 impl Sketch {
     /// The points of curve or 3D curve `curve` as a link to it keeps them. `None` for a curve that is
-    /// no spline, and where they aren't known. A 3D curve has the points of the spline it is a copy of.
+    /// no spline, and for a 3D copy, whose points have no ids. A drawn 3D curve has none that count, as
+    /// nothing reverses it.
     pub fn source_points(&self, curve: &str) -> Option<SourcePoints> {
         if let Some(ci) = self.curve_index(curve) {
             let CurveKind::Spline { pts, periodic, .. } = &self.curves.get(ci)?.kind else { return None };
             let points = pts.iter().map(|p| self.points.get(*p).map(|p| p.id.clone())).collect::<Option<_>>()?;
             return Some(SourcePoints { points, closed: *periodic || pts.first() == pts.last(), replaced: self.replaced });
         }
-        match &self.wires.get(self.wire_index(curve)?)?.link {
-            Some(link) => self.made_from(link).map(|made| made.source.clone()),
-            None => Some(SourcePoints::default()),
-        }
+        self.wires.get(self.wire_index(curve)?)?.link.is_none().then(SourcePoints::default)
     }
 
     /// What the copy that link `id` holds was made from, where that is known: not where a release
     /// that doesn't know the record stored the copy again from a source that ran the other way.
     pub fn made_from(&self, id: &str) -> Option<&MadeFrom> {
         let made = self.link(id)?.made_from.as_ref()?;
-        let there = match (made.ends, self.link_ends(id)) {
-            (Some([a, b]), Some([c, d])) => near_point(a, c) && near_point(b, d),
-            (was, now) => was.is_some() == now.is_some(),
-        };
-        there.then_some(made)
+        let ([a, b], [c, d]) = (made.ends, self.link_ends(id)?);
+        (near_point(a, c) && near_point(b, d)).then_some(made)
     }
 
     /// The copy that link `id` holds is of a spline with the points `source` ([`MadeFrom`]). The only
     /// place that writes the record: with the ends of the copy as they are now, so whoever has moved
     /// the copy ends here. Those are an update of the link, [`Sketch::turn_link_curves`],
-    /// [`Sketch::move_link_points`] and [`Sketch::take_positions`].
+    /// [`Sketch::move_link_points`] and [`Sketch::take_positions`]. A link whose copy has no ends in the
+    /// plane (3D curves, points, lines) keeps none.
     pub fn set_made_from(&mut self, id: &str, source: Option<SourcePoints>) {
-        let ends = self.link_ends(id);
+        let made = source.zip(self.link_ends(id)).map(|(source, ends)| MadeFrom { source, ends });
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
-            link.made_from = source.map(|source| MadeFrom { source, ends });
+            link.made_from = made;
         }
     }
 
@@ -287,8 +286,6 @@ impl Sketch {
             .links
             .iter()
             .filter(|l| l.made_from.is_some() || solved.link(&l.id).is_some_and(|l| l.made_from.is_some()))
-            // The 3D curves of a link aren't taken, so one that has only those keeps what it says.
-            .filter(|l| self.link_ends(&l.id).is_some())
             .filter_map(|l| Some((l.id.clone(), solved.made_from(&l.id).or_else(|| self.made_from(&l.id))?.source.clone())))
             .collect();
         for (p, q) in self.points.iter_mut().zip(&solved.points) {
@@ -299,18 +296,14 @@ impl Sketch {
         }
     }
 
-    /// The links whose curves or 3D curves run the other way than in `before`, the same sketch before
-    /// they were read again.
+    /// The links whose curves run the other way than in `before`, the same sketch before they were read
+    /// again.
     pub fn links_turned_since(&self, before: &Sketch) -> BTreeSet<String> {
         let copies: Vec<String> = self.links.iter().filter(|l| l.made_from.is_some() && !l.frozen).map(|l| l.id.clone()).collect();
         if copies.is_empty() {
             return BTreeSet::new();
         }
-        let link = |id: &String| match self.curve_index(id) {
-            Some(ci) => self.curves.get(ci)?.link.clone(),
-            None => self.wires.get(self.wire_index(id)?)?.link.clone(),
-        };
-        self.turned_since(before, &copies).iter().filter_map(link).collect()
+        self.turned_since(before, &copies).iter().filter_map(|id| self.curves.get(self.curve_index(id)?)?.link.clone()).collect()
     }
 
     /// Link `id` holds a copy of its source as that is now: keep what it was made from.
@@ -355,16 +348,12 @@ impl Sketch {
         Some(was.points.iter().skip(1).take(*n).enumerate().filter_map(|(i, id)| Some((f + i, g + place(id)?))).collect())
     }
 
-    /// Of the curves and 3D curves of the links `links`, those that run the other way than in
-    /// `before`, the same sketch before they were read again (their ids).
+    /// Of the curves of the links `links`, those that run the other way than in `before`, the same
+    /// sketch before they were read again (their ids). The ids of their own points tell.
     pub fn turned_since(&self, before: &Sketch, links: &[String]) -> Vec<String> {
         let turned = |id: &str| before.source_points(id).zip(self.source_points(id)).and_then(|(was, now)| was.turned_to(&now)) == Some(true);
         let of = |link: &Option<String>| link.as_ref().is_some_and(|link| links.contains(link));
-        // The points of a 3D curve are its source's, which say nothing of another source.
-        let same = |link: &Option<String>| link.as_deref().and_then(|l| Some(before.link(l)?.source == self.link(l)?.source)) == Some(true);
-        let curves = self.curves.iter().filter(|c| of(&c.link)).map(|c| &c.id);
-        let wires = self.wires.iter().filter(|w| of(&w.link) && same(&w.link)).map(|w| &w.id);
-        curves.chain(wires).filter(|id| turned(id)).cloned().collect()
+        self.curves.iter().filter(|c| of(&c.link) && turned(&c.id)).map(|c| c.id.clone()).collect()
     }
 
     /// The points of link `id` in the order its curves run through them, each once, and whether they
@@ -448,43 +437,6 @@ impl Sketch {
         self.follow_turned_curves(&turned, &curves);
         self.turn_cut_spans(&self.starts_from_the_other_end(&curves));
         true
-    }
-
-    /// The curve that the 3D curves of link `id` are read from was reversed: they stay where they are
-    /// and run the other way, and the next reading has them in the other order (the pieces of one that
-    /// a hole cuts). Each keeps its id, and what is held on an end of one stays there: 3D constraints
-    /// (`WireConstraintKind::follow_turned_wires`) and blends.
-    ///
-    /// Both the stored copy and the one a reading replaces ([`Sketch::set_link_wires`]) are turned
-    /// here, so that they hold the same. The points and exact curves of each still run as before
-    /// after this: the caller turns or replaces them. What the link was made from is reversed here
-    /// if it has no curves in the plane, else by [`Sketch::turn_link_curves`].
-    pub fn turn_link_wires(&mut self, id: &str) {
-        let slots = self.link_wires(id);
-        for (a, b) in slots.iter().zip(slots.iter().rev()).filter(|(a, b)| a < b) {
-            self.wires.swap(*a, *b);
-        }
-        let turned: BTreeSet<String> = slots.iter().filter_map(|w| self.wires.get(*w)).filter(|w| w.pts.len() > 1).map(|w| w.id.clone()).collect();
-        for k in &mut self.wire_constraints {
-            k.kind.follow_turned_wires(&turned);
-        }
-        for blend in self.wires.iter_mut().filter_map(|w| w.blend.as_mut()) {
-            for (wire, end) in [(&blend.a, &mut blend.a_end), (&blend.b, &mut blend.b_end)] {
-                if turned.contains(wire) {
-                    *end = end.other();
-                }
-            }
-        }
-        if self.link_curves(id).is_empty() {
-            let made = self.made_from(id).map(|made| made.source.reversed());
-            self.set_made_from(id, made);
-        }
-    }
-
-    /// Whether the source of link `id`, with the points [`Sketch::source_now`], runs the other way
-    /// than the copy was made from. False where the points don't tell.
-    pub(crate) fn source_turned(&self, id: &str) -> bool {
-        self.made_from(id).zip(self.source_now.0.as_ref()).and_then(|(made, now)| made.source.turned_to(now)) == Some(true)
     }
 
     /// Curves `ids`, at the indices `curves`, run the other way now, in place. What goes by the way

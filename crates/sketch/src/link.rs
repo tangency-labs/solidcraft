@@ -524,8 +524,8 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
-    /// For a copy of a spline of another sketch: the points of the spline it was made from, which tell
-    /// whether that was reversed since. Read it with [`Sketch::made_from`]; only
+    /// For a copy of a spline of another sketch in the plane of this one: the points of the spline it
+    /// was made from, which tell whether that was reversed since. Read it with [`Sketch::made_from`]; only
     /// [`Sketch::set_made_from`] writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made_from: Option<MadeFrom>,
