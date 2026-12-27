@@ -5737,6 +5737,29 @@ fn a_box_filling_a_trough_that_touches_the_bottom_combines_with_the_cradle_as_to
     }
 }
 
+/// #42255: a block that stands on a slab with two rounded edges, sunk 3e-6 into it, is joined. The
+/// first try leaves the slab open to the outside, because its rule for placing a face takes
+/// another region than the plain search; the repeat with the plain search builds, and was left out
+/// as if it were the first try again. Expected, by the parts themselves: the join is both less what
+/// they share, the block's 3e-6 in the slab under at most its whole foot, 49.4 x 80. The digits
+/// matter: such a join is a near thing, and at a radius of exactly 0.978 no version builds it.
+#[test]
+fn a_block_sunk_a_hair_into_a_slab_with_two_rounded_edges_joins() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 3.26, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[0, 32, 20]], "radius": 0.9779999999999999, "body": "A", "type": "chord"})).unwrap();
+    let (length, width) = (49.39875963048885, 96.97168705956476);
+    let block =
+        json!({"corner": [0.6012403695111519, -20, 19.999997], "length": length, "width": width, "height": 30, "operation": "new", "body_name": "B"});
+    s.execute("solid.box", &block).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "B");
+    assert!((-1e-3..=3e-6 * length * 80.0 + 1e-3).contains(&shared), "shared {shared}");
+}
+
 /// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
 /// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error, and past
 /// [`OUTPUT_KEPT`] the middle is read and dropped, with a marker that counts it.

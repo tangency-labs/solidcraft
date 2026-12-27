@@ -60,9 +60,14 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
 }
 
 /// The union of `a` and `b` after [`ops::boolean`] refused it with `refused`: after a leak only the
-/// other way round, as the first way was just tried (#41550), else [`ops::union_copies`].
+/// other way round where [`ops::union_copies`] would first repeat the union just tried (#41550),
+/// else [`ops::union_copies`]. Its first union can hold where [`ops::boolean`] placed a face by
+/// its own rule (#42255).
 fn union_again(a: &Body, b: &Body, refused: &Error) -> solidcore_ops::Result<Option<Body>> {
-    if refused.is_solid_leak() { ops::union_after_leak(a, b) } else { ops::union_copies(a, b) }
+    match refused {
+        Error::SolidLeaks { by_rule: false, .. } => ops::union_after_leak(a, b),
+        _ => ops::union_copies(a, b),
+    }
 }
 
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
