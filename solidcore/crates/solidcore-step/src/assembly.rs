@@ -1344,9 +1344,18 @@ impl<'t> Assembly<'t> {
                             // A point a pcurve or surface lacks is the record check's to name.
                             let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
                             if let Some(s) = on.point(q) {
-                                gap = gap.max(s.dist(p));
+                                let mut off = s.dist(p);
+                                // The knot spans' middles count how far the edge lies off the
+                                // surface, not how far its parameters run ahead of the pcurve's:
+                                // an edge that stays on its face there keeps its tolerance.
+                                if k > EDGE_GAP_SAMPLES {
+                                    if let Some(n) = on.project(p, Some(q), f64::INFINITY).and_then(|n| on.point(n)) {
+                                        off = off.min(n.dist(p));
+                                    }
+                                }
+                                gap = gap.max(off);
                                 if k <= EDGE_GAP_SAMPLES {
-                                    even = even.max(s.dist(p));
+                                    even = even.max(off);
                                 }
                             }
                         }

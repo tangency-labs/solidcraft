@@ -223,7 +223,7 @@ fn a_spline_edge_off_its_plane_between_the_even_samples_keeps_its_face() {
 #[test]
 fn a_spline_edge_off_its_spline_face_between_the_even_samples_is_covered() {
     let lift = 0.05;
-    let solid = box_with_a_rise_between_the_even_samples(lift);
+    let solid = box_with_a_rise_between_the_even_samples([0.0, 0.0, lift]);
     let edge = solid.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Spline { .. })).unwrap();
     // The curve rises to more than half its control point's lift.
     assert!(edge.tolerance >= 0.5 * lift, "the tolerance {} covers the edge's rise off its face", edge.tolerance);
@@ -233,19 +233,30 @@ fn a_spline_edge_off_its_spline_face_between_the_even_samples_is_covered() {
 /// for it (#42234).
 #[test]
 fn a_rise_past_what_an_edge_may_hold_between_the_even_samples_still_builds() {
-    box_with_a_rise_between_the_even_samples(3.0);
+    box_with_a_rise_between_the_even_samples([0.0, 0.0, 3.0]);
 }
 
-/// The box whose top is a spline patch, its edge from corner 4 to corner 5 rising by a
-/// control point's `lift` within the first few knot spans, between the even samples.
-fn box_with_a_rise_between_the_even_samples(lift: f64) -> Solid {
+/// A spline face's cubic edge stays on it but runs ahead of its pcurve between the 16 even gap
+/// samples: it lies off nothing there, so its tolerance is not loosened.
+#[test]
+fn a_spline_edge_ahead_of_its_pcurve_between_the_even_samples_keeps_its_tolerance() {
+    let solid = box_with_a_rise_between_the_even_samples([0.05, 0.0, 0.0]);
+    let edge = solid.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Spline { .. })).unwrap();
+    assert!(edge.tolerance < 1e-3, "the tolerance {} is loosened for an edge on its face", edge.tolerance);
+}
+
+/// The box whose top is a spline patch, its edge from corner 4 to corner 5 one control
+/// point moved by `shift` within the first few knot spans, between the even samples.
+fn box_with_a_rise_between_the_even_samples(shift: [f64; 3]) -> Solid {
     let knots = vec![0.0, 0.0, 0.0, 0.0, 0.01, 0.02, 0.03, 0.04, 1.0, 1.0, 1.0, 1.0];
     let (from, to) = (corner(4), corner(5));
     let points: Vec<[f64; 3]> = (0..8)
         .map(|j| {
             let s = knots[j + 1..j + 4].iter().sum::<f64>() / 3.0;
             let mut p: [f64; 3] = std::array::from_fn(|d| from[d] + s * (to[d] - from[d]));
-            p[2] += if j == 2 { lift } else { 0.0 };
+            if j == 2 {
+                p = std::array::from_fn(|d| p[d] + shift[d]);
+            }
             p
         })
         .collect();
