@@ -1,0 +1,82 @@
+{
+  "en": {
+    "move.angular_step": "Angle step",
+    "move.drag_steps": "Drag steps",
+    "move.linear_step": "Distance step",
+    "move.steps_auto": "Automatic",
+    "move.steps_fixed": "Fixed",
+    "move.steps_free": "Continuous",
+    "move.steps_help": "Automatic follows the zoom and turns in 5° steps. Fixed keeps the steps you enter for this move.",
+    "move.steps_invalid": "Enter a positive distance and an angle from 0.0001° to 360°. Automatic steps apply until then."
+  },
+  "de": {
+    "move.angular_step": "Winkelschritt",
+    "move.drag_steps": "Schrittweite",
+    "move.linear_step": "Längenschritt",
+    "move.steps_auto": "Automatisch",
+    "move.steps_fixed": "Fest",
+    "move.steps_free": "Stufenlos",
+    "move.steps_help": "Automatisch folgt dem Zoom und dreht in 5°-Schritten. Fest behält die Eingaben für diese Verschiebung bei.",
+    "move.steps_invalid": "Positive Länge und Winkel von 0,0001° bis 360° eingeben. Bis dahin gilt die automatische Schrittweite."
+  },
+  "ja": {
+    "move.angular_step": "角度間隔",
+    "move.drag_steps": "ステップ",
+    "move.linear_step": "移動間隔",
+    "move.steps_auto": "自動",
+    "move.steps_fixed": "固定",
+    "move.steps_free": "連続",
+    "move.steps_help": "自動ではズームに合わせて移動し、5°ずつ回転します。固定では今回の移動に入力した間隔を使います。",
+    "move.steps_invalid": "正の距離と0.0001°から360°の角度を入力してください。それまでは自動間隔が適用されます。"
+  },
+  "zh": {
+    "move.angular_step": "角度步长",
+    "move.drag_steps": "拖动步长",
+    "move.linear_step": "距离步长",
+    "move.steps_auto": "自动",
+    "move.steps_fixed": "固定",
+    "move.steps_free": "连续",
+    "move.steps_help": "自动模式下步长随缩放变化，旋转步长为 5°。固定模式在本次移动中使用输入的步长。",
+    "move.steps_invalid": "请输入正距离和 0.0001° 到 360° 之间的角度。在此之前使用自动步长。"
+  },
+  "ko": {
+    "move.angular_step": "각도 간격",
+    "move.drag_steps": "드래그 간격",
+    "move.linear_step": "거리 간격",
+    "move.steps_auto": "자동",
+    "move.steps_fixed": "고정",
+    "move.steps_free": "연속",
+    "move.steps_help": "자동은 확대 수준에 따라 이동하고 5°씩 회전합니다. 고정은 이번 이동에 입력한 간격을 유지합니다.",
+    "move.steps_invalid": "양의 거리와 0.0001°~360°의 각도를 입력하세요. 그때까지 자동 간격을 사용합니다."
+  },
+  "ar": {
+    "move.angular_step": "خطوة الزاوية",
+    "move.drag_steps": "خطوات السحب",
+    "move.linear_step": "خطوة المسافة",
+    "move.steps_auto": "تلقائي",
+    "move.steps_fixed": "ثابت",
+    "move.steps_free": "مستمر",
+    "move.steps_help": "يتبع الضبط التلقائي التكبير ويدور بخطوات 5°. يحتفظ الضبط الثابت بالخطوات التي تدخلها لهذه الحركة.",
+    "move.steps_invalid": "أدخل مسافة موجبة وزاوية من 0.0001° إلى 360°. يتم تطبيق الخطوات التلقائية حتى ذلك الحين."
+  },
+  "he": {
+    "move.angular_step": "צעד זווית",
+    "move.drag_steps": "צעדי גרירה",
+    "move.linear_step": "צעד מרחק",
+    "move.steps_auto": "אוטומטי",
+    "move.steps_fixed": "קבוע",
+    "move.steps_free": "רציף",
+    "move.steps_help": "המצב האוטומטי מתאים למרחק התצוגה ומסובב בצעדים של 5°. המצב הקבוע שומר את הצעדים שהוזנו להזזה זו.",
+    "move.steps_invalid": "יש להזין מרחק חיובי וזווית בין 0.0001° ל־360°. עד אז יחולו צעדים אוטומטיים."
+  },
+  "vi": {
+    "move.angular_step": "Bước góc",
+    "move.drag_steps": "Bước kéo",
+    "move.linear_step": "Bước khoảng cách",
+    "move.steps_auto": "Tự động",
+    "move.steps_fixed": "Cố định",
+    "move.steps_free": "Liên tục",
+    "move.steps_help": "Tự động thay đổi theo mức thu phóng và xoay từng 5°. Cố định giữ các bước đã nhập cho lần di chuyển này.",
+    "move.steps_invalid": "Nhập khoảng cách dương và góc từ 0,0001° đến 360°. Trước đó sẽ áp dụng bước tự động."
+  }
+}

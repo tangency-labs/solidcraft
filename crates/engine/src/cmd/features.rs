@@ -1054,15 +1054,16 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
+                *holes = solidcraft_doc::picked_holes(ss, &found);
             }
             *sel = selection;
             return Ok(());
@@ -1116,7 +1117,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
         }
         captured => captured,
     };
@@ -1346,7 +1347,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -1956,9 +1957,15 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // (#18292). Designs that already have such a feature open and evaluate as before.
     let lost = before.surface_sheets.iter().find_map(|old| {
         let lost = old.altered_by.as_ref()?;
-        s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none()).then(|| (old.body.clone(), lost.clone()))
+        let dropped = s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none());
+        dropped.then(|| (old.body.clone(), lost.clone(), old.kept_as_saved.as_ref().map(|_| old.kept_refusal())))
     });
-    if let Some((body, lost)) = lost {
+    // A body kept as it was saved is no feature's change to move: this version's body
+    // takes the feature.
+    if let Some((_, _, Some(kept))) = &lost {
+        return Err(EngineError::Other(kept.clone()));
+    }
+    if let Some((body, lost, None)) = lost {
         return Err(EngineError::Other(format!(
             "`{body}` is rebuilt from its sheet metal features, which would lose what {lost} changed (not supported yet): \
              add {lost} after the sheet metal features, or remove it"
@@ -2628,10 +2635,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                     let mut once = std::collections::BTreeSet::new();
                     ids.retain(|id| once.insert(id.clone()));
                 }
-                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
-                    .map_err(|e| bad(cmd, e.to_string()))?;
+                let found = solidcraft_doc::profile_selection_indices(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                )
+                .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -11464,31 +11474,29 @@ mod corner_tests {
         assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
-    /// The volume a 40 mm long top edge loses to a round of `r` = 8 on a 6 mm wall, each way, and
-    /// how far in the wall's bottom edge moves where it rolls past. Keeping the edge, the ball of
-    /// centre `(xc, 6 - r)`, `xc = sqrt(r² - (r - 6)²)`, touches the top and passes through the
-    /// bottom edge: the section loses `r xc - ∫₀^xc sqrt(r² - u²) du`. Rolling past, its centre
-    /// is `(r, 6 - r)` and it crosses the wall's bottom at `xm = r - xc`: the section loses
+    /// The volume a 40 mm long top edge loses to a round of `r` = 8 that rolls past a 6 mm wall,
+    /// and how far in the wall's bottom edge moves. The ball's centre is `(r, 6 - r)` and it
+    /// crosses the wall's bottom at `xm = r - xc`, `xc = sqrt(r² - (r - 6)²)`: the section loses
     /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
-    fn lost_to_r8_on_a_6_mm_wall() -> (f64, f64, f64) {
+    fn lost_to_r8_on_a_6_mm_wall() -> (f64, f64) {
         let r: f64 = 8.0;
         let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
         let xc = (r * r - (r - 6.0) * (r - 6.0)).sqrt();
         let xm = r - xc;
-        (40.0 * (r * xc - q(xc)), 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm)), xm)
+        (40.0 * (6.0 * xm + r * (r - xm) - q(r - xm)), xm)
     }
 
-    /// A round made keeping edges that an Offset Face makes bigger than the face
-    /// beside it is rolled again keeping the far edge (#30685): the 40 x 30 x 10 box's top front
-    /// edge rounded r 8, saved and opened, then the top offset by -4. The twin that rolls past
-    /// does so as before. Two such rounds, on the front and the back, each keep their own edge.
+    /// A round that an Offset Face makes bigger than the face beside it is rolled again past the far
+    /// edge, also where it was made keeping edges (#30685 asks for the edge to be kept): the 40 x 30
+    /// x 10 box's top front edge rounded r 8, saved and opened, then the top offset by -4. Two such
+    /// rounds, on the front and the back, each roll past their own edge.
     #[test]
     #[cfg(feature = "solidcore")]
-    fn an_offset_face_rolls_a_keep_edges_round_again_keeping_the_edge() {
-        let (kept, past, xm) = lost_to_r8_on_a_6_mm_wall();
+    fn an_offset_face_rolls_a_keep_edges_round_again_past_the_edge() {
+        let (past, xm) = lost_to_r8_on_a_6_mm_wall();
         let dir = tempfile::tempdir().unwrap();
         let offset = json!({"faces": [[20, 20, 10]], "distance": -4});
-        for (overflow, lost, front) in [("keep_edges", kept, 0.0), ("roll_past", past, xm)] {
+        for overflow in ["keep_edges", "roll_past"] {
             let mut s = Session::default();
             run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
             run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 8, "overflow": overflow}));
@@ -11500,9 +11508,9 @@ mod corner_tests {
             let body = opened.world_state().unwrap().body("B").unwrap().body.clone();
             assert!(body.validity().is_empty(), "{:?}", body.validity());
             let m = solidcraft_kernel::measure(&body).unwrap();
-            let want = 7200.0 - lost;
+            let want = 7200.0 - past;
             assert!((m.volume - want).abs() < 1e-9 * want, "{overflow}: {} vs {want}", m.volume);
-            assert!((m.bbox.min.y - front).abs() < 1e-9, "{overflow}: the bottom edge is at y = {front}");
+            assert!((m.bbox.min.y - xm).abs() < 1e-9, "{overflow}: the bottom edge is at y = {xm}");
             assert_eq!(m.faces, 6, "{overflow}");
         }
         let mut s = Session::default();
@@ -11513,19 +11521,17 @@ mod corner_tests {
         let body = s.world_state().unwrap().body("B").unwrap().body.clone();
         assert!(body.validity().is_empty(), "{:?}", body.validity());
         let m = solidcraft_kernel::measure(&body).unwrap();
-        let want = 7200.0 - 2.0 * kept;
+        let want = 7200.0 - 2.0 * past;
         assert!((m.volume - want).abs() < 1e-9 * want, "two rounds: {} vs {want}", m.volume);
     }
 
     /// SolidCraft 0.70.0 saved `offset-face-past-a-keep-edges-round-0.70.0.sc`: the box and round
     /// above (keeping edges), then the top offset by -4, which rolled the round past the bottom
-    /// edge. This build keeps the edge (the offset family's pending result version,
-    /// `offset-kept-round-put-back.txt`), so opened, the design is shown as saved, the rebuild says
-    /// the part came out differently and keeps it, and Undo shows it rebuilt.
+    /// edge. This build does the same: opened and rebuilt, the design is as saved, with no notice.
     #[test]
     #[cfg(feature = "solidcore")]
-    fn an_offset_keep_edges_round_saved_by_0_70_0_says_it_came_out_differently() {
-        let (kept, past, _) = lost_to_r8_on_a_6_mm_wall();
+    fn an_offset_keep_edges_round_saved_by_0_70_0_opens_as_saved() {
+        let (past, _) = lost_to_r8_on_a_6_mm_wall();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-past-a-keep-edges-round-0.70.0.sc");
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", &json!({"path": path}));
@@ -11533,11 +11539,8 @@ mod corner_tests {
         let saved = volume(&mut s);
         assert!((saved - (7200.0 - past)).abs() < 1e-6, "shown as 0.70.0 saved it: {saved}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
-        assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
-        run(&mut s, "edit.undo", &json!({}));
-        let now = volume(&mut s);
-        assert!((now - (7200.0 - kept)).abs() < 1e-6, "rebuilt: {now} vs {}", 7200.0 - kept);
+        assert!(!said.contains("came out differently"), "{said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "as saved");
     }
 
     #[cfg(feature = "solidcore")]
