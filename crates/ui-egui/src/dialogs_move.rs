@@ -1726,6 +1726,19 @@ pub(crate) fn deg(v: f64) -> String {
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
 }
 
+/// The field is also the command input. Keep 15 significant digits even for
+/// small steps, without showing conversion noise such as 29.999999999999996.
+pub(crate) fn step_degrees(v: f64) -> String {
+    let degrees = v.to_degrees();
+    if degrees == 0.0 {
+        return "0 deg".into();
+    }
+    let places = (14 - degrees.abs().det_log10().floor() as i32).clamp(1, 18) as usize;
+    let s = format!("{degrees:.places$}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
+}
+
 /// A composed turn's angle in radians as the text a move saves: the degrees in full, so the
 /// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
 /// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
@@ -2328,6 +2341,90 @@ pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<us
     fields(d).contains(&field).then_some(field)
 }
 
+/// A tool-local choice. Other manipulators and the next Move keep their normal steps.
+/// A zero step asks the existing handle for continuous travel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Increments {
+    Automatic,
+    Continuous,
+    Fixed { distance: f64, angle: f64 },
+}
+
+impl Increments {
+    pub(crate) fn travel(self, automatic: f64) -> f64 {
+        match self {
+            Self::Automatic => automatic,
+            Self::Continuous => 0.0,
+            Self::Fixed { distance, .. } => distance,
+        }
+    }
+
+    pub(crate) fn rotation(self) -> f64 {
+        match self {
+            Self::Automatic => 5f64.to_radians(),
+            Self::Continuous => 0.0,
+            Self::Fixed { angle, .. } => angle,
+        }
+    }
+}
+
+fn chosen_steps(d: &Dialog) -> usize {
+    d.extra.get("move_steps").and_then(Value::as_u64).unwrap_or_default().min(2) as usize
+}
+
+/// Invalid text never reaches the snap calculation. A step also has to survive
+/// the precision of the Move fields. The panel explains the temporary fallback.
+fn read_steps(app: &SolveApp, d: &Dialog) -> Option<Increments> {
+    let Kind::Move { mode, .. } = d.kind else { return Some(Increments::Automatic) };
+    match chosen_steps(d) {
+        1 => Some(Increments::Continuous),
+        2 => {
+            let distance = if mode == ROTATE { 1.0 } else { len(app, d.extra.get("move_step_distance")?.as_str()?).ok()? };
+            let angle = if mode == TRANSLATE { 5f64.to_radians() } else { ang(app, d.extra.get("move_step_angle")?.as_str()?).ok()? };
+            ((1e-9..=1e9).contains(&distance) && (0.0001f64.to_radians()..=std::f64::consts::TAU).contains(&angle))
+                .then_some(Increments::Fixed { distance, angle })
+        }
+        _ => Some(Increments::Automatic),
+    }
+}
+
+pub(crate) fn increments(app: &SolveApp, d: &Dialog) -> Increments {
+    read_steps(app, d).unwrap_or(Increments::Automatic)
+}
+
+pub(crate) fn increment_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Move { mode, .. } = d.kind else { return };
+    if !matches!(mode, FREE | TRANSLATE | ROTATE) {
+        return;
+    }
+    let current = chosen_steps(d);
+    let mut choice = current;
+    let options = [tr!("move.steps_auto"), tr!("move.steps_free"), tr!("move.steps_fixed")];
+    render(host, [Field::choice("move_steps", tr!("move.drag_steps"), &mut choice, &options).with_help(tr!("move.steps_help"))]);
+    if current != choice {
+        d.extra.insert("move_steps".into(), json!(choice));
+    }
+    if choice != 2 {
+        return;
+    }
+    for (id, label, default) in [
+        ("move_step_distance", tr!("move.linear_step"), crate::length_input::default(&app.session.doc, "1")),
+        ("move_step_angle", tr!("move.angular_step"), "5 deg".into()),
+    ] {
+        if (mode == ROTATE && id == "move_step_distance") || (mode == TRANSLATE && id == "move_step_angle") {
+            continue;
+        }
+        let mut text = d.extra.get(id).and_then(Value::as_str).map(str::to_owned).unwrap_or(default);
+        render(host, [Field::positive(id, label, &mut text, "")]);
+        if d.extra.get(id).and_then(Value::as_str) != Some(&text) {
+            d.extra.insert(id.into(), Value::String(text));
+        }
+    }
+    if read_steps(app, d).is_none() {
+        render(host, [Field::warning("move_step_error", tr!("move.steps_invalid"))]);
+    }
+}
+
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
@@ -2360,8 +2457,10 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     let turning = d.extra.contains_key("ring_set");
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let steps = increments(app, d);
+    let angle_text = if steps == Increments::Automatic { deg } else { step_degrees };
     let fmt_drag = |mm: f64| {
-        if crate::tool_modifiers::manipulator_free() {
+        if steps != Increments::Automatic || crate::tool_modifiers::manipulator_free() {
             crate::length_input::model(&app.session.doc, mm)
         } else {
             crate::canvas::format_len_triad_drag(
@@ -2399,7 +2498,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
                 && turning
             {
                 let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, gizmo::within_turn(v0[3 + i] + angle));
-                *slot = deg(d_val);
+                *slot = angle_text(d_val);
             }
         }
         (Change::Translate(t), _) => {
@@ -2420,7 +2519,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
             if let Some(slot) = [rx, ry, rz].into_iter().nth(i)
                 && turning
             {
-                *slot = deg(gizmo::within_turn(v0[3 + i] + angle));
+                *slot = angle_text(gizmo::within_turn(v0[3 + i] + angle));
             }
         }
     }

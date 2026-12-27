@@ -1027,6 +1027,106 @@ pub(crate) fn clicking() -> bool {
     TOOL.with(|c| c.borrow().is_some())
 }
 
+/// The point indices on `kind` that correspond to a woken `End` or `Centre` snap.
+fn curve_snap_point_indices(kind: &solidcraft_engine::sketch::CurveKind, snap: solidcraft_engine::snap::SnapKind) -> Vec<usize> {
+    use solidcraft_engine::sketch::CurveKind;
+    use solidcraft_engine::snap::SnapKind;
+    match (kind, snap) {
+        (CurveKind::Line { a, b }, SnapKind::End) => vec![*a, *b],
+        (CurveKind::Arc { a, b, .. }, SnapKind::End) => vec![*a, *b],
+        (CurveKind::Spline { pts, .. }, SnapKind::End) => pts.first().into_iter().chain(pts.last()).copied().collect(),
+        (CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. }, SnapKind::Centre) => vec![*c],
+        _ => Vec::new(),
+    }
+}
+
+/// Resolve a snap argument for a woken point on another sketch's curve (#41651): reuse an
+/// existing active projection when present, otherwise emit `"sketch:<id>:p:<point>"` or
+/// `"sketch:<id>:mid:<curve>"` so the drawing command projects and links it in one undo step.
+fn external_sketch_snap_arg(
+    app: &SolveApp,
+    sk: &solidcraft_engine::sketch::Sketch,
+    src_sketch: u64,
+    src_curve: &str,
+    kind: solidcraft_engine::snap::SnapKind,
+    world_point: Vec3,
+    local: Vec2,
+) -> Option<String> {
+    use solidcraft_engine::sketch::{CurveKind, LinkKind, LinkSource, Shape};
+    use solidcraft_engine::snap::SnapKind;
+    let active = active_sketch(app)?;
+    let local_tol = 1e-6 * (1.0 + local.len());
+    // 1. If the active sketch already projects `src_curve`, snap straight onto that projection
+    //    so `snap_wake` never hides a projected line's midpoint or endpoints behind the source.
+    if let Some(link) = sk.links.iter().find(|l| {
+        l.kind == LinkKind::Project
+            && !l.frozen
+            && !l.lost
+            && matches!(&l.source, LinkSource::SketchCurve { sketch, curve } if *sketch == src_sketch && curve == src_curve)
+    }) {
+        if let Some(&ci) = sk.link_curves(&link.id).first() {
+            let curve = sk.curves.get(ci)?;
+            if kind == SnapKind::Middle {
+                if let Some(Shape::Line { a, b }) = sk.shape(ci)
+                    && ((a + b) * 0.5).dist(local) <= local_tol
+                {
+                    return Some(format!("mid:{}", curve.id));
+                }
+            } else {
+                let best = curve_snap_point_indices(&curve.kind, kind)
+                    .into_iter()
+                    .filter_map(|pi| sk.points.get(pi).map(|p| (p.pos.dist(local), p.id.as_str())))
+                    .filter(|(d, _)| *d <= local_tol)
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, pid)) = best {
+                    return Some(pid.to_string());
+                }
+            }
+        } else if let Some(&pi) = sk.link_points(&link.id).first()
+            && let Some(p) = sk.points.get(pi)
+            && p.pos.dist(local) <= local_tol
+        {
+            return Some(p.id.clone());
+        }
+    }
+    // 2. Otherwise only link sketches that precede the active sketch in the timeline.
+    let (Some(src_idx), Some(active_idx)) = (app.session.doc.feature_index(src_sketch), app.session.doc.feature_index(active)) else {
+        return None;
+    };
+    if src_idx >= active_idx {
+        return None;
+    }
+    let world = crate::open_meshing::shown_world(app);
+    let src_ss = world.sketch(src_sketch)?;
+    let src_ci = src_ss.sketch.curve_index(src_curve)?;
+    let curve = src_ss.sketch.curves.get(src_ci)?;
+    if kind == SnapKind::Middle {
+        return matches!(curve.kind, CurveKind::Line { .. }).then(|| format!("sketch:{src_sketch}:mid:{src_curve}"));
+    }
+    let world_tol = 1e-6 * (1.0 + world_point.len());
+    let (_, src_pid) = curve_snap_point_indices(&curve.kind, kind)
+        .into_iter()
+        .filter_map(|pi| {
+            let p = src_ss.sketch.points.get(pi)?;
+            Some((src_ss.plane.to_world(p.pos).dist(world_point), p.id.as_str()))
+        })
+        .filter(|(d, _)| *d <= world_tol)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    // Reuse an existing non-frozen projection of this exact source point when already present.
+    if let Some(link) = sk.links.iter().find(|l| {
+        l.kind == LinkKind::Project
+            && !l.frozen
+            && !l.lost
+            && matches!(&l.source, LinkSource::SketchPoint { sketch, point } if *sketch == src_sketch && point == src_pid)
+    }) && let Some(&pi) = sk.link_points(&link.id).first()
+        && let Some(p) = sk.points.get(pi)
+        && p.pos.dist(local) <= local_tol
+    {
+        return Some(p.id.clone());
+    }
+    Some(format!("sketch:{src_sketch}:p:{src_pid}"))
+}
+
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
 /// two curves, a line's midpoint, or alignment (horizontal/vertical) with the previous point
 /// of the tool. None: nothing near, use the grid.
@@ -1094,16 +1194,26 @@ pub fn refine_snap(
             use solidcraft_engine::snap::SnapKind;
             // A later vertex can guide a click, but cannot become a linked sketch point.
             let vertex = app.session.can_link_sketch_vertex(&body, point).then(|| format!("vertex:{},{},{}", point.x, point.y, point.z));
-            let (label, arg) = match crate::snap_wake::woken_at(app, point).map(|p| p.kind) {
-                Some(SnapKind::Centre | SnapKind::FaceCentre) => ("Ctr", None),
-                Some(SnapKind::Middle) => ("Mid", None),
-                Some(SnapKind::End) if body.is_empty() => ("End", None),
+            let woken_kind = crate::snap_wake::woken_at(app, point).map(|p| p.kind);
+            let ext_curve = match app.viewport.woken.item.as_ref() {
+                Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }) if Some(*sketch) != active_sketch(app) && body.is_empty() => {
+                    Some((*sketch, id.as_str()))
+                }
+                _ => None,
+            };
+            let ext_arg = |kind| {
+                let (src_sketch, src_curve) = ext_curve?;
+                external_sketch_snap_arg(app, sk, src_sketch, src_curve, kind, point, plane.to_local(point))
+            };
+            let (label, arg) = match woken_kind {
+                Some(kind @ (SnapKind::Centre | SnapKind::FaceCentre)) => ("Ctr", ext_arg(kind)),
+                Some(kind @ SnapKind::Middle) => ("Mid", ext_arg(kind)),
+                Some(kind @ SnapKind::End) if body.is_empty() => ("End", ext_arg(kind)),
                 Some(SnapKind::End) => ("End", vertex),
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),
             };
             let local = plane.to_local(point);
-            reference_point = matches!(app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, .. }) if Some(*sketch) != active_sketch(app))
-                && crate::snap_wake::woken_at(app, point).is_some();
+            reference_point = ext_curve.is_some() && woken_kind.is_some();
             locked = Some((local, label, arg, vec![SnapTarget::Point(local)], None));
             break;
         }
@@ -3831,6 +3941,7 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
         W::Tangent { .. } => C::Tangent { a: 0, b: 0 },
         W::PointOnLine { .. } | W::PointOnCurve { .. } | W::OnPlane { .. } => C::Coincident { p: 0, q: 0 },
         W::AlongAxis { .. } => C::Parallel { a: 0, b: 0 },
+        W::Symmetric { .. } => C::Symmetric { p: 0, q: 0, l: 0 },
         _ => return None,
     })
 }
@@ -3857,6 +3968,7 @@ fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_eng
     use solidcraft_engine::sketch::WireConstraintKind as W;
     match k {
         W::Coincident { a, .. } => sk.wire_point_at(a).into_iter().collect(),
+        W::Symmetric { a, b, .. } => [a, b].into_iter().filter_map(|p| sk.point_operand_at(p)).collect(),
         W::Fix { p, .. } | W::PointOnLine { p, .. } | W::PointOnCurve { p, .. } | W::OnPlane { p, .. } => sk.wire_point_at(p).into_iter().collect(),
         _ => k
             .wires()

@@ -434,7 +434,14 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
-    let mut record = r.clone();
+    let turned = turned_over(body).ok()?;
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
+}
+
+/// `body` with every face used on its other side, its volume negated.
+pub(crate) fn turned_over(body: &Body) -> Result<Body> {
+    let mut record = body.record().clone();
     for shell in &mut record.shells {
         if let b::Shell::Faces { faces, .. } = shell {
             for side in faces {
@@ -443,10 +450,8 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
         }
     }
     // The edges' uses follow the faces' sides: canonical order walks them again.
-    let record = record.canonical().ok()?.brep;
-    let turned = Body::from_record(record).ok()?.with_color(body.color());
-    turned.ops_body()?.0.check_solid().ok()?;
-    Some(turned)
+    let record = record.canonical().map_err(|e| KernelError::Invalid(format!("turning a body over: {e}")))?.brep;
+    Ok(Body::from_record(record)?.with_color(body.color()))
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -1095,7 +1100,7 @@ mod tests {
     #[track_caller]
     fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
         let want = measure(solid).unwrap();
-        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::nearest_face(solid, v3(*p)).unwrap()).collect();
         let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
         let open = copy_faces(solid, &kept).unwrap();
         assert_eq!(open.face_count() + gone.len(), solid.face_count());
@@ -1149,7 +1154,7 @@ mod tests {
     #[test]
     fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
         let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
-        let top = crate::surfaces::picked_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+        let top = crate::surfaces::nearest_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
         let kept: Vec<_> = (0..cylinder.face_count()).filter(|&f| f != top).map(|f| on_face(&cylinder, f)).collect();
         let open = copy_faces(&cylinder, &kept).unwrap();
         let record = open.record();
