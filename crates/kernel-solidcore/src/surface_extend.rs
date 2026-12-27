@@ -263,47 +263,69 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         // Taken above.
         ExtendLimit::EachOther => each_other(body, &picked, opts.mode).map(alone),
     };
-    // Tangent off an edge trimmed within a curved surface. Where the surface is straight across
-    // the picked edges (a cylinder's arc moved along its rulings), the trim grown along it is the
-    // flat run-off itself: one face, as natural grows it. Where it bends across them, the flat
-    // run-off is built from the edges themselves, the law strip at 0° (tangent to the surface,
-    // square to the edge), sewn on. Where no such strip can be built (strips off a corner whose
-    // far edges don't meet), the trim is grown along the surface, as it was before tangent ran
-    // off flat, so a design that built then still builds; the note says it bends.
     match out {
+        // Tangent off an edge trimmed within a curved surface, which solidcore does not grow on
+        // the surface ([`tangent_run_off`]).
         Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
-            let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
-            let reach = match opts.limit {
-                ExtendLimit::Distance(d) => d,
-                _ => body.size().max(1e-6) * REACH,
-            };
-            let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
-                ExtendLimit::Distance(d) => {
-                    continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said, _)| {
-                        crosses_nothing_now(&out, &free)?;
-                        notes.extend(said);
-                        Ok(alone(out))
-                    })
-                }
-                ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, ExtendMode::Natural).map(alone),
-                _ => Err(KernelError::Invalid(m.clone())),
-            };
-            if straight_across(&record, &picked, reach, far_tolerance(body.size(), reach))? {
-                return grown(notes);
-            }
-            let strip = match opts.limit {
-                ExtendLimit::Distance(d) => law(body, at, edges.len(), 0.0, d).map(alone),
-                ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, 0.0, tool).map(alone),
-                _ => Err(KernelError::Invalid(m.clone())),
-            };
-            strip.or_else(|_| {
-                let out = grown(notes)?;
-                notes.push(ExtendNote::TangentFollowsSurface);
-                Ok(out)
-            })
+            tangent_run_off(body, at, &record, &picked, opts, &m, notes)
         }
         out => out,
     }
+}
+
+/// The flat run-off of a tangent extension off `picked` edges trimmed within a curved surface,
+/// which solidcore refused to grow on the surface with `refused`
+/// ([`solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE`]), tried in turn:
+/// 1. where the surface is straight across the picked edges ([`straight_across`]: a cylinder's
+///    arc moved along its rulings), the trim grown along it, which is the flat run-off itself: one
+///    face, as natural grows it;
+/// 2. where it bends across them, the flat run-off built from the edges themselves: the law strip
+///    at 0° (tangent to the surface, square to the edge), sewn on;
+/// 3. where no such strip can be built (strips off a corner whose far edges don't meet), the trim
+///    grown along the surface, as it was before tangent ran off flat, so a design that built then
+///    still builds: [`ExtendNote::TangentFollowsSurface`] says it bends.
+///
+/// Only a distance or a plane or face to reach (`opts.limit`) gets here; another limit is
+/// refused with `refused`. What the growth along the surface says (a distance met at the side's
+/// middle only) goes into `notes` too.
+fn tangent_run_off(
+    body: &Body,
+    at: &[Vec3],
+    record: &brep::Brep,
+    picked: &[(usize, usize)],
+    opts: &ExtendOptions,
+    refused: &str,
+    notes: &mut Vec<ExtendNote>,
+) -> Result<(Body, Vec<usize>)> {
+    let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
+    let reach = match opts.limit {
+        ExtendLimit::Distance(d) => d,
+        _ => body.size().max(1e-6) * REACH,
+    };
+    let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
+        ExtendLimit::Distance(d) => {
+            continued(body, at, picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said, _)| {
+                crosses_nothing_now(&out, &free)?;
+                notes.extend(said);
+                Ok(alone(out))
+            })
+        }
+        ExtendLimit::UpTo(tool) => up_to(body, at, picked, tool, ExtendMode::Natural).map(alone),
+        _ => Err(KernelError::Invalid(refused.to_owned())),
+    };
+    if straight_across(record, picked, reach, far_tolerance(body.size(), reach))? {
+        return grown(notes);
+    }
+    let strip = match opts.limit {
+        ExtendLimit::Distance(d) => law(body, at, edges.len(), 0.0, d).map(alone),
+        ExtendLimit::UpTo(tool) => law_up_to(body, at, record, &edges, 0.0, tool).map(alone),
+        _ => Err(KernelError::Invalid(refused.to_owned())),
+    };
+    strip.or_else(|_| {
+        let out = grown(notes)?;
+        notes.push(ExtendNote::TangentFollowsSurface);
+        Ok(out)
+    })
 }
 
 /// Stations along each picked edge where [`straight_across`] reads the surface's bending.

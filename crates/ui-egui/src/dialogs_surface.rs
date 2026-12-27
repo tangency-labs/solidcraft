@@ -2436,15 +2436,29 @@ pub fn untrim_for_feature(app: &SolveApp, f: &solidcraft_engine::doc::Feature, f
             let (shown_as, to_world) = placement.map_or((name, IDENTITY), |(world, .., m)| (world.as_str(), *m));
             let drawn = world.body(shown_as)?;
             let on_body = *in_place && own.body.is_surface();
-            // From the body as modelled to the frame the pick is read in, as the evaluation does.
-            let read_in = if face.shown_pick && !on_body { solidcraft_engine::doc::shown_in_frame(&s.doc, f.component, own).ok()? } else { IDENTITY };
+            // From the body as modelled to the frame the pick is kept in, as the evaluation reads it:
+            // the body's own where the pick is kept on it (#41126).
+            let on_source = face.picks_on_bodies && !on_body;
+            let read_in = if face.shown_pick && !on_source && !on_body {
+                solidcraft_engine::doc::shown_in_frame(&s.doc, f.component, own).ok()?
+            } else {
+                IDENTITY
+            };
             let on_model = mat_inverse(&read_in)?;
             let at = apply_point(&on_model, now);
             let shown = apply_point(&to_world, at);
             let index = solidcraft_engine::doc::appearance::face_index_at(drawn, shown)?;
             // In place, the command takes a point from where the body is shown under its own name;
-            // where only a further placement is shown, in the component, as a copy's.
-            let given = if on_body && shown_as == name { to_world } else { frame };
+            // where only a further placement is shown, in the component, as a copy's. A pick kept on
+            // its body it takes where the body is shown from the component's first placement.
+            let given = if on_body && shown_as == name {
+                to_world
+            } else if on_source {
+                let first = s.placed_document().component_transform(f.component);
+                mat_mul(&frame, &mat_mul(&mat_inverse(&first)?, &to_world))
+            } else {
+                frame
+            };
             let kept = UntrimKept {
                 body: shown_as.to_string(),
                 shown,
@@ -2484,6 +2498,8 @@ pub fn untrim_for_feature(app: &SolveApp, f: &solidcraft_engine::doc::Feature, f
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
+    // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
+    let edge_on = |body: &str, p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel_on(s, Some(body), p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
     // A stored point is in the feature's component; the command takes it where it is shown.
@@ -2496,7 +2512,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::World { axis: name } => match crate::dialogs::placed_world_axis(frame, axis) {
+                    Some(line) => (None, Some(line)),
+                    None => (Some(Sel::Axis { name: name.to_ascii_uppercase(), feature: None }), None),
+                },
                 AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
@@ -2773,7 +2792,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let on = body.as_ref().map(|b| b.as_ref());
             (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, .. } => {
+        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {
                 distance: distance.to_string(),
                 mode: match mode {
@@ -2788,7 +2807,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             let mut ins = inputs(&k);
             let fill = [
-                edges.iter().filter_map(edge).collect(),
+                edges.iter().filter_map(|p| if *picks_on_bodies { edge_on(body, p) } else { edge(p) }).collect(),
                 face.and_then(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).into_iter().collect(),
             ];
             for (inp, items) in ins.iter_mut().zip(fill) {

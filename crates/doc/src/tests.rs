@@ -2208,6 +2208,37 @@ fn a_combine_reads_only_its_target_and_tools() {
     assert_eq!(summary(&m.state()), from_scratch(&doc));
 }
 
+/// A cone reads only what its operation works on, as the other primitives do: a parameter of an
+/// earlier body leaves a cone of its own, a cone joined to another body and what follows them
+/// restored.
+#[test]
+fn a_cone_reads_only_its_targets() {
+    let mut doc = Document::new("cones");
+    doc.set_param("w", "20 mm", None, None).unwrap();
+    let c = doc.add_component(Some("Cones"), 0).unwrap();
+    let cone = |x: &str, r: &str, operation: &str| serde_json::json!({"type": "cone", "base": [x, "7.5", "5"], "axis": [0.0, 0.0, 1.0], "radius": r, "top_radius": "1", "height": "6", "operation": operation});
+    let plate = |x: &str, length: &str| serde_json::json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "15", "height": "5", "operation": "new_body"});
+    add_in(&mut doc, c, "Edited", plate("0", "w"));
+    add_in(&mut doc, c, "Plate", plate("50", "20"));
+    add_in(&mut doc, c, "Cone", cone("80", "4", "new_body"));
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, c, "Boss", cone("60", "5", "join"));
+    if let Some(f) = doc.features.iter_mut().find(|f| f.name == "Boss") {
+        f.participants = vec!["Plate".into()];
+    }
+    add_in(&mut doc, c, "Joined", serde_json::json!({"type": "combine", "target": "Plate", "tools": ["Cone"], "operation": "join"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(m.last_recomputed, 5);
+    doc.set_param("w", "32 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, 4), "only the edited box");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
 /// A circle sketch on `plane` in `component`, extruded by `distance` (`operation`), named
 /// after `name`.
 fn circle_extrude(doc: &mut Document, component: u64, name: &str, plane: PlaneRef, center: Vec2, r: f64, distance: &str, operation: &str) {
@@ -6047,6 +6078,72 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
     }
 }
 
+/// The torus faces of two parts a STEP file holds as rational splines whose numbers it wrote with
+/// 10 and 8 significant digits (#40515): a ring arc of radius 30.9 centred 36.1 from its axis,
+/// turned 90 degrees and then placed askew, and a cylinder of radius 25.31 and height 28.04 with
+/// its top rim rounded 10.54, turned about its axis and moved. The axis the kernel reads off each
+/// face leans out of the plane through the true axis by 1.8e-9 and 7.2e-9, and the cylinder's
+/// stands 1.1e-6 off it: inside what any revolve axis may (1e-5, #37140), so it lies in the plane
+/// once the face is read as its torus. A circle of radius 5 on that plane, `far` from the axis,
+/// revolved about the face is the ring of Pappus's volume, 2 pi far times pi 5^2.
+#[test]
+fn a_revolve_about_a_round_face_a_step_file_wrote_with_few_digits_builds() {
+    use solidcraft_geom::prelude::*;
+
+    let parts = [
+        (
+            include_str!("../../../tests/step-regressions/ring_arc_spline_10_digits.step"),
+            Vec3::new(-140.0288646313985, 260.1164984169569, -56.732287552626474),
+            Vec3::new(0.6021884391118506, -0.3153400319666816, -0.7334369421015587),
+            Vec3::new(0.0, -0.9186863932321968, 0.3949877351134051),
+            126.99718100626065,
+            Vec3::new(-141.02304628226125, 300.64819158274366, -119.13153810633497),
+        ),
+        (
+            include_str!("../../../tests/step-regressions/rounded_cylinder_spline_8_digits.step"),
+            Vec3::new(-131.9335202897511, -128.64467867035495, -31.039466664086092),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            85.30920835809185,
+            Vec3::new(-119.30490680277245, -110.36059866819829, -6.083741840452834),
+        ),
+    ];
+    for (step, origin, along, across, far, at) in parts {
+        let revolved = |axis: serde_json::Value| {
+            let mut doc = Document::new("about a round face");
+            let kind = FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
+            let part = doc.add_feature(kind, Some("Part")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["Part".into()];
+            let mut sk = Sketch::new();
+            sk.add_circle(Vec2::new(10.0, far), 5.0, None, None).unwrap();
+            let plane = PlaneRef::Custom { plane: Plane::new(origin, along, across).unwrap() };
+            let s = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("Circle")).unwrap();
+            add_in(
+                &mut doc,
+                0,
+                "Turned",
+                serde_json::json!({"type": "revolve", "sketch": s, "profiles": {"type": "all"}, "axis": axis, "angle": "360 deg", "operation": "new_body", "convention": "sketch_normal"}),
+            );
+            doc.features.last_mut().unwrap().body_names = vec!["Turned".into()];
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            let error = m.results.last().and_then(|r| r.error.clone());
+            let volume = m.state().bodies.iter().find(|b| b.name == "Turned").map(|b| measure(&b.body).unwrap().volume);
+            (error, volume)
+        };
+        let (error, volume) = revolved(serde_json::json!({"type": "model", "geo": {"type": "face", "at": [at.x, at.y, at.z]}}));
+        let expect = 2.0 * std::f64::consts::PI * far * std::f64::consts::PI * 25.0;
+        assert!(error.is_none() && volume.is_some_and(|v| rel(v, expect) < 1e-6), "{error:?} {volume:?} vs {expect}");
+    }
+}
+
 /// A construction plane of one component carries its place into the sketch of another (#11734):
 /// the sketch lies where the plane is, not where the plane's numbers fall in the sketch's own,
 /// placed component.
@@ -6201,6 +6298,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 tolerance: "0.01 mm".into(),
                 method: Default::default(),
                 repair: false,
+                keep_mesh: false,
                 parts_apart: false,
             },
             None,
@@ -6501,6 +6599,44 @@ fn each_face_of_an_untrim_says_which_model_it_is_picked_in() {
     // A design saved before `additional_faces` has the one face.
     let one: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_untrim", "face": {"body": "A", "point": [1, 2, 0]}})).unwrap();
     assert_eq!(faces(&one), [("A".to_string(), 1.0, false)]);
+}
+
+/// Each face of an Untrim kept on its body (`picks_on_bodies`, #41126) moves only with that body, the
+/// first with its hole, and stays where its body does not move; one kept in the feature's component
+/// moves with the feature. Only the bodies picks are kept on are named, and the field is left out
+/// where it is not set.
+#[test]
+fn each_face_of_an_untrim_moves_with_the_body_it_is_kept_on() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 0.0, 0.0]}, "holes": [[2.0, 0.0, 0.0]], "shown_pick": true, "picks_on_bodies": true,
+        "additional_faces": [
+            {"body": "B", "point": [3.0, 0.0, 0.0], "shown_pick": true},
+            {"body": "C", "point": [5.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true},
+            {"body": "D", "point": [7.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true}
+        ]
+    });
+    let along = |x: f64, y: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    let moved = |body: &str| match body {
+        "A" => Some(along(100.0, 0.0)),
+        "D" => Some(along(200.0, 0.0)),
+        _ => None,
+    };
+    let points = |kind: &mut FeatureKind| kind.source_picks_mut().into_iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    assert!(kind.keeps_picks_on_bodies());
+    assert_eq!(kind.bodies_picked_on(), ["A", "C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(101.0, 0.0), (102.0, 0.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
+    // The first in the component's frame, a further one on its body: the feature keeps picks on bodies.
+    let mut further = saved;
+    for key in ["shown_pick", "picks_on_bodies"] {
+        further.as_object_mut().unwrap().remove(key);
+    }
+    let mut kind: FeatureKind = serde_json::from_value(further).unwrap();
+    assert_eq!(kind.bodies_picked_on(), ["C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(1.0, 10.0), (2.0, 10.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
 }
 
 /// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a

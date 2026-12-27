@@ -1639,7 +1639,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
@@ -1647,10 +1647,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
+            let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
-                let i = body_at(st, body, &crate::plain(faces))?;
+                let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
+                let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
                     let fi = crate::appearance::face_index_at(mb, *p)
@@ -1756,7 +1758,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, far, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceRuled {
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            direction,
+            flip,
+            corners,
+            face,
+            far,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
             let mode = match mode {
                 RuledMode::Normal => kernel::RuledMode::Normal,
@@ -1773,11 +1789,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 RuledCorners::Mitre => kernel::RuledCorners::Mitre,
                 RuledCorners::Round => kernel::RuledCorners::Round,
             };
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
-            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
+            let placed = if *picks_on_bodies { Some(source_shown(doc, st, f, body)?) } else { None };
+            let shown = |points: &[crate::Position]| -> Vec<Vec3> { points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect() };
+            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)) };
+            let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
+            let edges = shown(edges);
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
+                Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &edges, &r, &handles)?, &[&mb.traced()]))
             })?;
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
@@ -1791,8 +1810,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 (true, true) => kernel::UntrimOuter::Full,
                 (o, _) => o.into(),
             };
-            let ask = UntrimAsk { holes: holes.as_ref().map(|points| crate::plain(points)), outer, in_place: *in_place, merge_sewn };
-            untrim_faces(doc, st, f, &f.kind.untrim_faces(), &ask, warning)
+            // Each face where it is looked for: one kept on its body where the body is shown, as the
+            // copy is made from there; one untrimmed where it is on the body as it is.
+            let mut picks = f.kind.untrim_faces();
+            let mut first = None;
+            for (k, pick) in picks.iter_mut().enumerate() {
+                let replace = *in_place && st.bodies.iter().find(|b| b.name == pick.body).is_some_and(|b| b.body.is_surface());
+                let placed = if pick.picks_on_bodies && !replace { Some(source_shown(doc, st, f, &pick.body)?) } else { None };
+                pick.point.0 = where_shown(placed.as_ref(), pick.point.0);
+                if k == 0 {
+                    first = placed;
+                }
+            }
+            // (the holes are the first face's)
+            let holes = holes.as_ref().map(|points| points.iter().map(|p| where_shown(first.as_ref(), p.0)).collect());
+            let ask = UntrimAsk { holes, outer, in_place: *in_place, merge_sewn };
+            untrim_faces(doc, st, f, &picks, &ask, warning)
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
     }
@@ -1830,7 +1863,8 @@ fn untrim_pick_error(at: &str, e: DocError) -> DocError {
 /// there is none or it leads to several faces; one merged into the face of another pick is
 /// untrimmed with it, said so), and the body replaced once; any other face is copied out as a new
 /// surface body of its own, named in pick order, from the model its own pick was made in
-/// ([`UntrimFace::shown_pick`]), as an Untrim of that face alone would make it. A pick on a face
+/// ([`UntrimFace::shown_pick`]; the point of one kept on its body is given there too), as an Untrim
+/// of that face alone would make it. A pick on a face
 /// already picked untrims it once, said so. Every result is made before the model changes: a face
 /// that can't be untrimmed fails the feature, named, and nothing of it is kept.
 fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[UntrimFace], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
@@ -2951,15 +2985,7 @@ fn round_to_solid_face(
         Some(m) => Traced::step(kernel::transform_matrix(&solid_body.body, m)?, &[&solid_body.traced()]),
         None => solid_body.traced(),
     };
-    // Unstitch reads the pick by exact distance; `copy_faces` keeps the reading surfacing welds are
-    // saved with. A body of one face has no other to take.
-    let face = if solid_shown.body.face_count() > 1 {
-        let (mut picked, _) = kernel::unstitch(&solid_shown.body, &[solid.point.0])?;
-        picked.pop().ok_or_else(|| DocError::Invalid("no face there".into()))?
-    } else {
-        kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
-    };
-    let face = Traced::step(face, &[&solid_shown]);
+    let face = Traced::step(kernel::copy_faces(&solid_shown.body, &[solid.point.0])?, &[&solid_shown]);
     let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
@@ -3315,6 +3341,22 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// Where body `name`, or a piece split from it, is shown from `f`'s component: what takes a pick kept
+/// in the body's own frame (`picks_on_bodies`, #41126) to the model [`from_shown`] builds from.
+fn source_shown(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Result<crate::Mat> {
+    let Some(body) = st.body(name).or_else(|| st.bodies.iter().find(|b| b.split_from.as_deref() == Some(name))) else {
+        return Err(DocError::Unknown(format!("body `{name}`")));
+    };
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    Ok(crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], body))
+}
+
+/// The pick `p` where [`source_shown`] shows it; as it is kept without a placement.
+fn where_shown(placed: Option<&crate::Mat>, p: Vec3) -> Vec3 {
+    placed.map_or(p, |m| crate::apply_point(m, p))
 }
 
 /// How near the points a hold line is read at keep to its curves, in mm: its law is then held to
@@ -4196,7 +4238,12 @@ mod tests {
         let mut doc = Document::new("frames");
         let part = doc.add_component(Some("Part"), 0).unwrap();
         doc.occurrences.last_mut().unwrap().transform = at(100.0, 0.0);
-        let face = |x: f64, shown_pick: bool| UntrimFace { body: "Box".into(), point: crate::Position(Vec3::new(x, 10.0, 5.0)), shown_pick };
+        let face = |x: f64, shown_pick: bool| UntrimFace {
+            body: "Box".into(),
+            point: crate::Position(Vec3::new(x, 10.0, 5.0)),
+            shown_pick,
+            picks_on_bodies: false,
+        };
         let mut own = ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap(), 0);
         (own.component, own.transferred) = (part, true);
         let turned = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [140.0, 20.0, 0.0, 1.0]];
@@ -4224,6 +4271,7 @@ mod tests {
                 in_place: false,
                 merge_sewn: false,
                 shown_pick: first.shown_pick,
+                picks_on_bodies: false,
             };
             design.add_feature(kind, None).unwrap();
             let f = design.features.last().unwrap().clone();
