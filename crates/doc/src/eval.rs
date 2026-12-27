@@ -28953,9 +28953,61 @@ fn combine_copy_leaves_out(doc: &Document, f: &Feature, st: &ModelState, name: &
     split_beside_seed || body_made_by_suppressed_feature(doc, f, name)
 }
 
+/// How far past the box round a part a tool is kept when it is grown, in offsets ([`near_part`]).
+const NEAR_PART: f64 = 10.0;
+
+/// The piece of `tool` near `part`, to be grown by `offset` in its place (#23706): `tool` within
+/// the box round `part` and [`NEAR_PART`] offsets more. `None` where the whole tool is to be grown.
+///
+/// A modeled thread longer than the part it goes through costs an offset of every turn, and its
+/// ends, where its crest and root run out into slivers, refused the whole cut, though they lie
+/// clear of the part. The piece's own ends grow away from the part. What is left out can reach the
+/// part only where it is sharp enough for its grown corner to run on for half the margin, so a
+/// tool with such an edge or cone is grown whole.
+///
+/// Only a tool with a face that is no plane, cylinder, cone, sphere or torus is asked: the offset
+/// of the others is cheap, and stays as it was.
+fn near_part(tool: &Traced, part: &kernel::Body, offset: f64) -> Option<Traced> {
+    use kernel::{FaceSurface, FaceSurfaceKind};
+    if offset <= 0.0 || tool.body.is_mesh() || part.is_mesh() {
+        return None;
+    }
+    let near = part.exact_bounds().ok()?.inflated(NEAR_PART * offset);
+    let all = tool.body.exact_bounds().ok()?;
+    let within = near.min.x <= all.min.x
+        && near.min.y <= all.min.y
+        && near.min.z <= all.min.z
+        && near.max.x >= all.max.x
+        && near.max.y >= all.max.y
+        && near.max.z >= all.max.z;
+    if within || !near.meets(&all) {
+        return None;
+    }
+    // the half angle whose corner, grown by the offset, runs on for half the margin
+    let sharp = (2.0 / NEAR_PART).det_asin();
+    let mut swept = false;
+    for face in 0..tool.body.face_count() {
+        match kernel::face_surface_kind(&tool.body, face) {
+            FaceSurfaceKind::Analytic(FaceSurface::Cone { half_angle, .. }) if half_angle < sharp => return None,
+            FaceSurfaceKind::Analytic(_) => {}
+            FaceSurfaceKind::Spline | FaceSurfaceKind::Other => swept = true,
+        }
+    }
+    let turn = std::f64::consts::PI - 2.0 * sharp;
+    if !swept || !kernel::query::Query::of(&tool.body).sharp_convex_edges(turn, tool.body.tolerance()).is_empty() {
+        return None;
+    }
+    let around = Traced::unnamed(kernel::box_solid(near.min, near.max).ok()?);
+    let piece = kernel::boolean(&tool.body, &around.body, BoolOp::Intersect).ok()??;
+    Some(Traced::step(piece, &[tool, &around]))
+}
+
 /// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
-/// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
+/// faces are picked. The tool bodies themselves are not changed: the grown copies cut. Of a long
+/// swept tool only the piece near `part`, the body cut, is grown ([`near_part`]); `None` where the
+/// tools are not where they cut yet.
 fn grown_cut_tools(
+    part: Option<&kernel::Body>,
     vals: &BTreeMap<String, Value>,
     tools: Vec<(String, Traced)>,
     offset: f64,
@@ -29004,35 +29056,43 @@ fn grown_cut_tools(
             (false, true) => Ok(t),
             (all, _) => {
                 let faces = if all { None } else { Some(at.as_slice()) };
-                // A failure and a refusal passed on whole from the kernel's wrapper (a grown
-                // body that does not contain the tool) both say which offset of which tool.
-                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| {
-                    let detail = match e {
-                        kernel::KernelError::Failed(detail) => detail,
-                        e @ kernel::KernelError::Wrapper { .. } => e.to_string(),
-                        other => return DocError::Kernel(other),
-                    };
-                    DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
-                })?;
-                // Under `EachFeature` validation, `offset_tool` defers SMLib's check on the grown
-                // copy. Because the grown copy is a temporary cutter and never enters
-                // `ModelState::bodies`, `check_kept` at the feature's end never checks it: an
-                // invalid grown copy can make the cut leave the target unchanged and emit a
-                // misleading "removes no material" warning (#34848). Check it before cutting, and
-                // keep `Off`-mode previews from bypassing this check when promoted to `EachFeature`.
-                match validation {
-                    kernel::Validation::EachFeature => {
-                        if let Err(e) = check_feature_body(&grown) {
-                            return Err(DocError::Invalid(format!(
-                                "the {} mm {style} offset of `{name}` gives an invalid body: {e}",
-                                show_mm(offset),
-                            )));
+                let grow = |t: &Traced| -> Result<Traced> {
+                    // A failure and a refusal passed on whole from the kernel's wrapper (a grown
+                    // body that does not contain the tool) both say which offset of which tool.
+                    let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| {
+                        let detail = match e {
+                            kernel::KernelError::Failed(detail) => detail,
+                            e @ kernel::KernelError::Wrapper { .. } => e.to_string(),
+                            other => return DocError::Kernel(other),
+                        };
+                        DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
+                    })?;
+                    // Under `EachFeature` validation, `offset_tool` defers SMLib's check on the grown
+                    // copy. Because the grown copy is a temporary cutter and never enters
+                    // `ModelState::bodies`, `check_kept` at the feature's end never checks it: an
+                    // invalid grown copy can make the cut leave the target unchanged and emit a
+                    // misleading "removes no material" warning (#34848). Check it before cutting, and
+                    // keep `Off`-mode previews from bypassing this check when promoted to `EachFeature`.
+                    match validation {
+                        kernel::Validation::EachFeature => {
+                            if let Err(e) = check_feature_body(&grown) {
+                                return Err(DocError::Invalid(format!(
+                                    "the {} mm {style} offset of `{name}` gives an invalid body: {e}",
+                                    show_mm(offset),
+                                )));
+                            }
                         }
+                        kernel::Validation::Off => kernel::not_recordable(),
+                        kernel::Validation::EachStep => {}
                     }
-                    kernel::Validation::Off => kernel::not_recordable(),
-                    kernel::Validation::EachStep => {}
+                    Ok(Traced::step(grown, &[t]))
+                };
+                match part.filter(|_| all).and_then(|part| near_part(&t, part, offset)).map(|piece| grow(&piece)) {
+                    Some(Ok(grown)) => Ok(grown),
+                    Some(Err(DocError::Kernel(e))) => Err(DocError::Kernel(e)),
+                    // refused for the piece, or no piece: the whole tool, whose refusal is the answer
+                    _ => grow(&t),
                 }
-                Ok(Traced::step(grown, &[&t]))
             }
         })
         .collect()
@@ -29114,7 +29174,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    grown_cut_tools(vals, found, offset, offset_edges, offset_faces, offset_radius.as_ref())
+    grown_cut_tools(None, vals, found, offset, offset_edges, offset_faces, offset_radius.as_ref())
 }
 
 /// Find body `n` in `st` for an optional explicit placement `path`. When `path` resolves to a
@@ -42499,7 +42559,8 @@ fn eval_feature_kind(
             }
             let names: Vec<String> = tb.iter().map(|(n, _)| n.clone()).collect();
             // The grown copies cut; the tool bodies stay as they are.
-            let tb = grown_cut_tools(vals, tb, offset, offset_edges, offset_faces, offset_radius.as_ref())?;
+            let part = st.body(target).filter(|_| placement.is_empty()).map(|b| &b.body);
+            let tb = grown_cut_tools(part, vals, tb, offset, offset_edges, offset_faces, offset_radius.as_ref())?;
             // The tool moved to where its placement puts it (#23542). Only this copy moves: the
             // tool body, a kept tool and a linked component's placement stay where they are.
             let tb = match (placement.is_empty(), target_world) {
