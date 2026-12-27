@@ -9984,9 +9984,8 @@ fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_wa
 /// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
 /// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
 /// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
-/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, the
-/// rebuild says the cone came out differently and keeps it, and Undo shows it filleted, the
-/// volume worked out as above.
+/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, then
+/// filleted, the volume worked out as above, the note naming the fillet, and Undo shows it as saved.
 #[test]
 fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
     let (sharp, rounded) = cone_with_its_top_rim_turning();
@@ -9998,10 +9997,10 @@ fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open
     let v = volume(&mut opened);
     assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "C");
     let v = volume(&mut opened);
-    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(v, sharp) < 1e-9, "Undo: as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let v = volume(&mut opened);
     assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");
