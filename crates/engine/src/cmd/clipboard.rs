@@ -70,7 +70,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.copied_profiles = copied_profiles(s, &copied);
-    s.clipboard_ups = up_frames(s, &copied);
+    (s.clipboard_ups, s.clipboard_picks) = body_frames(s, &copied);
     s.clipboard = copied;
     s.clipboard_doc = Some(s.doc.clone());
     s.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of_features(s)));
@@ -153,23 +153,39 @@ pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]
     }
 }
 
-/// What [`Session::clipboard_ups`] keeps of `copied`, in the order of the history: only a Surface
-/// Chamfer that chooses by its up has one to turn. Where the history is rolled back before one, its
-/// surfaces are read in a copy of the design, built once, to the last of them.
-fn up_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)> {
+/// The feature that made a body, and the way from the frame the body is in back to the one it was
+/// made in.
+pub(crate) type MadeIn = (u64, Mat);
+
+/// What [`Session::clipboard_ups`] and [`Session::clipboard_picks`] keep of `copied`, in the order of
+/// the history: only a Surface Chamfer that chooses by its up has one to turn. Where the history is
+/// rolled back before one, its bodies are read in a copy of the design, built once, to the last of them.
+fn body_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> (BTreeMap<u64, MadeIn>, BTreeMap<u64, BTreeMap<String, MadeIn>>) {
     let by_up = |f: &&solidcraft_doc::Feature| f.kind.chamfers_by_up();
-    let built = copied.iter().rfind(by_up).and_then(|f| super::edit::built_to(s, f.id));
+    let picks = |f: &&solidcraft_doc::Feature| f.kind.keeps_picks_on_bodies();
+    let built = copied.iter().rfind(|f| by_up(f) || picks(f)).and_then(|f| super::edit::built_to(s, f.id));
     let s = built.as_ref().unwrap_or(s);
-    copied.iter().filter(by_up).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
+    let ups = copied.iter().filter(by_up).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect();
+    let picked = copied.iter().filter(picks).map(|f| {
+        let before = s.model.state_before(f.id);
+        let made = |name: &str| Some((name.to_string(), made_in(s, f, before.body(name)?)?));
+        (f.id, f.kind.bodies_picked_on().into_iter().filter_map(made).collect())
+    });
+    (ups, picked.collect())
 }
 
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
-/// is built. It is read as `f` is copied, as its surfaces can be gone or rolled back when it is
-/// pasted, and a transfer that took the surface out of the frame it was made in is not pasted.
-fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<(u64, solidcraft_doc::Mat)> {
+/// is built.
+fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<MadeIn> {
     let FeatureKind::SurfaceChamfer { a, b, .. } = &f.kind else { return None };
     let before = s.model.state_before(f.id);
-    let body = before.seam_frame_body(a, b)?;
+    made_in(s, f, before.seam_frame_body(a, b)?)
+}
+
+/// Where `body`, which `f` works on, was made. It is read as `f` is copied, as its bodies can be
+/// gone or rolled back when it is pasted, and a transfer that took the body out of the frame it was
+/// made in is not pasted.
+fn made_in(s: &Session, f: &solidcraft_doc::Feature, body: &solidcraft_doc::ModelBody) -> Option<MadeIn> {
     let (carried, _) = solidcraft_doc::carried_between(&s.doc, body.feature, f.id, std::slice::from_ref(&body.name));
     Some((body.feature, solidcraft_doc::mat_inverse(&carried)?))
 }
@@ -398,6 +414,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
             _ => None,
         };
+        // Picks kept on a body (`picks_on_bodies`) go with its copy, and stay on a body not copied.
+        let picked_on: BTreeMap<String, Mat> = f
+            .kind
+            .bodies_picked_on()
+            .into_iter()
+            .filter_map(|body| {
+                let made = s.clipboard_picks.get(&f.id).and_then(|on| on.get(body));
+                let with = made.and_then(|(maker, back)| Some(solidcraft_doc::mat_mul(copied_frames.get(maker)?, back)));
+                Some((bodies.get(body)?.clone(), with.unwrap_or(m)))
+            })
+            .collect();
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         let (participants, left) = pasted_participants(s, &f, comp, &bodies, &renames);
@@ -545,6 +572,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        let body_moved = |name: &str| picked_on.get(name).copied();
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
@@ -596,7 +624,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
             }
-            kind.transform_geometry(&m);
+            kind.transform_geometry_with_bodies(&m, &body_moved);
+        } else if kind.keeps_picks_on_bodies() {
+            kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_moved);
             // A hole, cylinder or cone placed from the design's origin or an axis (#33236) moves
             // with its copy as a Move takes it: its references carry the paste's map, composed
             // onto any frame a Move into a placed component gave them (#34880 review).
