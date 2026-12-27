@@ -1107,7 +1107,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
-    let first_lines = waiting_views(&painter, &at, &drawing, &view);
+    let first_lines = waiting_views(&painter, &at, &drawing, &view, working);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
@@ -1295,25 +1295,28 @@ fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u6
     crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(view)), chip);
 }
 
-/// The views placed on the sheet whose first lines are still being worked out: each says
-/// "Projecting…" at its place on the sheet, from the frame it is placed, so a view that takes long
-/// is never silence. Their ids, for `ui.inspect`. Where it says so is the view's centre, which the
-/// drawing has without measuring anything: the window never works a view's extents out for it. A
-/// view drawn before keeps its last lines and says Needs update instead ([`view_states`]).
+/// The views placed on the sheet whose first lines are not on screen yet: each says "Projecting…"
+/// while the drawing is actively projecting, or "Waiting for update" when a deferred drawing is
+/// held with no cached lines (for example right after reopening a saved design, #41094). Where it
+/// says so is the view's centre, which the drawing has without measuring anything: the window never
+/// works a view's extents out for it. A view drawn before keeps its last lines and says Needs update
+/// instead ([`view_states`]).
 fn waiting_views(
     painter: &egui::Painter,
     at: &OnScreen,
     drawing: &solidcraft_engine::doc::drawing::Drawing,
     view: &drawing_scene::SheetView,
+    working: bool,
 ) -> Vec<u64> {
     let t = Tokens::get();
+    let label = if working { tr!("ui.sheet_page.projecting") } else { tr!("ui.sheet_page.waiting_for_update") };
     let waiting: Vec<u64> =
         view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect();
     for id in &waiting {
         let Ok(centre) = drawing.view_centre(*id) else { continue };
         // The words alone, on the chip the other states use: no outline round an empty place.
         let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
-        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+        say(painter, place, label.to_owned(), t.text_dim, *id);
     }
     waiting
 }
