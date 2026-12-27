@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const PARTNER_TOLERANCE: f64 = 2e-6;
+pub(super) const PARTNER_TOLERANCE: f64 = 2e-6;
 /// A direction this close to a coordinate axis is saved as that axis, so that the rounding of a
 /// placement or a scale does not creep into the file.
 const AXIS_NORMAL: f64 = 1e-12;
@@ -109,6 +109,15 @@ impl Symmetry {
     pub fn image(&self, vertex: usize) -> Result<usize> {
         self.partners.get(vertex).copied().ok_or_else(|| bad("invalid symmetry partner"))
     }
+    /// `face` one step further: on the partners of its points, and turned over by a mirror. A sheet
+    /// face lying in the mirror plane is fixed point by point and stays as it is.
+    pub fn face_image(&self, face: &[usize]) -> Result<Vec<usize>> {
+        let mut image = face.iter().map(|&v| self.image(v)).collect::<Result<Vec<_>>>()?;
+        if self.circular.is_none() && image != face {
+            image.reverse();
+        }
+        Ok(image)
+    }
     /// `vertex` and its copies, each once, from partner to partner.
     pub fn orbit(&self, vertex: usize) -> Result<Vec<usize>> {
         let mut out = vec![vertex];
@@ -126,7 +135,7 @@ impl Symmetry {
     pub fn rederive(&self, cage: &Cage) -> Result<Self> {
         cage.validate()?;
         let map = self.map()?;
-        let key = |p: Vec3| [p.x, p.y, p.z].map(|coordinate| (coordinate / PARTNER_TOLERANCE).floor() as i64);
+        let key = |p: Vec3| cad_geom::close_points::cell(p.into(), PARTNER_TOLERANCE);
         let mut lookup = BTreeMap::new();
         for (i, &p) in cage.points.iter().enumerate() {
             let bucket: &mut Vec<usize> = lookup.entry(key(p)).or_default();
@@ -144,11 +153,7 @@ impl Symmetry {
             if !q.is_finite() {
                 return Err(bad("invalid reflected control point"));
             }
-            let [x, y, z] = key(q);
-            let neighbors = (-1_i64..=1).flat_map(|dx| {
-                (-1_i64..=1).flat_map(move |dy| (-1_i64..=1).filter_map(move |dz| Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])))
-            });
-            let (i, _) = neighbors
+            let (i, _) = cad_geom::close_points::around(key(q))
                 .filter_map(|cell| lookup.get(&cell))
                 .flatten()
                 .filter_map(|&i| Some((i, cage.points.get(i)?.dist(q))))
@@ -223,16 +228,7 @@ impl Symmetry {
         }
         let faces = cage.faces.iter().cloned().map(canonical_cycle).collect::<Result<BTreeSet<_>>>()?;
         for face in &cage.faces {
-            let mut reflected = face.iter().map(|&v| self.image(v)).collect::<Result<Vec<_>>>()?;
-            if mirror {
-                if reflected == *face {
-                    // A sheet face lying in the mirror plane is fixed pointwise.
-                    continue;
-                }
-                reflected.reverse();
-            }
-            let reflected = canonical_cycle(reflected)?;
-            if !faces.contains(&reflected) {
+            if !faces.contains(&canonical_cycle(self.face_image(face)?)?) {
                 return Err(differ("cage topology"));
             }
         }
@@ -271,7 +267,7 @@ impl Symmetry {
     }
 }
 
-fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
+pub(super) fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
     let first = face.iter().enumerate().min_by_key(|(_, vertex)| *vertex).map(|(index, _)| index).ok_or_else(|| bad("empty mirror face"))?;
     face.rotate_left(first);
     Ok(face)
