@@ -178,6 +178,18 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] at `sag`
+    /// taken once by a caller measuring many points from one edge: the same answer, bit for bit.
+    /// A body another kernel holds is asked of that kernel ([`Query::edge_distance`]), its points
+    /// unused.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3, sag: f64) -> Option<f64> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_edge_distance_from(form, e, points, p),
+            Form::Held { held, .. } => held.edge_distance(e, p, sag),
+        }
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
@@ -471,6 +483,12 @@ mod tests {
             assert_eq!(got.edge_points(e, sag), want.edge_points(e, sag), "edge {e}");
             let p = Vec3::new(5.0, 5.0, 15.0);
             assert_eq!(got.edge_distance(e, p, sag), want.edge_distance(e, p, sag), "edge {e}");
+            // From the edge's points on the record path; asked of the kernel holding it, whatever
+            // points it is given.
+            let distance = want.edge_distance(e, p, sag).map(f64::to_bits);
+            let points = want.edge_points(e, sag).unwrap_or_default();
+            assert_eq!(want.edge_distance_from(e, &points, p, sag).map(f64::to_bits), distance, "edge {e}");
+            assert_eq!(got.edge_distance_from(e, &[], p, sag).map(f64::to_bits), distance, "edge {e}");
         }
         let points = [Vec3::new(5.0, 5.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(50.0, 0.0, 0.0)];
         for p in points {

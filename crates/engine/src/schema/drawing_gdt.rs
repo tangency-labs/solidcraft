@@ -135,9 +135,10 @@ impl MaterialParam {
 
 /// What a frame controls, or what a datum feature is: `{edge}` a model edge of the view (a face seen
 /// edge-on shows as one), `{face, end}` a curved face by its outline with the leader's end on paper
-/// from the view's centre, or `{dimension}` a size dimension of the same view. For a position or
-/// concentricity frame, a rim or the wall of a whole round hole or boss controls its axis: the
-/// record then shows `{"axis": {"edge": …}}` or `{"axis": {"face": {"face": …, "end": […]}}}`.
+/// from the view's centre, or `{dimension}` a size dimension of the same view. Runout goes on a
+/// cylinder's or a circular edge's diameter dimension: it controls the surface the diameter measures.
+/// For a position or concentricity frame, a rim or the wall of a whole round hole or boss controls its
+/// axis: the record then shows `{"axis": {"edge": …}}` or `{"axis": {"face": {"face": …, "end": […]}}}`.
 /// `drawing.gdt.choices` with `pick: surface` doesn't know a pick is such a rim or wall.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -271,7 +272,8 @@ pub struct StandardParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ChoicesParams {
-    /// `surface` (an edge or a face) or `size` (a size dimension).
+    /// `surface` (an edge or a face), `diameter` (a cylinder's or a circular edge's diameter
+    /// dimension) or `size` (any other size dimension).
     pub pick: PickKind,
     pub characteristic: CharacteristicParam,
 }
@@ -281,6 +283,7 @@ pub struct ChoicesParams {
 pub enum PickKind {
     Surface,
     Size,
+    Diameter,
 }
 
 /// One choice and why it is closed, when it is.
