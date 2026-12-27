@@ -237,12 +237,19 @@ fn surface_loft_curves_that_meet_are_one_section() {
 
 /// Loft from one circle of `C`, over `D`'s, back to `C`'s other circle (#8221): each picked
 /// profile is a section, in pick order, and an edit keeps them.
+///
+/// Test change: main has `D`'s circle level, 30 mm up. The way up and the way down then run into
+/// each other above z = 27.3, where their centres are nearer than the 12 mm across them, and the
+/// kernel refuses that loft by name. `D`'s circle stands upright at the top of the arch here.
 #[test]
 fn loft_profiles_from_one_sketch_stay_apart() {
     let mut h = Harness::new();
     let circle = |x: i32, y: i32| ("sketch.circle.center", json!({"center": [x, y], "diameter": 12}));
     let c = sketch_at(&mut h, "C", 0, &[circle(0, 0), circle(0, 40)]);
-    let d_sketch = sketch_at(&mut h, "D", 30, &[circle(0, 20)]);
+    h.app.run("sketch.create", json!({"name": "D", "plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 30], "diameter": 12})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let d_sketch = h.app.session.doc.find_feature("D").unwrap().id;
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();

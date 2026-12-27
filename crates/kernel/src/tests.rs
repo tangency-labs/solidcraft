@@ -5913,8 +5913,9 @@ fn mitre_chamfer_volumes(r: f64, d: f64) -> [f64; 2] {
 /// back the elbow.
 ///
 /// Test change: main wants one face a chamfered half. It is three (decision 178): the chamfer, and at each tangent point a small flat
-/// end. Its volume is the sections' ([`mitre_chamfer_volumes`]). Delete Face takes the three off together, and
-/// refuses one of them alone. One chamfer on both halves waits for scx's PF9400, Delete Face on the inner
+/// end. Its volume is the sections' ([`mitre_chamfer_volumes`]). Delete Face takes the three off together. Of
+/// one alone it refuses, or takes the whole half off, the chamfer's flat ends with it (PF10567): what comes
+/// back has the volume without that half's chamfer and three faces fewer. One chamfer on both halves waits for scx's PF9400, Delete Face on the inner
 /// half's three faces for PF9401. With the tubes' seams at the tangent points Delete Face is refused on either half
 /// ("loop 0 of face f0 is open in uv"), which is red here too.
 /// One elbow and one size: its 6 cases (the inner half, the outer and both, each rounded and
@@ -5988,7 +5989,16 @@ fn check_mitred_elbow_halves(revolved: bool, size: f64) {
                     Ok(healed) if kind == "fillet" => {
                         assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
                     }
-                    Ok(_) => wrong.push(format!("{at}: one of a half's three faces, {f}, was deleted alone")),
+                    // The chamfer's face alone takes its two flat ends with it: that half is sharp again,
+                    // the other as it was.
+                    Ok(healed) => {
+                        let got = measure(&healed).unwrap().volume;
+                        let other: &[f64] = if halves == 2 { &[added, -taken] } else { &[0.0] };
+                        let whole = other.iter().any(|left| (got - volume - left).abs() < 1e-6 * b.face_area(*f).unwrap().unwrap());
+                        if !(whole && healed.validity().is_empty() && healed.face_count() + 3 == b.face_count()) {
+                            wrong.push(format!("{at}: one of a half's three faces, {f}, was deleted alone: volume {got}, the elbow's {volume}"));
+                        }
+                    }
                     Err(e) if kind == "fillet" => wrong.push(format!("{at}, deleting face {f}: {e}")),
                     Err(_) => {}
                 }
