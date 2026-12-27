@@ -76,7 +76,7 @@
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::Curve;
 use crate::error::boolean::{BooleanFailure, BooleanStage, ClassificationStep};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
