@@ -105,8 +105,9 @@ const TRIM_HALVINGS: usize = 48;
 pub(super) type Box3 = ([f64; 3], [f64; 3]);
 
 /// A face's trim curves in its surface's parameters: the homogeneous control points of each of
-/// their Bezier segments. `None` where one has no such form.
-struct Trims(Option<Vec<Vec<[f64; 3]>>>);
+/// their Bezier segments, and how far off their extraction may have put those. `None` where one has
+/// no such form.
+struct Trims(Option<Vec<(Vec<[f64; 3]>, f64)>>);
 
 impl Trims {
     /// # Errors
@@ -125,7 +126,9 @@ impl Trims {
                     .transpose()?
                     .flatten()
                 {
-                    Some(segments) => all.extend(segments),
+                    Some((segments, off)) => {
+                        all.extend(segments.into_iter().map(|segment| (segment, off)));
+                    }
                     None => return Ok(Self(None)),
                 }
             }
@@ -144,7 +147,7 @@ impl Trims {
             return Ok(true);
         };
         let [u0, u1, v0, v1] = uv;
-        for segment in segments {
+        for (segment, off) in segments {
             let size = segment
                 .iter()
                 .flatten()
@@ -161,9 +164,9 @@ impl Trims {
                         *h = h.max(x);
                     }
                 }
-                // (each halving rounds once a degree, and a quotient of two so rounded is off by
-                // no more than this)
-                let err = gamma(3 * part.len() * level + 3) * size;
+                // (the segment was cut out with its own rounding, each halving rounds once a
+                // degree, and a quotient of two so rounded is off by no more than this)
+                let err = gamma(3 * part.len() * level + 3) * size + off;
                 let widen = err * (1.0 + size / least) / (least - err) + gamma(2) * size / least;
                 if widen.is_nan() || least <= err {
                     return Ok(true);
@@ -1098,6 +1101,33 @@ mod tests {
 
     fn unit() -> Extent1d {
         Extent1d::from_min_max(0.0, 1.0)
+    }
+
+    /// #40645 review: the control points a trim's Bezier segments are cut out with are rounded, by no
+    /// more than the bound given with them. A spline of degree 12 whose points all have the same
+    /// `u = 0.1` has it in every segment, whatever its knots, and so any other value is rounding: the
+    /// 40 uneven spans here leave some. One span is cut out of nothing, and has none.
+    #[test]
+    fn the_rounding_of_a_trims_segments_is_bounded() {
+        use crate::nurbs::math::{CPoint, NOW};
+        let degree = 12;
+        for spans in [1_usize, 2, 40] {
+            let inner = (1..spans).map(|i| (i * i) as f64 / (spans * spans) as f64);
+            let mut knots = vec![0.0; degree + 1];
+            knots.extend(inner);
+            knots.extend(vec![1.0; degree + 1]);
+            let points = (0..degree + spans).map(|i| CPoint::new(0.1, (i % 3) as f64, 0.0, NOW));
+            let nurb = crate::nurbs::crv_basic::Curve::new(points.collect(), degree, knots);
+            let (segments, bound) = super::super::nurb_segments(&nurb.unwrap(), || Ok(()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(segments.len(), spans);
+            let off = segments.iter().flatten().map(|q| (q[0] - 0.1).abs());
+            let off = off.fold(0.0_f64, f64::max);
+            assert!(off <= bound, "{spans} spans: {off:e} against {bound:e}");
+            assert_eq!(bound > 0.0, spans > 1, "{spans} spans: {bound:e}");
+            assert!(off > 0.0 || spans < 40, "nothing was rounded");
+        }
     }
 
     /// #34749: a curve is proved clear of a round wall up to its least distance, wherever along the

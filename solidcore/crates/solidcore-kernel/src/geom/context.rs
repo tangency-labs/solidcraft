@@ -1263,6 +1263,9 @@ impl Context {
     /// observers here. The answer held with an event is the one the callback before gave, whose storage
     /// says nothing of this one's (#40645 review). Without a callback nothing is admitted.
     ///
+    /// None is admitted until the callback has said so for it: one that panics as it is asked leaves
+    /// the rest without (#40645 review).
+    ///
     /// Pinned by `a_callback_set_inside_an_edit_is_asked_for_the_typed_events_held`.
     fn ask_admission(&mut self, slot: usize) {
         if !self.identities.typed_held {
@@ -1285,13 +1288,19 @@ impl Context {
             .iter_mut()
             .filter(|held| held.observers.ptr_eq(&here))
             .flat_map(|held| held.events.iter_mut());
-        for event in late.chain(pending_notifications.iter_mut().flatten()) {
-            if let CallbackEvent::BoundaryEdit(_, admitted) = event {
-                if let Some(admitted) = admitted.get_mut(slot) {
-                    *admitted = callback
-                        .as_deref_mut()
-                        .is_some_and(|c| c.reserve_boundary_edit(object::BOUNDARY_EVENT_WORK));
-                }
+        let mut asked: Vec<&mut bool> = late
+            .chain(pending_notifications.iter_mut().flatten())
+            .filter_map(|event| match event {
+                CallbackEvent::BoundaryEdit(_, admitted) => admitted.get_mut(slot),
+                _ => None,
+            })
+            .collect();
+        for admitted in &mut asked {
+            **admitted = false;
+        }
+        if let Some(callback) = callback.as_deref_mut() {
+            for admitted in asked {
+                *admitted = callback.reserve_boundary_edit(object::BOUNDARY_EVENT_WORK);
             }
         }
     }
@@ -1513,24 +1522,33 @@ impl Context {
                 event.tell(user.as_deref_mut(), sys.as_deref_mut());
             }
         }
-        // those that wait for what the calls held here wait for, and were made before them
-        let mut before: Vec<CallbackEvent> = Vec::new();
+        // those that wait for what the calls held here wait for, and were made right before them,
+        // the newest first
+        let mut before: Vec<Vec<CallbackEvent>> = Vec::new();
         let ours = self.pending_edit.as_ref();
         let ours = ours.map(|at| HeldEdit::waits(&at.edits));
         // (the newest asked first here as well: an older call taken for an open one goes with the calls
         // held here, which a newer one, kept by then, would be told before, #40645 review)
         let late = std::mem::take(&mut self.late_notifications);
         let now = standings(&late);
-        for (mut held, now) in late.into_iter().zip(now) {
+        // Once calls for the observers here stay on their own, the older ones do too. The calls held
+        // here are told as of when their queue began, so an older call put in with them was told after
+        // a newer one that stayed out (#40645 review). Pinned by
+        // `an_older_call_does_not_pass_a_newer_one_that_waits_on_its_own`.
+        let mut next_to_ours = true;
+        for (mut held, now) in late.into_iter().zip(now).rev() {
+            let is_here = held.observers.ptr_eq(&here);
             match now {
                 Standing::Refused => {}
                 Standing::Open => {
                     let waits = HeldEdit::waits(&held.edits);
-                    if held.observers.ptr_eq(&here)
+                    if is_here
+                        && next_to_ours
                         && matches!(&ours, Some(ours) if HeldEdit::same(ours, &waits))
                     {
-                        before.append(&mut held.events);
+                        before.push(held.events);
                     } else {
+                        next_to_ours &= !is_here;
                         held.edits = waits;
                         self.late_notifications.push(held);
                     }
@@ -1538,14 +1556,18 @@ impl Context {
                 // (told above, unless its observers are elsewhere or a panic unwinds)
                 Standing::Kept => {
                     if !held.events.is_empty() && held.observers.strong_count() > 0 {
+                        next_to_ours &= !is_here;
                         self.late_notifications.push(held);
                     }
                 }
             }
         }
-        if !before.is_empty() {
-            before.extend(self.pending_notifications.take().into_iter().flatten());
-            self.pending_notifications = Some(before);
+        // (as they were made; the oldest queue's own storage takes the others in)
+        self.late_notifications.reverse();
+        if let Some(mut all) = before.pop() {
+            let newer = before.into_iter().rev().flatten();
+            all.extend(newer.chain(self.pending_notifications.take().into_iter().flatten()));
+            self.pending_notifications = Some(all);
         }
         // held calls keep a weak hold on their observers
         self.replaced_observers
@@ -3345,6 +3367,34 @@ mod tests {
         }
         assert!(after(&around(&open)) == Standing::Open);
         assert!(HeldEdit::waits(&around(&kept)).is_empty());
+    }
+
+    /// #40645 review: calls 1 and 2 are held on their own, 1 for the edit that call 3 is held for
+    /// here, 2 for one more as well. Put in with call 3, call 1 was told after call 2: the queue of
+    /// call 3 began after both. Held on its own, it is told first, and all three once.
+    #[test]
+    fn an_older_call_does_not_pass_a_newer_one_that_waits_on_its_own() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut k = Kernel::default();
+        k.context
+            .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+        let trial = k.context.open_candidate();
+        let outer = Arc::clone(&trial.edit);
+        let other = Arc::new(HeldEdit::default());
+        relay_event(&mut k.context, 1);
+        let here = Arc::downgrade(&k.context.identities.observers);
+        k.context.put_aside(here.clone());
+        k.context
+            .hold_for(vec![Arc::clone(&outer), Arc::clone(&other)]);
+        relay_event(&mut k.context, 2);
+        k.context.put_aside(here);
+        k.context.hold_for(vec![outer]);
+        relay_event(&mut k.context, 3);
+        k.context.settle_late();
+        assert!(log.lock().unwrap().is_empty(), "both edits run");
+        other.kept.set(true).unwrap();
+        k.context.close_candidate(trial, true);
+        assert_eq!(*log.lock().unwrap(), [1, 2, 3].map(ObjectKey));
     }
 
     /// (solidcraft#39522 review) A stand-in's next call first tells the call of an observer that a

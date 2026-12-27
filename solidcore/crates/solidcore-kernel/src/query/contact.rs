@@ -447,14 +447,18 @@ fn trim_nurb(c: &Curve) -> Option<&crate::nurbs::crv_basic::Curve> {
 /// The homogeneous control points of each Bézier segment of a UV trim curve's NURBS form; `None`
 /// for a curve without one, or with weights that are not positive (no hull).
 pub fn trim_segments(c: &Curve) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
-    trim_segments_polled(c, || Ok(()))
+    Ok(trim_segments_polled(c, || Ok(()))?.map(|(segments, _)| segments))
 }
+
+/// Bezier segments' homogeneous control points, and how far the rounding of their extraction may
+/// put each coordinate off.
+type RoundedSegments = (Vec<Vec<[f64; 3]>>, f64);
 
 /// [`trim_segments`], stopped by the error of `poll`, which is asked at every segment.
 fn trim_segments_polled(
     c: &Curve,
     poll: impl Fn() -> Result<()>,
-) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
+) -> Result<Option<RoundedSegments>> {
     match trim_nurb(c) {
         Some(nurb) => nurb_segments(nurb, poll),
         None => Ok(None),
@@ -462,23 +466,27 @@ fn trim_segments_polled(
 }
 
 /// The homogeneous control points of each Bézier segment of a NURBS form ([`trim_segments`]),
-/// polling once per segment after the extraction's own polls.
+/// polling once per segment after the extraction's own polls, with a bound on its rounding.
+///
+/// Each span is cut off by fewer insertions of its end knot than the degree, and hands points on to
+/// the next one: a point of the last span went through at most `degree` of them a span before it.
+/// Each is a convex combination `a x + (1 - a) y`, `a` a quotient of two knot differences (within
+/// `gamma(3)` of itself), and so is off by less than `gamma(10)` of the largest coordinate.
+/// Pinned by `the_rounding_of_a_trims_segments_is_bounded`.
 fn nurb_segments(
     c: &crate::nurbs::crv_basic::Curve,
     poll: impl Fn() -> Result<()>,
-) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
+) -> Result<Option<RoundedSegments>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
+    let of_point = |q: &crate::nurbs::math::CPoint| {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        [q.x, q.y, w]
+    };
+    let size = (c.cpts().iter().flat_map(of_point)).fold(0.0_f64, |m, v| m.max(v.abs()));
     for seg in c.decompose_bez_with_poll(&poll)? {
         poll()?;
-        let pts: Vec<[f64; 3]> = seg
-            .cpts()
-            .iter()
-            .map(|q| {
-                let w = if q.w == NOW { 1.0 } else { q.w };
-                [q.x, q.y, w]
-            })
-            .collect();
+        let pts: Vec<[f64; 3]> = seg.cpts().iter().map(of_point).collect();
         if pts
             .iter()
             .any(|q| !(q[2] > 0.0 && q.iter().all(|v| v.is_finite())))
@@ -487,7 +495,8 @@ fn nurb_segments(
         }
         out.push(pts);
     }
-    Ok(Some(out))
+    let insertions = c.degree() * out.len().saturating_sub(1);
+    Ok(Some((out, gamma(10 * insertions) * size)))
 }
 
 /// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form. An axis-aligned line
@@ -498,16 +507,17 @@ fn nurb_parts(
     c: &crate::nurbs::crv_basic::Curve,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<TrimPart>>> {
-    let Some(segments) = nurb_segments(c, &poll)? else {
+    let Some((segments, extraction)) = nurb_segments(c, &poll)? else {
         return Ok(None);
     };
-    segment_parts(segments, &poll).map(Some)
+    segment_parts(segments, extraction, &poll).map(Some)
 }
 
-/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
-/// with the parts they box, polling once per box.
+/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]), each
+/// coordinate within `extraction` of its own, with the parts they box, polling once per box.
 fn segment_parts(
     segments: Vec<Vec<[f64; 3]>>,
+    extraction: f64,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
@@ -542,7 +552,7 @@ fn segment_parts(
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
-        let err = gamma(3 * degree * parts + 3) * size;
+        let err = gamma(3 * degree * parts + 3) * size + extraction;
         let mut rest = pts;
         for i in 0..parts {
             poll()?;
