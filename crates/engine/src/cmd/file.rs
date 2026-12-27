@@ -13941,7 +13941,15 @@ Shape { geometry Box { size 2 2 2 } }",
             }
             s
         };
-        let size = |s: &Session| serde_json::to_vec(&saved_geometry(s, &s.doc).unwrap().records).unwrap().len();
+        // Each feature's time counts as 0: how many digits a measured time has changes from run to run.
+        let size = |s: &Session| {
+            let mut records = saved_geometry(s, &s.doc).unwrap().records;
+            for feature in records["features"].as_array_mut().unwrap() {
+                assert!(feature["ms"].is_number(), "{feature}");
+                feature["ms"] = json!(0);
+            }
+            serde_json::to_vec(&records).unwrap().len()
+        };
         let (few, s) = (design(4), design(12));
         let markings = &s.model.state().threads;
         assert_eq!(markings.len(), 12, "one marking per cylinder");
