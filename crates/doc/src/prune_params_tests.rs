@@ -243,6 +243,30 @@ fn every_source_is_collected_like_the_list() {
     assert!(!pruned.params.iter().any(|p| p.name == "orphan"));
 }
 
+/// A thread size and a text column's cell built from parameters keep them, as `param_users` lists
+/// them; a cell that is only text names none (#41924).
+#[test]
+fn a_thread_size_and_built_text_keep_their_parameters() {
+    use crate::config::{Column, ConfigRow};
+    let mut doc = Document::new("built");
+    for name in ["m", "k", "plain"] {
+        doc.params.push(param(name, "6", true));
+    }
+    let hole = serde_json::json!({"type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5", "thread": "'M' + number(m, 0)"});
+    doc.add_feature(serde_json::from_value(hole).unwrap(), Some("Tap")).unwrap();
+    doc.set_text_param("label", "L", None).unwrap();
+    doc.configs.columns = vec![Column::Param("label".into())];
+    for cell in ["'L' + number(k, 0)", "plain"] {
+        let id = doc.allocate_id().unwrap();
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id, name: cell.into(), cells: vec![cell.into()] }));
+    }
+    let users: Vec<usize> = ["m", "k", "plain"].iter().map(|name| doc.param_users(name).len()).collect();
+    assert_eq!(users, [1, 1, 0]);
+    doc.prune_model_params();
+    let left: Vec<&str> = doc.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(left, ["m", "k"]);
+}
+
 fn realistic(model: usize) -> Document {
     let mut doc = Document::default();
     for i in 0..model {

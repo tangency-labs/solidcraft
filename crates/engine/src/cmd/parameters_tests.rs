@@ -3894,3 +3894,88 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// Each kind of use of a parameter outside the timeline, by its place in
+/// `a_deleted_dimension_leaves_a_parameter_used_outside_the_timeline`'s list; `None` for the kinds
+/// in it. A new kind of [`solidcraft_doc::ParamUser`] has to be given a place here.
+fn use_outside_the_timeline(user: &solidcraft_doc::ParamUser) -> Option<usize> {
+    use solidcraft_doc::ParamUser as U;
+    match user {
+        U::Parameter { .. } | U::Feature { .. } | U::Dimension { .. } | U::Configuration { .. } | U::Joint { .. } => None,
+        U::Rule { kind, .. } => Some(usize::from(kind == "plastic")),
+        U::Occurrence { .. } => Some(2),
+        U::PartNumber { .. } => Some(3),
+        U::Quantity { .. } => Some(4),
+        U::Canvas { .. } => Some(5),
+        U::Section { .. } => Some(6),
+        U::Weld { .. } => Some(7),
+        U::Mirror { .. } => Some(8),
+    }
+}
+
+/// #41924: a dimension's parameter goes with it when nothing uses it any more. A sheet metal or
+/// plastic rule, a moved part, a part number, a quantity, the planes of a canvas, a saved section
+/// and a mirrored part, and a weld's size each keep it, as `parameters.users` lists them.
+#[test]
+fn a_deleted_dimension_leaves_a_parameter_used_outside_the_timeline() {
+    let part = |s: &mut Session, extra: Value| {
+        let mut p = json!({"name": "Lid", "activate": false});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "component.create", p)
+    };
+    let uses: [&dyn Fn(&mut Session); 9] = [
+        &|s| _ = run(s, "sheet.manage_rules", json!({"name": "Panel", "thickness": "w"})),
+        &|s| _ = run(s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "w"})),
+        &|s| {
+            let made = part(s, json!({}));
+            run(s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": ["w", 0, 0], "move_grounded": true}));
+        },
+        &|s| {
+            part(s, json!({}));
+            run(s, "component.metadata.set", json!({"component": "Lid", "part_number_expression": "'LID-' + number(w, 0)"}));
+        },
+        &|s| _ = part(s, json!({"bom_quantity": "w / 1 mm"})),
+        &|s| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            run(s, "canvas.insert", json!({"path": crate::tests::image_file(&png), "plane": "XY", "offset": "w"}));
+        },
+        &|s| {
+            run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": 1, "name": "Datum"}));
+            run(s, "inspect.section", json!({"plane": "Datum", "offset": "w", "follow": true, "save": "Cut"}));
+        },
+        &|s| {
+            let weld = crate::tests::tee_weld(s, 0, json!({"size": {"a": "w"}}));
+            run(s, "weld.create", weld);
+        },
+        &|s| {
+            run(s, "component.create", json!({"name": "Lid"}));
+            run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 5]}));
+            run(s, "component.activate", json!({"component": "root"}));
+            run(s, "component.mirror", json!({"components": ["Lid:1"], "plane": "XZ", "as": "opposite_hand"}));
+            let base = Box::new(solidcraft_doc::PlaneRef::Origin { name: "XZ".into() });
+            s.doc_mut().assembly.mirrors[0].plane = solidcraft_doc::PlaneRef::Offset { base, distance: "w".into() };
+        },
+    ];
+    for (k, make) in uses.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+        run(&mut s, "sketch.point", json!({"point": [50, 0], "id": "a"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a", "origin"], "value": 3}));
+        run(&mut s, "sketch.point", json!({"point": [0, 20], "id": "b"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["b", "origin"], "value": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.rename", json!({"name": "d1", "new_name": "w"}));
+        make(&mut s);
+        let kept = |s: &Session| s.doc.param_users("w").iter().filter_map(use_outside_the_timeline).collect::<Vec<_>>();
+        assert_eq!(kept(&s), [k], "before: {:?}", s.doc.param_users("w"));
+        run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        run(&mut s, "sketch.delete", json!({"entities": ["a", "b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let users = s.doc.param_users("w");
+        assert_eq!((users.len(), kept(&s)), (1, vec![k]), "the dimension is gone, the use stays: {users:?}");
+        assert_eq!(s.doc.param("w").map(|p| p.expr.as_str()), Some("3 mm"), "{users:?}");
+        assert!(s.doc.param("d2").is_none(), "a parameter nothing uses goes with its dimension");
+    }
+}
