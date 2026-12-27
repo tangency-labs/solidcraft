@@ -566,6 +566,34 @@ fn edge_contact_round_between_curved_ends() {
     assert!(state.body("Main").unwrap().body.validity().is_empty());
 }
 
+/// #42380: a boss exactly as wide as the flat between a plate's two rounded or chamfered long edges
+/// parts that flat into two pieces that meet only at the two points it touches. A round at its foot
+/// rolls over the edges beside the flat there. Finished on the flat alone it was 4 to 13 % off with
+/// nothing said: it is refused, or has the volume a ball rolled round the foot leaves. By hand: the
+/// space under that ball, by quadrature round the boss (`right`, mm³, for the radii 1, 2 and 4). A
+/// boss a hundredth of a mm narrower touches neither edge, and its round of 2 builds.
+#[test]
+fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
+    let foot = |command: &str, size: &str, r: f64, radius: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 80, "height": 20, "operation": "new", "body_name": "A"}));
+        run(&mut s, command, json!({"body": "A", "edges": [[60, 40, 20], [0, 40, 20]], size: 5}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 40, 20], "radius": radius, "height": 15, "operation": "join", "targets": ["A"]}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.fillet", &json!({"body": "A", "edges": [[30, 40.0 + radius, 20]], "radius": r}));
+        made.map(|_| volume(&mut s) - before).map_err(|e| e.to_string())
+    };
+    for (command, size, right) in [("solid.fillet", "radius", [33.16, 129.43, 493.6]), ("solid.chamfer", "distance", [30.33, 116.47, 441.3])] {
+        for (r, right) in [1.0, 2.0, 4.0].into_iter().zip(right) {
+            if let Ok(added) = foot(command, size, r, 25.0) {
+                assert!(rel(added, right) < 1e-3, "{command}, round {r}: {added} for {right}");
+            }
+        }
+    }
+    let narrower = foot("solid.fillet", "radius", 2.0, 24.99).unwrap();
+    assert!(rel(narrower, 129.43) < 5e-3, "{narrower}");
+}
+
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over
 /// it. A cut `depth` through the plate (z from -2 to 0) leaves the plate's top with a hole.
 fn cut_through(s: &mut Session, sketch: impl FnOnce(&mut Session)) {

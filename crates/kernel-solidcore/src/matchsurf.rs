@@ -98,8 +98,8 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// it face another way than one would expect ([`crate::match_sheet::AGAINST`],
 /// [`crate::match_sheet::TURNED`]).
 ///
-/// Without `keep_others` the result is the one 0.74.0 gave, for the matches saved by it and before:
-/// the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
+/// Without `keep_others` the result is what 0.74.0 made of a sheet, for the matches saved by it and
+/// before: the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
 /// several faces on one surface the first, not the picked one.
 pub fn match_surface_with_warning(
     body: &Body,
@@ -138,14 +138,41 @@ pub fn match_surface_with_warning(
     // here unless a carried run reads it whole.
     let far_edges = if fresh { None } else { Some(side_edges(record, face, &original, far, tol)?) };
     let (mid_near, mid_far) = (chain_mid(&line)?, original.at(far, 0.5)?);
-    let leave = (mid_far - mid_near)
-        .normalized()
-        .filter(|l| l.is_finite())
-        .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
     // Which face of the target the match continues from, and how much of the requested order the
-    // target itself holds along that chain.
-    let candidates = support_faces(target, &chain, &line, leave)?;
-    let supply = supply_order(target, &candidates, &chain, leave)?;
+    // target itself holds along that chain, for a match that leaves the chain's middle towards a
+    // point.
+    let continued = |towards: Vec3| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
+        let leave = (towards - mid_near)
+            .normalized()
+            .filter(|l| l.is_finite())
+            .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
+        let candidates = support_faces(target, &chain, &line, leave)?;
+        let supply = supply_order(target, &candidates, &chain, leave)?;
+        Ok((leave, candidates, supply))
+    };
+    let holds = |found: &(Vec3, Vec<(usize, f64)>, Continuity)| order.conditions() <= found.2.conditions();
+    // The match leaves towards the middle of the side it keeps. A closed rim's middle is only the
+    // point opposite its start, so from one it leaves towards that side's nearest point; where no
+    // one face of the target holds that direction, the kept side's middle decides, as it did for
+    // every rim.
+    let found = if bridge::chain_closes(target, &chain) {
+        let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
+            Err(e) if stops(&e) => return Err(e),
+            found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
+        };
+        match continued(nearest_kept) {
+            Err(e) if stops(&e) => return Err(e),
+            Ok(found) if holds(&found) => found,
+            first => match continued(mid_far) {
+                Err(e) if stops(&e) => return Err(e),
+                Ok(found) if holds(&found) => found,
+                _ => first?,
+            },
+        }
+    } else {
+        continued(mid_far)?
+    };
+    let (leave, candidates, supply) = found;
     if order.conditions() > supply.conditions() {
         return Err(KernelError::Invalid(format!(
             "the target's own surfaces part company at the picked edges: they hold only {} there, so a seam cannot hold {}",
@@ -161,11 +188,10 @@ pub fn match_surface_with_warning(
     // turned where its normal at the seam's middle opposes the target's there.
     let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
-    // The stations of the seam: what the target does there along the direction the match leaves
-    // in.
+    // The seam, whose stations read what the target does there along the direction the match
+    // leaves in.
     let seam = Seam {
-        near_frames: bridge::frames(target, target_face, &chain, leave, STATIONS)?,
-        near_at: &|stations| bridge::frames(target, target_face, &chain, leave, stations),
+        near: (target, target_face, &chain),
         hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &far_pool) } else { None },
         leave,
         order,
@@ -328,14 +354,13 @@ impl Kept<'_> {
     }
 }
 
-/// What a match builds its surface from, but the kept side: the target's stations along the
-/// picked chain, the direction the match leaves in, the order asked for, the face as it was (the
-/// rebuilt surface stays as close to it as it can), the middle of the picked chain, and whether a
-/// normal there opposes the target's (the rebuilt face then turns, to take the target's sense).
+/// What a match builds its surface from, but the kept side: the picked chain (the target, its face
+/// the match continues from, and the chain), the direction the match leaves in, the order asked
+/// for, the face as it was (the rebuilt surface stays as close to it as it can), the middle of the
+/// picked chain, and whether a normal there opposes the target's (the rebuilt face then turns, to
+/// take the target's sense).
 struct Seam<'a> {
-    near_frames: Vec<Frame>,
-    /// The stations of the target's chain, that many of them.
-    near_at: &'a dyn Fn(usize) -> Result<Vec<Frame>>,
+    near: (&'a Body, usize, &'a Chain),
     /// How near the kept side's edges the rebuilt one must run to be sewn to the faces that share
     /// them ([`crate::match_sheet::kept_side_shared`]); `None` where no other face does.
     hold: Option<f64>,
@@ -346,15 +371,40 @@ struct Seam<'a> {
     opposes: &'a dyn Fn(Vec3) -> bool,
 }
 
+/// The stations of a match's two sides, that many of each, paired one to one ([`Seam::stations`]).
+type Closer<'a> = &'a dyn Fn(usize) -> Result<[Vec<Frame>; 2]>;
+
 impl Seam<'_> {
+    /// The `count` stations a match is built between, paired one to one: what the target does along
+    /// the picked chain, and what the kept side `far` (a body, its face and a chain of its edges)
+    /// does coming back the other way. Two closed rims pair and leave towards each other wherever
+    /// they start ([`bridge::frames_round`]), which the flag says; otherwise each is read from its
+    /// own start.
+    fn stations(&self, far: (&Body, usize, &Chain), count: usize) -> Result<(bool, [Vec<Frame>; 2])> {
+        if let Some(round) = bridge::frames_round(self.near, far, count)? {
+            return Ok((true, round));
+        }
+        let (target, target_face, chain) = self.near;
+        let (far_body, far_face, far_edges) = far;
+        let mut near_frames = bridge::frames(target, target_face, chain, self.leave, count)?;
+        let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, count)?;
+        // The two chains are sampled from their own starts: turn one round when that pairs the
+        // stations better (a match is built station to station).
+        let direct: f64 = near_frames.iter().zip(&far_frames).map(|(a, b)| a.p.dist(b.p)).sum();
+        let reversed: f64 = near_frames.iter().zip(far_frames.iter().rev()).map(|(a, b)| a.p.dist(b.p)).sum();
+        if reversed < direct {
+            near_frames.reverse();
+        }
+        Ok((false, [near_frames, far_frames]))
+    }
+
     /// The rebuilt face, a sheet of its own, with the kept side read along `far_edges` (a chain
     /// of edges of face `far_face` of `far_body`): the bridge station to station from the
     /// target's chain to that side, its free crowns chosen to stray least from the original
     /// surface, turned to the target's sense at the seam.
     fn rebuild(&self, far_body: &Body, far_face: usize, far_edges: &Chain) -> Result<Body> {
-        // What the far boundary does coming back the other way.
-        let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, STATIONS)?;
-        let near_frames = paired(self.near_frames.clone(), &far_frames);
+        let far = (far_body, far_face, far_edges);
+        let (round, [near_frames, far_frames]) = self.stations(far, STATIONS)?;
         // The crown is the free knob: keep the one whose surface stays closest to the original.
         let mut best: Option<(f64, Body, [f64; 2])> = None;
         for crown_near in CROWNS {
@@ -369,8 +419,14 @@ impl Seam<'_> {
         let Some((_, made, crowns)) = best else {
             return Err(KernelError::Failed("match: no crown built a surface".into()));
         };
+        // More stations of the same pairing: two rims that pair round through these and not
+        // through more would be joined from their own starts, twisted.
+        let closer = |count: usize| match self.stations(far, count)? {
+            (same, frames) if same == round => Ok(frames),
+            _ => Err(KernelError::Failed("match: the two rims pair another way through more stations".into())),
+        };
         let made = match self.hold {
-            Some(hold) => self.refined(made, crowns, (far_body, far_face, far_edges), hold)?,
+            Some(hold) => self.refined(made, crowns, (far_body, far_edges), hold, &closer)?,
             None => made,
         };
         // The rebuilt face takes the target's own sense at the seam.
@@ -381,14 +437,14 @@ impl Seam<'_> {
     }
 
     /// `made`, the rebuilt surface of `crowns`, its kept side within `hold` of the edges it was
-    /// read on (`far`: the body, its face and the chain), so that the faces sharing them can be
-    /// sewn to it: a side through 33 stations is a cubic between them, as near a curved edge as its
-    /// spans are short, so it is built again through twice as many until it runs that near. Where
-    /// it never does ([`MOST_STATIONS`]: an edge with a corner in it) or more stations cannot be
-    /// read or built, the kernel failing inside too, `made` as it is: the sheet's sewing then finds what
-    /// stays joined. Only a stop is an error.
-    fn refined(&self, made: Body, crowns: [f64; 2], far: (&Body, usize, &Chain), hold: f64) -> Result<Body> {
-        let (far_body, far_face, far_edges) = far;
+    /// read on (`far`: the body and the chain), so that the faces sharing them can be sewn to it:
+    /// a side through 33 stations is a cubic between them, as near a curved edge as its spans are
+    /// short, so it is built again through twice as many until it runs that near. `closer` gives the
+    /// stations, that many, paired as `made`'s are. Where it never does ([`MOST_STATIONS`]: an edge
+    /// with a corner in it) or more stations cannot be read or built, the kernel failing inside too,
+    /// `made` as it is: the sheet's sewing then finds what stays joined. Only a stop is an error.
+    fn refined(&self, made: Body, crowns: [f64; 2], far: (&Body, &Chain), hold: f64, closer: Closer<'_>) -> Result<Body> {
+        let (far_body, far_edges) = far;
         match bridge::far_gap(&made, far_body, far_edges, STATIONS) {
             Ok(gap) if gap > hold => {}
             Err(e) if crate::match_sheet::ends(&e) => return Err(e),
@@ -397,8 +453,7 @@ impl Seam<'_> {
         let mut stations = STATIONS;
         while stations < MOST_STATIONS {
             stations = 2 * stations - 1;
-            let finer = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, stations).and_then(|far_frames| {
-                let near_frames = paired((self.near_at)(stations)?, &far_frames);
+            let finer = closer(stations).and_then(|[near_frames, far_frames]| {
                 let made = bridge::bridge(&near_frames, &far_frames, [self.order, Continuity::G1], crowns)?;
                 let gap = bridge::far_gap(&made, far_body, far_edges, stations)?;
                 Ok((made, gap))
@@ -412,17 +467,6 @@ impl Seam<'_> {
         }
         Ok(made)
     }
-}
-
-/// `near` as it pairs with `far`: the two chains are sampled from their own starts, so one is
-/// turned round when that pairs the stations better (a match is built station to station).
-fn paired(mut near: Vec<Frame>, far: &[Frame]) -> Vec<Frame> {
-    let direct: f64 = near.iter().zip(far).map(|(a, b)| a.p.dist(b.p)).sum();
-    let reversed: f64 = near.iter().zip(far.iter().rev()).map(|(a, b)| a.p.dist(b.p)).sum();
-    if reversed < direct {
-        near.reverse();
-    }
-    near
 }
 
 /// The kept side `far` of face `face` of `body` read whole (#34302): the face untrimmed to its
