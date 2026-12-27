@@ -300,6 +300,32 @@ pub fn same_revolution(
     b_out: bool,
     tol: f64,
 ) -> Result<bool> {
+    one_revolution(a, a_out, b, b_out, tol, None)
+}
+
+/// An offset two surfaces of revolution are moved by together ([`one_revolution`]).
+#[derive(Clone, Copy)]
+struct Moved {
+    /// How far each point moves along the normal.
+    distance: f64,
+    /// How far apart the turn of the normals may leave the two offsets.
+    room: f64,
+}
+
+/// [`same_revolution`], and with `moved` also whether the two surfaces' offsets stay together:
+/// the distance times how far apart the unit normals are at one place of the two, the turn of the
+/// axes with that of the meridians ([`meridian_normals_apart`]), is within its room. That compares the
+/// meridians parameter by parameter, so with `moved` their control nets must agree
+/// ([`same_meridian_control_net`]): two that only trace one curve are not taken for one.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn one_revolution(
+    a: &crate::eval::Surface,
+    a_out: bool,
+    b: &crate::eval::Surface,
+    b_out: bool,
+    tol: f64,
+    moved: Option<Moved>,
+) -> Result<bool> {
     use crate::eval::{Curve as RecordCurve, CurveEval, Surface as RecordSurface};
     use crate::surface::face_surface::{meridian_direction, transform_record_curve};
 
@@ -468,7 +494,19 @@ pub fn same_revolution(
         }
     }
 
-    if same_meridian_control_net(&ca_rec, &cb_rec, want_same_dir, meridian_tol) {
+    let one_net = same_meridian_control_net(&ca_rec, &cb_rec, want_same_dir, meridian_tol);
+    if let Some(Moved { distance, room }) = moved {
+        let apart = one_net
+            .then(|| meridian_normals_apart(&ca_rec, &cb_rec, want_same_dir))
+            .flatten();
+        // (a normal is a turn of the meridian's about the axis, so an axis turned by an angle
+        // turns it, and the plane it is in, by no more than that angle each)
+        return Ok(apart.is_some_and(|meridians| {
+            let axes = 2.0 * (axis_a - axis_b_aligned).length();
+            distance.abs() * (meridians + axes) <= room
+        }));
+    }
+    if one_net {
         return Ok(true);
     }
 
@@ -492,12 +530,13 @@ pub fn same_revolution(
 /// degree 2, takes it for no revolution, and a net lies only within its certificate's bound of
 /// the offset.
 ///
-/// `tol` bounds how far the distances may differ. The bases are held to a tighter one, how near
-/// a base's own control points must be to its profile's turn for the offset's construction to
-/// take it as turned (`turn_tolerance`), and never a looser one than `tol`: the offset moves
-/// each point along the normal, and two surfaces within `tol` of each other can have normals
-/// that carry their offsets further apart than `tol`. Halves of one turned face agree to
-/// rounding; two faces that only look alike don't, and stay two.
+/// `tol` bounds how far apart the two offsets are, up to rounding: what the distances differ by,
+/// how far apart the bases are, and the distance times how far apart their unit normals are at one
+/// place, which a bound on the bases alone does not hold ([`Moved`]). The bases are held to a tighter bound than what is
+/// left of `tol`: how near a base's own control points must be to its profile's turn for the
+/// offset's construction to take it as turned (`turn_tolerance`). Halves of one turned face agree
+/// to rounding; two faces that only look alike don't, and stay two. So do two bases whose
+/// meridians are one curve on different control nets: their normals are not compared.
 ///
 /// # Errors
 ///
@@ -533,8 +572,12 @@ pub fn same_offset_revolution(
     let base = |d: &OffsetDefinitionRecord| spline_record(&surface_of(&d.base)?);
     let near = base_tolerance(&a.base)
         .max(base_tolerance(&b.base))
-        .min(tol - apart);
-    same_revolution(&base(a)?, a_out, &base(b)?, b_out, near)
+        .min(0.5 * (tol - apart));
+    let moved = Moved {
+        distance: a_distance.abs().max(b_distance.abs()),
+        room: tol - apart - near,
+    };
+    one_revolution(&base(a)?, a_out, &base(b)?, b_out, near, Some(moved))
 }
 
 /// `turn_tolerance` for the control net of a turned base: its points' largest coordinate and
@@ -671,6 +714,147 @@ fn same_meridian_control_net(
     let deg = ka.len().saturating_sub(pa.len() + 1).max(1) as f64;
     let param_budget = max_span * (2.0 * max_weight_rel_diff + deg * max_knot_diff);
     param_budget.is_finite() && max_pt_diff.is_finite() && max_pt_diff + param_budget <= tol
+}
+
+/// How often [`directions_apart`] halves a span before it gives up on a direction of its own.
+const DIRECTION_HALVINGS: u32 = 8;
+
+/// How far apart, at most (up to rounding), the unit tangents of two meridians are at one place of
+/// the two, span by span on their Bézier forms, `b` run backwards where they run against each other: so their
+/// unit normals in the half-plane too. For meridians whose control nets agree
+/// ([`same_meridian_control_net`]), whose spans then answer to each other. `None` where there is no
+/// bound: the spans don't pair up, or a tangent vanishes.
+fn meridian_normals_apart(
+    a: &crate::eval::Curve,
+    b: &crate::eval::Curve,
+    same_dir: bool,
+) -> Option<f64> {
+    let (spans_a, mut spans_b) = (homogeneous_spans(a)?, homogeneous_spans(b)?);
+    if !same_dir {
+        spans_b.reverse();
+        for span in &mut spans_b {
+            span.reverse();
+        }
+    }
+    if spans_a.len() != spans_b.len() {
+        return None;
+    }
+    let mut most = 0.0_f64;
+    for (x, y) in spans_a.iter().zip(&spans_b) {
+        if x.len() != y.len() {
+            return None;
+        }
+        most = most.max(directions_apart(x, y, DIRECTION_HALVINGS)?);
+    }
+    Some(most)
+}
+
+/// The Bézier spans of a line or a spline, homogeneous.
+fn homogeneous_spans(c: &crate::eval::Curve) -> Option<Vec<Vec<[f64; 4]>>> {
+    use crate::curve::spline_projection::bezier_spans;
+    use crate::eval::Curve as RecordCurve;
+    let on = |&[x, y, z]: &[f64; 3]| [x, y, z, 1.0];
+    let spans = |knots: &[f64], points: &[[f64; 4]]| {
+        let degree = knots.len().checked_sub(points.len() + 1)?;
+        bezier_spans(degree, knots, points).ok()
+    };
+    match c {
+        RecordCurve::Line { start, end } => Some(vec![vec![on(start), on(end)]]),
+        RecordCurve::Spline { knots, points } => {
+            spans(knots, &points.iter().map(on).collect::<Vec<_>>())
+        }
+        RecordCurve::RationalSpline { knots, homogeneous } => spans(knots, homogeneous),
+        _ => None,
+    }
+}
+
+/// A bound of how far apart the unit tangents of the Bézier spans `a` and `b`, of one degree, are at each
+/// parameter. The tangent runs along `N = w X' - w' X`, a polynomial whose Bernstein
+/// coefficients ([`tangent_coefficients`]) bound it: `N_a` and `N_b`, the latter scaled to the former (a
+/// direction has no length), differ by at most their coefficients' largest difference, and `N_a` is no
+/// shorter than the least of its coefficients along one direction. Two vectors' units differ by at
+/// most twice the vectors' difference over the length of either. Where the coefficients turn too far for a
+/// direction, each half is asked, `halvings` times over; `None` where that finds none.
+fn directions_apart(a: &[[f64; 4]], b: &[[f64; 4]], halvings: u32) -> Option<f64> {
+    let &[x, y, z, w] = a.first()?;
+    let about = Vec3::new(x / w, y / w, z / w);
+    let (na, nb) = (
+        tangent_coefficients(a, about),
+        tangent_coefficients(b, about),
+    );
+    let sum = |n: &[Vec3]| n.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, v| s + *v);
+    let (total_a, total_b) = (sum(&na), sum(&nb));
+    if let Ok(along) = total_a.unitize() {
+        let least = na
+            .iter()
+            .map(|v| v.dot(along))
+            .fold(f64::INFINITY, f64::min);
+        let longest = na.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+        let scale = total_a.length() / total_b.length();
+        if least > 0.0 && scale.is_finite() && (least >= 0.25 * longest || halvings == 0) {
+            let gap = na
+                .iter()
+                .zip(&nb)
+                .map(|(p, q)| (*p - *q * scale).length())
+                .fold(0.0_f64, f64::max);
+            return Some(2.0 * gap / least);
+        }
+    }
+    let deeper = halvings.checked_sub(1)?;
+    let ((a0, a1), (b0, b1)) = (halves(a), halves(b));
+    Some(directions_apart(&a0, &b0, deeper)?.max(directions_apart(&a1, &b1, deeper)?))
+}
+
+/// The Bernstein coefficients of `w X' - w' X` of a homogeneous Bézier span, its points taken
+/// from `about` (which changes no tangent, and keeps far coordinates from cancelling), up to one
+/// positive factor.
+fn tangent_coefficients(span: &[[f64; 4]], about: Vec3) -> Vec<Vec3> {
+    let near: Vec<(Vec3, f64)> = span
+        .iter()
+        .map(|&[x, y, z, w]| (Vec3::new(x, y, z) - about * w, w))
+        .collect();
+    let degree = near.len().saturating_sub(1);
+    let mut out = vec![Vec3::new(0.0, 0.0, 0.0); 2 * degree];
+    for (i, &(x, w)) in near.iter().enumerate() {
+        for (j, pair) in near.windows(2).enumerate() {
+            let (&[(x0, w0), (x1, w1)], Some(at)) = (pair, out.get_mut(i + j)) else {
+                continue;
+            };
+            let share =
+                binomial(degree, i) * binomial(degree - 1, j) / binomial(2 * degree - 1, i + j);
+            *at += ((x1 - x0) * w - x * (w1 - w0)) * share;
+        }
+    }
+    out
+}
+
+/// `n` over `k`.
+#[allow(clippy::cast_precision_loss)] // a spline's degree
+fn binomial(n: usize, k: usize) -> f64 {
+    (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64)
+}
+
+/// The two halves of a Bézier span (de Casteljau).
+fn halves(span: &[[f64; 4]]) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let (mut row, mut first, mut second) = (span.to_vec(), Vec::new(), Vec::new());
+    while let (Some(&start), Some(&end)) = (row.first(), row.last()) {
+        first.push(start);
+        second.push(end);
+        row = row
+            .iter()
+            .zip(row.iter().skip(1))
+            .map(|(&[px, py, pz, pw], &[qx, qy, qz, qw])| {
+                [
+                    0.5 * (px + qx),
+                    0.5 * (py + qy),
+                    0.5 * (pz + qz),
+                    0.5 * (pw + qw),
+                ]
+            })
+            .collect();
+    }
+    second.reverse();
+    (first, second)
 }
 
 /// Apply a proper rigid 4×4 matrix to a revolution's origin, axis and profile.
@@ -1449,5 +1633,82 @@ mod tests {
         for bad in [-1.0, f64::NAN, f64::INFINITY] {
             assert!(same_offset_revolution(&first, true, &second, true, bad).is_err());
         }
+    }
+
+    /// The normals' turn counts times the distance. Two barrels over one quarter, their middle
+    /// control points 1e-8 apart, are 5e-9 apart: one revolution, nearer than the 4e-8 the offset's
+    /// construction takes a base as turned by. At (20, 0) their profiles' directions, (4, 15) and
+    /// (4 + 1e-8, 15), are 15 * 1e-8 / (4² + 15²) = 6.2e-10 apart, so their offsets by 10 000 are 6.2e-6
+    /// apart, past a tolerance of 1e-6: two surfaces. The offsets by 0.5 are one, and so are the offsets by
+    /// 10 000 of two barrels that are the same, over one quarter or over two.
+    #[test]
+    fn same_offset_revolution_counts_the_normals_turn_times_the_distance() {
+        let tol = 1e-6;
+        let bulged = 24.0 + 1e-8;
+        let one = |a: &OffsetDefinitionRecord, b: &OffsetDefinitionRecord| {
+            let answer = same_offset_revolution(a, true, b, true, tol).unwrap();
+            assert_eq!(
+                answer,
+                same_offset_revolution(b, true, a, true, tol).unwrap()
+            );
+            answer
+        };
+        for (distance, stay) in [(10_000.0, false), (0.5, true)] {
+            let barrel = barrel_offset(0, 24.0, false, distance);
+            let other = barrel_offset(0, bulged, false, distance);
+            let base =
+                |d: &OffsetDefinitionRecord| spline_record(&surface_of(&d.base).unwrap()).unwrap();
+            let near = base_tolerance(&barrel.base);
+            assert!(near < 0.5 * tol, "{near}");
+            assert!(same_revolution(&base(&barrel), true, &base(&other), true, near).unwrap());
+            assert_eq!(one(&barrel, &other), stay, "{distance}");
+            for quarter in [0, 1] {
+                let same = barrel_offset(quarter, 24.0, false, distance);
+                assert!(one(&barrel, &same), "{distance}, quarter {quarter}");
+            }
+        }
+    }
+
+    /// The bound of the tangents' difference holds what a fine sampling finds, on a rational span
+    /// that turns by more than a right angle, and is no more than a few times it; run backwards it is the same,
+    /// and a span whose tangent vanishes has none.
+    #[test]
+    fn meridian_normals_apart_bounds_the_sampled_tangents() {
+        use crate::eval::{Curve as RecordCurve, CurveEval};
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let curve = |lift: f64, back: bool| {
+            let mut homogeneous = vec![
+                [20.0, 0.0, 0.0, 1.0],
+                [30.0 * 0.8, 0.0, (5.0 + lift) * 0.8, 0.8],
+                [30.0, 0.0, 25.0, 1.0],
+                [18.0, 0.0, 28.0, 1.0],
+            ];
+            if back {
+                homogeneous.reverse();
+            }
+            RecordCurve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous,
+            }
+        };
+        let (a, b) = (curve(0.0, false), curve(1e-4, false));
+        let bound = meridian_normals_apart(&a, &b, true).unwrap();
+        let (ea, eb) = (CurveEval::new(&a).unwrap(), CurveEval::new(&b).unwrap());
+        let mut seen = 0.0_f64;
+        for i in 0..=1000 {
+            let t = f64::from(i) / 1000.0;
+            let unit = |e: &CurveEval| e.derivs(t).unwrap().1.unitize().unwrap();
+            seen = seen.max((unit(&ea) - unit(&eb)).length());
+        }
+        assert!(seen > 1e-6 && seen <= bound, "{seen} sampled, {bound}");
+        assert!(bound <= 20.0 * seen, "{seen} sampled, {bound}");
+        let back = meridian_normals_apart(&a, &curve(1e-4, true), false).unwrap();
+        assert!((back - bound).abs() <= 1e-9 * bound, "{back}, {bound}");
+
+        let still = RecordCurve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![[20.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 30.0]],
+        };
+        assert_eq!(meridian_normals_apart(&still, &still, true), None);
     }
 }

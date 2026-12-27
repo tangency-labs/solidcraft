@@ -1831,19 +1831,23 @@ impl OffsetExecutive {
             else {
                 continue;
             };
-            // the offset of a sheet that keeps its own offset definition is the offset of that
-            // definition's base by the total distance, never of the sheet's net
-            // ([`first_base_offset`]; docs/offset-and-shell.md §8, invariant 1)
+            // Which surface the net is made of is settled here, before any is built. A face that may
+            // stay implicit (a sheet offset's) and whose base keeps its own offset definition is
+            // the offset of that definition's base by the total distance ([`first_base_offset`];
+            // docs/offset-and-shell.md §8, invariant 1). The shell's and the thicken's faces, which
+            // must have a sheet, are the offset of the sheet they were given, as they always were
             let keep_implicit = uncertifiable == Uncertifiable::KeepImplicit;
-            let composed = match first_base_offset(kernel, implicit) {
-                Ok(FirstBase::Composed(composed)) => Some(composed),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // a definition the face can't be put on (or a composition that can't be made):
-                // left for the writer to fit, with no definition stated of a net; the shell's and
-                // the thicken's take the sheet's own offset, as they always have (the composition
-                // never refuses a body that built)
-                Ok(FirstBase::Intermediate) | Err(_) if keep_implicit => continue,
-                Ok(FirstBase::Own | FirstBase::Intermediate) | Err(_) => None,
+            let composed = if keep_implicit {
+                match first_base_offset(kernel, implicit) {
+                    Ok(FirstBase::Composed(composed)) => Some(composed),
+                    Ok(FirstBase::Own) => None,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // a definition the face can't be put on (or a composition that can't be
+                    // made): left for the writer to fit, with no definition stated of a net
+                    Ok(FirstBase::Intermediate) | Err(_) => continue,
+                }
+            } else {
+                None
             };
             let offset = composed.as_ref().unwrap_or(implicit);
             // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
@@ -1886,37 +1890,6 @@ impl OffsetExecutive {
                 }
                 made => made,
             };
-            // the shell's and the thicken's: a composed offset that doesn't certify, or whose net
-            // ends in a sliver the check would refuse, falls back to the sheet's own offset, as it
-            // was built before, never to a refusal
-            let own_coarsest = offset_fit_tolerance(
-                approximation_tol_3d,
-                implicit.offset_distance(),
-                brep.tolerance(),
-            );
-            let own_instead = composed.is_some()
-                && !keep_implicit
-                && match &made {
-                    Ok((net, _, _)) => {
-                        match domain_without_sliver_ends(kernel, net, approximation_tol_3d) {
-                            Ok(cut) => cut.is_some(),
-                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                            Err(_) => true,
-                        }
-                    }
-                    Err(e) => !e.is_unported_or_cancelled(),
-                };
-            let made = if own_instead {
-                offset_sheet_surface(
-                    kernel,
-                    implicit,
-                    approximation_tol_3d,
-                    own_coarsest,
-                    kernel.uncertified(),
-                )
-            } else {
-                made
-            };
             let (approximation, bound) = match made {
                 // a net with a full-multiplicity interior knot is left for the writer to fit, as
                 // it always has been ([`has_interior_c0_knot`]), unless it is its base's circles
@@ -1942,8 +1915,7 @@ impl OffsetExecutive {
             };
             // (not upstream) a net whose sliver end the check would refuse is made again over the
             // domain without it, as a shrink that ended there would have left the face. The face
-            // that may stay implicit does, for its writer, as one with no certified sheet; a
-            // composed net with such an end has given way to the sheet's own offset above, so what
+            // that may stay implicit does, for its writer, as one with no certified sheet, so what
             // is cut here is always the implicit offset the face holds
             match domain_without_sliver_ends(kernel, &approximation, approximation_tol_3d) {
                 Ok(None) => {}
@@ -1955,7 +1927,7 @@ impl OffsetExecutive {
                         kernel,
                         &cut,
                         approximation_tol_3d,
-                        own_coarsest,
+                        coarsest,
                         kernel.uncertified(),
                     )?;
                     fix.push((f, net, bound));
@@ -5291,7 +5263,9 @@ fn on_patches_of(
 /// of revolution, a net certified with such a knot that is not its base's circles turned
 /// (#28775: [`certified_offset_surface_with_joints`]), a base with no B-spline form, a net the
 /// budget does not certify, an offset of a sheet whose definition it can't be put on
-/// ([`first_base_offset`]). Not upstream (solidcraft#32919).
+/// ([`first_base_offset`]). It also says what a face is the offset of where its base keeps an
+/// offset definition itself: that definition's base by the total distance under `KeepImplicit`,
+/// the base as given under `Refuse`. Not upstream (solidcraft#32919).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertifiable {
     /// The replacement fails with the certificate's error: the shell's and the thicken's.
@@ -8331,8 +8305,8 @@ mod tests {
     /// and on to 10 at v = 1: small in space, but wider in v than the 1e-6 a trim snaps to a knot
     /// within. At the arcs' joint the sliver's side is a point to the check. Under `Refuse` the net
     /// is made again without that span, from v = 1e-4 on, 0.25 off the cylinder. An offset by 0.25
-    /// of that sheet kept whole, with its definition, is 0.5 off the cylinder; its composed net has
-    /// the same sliver, so the face gets the kept sheet's own offset, cut: 0.25 from the kept sheet.
+    /// of that sheet kept whole, with its definition, is 0.5 off the cylinder, and under `Refuse`
+    /// the offset of the kept sheet, not of the cylinder: 0.25 from the sheet, cut the same.
     /// Under `KeepImplicit` both faces stay as they are, for the writer, and for the sliver: the
     /// net of a surface of revolution, its circles turned, is not left there for its C0 knots
     /// (`keep_implicit_gives_a_turned_face_its_circles_turned`).
