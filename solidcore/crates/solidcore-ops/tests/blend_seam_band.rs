@@ -21,8 +21,8 @@ use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel,
-    Corners, Error, FitKind,
+    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
+    CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -1477,6 +1477,95 @@ fn a_round_all_the_way_round_a_pipe_does_not_move_its_seam_onto_a_vertex() {
         assert!(
             (added - want).abs() < 1e-5,
             "height {h}, seam {seam}: adds {added}, not {want}"
+        );
+    }
+}
+
+/// A ring (a torus of `major` and `minor` radius) with its top cut flat at `flat` and a notch
+/// `width` wide and `depth` deep cut across the flat, its middle at `at` degrees from the ring's
+/// seam.
+fn notched_ring([major, minor, flat]: [f64; 3], [width, depth]: [f64; 2], at: f64) -> Body {
+    let ring = make_torus([0.0; 3], major, minor).unwrap();
+    let wide = 4.0 * (major + minor);
+    let above = make_box([-0.5 * wide, -0.5 * wide, flat], [wide, wide, 20.0]).unwrap();
+    let ring = boolean(ring, above, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [major - 1.4 * minor, -0.5 * width, flat - depth];
+    let notch = make_box(corner, [2.8 * minor, width, 20.0]).unwrap();
+    let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], at.to_radians()).unwrap();
+    notch.transform(&turn).unwrap();
+    boolean(ring, notch, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What a round of `r` takes off the outer rim of the flat of [`notched_ring`]. Its section, the
+/// same all round, lies between the flat, the tube's circle and the ball's, whose centre is
+/// `minor - r` from the tube's and `r` under the flat: its area and its moment about the ring's
+/// axis are integrals over the two arcs. Pappus gives the whole ring's volume; the notch, whose
+/// walls are parallel, leaves out `width` times the area (to `width^2 / 24` of its square radius,
+/// under 1e-6 of it here).
+fn round_off_the_rim([major, minor, flat]: [f64; 3], width: f64, r: f64) -> f64 {
+    let up = flat - r;
+    let out = ((minor - r).powi(2) - up * up).sqrt();
+    // the integrals of x dz and x^2 / 2 dz along an arc about (cx, _) from angle `a` to `z`
+    let arc = |cx: f64, rad: f64, a: f64, z: f64| {
+        let at = |t: f64| {
+            let (sin, cos) = t.sin_cos();
+            let square = 0.5 * (t + sin * cos);
+            let cube = sin - sin.powi(3) / 3.0;
+            [
+                rad * (cx * sin + rad * square),
+                0.5 * rad * (cx * cx * sin + 2.0 * cx * rad * square + rad * rad * cube),
+            ]
+        };
+        [at(z)[0] - at(a)[0], at(z)[1] - at(a)[1]]
+    };
+    let touch = up.atan2(out);
+    let tube = arc(0.0, minor, touch, (flat / minor).asin());
+    let ball = arc(out, r, touch, std::f64::consts::FRAC_PI_2);
+    let (area, moment) = (tube[0] - ball[0], tube[1] - ball[1]);
+    std::f64::consts::TAU * (major * area + moment) - width * area
+}
+
+/// solidcraft#40887: the flat rim of a ring with a narrow notch (0.1 to 0.6 degrees) on the ring's
+/// seam or a little past it. The notch is the only gap the rim leaves, and the seam goes into it
+/// where a piece the seam cuts off the rim is too short for the round. Passed over as too narrow,
+/// the seam stayed across the rim 0.0016 from the notch and the round of the larger ring was
+/// refused (`TooLarge`). A notch off the seam gives the same volume.
+#[test]
+fn a_ring_s_seam_goes_into_a_narrow_notch_of_its_rim() {
+    all_fixes();
+    let small = [17.543_f64, 4.704, 3.142272];
+    let large = [29.936, 7.123, 2.306];
+    for (ring, notch, at, r) in [
+        (large, [0.064, 2.146], 0.0525, 1.965),
+        (large, [0.064, 2.146], 100.0, 1.965),
+        (small, [0.091854828, 0.754], 0.15, 1.34),
+        (small, [0.091854828, 0.754], 100.0, 1.34),
+        (small, [0.2, 0.754], 0.0, 1.34),
+    ] {
+        let rim = ring[0] + (ring[1] * ring[1] - ring[2] * ring[2]).sqrt();
+        let b = notched_ring(ring, notch, at);
+        let (k, brep) = kernel_copy(&b);
+        let picks: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let interval = brep.edge(e).unwrap().interval;
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                [0.0, 0.3, 0.7, 1.0].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.x.hypot(p.y) - rim).abs() < 1e-4 && (p.z - ring[2]).abs() < 1e-4
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let before = volume(&b);
+        let (after, _) = blended_counts(&b, Blend::Round, r, &picks)
+            .unwrap_or_else(|e| panic!("ring {ring:?}, notch {notch:?} at {at}: {e}"));
+        let (off, want) = (before - after, round_off_the_rim(ring, notch[0], r));
+        assert!(
+            (off - want).abs() < 1e-5,
+            "ring {ring:?}, notch {notch:?} at {at}: takes {off} off, not {want}"
         );
     }
 }
