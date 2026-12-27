@@ -8043,6 +8043,11 @@ thread_local! {
     static REFUSED_BY_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The call a failure code names ([`crate::FailureCode::call`]) where a round of rims that touch the
+/// foot of a wall, and of that foot, was refused with the rims built first and the foot after them:
+/// a caller tells the refusal by it.
+pub const RIMS_BEFORE_FEET: &str = "blend_rims_before_feet";
+
 /// Whether the refusal at hand is of a round [`rims_before_feet`] planned.
 ///
 /// Such a blend is not tried again without the stops on knot lines ([`or_without_knot_stops`]) or
@@ -8090,7 +8095,7 @@ fn rims_before_feet(
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
-    const CALL: &str = "blend_rims_before_feet";
+    const CALL: &str = RIMS_BEFORE_FEET;
     let Asked { order, edges, .. } = asked;
     // the picks' places, with the body's count of edits: the copies below must be of the body as
     // it was here, or the places would name other edges
@@ -8128,6 +8133,9 @@ fn rims_before_feet(
     };
     let made = rims_then_feet(body, asked, options, (&places, seen), &first);
     note_refused_by_rims(made.is_err());
+    if made.is_err() {
+        crate::session::failed_as(CALL);
+    }
     made.map(Some)
 }
 

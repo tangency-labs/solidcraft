@@ -75,6 +75,18 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     }
 }
 
+/// A fillet of rims that touch a wall's foot, and of that foot, refused at the foot after the rims
+/// were built, told by its code's call.
+#[must_use]
+pub fn foot_refused_after_rims(code: &ErrorCode) -> bool {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.foot_refused_after_rims(code),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
 /// `error` kept with `code` ([`code_for`] gives it for `error`), a code read before the error was
 /// reworded and before other kernel calls failed after it: the code of the failure `error` tells
 /// of, in the application's words. With no code, no error keeps one by association (its text may

@@ -33,6 +33,13 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
+/// A round of rims that touch a wall's foot, and of that foot, refused after the rims were built
+/// ([`solidcore_ops::RIMS_BEFORE_FEET`]), told by the failed call's name, never its words.
+#[must_use]
+pub fn foot_refused_after_rims(code: &ErrorCode) -> bool {
+    code.call == solidcore_ops::RIMS_BEFORE_FEET
+}
+
 /// A round refused because it would remove a pin or fill a hole beside its edge
 /// ([`solidcore_ops::Error::BandFeatureLost`]), told by the refusal's name, never its words.
 #[must_use]
