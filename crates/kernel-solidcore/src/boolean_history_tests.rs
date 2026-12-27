@@ -532,7 +532,9 @@ mod smlib {
     fn a_second_try_of_a_join_past_its_limit_keeps_the_first_refusal() {
         let slab = boxed(0.0, 0.0, 0.0, 10.0, 8.0, 2.0);
         let slab = crate::fillet_g2(&slab, &[Vec3::new(5.0, 8.0, 2.0)], 0.54).unwrap();
-        let slab = crate::fillet(&slab, &[Vec3::new(0.0, 3.2, 2.0)], 0.19).unwrap();
+        // (with the end of the first round, which the edge runs on into)
+        let edges = crate::tangent_chain(&slab, &[Vec3::new(0.0, 3.2, 2.0)]).unwrap();
+        let slab = crate::fillet(&slab, &edges, 0.19).unwrap();
         let x = 0.08414055570198163;
         let block = boxed(x, -2.0, 1.99999999, 5.0 - x, 10.045200020401078, 3.0);
         let volume = |b: &Body| crate::measure(b).unwrap().volume;
