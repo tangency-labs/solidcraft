@@ -3098,6 +3098,8 @@ fn accepted_part(text: &str) -> Body {
 /// #39712: a fillet or chamfer that fails on an edge the file leaves off its faces names that
 /// edge, how far apart it may be, and what to change. The import takes these parts, so nothing
 /// else said that the file is the reason.
+///
+/// Test change: main's kernel holds such a part at 0.000001 mm; scx reads it at its zone, 0.00001 mm.
 #[test]
 fn a_blend_that_fails_on_a_loose_imported_edge_names_the_edge_and_the_file() {
     let rim = [Vec3::new(-5.0, 0.0, 0.0)];
@@ -3108,13 +3110,13 @@ fn a_blend_that_fails_on_a_loose_imported_edge_names_the_edge_and_the_file() {
         let said = made.unwrap_err().to_string();
         assert_eq!(said.matches("meets its faces only to within").count(), 1, "{what}: {said}");
         let (_, rest) = said.split_once(start).unwrap_or_else(|| panic!("{what}: {said}"));
-        // The edge's tolerance holds the whole gap, and stays under the 1000 times 1e-6 mm the import's check takes.
-        let (within, rest) = rest.split_once(" mm, in a part accurate to 0.000001 mm").unwrap_or_else(|| panic!("{what}: {said}"));
+        // The edge's tolerance holds the whole gap, and stays under the 0.001 mm the import's check takes.
+        let (within, rest) = rest.split_once(" mm, in a part accurate to 0.00001 mm").unwrap_or_else(|| panic!("{what}: {said}"));
         let within: f64 = within.parse().unwrap();
         assert!(within >= off && within < 1e-3, "{what}: {within}");
         assert!(rest.contains("rebuild the faces at that edge in the program that made the file"), "{what}: {said}");
     }
-    // A gap of ten times the file's accuracy stops neither.
+    // A gap of the part's accuracy stops neither.
     let near = accepted_part(&cylinder_wider_than_its_rims(1e-5));
     assert!(fillet(&near, &rim, 0.5).is_ok() && crate::chamfer(&near, &rim, 0.5).is_ok());
     // Faces not known to come from a file are not put down to one.
@@ -3122,12 +3124,55 @@ fn a_blend_that_fails_on_a_loose_imported_edge_names_the_edge_and_the_file() {
     assert!(!said.contains("meets its faces"), "{said}");
 }
 
-/// #39712: a fillet on an exact edge that ends where a loose one does names the loose one.
+/// #39712: how loose an edge has to be before a blend's failure is put down to it, on a cylinder
+/// wider than its rims: whatever the gap and the size, the blend of a rim is built or its failure
+/// names the rim. scx fails from 1.5 times the part's 0.00001 mm on, at every size.
+///
+/// Test change: main's `an_edge_is_loose_for_a_blend_by_the_files_accuracy_or_by_the_blends_size` holds
+/// the thresholds measured with main's kernel, 130 times a part's accuracy or 4 % of the size, at
+/// which a failure here would go without its reason.
+#[test]
+fn a_blend_on_a_loose_imported_edge_is_built_or_names_the_edge_at_every_gap_and_size() {
+    let rim = [Vec3::new(-5.0, 0.0, 0.0)];
+    for off in [1e-5, 1.5e-5, 2e-5, 5e-5, 1e-4, 9e-4] {
+        let part = accepted_part(&cylinder_wider_than_its_rims(off));
+        for size in [0.05, 0.5, 2.0] {
+            for (what, made) in [("fillet", fillet(&part, &rim, size)), ("chamfer", crate::chamfer(&part, &rim, size))] {
+                match made {
+                    Ok(b) => assert!(measure(&b).unwrap().volume < measure(&part).unwrap().volume, "{what} {size} at a gap of {off}"),
+                    Err(e) => {
+                        assert!(e.to_string().contains("the edge at (-5.000, 0.000, 0.000) meets its faces only to within "), "{off} {size}: {e}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #39712: a fillet on an exact edge that ends where a loose one does names the loose one where it
+/// fails.
+///
+/// Test change: main's expects its kernel to refuse this fillet. scx makes the round and leaves an edge at
+/// the corner that the check refuses, at a feature's end or after each step, and the refusal names the
+/// loose one. Built with the check passed it would be the block's volume less the round's 10 mm of
+/// `1 - pi/4`, and the bow adds at most its height over the 20 x 30 mm top.
 #[test]
 fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
+    use crate::validation::{Validation, validating};
     let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
-    let said = fillet(&part, &[Vec3::new(0.0, 0.0, 5.0)], 1.0).unwrap_err().to_string();
-    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+    for how in [Validation::EachFeature, Validation::EachStep] {
+        match validating(how, || fillet(&part, &[Vec3::new(0.0, 0.0, 5.0)], 1.0)).0 {
+            Ok(b) => {
+                assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed);
+                let (got, want) = (measure(&b).unwrap().volume, 6000.0 - 10.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+                assert!((got - want).abs() < 600.0 * 2e-4, "{got}, not {want}");
+            }
+            Err(e) => {
+                let said = e.to_string();
+                assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
+            }
+        }
+    }
     // An edge that meets no loose one is rounded: 20 mm along, less the corner's 1 - pi/4 mm² outside the round.
     let rounded = fillet(&part, &[Vec3::new(10.0, 30.0, 0.0)], 1.0).unwrap();
     let want = 6000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);

@@ -1436,8 +1436,14 @@ pub fn fillet_g2_with_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f
     g2_corners(body, edges, radius, setbacks, true)
 }
 
-/// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
+/// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`). Stopped
+/// or cancelled at any step, picking the edges included, it says that the fillet was cancelled.
 fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<(Body, Vec<Vec3>)> {
+    g2_corners_steps(body, edges, radius, setbacks, curvature).map_err(|e| if cancelled() { stopped_error(e) } else { e })
+}
+
+/// [`g2_corners`]'s steps.
+fn g2_corners_steps(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2_corners");
     body.require_brep("fillet")?;
     if !(radius.is_finite() && radius > 0.0) {
@@ -2751,13 +2757,16 @@ fn chamfer_sides_each_carrying(body: &Body, edges: &[Vec3], d1: f64, side: Chamf
 
 /// The chamfers of `edges` scx refused with `refused`, `d1` along the face of each that leans
 /// along its `firsts`: a single one carried on past its flat face ([`concave_overflow_round`]),
-/// several filled past the walls' rims ([`filled_past_rim`]); `refused` where that does not
-/// apply.
+/// several, or a single one all round a pocket's floor, filled past the walls' rims
+/// ([`filled_past_rim`]); `refused` where that does not apply.
 fn chamfer_sides_carried(refused: KernelError, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, firsts: &[Vec3]) -> Result<Body> {
     let chamfered = |on: &Body| crate::scx::ops::blend::chamfer_sides_each_along(on, edges, d1, side, firsts);
     let reach = chamfer_reach(d1, side);
     match edges {
-        [pick] => concave_overflow_round(body, *pick, reach, chamfered)?.ok_or(refused),
+        [pick] => or_refused(refused, || match concave_overflow_round(body, *pick, reach, chamfered)? {
+            Some(built) => Ok(Some(built)),
+            None => filled_past_rim(body, edges, reach, chamfered),
+        }),
         _ => or_refused(refused, || filled_past_rim(body, edges, reach, chamfered)),
     }
 }
@@ -3216,45 +3225,33 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
 }
 
 /// [`with_continuation`], then [`noting_loose_edge`]: what may be behind a blend's failure `e`
-/// on exactly `edges` of `body`, which run on into `next` ([`unfinished_chain`]), `sizes` its
-/// radii or distances.
-pub(crate) fn noting_causes(e: KernelError, next: Option<Vec3>, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
-    noting_loose_edge(with_continuation(e, next), body, edges, sizes)
+/// on exactly `edges` of `body`, which run on into `next` ([`unfinished_chain`]).
+pub(crate) fn noting_causes(e: KernelError, next: Option<Vec3>, body: &Body, edges: &[usize]) -> KernelError {
+    noting_loose_edge(with_continuation(e, next), body, edges)
 }
 
-/// How many times the body's tolerance an imported edge's own has to be before a failed blend of
-/// any size is put down to it ([`noting_loose_edge`]). Measured on a cylinder wider than its rims
-/// and a block with a bowed edge, in files accurate to 1e-7 to 1e-4 mm: chamfers began to fail at
-/// a gap of 60 to 90 times that, fillets later, and the STEP reader gives an edge two to three
-/// times its gap as its tolerance.
-const LOOSE_IMPORTED_EDGE: f64 = 130.0;
+/// How many times the body's tolerance an imported edge's has to be to count as off its faces, so that
+/// a failed blend on it, or on an edge it meets at a corner, may be put down to it
+/// ([`noting_loose_edge`]). Measured on a cylinder wider than its rims and a block with a bowed
+/// edge, in files read at scx's zone of 1e-5 mm: blends of 0.05 to 2 mm on a rim fail from a gap of
+/// 1.5 times that on, whatever their size, and one of 8 mm beside the bowed edge at twice it. An edge
+/// within the tolerance reads as exactly that far off.
+const OFF_ITS_FACES: f64 = 1.2;
 
-/// The part of a blend's size an imported edge's tolerance has to pass to be behind its failure
-/// though it is under [`LOOSE_IMPORTED_EDGE`]. Measured on the same parts with sizes of 0.05 to
-/// 2 mm in coarser files: blends began to fail at a gap of 2.5 % of the size, two to three times
-/// that as the edge's tolerance.
-const LOOSE_FOR_SIZE: f64 = 0.04;
-
-/// How many times the body's tolerance an edge's has to be to count as off its faces at all: at
-/// less, the gap is about what the file says it is accurate to. For an edge the picked one meets
-/// at a corner this is enough: the blend ends on it, and on the measured block rounds of 8 mm
-/// began to fail beside an edge bowed 3 times the file's accuracy, rounds of 1 mm at 20 times.
-const OFF_ITS_FACES: f64 = 5.0;
-
-/// A blend's failure `e` on `edges` of `body` with `sizes` (its radii or
-/// distances), naming the loosest imported edge among them where it is loose enough to stop a
-/// blend ([`LOOSE_IMPORTED_EDGE`], [`LOOSE_FOR_SIZE`]), or else among those they meet at a corner
-/// ([`OFF_ITS_FACES`]; #39712), a face's own seam aside: the import takes such an edge and most
-/// operations work on it, but a blend trims both faces back to it and can find them apart. A
-/// closer edge is not named: the blend failed for something else. Only a failure of the operation
-/// gets the note, as scx fails or refuses it: a refusal of the input or the size names its own reason. An edge counts as
-/// imported where every face beside it is ([`crate::FaceSource::Imported`]); a step that keeps no
-/// sources, as a blend does, leaves none to name.
-pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], sizes: &[f64]) -> KernelError {
-    if !matches!(e.peeled(), KernelError::Failed(_) | KernelError::Refused(_)) || e.to_string().contains(LOOSE_EDGE) {
+/// A blend's failure `e` on `edges` of `body`, naming the loosest imported edge among them where
+/// it is loose enough to stop a blend ([`OFF_ITS_FACES`]), or else among those they meet at a
+/// corner (#39712), a face's own seam aside: the import takes such an edge and most operations work
+/// on it, but a blend trims both faces back to it and can find them apart. A closer edge is not
+/// named: the blend failed for something else. Only a failure of the operation gets the note, as scx
+/// fails it, refuses it or does not build it yet: a refusal of the input or the size names its own
+/// reason. An edge counts as imported where every face beside it is
+/// ([`crate::FaceSource::Imported`]); a step that keeps no sources, as a blend does, leaves none to
+/// name.
+pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize]) -> KernelError {
+    if !e.failed_or_refused() || e.to_string().contains(LOOSE_EDGE) {
         return e;
     }
-    match loose_imported_edge(body, edges, sizes) {
+    match loose_imported_edge(body, edges) {
         Some((at, tolerance)) => {
             let code = crate::failure::code_for(&e);
             let (note, place) = loose_edge_note(at, tolerance, body.tolerance());
@@ -3267,27 +3264,33 @@ pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize], si
     }
 }
 
+/// `made`, a blend `what` of `edges` of `body`. Beside a loose imported edge scx can build the blend and
+/// leave an edge at that corner looser than the check takes: there the check a feature runs at its end
+/// is run at once, so that its refusal names the edge and the file ([`noting_loose_edge`]).
+pub(crate) fn sound_beside_loose_edge(what: &str, body: &Body, edges: &[usize], made: Body) -> Result<Body> {
+    if crate::validation::step() == crate::validation::Step::Skip || loose_imported_edge(body, edges).is_none() {
+        return Ok(made);
+    }
+    match crate::validation::check_made(what, &made, body) {
+        Ok(()) => Ok(made),
+        Err(e) => Err(noting_loose_edge(e, body, edges)),
+    }
+}
+
 /// The edge [`noting_loose_edge`] names: a point on it and its tolerance (mm).
-fn loose_imported_edge(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<(Vec3, f64)> {
+fn loose_imported_edge(body: &Body, edges: &[usize]) -> Option<(Vec3, f64)> {
     let sources = body.face_sources()?;
     let rec = Faces::of(body).ok()?;
-    let over = loose_over(body.tolerance(), sizes);
+    let over = OFF_ITS_FACES * body.tolerance();
     let corners: BTreeSet<u32> = edges.iter().filter_map(|&e| rec.edge_vertices(e)).flatten().collect();
     let (edge, tolerance) = loosest_imported_edge(body, &rec, sources, over, |e| edges.contains(&e)).or_else(|| {
         // (a face's own seam, and a free edge, lie on one face)
         let beside = |e: usize| {
             !edges.contains(&e) && rec.faces_of(e).len() > 1 && rec.edge_vertices(e).is_some_and(|ends| ends.iter().any(|v| corners.contains(v)))
         };
-        loosest_imported_edge(body, &rec, sources, OFF_ITS_FACES * body.tolerance(), beside)
+        loosest_imported_edge(body, &rec, sources, over, beside)
     })?;
     Some((edge_middle(&rec, edge)?, tolerance))
-}
-
-/// The tolerance (mm) a picked edge has to pass to be behind the failure of its blend with `sizes`
-/// on a body of tolerance `body`.
-fn loose_over(body: f64, sizes: &[f64]) -> f64 {
-    let smallest = sizes.iter().copied().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min);
-    (LOOSE_IMPORTED_EDGE * body).min((LOOSE_FOR_SIZE * smallest).max(OFF_ITS_FACES * body))
 }
 
 /// The loosest edge of `body` (`rec` its faces) that `wanted` takes, between imported faces only
@@ -3346,21 +3349,6 @@ mod tests {
     use solidcraft_math::det::DetMath;
     use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
-
-    /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
-    /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
-    /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
-    /// at twice). In one accurate to 0.01 mm a 0.5 mm chamfer built at 0.01 mm (0.03 mm) and failed
-    /// at 0.02 mm (0.06 mm).
-    #[test]
-    fn an_edge_is_loose_for_a_blend_by_the_files_accuracy_or_by_the_blends_size() {
-        assert!((9e-5..1.4e-4).contains(&loose_over(1e-6, &[0.5])));
-        assert!((0.03..0.06).contains(&loose_over(0.01, &[0.5])));
-        // The smallest size decides, a law's zero end aside, and no edge is loose within the file's own accuracy.
-        assert_eq!(loose_over(1e-3, &[2.0, 0.0, 1.0]), 0.04);
-        assert_eq!(loose_over(1e-3, &[1e-3]), 5e-3);
-        assert_eq!(loose_over(1e-6, &[]), 130.0 * 1e-6);
-    }
 
     /// A refusal that names the size that fits outlives a second way that fails to build; any
     /// other failure of the second way is its own, and what it builds stands.
@@ -3798,23 +3786,33 @@ mod tests {
         }
     }
 
-    /// A round of the edge a ledge makes with a wall it stands out of, 0.004 wider than the ledge:
-    /// what it adds past the ledge's face is thinner than a boolean takes on its own, so the
-    /// round is built by cutting the rest away from the rounded body, and its faces still say
-    /// where they came from. Its material is its section `r^2 (1 - pi/4)` over the ledge's 20:
-    /// what is cut off past the ledge stands under `0.004^2 / 2r` tall, 1e-7 of that section.
+    /// A round of the edge a ledge makes with a wall it stands out of, 0.004 wider than the ledge,
+    /// and its faces say where they came from.
+    ///
+    /// Test change (decision 48): main's expects the plain fillet to refuse it, and builds the round
+    /// of a carried-on ledge cut off at the ledge's side, `r^2 (1 - pi/4)` over the ledge's 20. Here
+    /// the ball touches the wall and rolls along the ledge's outer edge, so the plain fillet builds
+    /// too. With `w` the ledge's width and `d = r - w`, the ball's centre is `h = sqrt(r^2 - d^2)`
+    /// over the ledge, and the section is `w h` less the ball's part over it,
+    /// `pi r^2 / 4 - (d h + r^2 asin(d / r)) / 2`: 8e-6 less than main's.
     #[test]
     fn a_round_hardly_wider_than_its_ledge_keeps_where_every_face_came_from() {
         let wall = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
-        let ledge = crate::box_solid(Vec3::new(-2.496, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
+        let (w, r) = (2.496, 2.5);
+        let ledge = crate::box_solid(Vec3::new(-w, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
         let body = crate::boolean(&wall, &ledge, crate::BoolOp::Union).unwrap().unwrap();
-        let (pick, r) = (Vec3::new(0.0, 20.0, 16.8), 2.5);
-        assert!(fillet(&body, &[pick], r).is_err());
-        let (out, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
-        assert!(gone.is_empty() && out.validity().is_empty(), "{:?}", out.validity());
-        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
-        assert!((added - 20.0 * r * r * (1.0 - PI / 4.0)).abs() < 1e-5, "{added}");
-        assert_faces_known("ledge", &body, &out, &[pick], r, 1.01 * r);
+        let pick = Vec3::new(0.0, 20.0, 16.8);
+        let d: f64 = r - w;
+        let h = (r * r - d * d).sqrt();
+        let want = 20.0 * (w * h - PI * r * r / 4.0 + (d * h + r * r * (d / r).det_asin()) / 2.0);
+        let (removing, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        for out in [fillet(&body, &[pick], r).unwrap(), removing] {
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+            assert!((added - want).abs() < 1e-6, "{added} not {want}");
+            assert_faces_known("ledge", &body, &out, &[pick], r, 1.01 * r);
+        }
     }
 
     /// #40403: a wall split into flat pieces, as a cut across a bend line leaves it on an unfolded

@@ -897,6 +897,12 @@ pub fn check_kept_since(body: &Body, base: Option<&Body>) -> Result<()> {
     verdict("check", held_check_since(body, base.filter(|b| !b.is_mesh())))
 }
 
+/// The check a feature runs at its end ([`check_kept_since`]), of `made`, which step `what` made from
+/// `body`, run now.
+pub(crate) fn check_made(what: &str, made: &Body, body: &Body) -> Result<()> {
+    verdict(what, held_check_since(made, Some(body)))
+}
+
 /// What [`check_kept`] makes of the check of what step `what` made.
 fn verdict(what: &str, check: Result<Verdict>) -> Result<()> {
     match check? {
