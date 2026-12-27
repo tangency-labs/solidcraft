@@ -37,6 +37,10 @@ pub fn curves_clear_of_surface(
     {
         return Ok(None);
     }
+    // A label has no kernel surface of its own: its geometry is the face's spline.
+    if matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
+        return Ok(None);
+    }
     check_surface(surface, &mut Budget::input()).map_err(|_| Error::Argument)?;
     let surface = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
     let curves = curves

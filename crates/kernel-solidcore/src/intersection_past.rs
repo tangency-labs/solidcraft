@@ -663,7 +663,8 @@ impl FarEdge {
     /// length, isn't proved not to touch it.
     ///
     /// The kernel has no bound for a traced intersection curve, nor for a turned surface that is no cylinder,
-    /// cone, sphere or torus. Such an edge is read at points instead ([`FarEdge::seems_to_cross`]).
+    /// cone, sphere or torus. Only such an edge is read at points instead ([`FarEdge::seems_to_cross`]): one
+    /// whose bound the kernel refuses isn't proved clear, and a failure inside it is passed on.
     fn crosses(&self, side: &ToolSide, bounds: &Aabb3, touch: f64) -> Result<bool> {
         match side.clear_of(std::slice::from_ref(&self.record), bounds, touch)? {
             Some(clear) => Ok(!clear),

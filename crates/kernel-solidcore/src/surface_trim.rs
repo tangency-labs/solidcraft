@@ -2077,6 +2077,11 @@ fn natural(limit: ExtendLimit<'_>) -> ExtendOptions<'_> {
 /// half the size.
 const STEP: f64 = 1e-3;
 
+/// The share of its step the gap falls by at the least where the step is a short one ([`comes_nearer`]):
+/// a whole [`STEP`] asks for less, a thousandth of it. Of the shortest, half of [`touch_of`], it is five
+/// billionths of the size.
+const LEAST_FALL: f64 = 1e-2;
+
 /// `x` (the `name` surface), short of the other, grown at its side nearest it to `grown`, and
 /// `cut`, what the other (`other`) keeps cut by it, made whole: grown on at every other side of
 /// `x` the other is cut along (#36215). The other is cut wherever the surface of `x`, extended,
@@ -2378,17 +2383,20 @@ fn short_side_facing(
 }
 
 /// Whether `x`, continued across its boundary edge `edge` (of `record`, its middle `mid`), comes
-/// nearer the target `gap` measures: a step out across the edge ([`gap_across`]), the gap falls by
-/// more than [`touch_of`]. An edge of a hole (not its face's first loop, as SMLib keeps them), which
+/// nearer the target `gap` measures: a step out across the edge ([`gap_across`]), the gap falls
+/// ([`comes_nearer`]). An edge of a hole (not its face's first loop, as SMLib keeps them), which
 /// Extend refuses, or an edge with no direction into its face there, heads nowhere.
 fn heads_toward(x: &Body, record: &solidcore_record::brep::Brep, edge: usize, mid: Vec3, gap: &Gap) -> Result<bool> {
     let Some(inward) = inward_at(x, record, edge)? else { return Ok(false) };
     Ok(comes_nearer(x, &gap_across(x, inward, mid, gap)?))
 }
 
-/// Whether the gap of `x` falls by more than [`touch_of`] over the step out ([`gap_across`]).
-fn comes_nearer(x: &Body, ([here, out], _): &([f64; 2], f64)) -> bool {
-    *out < *here - touch_of(x)
+/// Whether the gap of `x` falls over the step out ([`gap_across`]) by more than [`touch_of`], or than
+/// [`LEAST_FALL`] of the step where that is less: a step held to half a small gap can't bring it down by
+/// [`touch_of`]. Never from an end that lies on the target already, within [`touch_of`].
+fn comes_nearer(x: &Body, ([here, out], step): &([f64; 2], f64)) -> bool {
+    let touch = touch_of(x);
+    *here > touch && *here - *out > touch.min(LEAST_FALL * step)
 }
 
 /// The direction into the face of `x` at the middle of its boundary edge `edge` (of `record`), square to
@@ -4606,6 +4614,27 @@ mod tests {
         for ((mid, _), edge) in rim.edges.iter().zip(&rim.edge_ids) {
             let end = mid.x.abs() > 4.9;
             assert_eq!(heads_toward(&a, &record, *edge, *mid, &gap).unwrap(), end, "the edge at {mid}");
+        }
+    }
+
+    /// An end a little more than [`touch_of`] above its target heads toward it too, though the step out, half
+    /// its gap, brings it down by less than [`touch_of`]: the arch of
+    /// [`an_end_a_hair_above_the_target_heads_toward_it`] at 1.2, 1.5 and 2 times that above the floor. At
+    /// half of it the arch ends on the floor, so nothing heads there.
+    #[test]
+    fn an_end_just_past_touching_heads_toward_its_target() {
+        let floor = floor_36215();
+        let on_floor = SplitTool::Face { body: &floor, face: 0 };
+        for (times, short) in [(0.5, false), (1.2, true), (1.5, true), (2.0, true)] {
+            let a = arch(times * touch_of(&arch(0.0, &[(0.0, PI)])), &[(0.0, PI)]);
+            let gap = Target { one: true, tool: &on_floor, sheet: &floor }.gap(&a).unwrap();
+            let rim = boundary(&a).unwrap();
+            let record = crate::native::brep_record(&a).unwrap();
+            assert_eq!(rim.edges.len(), 4);
+            for ((mid, _), edge) in rim.edges.iter().zip(&rim.edge_ids) {
+                let end = short && mid.x.abs() > 4.9;
+                assert_eq!(heads_toward(&a, &record, *edge, *mid, &gap).unwrap(), end, "{times} times, the edge at {mid}");
+            }
         }
     }
 

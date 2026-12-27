@@ -1015,16 +1015,16 @@ impl ToolSide {
 
     /// Whether every point of `curves` (each over its interval) inside `bounds` is proved to be farther than
     /// `gap` from the tool ([`solidcore_ops::curve_clear::curves_clear_of_surface`]): `Some(false)` where one
-    /// comes that near or isn't proved not to; `None` where the kernel has no bound for a curve or a patch.
+    /// comes that near or isn't proved not to; `None` where the kernel has no bound for that kind of curve or
+    /// patch ([`bound_read`]).
     pub(crate) fn clear_of(&self, curves: &[(brep::Curve, [f64; 2])], bounds: &Aabb3, gap: f64) -> Result<Option<bool>> {
         let within = [a3(bounds.min), a3(bounds.max)];
         let mut bounded = true;
         for m in &self.0 {
-            match solidcore_ops::curve_clear::curves_clear_of_surface(curves, &m.surface, m.domain, within, gap) {
-                Ok(Some(true)) => {}
-                Ok(Some(false)) => return Ok(Some(false)),
-                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("how near a curve comes to a surface", e)),
-                Ok(None) | Err(_) => bounded = false,
+            match bound_read(solidcore_ops::curve_clear::curves_clear_of_surface(curves, &m.surface, m.domain, within, gap))? {
+                Some(true) => {}
+                Some(false) => return Ok(Some(false)),
+                None => bounded = false,
             }
         }
         Ok(bounded.then_some(true))
@@ -1033,6 +1033,19 @@ impl ToolSide {
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
     fn holds(&self, p: Vec3, tol: f64) -> bool {
         self.0.iter().filter_map(|m| m.near(p)).any(|(d, _)| d <= tol)
+    }
+}
+
+/// What the kernel's answer whether curves are proved clear of a surface says ([`ToolSide::clear_of`]). One it
+/// refuses is no proof, so not clear: only a kind it has no bound for (`None`) may be read another way. Work
+/// that was stopped and a panic it caught are passed on.
+fn bound_read(answer: solidcore_ops::Result<Option<bool>>) -> Result<Option<bool>> {
+    match answer {
+        Err(e) if crate::body::ops_stopped(&e) || matches!(e, solidcore_ops::Error::Internal(_)) => {
+            Err(crate::body::ops_failure("how near a curve comes to a surface", e))
+        }
+        Err(_) => Ok(Some(false)),
+        Ok(clear) => Ok(clear),
     }
 }
 
@@ -1956,6 +1969,21 @@ mod tests {
 
     fn top(b: &Body, z: f64) -> usize {
         b.faces(0.01).unwrap().iter().position(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some()).unwrap()
+    }
+
+    /// A bound the kernel refuses proves nothing, so the curve isn't clear; a panic it caught and stopped work
+    /// are passed on; only a kind it has no bound for is left open.
+    #[test]
+    fn a_failed_bound_is_no_kind_without_one() {
+        use solidcore_ops::Error;
+        for clear in [Some(true), Some(false), None] {
+            assert_eq!(bound_read(Ok(clear)).unwrap(), clear);
+        }
+        assert_eq!(bound_read(Err(Error::Argument)).unwrap(), Some(false));
+        let caught = bound_read(Err(Error::Internal("index out of bounds".into())));
+        assert!(matches!(&caught, Err(KernelError::Internal(why)) if why.contains("index out of bounds")), "{caught:?}");
+        let stopped = bound_read(Err(Error::Cancelled));
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
     }
 
     #[test]
