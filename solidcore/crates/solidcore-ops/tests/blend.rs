@@ -6130,6 +6130,102 @@ fn a_variable_round_of_a_cone_rim_whose_law_turns_where_it_closes_builds() {
     a_round_turning_where_the_rim_closes(&body, [0.5, 1.0]);
 }
 
+/// The share of a whole circle's length up to its parameter `u`, from 0 to 1: four rational
+/// quarter arcs, each through ((1 - t)^2 + a, t^2 + a), a = sqrt(2) t (1 - t), by a common factor.
+fn share_of_the_rim(u: f64) -> f64 {
+    let quarter = (4.0 * u).floor().min(3.0);
+    let t = 4.0 * u - quarter;
+    let a = 2.0_f64.sqrt() * t * (1.0 - t);
+    let angle = det::atan2(t * t + a, (1.0 - t) * (1.0 - t) + a);
+    (quarter + angle / (PI / 2.0)) / 4.0
+}
+
+/// A variable round of a hole's rim whose radius turns where the rim closes builds
+/// (tangency-labs/solidcraft#39473), on a straight hole and a tapered one, each cut through a disc
+/// 100 across with a tool that runs past both its flat sides. The round reverses the hole's wall,
+/// and the wall's seam was then put back on the parts of the tool's surface past those sides, so
+/// the round was made and refused.
+///
+/// The volume is that of the same law read on from a quarter, whose corners both lie inside the
+/// edge, and [`off_the_rim`]'s with the hole's rim, where the material lies away from the axis:
+/// the same section on a rim of the opposite radius, its sign turned. The means of r^2 and r^3 are
+/// summed over the rim's angle, the law read in its parameter ([`share_of_the_rim`]); the mean of
+/// r^2 r'^2 bounds what the sections leave out. The seam's other end is where it was.
+#[test]
+fn a_variable_round_of_a_hole_s_rim_whose_law_turns_where_it_closes_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let disc = |height: f64, tool: Body| {
+        let disc = make_cylinder([0.0; 3], 50.0, height).unwrap();
+        boolean(disc, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    // the issue's hole, and one from 23.5 at the bottom to 11.5 at the top
+    let straight = || {
+        disc(
+            42.35,
+            make_cylinder([0.0, 0.0, -1.0], 20.97, 44.35).unwrap(),
+        )
+    };
+    let tapered = || disc(40.0, make_cone([0.0, 0.0, -5.0], 25.0, 10.0, 50.0).unwrap());
+    let holes: [(&dyn Fn() -> Body, f64, f64, f64, f64, [f64; 2]); 2] = [
+        (&straight, 20.97, 42.35, 20.97, PI / 2.0, [0.899, 1.592]),
+        (
+            &tapered,
+            11.5,
+            40.0,
+            23.5,
+            det::atan2(50.0, 15.0),
+            [0.5, 0.9],
+        ),
+    ];
+    for (made, rim, z, far, theta, [lo, hi]) in holes {
+        let at = [0.0, -rim, z];
+        let b = made();
+        let (whole, ends) = (volume(&b), vertices_on_ring(&b, far));
+        rim_round(&b, at, &[0.0, 0.0, 0.375, 1.0, 1.0], &[lo, hi, lo]).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "rim {rim}");
+        assert_eq!(b.solid_count().unwrap(), 1, "rim {rim}");
+        let v = volume(&b);
+
+        let on = made();
+        // from three quarters: the closure is then at 1/4 and `hi` at 5/8
+        let there = hi + (lo - hi) * 0.6;
+        let knots = [0.0, 0.0, 0.25, 0.625, 1.0, 1.0];
+        rim_round(&on, at, &knots, &[there, lo, hi, there]).unwrap();
+        let q = volume(&on);
+        assert!(
+            rel(v, q) < 1e-8,
+            "rim {rim}: {v}, the law read on gives {q}"
+        );
+
+        let round = 2.0 * PI * rim;
+        let radius = |u: f64| lo + (hi - lo) * (u / 0.375).min((1.0 - u) / 0.625);
+        let (steps, mut r2, mut r3, mut tilt) = (4000_u32, 0.0, 0.0, 0.0);
+        for i in 0..steps {
+            let step = |i: f64| i / f64::from(steps);
+            let (u, w) = (step(f64::from(i)), step(f64::from(i) + 1.0));
+            let share = share_of_the_rim(w) - share_of_the_rim(u);
+            let r = radius(0.5 * (u + w));
+            let slope = (radius(w) - radius(u)) / (share * round);
+            r2 += r * r * share;
+            r3 += r * r * r * share;
+            tilt += r * r * slope * slope * share;
+        }
+        let want = whole + off_the_rim(-rim, theta, r2, r3);
+        let within = round * tilt;
+        assert!(
+            (v - want).abs() < within,
+            "rim {rim}: {v}, want {want} within {within}"
+        );
+
+        let back = vertices_on_ring(&b, far);
+        assert!(
+            ends.len() == 1 && back.len() == 1 && back[0].distance(ends[0]) < 1e-6,
+            "rim {rim}: the seam ended at {ends:?}, and now at {back:?}"
+        );
+    }
+}
+
 /// The upper half of a torus (major 30, minor 8), cut at its equator.
 fn half_torus() -> Body {
     use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
