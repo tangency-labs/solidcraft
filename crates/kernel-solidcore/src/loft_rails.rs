@@ -255,9 +255,18 @@ struct Rail {
 /// back. With rails, the sections' k-th curves are first brought to one form ([`unified`]) so
 /// that their control points correspond. `reversed` says that the sections run last given first
 /// (`crate::build::loft_reversed`), so that a rail that misses a section names it by its number as
-/// given (#36713).
-pub(crate) fn railed(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _)| rows)
+/// given (#36713). `homogeneous_spacing` as
+/// [`crate::LoftShape::homogeneous_spacing`]: the stations are then the ones such a loft was made
+/// with.
+pub(crate) fn railed(
+    sections: &[Section],
+    closed: bool,
+    reversed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    homogeneous_spacing: bool,
+) -> Result<Vec<Vec<CurveN<4>>>> {
+    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing).map(|(rows, _)| rows)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -296,7 +305,8 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     };
     let mut all = sections.to_vec();
     all.push(tip);
-    let (mut rows, along) = railed_ending(&all, true, false, rails, fit, true)?;
+    // No loft to a point through several sections is older than the spacing its stations take.
+    let (mut rows, along) = railed_ending(&all, true, false, rails, fit, true, false)?;
     rows.pop();
     Ok((rows, along))
 }
@@ -304,7 +314,16 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
-fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
+/// `homogeneous_spacing` as [`railed`] takes it.
+fn railed_ending(
+    sections: &[Section],
+    closed: bool,
+    reversed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    to_point: bool,
+    homogeneous_spacing: bool,
+) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
     }
@@ -386,9 +405,14 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
     }
     along.iter_mut().for_each(|u| *u /= total);
     // The plain loft between the sections: each control point (and its weight) straight between
-    // two sections, the curve (quadratic, or cubic from four) through them across more.
+    // two sections, the curve (quadratic, or cubic from four) through them across more. Where
+    // some neighbouring sections are equal and only shifted, solidcore takes each point from
+    // section to section instead, so the loft keeps their shape between them. A loft that keeps
+    // its old spacing keeps the one curve it was made with.
+    let held =
+        if homogeneous_spacing { None } else { solidcore_ops::sweep::railed::HeldSections::of(&pctrl, &along).map_err(|e| fail(&e.to_string()))? };
     let degree = (count - 1).min(3);
-    let across: Vec<Vec<CurveN<4>>> = if count == 2 {
+    let across: Vec<Vec<CurveN<4>>> = if count == 2 || held.is_some() {
         Vec::new()
     } else {
         (0..n)
@@ -407,6 +431,9 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
         if count == 2 {
             let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
             return Ok(a.iter().zip(b).map(|(ea, eb)| ea.iter().zip(eb).map(|(p, q)| lerp(p, q)).collect()).collect());
+        }
+        if let Some(held) = &held {
+            return held.at(v).map_err(|e| fail(&e.to_string()));
         }
         across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
     };
