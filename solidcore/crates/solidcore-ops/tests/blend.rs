@@ -36954,7 +36954,7 @@ fn concave_rounds_keep_solid_pins_beside_square_and_leaning_walls() {
         let what = format!(
             "{degrees} degrees, off {off}, height {height}, scale {scale}, turned {turned}"
         );
-        blend(
+        let made = blend(
             &b,
             Blend::Round,
             &[foot],
@@ -36962,7 +36962,27 @@ fn concave_rounds_keep_solid_pins_beside_square_and_leaning_walls() {
             &[],
             Corners::Filled,
         )
-        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+        .made;
+        // the faces told as the round's: those halfway round it, 4 / sin(theta / 2) - 4 from the
+        // foot along the bisector, on both sides of the pin, and the fill's flat end at each end
+        // of the wall, halfway there
+        let halfway = 4.0 / det::sin(theta / 2.0) - 4.0;
+        let on_round = [(3.0, 1.0), (37.0, 1.0), (0.0, 0.5), (40.0, 0.5)].map(|(x, part)| {
+            let from_foot = halfway * part;
+            [
+                x * scale,
+                -sign * from_foot * det::cos(theta / 2.0) * scale,
+                sign * from_foot * det::sin(theta / 2.0) * scale,
+            ]
+        });
+        let mut round = solidcore_ops::pick::faces(&b, &on_round, 1e-6)
+            .unwrap()
+            .unwrap();
+        round.sort_unstable();
+        round.dedup();
+        assert_eq!(round.len(), 3, "{what}");
+        assert_eq!(made, round, "{what}");
         let want = volume_with_solid_pin(theta, off, height) * scale.powi(3);
         let got = b.volume(1e-10).unwrap();
         assert!(
@@ -37764,13 +37784,21 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
 /// the boss's height and the round's summed over its circle. A boss 0.42 high sticks out by 0.018
 /// at the very rim only: a twentieth of its height below that, at 0.399, the round covers it. Its
 /// sliver is `5.2e-5`. The faces told as the round's are the joined body's: those at three points
-/// halfway round it, the middle one between the wall and the boss's far side.
+/// halfway round it, the middle one between the wall and the boss's far side, and the fill's flat
+/// end at each end of the step.
 #[test]
 fn a_round_keeps_the_far_side_of_a_short_boss() {
     all_fixes();
     // halfway round: this far from the wall and from the floor
     let in_from = 3.0 - 3.0 / 2.0_f64.sqrt();
-    let on_round = [5.0, 20.0, 35.0].map(|x| [x, 10.0 + in_from, 20.0 + in_from]);
+    let on_round = [
+        (5.0, 1.0),
+        (20.0, 1.0),
+        (35.0, 1.0),
+        (0.0, 0.5),
+        (40.0, 0.5),
+    ]
+    .map(|(x, part)| [x, 10.0 + in_from * part, 20.0 + in_from * part]);
     for (height, want) in [(0.6, 76.802_501_824), (0.42, 76.926_846_225)] {
         let b = short_boss(height);
         let foot = edge_at(&b, [5.0, 10.0, 20.0]);
