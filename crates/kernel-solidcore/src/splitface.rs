@@ -2281,6 +2281,29 @@ mod tests {
         assert!(tops.len() == 2 && rel(tops[0], 40.5625) < 1e-3 && rel(tops[1], 59.4375) < 1e-3, "{tops:?}");
     }
 
+    /// A U-shaped block (x 0…40, y −10…30, z 0…10, open at x 10…30 over y = 0: 1000 × 10) and a spline
+    /// wall exactly as wide as its left leg, crossing it at y = 15 in the mean and rising by 0.3 at its
+    /// ends (#42540). Split Face parts the top into 150 and 850, and leaves the right leg's top whole,
+    /// though the top's rim there joins it to the block's sides. Split Body cuts the leg's end off,
+    /// 1500 of the 10000, as before.
+    #[test]
+    fn a_spline_face_as_wide_as_one_leg_leaves_the_other_whole() {
+        let whole = crate::box_solid(Vec3::new(0.0, -10.0, 0.0), Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let gap = crate::box_solid(Vec3::new(10.0, 0.0, -1.0), Vec3::new(30.0, 31.0, 11.0)).unwrap();
+        let block = crate::boolean(&whole, &gap, crate::BoolOp::Cut).unwrap().unwrap();
+        let s = Seg2::Cubic { p0: Vec2::new(0.0, 15.0), p1: Vec2::new(10.0 / 3.0, 16.0), p2: Vec2::new(20.0 / 3.0, 14.0), p3: Vec2::new(10.0, 15.0) };
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![s]], -5.0, 15.0).unwrap();
+        let tool = SplitTool::Face { body: &wall, face: 0 };
+        let split = split_faces(&block, &[top(&block, 10.0)], &tool).unwrap();
+        let mut tops: Vec<f64> = split.faces(0.01).unwrap().iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.area).collect();
+        tops.sort_by(f64::total_cmp);
+        // `faces` measures each face's area on its mesh, so to its chord
+        assert!(tops.len() == 2 && rel(tops[0], 150.0) < 1e-3 && rel(tops[1], 850.0) < 1e-3, "{tops:?}");
+        let mut v = volumes(&split_body(&block, &tool).unwrap());
+        v.sort_by(f64::total_cmp);
+        assert!(v.len() == 2 && rel(v[0], 1500.0) < 1e-6 && rel(v[1], 8500.0) < 1e-6, "{v:?}");
+    }
+
     /// A single-face open sheet that crosses the body cuts it through into closed solids (#18891).
     #[test]
     fn a_single_face_sheet_that_crosses_the_body_splits_it() {

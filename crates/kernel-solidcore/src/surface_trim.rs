@@ -2945,4 +2945,102 @@ mod tests {
         let e = trim(&wall, &SplitTool::Face { body: &triangle, face: 0 }, Vec3::new(5.0, 5.0, 30.0)).unwrap_err().to_string();
         assert!(e.contains("can't be continued past that edge: the edge closes to a point there"), "{e}");
     }
+
+    // A B-spline tool face that ends exactly on the rim of what it cuts parts it as it is, and is
+    // not continued into another part of it (#42540).
+
+    /// The corners of a U: legs x 0…10 and 30…40, y 0…30, on a base x 0…40, y −10…0. 1000 in all.
+    const U: [[f64; 2]; 8] = [[0.0, -10.0], [40.0, -10.0], [40.0, 30.0], [30.0, 30.0], [30.0, 0.0], [10.0, 0.0], [10.0, 30.0], [0.0, 30.0]];
+
+    fn ring(corners: &[[f64; 2]]) -> Loop2 {
+        Loop2::polygon(&corners.iter().map(|c| Vec2::new(c[0], c[1])).collect::<Vec<_>>())
+    }
+
+    /// A wall z −5…5 on the cubic from (`x0`, `y`) to (`x1`, `y`) with its inner points 1 above and
+    /// 1 below `y`: symmetric about its middle, so its mean height is `y`, and it leaves each end
+    /// rising by 3 / (`x1` − `x0`).
+    fn s_wall(x0: f64, x1: f64, y: f64) -> Body {
+        let third = (x1 - x0) / 3.0;
+        let cubic =
+            Seg2::Cubic { p0: Vec2::new(x0, y), p1: Vec2::new(x0 + third, y + 1.0), p2: Vec2::new(x1 - third, y - 1.0), p3: Vec2::new(x1, y) };
+        extrude_sheet(&Plane::XY, &[vec![cubic]], -5.0, 5.0).unwrap()
+    }
+
+    /// `sheet` trimmed by `wall`, keeping what is at `at`, picked by its region and, with `side`, also
+    /// by its side of the wall: the area kept is `area_kept`, in `faces` faces.
+    fn keeps(sheet: &Body, wall: &Body, at: [f64; 2], side: bool, area_kept: f64, faces: usize) {
+        let tool = SplitTool::Face { body: wall, face: 0 };
+        let at = [Vec3::new(at[0], at[1], 0.0)];
+        let picks = [TrimKeep::Regions(&at), TrimKeep::Side(at[0])];
+        for keep in picks.into_iter().take(if side { 2 } else { 1 }) {
+            let cut = trim_keep(sheet, &tool, keep).unwrap();
+            assert!(rel(area(&cut), area_kept) < 1e-6 && cut.face_count() == faces, "{} in {} faces, not {area_kept}", area(&cut), cut.face_count());
+        }
+    }
+
+    /// The left leg of the U crossed at y = 15 by a wall exactly as wide as it: the leg loses its top,
+    /// 10 × 15 = 150, and 850 stay. The same with the wall 0.001 longer at each end. Continued, the
+    /// wall would rise by 0.3 to y = 22.5 in the middle of the right leg and take 10 × 7.5 there too.
+    #[test]
+    fn a_spline_tool_face_ending_on_the_rim_cuts_only_what_it_crosses() {
+        let sheet = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
+        for past in [0.0, 0.001] {
+            let wall = s_wall(-past, 10.0 + past, 15.0);
+            keeps(&sheet, &wall, [20.0, -5.0], true, 850.0, 1);
+            keeps(&sheet, &wall, [5.0, 28.0], true, 150.0, 1);
+        }
+    }
+
+    /// The same leg with a wall from x = 2 to 8, which ends inside it at both ends, rising by 0.5: it is
+    /// still continued both ways, over the left leg from y = 14 to 16 (15 in the mean) and over the right
+    /// one from y = 26 at x = 30 to 30 at x = 38. The legs lose 150 and 8 × 2 = 16; 834 stay.
+    #[test]
+    fn a_spline_tool_face_ending_inside_is_still_continued() {
+        let sheet = patch_region(&Plane::XY, &Region2 { outer: ring(&U), holes: vec![] }).unwrap();
+        let wall = s_wall(2.0, 8.0, 15.0);
+        keeps(&sheet, &wall, [20.0, -5.0], true, 834.0, 1);
+        keeps(&sheet, &wall, [5.0, 28.0], true, 166.0, 2);
+    }
+
+    /// Sheets of several faces. The U in five tiles, the left leg one of them, keeps 850 as in one
+    /// face. Two tiles x 0…10 and 10…20 (y 0…30) are joined at x = 10, where the wall ends: that edge is
+    /// inside the sheet, so the wall is continued across the second tile, at 15 + 0.3 × 5 = 16.5 in the
+    /// mean, and 150 + 165 = 315 of the 600 stay below it.
+    #[test]
+    fn a_spline_tool_face_is_continued_across_an_edge_inside_the_sheet_and_not_past_its_rim() {
+        let sewn = |tiles: &[[f64; 4]]| {
+            let tiles: Vec<Body> = tiles.iter().map(|t| rect(&Plane::XY, t[0], t[1], t[2], t[3])).collect();
+            let sheet = stitch(&tiles.iter().collect::<Vec<_>>(), 0.0).unwrap();
+            assert_eq!(sheet.face_count(), tiles.len());
+            sheet
+        };
+        let wall = s_wall(0.0, 10.0, 15.0);
+        let u = sewn(&[[0.0, -10.0, 10.0, 0.0], [10.0, -10.0, 30.0, 0.0], [30.0, -10.0, 40.0, 0.0], [0.0, 0.0, 10.0, 30.0], [30.0, 0.0, 40.0, 30.0]]);
+        keeps(&u, &wall, [20.0, -5.0], true, 850.0, 5);
+        keeps(&u, &wall, [5.0, 28.0], false, 150.0, 1);
+        let two = sewn(&[[0.0, 0.0, 10.0, 30.0], [10.0, 0.0, 20.0, 30.0]]);
+        keeps(&two, &wall, [5.0, 5.0], true, 315.0, 2);
+        keeps(&two, &wall, [5.0, 28.0], true, 285.0, 2);
+    }
+
+    /// Holes in a square x and y 0…40. From the border to the rim of a hole (x and y 15…25) at y = 20 a
+    /// wall parts nothing as it is, so it is continued across the hole: past it, at x 25…40, it is at
+    /// 20 + 0.2 × 17.5 = 23.5 in the mean, and 15 × 20 + 10 × 15 + 15 × 23.5 = 802.5 of the 1500 stay
+    /// below it. A hole of 250 round a tongue x 15…25 that ends at y = 15: from its rim to its rim at
+    /// y = 20 the wall cuts the tongue's end off, 10 × 5, and nothing of the other 1300.
+    #[test]
+    fn a_spline_tool_face_between_the_rims_of_holes() {
+        let holed = |hole: &[[f64; 2]]| {
+            let outer = ring(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]);
+            patch_region(&Plane::XY, &Region2 { outer, holes: vec![ring(hole)] }).unwrap()
+        };
+        let sheet = holed(&[[15.0, 15.0], [25.0, 15.0], [25.0, 25.0], [15.0, 25.0]]);
+        let wall = s_wall(0.0, 15.0, 20.0);
+        keeps(&sheet, &wall, [5.0, 5.0], true, 802.5, 1);
+        keeps(&sheet, &wall, [5.0, 35.0], true, 697.5, 1);
+        let sheet = holed(&[[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [25.0, 30.0], [25.0, 15.0], [15.0, 15.0], [15.0, 30.0], [10.0, 30.0]]);
+        let wall = s_wall(15.0, 25.0, 20.0);
+        keeps(&sheet, &wall, [20.0, 16.0], false, 50.0, 1);
+        keeps(&sheet, &wall, [5.0, 5.0], false, 1300.0, 1);
+    }
 }
