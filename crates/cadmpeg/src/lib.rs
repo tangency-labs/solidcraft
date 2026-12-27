@@ -593,11 +593,13 @@ pub struct Simulation {
     /// How far past its leader's range a follower's limits reach (degrees for a revolute
     /// follower, mm for a slider), so that the leader's own limit always stops the pair first.
     pub follower_margin: f64,
+    /// Whether an articulation's links collide with each other: `None` leaves it to the simulator.
+    pub self_collision: Option<bool>,
 }
 
 impl Default for Simulation {
     fn default() -> Self {
-        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Joint, follower_margin: 0.0 }
+        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Joint, follower_margin: 0.0, self_collision: None }
     }
 }
 
@@ -677,6 +679,12 @@ pub struct Part {
     /// What it weighs, when physics is asked for: its mass, `None` when it is not a closed solid,
     /// or why it could not be measured.
     pub mass: Option<Result<Option<BodyMass>, String>>,
+    /// What it is to a simulator (`body.collision`).
+    pub collision: solidcraft_doc::CollisionShape,
+    /// Its material's name and contact properties, when the material has them.
+    pub contact: Option<(String, solidcraft_doc::ContactProperties)>,
+    /// Whether it is a closed solid: an open surface has no inside to collide with.
+    pub closed: bool,
 }
 
 /// A placement of a component in another (or in the design).
