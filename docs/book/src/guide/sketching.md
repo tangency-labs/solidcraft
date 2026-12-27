@@ -889,7 +889,9 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.

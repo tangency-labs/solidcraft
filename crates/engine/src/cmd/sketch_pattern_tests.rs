@@ -2050,3 +2050,54 @@ fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
     }
     assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
 }
+
+/// A feature keeps the region it was picked on when a parameter changes the number of copies in a
+/// sketch pattern along its outline or in its holes, with no warning, and it finds it again after
+/// the count went far down and back up (#29098). Before, a disc with notches picked with 10 of
+/// them kept 10 at a count of 13 (the new ones were filled in), and failed at 7.
+///
+/// The notches are circles of radius 2 centred on the disc's rim (radius 20). Each takes off the
+/// lens of the two circles, whose centres are 20 apart:
+/// 4 acos(1/20) + 400 acos(199/200) - sqrt(2 * 2 * 38 * 42) / 2. The holes, of radius 1.5, take off
+/// 2.25 π each, from the disc and from an ellipse with half axes 30 and 20.
+#[test]
+fn an_extrude_keeps_its_region_when_a_sketch_pattern_gets_more_or_fewer_copies() {
+    use std::f64::consts::PI;
+    let lens = 4.0 * 0.05f64.det_acos() + 400.0 * 0.995f64.det_acos() - 0.5 * (2.0f64 * 2.0 * 38.0 * 42.0).sqrt();
+    let hole = 2.25 * PI;
+    let disc = |s: &mut Session| {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    };
+    let ellipse = |s: &mut Session| {
+        run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 20}));
+    };
+    type Outline<'a> = &'a dyn Fn(&mut Session);
+    let notch = json!({"center": [20, 0], "radius": 2, "id": "seed"});
+    let cases: [(&str, Outline, f64, serde_json::Value, f64); 4] = [
+        ("notched disc", &disc, 400.0 * PI, notch.clone(), lens),
+        ("disc with grouped notches", &disc, 400.0 * PI, notch, lens),
+        ("disc with holes", &disc, 400.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+        ("ellipse with holes", &ellipse, 600.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+    ];
+    for (name, outline, whole, seed, each) in cases {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "Teeth", "expression": "10", "unit": ""}));
+        outline(&mut s);
+        run(&mut s, "sketch.circle.center", seed);
+        let grouped = name.contains("grouped").then(|| run(&mut s, "sketch.group.make", json!({"curves": ["seed"], "scale": "fixed"})));
+        let entity = grouped.map_or_else(|| json!("seed"), |made| made["group"].clone());
+        run(&mut s, "sketch.pattern.circular", json!({"entities": [entity], "center": [0, 0], "count": "Teeth"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": [{"point": [0, 0]}], "distance": 5}));
+        for count in [10, 13, 7, 3, 10, 24] {
+            run(&mut s, "parameters.change", json!({"name": "Teeth", "expression": count.to_string()}));
+            let state = s.model.state();
+            let built = s.model.result(s.doc.features.last().unwrap().id).unwrap();
+            assert_eq!((&built.error, &built.warning), (&None, &None), "{name}, {count} copies");
+            assert_eq!(state.bodies.len(), 1, "{name}, {count} copies");
+            let want = 5.0 * (whole - f64::from(count) * each);
+            let got = state.bodies[0].body.volume_at(1e-9).unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "{name}, {count} copies: {got} mm³, {want} by hand");
+        }
+    }
+}
