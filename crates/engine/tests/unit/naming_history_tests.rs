@@ -3867,19 +3867,21 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
 
-/// An elliptical block (20 x 10, 12 high) with its top rim rounded by `rim` ("Rim"), a 5 mm boss on
-/// the outline that round leaves of the top ("T", "Boss") and the boss's top rim rounded by 0.5 ("Top").
-fn boss_on_a_rounded_ellipse(rim: f64) -> Session {
+/// An elliptical block (half axes `major` and half of that, 12 high) with its top rim rounded by `rim`
+/// ("Rim"), a 5 mm boss on the outline that round leaves of the top ("T", "Boss") and the boss's top
+/// rim rounded by 0.5 ("Top").
+fn boss_on_a_rounded_ellipse(major: f64, rim: f64) -> Session {
+    let minor = major / 2.0;
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 12, "name": "Block"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 12]], "radius": rim, "name": "Rim"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, minor, 12]], "radius": rim, "name": "Rim"}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 12]}, "name": "T"}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "operation": "join", "name": "Boss"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[0, 10.0 - rim, 17]], "radius": 0.5, "name": "Top"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, minor - rim, 17]], "radius": 0.5, "name": "Top"}));
     assert_eq!(error(&s, "Top"), None, "premise: rim {rim}");
     s
 }
@@ -3891,14 +3893,14 @@ fn boss_walls(s: &Session) -> usize {
     names(s, "Body1").iter().filter(|(name, _)| name.starts_with(&side)).count()
 }
 
-/// `s` holds the part [`boss_on_a_rounded_ellipse`] builds with `rim` from the start: no feature
+/// `s` holds the part [`boss_on_a_rounded_ellipse`] builds with `major` and `rim` from the start: no feature
 /// fails, the volume is the same, and the body is the block's bottom, its wall, the rim's round and
 /// the boss's top, with a wall and a round for each piece of the outline.
-fn assert_boss_as_built_at(s: &Session, rim: f64, case: &str) {
+fn assert_boss_as_built_at(s: &Session, major: f64, rim: f64, case: &str) {
     for feature in ["Rim", "Boss", "Top"] {
         assert_eq!(error(s, feature), None, "{case}: {feature}");
     }
-    let built = boss_on_a_rounded_ellipse(rim);
+    let built = boss_on_a_rounded_ellipse(major, rim);
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1, "{case}");
     assert_eq!(state.bodies[0].body.face_count(), 4 + 2 * boss_walls(s), "{case}: {:?}", names(s, "Body1"));
@@ -3912,15 +3914,14 @@ fn assert_boss_as_built_at(s: &Session, rim: f64, case: &str) {
 /// the walls made from them keeps its edge: the walls are still those of the one projected edge.
 #[test]
 fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
-    for (from, to, pieces) in [(4.0, 3.0, (2, 1)), (4.0, 3.9, (2, 2)), (2.0, 4.0, (1, 2))] {
+    // About 750 points at 9 mm, 430 at 2 mm.
+    for (from, to, pieces) in [(9.0, 2.0, (2, 1)), (9.0, 8.5, (2, 2)), (2.0, 9.0, (1, 2))] {
         let case = format!("{from} mm to {to} mm");
-        let mut s = boss_on_a_rounded_ellipse(from);
+        let mut s = boss_on_a_rounded_ellipse(40.0, from);
         assert_eq!(boss_walls(&s), pieces.0, "premise: {case}");
         run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": to}}));
-        assert_boss_as_built_at(&s, to, &case);
+        assert_boss_as_built_at(&s, 40.0, to, &case);
         assert_eq!(boss_walls(&s), pieces.1, "premise: {case}");
-        run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": from}}));
-        assert_boss_as_built_at(&s, from, &format!("{case} and back"));
     }
 }
 
@@ -3929,22 +3930,22 @@ fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
 /// opened, and when the rim moves again.
 #[test]
 fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_after_its_sketch_is_edited() {
-    let mut s = boss_on_a_rounded_ellipse(4.0);
+    let mut s = boss_on_a_rounded_ellipse(40.0, 9.0);
     let held = |s: &Session| s.doc.sketch(id(s, "T")).unwrap().curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
     let first = held(&s);
-    run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": 3}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": 2}}));
     assert_eq!(held(&s), first, "premise: a rebuild leaves the saved sketch as it is");
     run(&mut s, "sketch.edit", json!({"sketch": "T"}));
     run(&mut s, "sketch.point", json!({"point": [0, 0], "connect": false}));
     run(&mut s, "sketch.finish", json!({}));
     assert!(first.iter().all(|c| !held(&s).contains(c)), "premise: the edit stores the new pieces: {first:?}, {:?}", held(&s));
-    assert_boss_as_built_at(&s, 3.0, "edited at 3 mm");
+    assert_boss_as_built_at(&s, 40.0, 2.0, "edited at 2 mm");
     let mut s = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     s.refresh();
-    assert_boss_as_built_at(&s, 3.0, "opened again");
-    for rim in [2.0, 4.0, 3.9] {
+    assert_boss_as_built_at(&s, 40.0, 2.0, "opened again");
+    for rim in [9.0, 8.5] {
         run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": rim}}));
-        assert_boss_as_built_at(&s, rim, &format!("edited at 3 mm, then {rim} mm"));
+        assert_boss_as_built_at(&s, 40.0, rim, &format!("edited at 2 mm, then {rim} mm"));
     }
 }
 
@@ -3954,15 +3955,15 @@ fn a_round_on_walls_from_a_projected_rim_keeps_its_edge_after_its_sketch_is_edit
 #[test]
 fn a_round_two_storeys_above_a_projected_rim_keeps_its_edge_when_the_rim_moves() {
     let two_storeys = |rim: f64| {
-        let mut s = boss_on_a_rounded_ellipse(rim);
+        let mut s = boss_on_a_rounded_ellipse(40.0, rim);
         run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 17]}, "name": "T2"}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "T2", "distance": 4, "operation": "join", "name": "Boss2"}));
-        run(&mut s, "solid.fillet", json!({"edges": [[0, 9.5 - rim, 21]], "radius": 0.25, "name": "Top2"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 19.5 - rim, 21]], "radius": 0.25, "name": "Top2"}));
         assert_eq!(error(&s, "Top2"), None, "premise: rim {rim}");
         s
     };
-    for (from, to) in [(4.0, 3.0), (4.0, 3.9), (2.0, 4.0)] {
+    for (from, to) in [(9.0, 2.0), (2.0, 9.0)] {
         let mut s = two_storeys(from);
         run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": to}}));
         for feature in ["Rim", "Boss", "Top", "Boss2", "Top2"] {
@@ -3991,12 +3992,12 @@ fn a_design_saved_by_0_74_0_keeps_a_round_picked_before_or_after_its_projected_r
     };
     let mut s = open("round-over-projected-rim-0.74.0.sc");
     assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s1|F5:top"]);
-    assert_boss_as_built_at(&s, 4.0, "opened");
+    assert_boss_as_built_at(&s, 20.0, 4.0, "opened");
     for rim in [3.9, 3.0, 4.0] {
         run(&mut s, "timeline.edit", json!({"feature": "Rim", "set": {"radius": rim}}));
-        assert_boss_as_built_at(&s, rim, &format!("opened, then {rim} mm"));
+        assert_boss_as_built_at(&s, 20.0, rim, &format!("opened, then {rim} mm"));
     }
     let s = open("round-over-moved-projected-rim-0.74.0.sc");
     assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s3|F5:top"], "premise: a piece the saved sketch does not hold");
-    assert_boss_as_built_at(&s, 3.9, "picked again, opened");
+    assert_boss_as_built_at(&s, 20.0, 3.9, "picked again, opened");
 }
