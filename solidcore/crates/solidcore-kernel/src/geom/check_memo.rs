@@ -153,6 +153,9 @@ pub(crate) struct Stars {
     /// The edges whose radial order this check found, or knew, to need nothing past their own
     /// digests ([`radial_order_apart`]).
     radial_apart: HashSet<EdgeId>,
+    /// The edges with a use that has no UV trim. A check builds the trim on its own copy, so
+    /// what it measures with it is not in the edge's digest.
+    untrimmed: HashSet<EdgeId>,
     clean_vertices: Vec<bool>,
     clean_vertices_overflow: HashSet<VertexId>,
     clean_vertices_count: usize,
@@ -201,10 +204,12 @@ impl Stars {
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
         let mut scratch_eus = Vec::new();
+        let mut lacks_trims = false;
         for f in b.face_list().iter().copied() {
             if let Some(mut d) = face_digest_with(b, f, salt, &parts, &mut scratch_eus) {
                 if !trims_present(f) {
                     d.geometry = d.tolerances;
+                    lacks_trims = true;
                 }
                 out.faces.push((f, d));
             }
@@ -221,6 +226,9 @@ impl Stars {
         for e in b.edge_list().iter().copied() {
             if let Some(d) = edge_digest(b, e, salt, &parts) {
                 out.edges.push((e, d));
+                if lacks_trims && !uses_have_trims(b, e) {
+                    out.untrimmed.insert(e);
+                }
             }
         }
         let mut ring = Ring::default();
@@ -525,10 +533,13 @@ pub(crate) fn radial_order_apart(k: &Kernel, e: EdgeId) -> bool {
 }
 
 /// Notes that the running check measured the radial order round edge `e` with no two
-/// neighbouring faces' binormals tied ([`radial_order_apart`]). Kept if the check passes.
+/// neighbouring faces' binormals tied ([`radial_order_apart`]). Kept if the check passes; not
+/// where the check itself built a trim it measured with, which `e`'s digest does not hold.
 pub(crate) fn note_radial_order_apart(k: &Kernel, e: EdgeId) {
     if let Some(current) = k.check_memo.borrow_mut().current.as_mut() {
-        current.radial_apart.insert(e);
+        if !current.untrimmed.contains(&e) {
+            current.radial_apart.insert(e);
+        }
     }
 }
 
@@ -1071,6 +1082,14 @@ pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     Some(d.finish())
 }
 
+/// Whether every use of edge `e` has a UV trim, its own or its mate's.
+fn uses_have_trims(b: &Brep, e: EdgeId) -> bool {
+    b.edge(e).is_ok_and(|edge| {
+        let has = |&eu: &EdgeuseId| matches!(eu1::uv_trim_curve(b, eu), Ok((Some(_), _)));
+        edge.edgeuses.iter().all(has)
+    })
+}
+
 /// Edge use `eu`'s UV trim and whether it holds the trim itself (or reads its mate's).
 fn trim_id(b: &Brep, eu: EdgeuseId) -> Option<ContentId> {
     let mut d = Digest::new();
@@ -1420,6 +1439,21 @@ mod tests {
         assert_eq!(faces, 5);
         let edges = two.edge_list().len();
         assert_eq!(known_after(&mut k, &mut two), [edges, edges, 8]);
+    }
+
+    /// A check builds the UV trims a body lacks on its own copy. What it measured with one is
+    /// not told by the digest of the edge, which was taken without it.
+    #[test]
+    fn a_radial_order_measured_with_a_built_trim_is_not_kept() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 40.0, 20.0, 5.0).unwrap();
+        let uses = b.edge(b.edge_list()[0]).unwrap().edgeuses.clone();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let [clean, apart, _] = known_after(&mut k, &mut b);
+        assert_eq!([clean, apart], [12, 11]);
     }
 
     /// The radial order round an edge where a cylinder touches a plane is read by a step into
