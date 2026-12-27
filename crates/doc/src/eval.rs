@@ -8849,6 +8849,15 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
 }
 
 impl Feature {
+    /// Only these assembly records changed how the reader counts or places parts (#40820).
+    /// Other trees can still hold inverse placements from before 0.64, even in a design
+    /// saved since then with its parts where the file puts them.
+    pub fn may_have_legacy_step_placements(&self) -> bool {
+        const READ_OTHERWISE: [&str; 3] =
+            ["SPECIFIED_HIGHER_USAGE_OCCURRENCE", "QUANTIFIED_ASSEMBLY_COMPONENT_USAGE", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"];
+        matches!(&self.kind, FeatureKind::Import { step, records: None, .. } if READ_OTHERWISE.iter().any(|name| step.contains(name)))
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
@@ -42461,7 +42470,7 @@ fn eval_feature_kind(
             let last = if last.iter().map(|b| b.name.as_str()).eq(names.iter().flatten().map(String::as_str)) { last } else { Vec::new() };
             let mut last = last.into_iter();
             let mut kept: Vec<kernel::ImportIssue> = Vec::new();
-            let moves = import_moves(components, &imp);
+            let moves = import_moves(f, &imp);
             for (k, (b, name)) in imp.bodies.iter().zip(names).enumerate() {
                 let Some(name) = name else { continue };
                 let carried = f.link_faces.get(k).map_or(&[][..], Vec::as_slice);
@@ -42992,8 +43001,9 @@ pub fn import_tree_bodies(tree: &[kernel::StepNode]) -> Option<Vec<(usize, u64, 
 /// the place can be another usage's. Made from the import alone, for its own bodies: an offset the
 /// design has for one of them (`Document::body_offsets`) goes on from there, and no other body of
 /// that name is moved. A difference of rounding moves nothing.
-fn import_moves(components: &[kernel::StepNode], imp: &kernel::StepImport) -> BTreeMap<usize, Mat> {
-    if components.is_empty() || components == imp.tree {
+fn import_moves(f: &Feature, imp: &kernel::StepImport) -> BTreeMap<usize, Mat> {
+    let FeatureKind::Import { components, .. } = &f.kind else { return BTreeMap::new() };
+    if components.is_empty() || *components == imp.tree || !f.may_have_legacy_step_placements() {
         return BTreeMap::new();
     }
     let (Some(was), Some(now)) = (import_tree_bodies(components), import_tree_bodies(&imp.tree)) else { return BTreeMap::new() };

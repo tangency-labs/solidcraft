@@ -1932,6 +1932,36 @@ fn extra_pin(what: &str) -> [i64; 6] {
     if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] }
 }
 
+// Before 0.64 a placement could be read backwards. The stored tree can still have that
+// inverse even after the design has been worked on with the part in its correct place.
+fn check_stale_pin_placement(renamed: bool) {
+    let dir = temp_dir(if renamed { "stale-pin-renamed" } else { "stale-pin" });
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": rig_file(&dir), "flatten": true}));
+    let mut doc = (*s.doc).clone();
+    let solidcraft_doc::FeatureKind::Import { components, .. } = &mut doc.features[0].kind else { panic!("expected an import") };
+    let pin = components[0].children.iter_mut().find(|n| n.occurrence.as_deref() == Some("Pin-3")).unwrap();
+    pin.transform = at(-90.0, -50.0, -5.0);
+    if renamed {
+        pin.name = "Old pin".into();
+    }
+    let shown = shown_bodies(&opened_clean(doc, "ordinary STEP assembly"));
+    // The rig places its free 2 x 2 x 10 mm pin at (90, 50, 5), independently of the two arms.
+    assert!(shown.contains(&("Pin".into(), [90000, 50000, 5000, 92000, 52000, 15000])), "{shown:?}");
+    assert_eq!(shown, shown_bodies(&s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_ordinary_step_assembly_uses_the_files_placement_despite_a_stale_tree() {
+    check_stale_pin_placement(false);
+}
+
+#[test]
+fn an_ordinary_step_assembly_uses_the_files_placement_even_when_the_stored_product_name_differs() {
+    check_stale_pin_placement(true);
+}
+
 /// A design saved with one more part than its file has, or with parts outside their assembly
 /// (#40820), opens as it was saved: this reader numbers the file's bodies otherwise, and each
 /// stored name, component and place stays with its own body. By index the names went to other
