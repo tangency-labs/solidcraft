@@ -384,7 +384,8 @@ pub fn box_slabs(b: &Aabb3, thinnest: f64) -> [(Vec3, Vec3, f64); 3] {
 
 /// The box three slabs leave ([`box_slabs`] the other way), each a point of its middle plane, its
 /// unit normal and its thickness: `None` unless there is one square to each world axis (its normal
-/// within 1e-9 of the axis, either way round), all finite.
+/// within 1e-9 of the axis, either way round), all finite. Squaring the faces to their axes
+/// must move them by at most 1e-6 mm across the box (the section join tolerance).
 #[must_use]
 pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
     let &[a, b, c] = slabs else { return None };
@@ -392,16 +393,31 @@ pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
         let mut on = [a, b, c].into_iter().filter(|(_, n, _)| {
             (n.dot(axis).abs() - 1.0).abs() <= 1e-9 && n.cross(axis).len() <= 1e-9
         });
-        let (at, _, thickness) = on.next()?;
-        let (middle, half) = (at.dot(axis), thickness / 2.0);
-        (on.next().is_none() && middle.is_finite() && half.is_finite() && half >= 0.0)
-            .then_some([middle - half, middle + half])
+        let (at, n, thickness) = on.next()?;
+        // Intersect both faces with the axis. The given point can be far from that axis.
+        let alignment = n.dot(axis);
+        let middle = n.dot(at) / alignment;
+        let half = thickness / (2.0 * alignment.abs());
+        let (lo, hi) = (middle - half, middle + half);
+        (on.next().is_none() && lo.is_finite() && hi.is_finite() && half >= 0.0).then_some((
+            lo,
+            hi,
+            n / alignment - axis,
+        ))
     };
-    let ([x0, x1], [y0, y1], [z0, z1]) = (along(Vec3::X)?, along(Vec3::Y)?, along(Vec3::Z)?);
-    Some(Aabb3 {
+    let (x0, x1, dx) = along(Vec3::X)?;
+    let (y0, y1, dy) = along(Vec3::Y)?;
+    let (z0, z1, dz) = along(Vec3::Z)?;
+    let bounds = Aabb3 {
         min: Vec3::new(x0, y0, z0),
         max: Vec3::new(x1, y1, z1),
-    })
+    };
+    // Away from the axis each intercept shifts by -d·p. Bound this over all eight corners.
+    let reach = bounds.max.max(-bounds.min);
+    [dx, dy, dz]
+        .into_iter()
+        .all(|d| d.max(-d).dot(reach) <= 1e-6)
+        .then_some(bounds)
 }
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
@@ -1315,6 +1331,22 @@ mod same_cut_tests {
             box_slabs(&flat, 0.01)[2],
             (Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 0.01)
         );
+    }
+
+    #[test]
+    fn almost_axial_slabs_keep_their_intercepts_only_when_the_faces_stay_close() {
+        let y = (Vec3::ZERO, Vec3::Y, 10.0);
+        let z = (Vec3::ZERO, Vec3::Z, 10.0);
+        // x + 1e-10 y = 0.01, whichever way the normal faces.
+        let n = Vec3::new(1.0, 1e-10, 0.0);
+        for normal in [n, -n] {
+            let x = (Vec3::new(0.0, 1e8, 0.0), normal, 10.0);
+            let b = box_of_slabs(&[x, y, z]).unwrap();
+            assert!((b.min.x + 4.99).abs() < 1e-12);
+            assert!((b.max.x - 5.01).abs() < 1e-12);
+            // At y = 1e8, snapping to the intercept would move the face by 0.01 mm.
+            assert!(box_of_slabs(&[x, (y.0, y.1, 2e8), z]).is_none());
+        }
     }
 
     /// A cut is the same as itself read back with a rounding, and not the same moved by a

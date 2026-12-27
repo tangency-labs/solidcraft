@@ -6815,6 +6815,29 @@ fn a_section_box_goes_around_parts_with_space() {
     assert!(why.contains("Seet") && why.contains("Seat"), "{why}");
 }
 
+#[test]
+fn a_section_box_expands_repeated_and_overlapping_components_in_first_pick_order() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Outer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Case"}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Seat"}));
+    let mut names = vec!["Seat".to_string(), "Inner".to_string(), "Outer".to_string(), "0".to_string()];
+    names.resize(10_000, "Outer".to_string());
+    let parts = s.section_box_parts(&names).unwrap();
+    assert_eq!(parts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Seat", "Case"]);
+}
+
+#[test]
+fn a_minimum_width_section_box_still_checks_a_thousandth_inside_each_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-1, 2, 2], "length": 1.0005, "width": 6, "height": 6}));
+    let cut = |s: &mut Session, x: f64| run(s, "inspect.section", json!({"box": {"min": [x, 0, 0], "max": [x + 0.01, 10, 10]}}));
+    // The block ends at 0.0005 mm. Moving the box left by 0.001 mm takes it past the inset.
+    assert_eq!(cut(&mut s, 0.0)["box"]["note"], "The box contains no part.");
+    assert_eq!(cut(&mut s, -0.001)["box"]["note"], Value::Null);
+}
+
 /// A box that shows nothing says so (#39286), decided on the bodies' exact faces: one in a hollow
 /// or beside a round is empty although it lies within the part's own box, and one wholly inside
 /// the material is not.

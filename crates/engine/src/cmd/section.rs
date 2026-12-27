@@ -3,6 +3,8 @@
 //! each other keep a quarter, and three slices, one square to each axis, keep a box
 //! ([`crate::section_box`]). It changes no geometry; each change is an undo step of its own.
 
+use std::collections::HashSet;
+
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_geom::{Aabb3, prelude::*};
@@ -130,26 +132,35 @@ impl Session {
         let cmd = "inspect.section";
         let state = self.world_state()?;
         let mut parts: Vec<&solidcraft_doc::ModelBody> = Vec::new();
-        for name in names {
+        let mut requested = HashSet::new();
+        let mut expanded = HashSet::new();
+        let mut seen = HashSet::new();
+        for name in names.iter().filter(|name| requested.insert(name.as_str())) {
             if let Some(b) = state.body(name) {
-                parts.push(b);
+                if seen.insert(b.name.as_str()) {
+                    parts.push(b);
+                }
                 continue;
             }
             let component = self.doc.resolve_component(name).map_err(|e| bad(cmd, e.to_string()))?;
             let Some(component) = component else {
                 return Err(bad(cmd, super::no_body(name, state.bodies.iter().map(|b| b.name.as_str()))));
             };
-            let before = parts.len();
-            parts.extend(state.bodies.iter().filter(|b| in_component(&self.doc, self.doc.model_body_component(b), component)));
-            if parts.len() == before {
+            // A component can be named by both its name and its id. Even a component whose
+            // bodies were all picked earlier is a valid request.
+            if !expanded.insert(component) {
+                continue;
+            }
+            let mut members = state.bodies.iter().filter(|b| in_component(&self.doc, self.doc.model_body_component(b), component)).peekable();
+            if members.peek().is_none() {
                 return Err(bad(cmd, format!("the component `{name}` has no body to put the box around")));
             }
+            parts.extend(members.filter(|b| seen.insert(b.name.as_str())));
         }
         if names.is_empty() {
-            parts.extend(state.bodies.iter().filter(|b| self.body_visible(&b.name)));
+            parts.extend(state.bodies.iter().filter(|b| self.body_visible(&b.name) && seen.insert(b.name.as_str())));
         }
-        let mut seen = std::collections::HashSet::new();
-        Ok(parts.into_iter().filter(|b| seen.insert(b.name.as_str())).map(|b| (b.name.clone(), b.body.clone())).collect())
+        Ok(parts.into_iter().map(|b| (b.name.clone(), b.body.clone())).collect())
     }
 }
 
@@ -198,8 +209,17 @@ const BOX_TOUCH_MM: f64 = 0.001;
 /// cuts it there. Touching the box from outside is not inside it.
 fn reaches_into(body: &Body, b: &Aabb3) -> bool {
     let Ok(of) = body.exact_bounds() else { return true };
-    let slabs = box_planes(&b.inflated(-BOX_TOUCH_MM));
-    let sides = crate::section_cuts(&slabs.map(|(c, _)| c), &slabs.iter().map(|(c, t)| (c.id, *t)).collect());
+    // The inset can be narrower than a drawable slice. Use its six sides directly.
+    let inset = b.inflated(-BOX_TOUCH_MM);
+    let sides = [
+        (1, inset.max, Vec3::X),
+        (1, inset.min, -Vec3::X),
+        (2, inset.max, Vec3::Y),
+        (2, inset.min, -Vec3::Y),
+        (3, inset.max, Vec3::Z),
+        (3, inset.min, -Vec3::Z),
+    ]
+    .map(|(id, origin, normal)| SectionPlane { id, origin, normal });
     // The sides are square to the axes, so these two corners are the body's ends across each.
     let ends = [of.min, of.max];
     if sides.iter().any(|side| ends.iter().all(|p| !side.keeps(*p, 0.0))) {
