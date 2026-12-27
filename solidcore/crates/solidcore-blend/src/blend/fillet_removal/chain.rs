@@ -11,7 +11,7 @@ use super::chain_edit::{remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, refused_for,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -898,13 +898,16 @@ impl Band {
                 if plane.is_planar {
                     sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
                 } else {
-                    // a support of no exact kind has no quadric; a stop asked for is passed on
-                    match quadric(surface) {
-                        Ok(q) => straight_corner(&spine, near, &q),
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        Err(_) => None,
-                    }
-                    .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
+                    // a support that stands off its quadric is no exact kind, so the corner is
+                    // refused for that; a stop asked for is passed on
+                    let support = match quadric(surface) {
+                        Err(e) if !e.is_cancelled() => {
+                            return Err(refused_for(R::CornerNeedsFittedIntersection, e));
+                        }
+                        read => read?,
+                    };
+                    straight_corner(&spine, near, &support)
+                        .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
                 }
             } else if next.is_some() {
                 // A shared circular section lies in the rolling ball's normal plane.
