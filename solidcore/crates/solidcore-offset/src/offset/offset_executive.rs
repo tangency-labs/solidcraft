@@ -18,6 +18,7 @@ pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;
+mod covered_opening;
 mod covered_recess;
 mod crossing_loops;
 mod edgeuse;
