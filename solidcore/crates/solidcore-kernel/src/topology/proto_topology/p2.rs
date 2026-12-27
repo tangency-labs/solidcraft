@@ -3063,24 +3063,36 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Otherwise a distinct grazing crossing captured into this proto vertex via
         // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
         // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        //
+        // An edge that grazes a face crosses it twice, and which of the three points comes first
+        // decides what the vertex must cover: past the middle, where the two run parallel, lies a
+        // second crossing as far off as the incoming one; past the other crossing lies nothing.
+        // So the distance itself is held to half of what `Test #82` accepts. Where the edge's
+        // angles to the face show how far apart the two crossings are, that can be held to the
+        // whole (`GROWTH_PAST_RATIO`): kept apart, the crossings of a bore's rim 0.005 to 0.01 mm
+        // apart leave an edge shorter than its tolerance or the intersection loop open (#37299).
+        // Sharing one, a ball's trim or a bar past a groove fails instead (#39190, #39225), so
+        // they share it only for an operation that is refused with them apart
+        // (`crate::kernel::Grazes`).
+        //
         // A point with no position (neither classification has its parameters, or the object
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
-            let new_pos = if is_vertex(topo1) || is_vertex(topo2) {
+            let placed = if is_vertex(topo1) || is_vertex(topo2) {
                 None
             } else {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
                 match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
-                    Ok(found) => Some(found.position),
+                    Ok(found) => Some((found.position, pc1_probe, pc2_probe)),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => None,
                 }
             };
-            let reuse = if let Some(new_pos) = new_pos {
+            let reuse = if let Some((new_pos, pc1_probe, pc2_probe)) = placed {
                 let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
                 let factor =
                     if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
@@ -3089,16 +3101,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         VD_TOL_FACTOR
                     };
                 let limit = self.result_wide_vertex_limit();
+                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                    let within_limit =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
-                    if (within_combine || within_limit)
-                        && closest.is_none_or(|(best, _)| dist < best)
-                    {
+                    let covers =
+                        |gap: f64| crate::geom::tol::vertex_tol_covering_gap(gap, v.position());
+                    let within_limit = within_combine
+                        || covers(dist) < limit
+                        || (covers(dist) < ceiling
+                            && self
+                                .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe)?
+                                .is_some_and(|apart| covers(apart) < ceiling)
+                            && k.contact_readings().grazes().share_a_vertex());
+                    if within_limit && closest.is_none_or(|(best, _)| dist < best) {
                         closest = Some((dist, vd));
                     }
                 }
