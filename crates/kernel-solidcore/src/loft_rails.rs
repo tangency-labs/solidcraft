@@ -255,9 +255,18 @@ struct Rail {
 /// back. With rails, the sections' k-th curves are first brought to one form ([`unified`]) so
 /// that their control points correspond. `reversed` says that the sections run last given first
 /// (`crate::build::loft_reversed`), so that a rail that misses a section names it by its number as
-/// given (#36713).
-pub(crate) fn railed(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_spaced(sections, closed, reversed, rails, fit).map(|(rows, _)| rows)
+/// given (#36713). `homogeneous_spacing` as
+/// [`crate::LoftShape::homogeneous_spacing`]: the stations are then the ones such a loft was made
+/// with.
+pub(crate) fn railed(
+    sections: &[Section],
+    closed: bool,
+    reversed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    homogeneous_spacing: bool,
+) -> Result<Vec<Vec<CurveN<4>>>> {
+    railed_spaced(sections, closed, reversed, rails, fit, homogeneous_spacing).map(|(rows, _)| rows)
 }
 
 /// [`railed`], and whether the sections were spaced by their middles (#40111).
@@ -267,8 +276,9 @@ pub(crate) fn railed_spaced(
     reversed: bool,
     rails: &[Vec<Vec3>],
     fit: RailFit,
+    homogeneous_spacing: bool,
 ) -> Result<(Vec<Vec<CurveN<4>>>, bool)> {
-    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _, by_middles)| (rows, by_middles))
+    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing).map(|(rows, _, by_middles)| (rows, by_middles))
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -307,21 +317,38 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     };
     let mut all = sections.to_vec();
     all.push(tip);
-    let (mut rows, along, by_middles) = railed_ending(&all, true, false, rails, fit, true)?;
+    // No loft to a point through several sections is older than the spacing its stations take.
+    let (mut rows, along, by_middles) = railed_ending(&all, true, false, rails, fit, true, false)?;
     rows.pop();
     Ok((rows, along, by_middles))
+}
+
+/// How the control points of a plain loft's sections run from section to section: each on one curve
+/// through them all, or held where neighbouring sections are equal and only shifted.
+enum Across {
+    Curves(Vec<Vec<CurveN<4>>>),
+    Held(solidcore_ops::sweep::railed::HeldSections),
 }
 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
+/// `homogeneous_spacing` as [`railed`] takes it.
 ///
 /// The sections are spaced along the loft by how far their vertices move from one to the next,
 /// and each faces the way the plain loft through them runs. Where that loft heads against the
 /// rails at a section and a station of the same vertex-spaced walk finds no crossing on a rail,
 /// the sections are spaced by how far their middles move, each facing the way the rails cross
 /// it (#40111). Where the middles are used, stations that fold back are refused.
-fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
+fn railed_ending(
+    sections: &[Section],
+    closed: bool,
+    reversed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    to_point: bool,
+    homogeneous_spacing: bool,
+) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new(), false));
     }
@@ -404,11 +431,21 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
     along.iter_mut().for_each(|u| *u /= total);
     // The plain loft between the sections at `along`: each control point (and its weight)
     // straight between two sections, the curve (quadratic, or cubic from four) through them
-    // across more.
+    // across more. Where some neighbouring sections are equal and only shifted, solidcore takes
+    // each point from section to section instead, so the loft keeps their shape between them. A
+    // loft that keeps its old spacing keeps the one curve it was made with.
     let degree = (count - 1).min(3);
-    let across_at = |along: &[f64]| -> Result<Vec<Vec<CurveN<4>>>> {
+    let across_at = |along: &[f64]| -> Result<Across> {
+        let held = if homogeneous_spacing {
+            None
+        } else {
+            solidcore_ops::sweep::railed::HeldSections::of(&pctrl, along).map_err(|e| fail(&e.to_string()))?
+        };
+        if let Some(held) = held {
+            return Ok(Across::Held(held));
+        }
         if count == 2 {
-            return Ok(Vec::new());
+            return Ok(Across::Curves(Vec::new()));
         }
         (0..n)
             .map(|k| {
@@ -419,16 +456,22 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
                     })
                     .collect::<Result<Vec<_>>>()
             })
-            .collect()
+            .collect::<Result<_>>()
+            .map(Across::Curves)
     };
     let mut across = across_at(&along)?;
-    let plain_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
+    let plain_in = |across: &Across, v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
         let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
         if count == 2 {
             let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
             return Ok(a.iter().zip(b).map(|(ea, eb)| ea.iter().zip(eb).map(|(p, q)| lerp(p, q)).collect()).collect());
         }
-        across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
+        match across {
+            Across::Held(held) => held.at(v).map_err(|e| fail(&e.to_string())),
+            Across::Curves(across) => {
+                across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
+            }
+        }
     };
     // The station curves: the lead's degree and knots, the plain loft's points and weights.
     let curves_of = |h: &[Vec<[f64; 4]>]| -> Result<Vec<CurveN<4>>> {
@@ -444,7 +487,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
             .collect()
     };
     // The plain loft's middle and its direction there.
-    let middle_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<(Vec3, Vec3)> {
+    let middle_in = |across: &Across, v: f64| -> Result<(Vec3, Vec3)> {
         let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain_in(across, v)?)?).ok_or_else(|| fail("the plain loft")) };
         let h = 1e-4;
         let d = middle_at((v + h).min(1.0))? - middle_at((v - h).max(0.0))?;

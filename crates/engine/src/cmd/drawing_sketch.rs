@@ -117,8 +117,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Err(bad(cmd, "finish or cancel the sheet sketch before entering another"));
     }
-    // Solving first refuses a sketch that can't be edited, before the entry is made.
-    s.doc.solve_sheet_sketch(owner.id, sketch)?;
+    // Solving first refuses a sketch that can't be edited, before the entry is made. One whose
+    // parameter is gone opens at its saved sizes, to be repaired (#39397).
+    owner.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    owner.open_sheet_sketch(&s.doc, sketch)?;
     s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: original.owner, view, sketch, original: Some(original) }));
     s.clear_selection();
     s.revision += 1;
@@ -137,7 +139,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
     let owner = s.drawing(cmd)?;
-    let solved = s.doc.solve_sheet_sketch(owner.id, sketch)?;
+    owner.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    let solved = owner.open_sheet_sketch(&s.doc, sketch)?;
     let record = owner.sheet_sketch(sketch).ok_or_else(|| bad(cmd, "the open drawing has no such sketch"))?;
     let reading = contract::Reading {
         drawing: ids::encode(owner.id),
@@ -164,6 +167,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
             .collect(),
         curves: solved.sketch.curves.iter().map(|curve| curve.id.clone()).collect(),
         constraints: solved.sketch.constraints.iter().map(|constraint| constraint.id.clone()).collect(),
+        missing_parameters: solved.missing.into_iter().collect(),
     };
     serde_json::to_value(reading).map_err(|e| bad(cmd, e.to_string()))
 }
