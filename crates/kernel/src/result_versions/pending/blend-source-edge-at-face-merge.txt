@@ -1,0 +1,1 @@
+blend: picks beside merged faces keep their original edge instead of moving to another edge after an upstream edit (#40938)

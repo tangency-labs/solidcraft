@@ -722,6 +722,79 @@ struct OperandNames<'a> {
     no_mesh: bool,
 }
 
+/// Names of surviving edges whose incident faces were merged, from their original incidence.
+/// Face aliases describe a union of faces, not which source face bounded an edge. Only a single
+/// recorded source edge, with verified sides and one surviving edge of its name, identifies it.
+pub(crate) fn merged_edge_names(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Vec<Option<String>> {
+    use solidcraft_kernel::history::EdgeOrigin;
+
+    let faces = crate::naming::names(b);
+    let operands: Vec<Option<OperandNames>> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect();
+    let source_name = |edge: &solidcraft_kernel::history::EdgeProv| -> Option<String> {
+        let [a, c] = edge.faces.as_slice() else { return None };
+        if !faces.verified(*a) || !faces.verified(*c) {
+            return None;
+        }
+        if ![*a, *c].iter().any(|&f| faces.info.get(f).is_some_and(|info| !info.aliases.is_empty())) {
+            return None;
+        }
+        let [EdgeOrigin::Edge { operand, edge }] = edge.origins.as_slice() else { return None };
+        let source = operands.get(*operand)?.as_ref()?;
+        let incidence = match lineage.tool_edges.get(operand) {
+            Some(edges) => edges.get(*edge)?.clone(),
+            None => source.body.as_ref()?.body.topology().edge_faces(*edge),
+        };
+        let [p, q] = incidence.as_slice() else { return None };
+        // A pair alone cannot name an edge numbered among several on its source, nor one
+        // that survives as several pieces. Keep the existing numbered/split-edge lookup.
+        let same_sides = |sides: &[usize]| matches!(sides, [x, y] if (x == p && y == q) || (x == q && y == p));
+        let source_count = match lineage.tool_edges.get(operand) {
+            Some(edges) => edges.iter().filter(|sides| same_sides(sides)).count(),
+            None => {
+                let topology = source.body.as_ref()?.body.topology();
+                (0..topology.edge_count()).filter(|&e| same_sides(&topology.edge_faces(e))).count()
+            }
+        };
+        let pieces = lineage.history.edges.iter().filter(|e| e.origins.iter().any(|origin| edge_origin_is(origin, *operand, *edge))).count();
+        if source_count != 1 || pieces != 1 {
+            return None;
+        }
+        let (p, q) = (source.face(*p, o.feature.id)?, source.face(*q, o.feature.id)?);
+        if !p.verified || !q.verified || p.name == q.name {
+            return None;
+        }
+        let answers = |f, name: &str| matches(&faces, f, name).is_some_and(|level| level == Match::Exact) || merged_from(&faces, f, name);
+        if !((answers(*a, &p.name) && answers(*c, &q.name)) || (answers(*a, &q.name) && answers(*c, &p.name))) {
+            return None;
+        }
+        let between = lineage.history.edges.iter().filter(|edge| {
+            matches!(edge.faces.as_slice(), [x, y] if
+                (answers(*x, &p.name) && answers(*y, &q.name)) || (answers(*x, &q.name) && answers(*y, &p.name)))
+        });
+        if between.count() != 1 {
+            return None;
+        }
+        let mut sides = [p.name, q.name];
+        sides.sort();
+        Some(sides.join("|"))
+    };
+    let mut names: Vec<Option<String>> = lineage.history.edges.iter().map(source_name).collect();
+    let mut counts = BTreeMap::new();
+    for name in names.iter().flatten() {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    for name in &mut names {
+        if name.as_ref().is_some_and(|name| counts.get(name) != Some(&1)) {
+            *name = None;
+        }
+    }
+    names
+}
+
+fn edge_origin_is(origin: &solidcraft_kernel::history::EdgeOrigin, operand: usize, edge: usize) -> bool {
+    matches!(origin, solidcraft_kernel::history::EdgeOrigin::Edge { operand: from, edge: source } if *from == operand && *source == edge)
+}
+
 impl<'a> OperandNames<'a> {
     fn new(operand: &'a Operand, o: &NamingOrigin) -> Option<OperandNames<'a>> {
         match operand {

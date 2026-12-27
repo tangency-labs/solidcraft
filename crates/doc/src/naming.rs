@@ -40,6 +40,8 @@ pub struct NamingOrigin {
 #[derive(Debug)]
 pub(crate) struct EdgeNameIndex {
     pub(crate) names: Vec<String>,
+    /// A surviving edge's own source faces, before either was merged into another face.
+    before_merge: OnceLock<Vec<Option<String>>>,
     pub(crate) by_name: HashMap<String, usize>,
     /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
@@ -56,7 +58,22 @@ impl EdgeNameIndex {
             has_old_form |= crate::persistent_name::in_old_form(n);
             by_name.entry(n.clone()).or_insert(i);
         }
-        Self { names, by_name, has_old_form, by_numbers: Vec::new() }
+        Self { names, before_merge: OnceLock::new(), by_name, has_old_form, by_numbers: Vec::new() }
+    }
+
+    /// A blend's edge names before incident faces merged. Other reference consumers keep
+    /// naming edges by their current face pair and do not work out these names.
+    pub(crate) fn before_merge(&self, b: &ModelBody) -> &[Option<String>] {
+        self.before_merge.get_or_init(|| {
+            if !b.body.is_mesh()
+                && names(b).info.iter().any(|info| !info.aliases.is_empty())
+                && let (Some(origin), Some(lineage)) = (b.names.origin.as_deref(), b.names.lineage.as_deref())
+            {
+                crate::history_names::merged_edge_names(b, origin, lineage)
+            } else {
+                Vec::new()
+            }
+        })
     }
 
     /// The first edge whose name matches `name` (in either text form), matching

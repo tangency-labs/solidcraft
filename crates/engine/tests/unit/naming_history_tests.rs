@@ -154,6 +154,94 @@ fn an_upstream_cut_that_splits_a_face_keeps_the_edge_that_bounded_it() {
     assert!(solid_at(&s, [0.1, 15.0, 9.9]), "the left one is not");
 }
 
+/// The boss's top edge keeps its own two source faces when its wall merges into the block.
+/// The block is [0,60]×[0,30]×[0,10], the boss [p,p+20]×[5,25]×[10,20].
+/// Their interiors do not overlap: 60×30×10 + 20×20×10 = 22000 mm³.
+fn boss_top_blend_follows_side_merge(command: &str, right: bool, starts_flush: bool) {
+    let flush: i32 = if right { 40 } else { 0 };
+    let initial = if starts_flush { flush } else { 20 };
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": initial.to_string()}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "corner": [0, 0, 0], "name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": ["p", 5, 10], "operation": "join", "name": "Boss"}));
+    let boss = id(&s, "Boss");
+    let x = if right { initial + 20 } else { initial };
+    let current = solidcraft_doc::edge_names_for(&s.model.state(), &None, &[Vec3::new(f64::from(x), 15.0, 20.0)]);
+    let wall = if starts_flush { id(&s, "Block") } else { boss };
+    let mut current_sides = [format!("F{boss}:+z"), format!("F{wall}:{}x", if right { "+" } else { "-" })];
+    current_sides.sort();
+    assert_eq!(current, [current_sides.join("|")], "surface references keep naming the result's faces");
+    let mut params = json!({"edges": [[x, 15, 20]], "name": "Blend"});
+    params[if command == "solid.chamfer" { "distance" } else { "radius" }] = json!(1);
+    run(&mut s, command, params);
+    let stored = s.doc.find_feature("Blend").unwrap().edge_names.clone();
+    let mut sides = [format!("F{boss}:+z"), format!("F{boss}:{}x", if right { "+" } else { "-" })];
+    sides.sort();
+    assert_eq!(stored, [sides.join("|")]);
+    let expected = if command == "solid.chamfer" {
+        // The 1×1 right triangle, area 1/2 mm², runs the boss's full 20 mm:
+        // 22000 - (1×1/2)×20 = 21990, never 21985 (a 30 mm block edge).
+        21990.0
+    } else {
+        // A radius-one quarter circle replaces a 1×1 corner for the same 20 mm:
+        // 22000 - (1 - π/4)×20 mm³.
+        22000.0 - (1.0 - std::f64::consts::PI / 4.0) * 20.0
+    };
+    let inward = if right { 30 } else { 10 };
+    let beside = if right { 39 } else { 1 };
+    let positions = if starts_flush { [initial, 20, flush, inward, beside] } else { [initial, flush, 20, inward, beside] };
+    for p in positions {
+        change(&mut s, "p", &p.to_string());
+        assert_eq!(error(&s, "Blend"), None, "{command}, right={right}, p={p}");
+        assert_eq!(warning(&s, "Blend"), None, "{command}, right={right}, p={p}");
+        assert_eq!(s.doc.find_feature("Blend").unwrap().edge_names, stored);
+        let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((measured - expected).abs() < 1e-5, "{command}, right={right}, p={p}: {measured}, expected {expected} mm³");
+        let inside_x = if right { f64::from(p) + 19.9 } else { f64::from(p) + 0.1 };
+        let other_x = if right { f64::from(p) + 0.1 } else { f64::from(p) + 19.9 };
+        assert!(!solid_at(&s, [inside_x, 15.0, 19.9]), "the chosen boss edge is blended");
+        assert!(solid_at(&s, [other_x, 15.0, 19.9]), "the opposite boss edge stays sharp");
+        let block_x = if right { 59.9 } else { 0.1 };
+        assert!(solid_at(&s, [block_x, 2.0, 9.9]), "the block edge stays sharp");
+    }
+}
+
+#[test]
+fn a_chamfer_follows_the_boss_top_edge_into_and_out_of_a_merged_wall() {
+    for right in [false, true] {
+        boss_top_blend_follows_side_merge("solid.chamfer", right, false);
+        boss_top_blend_follows_side_merge("solid.chamfer", right, true);
+    }
+}
+
+#[test]
+fn a_fillet_follows_the_boss_top_edge_into_and_out_of_a_merged_wall() {
+    for right in [false, true] {
+        boss_top_blend_follows_side_merge("solid.fillet", right, false);
+        boss_top_blend_follows_side_merge("solid.fillet", right, true);
+    }
+}
+
+#[test]
+fn a_chamfer_picked_on_the_block_below_a_flush_boss_stays_on_the_block() {
+    for right in [false, true] {
+        let mut s = crate::session();
+        let flush = if right { "40" } else { "0" };
+        let x = if right { 60 } else { 0 };
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": flush}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": ["p", 5, 10], "operation": "join"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[x, 15, 0]], "distance": 1, "name": "Chamfer"}));
+        change(&mut s, "p", "20");
+        assert_eq!(error(&s, "Chamfer"), None);
+        // This time the 30 mm block edge was picked: 22000 - (1×1/2)×30 = 21985 mm³.
+        let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((measured - 21985.0).abs() < 1e-5, "{measured} mm³");
+        assert!(!solid_at(&s, [if right { 59.9 } else { 0.1 }, 15.0, 0.1]));
+        assert!(solid_at(&s, [if right { 39.9 } else { 20.1 }, 15.0, 19.9]), "the boss top stays sharp");
+    }
+}
+
 /// Three pockets of a pattern open onto the block's front wall, and a channel at their depth
 /// joins their floors into one face: the three edges between the wall and that floor share one
 /// name, numbered by where they lie, and a chamfer keeps all three. With the channel shallower,

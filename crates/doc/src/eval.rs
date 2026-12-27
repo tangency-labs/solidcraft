@@ -20160,6 +20160,23 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// [`picked_bodies`]): of the edge a blend takes at each pick (at a vertex where a seam meets a
 /// rim, the rim), else of the nearest edge.
 pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    picked_edge_names(st, body, pts, |_, all, edge| all.names.get(edge).cloned())
+}
+
+/// As [`edge_names_for`], retaining a surviving edge's own source faces across face merges.
+/// Fillet, Chamfer and Dogbone capture these names; surface references keep the result's faces.
+pub fn blend_edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    picked_edge_names(st, body, pts, |b, all, edge| {
+        all.before_merge(b).get(edge).and_then(Option::as_ref).or_else(|| all.names.get(edge)).cloned()
+    })
+}
+
+fn picked_edge_names(
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    pts: &[Vec3],
+    name: impl Fn(&ModelBody, &crate::naming::EdgeNameIndex, usize) -> Option<String>,
+) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -20175,7 +20192,7 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
         let names = match kernel::blend_edges(&b.body, &at) {
             Ok(edges) => {
                 let all = crate::naming::edge_name_index(b);
-                edges.iter().map(|e| all.names.get(*e).cloned().unwrap_or_default()).collect()
+                edges.iter().map(|&edge| name(b, &all, edge).unwrap_or_default()).collect()
             }
             Err(_) => crate::naming::edge_names_at(b, &at),
         };
