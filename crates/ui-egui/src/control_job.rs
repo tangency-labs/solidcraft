@@ -204,6 +204,10 @@ const READ_ON_A_COPY: &[&str] = &[
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
     "motion.interference",
+    // Both solve every joint of the design and find each one's origins on its parts: 22 s on a
+    // tab just opened, of a thousand joints and more among thousands of bodies.
+    "joint.list",
+    "joint.inspect",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
