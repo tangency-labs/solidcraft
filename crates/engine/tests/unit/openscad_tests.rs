@@ -236,7 +236,7 @@ impl Reader {
                 .flat_map(|s| {
                     values
                         .iter()
-                        .map(move |v| {
+                        .map(|v| {
                             let mut s = s.clone();
                             s.insert(name.clone(), v.clone());
                             s
