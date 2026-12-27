@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ai.prefs.permission_override_tip": "Choose what this agent can do with SolidCraft tools without asking. “{global}” uses the permissions set for all agents."
+  },
+  "ar": {
+    "ai.prefs.permission_override_tip": "اختر ما يمكن لهذا الوكيل فعله بأدوات SolidCraft دون طلب إذنك. يستخدم خيار «{global}» الأذونات المحددة لجميع الوكلاء."
+  },
+  "de": {
+    "ai.prefs.permission_override_tip": "Wählen Sie, was dieser Agent mit SolidCraft-Werkzeugen ohne Rückfrage tun darf. „{global}“ übernimmt die Berechtigungen für alle Agenten."
+  },
+  "he": {
+    "ai.prefs.permission_override_tip": "בחרו מה הסוכן הזה יכול לעשות בכלי SolidCraft בלי לבקש אישור. הבחירה ב״{global}״ מחילה את ההרשאות שהוגדרו לכל הסוכנים."
+  },
+  "ja": {
+    "ai.prefs.permission_override_tip": "このエージェントが確認なしで SolidCraft のツールを使って実行できる操作を選びます。「{global}」を選ぶと、すべてのエージェントに共通の権限が適用されます。"
+  },
+  "ko": {
+    "ai.prefs.permission_override_tip": "이 에이전트가 승인 없이 SolidCraft 도구로 수행할 수 있는 작업을 선택하세요. ‘{global}’을 선택하면 모든 에이전트에 설정된 공통 권한이 적용됩니다."
+  },
+  "vi": {
+    "ai.prefs.permission_override_tip": "Chọn những việc tác nhân này có thể làm bằng các công cụ SolidCraft mà không cần hỏi ý kiến bạn. “{global}” sử dụng quyền đã đặt cho tất cả tác nhân."
+  },
+  "zh": {
+    "ai.prefs.permission_override_tip": "选择此智能体无需询问即可使用 SolidCraft 工具执行的操作。选择“{global}”将使用为所有智能体设置的权限。"
+  }
+}

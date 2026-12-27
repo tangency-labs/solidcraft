@@ -258,6 +258,7 @@ mod step_in;
 mod step_out;
 mod stitch_split;
 mod surface_extend;
+mod surface_extend_beside;
 #[cfg(test)]
 mod surface_extend_curved_ends_tests;
 #[cfg(test)]
@@ -467,6 +468,7 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::penetration_at;
 pub use distance::point_closest;
+pub use distance::point_farthest;
 pub use distance::segment_closest;
 pub use distance::solid_gap_at;
 pub use dome::dome;
@@ -547,7 +549,7 @@ pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
 };
-pub use matchsurf::match_surface;
+pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
@@ -826,6 +828,7 @@ pub use surface_extend::TANGENT_FOLLOWS_THE_SURFACE;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
 pub use surface_extend::extend_surface_noted;
+pub use surface_extend_beside::side_parted;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -877,6 +880,7 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
