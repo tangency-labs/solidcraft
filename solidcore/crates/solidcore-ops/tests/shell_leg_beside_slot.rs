@@ -5,7 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{make_box, shell, BooleanOp, CheckLevel};
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+use solidcore_ops::{make_box, shell, Body, BooleanOp, CheckLevel};
 
 /// A box: its lowest corner and its sizes.
 type Block = ([f64; 3], [f64; 3]);
@@ -84,4 +85,86 @@ fn a_block_with_three_slots_is_hollowed_through_its_open_top() {
     let same = ([0, 1, 2], [1.0; 3]);
     let got = shelled(&cuts, 1.3, same.0, same.1).unwrap();
     assert!((got - 2109.892).abs() < 1e-7, "{got}");
+}
+
+/// The four corners of the `size` rectangle about `mid`, turned `degrees`, counterclockwise.
+#[allow(clippy::disallowed_methods)] // a test's part, not ops geometry
+fn slot(mid: [f64; 2], size: [f64; 2], degrees: f64) -> [[f64; 2]; 4] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].map(|[u, v]| {
+        let (x, y) = (u * size[0], v * size[1]);
+        [mid[0] + x * cos - y * sin, mid[1] + x * sin + y * cos]
+    })
+}
+
+/// The prism of `corners`, counterclockwise, from `from` up to `to`.
+fn prism(corners: [[f64; 2]; 4], [from, to]: [f64; 2]) -> Body {
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ([ax, ay], [bx, by]) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [ax, ay, from],
+                end: [bx, by, from],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    extrude(&sides, up, to - from, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
+/// Two blocks whose turned slots part the hollow, one piece of which does not close and is
+/// dropped while another still opens the same face. They came out as sound solids with that
+/// piece left solid and no word: 16750.876 where 12271.377 is right, and 8504.458 for 4001.159. The
+/// right volumes are the block's less the hollow's, layer by layer from the outlines grown by the
+/// wall. Refused is fine too; a body with any other volume is not.
+#[test]
+fn a_piece_of_the_hollow_lost_behind_far_corners_is_not_left_solid() {
+    let through = [-1.0, 23.0];
+    let first = [
+        (slot([21.0, 7.0], [12.0, 9.0], 0.0), through),
+        (slot([31.0, 10.0], [11.0, 3.0], 90.0), through),
+        (slot([38.0, 11.0], [18.0, 5.0], 90.0), [12.5006, 23.0]),
+        (slot([28.0, 14.0], [24.0, 6.0], -30.0), through),
+    ];
+    let second = [
+        (slot([16.0, 14.0], [17.0, 2.0], 255.0), [11.5738, 23.0]),
+        (slot([11.0, 17.0], [13.0, 2.0], -30.0), [11.5738, 23.0]),
+        (slot([17.0, 8.0], [15.0, 6.0], 60.0), through),
+        (slot([9.0, 16.0], [25.0, 3.0], 0.0), through),
+    ];
+    let blocks = [
+        (
+            [56.9914, 21.9373, 21.0925],
+            first,
+            [3.846, 18.902, 0.0],
+            2.4218,
+            12_271.4,
+        ),
+        (
+            [30.0, 24.0, 20.0],
+            second,
+            [18.013, 2.449, 20.0],
+            1.0,
+            4_001.2,
+        ),
+    ];
+    for (size, slots, open, wall, want) in blocks {
+        let mut b = make_box([0.0; 3], size).unwrap();
+        for (corners, height) in slots {
+            let tool = prism(corners, height);
+            b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let order = b.to_record().unwrap().1;
+        let open = b
+            .face_at(&order, open, 1e-3)
+            .unwrap()
+            .expect("the open face");
+        if shell(&b, &order, &[open], -wall).is_ok() {
+            let got = b.volume(1e-10).unwrap();
+            assert!(
+                (got - want).abs() < 1e-3 * want,
+                "{size:?}: {got} not {want}"
+            );
+        }
+    }
 }
