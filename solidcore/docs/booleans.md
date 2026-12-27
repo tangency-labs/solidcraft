@@ -1122,7 +1122,10 @@ beside the prism's rim, and the plate's rim was asked to stand for both. A curve
 edge of one operand, in a face of the other that has an edge the first is defined as between the
 same two points, is now that edge, where the two are proved together within the face's or the
 curve's tolerance plus the larger of the two edges' (`mate_of_own_edge_in_face`,
-`proto_topology/p2.rs`). Both edges get that larger tolerance when they are related.
+`proto_topology/p2.rs`). Before borrowing that tolerance, both the intersection curve and the
+proposed mate must be proved inside the first edge's own tolerance tube. An earlier reuse of
+that edge is not this proof: overlapping tolerance tubes do not make coincidence transitive.
+Both edges get that larger tolerance when they are related.
 
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:

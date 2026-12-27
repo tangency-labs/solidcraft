@@ -1809,7 +1809,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Imprinted beside the prism's rim, the circle was a second edge for the hole's rim:
     /// "another entity is already related to the other one".
     ///
-    /// The edge is taken only where the definition's curve is proved within the tolerances the
+    /// First both the definition's curve and the proposed mate must be proved inside
+    /// `own_edge`'s own tolerance tube.
+    /// A final edge records an earlier reuse, not that proof: tolerance overlap is not
+    /// transitive. Adding the face's tolerance here could reach a separate rim before
+    /// borrowing the mate's tolerance below, even though neither rim covers that curve.
+    ///
+    /// The edge is then taken only where the definition's curve is proved within the tolerances the
     /// entities have of it over the whole of both ([`Curve::proved_together`], an enclosure,
     /// never samples): `along_tol` (the face's or the definition's, the larger) plus the larger
     /// tolerance of the two edges, which `Relate` gives them both. A definition on another edge
@@ -1854,6 +1860,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             brep.topology_tolerance(e)
                 .ok_or(dangling("edge handle is unknown"))
         };
+        let curve = curve_of(brep, d.xsect_curve_3d())?;
+        let interval = d.xsect_interval();
+        let own_tolerance = tolerance(own_edge)?;
+        let own_curve = curve_of(brep, Some(edge_curve_of(brep, own_edge)?))?;
+        let own_interval = brep
+            .edge_interval(own_edge)
+            .ok_or(dangling("edge handle is unknown"))?;
+        if !curve.proved_near(k, &interval, own_curve, &own_interval, own_tolerance, &[])? {
+            return Ok(None);
+        }
         let proto_edges = self
             .proto_vertex(ends.0)
             .ok_or(dangling("proto vertex is deleted"))?
@@ -1895,10 +1911,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let edge_interval = brep
                     .edge_interval(edge)
                     .ok_or(dangling("edge handle is unknown"))?;
-                let radius = along_tol + max2(tolerance(own_edge)?, tolerance(edge)?);
-                if curve_of(brep, d.xsect_curve_3d())?.proved_together(
+                if !edge_curve.proved_near(
                     k,
-                    &d.xsect_interval(),
+                    &edge_interval,
+                    own_curve,
+                    &own_interval,
+                    own_tolerance,
+                    &[],
+                )? {
+                    continue;
+                }
+                let radius = along_tol + max2(own_tolerance, tolerance(edge)?);
+                if curve.proved_together(
+                    k,
+                    &interval,
                     edge_curve,
                     &edge_interval,
                     radius,
@@ -6155,6 +6181,136 @@ mod tests {
         let e = Brep::new();
         ProtoTopologyManager::new(&Kernel::default(), (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0)
             .unwrap()
+    }
+
+    /// A face definition beside two already mated rims. The query can name its own rim
+    /// directly or obtain it from an earlier imprint on a face.
+    fn mate_for_parallel_definition(
+        gap: f64,
+        own_tol: f64,
+        displaced_mate: bool,
+        from_face: bool,
+    ) -> Option<H> {
+        let k = Kernel::default();
+        let (query_gap, mate_gap) = if displaced_mate { (0.0, gap) } else { (gap, 0.0) };
+        let mut geo = Geo {
+            curves: vec![
+                line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+                line([0.0, 0.0, mate_gap], [2.0, 0.0, mate_gap]),
+                line([0.0, 0.0, query_gap], [2.0, 0.0, query_gap]),
+            ],
+            edge_ivl: vec![
+                (0, Extent1d::from_min_max(0.0, 1.0), own_tol, 0),
+                (1, Extent1d::from_min_max(0.0, 1.0), 1.5e-6, 1),
+            ],
+            edge_verts: vec![(0, 0, 1), (1, 2, 3)],
+            edge_faces: vec![(1, 2)],
+            ..Geo::default()
+        };
+        let own = H(0, ClassObjectKind::Edge);
+        let edge = H(1, ClassObjectKind::Edge);
+        let face = H(2, ClassObjectKind::Face);
+        let mut m = manager();
+        let start = m.new_proto_vertex(Point3::ZERO, 1e-6).unwrap();
+        let end = m
+            .new_proto_vertex(Point3::new(2.0, 0.0, 0.0), 1e-6)
+            .unwrap();
+        let interval = geo.curves[2].natural_interval();
+        let pe = m
+            .new_proto_edge(&k, Some(start), Some(end), interval)
+            .unwrap();
+        m.add_proto_edge(pe);
+        for pv in [start, end] {
+            m.add_proto_vertex(pv);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+        }
+        let source = if from_face {
+            H(3, ClassObjectKind::Face)
+        } else {
+            own
+        };
+        let mut query = EdgeDefinition::new(
+            Some(H(2, ClassObjectKind::Curve)),
+            interval,
+            source,
+            face,
+            1e-6,
+            None,
+            None,
+            Some(pe),
+        );
+        if from_face {
+            query.set_final_edge(1, Some(own));
+        }
+        let query = m.insert_edge_definition(query).unwrap();
+        let mate = EdgeDefinition::new(
+            Some(H(0, ClassObjectKind::Curve)),
+            interval,
+            own,
+            edge,
+            1e-6,
+            None,
+            None,
+            Some(pe),
+        );
+        let mate = m.insert_edge_definition(mate).unwrap();
+        for ed in [query, mate] {
+            m.add_edge_definition(&k, &mut geo, pe, ed).unwrap();
+        }
+        // The old candidate-only proof admits every case below, even the separate rim.
+        assert!(geo.curves[2]
+            .proved_together(
+                &k,
+                &interval,
+                &geo.curves[1],
+                &interval,
+                1e-6 + own_tol.max(1.5e-6),
+                &[],
+            )
+            .unwrap());
+        m.mate_of_own_edge_in_face(
+            &k,
+            &geo,
+            query,
+            2,
+            face,
+            (H(2, ClassObjectKind::Vertex), H(3, ClassObjectKind::Vertex)),
+            1e-6,
+        )
+        .unwrap()
+    }
+
+    /// #42483: an earlier reuse cannot make tolerance overlap transitive. Both the exact
+    /// two-tolerance limit and the rounded gap at z = 1 remain outside the rim's own tube.
+    #[test]
+    fn a_mate_does_not_borrow_tolerance_for_a_separate_rim() {
+        for gap in [2e-6, 1.0 - (1.0 - 2e-6)] {
+            for own_tol in [1e-6, 1.5e-6] {
+                for displaced_mate in [false, true] {
+                    for from_face in [false, true] {
+                        assert_eq!(
+                            mate_for_parallel_definition(gap, own_tol, displaced_mate, from_face),
+                            None
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #37948: the circle cut in a face belongs to the imported rim's own wide tube,
+    /// although it is outside the prism rim's tube. The mate can borrow that tolerance
+    /// only while its curve belongs to the same tube too.
+    #[test]
+    fn a_mate_keeps_the_tolerance_of_its_own_loose_rim() {
+        for gap in [0.0, 5e-4, 2.26e-3] {
+            for displaced_mate in [false, true] {
+                assert_eq!(
+                    mate_for_parallel_definition(gap, 3e-3, displaced_mate, true),
+                    Some(H(1, ClassObjectKind::Edge))
+                );
+            }
+        }
     }
 
     /// fork bcc6f01 (`SmProtoEdge::CombineProtoEdge` returns `SmStatus`,
