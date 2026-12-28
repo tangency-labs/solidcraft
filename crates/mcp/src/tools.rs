@@ -13,6 +13,7 @@ use solidcraft_mcp_server::{Effect, object, string, tool};
 
 use crate::backend::{Backend, STILL_RUNNING};
 use crate::options::Options;
+use crate::own_steps::{self, OwnSteps};
 
 /// Most commands in one `batch` call.
 const MAX_BATCH: usize = 10_000;
@@ -284,7 +285,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
-             design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
+             design (applied) and those never sent (not_run). With rollback_refused or restore_error the design did not go back, \
+             or that is not known: inspect it before sending the batch again. Steps that all go through but leave a feature failing \
              that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
              the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, \
              finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
@@ -293,7 +295,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              needed; a mismatch is flagged as an error naming it, and the design is kept as built (unless `dry_run: true`). \
              With `dry_run: true`, every step runs normally (so measure and inspect steps see the edits, and `expect` checks \
              the simulated result) and then all document, model and undo/redo history changes are unconditionally rolled back \
-             (`dry_run: true`, `rolled_back: true`); commands with disk or external side effects (such as `save` and `export`), \
+             (`dry_run: true`, `rolled_back: true`), unless someone else changed the design meanwhile (`restore_error`); commands with disk or external side effects (such as `save` and `export`), \
              application layout steps and `rollback: false` are refused before anything runs.",
             object(
                 json!({
@@ -306,7 +308,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                      `solidcraft-cli run` takes and `solidcraft-cli script` writes), read by this server within the folders the \
                      agent may use; the steps run as if they had been sent here"),
                     "rollback": {"type": "boolean", "description": "Undo completed steps when one fails (default true)"},
-                    "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
+                    "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`), unless someone else changed the design meanwhile (`restore_error`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
@@ -328,11 +330,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "source": string("The TypeScript program"),
-                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
+                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000, "description": "Stop the script after this many milliseconds, the time in its commands included; a command that is running then finishes first (default 120000)"},
                 }),
                 &["source"],
             ),
@@ -425,10 +428,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              faces per body as the measure tool reports them; `errors`: the features that fail or warn and the parameters that \
              don't evaluate; `cylinders`: every cylindrical face as {body, radius, origin, axis, faces, name}, the halves the \
              kernel splits one cylinder into merged (origin is the axis point closest to the world origin). The reply ends with \
-             `restored: true`; if the design could not be put back the call is an error with `restored: false` and the values \
-             still applied. An unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, \
-             measure, body_topology, set_parameter back. On a large design keep the reply small with `bodies` (only those \
-             bodies are measured and their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
+             `restored: true`; if the design could not be put back, also because someone else changed it meanwhile, the call is \
+             an error with `restored: false`: the tried values may still be in the design, and `previous` has the expressions from before. An \
+             unknown parameter name is an error and nothing changes. Replaces the loop set_parameter, measure, body_topology, \
+             set_parameter back. On a large design keep the reply small with `bodies` (only those bodies are measured and \
+             their cylinders listed) and `summary: true` (measure as the measure tool's summary).",
             object(
                 json!({
                     "set": {
@@ -476,7 +480,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
                     "camera": screenshot_camera_schema(),
-                    "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
+                    "fit": {"type": "boolean", "description": "true: frame the whole model, or with `isolate` or `hide` the bodies this picture shows, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -618,6 +622,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
                     "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
+                    "sketch_curves": {"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]}}], "description": "step and iges, SolidCraft's own writer: also write the curves of sketches, each sketch one named set at its place in the assembly: true for every sketch the view shows, or one sketch by name or a list of them by name or id, shown or not (default false). A design with no bodies then exports too"},
+                    "sketch_curves_only": {"type": "boolean", "description": "With sketch_curves: write the curves alone, without a body; refused with bodies (default false)"},
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
@@ -997,7 +1003,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "open",
             "Open a design",
-            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, or packed as .stpZ or .step.gz: a new design whose bodies come from the file, as an \
+            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, packed as .stpZ or .step.gz, or a STEP XML assembly .stpx with its part files in its folder: a new design whose bodies come from the file, as an \
              Import base feature in a component named after the file; an assembly's parts become nested components) or a \
              mesh (.3mf/.stl/.obj/.glb/.gltf: mesh bodies in such a component; a glTF file's nodes become nested components and its \
              materials appearances) or a KiCad board (.kicad_pcb, or the project's .kicad_pro: a new design with the board as a solid, its copper, \
@@ -1017,7 +1023,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
@@ -1126,7 +1132,8 @@ fn inspect_design_tool(opts: Options) -> Value {
             "Inspect the design",
             "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
          status), assembly joints (what each origin is attached to: occurrence, the feature, face, edge or sketch \
          curve its face names refer to, whether it resolves and why not; `execute` `joint.inspect {joint}` gives one; with \
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
@@ -1154,7 +1161,8 @@ fn inspect_design_tool(opts: Options) -> Value {
         "Inspect the design",
         "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
          plane, counts of points, curves, constraints and profiles, degrees of freedom, solve status); their full contents \
          (curves with ids and coordinates, points, constraints, profiles) only for the sketches named in `sketches`, or \
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \
@@ -1342,7 +1350,48 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
+    /// The design each request names: the one the call named, or the id it got since.
     document: Value,
+    /// What the call named.
+    named: Value,
+}
+
+/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
+/// tab. The design then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+}
+
+impl DocumentScopedBackend<'_> {
+    /// After command `id` was answered with `reply`: what follows names the design by the id it has
+    /// now. Going back to a checkpoint made before a revert gives the design its old id again.
+    fn follow(&mut self, id: &str, reply: &Value) {
+        if rereads_design(id) {
+            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+                self.document = json!(design);
+            }
+        } else if self.document != self.named
+            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+            && self.inner.call("document.revision", json!({"document": self.document})).is_err()
+        {
+            self.document = self.named.clone();
+        }
+    }
+
+    /// Say in `result` which id the design has now, when the call left it with another one.
+    fn say_design(&self, result: &mut Value, opts: Options) {
+        if self.document == self.named {
+            return;
+        }
+        let Some(text) = result.pointer_mut("/content/0/text") else { return };
+        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
+        if let Some(o) = reply.as_object_mut()
+            && !o.contains_key("document_id")
+        {
+            o.insert("document_id".into(), self.document.clone());
+            *text = json!(opts.json_text(&reply));
+        }
+    }
 }
 
 impl Backend for DocumentScopedBackend<'_> {
@@ -1365,14 +1414,33 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call(method, params)
+        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let reply = self.inner.call(method, params)?;
+        if let Some(id) = command {
+            self.follow(&id, &reply);
+        }
+        Ok(reply)
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
         if let Some(o) = params.as_object_mut() {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        self.inner.call_batch(params)
+        let commands: Vec<Option<String>> = params["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let reply = self.inner.call_batch(params)?;
+        if reply["rolled_back"] != true {
+            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
+                    self.follow(id, result);
+                }
+            }
+        }
+        Ok(reply)
     }
 
     fn supports_plugin_tools(&mut self) -> bool {
@@ -1409,6 +1477,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
         self.inner.param_check()
+    }
+
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        self.inner.last_revisions()
     }
 
     fn app_options(&mut self) -> Result<Option<Value>, String> {
@@ -1495,8 +1567,10 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
     }
     with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
 }
@@ -2546,6 +2620,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "velocity",
                     "hierarchy",
                     "instance_suffix",
+                    "sketch_curves",
+                    "sketch_curves_only",
                     "mimic",
                     "images",
                     "physics",
@@ -2978,6 +3054,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "velocity",
                     "hierarchy",
                     "instance_suffix",
+                    "sketch_curves",
+                    "sketch_curves_only",
                     "mimic",
                     "images",
                     "physics",
@@ -3378,13 +3456,45 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 /// app is told to cancel whatever this client has running, on a connection of its own: coming
 /// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
 /// asked once more; and waiting for it no longer looks at the call's cancel flag.
-fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+///
+/// With `expected`, only while the design is still at that revision ([`OwnSteps`]).
+pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Result<Value, String> {
     b.set_cancel_flag(None);
-    let params = json!({"checkpoint": id});
+    let mut params = json!({"checkpoint": id});
+    if let Some(revision) = expected {
+        params["expected_revision"] = json!(revision);
+    }
     match exec(b, "edit.restore_checkpoint", params.clone()) {
         Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
         back => back,
     }
+}
+
+/// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
+/// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
+/// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
+/// goes back, where they are known.
+fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
+    let mut taken = exec(b, "edit.checkpoint", json!({"internal": true, "held": true}));
+    // An older app that checks parameters strictly refuses a key it does not know and took none: it
+    // is asked for an internal one, then for an ordinary one.
+    for params in [json!({"internal": true}), json!({})] {
+        if taken.as_ref().is_err_and(|e| e.contains("`held`") || e.contains("`internal`")) {
+            taken = exec(b, "edit.checkpoint", params);
+        }
+    }
+    let taken = taken?;
+    // An older app keeps it among the internal ones, 16 of them: with enough steps that take one to
+    // push it out, or the one Conjure took before it, an ordinary one, as such a batch always took.
+    let internal = |step: &&Value| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
+        id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
+    };
+    if taken["held"] != json!(true) && steps.iter().filter(internal).count() >= 15 {
+        forget_checkpoint(b, taken["checkpoint"].as_u64());
+        return exec(b, "edit.checkpoint", json!({}));
+    }
+    Ok(taken)
 }
 
 /// How a failed batch goes back to where it started.
@@ -3398,24 +3508,26 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
-            Some(id) => Undo::Checkpoint(id),
-            None => undo_depth(b).map_or(Undo::None, Undo::Depth),
+    /// `steps`: those of the batch, where they are known before it runs.
+    pub(crate) fn begin(b: &mut dyn Backend, steps: &[Value]) -> (Undo, OwnSteps) {
+        match own_checkpoint(b, steps).ok().and_then(|v| v["checkpoint"].as_u64()) {
+            Some(id) => (Undo::Checkpoint(id), OwnSteps::begin(b)),
+            None => (undo_depth(b).map_or(Undo::None, Undo::Depth), OwnSteps::default()),
         }
     }
 
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
-    /// for (#3242).
-    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    /// for (#3242). The third part is why a rollback was refused: somebody else changed the design
+    /// meanwhile ([`OwnSteps`]).
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize, own: &OwnSteps) -> (bool, u64, Option<String>) {
         match self {
-            Undo::Checkpoint(id) => match restore(b, id) {
-                Ok(_) => (true, steps as u64),
-                Err(_) => (false, 0),
+            Undo::Checkpoint(id) => match own.go_back(b, id) {
+                Ok(()) => (true, steps as u64, None),
+                Err(e) => (false, 0, own_steps::explained(&e).then_some(e)),
             },
             Undo::Depth(before) => {
-                let Some(after) = undo_depth(b) else { return (false, 0) };
+                let Some(after) = undo_depth(b) else { return (false, 0, None) };
                 let mut undone = 0u64;
                 for _ in before..after {
                     if exec(b, "edit.undo", json!({})).is_err() {
@@ -3423,10 +3535,10 @@ impl Undo {
                     }
                     undone += 1;
                 }
-                (undone == after.saturating_sub(before), undone)
+                (undone == after.saturating_sub(before), undone, None)
             }
             // Nothing remembered the design; only a first step that failed left nothing behind.
-            Undo::None => (steps == 0, 0),
+            Undo::None => (steps == 0, 0, None),
         }
     }
 
@@ -3545,7 +3657,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
     None
 }
 
-fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
+pub(crate) fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
     if let Some(id) = checkpoint_id {
         let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
@@ -3557,6 +3669,7 @@ fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
 fn finish_dry_run(
     b: &mut dyn Backend,
     checkpoint_id: u64,
+    own: &OwnSteps,
     mut reply: Value,
     step_failed: bool,
     expect: Option<&Expect>,
@@ -3576,12 +3689,12 @@ fn finish_dry_run(
     let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
     let back = if discarded {
         forget_checkpoint(b, Some(checkpoint_id));
-        Ok(Value::Null)
+        Ok(())
     } else {
-        restore(b, checkpoint_id)
+        own.go_back(b, checkpoint_id)
     };
     match back {
-        Ok(_) => {
+        Ok(()) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
                 o.insert("rolled_back".into(), json!(true));
@@ -3606,6 +3719,8 @@ fn finish_dry_run(
             if let Some(exp) = expectation {
                 reply["expectation"] = exp;
             }
+            // The steps are still in the design: not what a dry run was asked to do.
+            reply["ok"] = json!(false);
             reply["dry_run"] = json!(true);
             reply["rolled_back"] = json!(false);
             reply["restore_error"] = json!(restore_error);
@@ -3993,10 +4108,15 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    // What the steps leave, for a rollback that takes back no one else's change.
+    let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b, steps) {
             Ok(v) => match v["checkpoint"].as_u64() {
-                Some(id) => Some(id),
+                Some(id) => {
+                    own = OwnSteps::begin(b);
+                    Some(id)
+                }
                 None => {
                     return BatchOutcome::err(json!(
                         "batch: `dry_run: true` requires edit.checkpoint to roll back the design, but the backend returned no checkpoint id"
@@ -4060,7 +4180,7 @@ fn batch_run(
                 }
                 return match dry_checkpoint {
                     // The app names the features its batch left failing (`failing`) itself.
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
+                    Some(id) => finish_dry_run(b, id, &OwnSteps::default(), reply, is_err, expect, before.as_ref(), None),
                     None => {
                         let mut reply = reply;
                         if !is_err {
@@ -4128,7 +4248,14 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    // From here the steps go one by one, so someone else can change the design between them.
+    let start = if dry_checkpoint.is_none() && rollback {
+        let (start, from) = Undo::begin(b, steps);
+        own = from;
+        start
+    } else {
+        Undo::None
+    };
     // Every feature's error before the first step, to name the features the batch leaves failing.
     // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
     // switches to another design: feature ids say nothing across designs.
@@ -4149,11 +4276,12 @@ fn batch_run(
             solidcraft_engine::batch_params::BatchRun::Params { steps: indices, changes } => {
                 if ctx.is_cancelled() {
                     let at = indices.first().copied().unwrap_or(results.len());
-                    return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
+                    return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
                 let watch = step_deltas.then(|| step_before(b, &mut last));
                 let combined = solidcraft_engine::batch_params::combined_params(&changes);
                 let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
+                own.ran(b, "parameters.change", r.is_ok());
                 match r {
                     Ok(v) => {
                         if timed {
@@ -4181,7 +4309,7 @@ fn batch_run(
         };
         for i in singles {
             if ctx.is_cancelled() {
-                return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
+                return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
             }
             let Some(step) = steps.get(i) else { continue };
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
@@ -4192,6 +4320,9 @@ fn batch_run(
                 Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
+            if let Some(id) = command {
+                own.ran(b, id, r.is_ok());
+            }
             if timed {
                 rows.push(took.to_json(i, command.unwrap_or_default()));
             }
@@ -4241,9 +4372,9 @@ fn batch_run(
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
+                        return finish_dry_run(b, id, &own, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
                     }
-                    let (went_back, undone) = start.rollback(b, i);
+                    let (went_back, undone, refused) = start.rollback(b, i, &own);
                     // Only a rollback asked for is reported as one.
                     let rolled_back = rollback && went_back;
                     let mut failed = json!({"index": i, "command": command, "error": e});
@@ -4254,7 +4385,7 @@ fn batch_run(
                         failed["still_running"] = json!(true);
                         applied.push(i);
                     }
-                    let reply = json!({
+                    let mut reply = json!({
                         "ok": false,
                         "completed": i,
                         "failed": failed,
@@ -4264,6 +4395,9 @@ fn batch_run(
                         "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                         "results": results,
                     });
+                    if let Some(why) = refused {
+                        reply["rollback_refused"] = json!(why);
+                    }
                     return BatchOutcome::err(with_timings(reply, timed, rows, clock.ms()));
                 }
             }
@@ -4271,7 +4405,7 @@ fn batch_run(
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), failures.as_ref());
+        return finish_dry_run(b, id, &own, reply, false, expect, before.as_ref(), failures.as_ref());
     }
     if let Some(failures) = &failures {
         note_failing(b, failures, &mut reply);
@@ -4334,6 +4468,7 @@ fn note_delta_ms(timed: bool, rows: &mut [Value], ms: f64) {
 fn cancel_batch(
     b: &mut dyn Backend,
     start: Undo,
+    own: &OwnSteps,
     dry_checkpoint: Option<u64>,
     rollback: bool,
     timed: bool,
@@ -4357,12 +4492,12 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None, None);
+        return finish_dry_run(b, id, own, with_timings(reply, timed, rows, total_ms), true, None, None, None);
     }
-    let (went_back, undone) = start.rollback(b, completed);
+    let (went_back, undone, refused) = start.rollback(b, completed, own);
     let rolled_back = rollback && went_back;
     let applied: Vec<usize> = if rolled_back { Vec::new() } else { (0..completed).collect() };
-    let reply = json!({
+    let mut reply = json!({
         "ok": false,
         "cancelled": true,
         "completed": completed,
@@ -4373,6 +4508,9 @@ fn cancel_batch(
         "not_run": (at..steps.len()).collect::<Vec<_>>(),
         "results": results,
     });
+    if let Some(why) = refused {
+        reply["rollback_refused"] = json!(why);
+    }
     BatchOutcome::err(with_timings(reply, timed, rows, total_ms))
 }
 
@@ -4679,11 +4817,17 @@ fn compact_moved_points(o: &mut Map<String, Value>) {
     }
 }
 
+/// Why `check_parameters` left the design as it is. [`own_steps::REFUSED`] offers undo, which here
+/// would first take back the other change.
+const CHANGED_MEANWHILE: &str = "someone else changed the design while the values were tried (or the app finished rebuilding a design saved by \
+     another version), and going back would have removed that change";
+
 /// `check_parameters`: try parameter values and put the design back (#3380). The checkpoint is
 /// taken before anything changes; whatever happens after it, the design is restored, and a
-/// restore that fails is an error saying the values are still in. Every agent session that
-/// changed a parameter to see its effect spent three to five calls on this loop, and one saved
-/// the design with the test values still in it.
+/// restore that fails is an error saying the values are still in. It is not restored when someone
+/// else changed it meanwhile, as that would take their change back ([`OwnSteps`]). Every agent
+/// session that changed a parameter to see its effect spent three to five calls on this loop, and
+/// one saved the design with the test values still in it.
 fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let (changes, reports, narrow) = match check_parameters_args(a) {
         Ok(x) => x,
@@ -4691,31 +4835,38 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     };
     // A name the design has no parameter of is refused before the checkpoint, so nothing
     // changes: `parameters.change` would make one.
-    if let Err(e) = known_parameters(b, &changes) {
-        return text_result(&Value::String(e), true, opts);
-    }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let previous = match known_parameters(b, &changes) {
+        Ok(previous) => previous,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
-    let outcome = try_parameters(b, &changes, &reports, &narrow);
-    let restore = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id}));
-    match (outcome, restore) {
-        (Ok(mut reply), Ok(_)) => {
+    let mut own = OwnSteps::begin(b);
+    let outcome = try_parameters(b, &changes, &reports, &narrow, &mut own);
+    match (outcome, own.go_back(b, id)) {
+        (Ok(mut reply), Ok(())) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)
         }
-        (Err(e), Ok(_)) => text_result(&json!({"error": e, "restored": true, "note": "the design is back as it was"}), true, opts),
+        (Err(e), Ok(())) => text_result(&json!({"error": e, "restored": true, "note": "the design is back as it was"}), true, opts),
         (outcome, Err(restore_error)) => {
             let mut reply = match outcome {
                 Ok(r) => r,
                 Err(e) => json!({"error": e}),
             };
             reply["restored"] = json!(false);
-            reply["restore_error"] = json!(restore_error);
-            reply["note"] = json!(
+            if !previous.is_empty() {
+                reply["previous"] = Value::Object(previous);
+            }
+            // Undo would take back someone else's change first.
+            reply["note"] = json!(if own_steps::explained(&restore_error) {
+                "THE DESIGN MAY STILL HOLD THE TRIED VALUES: read them with parameters.list, and set them back with set_parameter, not undo, before saving"
+            } else {
                 "THE DESIGN STILL HOLDS THE TRIED VALUES: the checkpoint could not be restored. Set them back with set_parameter (or undo) before saving"
-            );
+            });
+            reply["restore_error"] = if restore_error == own_steps::REFUSED { json!(CHANGED_MEANWHILE) } else { json!(restore_error) };
             text_result(&reply, true, opts)
         }
     }
@@ -4782,16 +4933,18 @@ fn check_parameters_args(a: &Map<String, Value>) -> Result<(Map<String, Value>, 
     Ok((changes, reports, ReportScope { bodies, summary }))
 }
 
-/// Refuse a name the design has no parameter of, before anything changes. An app without
-/// `parameters.list` is not asked; the change itself then tells.
-fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<(), String> {
-    let Ok(list) = exec(b, "parameters.list", json!({})) else { return Ok(()) };
-    let Some(rows) = list["parameters"].as_array() else { return Ok(()) };
+/// Refuse a name the design has no parameter of, before anything changes, and give the expression
+/// each named parameter has now. An app without `parameters.list` is not asked; the change itself
+/// then tells.
+fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let Ok(list) = exec(b, "parameters.list", json!({})) else { return Ok(Map::new()) };
+    let Some(rows) = list["parameters"].as_array() else { return Ok(Map::new()) };
     let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
     let shown = |n: &str| format!("`{}`", n.chars().take(64).collect::<String>());
     let unknown: Vec<String> = changes.keys().filter(|n| !names.contains(&n.as_str())).map(|n| shown(n)).collect();
     if unknown.is_empty() {
-        return Ok(());
+        let named = rows.iter().filter_map(|r| Some((r["name"].as_str()?, r["expression"].as_str()?)));
+        return Ok(named.filter(|(name, _)| changes.contains_key(*name)).map(|(name, now)| (name.to_owned(), json!(now))).collect());
     }
     let user: Vec<String> = rows.iter().filter(|r| r["source"] == "user").filter_map(|r| r["name"].as_str()).take(40).map(shown).collect();
     let have = if user.is_empty() { "no user parameters".to_string() } else { format!("user parameters {}", user.join(", ")) };
@@ -4800,8 +4953,14 @@ fn known_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result
 
 /// Apply the values and read back what was asked for: what each parameter is now, the
 /// features rebuilt, and the reports.
-fn try_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, reports: &[&str], scope: &ReportScope) -> Result<Value, String> {
-    let (values, recomputed) = apply_parameters(b, changes)?;
+fn try_parameters(
+    b: &mut dyn Backend,
+    changes: &Map<String, Value>,
+    reports: &[&str],
+    scope: &ReportScope,
+    own: &mut OwnSteps,
+) -> Result<Value, String> {
+    let (values, recomputed) = apply_parameters(b, changes, own)?;
     let mut reply = json!({"set": changes, "values": values, "recomputed": recomputed});
     // The bodies and each feature's state: one cheap read serves `errors` and `cylinders`.
     let design = if reports.iter().any(|r| *r != "measure") || scope.bodies.is_some() {
@@ -4858,15 +5017,19 @@ fn try_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, reports: &[
 /// without `changes` (it asks for `name`, or refuses the key) gets one `parameters.change` per
 /// name instead; any other refusal (an expression that does not evaluate) is the error. Returns
 /// each parameter's value now and the features rebuilt.
-fn apply_parameters(b: &mut dyn Backend, changes: &Map<String, Value>) -> Result<(Map<String, Value>, Value), String> {
-    let combined = solidcraft_engine::batch_params::combined_params(changes);
-    match exec(b, "parameters.change", combined) {
+fn apply_parameters(b: &mut dyn Backend, changes: &Map<String, Value>, own: &mut OwnSteps) -> Result<(Map<String, Value>, Value), String> {
+    let mut change = |params: Value| {
+        let reply = exec(b, "parameters.change", params);
+        own.ran(b, "parameters.change", reply.is_ok());
+        reply
+    };
+    match change(solidcraft_engine::batch_params::combined_params(changes)) {
         Ok(v) => Ok((v["changed"].as_object().cloned().unwrap_or_default(), v["recomputed"].clone())),
         Err(e) if e.contains("`name`") || e.contains("`changes`") => {
             let mut values = Map::new();
             let mut recomputed = 0u64;
             for (name, expression) in changes {
-                let v = exec(b, "parameters.change", json!({"name": name, "expression": expression}))?;
+                let v = change(json!({"name": name, "expression": expression}))?;
                 values.insert(name.clone(), v["value"].clone());
                 recomputed += v["recomputed"].as_u64().unwrap_or(0);
             }
@@ -5113,6 +5276,10 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         for (k, v) in &shown {
             params[*k] = v.clone();
+        }
+        // The view was fitted to the design; this picture shows other bodies than it does.
+        if !shown.is_empty() && (a.get("fit").and_then(Value::as_bool) == Some(true) || str_arg(a, "view") == Some("fit")) {
+            params["fit"] = json!(true);
         }
         b.call("ui.render", params)
     };
