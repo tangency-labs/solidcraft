@@ -346,6 +346,23 @@ fn point_lies_on_face_answers_through_solidcore() {
     assert_eq!(body.point_lies_on_face(99, Vec3::ZERO, 1e-6).unwrap(), None);
 }
 
+/// A cube's six faces asked in one go: each answer is a point of its own face with the direction
+/// out of the cube there, in the order asked.
+#[test]
+fn points_inside_faces_come_with_their_normals() {
+    let body = cube(10.0);
+    let faces: Vec<usize> = (0..6).rev().collect();
+    let found = body.points_inside_faces(&faces).unwrap();
+    assert_eq!(found.len(), 6);
+    for (&face, found) in faces.iter().zip(&found) {
+        let (p, n) = found.expect("a point and a normal");
+        assert!((p.dot(n) - 10.0).abs() < 1e-9, "face {face}: {p:?} {n:?}");
+        assert!(p.dist(body.point_inside_face(face).unwrap()) < 1e-9, "face {face}");
+        assert!(n.dist(body.face_normal_at(face, p).unwrap().unwrap()) < 1e-12, "face {face}");
+    }
+    assert!(body.points_inside_faces(&[99]).is_err());
+}
+
 #[test]
 fn face_normal_at_answers_through_solidcore() {
     // The query itself is tested in solidcore-ops (`measure.rs`); this is the wrapper. On the

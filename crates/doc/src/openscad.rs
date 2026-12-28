@@ -1102,16 +1102,14 @@ impl<'a> Test<'a> {
             Some((now, old)) => (0..count).filter(|i| now.get(*i).is_none_or(|b| !old.contains(b))).collect(),
             None => (0..count).collect(),
         };
-        let mut beside = Vec::new();
-        for &face in looked_at.iter().step_by(looked_at.len().div_ceil(FACES_TESTED).max(1)) {
-            go_on()?;
-            // A face without such a point or normal is covered by the others and by the spread.
-            if let Ok(p) = body.point_inside_face(face)
-                && let Ok(Some(n)) = body.face_normal_at(face, p)
-            {
-                beside.extend(csg::either_side(p, n, aside).into_iter().zip([false, true]));
-            }
-        }
+        let asked: Vec<usize> = looked_at.iter().copied().step_by(looked_at.len().div_ceil(FACES_TESTED).max(1)).collect();
+        go_on()?;
+        // A face without such a point or normal is covered by the others and by the spread.
+        let found = match body.points_inside_faces(&asked) {
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            found => found.unwrap_or_default(),
+        };
+        let beside = found.into_iter().flatten().flat_map(|(p, n)| csg::either_side(p, n, aside).into_iter().zip([false, true])).collect();
         let bounds = body.exact_bounds()?;
         let went = faces.map(|(now, old)| {
             let now: BTreeSet<Box3> = now.iter().copied().collect();

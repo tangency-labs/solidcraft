@@ -3827,6 +3827,36 @@ impl Body {
         })?
     }
 
+    /// [`Body::face_internal_point`] for each of `faces`, in their order, under one lock and one
+    /// rollback snapshot of the body. A face the kernel finds no point in is `None`, and the
+    /// others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past `order.faces`; a cancel, or the work budget spent
+    /// (the body is rolled back).
+    pub fn internal_points_of_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+    ) -> Result<Vec<Option<[f64; 3]>>> {
+        let faces = faces
+            .iter()
+            .map(|&face| order::face(order, face))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("internal_points_of_faces", self, |k, b| {
+            let mut out = Vec::new();
+            for &f in &faces {
+                k.check_cancelled("internal_points_of_faces")?;
+                match face_internal_point(k, b, f).map_err(status) {
+                    Ok(p) => out.push(Some(array(p)).filter(|p| p.iter().all(|x| x.is_finite()))),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Err(_) => out.push(None),
+                }
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// Points strictly inside this solid's material, at most one under each face, from at most
     /// `max` faces spread over its face list (the kernel's
     /// [`solidcore::query::api_queries::material_points`]). They lie in the walls of a hollow

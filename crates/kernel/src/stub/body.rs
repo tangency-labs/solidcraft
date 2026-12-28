@@ -1437,6 +1437,14 @@ impl Body {
         refused("Body::point_inside_face")
     }
 
+    /// A point inside each of `faces`, with the outward normal there.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self, _faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        refused("Body::points_inside_faces")
+    }
+
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {

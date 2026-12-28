@@ -2323,6 +2323,12 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     let mut sides = std::collections::BTreeSet::new();
     for (f, &p) in pts.iter().enumerate() {
         assert_eq!(b.face_internal_point(&order, f).unwrap(), p, "face {f}");
+        // The same one when it is asked for among others, in the order they are asked.
+        assert_eq!(
+            b.internal_points_of_faces(&order, &[f, 0]).unwrap(),
+            [Some(p), Some(pts[0])],
+            "face {f}"
+        );
         assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
         assert_eq!(
             b.classify_point(p).unwrap(),
@@ -2359,6 +2365,10 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
 
     assert_eq!(b.face_internal_point(&order, 6), Err(Error::Argument));
     assert_eq!(
+        b.internal_points_of_faces(&order, &[0, 6]),
+        Err(Error::Argument)
+    );
+    assert_eq!(
         b.face_internal_point(&order, usize::MAX),
         Err(Error::Argument)
     );
@@ -2374,6 +2384,10 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     token.cancel();
     assert_eq!(
         cancel::within(&token, || b.face_internal_point(&order, 0)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        cancel::within(&token, || b.internal_points_of_faces(&order, &[0])),
         Err(Error::Cancelled)
     );
     assert_eq!(
