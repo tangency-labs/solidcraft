@@ -91,6 +91,16 @@ pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
 /// (`SmBrep` Test #82), where the gap it would cover is a refusal of its own that names it.
 pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
 
+/// Refuses to go on with a read whose cancel token has fired. The passes over a body's faces that
+/// take most of a read ask before each face, so a cancelled read finishes the face it is on and
+/// starts no other.
+fn go_on() -> R<()> {
+    if solidcore_ops::cancel::is_cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    Ok(())
+}
+
 /// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the
 /// record check measures them (`SmBrep` tests #0 to #3): from the end of its edge's curve, and from
 /// the face's surface where the use's pcurve ends. That is where the check's solve for the
@@ -1748,6 +1758,7 @@ impl<'t> Assembly<'t> {
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         self.faces_ahead();
         for fi in 0..self.faces.len() {
+            go_on()?;
             let mut read = self.face_in_order(fi);
             // A spline face refused while its edges run past its patch is read on the patch
             // continued to them; where that is refused too, it stays as it was.
@@ -1791,6 +1802,8 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
+        // A face the cancel itself stopped has not failed: the read is cancelled, not refused.
+        go_on()?;
         if let Some(first) = first_failure {
             // Every face that failed is named (up to `MAX_NAMED_FAILURES`), the first first.
             let named = if failed > 1 { format!(" ({})", failed_faces.join(", ")) } else { String::new() };
@@ -3319,6 +3332,7 @@ impl<'t> Assembly<'t> {
             if !matches!(face.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }) {
                 continue;
             }
+            go_on()?;
             let label = face.surface.clone();
             let mut edges: Vec<u32> =
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
