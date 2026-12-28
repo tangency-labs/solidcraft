@@ -14,6 +14,7 @@ pub mod blob;
 mod body_transfer;
 mod body_transfer_sheet;
 pub mod bom;
+pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
