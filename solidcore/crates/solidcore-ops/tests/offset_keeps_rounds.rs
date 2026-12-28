@@ -119,3 +119,157 @@ fn half_a_cone_stays_a_cone_when_an_end_moves() {
         }
     }
 }
+
+/// The section of a step, `high` over its floor, that the round `top` on its upper edge and the
+/// round `foot` at its foot add to the sharp one, and how far out from the wall the foot's reaches.
+/// With `top + foot <= high` each lies on the wall, and they add `(foot^2 - top^2) (1 - PI / 4)`.
+/// Else they touch each other, the wall between them gone: the top's centre is `top` behind the
+/// wall and `high - top` up, the foot's `foot` up and `top + foot` from it, so `out` in front of the
+/// wall with `out + top = sqrt((top + foot)^2 - (high - top - foot)^2)`. Each round's height is
+/// integrated over its own stretch, out to the point where they touch.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn two_rounds_on_a_wall(high: f64, top: f64, foot: f64) -> (f64, f64) {
+    if top + foot <= high {
+        return ((foot * foot - top * top) * (1.0 - PI / 4.0), foot);
+    }
+    let (reach, rise) = (top + foot, high - top - foot);
+    let run = (reach * reach - rise * rise).sqrt();
+    let out = run - top;
+    // the area under a circle of radius `r` between 0 and `x` across from its centre
+    let under = |r: f64, x: f64| (x * (r * r - x * x).sqrt() + r * r * (x / r).asin()) / 2.0;
+    let (across_top, across_foot) = (run * top / reach, run * foot / reach);
+    // from the wall's plane: what the top round leaves behind it, `top` across, less the block's,
+    // and the foot's, over the floor
+    let of_top = (high - top) * across_top + under(top, across_top);
+    let of_foot = foot * across_foot - under(foot, across_foot);
+    (of_top + of_foot - high * top, out)
+}
+
+/// What a hole of radius 3 about `y` takes out of a floor 20 thick and of a round `foot` that rises
+/// from it at `from` on: `2 sqrt(9 - (t - y)^2)` across at `t`, with `t = y + 3 sin(a)`.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn bored_through(y: f64, from: f64, foot: f64) -> f64 {
+    let steps = 200_000;
+    let wide = PI / f64::from(steps);
+    (0..steps)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * wide - PI / 2.0;
+            let up = (y + 3.0 * a.sin() - from).max(0.0);
+            let high = 20.0 + foot - (foot * foot - up * up).sqrt();
+            18.0 * a.cos() * a.cos() * high * wide
+        })
+        .sum()
+}
+
+/// solidcraft#42399: a 60 x 80 plate, 20 thick, with a step from y = 40 on, 40 high, a round of 12
+/// on its upper edge and one of 9 at its foot. Lowered by 25 the wall is 15 high and the two meet:
+/// the foot's rolls on over the top one. It stayed where it was, with a ledge where the top one came
+/// down on it, or the move was refused. A hole through the floor clear of the foot's round changes
+/// nothing, and one through the round at the foot is cut through it where it comes to lie.
+#[test]
+fn a_step_lowered_until_its_two_rounds_meet_has_the_foot_s_roll_over_the_top_one() {
+    for (high, top, foot, down) in [
+        (40.0, 12.0, 9.0, 25.0),
+        (40.0, 12.0, 9.0, 27.5),
+        (43.0, 20.0, 16.0, 9.0),
+        (30.0, 6.0, 14.0, 12.0),
+        // they still have room, and just touch
+        (40.0, 12.0, 9.0, 10.0),
+        (40.0, 12.0, 9.0, 19.0),
+    ] {
+        for hole in [None, Some(8.0), Some(30.0), Some(35.5)] {
+            let plate = make_box([0.0; 3], [60.0, 80.0, 20.0]).unwrap();
+            let step = make_box([0.0, 40.0, 0.0], [60.0, 40.0, 20.0 + high]).unwrap();
+            let mut b = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
+            for (z, r) in [(20.0 + high, top), (20.0, foot)] {
+                let e = common::edge_at(&b, [30.0, 40.0, z]);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            }
+            if let Some(y) = hole {
+                let bore = make_cylinder([30.0, y, -1.0], 3.0, 80.0).unwrap();
+                b = boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap();
+            }
+            let what = format!("{high} high, rounds {top} and {foot}, down {down}, hole {hole:?}");
+            let volume = |high: f64| {
+                let (more, out) = two_rounds_on_a_wall(high, top, foot);
+                let bored = hole.map_or(0.0, |y| bored_through(y, 40.0 - out, foot));
+                60.0 * (80.0 * 20.0 + 40.0 * high + more) - bored
+            };
+            let faces = b.counts().unwrap()[0];
+            let near = |b: &Body, high: f64| {
+                let got = b.volume(1e-10).unwrap();
+                assert!(
+                    (got - volume(high)).abs() < 1e-6,
+                    "{what}: {got}, not {}",
+                    volume(high)
+                );
+            };
+            near(&b, high);
+            let low = moved(&b, [30.0, 79.0, 20.0 + high], -down);
+            near(&low, high - down);
+            // where they touch the wall between them is gone
+            let gone = usize::from(top + foot >= high - down);
+            assert_eq!(low.counts().unwrap()[0], faces - gone, "{what}");
+        }
+    }
+}
+
+/// The same step with a hole that touches the edge of the round at its foot: that round
+/// cannot come off, and the move that needs it to is refused, the part left as it was. It was made
+/// with the round as it lay. A move that leaves both their room is made.
+#[test]
+fn a_step_whose_foot_round_a_hole_cuts_is_not_lowered_onto_it() {
+    let plate = make_box([0.0; 3], [60.0, 80.0, 20.0]).unwrap();
+    let step = make_box([0.0, 40.0, 0.0], [60.0, 40.0, 60.0]).unwrap();
+    let b = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
+    for (z, r) in [(60.0, 12.0), (20.0, 9.0)] {
+        let e = common::edge_at(&b, [30.0, 40.0, z]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    }
+    let bore = make_cylinder([30.0, 34.0, -1.0], 3.0, 40.0).unwrap();
+    let b = boolean(b, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let was = b.volume(1e-10).unwrap();
+    let low = moved(&b, [30.0, 79.0, 60.0], -10.0);
+    let got = low.volume(1e-10).unwrap();
+    assert!(
+        (was - got - 60.0 * 40.0 * 10.0).abs() < 1e-6,
+        "{was} to {got}"
+    );
+    let order = b.to_record().unwrap().1;
+    let f = b
+        .face_at(&order, [30.0, 79.0, 60.0], 1e-3)
+        .unwrap()
+        .unwrap();
+    assert!(offset_faces(&b, &order, &[f], -25.0).is_err());
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), was.to_bits());
+}
+
+/// Two rounds on the edges of one side of a plate, and two in the corners of a step's recess, whose
+/// wall gets too low for both: there is no part with both, and none was built from new. The move is
+/// refused, the part left as it was; it came out with one round cut off by the other.
+#[test]
+fn a_wall_too_low_for_the_rounds_on_both_its_edges_is_not_made() {
+    for recess in [false, true] {
+        let mut b = make_box([0.0; 3], [60.0, 60.0, 30.0]).unwrap();
+        if recess {
+            let more = make_box([-30.0, 0.0, -20.0], [90.0, 60.0, 80.0]).unwrap();
+            b = boolean(more, b, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        for (z, r) in [(30.0, 7.0), (0.0, 11.0)] {
+            let e = common::edge_at(&b, [0.0, 30.0, z]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        }
+        let was = b.volume(1e-10).unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b
+            .face_at(&order, [59.0, 30.0, 30.0], 1e-3)
+            .unwrap()
+            .unwrap();
+        let sign = if recess { 1.0 } else { -1.0 };
+        for lower in [12.5, 14.0, 17.0] {
+            let made = offset_faces(&b, &order, &[f], sign * lower);
+            assert!(made.is_err(), "recess {recess}, {lower} lower");
+            assert_eq!(b.volume(1e-10).unwrap().to_bits(), was.to_bits());
+        }
+    }
+}

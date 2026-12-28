@@ -978,7 +978,9 @@ blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFaces
 back on the edges its removal made. Its two faces can also meet along an edge it was never on (a notch
 cuts a rim into two stretches, one of them rounded): that edge, known by its curve from before the
 removal, stays sharp (`sharp_edges_of`, solidcraft#38796), and a blend that ends part way along such
-an edge is refused. A named
+an edge is refused. Where the round on a wall's top edge would, once moved, run into the one at its
+foot, that one comes off too and goes back on after it, rolling on over it, as on the part made at its
+new size (`rounds_met_on_the_wall`, solidcraft#42399). A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
