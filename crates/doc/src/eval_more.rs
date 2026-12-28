@@ -1961,6 +1961,16 @@ fn convert_to_sheet(
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
+    // Converting reads no thickness of the body's own: a solid plate that gets another one says
+    // so, as Recognize does (#42603). A body that is no plate of one thickness says nothing.
+    if keep_body.is_some()
+        && !mb.is_surface()
+        && let crate::SheetFaces::Picked(points) = faces
+        && let Ok(own) = crate::measure_sheet_body(&mb, points.first().copied(), &[], &to_world).map(|m| m.thickness)
+        && (own - sheet.thickness).abs() > 1e-6
+    {
+        append_warning(warning, format!("the body is {own:.3} mm thick: the sheet is the rule's {:.3} mm", sheet.thickness));
+    }
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
     if keep_body.is_none()

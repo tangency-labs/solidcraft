@@ -3025,3 +3025,14 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
         assert!((volume(&mut s) - 15285.929).abs() < 0.01, "{file:?}: {}", volume(&mut s));
     }
 }
+
+/// #42603: a solid plate that comes out thinner or thicker than it was says so.
+#[test]
+fn converting_a_plate_of_another_thickness_than_the_rule_says_so() {
+    for (height, told) in [(3.0, true), (2.5, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let out = run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, height]}));
+        assert_eq!(out.to_string().contains("the body is 3.000 mm thick: the sheet is the rule's 2.500 mm"), told, "{height}: {out}");
+    }
+}
