@@ -5795,6 +5795,8 @@ mod tests {
             ("cosmetic_threads", json!(true)),
             ("forms_compact_editor", json!(false)),
             ("forms_compact_editor", json!(true)),
+            ("press_pull_extrudes_faces", json!(false)),
+            ("press_pull_extrudes_faces", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -8579,6 +8581,7 @@ mod tests {
             ("browser_eye_left", json!(true), PAGE_LAYOUT),
             ("browser_components_open", json!(true), PAGE_LAYOUT),
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
+            ("browser_open_to_pick", json!(false), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
@@ -14042,6 +14045,22 @@ mod tests {
     }
 
     #[test]
+    fn freecad_edge_roll_is_independent_and_resets_with_navigation() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"freecad","catia_edge_roll":true})).unwrap();
+        assert!(!old.navigation.freecad_edge_roll && old.navigation.catia_edge_roll);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation","nav":"freecad"}));
+        scroll_to_and_click(&mut h, "prefs:freecad_edge_roll");
+        assert!(h.app.preferences.navigation.freecad_edge_roll && !h.app.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.navigation.freecad_edge_roll && !restored.preferences.navigation.catia_edge_roll);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.navigation.freecad_edge_roll);
+    }
+
+    #[test]
     fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
         let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
         assert!(!old.navigation.prefer_option_drag_rotation);
@@ -17102,6 +17121,23 @@ mod settings_search_tests {
             h.app.preferences.language = "en".into();
             // The plugin limits are folded away by default: unfolded, their fields are read too.
             h.app.preferences.plugin_limits_expanded = true;
+            // Complete discovery before opening Assistant so the agent row never depends on installed tools or timing.
+            #[cfg(not(target_arch = "wasm32"))]
+            if page == crate::prefs::PAGE_ASSISTANT {
+                use crate::agent_chat::discover::{Detection, Found, Login};
+                h.app.agent_chat.detection = Some(Detection {
+                    found: vec![Found {
+                        id: "fixture",
+                        name: "Fixture agent",
+                        argv: vec!["solidcraft-fixture-agent".into(), "--acp".into()],
+                        version: None,
+                        login: Login::Unknown,
+                        problem: None,
+                        install: "",
+                    }],
+                    ..Default::default()
+                });
+            }
             crate::prefs::open_at(&mut h.app, page);
             h.frames(6);
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
@@ -17110,6 +17146,7 @@ mod settings_search_tests {
             let rows = solidcraft_ui_registry::rects("dialog:row:");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             let mut settings = 0;
+            let mut saw_agent_permissions = false;
             for (_, node) in &tree.nodes {
                 let role = node.role();
                 if !matches!(
@@ -17127,6 +17164,9 @@ mod settings_search_tests {
                 settings += 1;
                 let row =
                     rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if role == Role::ComboBox && row == Some("Permissions") {
+                    saw_agent_permissions = true;
+                }
                 if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
                     continue;
                 }
@@ -17139,6 +17179,9 @@ mod settings_search_tests {
                 // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
                 let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
+            }
+            if cfg!(not(target_arch = "wasm32")) && page == crate::prefs::PAGE_ASSISTANT {
+                assert!(saw_agent_permissions, "Assistant did not draw the discovered agent's Permissions dropdown");
             }
             // A build without usage statistics has only a note on the Privacy page.
             let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
@@ -18281,7 +18324,7 @@ mod navigation_file_tests {
         "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
         "radial_context_menu": true, "quick_menu_after_selection": true,
         "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
-        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "zoom_reverse": true, "catia_edge_roll": true, "freecad_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
         "orbit_cursor": false,
         "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
         "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
@@ -18310,7 +18353,7 @@ mod navigation_file_tests {
         assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
         assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
         assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
-        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
+        assert!(n.zoom_reverse && n.catia_edge_roll && n.freecad_edge_roll && !n.maya_horizontal_zoom);
         assert_eq!(n.orbit_around, OrbitAround::Origin);
         assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
         assert_eq!(n.wheel_zoom_speed, 2.5);

@@ -235,7 +235,8 @@ corner of the base (the base runs on past it, like the leg of an L), the rest of
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
-far edge in the flat pattern. The bend and the flange are then free of the base, folded and
+far edge in the flat pattern. Where the corner isn't square the flange's side leans, and the
+slot follows it. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
 against the bend's end. A relief that can't be
@@ -262,6 +263,10 @@ zero or more.
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
  "start_extension":"4 mm","end_extension":"4 mm"}}
 ```
+
+A flange, a path flange or a hem can be long or steep enough to come down through another wall
+of the sheet once it is folded. It is built as asked, and the feature's warning says where the
+two meet: make it shorter, turn it away, or cut the wall back there.
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs

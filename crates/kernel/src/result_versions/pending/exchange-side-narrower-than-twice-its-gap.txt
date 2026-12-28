@@ -1,0 +1,1 @@
+exchange: a side of a solid narrower than twice its edge's gap from a face, which the check refuses, is made one edge (#42563)

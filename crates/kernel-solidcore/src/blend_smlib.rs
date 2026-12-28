@@ -67,7 +67,14 @@ pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fill
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
 /// distance its patch starts along each edge there) are set back ([`crate::fillet_setback`]).
 pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    imp::blend_setback(body, edges, &vec![radius; edges.len()], setbacks)
+    imp::blend_setback(body, Kind::Round(FilletTurn::Mitre), edges, &vec![radius; edges.len()], setbacks)
+}
+
+/// Curvature-continuous rounds ([`fillet_g2`]) whose corners at `setbacks` are set back and
+/// filled by solidcore's setback corner: for these sections its fill meets the rounds, the faces
+/// and its own parts to the second order ([`crate::fillet_g2_with_g2_corners`]).
+pub(crate) fn fillet_g2_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    imp::blend_setback(body, Kind::Curvature, edges, &vec![radius; edges.len()], setbacks)
 }
 
 /// Where the rounds' contact lines meet at the corner nearest `corner` with rounds of `radius`
@@ -385,7 +392,7 @@ mod imp {
         }
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
         Some((eval, e.interval))
     }
 
@@ -706,7 +713,7 @@ mod imp {
 
     /// Rounds with corner setbacks: each corner point picks the body's nearest vertex (within
     /// the pick tolerance), handed to SMLib at that vertex's own position.
-    pub(super) fn blend_setback(body: &Body, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
         let what = "fillet with corner setbacks";
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
@@ -723,8 +730,8 @@ mod imp {
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
         run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| {
             match edge_ids {
-                Some(edge_ids) => b.blend_setback_edges(Blend::Round, edge_ids, sizes, &corners, &distances, tol),
-                None => b.blend_setback(Blend::Round, &picked.points, sizes, &corners, &distances, tol),
+                Some(edge_ids) => b.blend_setback_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
+                None => b.blend_setback(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
             }
             .map(|r| (r, ()))
         })
@@ -2134,6 +2141,51 @@ mod tests {
             let text = e.to_string();
             assert!(!text.contains("equally near to two edges"), "spatial midpoint re-pick refusal: {text}");
             assert!(!text.contains("selection point"), "spatial midpoint re-pick refusal: {text}");
+        }
+    }
+
+    /// tangency-labs/solidcore#3771: an upright inside corner of a plate is rounded or chamfered
+    /// although the plate has a hairline hole elsewhere, between a chord and an arc of radius 6
+    /// that stands 3e-5 or 6.6e-5 off it. The kept body was refused at every size ("Face has
+    /// Coincident Edges", SmFace test #33): the blend left its own tolerance, 4e-5, on an end
+    /// face, and each edge of a face is checked at the face's tolerance or above, so the hole's
+    /// two sides lay within theirs of each other.
+    ///
+    /// The outline turns by a, tan a = 4 / 30.8: a round of radius r fills r^2 (tan(a / 2) - a / 2)
+    /// of the corner, a chamfer d the triangle d^2 sin(a) / 2, each 10 high. The plate has 5 walls,
+    /// the hole's 2 and 2 end faces, with 3 edges a wall; the blend trades the corner's edge for a
+    /// face, two edges along it and one at each end.
+    #[test]
+    fn an_inside_corner_is_blended_beside_a_far_hairline_hole() {
+        use solidcore_record::Seg2;
+
+        let a = 4.0_f64.det_atan2(30.8);
+        let round = |r: f64| 10.0 * r * r * ((a / 2.0).det_tan() - a / 2.0);
+        for sagitta in [3e-5_f64, 6.6e-5] {
+            // sagitta = 12 sin^2(half / 2)
+            let half = 2.0 * (sagitta / 12.0).sqrt().det_asin();
+            let (x, y) = (6.0 * half.det_sin(), 20.0 + 6.0 * half.det_cos());
+            let hole = Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(20.0, 20.0), radius: 6.0, start: std::f64::consts::FRAC_PI_2 + half, sweep: -2.0 * half },
+                    Seg2::Line { a: Vec2::new(20.0 + x, y), b: Vec2::new(20.0 - x, y) },
+                ],
+            };
+            let outline = [Vec2::new(0.0, 0.0), Vec2::new(60.8, 0.0), Vec2::new(60.8, 44.0), Vec2::new(30.0, 40.0), Vec2::new(0.0, 40.0)];
+            let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![hole] }], 0.0, 10.0).unwrap().remove(0);
+            crate::validation::check_kept(&plate).unwrap();
+            assert_eq!((plate.face_count(), plate.edge_count()), (9, 21), "the plate keeps its hole {sagitta} wide");
+            for (what, kind, size, want) in [
+                ("fillet", Kind::Round(FilletTurn::Mitre), 0.5, round(0.5)),
+                ("fillet", Kind::Round(FilletTurn::Mitre), 12.5, round(12.5)),
+                ("chamfer", Kind::Chamfer, 1.0, 5.0 * a.det_sin()),
+            ] {
+                let made = imp::blend(&plate, what, kind, &[Vec3::new(30.0, 40.0, 5.0)], &[size]).unwrap();
+                crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{what} {size} beside a hole {sagitta} wide: {e}"));
+                assert_eq!((made.face_count(), made.edge_count()), (10, 24), "{what} {size}");
+                let added = volume(&made) - volume(&plate);
+                assert!((added - want).abs() < 1e-6, "{what} {size}: {added} added, want {want}");
+            }
         }
     }
 }
