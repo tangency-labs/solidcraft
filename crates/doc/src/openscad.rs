@@ -411,6 +411,7 @@ impl Writer<'_> {
             before.bodies.iter().filter(|b| after.body(&b.name).is_none()).filter_map(|b| self.now.get(&b.name)).map(|(_, s)| s.clone()).collect();
         let ways = if changed.is_empty() { Vec::new() } else { self.ways(f, vals, before) };
         for body in changed {
+            go_on()?;
             // Only solids have an inside to write.
             if body.sheet {
                 self.now.remove(&body.name);
