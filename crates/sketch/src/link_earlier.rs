@@ -65,8 +65,11 @@ impl Sketch {
             let ids = gone.iter().copied().chain(known).filter(|e| !here.contains(e) && seen.insert(*e));
             earlier.insert(curve.clone(), ids.take(MAX_EARLIER).map(str::to_string).collect());
         }
-        let left: BTreeSet<String> = here.into_iter().map(str::to_string).collect();
-        self.earlier_curves.retain(|curve, _| left.contains(curve));
+        // Only the entries of the curves that are gone now. That of one deleted before stays: it says
+        // that the curve left beside it is not the only one that took the place of theirs.
+        for curve in gone_from.into_values().flatten() {
+            self.earlier_curves.remove(curve);
+        }
         self.earlier_curves.extend(earlier);
     }
 }

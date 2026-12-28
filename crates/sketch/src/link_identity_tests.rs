@@ -3035,6 +3035,18 @@ fn a_projected_edge_laid_out_anew_stands_for_the_curves_that_held_it() {
     sk.break_link(&link).unwrap();
     assert_eq!((earlier(&sk, &two[0]), ids(&sk, &link).len()), (gone.clone(), 0));
 
+    // One of the two deleted, the other still took only a part of their place, also after another
+    // projection was laid out anew.
+    let (geom, names) = read(30.0, 2);
+    let other = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+    sk.set_link_curve_edges(&other, &geom, &names);
+    let deleted = sk.curve_index(&two[1]).unwrap();
+    sk.remove_curves(&[deleted]);
+    let (geom, names) = read(35.0, 3);
+    sk.update_link_named(&other, &geom, &names).unwrap();
+    assert_eq!(sk.earlier_curves.len(), 5, "{:?}", sk.earlier_curves);
+    assert_eq!((earlier(&sk, &two[0]), earlier(&sk, &two[1])), (gone.clone(), gone));
+
     // The curves of a link to one edge are all that edge, though such a link names no pieces.
     let edge = LinkSource::Edge { body: "Case".into(), at: Vec3::ZERO };
     let arcs = |n: usize| read(10.0 / n as f64, n).0[..n].to_vec();
