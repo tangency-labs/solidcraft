@@ -542,6 +542,39 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         }
     }
 
+    // What still fails may be a side narrower than twice its edge's gap, which no heal above can take:
+    // they grow no tolerance.
+    if let Some(own) = &latest_check {
+        match crate::tolerance_heal::heal_narrow_sides(&current_body, own) {
+            Ok(Some((body, narrow))) => {
+                let of = |faces: &[usize]| -> Option<(Vec<u64>, Vec<usize>)> {
+                    faces.iter().map(|&f| Some((*current_origin.get(f)?, *current_source.get(f)?))).collect()
+                };
+                let Some((origin, mapped_source)) = of(&narrow.face_source) else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the narrow side heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                summaries.push(narrow.summary());
+                current_body = body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = narrow.check;
+                any_kept = true;
+            }
+            Ok(None) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e @ KernelError::Internal(_)) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::warn!(target: "step", "the narrow side heal of item #{item} failed after earlier heal: {e}");
+            }
+            // the part stands as the heals before left it
+            Err(e) => log::debug!(target: "step", "the narrow side heal of item #{item} could not run: {e}"),
+        }
+    }
+
     if !any_kept {
         return Healed::NotKept;
     }
@@ -1084,7 +1117,7 @@ impl Queue {
     }
 
     fn enqueue_plan_index(&mut self, reader: &super::Reader, plan_idx: usize, batch: &mut Vec<QueuedJob>) {
-        let Some(p) = reader.plan.get(plan_idx) else { return };
+        let Some(p) = reader.plan.get(plan_idx).filter(|_| !reader.set_aside.contains(&plan_idx)) else { return };
         if !self.submitted.insert(p.item) || reader.oriented.contains_key(&p.item) || reader.unreadable.contains_key(&p.item) {
             return;
         }
@@ -1119,8 +1152,9 @@ impl Queue {
                 .iter()
                 .enumerate()
                 .skip(self.next)
-                .filter(|(_, p)| {
-                    seen.insert(p.item)
+                .filter(|(idx, p)| {
+                    !reader.set_aside.contains(idx)
+                        && seen.insert(p.item)
                         && !self.submitted.contains(&p.item)
                         && !reader.oriented.contains_key(&p.item)
                         && !reader.unreadable.contains_key(&p.item)
