@@ -5,7 +5,9 @@
 //! intersected with the tool over the face's UV domain (the planar section for a plane that
 //! reaches over the face, the kernel's one surface/surface intersection otherwise) and the
 //! curves go to the kernel's merge of curves on a surface, with the tool as the intersecting
-//! surface. A failed merge fails the call. A body is split by slicing copies of it with a
+//! surface. A face partition joins away new edges where the target lies on the same side of
+//! the tool on both sides of the edge; an undecided side keeps the merge's result. A failed
+//! merge fails the call. A body is split by slicing copies of it with a
 //! one-face sheet on the tool surface, once with the surface turned over; or with a sheet of
 //! several faces as it is, its surfaces first turned to agree.
 //!
@@ -19,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use solidcore::boolean::api_brep::boolean_with_options;
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
@@ -26,6 +29,7 @@ use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
+use solidcore::query::continuity::{edge_partition, EdgePartition};
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::query::plane_touch;
 use solidcore::query::tool_reach::{sides_meeting, sides_to_continue, Target};
@@ -40,7 +44,8 @@ use solidcore::topology::brep::p2::{is_manifold_solid, is_sheet};
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
 };
-use solidcore::topology::brep::p5::remove_faces_notified;
+use solidcore::topology::brep::p4::{delete_edge, DeleteEnv};
+use solidcore::topology::brep::p5::{remove_faces_notified, remove_topological_joins};
 use solidcore::topology::brep::p9::{orient_sheet_surfaces, OrientSheetNote};
 use solidcore::topology::brep::planar_section::face_plane_section_curves;
 use solidcore::topology::brep::sheet::sheet_on;
@@ -145,6 +150,153 @@ impl Cut {
         edges: Vec::new(),
         stops_inside: false,
     };
+}
+
+/// Remember the target's own edges and vertices, including the pieces a merge splits from
+/// them, without changing any of its history or application attributes.
+pub(crate) fn tag_partition_boundaries(b: &mut Brep) -> solidcore::Result<()> {
+    let entities: Vec<_> = b
+        .edge_list()
+        .iter()
+        .map(|&e| (EntityRef::Edge(e), 1))
+        .chain(b.vertex_list().iter().map(|&v| (EntityRef::Vertex(v), 2)))
+        .collect();
+    for (e, role) in entities {
+        b.add_attribute(
+            e,
+            Attribute::long(ids::PARTITION_BOUNDARY, role, Behavior::Copy),
+        )?;
+    }
+    Ok(())
+}
+
+/// The candidate edges that do not descend from an original boundary.
+pub(crate) fn new_partition_edges(b: &Brep, candidates: &[EdgeId]) -> Vec<EdgeId> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|&e| {
+            !b.entity_attributes(EntityRef::Edge(e))
+                .iter()
+                .any(|(_, a)| a.attribute_id() == ids::PARTITION_BOUNDARY)
+        })
+        .collect()
+}
+
+/// Remove the temporary boundary tags after a partition.
+pub(crate) fn clear_partition_boundaries(b: &mut Brep) -> solidcore::Result<()> {
+    let entities: Vec<_> = b
+        .edge_list()
+        .iter()
+        .map(|&e| EntityRef::Edge(e))
+        .chain(b.vertex_list().iter().map(|&v| EntityRef::Vertex(v)))
+        .collect();
+    for e in entities {
+        let marks: Vec<_> = b
+            .entity_attributes(e)
+            .iter()
+            .filter(|(_, a)| a.attribute_id() == ids::PARTITION_BOUNDARY)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in marks {
+            b.remove_attribute(e, h)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove only new contact edges of a partition. An undecided relation keeps the edge;
+/// several cutting faces must all agree that it is a contact or lie away from it. Ordinary
+/// imprints never call this: their contact edges are part of their result.
+pub(crate) fn remove_partition_contacts(
+    k: &mut Kernel,
+    b: &mut Brep,
+    new_edges: &[EdgeId],
+    tools: &[(Surface, Extent2d)],
+    keep_face: Option<FaceId>,
+) -> solidcore::Result<Vec<EdgeId>> {
+    let mut contacts = Vec::new();
+    for &e in new_edges {
+        if contacts.contains(&e) {
+            continue;
+        }
+        let mut contact = false;
+        let mut keep = false;
+        for (surface, domain) in tools {
+            match edge_partition(k, b, e, surface, domain)? {
+                EdgePartition::Contact => contact = true,
+                EdgePartition::Away => {}
+                EdgePartition::Cut | EdgePartition::Undecided => {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if contact && !keep {
+            contacts.push(e);
+        }
+    }
+    if !contacts.is_empty() {
+        let mut ends = Vec::new();
+        for &e in &contacts {
+            let (start, end) = solidcore::topology::edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                let original = b
+                    .entity_attributes(EntityRef::Vertex(v))
+                    .iter()
+                    .any(|(_, a)| {
+                        a.attribute_id() == ids::PARTITION_BOUNDARY && a.long_value() == Some(2)
+                    });
+                if !original && !ends.contains(&v) {
+                    ends.push(v);
+                }
+            }
+        }
+        edit_brep(k, b, |k, b, scope| {
+            for &e in &contacts {
+                let faces = solidcore::topology::edge::faces(b, e, None)?;
+                let keep = keep_face.filter(|f| faces.contains(f));
+                delete_edge(k, b, &mut DeleteEnv::from_notify(scope.env), e, keep)?;
+            }
+            Ok(())
+        })?;
+        // A removed contact may have split a boundary edge at each end. Join only those
+        // new vertices, using the kernel's join that preserves every tolerance; original
+        // vertices and the edges of real cuts keep their meaning.
+        remove_topological_joins(k, b, &[], &ends)?;
+        b.refresh_cached_topology();
+    }
+    Ok(contacts)
+}
+
+/// A face partition, with contact edges joined away after the notification scope has
+/// returned the merge's attributes. The raw cut also serves ordinary imprints, which keep
+/// contacts. Marking boundaries separately from ops history preserves the caller's provenance.
+fn partition_face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    tool: &Made,
+    tol: f64,
+) -> solidcore::Result<Result<Cut>> {
+    tag_partition_boundaries(b)?;
+    let mut cut =
+        match with_kernel_callbacks(k, b, |k, b, env| cut_face(k, b, env, face, tool, tol))? {
+            Ok(cut) => cut,
+            Err(e) => return Ok(Err(e)),
+        };
+    let candidates = new_partition_edges(b, &cut.edges);
+    remove_partition_contacts(
+        k,
+        b,
+        &candidates,
+        &[(tool.surface.clone(), tool.domain)],
+        Some(face),
+    )?;
+    cut.made.retain(|f| b.face_list().contains(f));
+    cut.edges.retain(|e| b.edge_list().contains(e));
+    clear_partition_boundaries(b)?;
+    Ok(Ok(cut))
 }
 
 /// Cuts `face` where `tool` meets it ([`Cut`]).
@@ -344,13 +496,13 @@ pub fn split_faces(
         let tol = a.tolerance();
         // the edits notify through the kernel's callbacks with the body's own attributes, so
         // what an application attached follows each cut
-        let cut = with_kernel_callbacks(k, &mut a, |k, a, env| {
+        let cut: solidcore::Result<Result<(usize, bool)>> = (|| {
             let (mut total, mut stops_inside) = (0usize, false);
             for t in &built {
                 for (list, m) in pieces.iter_mut().zip(made.iter_mut()) {
                     let now = list.clone();
                     for f in now {
-                        let cut = match cut_face(k, a, env, f, t, tol)? {
+                        let cut = match partition_face(k, &mut a, f, t, tol)? {
                             Ok(c) => c,
                             Err(e) => return Ok(Err(e)),
                         };
@@ -362,7 +514,7 @@ pub fn split_faces(
                 }
             }
             Ok(Ok((total, stops_inside)))
-        });
+        })();
         a.set_editing_enabled(editing);
         k.context.set_doing_boolean(doing);
         a.refresh_cached_topology();

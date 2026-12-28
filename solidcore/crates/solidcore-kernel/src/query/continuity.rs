@@ -41,6 +41,8 @@ use crate::error::{Result, SolidError};
 use crate::eval::normal_section::normal_section;
 use crate::eval::{Partials, MAX_PARTIAL_ORDER};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
@@ -52,10 +54,14 @@ use crate::nurbs::knots::Side as Span;
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use crate::nurbs::srf_tool::p1::split;
+use crate::query::api_queries::face_classify_uv;
 use crate::query::brep as qbrep;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::topology::edge;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
 use crate::topology::{Brep, EdgeId, FaceId, FaceuseId};
 
 const OP: &str = "query::continuity";
@@ -234,6 +240,147 @@ pub fn point_side(
     } else {
         FaceSide::On
     }))
+}
+
+/// What the target does across an imprinted edge, relative to a cutting surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgePartition {
+    /// The target lies on opposite sides of the cutter beside the edge.
+    Cut,
+    /// The target lies on the same side of the cutter beside the edge.
+    Contact,
+    /// The edge lies off this surface.
+    Away,
+    /// The neighbourhood cannot be placed on both sides.
+    Undecided,
+}
+
+/// Whether a new edge partitions its target across `cutter`. The target has already been
+/// imprinted: its two faces beside the edge contain no further cutter crossings. Read their
+/// sides with the same exact-surface drops as [`point_side`], stepping into each face until
+/// both points lie clear of the tolerance band. A step outside a trimmed face supplies no
+/// evidence: it may have passed another crossing. No intersection-curve label is consulted.
+///
+/// Each edge is asked on its own interval, at seven interior stations. Any crossing keeps
+/// the edge; a contact requires both sides to be decided at every station. Missing geometry,
+/// an unsuccessful query or an exhausted step budget leaves the edge undecided. The samples
+/// rely on the imprint's partition, rather than certifying an arbitrary unsplit curve.
+///
+/// # Errors
+/// A cancellation or an exhausted kernel work budget. Other query failures are undecided.
+pub fn edge_partition(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cutter: &Surface,
+    domain: &Extent2d,
+) -> Result<EdgePartition> {
+    k.check_cancelled(OP)?;
+    match edge_partition_read(k, b, e, cutter, domain) {
+        Err(err) if err.is_cancelled() => Err(err),
+        Err(_) => Ok(EdgePartition::Undecided),
+        answer => answer,
+    }
+}
+
+fn edge_partition_read(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cutter: &Surface,
+    domain: &Extent2d,
+) -> Result<EdgePartition> {
+    let Some(first) = edge::primary_edgeuse(b, e)? else {
+        return Ok(EdgePartition::Undecided);
+    };
+    let Some(second) = eu1::radial(b, first)? else {
+        return Ok(EdgePartition::Undecided);
+    };
+    let (Some(fa), Some(fb)) = (eu1::face(b, first)?, eu1::face(b, second)?) else {
+        return Ok(EdgePartition::Undecided);
+    };
+    if fa == fb {
+        return Ok(EdgePartition::Undecided);
+    }
+    let interval = edge::interval(b, e)?;
+    let tolerance = b
+        .tolerance()
+        .max(b.edge(e)?.tolerance)
+        .max(b.face(fa)?.tolerance)
+        .max(b.face(fb)?.tolerance);
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Ok(EdgePartition::Undecided);
+    }
+    let mut contacts = 0;
+    let mut away = 0;
+    for station in 1..8 {
+        k.check_cancelled(OP)?;
+        let t = interval.evaluate(f64::from(station) / 8.0);
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            return Ok(EdgePartition::Undecided);
+        };
+        let p = curve.evaluate_point(k, t)?;
+        let Some(on) = side(k, cutter, 1.0, p, None)? else {
+            return Ok(EdgePartition::Undecided);
+        };
+        if !domain.contains_point(on.uv, 0.0) || p.distance(on.foot) > tolerance {
+            away += 1;
+            continue;
+        }
+        let mut step = tolerance;
+        let mut decided = false;
+        // A bounded neighbourhood search, as in the radial sector classification. Its
+        // distances grow; the body's tolerance and every face's tolerance stay unchanged.
+        'steps: for _ in 0..24 {
+            k.check_cancelled(OP)?;
+            let mut heights = Vec::new();
+            for (use_, face) in [(first, fa), (second, fb)] {
+                let at =
+                    evaluate_binormal_step_off(k, b, use_, t, step, &StepOffOptions::default())?;
+                match face_classify_uv(k, b, face, at.uv)? {
+                    PointClassType::Face => {}
+                    PointClassType::Edge | PointClassType::Vertex => {
+                        step *= 2.0;
+                        continue 'steps;
+                    }
+                    _ => return Ok(EdgePartition::Undecided),
+                }
+                let Some(off) = side(k, cutter, 1.0, at.point, Some(on.uv))? else {
+                    return Ok(EdgePartition::Undecided);
+                };
+                // A foot held at the edge of the cutter's domain says nothing about its
+                // side, nor does a drop that is not normal to the exact surface.
+                let delta = at.point - off.foot;
+                if !domain.contains_point(off.uv, 0.0)
+                    || delta.cross(off.normal).length() > tolerance
+                {
+                    return Ok(EdgePartition::Undecided);
+                }
+                heights.push(delta.dot(off.normal));
+            }
+            if let [a, c] = heights.as_slice() {
+                if a.abs() > tolerance && c.abs() > tolerance {
+                    if a.is_sign_positive() != c.is_sign_positive() {
+                        return Ok(EdgePartition::Cut);
+                    }
+                    contacts += 1;
+                    decided = true;
+                    break;
+                }
+            }
+            step *= 2.0;
+        }
+        if !decided {
+            return Ok(EdgePartition::Undecided);
+        }
+    }
+    Ok(if contacts == 7 {
+        EdgePartition::Contact
+    } else if away == 7 {
+        EdgePartition::Away
+    } else {
+        EdgePartition::Undecided
+    })
 }
 
 /// The principal curvatures of a face at a point ([`principal_curvatures`]).
@@ -1022,6 +1169,28 @@ mod tests {
     use crate::primitive::api_primitives::create_plane;
     use crate::primitive::api_primitives::{create_cylinder, create_sphere};
     use crate::topology::face::p1::turn_over;
+
+    #[test]
+    fn an_undecided_partition_keeps_cancellation_and_work_budget_errors() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b = create_plane(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
+        let f = b.face_list()[0];
+        let e = b.edge_list()[0];
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let domain = b.face(f).unwrap().uv_domain;
+        // A boundary edge has no target on its other side: no partition verdict.
+        assert_eq!(
+            edge_partition(&k, &mut b, e, &surface, &domain).unwrap(),
+            EdgePartition::Undecided
+        );
+        let token = CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        assert!(edge_partition(&k, &mut b, e, &surface, &domain).is_err_and(|e| e.is_cancelled()));
+        k.set_cancel_token(CancelToken::with_fuel(0));
+        assert!(edge_partition(&k, &mut b, e, &surface, &domain).is_err_and(|e| e.is_out_of_fuel()));
+    }
 
     /// A point above a flat sheet and one below are on its two sides, one on it is on it; the
     /// sheet turned over ([`turn_over`]) swaps the two sides, the point on it still on it, and

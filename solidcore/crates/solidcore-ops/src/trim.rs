@@ -13,9 +13,10 @@
 //! kernel's `SmBrep::RemoveFaces`, with the edges and vertices only they used.
 //!
 //! A sheet is cut by the boolean's imprint of both trimmed boundaries, with its common edge
-//! identities delimiting connected regions. Exact distances to the trimmed faces pick regions
-//! to retain; the remaining faces are removed with the same operation. A split keeps every
-//! region, each as its own copy with the other regions' faces removed. A closed solid cuts a
+//! identities delimiting connected regions where the target changes sides of the cutter.
+//! New edges that only record a contact are joined away. Exact distances to the trimmed faces
+//! pick regions to retain; the remaining faces are removed with the same operation. A split
+//! keeps every region, each as its own copy with the other regions' faces removed. A closed solid cuts a
 //! sheet the same way, its boundary the cutter; then a point may also keep every region on its
 //! side of the solid, each region's side the kernel's classification of the interior points of
 //! its faces against the solid.
@@ -77,7 +78,10 @@ use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::session::{holding_grazes, read_body, run_on, run_taking, with_body};
-use crate::split::{copies_of, curve_ref, MAX_FACES};
+use crate::split::{
+    clear_partition_boundaries, copies_of, curve_ref, new_partition_edges,
+    remove_partition_contacts, tag_partition_boundaries, MAX_FACES,
+};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, PointClass, Result};
 
@@ -368,6 +372,8 @@ fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool>
 /// one), whose regions are cut the same way. `cutter` says what `sheet` must be: one or more
 /// sheets, open or closed, or a closed manifold solid, whose faces cut as a sheet's do. Both
 /// operands are unchanged.
+/// Newly imprinted edges part regions only where the target changes sides of the cutter:
+/// confirmed contacts are removed, while an undecided side keeps the imprint's result.
 ///
 /// Where the cutter crosses an edge twice so close by that one vertex could hold both crossings,
 /// the cut is made with a vertex for each and with one for both, and the valid one is taken; of
@@ -492,6 +498,14 @@ fn sheet_regions_once(
         if let Err(error) = history::tag_edges(&mut a) {
             return Ok(Err(error));
         }
+        tag_partition_boundaries(&mut a)?;
+        let mut tools = Vec::new();
+        for &f in t.face_list() {
+            let f = t.face(f)?;
+            if let Some(s) = &f.surface {
+                tools.push((s.clone(), f.uv_domain));
+            }
+        }
         let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
         let mut cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
             Ok(cut) => cut,
@@ -501,7 +515,12 @@ fn sheet_regions_once(
         // cut grazes an edge of `body`, a cut edge can end at another vertex than its partner
         // on `sheet` and stay unmatched (#39190): the edges the imprint made are cuts too.
         let mut cuts = intersection.intersection_edges;
-        cuts.extend(history::untagged_edges(&cut));
+        let fresh = history::untagged_edges(&cut);
+        cuts.extend(&fresh);
+        let candidates = new_partition_edges(&cut, &cuts);
+        let contacts = remove_partition_contacts(k, &mut cut, &candidates, &tools, None)?;
+        cuts.retain(|e| !contacts.contains(e));
+        clear_partition_boundaries(&mut cut)?;
         if let Err(error) = history::clear(&mut cut) {
             return Ok(Err(error));
         }

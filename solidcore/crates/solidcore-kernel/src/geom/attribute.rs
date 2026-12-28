@@ -210,6 +210,9 @@ pub mod ids {
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
     /// region selection, and removed immediately after.
     pub const OFFSET_VOID_ORIENT: u64 = 144;
+    /// A boundary present before a partition: 1 on an edge, 2 on a vertex, copied to its
+    /// pieces. Removed after the partition joins away newly inserted surface contacts.
+    pub const PARTITION_BOUNDARY: u64 = 146;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.

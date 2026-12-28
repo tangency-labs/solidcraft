@@ -1,0 +1,2 @@
+| crates/engine/src/tests/fixtures/trim-by-a-surface-that-also-touches-0.76.0.sc | SolidCraft contributors | original test design (a flat sheet trimmed by an extruded cubic that touches it on one line and crosses it on another), made with SolidCraft 0.76.0; no third-party geometry | MIT OR Apache-2.0 |
+| crates/engine/src/tests/fixtures/trim-by-a-pipe-that-only-touches-0.76.0.sc | SolidCraft contributors | original test design (a flat sheet trimmed by a round surface resting on it), made with SolidCraft 0.76.0; no third-party geometry | MIT OR Apache-2.0 |

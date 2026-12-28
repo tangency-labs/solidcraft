@@ -3370,3 +3370,37 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
         }
     }
 }
+
+/// A sheet SolidCraft 0.76.0 trimmed along a line where the cutting surface only touches it opens
+/// as saved, says that it came out differently, and Undo shows this build's sheet.
+///
+/// `trim-by-a-surface-that-also-touches-0.76.0.sc`: an 8 x 10 flat, x from -4 to 4, trimmed by
+/// `z = x^2 (x - 2)` keeping x = -1. The surface touches at x = 0 and crosses at x = 2 only, so
+/// `(2 + 4) 10 = 60` is kept; 0.76.0 stopped at the touch and kept `4 x 10 = 40`.
+///
+/// `trim-by-a-pipe-that-only-touches-0.76.0.sc`: a 40 x 30 flat trimmed by a pipe of radius 8
+/// resting on it along x = 0. 0.76.0 kept half of it, `20 x 30 = 600`. The pipe crosses nowhere, so
+/// the trim is refused now and the flat stays whole, `40 x 30 = 1200`.
+#[test]
+fn a_sheet_0_76_0_trimmed_at_a_touch_is_kept_and_told() {
+    let area = |s: &Session| {
+        let state = s.model.state();
+        solidcraft_kernel::measure(&state.body("Flat").unwrap().body).unwrap().area
+    };
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("does not part"));
+    for (file, saved, want, refuses) in
+        [("trim-by-a-surface-that-also-touches-0.76.0.sc", 40.0, 60.0, false), ("trim-by-a-pipe-that-only-touches-0.76.0.sc", 600.0, 1200.0, true)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut window = windowed();
+        window.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!((area(&window) - saved).abs() < 1e-4, "{file}, shown as saved: {}", area(&window));
+        let said = window.settle_recheck(true).join(" ");
+        assert!(said.contains("Flat") && said.contains("came out differently"), "{file}: {said}");
+        assert!((area(&window) - saved).abs() < 1e-4, "{file}, kept as saved: {}", area(&window));
+        window.execute("edit.undo", &json!({})).unwrap();
+        assert!((area(&window) - want).abs() < 1e-4, "{file}, Undo shows the rebuilt sheet: {}", area(&window));
+        assert_eq!(refused(&window), refuses, "{file}: {:?}", window.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        crate::wait_for_kept_designs();
+    }
+}

@@ -16377,6 +16377,111 @@ mod tests {
         assert!((area(&s, "Floor") - 30.0).abs() < 1e-9, "an explicit face still extends that face");
     }
 
+    fn partition_point([x, y, z]: [f64; 3], turned: bool) -> [f64; 3] {
+        if turned { [z + 11.0, x - 7.0, y + 13.0] } else { [x, y, z] }
+    }
+
+    fn partition_frame(x: [f64; 3], y: [f64; 3], turned: bool) -> Value {
+        let dir = |[x, y, z]: [f64; 3]| if turned { [z, x, y] } else { [x, y, z] };
+        json!({"origin": partition_point([0.0; 3], turned), "x_dir": dir(x), "y_dir": dir(y)})
+    }
+
+    fn partition_flat(s: &mut Session, w: f64, h: f64, turned: bool) {
+        run(s, "sketch.create", json!({"name": "Flat sketch", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], turned)}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-w / 2.0, 0], "p1": [w / 2.0, h]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Flat sketch", "body_name": "Flat"}));
+    }
+
+    fn partition_round(w: f64, h: f64, r: f64, whole: bool, gap: f64, turned: bool) -> Session {
+        let mut s = Session::default();
+        partition_flat(&mut s, w, h, turned);
+        run(&mut s, "sketch.create", json!({"name": "Round sketch", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], turned)}));
+        let drawn = if whole {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, r + gap], "radius": r}))
+        } else {
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, r + gap], "start": [-r, r + gap], "sweep": 180}))
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"sketch": "Round sketch", "distance": -h, "body_name": "Round"});
+        if !whole {
+            extrude["curves"] = drawn["created"]["curves"].clone();
+        }
+        run(&mut s, "surface.extrude", extrude);
+        s
+    }
+
+    #[test]
+    fn trim_refuses_a_round_surface_that_only_touches_in_either_direction() {
+        for turned in [false, true] {
+            for (w, h, r, whole) in [(40.0, 30.0, 8.0, true), (8.0, 10.0, 5.0, false)] {
+                let mut s = partition_round(w, h, r, whole, 0.0, turned);
+                // A turn and translation preserve area. Flat: 40*30=1200 or 8*10=80;
+                // round: 2*pi*r*h for the pipe and pi*r*h for the half-cylinder strip.
+                let round_area = if whole { 2.0 } else { 1.0 } * std::f64::consts::PI * r * h;
+                for (body, tool, pick, want) in
+                    [("Flat", "Round", [w / 4.0, h / 2.0, 0.0], w * h), ("Round", "Flat", [0.6 * r, h / 2.0, 0.2 * r], round_area)]
+                {
+                    let before = s.doc.to_json();
+                    let result = s.execute("surface.trim", &json!({"body": body, "tool": {"body": tool}, "keep": partition_point(pick, turned)}));
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("does not part"), "{body}: {error}");
+                    assert_eq!(s.doc.to_json(), before, "a refusal preserves the design");
+                    assert!((area(&s, body) - want).abs() < want * 1e-6);
+                }
+                // Giving the flat as a plane uses the face-cutting path instead of a
+                // bounded-sheet imprint, and must give the same refusal.
+                let result = s.execute("surface.trim", &json!({"body": "Round", "plane": {"origin": partition_point([0.0; 3], turned), "normal": if turned { [1, 0, 0] } else { [0, 0, 1] }}, "keep": partition_point([0.6 * r, h / 2.0, 0.2 * r], turned)}));
+                assert!(result.is_err(), "{result:?}");
+                assert!((area(&s, "Round") - round_area).abs() < round_area * 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn trim_distinguishes_a_gap_from_a_pipe_crossing_the_sheet() {
+        for gap in [0.5, -0.5] {
+            let mut s = partition_round(40.0, 30.0, 8.0, true, gap, false);
+            let params = json!({"body": "Flat", "tool": {"body": "Round"}, "keep": [15, 15, 0]});
+            if gap > 0.0 {
+                assert!(s.execute("surface.trim", &params).is_err());
+                assert!((area(&s, "Flat") - 1200.0).abs() < 1e-6);
+            } else {
+                run(&mut s, "surface.trim", params);
+                // x^2+7.5^2=8^2: the right outer rectangle is 30*(20-sqrt(7.75)).
+                let want = 30.0 * (20.0 - 7.75_f64.sqrt());
+                assert!((area(&s, "Flat") - want).abs() < want * 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn trim_keeps_odd_order_crossings_and_removes_only_the_touch_in_a_mixed_cut() {
+        for turned in [false, true] {
+            for (heights, want) in [
+                ([-64.0, 64.0, -64.0, 64.0], 40.0),
+                ([-96.0, 224.0 / 3.0, -160.0 / 3.0, 32.0], 60.0),
+                ([-0.004, -0.004 / 3.0, 0.004 / 3.0, 0.004], 40.0),
+            ] {
+                let mut s = Session::default();
+                partition_flat(&mut s, 8.0, 10.0, turned);
+                run(&mut s, "sketch.create", json!({"name": "Cubic", "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], turned)}));
+                let points: Vec<_> = [-4.0, -4.0 / 3.0, 4.0 / 3.0, 4.0].into_iter().zip(heights).map(|(x, z)| [x, z]).collect();
+                run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "Cubic", "curves": ["s1"], "distance": -10, "body_name": "Tool"}));
+                // x=8t-4 gives the Bernstein heights of x^3, x^3-2x^2 and 0.001x.
+                // The first and last cross at 0 (4*10=40). The middle touches at 0
+                // and crosses at 2 ((2+4)*10=60); that touch leaves no face or edge.
+                run(&mut s, "surface.trim", json!({"body": "Flat", "tool": {"body": "Tool"}, "keep": partition_point([-1.0, 5.0, 0.0], turned)}));
+                assert!((area(&s, "Flat") - want).abs() < want * 1e-6);
+                let st = s.world_state().unwrap();
+                let body = &st.body("Flat").unwrap().body;
+                assert_eq!((body.face_count(), body.edge_count()), (1, 4));
+            }
+        }
+    }
+
     /// A cutting sheet in a component placed 50 mm along X cuts where it is shown. The wall is
     /// drawn at local x = -47 (y from -5 to 15, z from -5 to 5), so it is shown at x = -47 + 50 = 3,
     /// across the root's 10 × 10 floor (x 0 to 10, y 0 to 10): the kept side x > 3 is 7 × 10 = 70.
