@@ -5148,13 +5148,7 @@ fn first_base_offset(kernel: &Kernel, offset: &OffsetSurface) -> Result<FirstBas
     {
         return Ok(FirstBase::Intermediate);
     }
-    let composed = OffsetSurface::new(
-        kernel,
-        total,
-        base.clone(),
-        true,
-        crate::surface::offset_surface::SS_UNKNOWN,
-    )?;
+    let composed = OffsetSurface::new(kernel, total, base.clone(), true, SS_UNKNOWN)?;
     Ok(FirstBase::Composed(composed))
 }
 
