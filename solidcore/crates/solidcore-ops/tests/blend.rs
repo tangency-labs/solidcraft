@@ -6836,6 +6836,47 @@ fn a_variable_round_of_a_closed_rim_starts_at_the_rim_s_point_nearest_the_start(
     }
 }
 
+/// A law with jumps round the top rim of a cylinder (r 20, 60 high, its seam at (20, 0)) starts at
+/// its start point, half a turn from the seam. The law is degree 1 over the knots 0 0 1/4 1/4 3/4
+/// 3/4 1 1 with the radii 4 4 2 2 4 4. The curve's construction takes the mean of the radii at a knot
+/// held more than the degree times, so the round is built with 4 at the start, 3 at a quarter and at
+/// three quarters, and 4 back at the start. Read as given, the radii are flat between the jumps and
+/// the law had no slope, so the start was taken for the seam itself. Started at (-20, 0), the
+/// round's edge on the flat top runs r in from the rim: through 20 - 4 there, and through 20 - 3
+/// opposite, at (17, 0), where the law is 3 from a quarter to three quarters.
+#[test]
+fn a_closed_rim_s_round_whose_law_jumps_starts_half_a_turn_from_the_seam() {
+    all_fixes();
+    // the nearest an edge of `b` comes to `p`
+    let off = |b: &Body, [x, y, z]: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                let near = edge_closest_point(&k, &brep, e, Vec3::new(x, y, z)).unwrap();
+                near.closest.distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let jumps = [0.0, 0.0, 0.25, 0.25, 0.75, 0.75, 1.0, 1.0];
+    fillet_variable_from(
+        &b,
+        e,
+        [-20.0, 0.0, 60.0],
+        1,
+        &jumps,
+        &[4.0, 4.0, 2.0, 2.0, 4.0, 4.0],
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    for p in [[-16.0, 0.0, 60.0], [17.0, 0.0, 60.0]] {
+        let d = off(&b, p);
+        assert!(d < 1e-4, "no edge at {p:?}, {d} off");
+    }
+}
+
 /// A radius law smooth inside a rim that turns only where the rim closes is refused, as before, and
 /// the body left as it was: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex
 /// and 2.5 opposite, on a cylinder's rim. It runs along the rim's length. Read on from another

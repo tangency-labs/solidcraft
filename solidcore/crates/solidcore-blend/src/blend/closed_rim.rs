@@ -62,7 +62,7 @@
 //! Deviations: none (not a port). No recursion.
 
 use crate::blend::chain_seams::uv_exchanged;
-use crate::blend::fillet_law::FilletLaw;
+use crate::blend::fillet_law::{FilletLaw, FilletLawKind};
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
@@ -270,7 +270,8 @@ pub fn start_rim_at(
     // that share: within the vertex's tolerance it is the same round
     let interval = b.edge(rim)?.interval;
     let share = (nearest.parameter - interval.min()) / interval.length();
-    if steepest_slope(degree, knots, radii) * share.min(1.0 - share) <= within {
+    let laid = FilletLaw::of_radii(degree, knots, radii, reversed)?;
+    if steepest_slope(&laid)? * share.min(1.0 - share) <= within {
         return Ok(RimStart::AsLaid);
     }
     let Some(before) = Circle::of(k, b, rim)? else {
@@ -288,21 +289,55 @@ pub fn start_rim_at(
     })))
 }
 
-/// A bound on how steeply the law of `degree`, `knots` and `radii` (as [`FilletLaw::of_radii`] takes
-/// them) changes its radius along the share of its edge: the largest of its derivative's control
-/// radii, `degree (r[i + 1] - r[i]) / (knots[i + degree + 1] - knots[i + 1])`, which the derivative,
-/// a B-spline too, lies between. A pair over knots that coincide, which carries no span, is left
-/// out; not a number where a radius or a knot is not finite, which lays no law as it was.
-fn steepest_slope(degree: usize, knots: &[f64], radii: &[f64]) -> f64 {
+/// A bound on how steeply `law` changes its radius along the share of its edge: the largest of its
+/// derivative's control radii, `degree (r[i + 1] - r[i]) / (t[i + degree + 1] - t[i + 1])`, which
+/// the derivative, a B-spline too, lies between. They are read off the law curve as it is built
+/// (`FilletLaw::of_radii`), whose construction takes the mean of the radii at a knot held more
+/// than the degree times: what the round is built with, not the radii given. Two radii that differ
+/// over knots that coincide, a law that is no B-spline and a knot the curve lacks are an unbounded
+/// slope; a radius or a knot that is not finite makes it not a number. Neither lays a law as it was.
+///
+/// # Errors
+/// Those of reading the law curve's degree, knots and control points.
+fn steepest_slope(law: &FilletLaw) -> Result<f64> {
+    let FilletLawKind::BSpline { law_curve, .. } = &law.kind else {
+        return Ok(f64::INFINITY);
+    };
+    let degree = law_curve.degree()?;
+    let (unique, mults) = law_curve.knots(None)?;
+    let knots: Vec<f64> = unique
+        .iter()
+        .zip(&mults)
+        .flat_map(|(&u, &m)| std::iter::repeat_n(u, m))
+        .collect();
+    let radii: Vec<f64> = law_curve
+        .control_polygon()?
+        .0
+        .iter()
+        .map(|point| point.x)
+        .collect();
     let p = degree as f64;
-    radii
+    Ok(radii
         .iter()
         .zip(radii.iter().skip(1))
         .enumerate()
-        .filter_map(|(i, (r0, r1))| {
-            let last = i.checked_add(degree)?.checked_add(1)?;
-            let span = knots.get(last)? - knots.get(i.checked_add(1)?)?;
-            (span != 0.0).then(|| (p * (r1 - r0) / span).abs())
+        .map(|(i, (r0, r1))| {
+            let last = i.checked_add(degree).and_then(|j| j.checked_add(1));
+            let first = i.checked_add(1);
+            let (Some(hi), Some(lo)) = (
+                last.and_then(|j| knots.get(j)),
+                first.and_then(|j| knots.get(j)),
+            ) else {
+                return f64::INFINITY;
+            };
+            let span = hi - lo;
+            if span != 0.0 {
+                (p * (r1 - r0) / span).abs()
+            } else if r0 == r1 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
         })
         .fold(0.0, |most, slope| {
             if slope.is_nan() || slope > most {
@@ -310,7 +345,7 @@ fn steepest_slope(degree: usize, knots: &[f64], radii: &[f64]) -> f64 {
             } else {
                 most
             }
-        })
+        }))
 }
 
 /// The seams that end at the vertex `v` of `rim`, the whole circle `before`, turned so that the
