@@ -2737,7 +2737,7 @@ fn an_extension_is_replayed_by_the_rule_it_was_made_by() {
         let mut e = serde_json::json!({
             "bodies": {"cone": {"trusted": true}},
             "calls": [{"op": "extend_sheet", "inputs": ["cone"], "outputs": ["longer"], "params":
-                {"distance": 2.0, "how": "natural", "edge": {"picked": [{"index": side}]}}}],
+                {"distance": 2.0, "how": "natural", "edge": {"kind": "edge", "picked": [{"index": side}]}}}],
             "result": [{"made": "longer"}],
             "expected": {"area_mm2": [whole - 1e-3, whole + 1e-3]}
         });
@@ -2764,7 +2764,10 @@ fn an_extension_is_replayed_by_the_rule_it_was_made_by() {
         assert!(made.is_ok(), "{params:?}: {made:?}");
     }
     let bad = area(&[("geodesics_only", serde_json::json!(1))], arcs);
-    assert!(matches!(bad, Err(Stop::Fail(_))), "{bad:?}");
+    assert!(
+        matches!(&bad, Err(Stop::Fail(why)) if why.contains("geodesics_only")),
+        "{bad:?}"
+    );
 }
 
 /// A side kept for a neighbour that a point is near names it; one a point misses names none. A miss that
@@ -2777,8 +2780,8 @@ fn a_kept_side_that_is_a_damaged_miss_fails() {
         let e = serde_json::json!({
             "bodies": {"cone": {"trusted": true}},
             "calls": [{"op": "extend_sheet", "inputs": ["cone"], "outputs": ["longer"], "params":
-                {"distance": 2.0, "how": "natural", "edge": {"picked": [{"index": side}]},
-                 "kept": {"picked": [pick]}}}],
+                {"distance": 2.0, "how": "natural", "edge": {"kind": "edge", "picked": [{"index": side}]},
+                 "kept": {"kind": "edge", "picked": [pick]}}}],
             "result": [{"made": "longer"}],
             "expected": {"body_count": 1}
         });
@@ -2786,13 +2789,19 @@ fn a_kept_side_that_is_a_damaged_miss_fails() {
     };
     let near_none = run(serde_json::json!({"miss": "no edge there"}));
     assert!(near_none.is_ok(), "{near_none:?}");
-    for bad in [
-        serde_json::json!({"miss": 5}),
-        serde_json::json!({"miss": null}),
-        serde_json::json!({"miss": "no edge there", "index": 0}),
+    for (bad, told) in [
+        (serde_json::json!({"miss": 5}), "parameter miss"),
+        (serde_json::json!({"miss": null}), "parameter miss"),
+        (
+            serde_json::json!({"miss": "no edge there", "index": 0}),
+            "pick must hit or miss",
+        ),
     ] {
         let out = run(bad.clone());
-        assert!(matches!(out, Err(Stop::Fail(_))), "{bad}: {out:?}");
+        assert!(
+            matches!(&out, Err(Stop::Fail(why)) if why.contains(told)),
+            "{bad}: {out:?}"
+        );
     }
 }
 
