@@ -3430,6 +3430,15 @@ impl SolveApp {
                     self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
                     self.status_undo = true;
                 }
+                if matches!(id, "sketch.trim" | "sketch.trim.path" | "sketch.break")
+                    && v.get("dry_run").and_then(Value::as_bool) != Some(true)
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Cutting one curve of a sketch pattern leaves all its copies loose too.
+                    self.set_status(tr!(language, "sketch.pattern_released"), false);
+                    // A script can cut a model sketch beside an open drawing, where Undo is the drawing's.
+                    self.status_undo = self.session.history_part().is_none() || self.session.sheet_sketching();
+                }
                 if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
                     && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
                 {
@@ -7778,7 +7787,7 @@ impl SolveApp {
     fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
-                documents::strip_document_param(&req.method, &mut req.params);
+                documents::keep_named_design(&self.session, &mut req);
                 self.dispatch_control_request(ctx, req, target);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
@@ -7841,6 +7850,9 @@ impl SolveApp {
                     && (self.control_checks_waiting || !self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
                 {
                     if self.control_held.len() < MAX_HELD {
+                        if let Some(slot) = self.docs.slot_for_tab(tab_id) {
+                            documents::keep_named_design(&slot.session, &mut req);
+                        }
                         self.control_held.push_back(req);
                     } else {
                         let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
@@ -7850,6 +7862,7 @@ impl SolveApp {
                 self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
                 continue;
             }
+            documents::keep_named_design(&self.session, &mut req);
             // While requests wait held for the checks, a newer one that reads the active design
             // waits behind them; `document.list` reads none and is answered now.
             if self.control_checks_waiting && !control_job::lists_designs(&req) {
@@ -7882,7 +7895,6 @@ impl SolveApp {
                 self.control_checks_waiting = true;
                 continue;
             }
-            documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;
