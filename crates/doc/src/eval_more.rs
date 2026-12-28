@@ -1899,7 +1899,7 @@ fn differences(body: &Body, made: &Body, skip: &[Vec3], meant: &crate::sheet_sur
 /// Whether the work on this thread was asked to stop. A kernel call that ended for another reason (out
 /// of its own fuel, say) is only one that could not tell.
 fn cancelled() -> bool {
-    kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled()
+    crate::progress::stopped()
 }
 
 /// What a warning of the volume leaves out: ", the skipped faces apart", or nothing.

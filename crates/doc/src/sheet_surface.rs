@@ -1186,6 +1186,7 @@ pub(crate) fn planar_boolean(
         |rs: &[Region2]| rs.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).fold(0usize, |n, l| n.saturating_add(l.segs.len()));
     let n = edges(a).saturating_add(edges(b));
     work.charge(n.saturating_mul(n).saturating_mul(16))?;
+    crate::progress::not_stopped("sheet metal")?;
     #[cfg(test)]
     crate::eval::cost_tests::count_flat_boolean();
     Ok(compose_regions(solidcraft_kernel::planar_regions_boolean_with_history(a, b, op, CLOSE)?, a_origins, b_origins, work))

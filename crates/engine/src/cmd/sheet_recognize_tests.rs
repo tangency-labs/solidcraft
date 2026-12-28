@@ -1438,6 +1438,44 @@ fn a_widened_hole_is_not_put_down_to_set_back_flanges() {
     }
 }
 
+/// Review of #40299: cancelled anywhere in Recognize, also while the sheet is compared with the body and
+/// the body is read a second time for that, the command ends with the cancel: never with a warning, nor
+/// with the holes cut as wide as their countersinks open. The body stays as it was.
+#[test]
+fn a_cancelled_recognition_leaves_the_body_as_it_was() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct StopAt(usize, AtomicUsize);
+    impl solidcraft_kernel::watch::Watch for StopAt {
+        fn cancelled(&self) -> bool {
+            self.1.fetch_add(1, Ordering::Relaxed) >= self.0
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let flanges = [(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0), (3, 30.0, 90.0, 8.0)];
+    let mut asked = usize::MAX;
+    for part in 0..=4 {
+        let (mut s, body) = set_back_import(&mut set_back_plate(&flanges), &format!("cancel-{part}"));
+        let bore = json!({"radius": 1.7, "height": 2, "base": [50, 40, -2], "operation": "cut", "targets": [&body]});
+        run(&mut s, "solid.cylinder", bore);
+        let mut cone = json!({"radius": 1.7, "top_radius": 3, "height": 1.3, "base": [50, 40, -1.3], "axis": "Z", "operation": "cut"});
+        cone["targets"] = json!([&body]);
+        run(&mut s, "solid.cone", cone);
+        let before = volume(&mut s);
+        let params = json!({"body": body, "rule": "T", "skip": skipped_side_3()});
+        // The first run is never stopped, and counts the questions.
+        let watch = std::sync::Arc::new(StopAt(if part == 0 { usize::MAX } else { asked / 6 * part }, AtomicUsize::new(0)));
+        let out = solidcraft_kernel::watch::watching(watch.clone(), || s.execute("sheet.recognize", &params));
+        if part == 0 {
+            out.unwrap();
+            asked = watch.1.load(Ordering::Relaxed);
+            continue;
+        }
+        let e = out.unwrap_err().to_string();
+        assert!(e.contains("cancel"), "stopped at {part}/6 of {asked}: {e}");
+        assert!(s.model.state().surface_sheets.is_empty() && volume(&mut s) == before, "stopped at {part}/6 of {asked}: the body stays");
+    }
+}
+
 /// Points on the outer faces of the bend and the wall of [`set_back_plate`]'s 90° flange on side 3:
 /// the bend's cylinder, 6 mm about (4, -6) in y and z, at 45°, and the wall 2 mm off the plate.
 fn skipped_side_3() -> Value {

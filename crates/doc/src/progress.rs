@@ -237,6 +237,18 @@ pub fn cancelled() -> bool {
     CURRENT.with(|c| c.borrow().as_ref().is_some_and(|cur| cur.progress.is_cancelled()))
 }
 
+/// Whether the work on this thread was asked to stop: by the watch over its evaluation, by the
+/// kernel's own watch, or by its stop token.
+pub(crate) fn stopped() -> bool {
+    cancelled() || solidcraft_kernel::watch::cancelled() || solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+}
+
+/// An error once the work on this thread was asked to stop, for the long loops of `what` that no
+/// kernel call would stop.
+pub(crate) fn not_stopped(what: &str) -> crate::Result<()> {
+    if stopped() { Err(solidcraft_kernel::KernelError::Stopped(format!("{what}: cancelled")).into()) } else { Ok(()) }
+}
+
 /// Entered at the start of an evaluation; the guard leaves it.
 pub(crate) struct Evaluation {
     outer: bool,

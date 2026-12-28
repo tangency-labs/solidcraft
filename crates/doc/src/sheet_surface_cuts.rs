@@ -206,6 +206,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
     let mut cone_groups: Vec<ConeGroup> = Vec::new();
     let mut cyl_groups: Vec<CylGroup> = Vec::new();
     for f in 0..q.face_count() {
+        crate::progress::not_stopped("sheet metal")?;
         match face_surface(b, f) {
             Some(FaceSurface::Plane { normal, .. }) => {
                 // Parallel to the panel within the body's tolerance across it: a body built again can
@@ -2971,6 +2972,9 @@ fn onto_panels(
     level: f64,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
+    // Asked between the long steps of each panel's reading: the planar booleans don't stop by
+    // themselves.
+    let not_stopped = || crate::progress::not_stopped("sheet metal").map_err(|e| e.to_string());
     let dev = sk.develop().map_err(|e| e.to_string())?;
     let frames = frames(sk, &dev).map_err(|e| e.to_string())?;
     let (qa, qb) = (Query::of(was), Query::of(now));
@@ -3144,6 +3148,7 @@ fn onto_panels(
     let rest: Option<Vec<usize>> = walls.map(|w| w.iter().copied().filter(|f| !crossing.contains(f)).collect());
     for (p, (panel, frame)) in sk.sheet.panels.iter().zip(&frames).enumerate() {
         let Some(frame) = frame else { continue };
+        not_stopped()?;
         let plane = matches!(panel.surface, Surface::Plane);
         // Unfolded, a roll lies flat: its slab is not its surface's.
         if sk.unfolded && !plane {
@@ -3220,6 +3225,7 @@ fn onto_panels(
         let all = |o: &OnPanel| {
             o.near.iter().chain(&o.far).cloned().chain(o.near_floors.iter().chain(&o.far_floors).map(|x| x.1.clone())).collect::<Vec<_>>()
         };
+        not_stopped()?;
         let mut before_parts = all(&before);
         before_parts.extend(double_countersink_footprint(&before.countersinks, std::slice::from_ref(&sight), t, tol)?);
         let footprint = union(before_parts, tol).map_err(|e| e.to_string())?;
@@ -3254,8 +3260,11 @@ fn onto_panels(
             }
             planar_regions_boolean(&r, &footprint, BoolOp::Intersect, tol).map_err(|e| e.to_string())
         };
+        not_stopped()?;
         let near_raw = within(seen(&after.near, &after.near_floors).map_err(|e| e.to_string())?)?;
+        not_stopped()?;
         let far_raw = within(seen(&after.far, &after.far_floors).map_err(|e| e.to_string())?)?;
+        not_stopped()?;
         let (near, far) = fill_countersinks(near_raw, far_raw, &after.countersinks, &footprint, t, tol)?;
         // Square walls: each face sees material wherever the other does.
         let apart = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map(|r| area(&r)).map_err(|e| e.to_string());
@@ -3314,10 +3323,12 @@ fn onto_panels(
         let (near_floors, far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
         // Faces with the same loops see material at the same places: square walls, unless one
         // leans.
+        not_stopped()?;
         let same_faces = !leaning && same_regions(&near, &far, if slight { tol * 10.0 } else { tol });
         let square = same_faces || (!leaning && off_outline(&near, &far)? <= slack && off_outline(&far, &near)? <= slack);
         // Through: the flat material no face sees any longer, or, where the walls are not
         // square, their shadow; and each bore's band.
+        not_stopped()?;
         let through = if square {
             let gone = match gone_by_loops(&footprint, &near, tol) {
                 Some(gone) => gone,
@@ -3332,6 +3343,7 @@ fn onto_panels(
             };
             let mut kept = Vec::with_capacity(gone.len());
             for g in gone {
+                not_stopped()?;
                 if ours(&g)? {
                     kept.push(g);
                 }
