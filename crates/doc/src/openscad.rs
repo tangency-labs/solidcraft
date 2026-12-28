@@ -37,6 +37,9 @@ const SPREAD_CHANGED: usize = 125;
 const POINTS_BY_FACES: usize = 100_000;
 /// Points the body is asked about at once where the code and a face's direction disagree.
 const ASKED_AT_ONCE: usize = 16;
+/// Joins and cuts by turns nest the solid the code is compared with. Past this many in each other
+/// the body's facets stand for it, which end the nesting before the stack does.
+const DEEPEST: usize = 64;
 /// How far a hole's tool starts above its face, so that no skin is left over it.
 const PROUD: f64 = 0.01;
 
@@ -52,6 +55,8 @@ pub struct ScadFile {
     pub skipped: Vec<String>,
     /// How many points the kernel was asked about, the most of what an export costs.
     pub asked: usize,
+    /// How many solids held each other at most in what the bodies were compared with.
+    pub deepest: usize,
 }
 
 /// A step written as facets: the feature and the body it gave.
@@ -104,6 +109,7 @@ struct Writer<'a> {
     /// The steps written as facets, each with the module that draws them.
     left_out: Vec<(String, ScadLeftOut)>,
     asked: usize,
+    deepest: usize,
 }
 
 /// The bodies of `model` (`only` these, by their names in the world; all when empty) as OpenSCAD
@@ -124,6 +130,7 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         made: BTreeMap::new(),
         left_out: Vec::new(),
         asked: 0,
+        deepest: 0,
     };
     let variables = writer.parameters()?;
     let defs = doc.param_defs();
@@ -220,9 +227,23 @@ fn identifier(text: &str) -> String {
     if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) { format!("p_{out}") } else { out.to_string() }
 }
 
-/// The names in a piece of code.
-fn words(code: &str) -> impl Iterator<Item = &str> {
-    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()))
+/// The names a piece of code reads, each with whether it is called (a module or a function) or is a
+/// variable: `cube` in `cube(r = 2)` is no variable, and `r` there is the name of an argument.
+fn names(code: &str) -> impl Iterator<Item = (&str, bool)> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = code;
+    std::iter::from_fn(move || {
+        loop {
+            let (_, from) = rest.split_at(rest.find(word)?);
+            let (name, after) = from.split_at(from.find(|c| !word(c)).unwrap_or(from.len()));
+            rest = after;
+            let next = after.trim_start();
+            let assigned = next.starts_with('=') && !next.starts_with("==");
+            if name.starts_with(|c: char| c.is_ascii_alphabetic()) && !assigned {
+                return Some((name, next.starts_with('(')));
+            }
+        }
+    })
 }
 
 impl Shape {
@@ -269,7 +290,7 @@ impl Shape {
         }
     }
     fn union(parts: &[Shape]) -> Shape {
-        Shape::of("union", parts, Solid::Union)
+        Shape::of("union", parts, Solid::joined)
     }
 
     /// It with these tools.
@@ -278,7 +299,7 @@ impl Shape {
         match operation {
             Operation::Cut => {
                 parts.extend_from_slice(tools);
-                Shape::of("difference", &parts, Solid::Difference)
+                Shape::of("difference", &parts, Solid::cut)
             }
             Operation::Intersect => {
                 parts.push(Shape::union(tools));
@@ -343,8 +364,7 @@ impl Writer<'_> {
         let mut waits: Vec<usize> = Vec::with_capacity(params.len());
         for (i, (p, ..)) in params.iter().enumerate() {
             go_on()?;
-            let names = p.expr.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-            let reads: BTreeSet<usize> = names.filter_map(|w| at.get(w).copied()).filter(|j| *j != i).collect();
+            let reads: BTreeSet<usize> = expr::references(&p.expr).iter().filter_map(|w| at.get(w.as_str()).copied()).filter(|j| *j != i).collect();
             waits.push(reads.len());
             for j in reads {
                 readers[j].push(i);
@@ -361,8 +381,7 @@ impl Writer<'_> {
                 }
             }
         }
-        // Two that read each other have no value; two that only seem to, by a unit with a
-        // parameter's name, are written as numbers.
+        // Two that read each other have no value; should two still wait here, they are numbers.
         order.extend((0..params.len()).filter(|i| waits[*i] > 0));
         let mut taken: BTreeSet<String> = [
             "module", "function", "if", "else", "for", "let", "each", "true", "false", "undef", "use", "include", "assert", "echo", "PI", "facets",
@@ -465,7 +484,9 @@ impl Writer<'_> {
                     self.made.entry(f.id).or_insert_with(|| way.clone());
                     self.modules.push(Module { name: name.clone(), comment, code: shape.code });
                     self.plain.insert(body.name.clone(), name.clone());
-                    shape.solid
+                    let depth = shape.solid.depth();
+                    self.deepest = self.deepest.max(depth);
+                    if depth > DEEPEST { facets(&body.body)?.1 } else { shape.solid }
                 }
                 None => {
                     self.left_out.push((name.clone(), ScadLeftOut { feature: f.name.clone(), body: body.name.clone() }));
@@ -827,10 +848,14 @@ impl Writer<'_> {
     /// `shape` at each of the placements, as a loop.
     fn loops(&self, vals: &BTreeMap<String, Value>, shape: &Shape, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Shape> {
         let copies = mats.iter().map(|m| shape.at(m)).collect::<Option<Vec<Shape>>>()?;
-        if let [only] = copies.as_slice() {
+        let only = <&[Shape; 1]>::try_from(copies.as_slice()).ok();
+        // One copy is a loop too where its count or its step may change.
+        let repeats = only.is_none() || matches!(pattern, Some(PatternKind::Rectangular { .. } | PatternKind::Circular { .. }));
+        let head = repeats.then(|| self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern))).flatten();
+        if let (None, Some([only])) = (&head, only) {
             return Some(only.clone());
         }
-        let head = self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern)).unwrap_or_else(|| {
+        let head = head.unwrap_or_else(|| {
             let rows: Vec<String> = mats
                 .iter()
                 .map(|[x, y, z, t]| {
@@ -906,8 +931,8 @@ impl Writer<'_> {
 
     /// The loop of placements that turn about one axis by whole steps.
     fn ring(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<String> {
-        let Some(PatternKind::Circular { origin, count, .. }) = pattern else { return None };
-        let (axis, step) = csg::turn_of(mats.first()?)?;
+        let Some(PatternKind::Circular { origin, axis, count, .. }) = pattern else { return None };
+        let (axis, step) = csg::turn_about(mats.first()?, axis.0.into())?;
         let at = super::point(vals, origin).ok()?;
         let turned = |n: usize| crate::rigid(Vec3::ZERO, at, axis, step * n as f64);
         if !mats.iter().enumerate().all(|(i, m)| csg::same_placement(m, &turned(i + 1))) {
@@ -961,7 +986,8 @@ impl Writer<'_> {
         // Everything a piece of code names, and what that names in turn.
         let all: BTreeMap<&str, &Module> = self.modules.iter().chain(&self.facets).map(|m| (m.name.as_str(), m)).collect();
         let assigned: BTreeMap<&str, &str> = variables.iter().map(|(n, line)| (n.as_str(), line.split("  //").next().unwrap_or(line))).collect();
-        let mut used: BTreeSet<&str> = BTreeSet::new();
+        // The names used, modules and variables apart: a parameter may be called `cube`.
+        let mut used: BTreeSet<(&str, bool)> = BTreeSet::new();
         let own: BTreeSet<&str> = self
             .doc
             .params
@@ -972,31 +998,32 @@ impl Writer<'_> {
             .collect();
         let mut open: Vec<&str> = placed.iter().map(|(_, code)| code.as_str()).chain(own.iter().copied()).collect();
         while let Some(code) = open.pop() {
-            for w in words(code) {
-                let next = all.get(w).map(|m| m.code.as_str()).or_else(|| assigned.get(w).copied());
+            for (w, called) in names(code) {
+                let next = if called { all.get(w).map(|m| m.code.as_str()) } else { assigned.get(w).copied() };
                 if let Some(next) = next
-                    && used.insert(w)
+                    && used.insert((w, called))
                 {
                     open.push(next);
                 }
             }
         }
         let mut text = format!("// {}: written by SolidCraft.\n// Lengths are in millimetres, angles in degrees.\n\n", one_line(&self.doc.name));
-        let lines: Vec<&str> = variables.iter().filter(|(n, _)| used.contains(n.as_str())).map(|(_, l)| l.as_str()).collect();
+        let lines: Vec<&str> = variables.iter().filter(|(n, _)| used.contains(&(n.as_str(), false))).map(|(_, l)| l.as_str()).collect();
         if !lines.is_empty() {
             let _ = writeln!(text, "// Parameters\n{}\n", lines.join("\n"));
         }
         text.push_str(
             "/* [Hidden] */\n// How finely circles are drawn: at most so many degrees, or so many millimetres, a side.\n$fa = 4;\n$fs = 0.4;\n",
         );
-        let meshes: Vec<&Module> = self.facets.iter().filter(|m| used.contains(m.name.as_str())).collect();
+        let meshes: Vec<&Module> = self.facets.iter().filter(|m| used.contains(&(m.name.as_str(), true))).collect();
         if !meshes.is_empty() {
             text.push_str("// Steps without OpenSCAD code are drawn from their facets, which don't follow the\n// parameters; false leaves those steps out.\nfacets = true;\n");
         }
         let mut functions = String::new();
         for (name, code) in FUNCTIONS {
-            let read = |code: &str| words(code).any(|w| w == name);
-            let by_code = used.iter().any(|u| all.get(u).map(|m| m.code.as_str()).or_else(|| assigned.get(u).copied()).is_some_and(read));
+            let read = |code: &str| names(code).any(|w| w == (name, true));
+            let by_code =
+                used.iter().any(|(u, called)| if *called { all.get(u).map(|m| m.code.as_str()) } else { assigned.get(u).copied() }.is_some_and(read));
             if by_code || read(&functions) {
                 let _ = writeln!(functions, "{code}");
             }
@@ -1006,11 +1033,11 @@ impl Writer<'_> {
         for (name, code) in &placed {
             let _ = writeln!(text, "// {}\n{code}", one_line(name));
         }
-        for m in self.modules.iter().filter(|m| used.contains(m.name.as_str())).chain(meshes) {
+        for m in self.modules.iter().filter(|m| used.contains(&(m.name.as_str(), true))).chain(meshes) {
             let _ = writeln!(text, "\n// {}\nmodule {}() {{\n{}\n}}", one_line(&m.comment), m.name, inner(&m.code));
         }
-        let left_out = self.left_out.iter().filter(|(module, _)| used.contains(module.as_str())).map(|(_, l)| l.clone()).collect();
-        Ok(ScadFile { text, bodies: placed.len(), left_out, skipped, asked: self.asked })
+        let left_out = self.left_out.iter().filter(|(module, _)| used.contains(&(module.as_str(), true))).map(|(_, l)| l.clone()).collect();
+        Ok(ScadFile { text, bodies: placed.len(), left_out, skipped, asked: self.asked, deepest: self.deepest })
     }
 }
 
@@ -1051,11 +1078,13 @@ impl Step {
                 }
                 out.push(joined);
             }
+            // Each alone first: a second solid beside the body is the harder to see.
             None if !tools.is_empty() => {
-                out.push(Shape::union(&tools));
+                let all = Shape::union(&tools);
                 if tools.len() > 1 {
                     out.extend(tools);
                 }
+                out.push(all);
             }
             _ => {}
         }

@@ -291,9 +291,104 @@ impl Solid {
         out
     }
 
-    /// Whether the solid has material more than `slack` outside the box from `low` to `high`:
-    /// points through each piece that reaches out of the box are asked, `n` a side. Points taken
-    /// round one body alone cannot tell it from the same body beside a second one far away.
+    /// The most solids that hold each other, this one the outermost: how deep [`Solid::contains`]
+    /// goes.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        let deepest = |parts: &[Arc<Solid>]| parts.iter().map(|s| s.depth()).max().unwrap_or(0);
+        let below = match self {
+            Solid::Placed(_, solid) => solid.depth(),
+            Solid::Union(parts) | Solid::Difference(parts) | Solid::Intersection(parts) => {
+                deepest(parts)
+            }
+            _ => 0,
+        };
+        below.saturating_add(1)
+    }
+
+    /// `parts` joined. A union first among them takes the others in, so that joining one after
+    /// another does not nest.
+    #[must_use]
+    pub fn joined(parts: Vec<Arc<Solid>>) -> Solid {
+        let first = parts.first().cloned();
+        match first.as_deref() {
+            Some(Solid::Union(all)) => Solid::Union(
+                all.iter()
+                    .cloned()
+                    .chain(parts.into_iter().skip(1))
+                    .collect(),
+            ),
+            _ => Solid::Union(parts),
+        }
+    }
+
+    /// The first of `parts` less the others; cuts one after another do not nest.
+    #[must_use]
+    pub fn cut(parts: Vec<Arc<Solid>>) -> Solid {
+        let first = parts.first().cloned();
+        match first.as_deref() {
+            Some(Solid::Difference(all)) => Solid::Difference(
+                all.iter()
+                    .cloned()
+                    .chain(parts.into_iter().skip(1))
+                    .collect(),
+            ),
+            _ => Solid::Difference(parts),
+        }
+    }
+
+    /// Whether a corner or a rim of a piece that nothing is taken from lies `out`, `place` taking
+    /// the solid there. However thin the piece is, the solid then has material there.
+    fn corner_out(&self, place: &Matrix, out: &impl Fn(&Vec3) -> bool) -> bool {
+        match self {
+            Solid::Placed(back, solid) => {
+                return solid.corner_out(&concat(&undone(back), place), out);
+            }
+            Solid::Union(parts) => return parts.iter().any(|s| s.corner_out(place, out)),
+            Solid::Difference(_) | Solid::Intersection(_) => return false,
+            _ => {}
+        }
+        let mut boxes = Vec::new();
+        self.pieces(place, &mut boxes);
+        if !boxes.iter().flatten().any(out) {
+            return false;
+        }
+        let past = |p: [f64; 3]| out(&Vec3::from(apply_point(place, p)));
+        // Eight ways round Z, through `sweep`.
+        let round = |r: f64, z: f64, sweep: f64| {
+            (0..=8_u8).any(|k| {
+                let a = sweep * f64::from(k) * 0.125;
+                past([r * a.det_cos(), r * a.det_sin(), z])
+            })
+        };
+        match self {
+            Solid::Block([x, y, z]) => (0..8_u8).any(|k| {
+                let at = |bit: u8, v: f64| if k & bit == 0 { 0.0 } else { v };
+                past([at(1, *x), at(2, *y), at(4, *z)])
+            }),
+            Solid::Cone {
+                bottom,
+                top,
+                height,
+            } => round(*bottom, 0.0, TAU) || round(*top, *height, TAU),
+            Solid::Ball(r) => round(*r, 0.0, TAU) || past([0.0, 0.0, *r]) || past([0.0, 0.0, -r]),
+            Solid::Prism(loops, height) => loops
+                .iter()
+                .flat_map(|ring| ring.edges())
+                .any(|(p, _)| past([p.x, p.y, 0.0]) || past([p.x, p.y, *height])),
+            Solid::Turned(loops, sweep) => loops
+                .iter()
+                .flat_map(|ring| ring.edges())
+                .any(|(p, _)| round(p.x, p.y, *sweep)),
+            Solid::Facets(facets) => facets.points.iter().any(|p| past(*p)),
+            _ => false,
+        }
+    }
+
+    /// Whether the solid has material more than `slack` outside the box from `low` to `high`: a
+    /// corner of a piece nothing is taken from tells it, and where something is taken, points
+    /// through each piece that reaches out of the box, `n` a side. Points taken round one body
+    /// alone cannot tell it from the same body beside a second one far away.
     #[must_use]
     pub fn reaches_past(&self, low: Vec3, high: Vec3, slack: f64, n: u32) -> bool {
         let (low, high) = ([low.x, low.y, low.z], [high.x, high.y, high.z]);
@@ -303,6 +398,9 @@ impl Solid {
                 .zip(low.iter().zip(&high))
                 .any(|(v, (l, h))| *v < l - slack || *v > h + slack)
         };
+        if self.corner_out(&IDENTITY, &out) {
+            return true;
+        }
         self.boxes()
             .into_iter()
             .filter(|[from, to]| out(from) || out(to))
@@ -532,6 +630,16 @@ pub fn turn_of(m: &Matrix) -> Option<(Vec3, f64)> {
     (sine > 1e-9).then(|| (twice * (1.0 / sine), sine.det_atan2(cosine)))
 }
 
+/// [`turn_of`], a half turn being about `axis`, which its placement alone does not say.
+#[must_use]
+pub fn turn_about(m: &Matrix, axis: Vec3) -> Option<(Vec3, f64)> {
+    turn_of(m).or_else(|| {
+        let [x, y, z, _] = m;
+        let half = x[0] + y[1] + z[2] < 0.0;
+        axis.normalized().filter(|_| half).map(|a| (a, TAU * 0.5))
+    })
+}
+
 /// Whether two placements are the same to a ten-millionth of a millimetre, and of a unit axis.
 #[must_use]
 pub fn same_placement(a: &Matrix, b: &Matrix) -> bool {
@@ -710,6 +818,19 @@ mod tests {
         let both = Arc::new(Solid::Union(vec![block.clone(), far(500.0)]));
         assert!(past(&both));
         assert!(!past(&Solid::Difference(vec![both, far(500.0)])));
+        // A strip 0.1 wide, aslant: no point of 9 a side meets it, its corners do.
+        let strip = Ring::new(
+            [(100.0, 3.0), (200.0, 90.0), (200.0, 90.1), (100.0, 3.1)]
+                .map(|(x, y)| Vec2::new(x, y))
+                .to_vec(),
+        );
+        let strip = Arc::new(Solid::Prism(vec![strip], 5.0));
+        let beside = Arc::new(Solid::Union(vec![block.clone(), strip.clone()]));
+        assert!(past(&beside));
+        assert!(
+            !past(&Solid::Difference(vec![beside, strip])),
+            "cut away again"
+        );
         // Turned a quarter about Z it lies where x is below nought.
         let quarter = frame(Vec3::ZERO, [Vec3::Y, -Vec3::X, Vec3::Z]);
         assert!(past(&Solid::placed(undone(&quarter), block.clone())));
@@ -723,6 +844,28 @@ mod tests {
         assert!(past(&Solid::Prism(vec![ring(1.0), ring(80.0)], 5.0)));
         assert!(!past(&Solid::Prism(vec![ring(1.0), ring(5.5)], 5.0)));
         assert!(past(&Solid::Turned(vec![ring(1.0)], TAU)), "round the axis");
+    }
+
+    /// Cuts and joins one after another stay side by side, and hold what they did nested.
+    #[test]
+    fn steps_of_one_kind_do_not_nest() {
+        let small = |x: f64| {
+            let mut m = IDENTITY;
+            m[3] = [-x, 0.0, 0.0, 1.0];
+            Solid::placed(m, Arc::new(Solid::Block([1.0, 1.0, 9.0])))
+        };
+        let mut plate = Arc::new(Solid::Block([4000.0, 5.0, 5.0]));
+        let mut row = small(0.0);
+        for i in 1..1000_u32 {
+            let tool = small(2.0 * f64::from(i));
+            plate = Arc::new(Solid::cut(vec![plate, tool.clone()]));
+            row = Arc::new(Solid::joined(vec![row, tool]));
+        }
+        assert_eq!((plate.depth(), row.depth()), (3, 3));
+        for (x, tool) in [(2.5, true), (3.5, false), (1998.5, true), (1999.5, false)] {
+            assert_eq!(plate.contains(at(x, 0.5, 2.0)), !tool, "at {x}");
+            assert_eq!(row.contains(at(x, 0.5, 2.0)), tool, "at {x}");
+        }
     }
 
     /// A turn is read back from its placement: about an upright and a leaning axis.

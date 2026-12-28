@@ -322,11 +322,15 @@ impl Reader {
     }
     fn product(&self, i: &mut usize, scope: &Scope) -> Val {
         let mut a = self.atom(i, scope);
-        while ["*", "/"].contains(&self.words[*i].as_str()) {
-            let over = self.words[*i] == "/";
+        while ["*", "/", "%"].contains(&self.words[*i].as_str()) {
+            let op = self.words[*i].clone();
             *i += 1;
-            let b = self.atom(i, scope).num();
-            a = Val::Num(if over { a.num() / b } else { a.num() * b });
+            let (x, y) = (a.num(), self.atom(i, scope).num());
+            a = Val::Num(match op.as_str() {
+                "*" => x * y,
+                "/" => x / y,
+                _ => x % y,
+            });
         }
         a
     }
@@ -676,6 +680,20 @@ fn profiles_apart_are_written_as_a_body_each() {
     assert!(!text.contains("500") && !text.contains("circle("), "nothing of the others\n{text}");
 }
 
+/// A thin strip far beside a body, drawn in the same sketch, is not written with that body: no point
+/// spread through the strip's box meets it.
+#[test]
+fn a_thin_profile_beside_a_body_is_not_written_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 3], [200, 90], [200, 90.1], [100, 3.1]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let (text, _) = written(&mut s, "strip");
+    assert_eq!(text.matches("polygon(").count(), 1, "{text}");
+}
+
 /// A cut that leaves a clearance round its tool is not written as a cut by the tool itself, however
 /// small the clearance: 0.005 mm lies between the points the code is checked at. Without a
 /// clearance it is.
@@ -707,6 +725,42 @@ fn a_count_of_one_draws_no_copy() {
     for (x, hole) in [(10.0, true), (22.0, false), (34.0, false), (46.0, false), (-2.0, true)] {
         assert_eq!(!one[0]([x, 30.0, 2.0]), hole, "at {x}\n{text}");
     }
+}
+
+/// A pattern of one copy keeps its count and its step: with more of them in the text more copies are
+/// drawn, along a row and round an axis, where two make a half turn.
+#[test]
+fn a_pattern_of_two_keeps_its_parameters() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": "12 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0]}));
+    run(&mut s, "solid.hole", json!({"position": [-20, -20, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Row"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": "n", "spacing1": "step"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Round"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Round"], "axis": "Z", "count": "n"}));
+    let (text, _) = written(&mut s, "two");
+    let (more, _) = Reader::read(&text.replace("n = 2;", "n = 4;").replace("step = 12;", "step = 10;"));
+    for (x, y, hole) in [(-10.0, -20.0, true), (0.0, -20.0, true), (10.0, -20.0, true), (-8.0, -20.0, false), (0.0, 15.0, true), (0.0, -15.0, true)] {
+        assert_eq!(!more[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");
+    }
+}
+
+/// Posts and holes by turns nest the solid the code is compared with: past 64 its facets stand for
+/// it, and every step is still written as code.
+#[test]
+fn steps_by_turns_stay_code_and_shallow() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"}));
+    for i in 0..36 {
+        let (x, y) = (5 + 8 * (i % 9), 5 + 12 * (i / 9));
+        run(&mut s, "solid.box", json!({"corner": [x, y, 5], "length": 4, "width": 4, "height": 5, "operation": "join", "targets": ["Plate"]}));
+        run(&mut s, "solid.hole", json!({"position": [x + 2, y + 2, 10], "direction": [0, 0, -1], "diameter": 2}));
+    }
+    let (text, reply) = written(&mut s, "turns");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}");
+    let file = solidcraft_doc::write_openscad(&s.placed_document(), &s.model, &[]).unwrap();
+    assert!((60..=68).contains(&file.deepest), "{} in each other", file.deepest);
 }
 
 /// A step that changes a body is compared where it changes it: the points asked about a plate
@@ -784,6 +838,34 @@ fn a_chosen_body_brings_only_what_it_reads() {
     assert!(warnings(&reply).is_empty(), "{reply}");
     let (right, reply) = exported(&mut s, "right", json!({"bodies": ["Right"]}));
     assert!(!right.contains("third") && warnings(&reply).contains("Fillet1"), "{reply}\n{right}");
+}
+
+/// A parameter called as OpenSCAD's `cube` or as an argument is no reason to give away what it reads:
+/// a chosen body brings it only when it reads it. One in a named group is written before those that
+/// read it, wherever it stands in the list.
+#[test]
+fn a_parameter_is_read_by_its_own_name() {
+    let mut s = crate::session();
+    for name in ["cube", "h", "confidential", "half"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "5 mm"}));
+    }
+    run(&mut s, "parameters.group.create", json!({"name": "motor", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "motor.width", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"changes": {"cube": "confidential + 1 mm", "h": "confidential * 2", "half": "motor.width / 2"}}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 4, "height": 9, "operation": "new_body", "body_name": "Pin"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "cube", "width": "half", "height": 10, "corner": [90, 0, 0], "operation": "new_body", "body_name": "Reads"}),
+    );
+    let (whole, _) = written(&mut s, "names");
+    let at = |says: &str| whole.find(says).unwrap_or_else(|| panic!("no `{says}` in\n{whole}"));
+    assert!(at("motor_width = 30;") < at("half = motor_width / 2;"), "{whole}");
+    let (plain, _) = exported(&mut s, "names-plain", json!({"bodies": ["Plain", "Pin"]}));
+    assert!(!plain.contains("confidential") && !plain.contains("// Parameters"), "{plain}");
+    let (reads, _) = exported(&mut s, "names-reads", json!({"bodies": ["Reads"]}));
+    assert!(reads.contains("cube = confidential + 1;") && reads.contains("half = motor_width / 2;") && !reads.contains("h = "), "{reads}");
 }
 
 /// A sheet has no inside and so no code: beside a solid it is left out and named, alone it is

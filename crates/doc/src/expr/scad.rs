@@ -129,7 +129,7 @@ impl Scad {
                     ("log", [a]) => a.det_log10(),
                     ("pow", [a, b]) => a.det_powf(*b),
                     ("snapped", [a]) => snapped(*a),
-                    ("remainder", [a, b]) => a - b.abs() * snapped(a / b.abs()).floor(),
+                    ("remainder", [a, b]) => remainder(*a, *b),
                     ("slack", [a, b]) => 1e-9 * a.abs().max(b.abs()).max(1.0),
                     ("slack", [a, b, one]) => 1e-9 * a.abs().max(b.abs()).max(*one),
                     ("min", all) => all.iter().copied().fold(f64::INFINITY, f64::min),
@@ -248,11 +248,12 @@ fn literal(v: f64) -> f64 {
 /// what it is for: rounding takes a number an ulp or two off a whole one as that whole number, `mod`
 /// is never negative, and a comparison takes two values this close as equal. A function stands
 /// after those that read it.
-pub const FUNCTIONS: [(&str, &str); 3] = [
+pub const FUNCTIONS: [(&str, &str); 4] = [
     (
         "remainder",
-        "// What is left of a after whole steps of b, never negative.\nfunction remainder(a, b) = a - abs(b) * floor(snapped(a / abs(b)));",
+        "// What is left of a after whole steps of b, never negative: nothing where they fit but for rounding.\nfunction remainder(a, b) = abs(a / b) >= 1e12 ? rest(a, b) : snapped(a / b) == round(a / b) ? 0 : rest(a, b);",
     ),
+    ("rest", "function rest(a, b) = a % b < 0 ? a % b + abs(b) : a % b;"),
     (
         "snapped",
         "// A number a rounding error away from a whole one, as that whole number.\nfunction snapped(x) = abs(x - round(x)) <= min(8.9e-16 * abs(round(x)), 0.125) ? round(x) : x;",
@@ -264,6 +265,13 @@ pub const FUNCTIONS: [(&str, &str); 3] = [
 fn snapped(x: f64) -> f64 {
     let whole = x.round();
     if (x - whole).abs() <= (8.9e-16 * whole.abs()).min(0.125) { whole } else { x }
+}
+
+/// `remainder` of [`FUNCTIONS`], as [`call`] works out `mod`: past 1e12 the quotient has no fraction
+/// left to judge, so the exact remainder stands.
+fn remainder(a: f64, b: f64) -> f64 {
+    let q = a / b;
+    if q.abs() < 1e12 && snapped(q) == q.round() { 0.0 } else { a.rem_euclid(b) }
 }
 
 /// Whether two values are one value but for rounding.
@@ -683,6 +691,12 @@ mod tests {
             ("if(eq(lean, 30 deg), 1, 2)", "abs(lean - 30) <= slack(lean, 30, 57.2957795130823) ? 1 : 2"),
         ] {
             assert_eq!(written(e, Kind::Unitless, 1.0), says, "{e}");
+        }
+        // Three steps of 7 but for an ulp leave nothing, and a quotient past 1e12 its exact rest.
+        let ulp_below = 21.0_f64.next_down();
+        for (a, b) in [(ulp_below, 7.0), (-ulp_below, 7.0), (5.0, -7.0), (-5.0, 7.0), (7e12 + 3.0, 7.0), (0.0, 7.0)] {
+            let doc = super::super::modulo(Value::num(a), Value::num(b), Defaults::default()).unwrap().v;
+            assert_eq!(Scad::call("remainder", vec![a.into(), b.into()]).value(), doc, "{a} by {b}");
         }
         // Three inches over one inch is an ulp below 3.
         let inches = Scad::call("floor", vec![Scad::call("snapped", vec![Scad::Number((3.0 * 25.4) / 25.4)])]);
