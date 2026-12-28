@@ -1000,7 +1000,7 @@ fn plane_redefinition_takes_an_offset_alone_and_keeps_the_plane() {
         let flip = tree.nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::ComboBox && node.label() == Some("Flip"));
         flip.expect("the Flip choice").1.is_disabled()
     };
-    let why = solidcraft_ui_text::tr!("sketch_panel.flip_on_face");
+    let why = crate::tr!("sketch_panel.flip_on_face");
     crate::browser::redefine_sketch(&mut h.app, sketch);
     h.app.tree.redefine_draft.as_mut().unwrap().offset = "-20".into();
     h.settle();
