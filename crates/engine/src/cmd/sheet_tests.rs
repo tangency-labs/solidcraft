@@ -17675,7 +17675,9 @@ fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
 /// Between rounded outside corners a flange is as wide as the plate is where the bend starts, as
 /// before #43317. The corner at (160, 30) is rounded by 5: 2 inside the edge the plate reaches
 /// x = 155 + √(5² - 3²) = 159, so the bend is 139 long, and below that line the round leaves out
-/// 15 - 6 - 12.5 asin 0.6 of the plate.
+/// 15 - 6 - 12.5 asin 0.6 of the plate. So it is where the outline runs on from a round at a slant of
+/// 3 in 100 to the edge, far under the slant a sharp corner's flange follows: the plate 400 x 60 is cut
+/// off along the line from (240, 60) to (0, 52.8), which is 2 below the edge at x = 240 - 200 / 3.
 #[test]
 fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend() {
     let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
@@ -17683,6 +17685,19 @@ fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend(
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
         assert!((volume - want).abs() < 1e-3 && (length - 139.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+    }
+    let shallow = [[0.0, 0.0], [400.0, 0.0], [400.0, 60.0], [240.0, 60.0], [0.0, 52.8]];
+    for (position, start) in [("inside", 2.0), ("middle", 1.0)] {
+        // Past the edge's end the plate reaches `start` below the edge for this much more.
+        let past = start / 0.03;
+        let wide = 160.0 + past;
+        let area = 400.0 * 60.0 - 240.0 * 7.2 / 2.0 - 160.0 * start - past * start / 2.0;
+        let want = area + wide * (13.0 + 0.75 * PI);
+        for z in [0.0, 1.0] {
+            let [volume, _, length] = flange_between_rounds(&shallow, &[("l3.end", 3.0)], [320.0, 60.0, z], position);
+            let near = (volume - want).abs() < 1e-3 && (length - wide).abs() < 1e-6;
+            assert!(near, "a shallow side, face z {z}, {position}: {volume} vs {want}, {length} long");
+        }
     }
 }
 
