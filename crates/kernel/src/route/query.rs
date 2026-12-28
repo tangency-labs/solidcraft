@@ -64,6 +64,27 @@ impl std::fmt::Debug for Query<'_> {
     }
 }
 
+impl crate::flat_subdivide::Faces for Query<'_> {
+    fn flat(&self, f: u32) -> bool {
+        matches!(self.mesh_surface(f), Some((_, scx_surface::Surface::Plane(_))))
+    }
+
+    /// Two points of a cylinder or a cone are on one ruling where the middle between them is on the
+    /// surface too, within the body's resolution.
+    fn straight(&self, f: u32, a: Vec3, b: Vec3) -> bool {
+        use scx_surface::Surface;
+        let Some((body, surface)) = self.mesh_surface(f) else { return false };
+        let middle = p3(a.lerp(b, 0.5));
+        let off = match surface {
+            Surface::Plane(_) => return true,
+            Surface::Cylinder(c) => c.closest(middle).distance(),
+            Surface::Cone(c) => c.closest(middle).distance(),
+            _ => return false,
+        };
+        off <= body.resolution().zone().mm()
+    }
+}
+
 impl<'a> Query<'a> {
     /// An scx body made ready, its faces and edges indexed in id order.
     #[must_use]
@@ -292,13 +313,22 @@ impl<'a> Query<'a> {
         })
     }
 
-    /// The display mesh `source` with long edges of its flat faces split for analysis sampling
-    /// (main's `subdivide_flat_edges`). Not ported: scx's tessellator gives no subdivision of a
-    /// mesh it did not plan, so `None`, and the caller samples `source` as it is.
+    /// The display mesh `source` of this body with the long sides of its flat faces' triangles,
+    /// and the long rulings of its cylinders and cones, halved until none is longer than
+    /// `max_edge` (five times at most), and a point inside every such face that has none, for an
+    /// analysis to sample. The points of `source` come first, in their order; there are no more
+    /// than `max_verts` in all. Each new point lies on its face's exact surface, as scx has it.
+    /// `None` where nothing is split.
     #[must_use]
     pub fn subdivide_flat_edges(&self, source: &solidcraft_geom::Mesh, max_edge: f64, max_verts: usize) -> Option<solidcraft_geom::Mesh> {
-        let _ = (source, max_edge, max_verts);
-        None
+        self.body?;
+        crate::flat_subdivide::subdivide(source, self, max_edge, max_verts)
+    }
+
+    /// The exact surface of a mesh's face `f`.
+    fn mesh_surface(&self, f: u32) -> Option<(&'a Brep, &'a scx_surface::Surface)> {
+        let (b, id) = self.face(f as usize)?;
+        Some((b, b.face(id)?.surface()))
     }
 
     /// The body's tolerance (mm): scx's resolution zone; the default zone for a body with no scx

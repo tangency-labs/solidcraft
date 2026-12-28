@@ -91,6 +91,7 @@ pub use scx_forms::curves as form_curves;
 #[cfg(test)]
 mod edge_of_three_tests;
 mod flat_region;
+mod flat_subdivide;
 pub mod form_queries;
 mod freeform;
 pub mod fuzz;

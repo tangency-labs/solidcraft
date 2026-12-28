@@ -568,17 +568,48 @@ pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     chained(body, picked_edges(body, at, false)?)
 }
 
-/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`rim_for_seam`]).
+/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`rim_for_seam`]), one
+/// where a sharp edge ends on a rim that closes there is that edge's ([`sharp_edge_at_rims_end`]).
 pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
-    let mut edges: Vec<usize> = Vec::new();
+    let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     for p in at {
         let e = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
-        let e = rim_for_seam(body, e, *p);
+        picked.push(rim_for_seam(body, e, *p));
+    }
+    let mut edges: Vec<usize> = Vec::new();
+    for (p, &e) in at.iter().zip(&picked) {
+        // A rim another pick takes too is meant, wherever this one lies on it.
+        let alone = picked.iter().filter(|&&other| other == e).count() == 1;
+        let e = if alone { sharp_edge_at_rims_end(body, e, *p).unwrap_or(e) } else { e };
         if !edges.contains(&e) {
             edges.push(e);
         }
     }
     chained(body, edges)
+}
+
+/// The edge a pick at `p` means instead of `rim`, the edge found there: where `rim` closes on itself
+/// at `p` and a sharp edge between a face and itself ends there too (the upright edge of an extruded
+/// drop), that edge. A closed rim has no end of its own to pick, so its point there is the other
+/// edge's end, at the foot and at the top alike, whichever scx numbers first (#41088). A smooth
+/// seam is no such edge: there the rim stays ([`rim_for_seam`]).
+fn sharp_edge_at_rims_end(body: &Body, rim: usize, p: Vec3) -> Option<usize> {
+    let held = body.scx_held().ok()?;
+    let (brep, all) = (held.brep(), &held.ids().edges);
+    // At the point: within a billionth of the body's size.
+    let on = body.size() * 1e-9 + 1e-9;
+    let closes = |e: scx_brep::Edge<'_>| e.start().id() == e.end().id();
+    let is_here = |v: scx_brep::Vertex<'_>| loft_shape::sp(v.point()).dist(p) <= on;
+    let picked = brep.edge(*all.get(rim)?)?;
+    if !closes(picked) || !is_here(picked.start()) {
+        return None;
+    }
+    all.iter().position(|&id| {
+        brep.edge(id).is_some_and(|e| {
+            let faces: Vec<FaceId> = e.uses().map(|u| u.face().id()).collect();
+            !closes(e) && matches!(faces.as_slice(), [a, b] if a == b) && (is_here(e.start()) || is_here(e.end()))
+        }) && crate::smooth_edges::sharp_join(brep, id)
+    })
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a

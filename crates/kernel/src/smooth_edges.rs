@@ -116,6 +116,13 @@ pub(crate) fn tangent_join(brep: &Brep, e: EdgeId) -> bool {
     join(brep, e, &mut crate::scx::budget(), &crate::scx::call_stop()).tangent
 }
 
+/// Whether the faces either side of edge `e` are proved to meet at a corner: a measured crease, not
+/// one too slight to be told from tangent ([`ANGLE`]).
+pub(crate) fn sharp_join(brep: &Brep, e: EdgeId) -> bool {
+    let join = join(brep, e, &mut crate::scx::budget(), &crate::scx::call_stop());
+    join.crease && !join.tangent
+}
+
 /// Every edge's [`join`], in the body's edge order: proved once for the body and kept with it,
 /// so that its reference mesh, its display plan's mesh and its sampled display share one
 /// proof. A run stopped part way is not kept (the next mesh proves them again); `None` then.

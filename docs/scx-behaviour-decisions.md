@@ -1796,3 +1796,10 @@ Each entry says:
 - **Why:** scx builds the shape, and it equals the round's own integral.
 - **Decided:** Brett, 2026-12-28.
 - **Tests:** kernel `variable_radius_down_to_zero_at_both_ends`, `a_zero_radius_away_from_an_end_is_refused_in_plain_words`.
+
+### 212. A Ruled Surface picked where a sharp edge ends on a closed rim takes the sharp edge
+- **SolidCraft on solidcore:** of edges equally near the pick, the first in solidcore's own order. On an extruded drop that is the upright edge at both ends.
+- **Now:** the same answer, by a rule that doesn't depend on edge numbers: a rim that closes on itself at the picked point gives way to a sharp edge between a face and itself that ends there. A smooth seam still gives way to the rim (#41013).
+- **Differs:** where another pick takes the same rim, the rim is kept. By main's code the upright and the rim would be refused as branching.
+- **Why:** scx numbers the edges of curved extrusions its own way (PF4873).
+- **Tests:** engine `a_drops_sharp_edge_picked_at_its_end_is_that_edge`.

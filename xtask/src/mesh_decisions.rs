@@ -135,6 +135,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/kernel/src/body.rs:Body::mesh_plan_and_mesh", "the mesher: a display plan and its mesh, for a refined display"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
     ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
+    ("crates/kernel/src/flat_subdivide.rs:subdivide", "an analysis's sample points: the display mesh split where scx's exact surfaces allow"),
     ("crates/kernel/src/mesh_cache.rs:convert", "the mesher: scx's tessellation as SolidCraft's mesh"),
     ("crates/kernel/src/mesh_cache.rs:mesh_of_plan", "the mesher: a display plan's mesh"),
     ("crates/kernel/src/mesh_cache.rs:of_held_mesh", "the mesher: a held body's tessellation as SolidCraft's mesh"),
