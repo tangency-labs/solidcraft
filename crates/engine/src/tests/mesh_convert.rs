@@ -1901,11 +1901,76 @@ fn the_parts_renamed_by_the_edit_that_mends_the_conversion_keep_their_looks() {
     *tolerance = "0 mm".into();
     s.refresh();
     assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
-    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D","E"]}}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D","F"]}}));
     assert_no_errors(&s);
-    assert_eq!(body_names(&s), ["C", "D", "E"]);
-    assert_eq!(["C", "D", "E"].map(|part| of(&s, part)), before);
+    assert_eq!(body_names(&s), ["C", "D", "F"]);
+    assert_eq!(["C", "D", "F"].map(|part| of(&s, part)), before, "F had none as E and has none");
     assert_eq!((of(&s, "A"), of(&s, "B")), ((None, None), (None, None)));
+}
+
+/// #38132 review: an edit that only mends a conversion gives its parts nothing: one that had neither a
+/// material nor an appearance before has none after.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_conversion_mended_under_its_names_leaves_a_bare_part_bare() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm"}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["Mesh", "Mesh (2)"]);
+    assert_eq!(s.doc.materials.get("Mesh").map(String::as_str), Some("Steel"));
+    assert_eq!(s.doc.materials.get("Mesh (2)"), None);
+}
+
+/// #38132 review: a part that had the converted mesh's own name keeps what it has when the edit that
+/// mends the conversion renames it. The import keeps that name too, but no other body has it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_with_the_meshs_name_keeps_its_material_when_mended_and_renamed() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","Mesh"]}}));
+    for (part, material) in [("A", "Steel"), ("Mesh", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["C", "D"]);
+    assert_eq!(["C", "D"].map(|part| s.doc.materials.get(part).map(String::as_str)), [Some("Steel"), Some("Aluminum")]);
+}
+
+/// #38132 review: where an edit moves the first part's name to another and tells one more part apart,
+/// the added part takes what the first one has after the edit, not what its new name stood for before.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn an_added_part_takes_what_the_renamed_first_part_keeps() {
+    let mut s = mesh_of_blocks(2);
+    let mut grown = mesh_of_blocks(3).doc.features[0].kind.clone();
+    let FeatureKind::MeshImport { meshes, .. } = &mut grown else { panic!() };
+    meshes[0].name = "Grown".into();
+    s.doc_mut().add_feature(grown, None).unwrap();
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    for (part, material) in [("A", "Steel"), ("B", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body":"Grown","body_names":["B","C","D"]}}));
+    assert_no_errors(&s);
+    let of = |part: &str| s.doc.materials.get(part).map(String::as_str);
+    assert_eq!(["B", "C", "D"].map(of), [Some("Steel"), Some("Aluminum"), Some("Steel")]);
 }
 
 /// #38132 review: an edit that gives the parts other names moves nothing between them: each keeps

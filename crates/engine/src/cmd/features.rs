@@ -8685,7 +8685,13 @@ pub(crate) fn unbuilt_conversions(s: &Session) -> Vec<(u64, Vec<String>)> {
 /// parts apart while it is suppressed, and its bodies come only later (#38132 review).
 pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>)]) {
     for (id, before) in unbuilt {
-        carry_looks_to_new_parts(s, *id, before, false);
+        let Some(FeatureKind::MeshConvert { body, .. }) = s.doc.feature(*id).map(|f| &f.kind) else { continue };
+        // A part whose place had a name of its own was made before, also where the edit that mended the
+        // conversion renamed it: that edit gave it what it has, or left it with none.
+        let parts = converted_parts(s, *id);
+        let renamed = parts.iter().zip(before).filter(|(_, old)| !old.is_empty() && !named_elsewhere(s, *id, &body.0, old));
+        let made: Vec<String> = before.iter().cloned().chain(renamed.map(|(part, _)| part.clone())).collect();
+        carry_looks_to_new_parts(s, *id, &made, false);
     }
 }
 
@@ -8716,18 +8722,22 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
     let mesh = body.0.clone();
     let parts = converted_parts(s, id);
     let Some(first) = parts.first() else { return };
-    let new: Vec<(String, String)> = parts
-        .iter()
-        .enumerate()
-        .filter(|(i, part)| !before.contains(part) && (*i > 0 || **part != mesh))
-        .map(|(i, part)| {
-            let replaced = before.get(i).filter(|old| renamed && !old.is_empty());
-            (part.clone(), replaced.unwrap_or(if i == 0 { &mesh } else { first }).clone())
-        })
-        .collect();
-    carry_looks(s, &new);
+    let mut in_place: Vec<(String, String)> = Vec::new();
+    let mut added: Vec<(String, String)> = Vec::new();
+    for (i, part) in parts.iter().enumerate().filter(|(i, part)| !before.contains(part) && (*i > 0 || **part != mesh)) {
+        match before.get(i).filter(|old| renamed && !old.is_empty()) {
+            Some(replaced) => in_place.push((part.clone(), replaced.clone())),
+            None if i == 0 => in_place.push((part.clone(), mesh.clone())),
+            None => added.push((part.clone(), first.clone())),
+        }
+    }
+    carry_looks(s, &in_place);
     if renamed {
         carry_exchanged_looks(s, before, &parts, Some(&mesh));
+    }
+    // Only now has the first part what it keeps: its name can be one that another part had.
+    carry_looks(s, &added);
+    if renamed {
         // A name given up keeps nothing, or the part would get that back with the name (#38132 review).
         let given_up = names_given_up(s, id, &mesh, before);
         if !given_up.is_empty() {
@@ -8822,7 +8832,8 @@ fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], m
 
 /// An edit gave the mesh conversion `id`, which made no bodies until now, names for its parts in place
 /// of `before`. Where the same edit mends it, its parts are there under the new names, and each takes
-/// what was kept under its old one, but for a name another body has by now. Else a part it had no name for was never made, so its name takes the mesh's material and
+/// what was kept under its old one, but for a name another body has by now. The converted mesh's own is
+/// kept by its import too, which makes it no other body's once the parts are in its place. Else a part it had no name for was never made, so its name takes the mesh's material and
 /// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
 /// A new name in place of another takes that one's, and the name given up keeps nothing: a body that
 /// gets it later is not of the mesh. A name another body has is left alone, and nothing is taken from
@@ -8833,7 +8844,7 @@ pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[Str
     if !converted_parts(s, id).is_empty() {
         let others = |name: &String| {
             s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
-                || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name))
+                || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
         };
         let own: Vec<String> = before.iter().map(|name| if others(name) { String::new() } else { name.clone() }).collect();
         return carry_looks_to_new_parts(s, id, &own, true);

@@ -3799,7 +3799,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if renamed && converted_before.is_empty() {
             super::features::carry_looks_to_named_parts(s, id, &f.body_names);
         } else {
-            super::features::carry_looks_to_new_parts(s, id, &converted_before, renamed);
+            // One that made none until now made those it has names for.
+            let before = if converted_before.is_empty() { &f.body_names } else { &converted_before };
+            super::features::carry_looks_to_new_parts(s, id, before, renamed);
         }
     }
     reply(
