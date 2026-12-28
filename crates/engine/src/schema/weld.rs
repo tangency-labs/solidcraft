@@ -158,6 +158,7 @@ mod tests {
                 "all_around",
                 "angle",
                 "angle_from",
+                "back_run_after",
                 "bead_colour",
                 "blend_toes",
                 "both_sides",
@@ -1412,6 +1413,10 @@ pub struct WeldCreateParams {
     /// Butt root: as_welded (default), melt_through, backing_run, backing_permanent (backing strip
     /// left in place, ISO 2553 M) or backing_removable (taken off after welding, MR).
     pub root: Option<String>,
+    /// With root backing_run: the run is welded after the groove (a back run), which its symbol
+    /// shows. Default: false, before it (a backing weld).
+    #[serde(default)]
+    pub back_run_after: Option<bool>,
     /// Tack placement: pitch (default), count or points. Size n is a positive integer.
     pub tack_mode: Option<String>,
     /// Optional root gap in mm (zero is allowed).
@@ -1983,6 +1988,10 @@ pub struct SymbolSide {
     pub length_mm: Option<f64>,
     pub intermittent: Option<Intermittent>,
     pub contour: Option<Contour>,
+    /// The leg or throat of a fillet over a groove (add_fillet): it follows the weld, whatever is
+    /// given here.
+    #[schemars(skip_serializing_if = "Option::is_none")]
+    pub fillet: Option<SymbolSize>,
 }
 #[derive(JsonSchema)]
 #[schemars(rename_all = "snake_case")]

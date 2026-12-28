@@ -514,6 +514,11 @@ pub struct WeldSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_insert_note: Option<String>,
     pub tack_mode: String,
+    /// The backing run is welded after the groove (a back run, ISO 2553:2019 Table 3 No. 5 a), not
+    /// before it (a backing weld, 5 b); read only with the `root` "backing_run". Left out of the
+    /// file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back_run_after: bool,
     pub root_gap: Option<f64>,
     pub add_fillet: bool,
     pub picks: BTreeMap<String, Vec<WeldPick>>,
@@ -778,6 +783,7 @@ impl Default for WeldSettings {
             root_insert: None,
             root_insert_note: None,
             tack_mode: "pitch".into(),
+            back_run_after: false,
             root_gap: None,
             add_fillet: false,
             picks: BTreeMap::new(),
@@ -1233,6 +1239,11 @@ impl WeldSettings {
             },
             gap_mm: None,
             angle_deg: None,
+            // a fillet laid over a T's groove in the same bead, by its leg or its throat, as it is built
+            fillet: (butt && self.add_fillet).then(|| match self.size.get("z") {
+                Some(&leg) => Size::Leg(leg),
+                None => Size::Throat(self.size.get("a").copied().unwrap_or(crate::weld_build::ADDED_THROAT)),
+            }),
         };
         // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
         // No. 5.1; AWS A2.4:2012 11.3, 11.4.1); otherwise each spot has a symbol of its own
@@ -1262,7 +1273,28 @@ impl WeldSettings {
                 _ => None,
             })
             .flatten()
-            .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None });
+            .map(|kind| WeldSide {
+                kind,
+                size: None,
+                length_mm: None,
+                intermittent: None,
+                contour: None,
+                gap_mm: None,
+                angle_deg: None,
+                fillet: None,
+            });
+        let backing = backing.map(|side| {
+            let size = self.root_height.filter(|_| side.kind == Kind::MeltThrough).map(Size::Nominal);
+            WeldSide { size, ..side }
+        });
+        // ISO 2553:2019 has one sign for a back run and a backing weld (Table 3 No. 5) and lets a note
+        // in the tail tell the order (its note d); others tell it by their lines ([`Weld::operations`])
+        let run = backing.as_ref().is_some_and(|side| side.kind == Kind::BackingRun);
+        let order = match standard.rules.back_run {
+            crate::symbol_standard::BackRun::Tail { after, .. } if run && self.back_run_after => Some(after),
+            crate::symbol_standard::BackRun::Tail { before, .. } if run => before,
+            _ => None,
+        };
         // an X or a K welded from one side shows the side welded only, as its bead does; on a
         // sketch both faces are welded
         let (arrow_side, other_side) = if self.both_sides || (double && self.path.is_some()) {
@@ -1274,7 +1306,8 @@ impl WeldSettings {
         } else {
             (Some(side), backing)
         };
-        let mut symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(false) };
+        let tail = self.symbol_tail(order.map(str::to_owned).or_else(|| crate::weld_projected::note(self, mm_per_unit)));
+        let mut symbol = Weld { arrow_side, other_side, all_round: self.circled(), field: self.field_weld, tail };
         // a floating groove has no plates drawn to read its gap and angle from
         if let Some(dims) = self.float_groove() {
             symbol.mark_groove(Some(dims.gap), [dims.included, None]);

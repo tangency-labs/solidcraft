@@ -710,6 +710,11 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 symbol_form::one_line(&mut state.root_insert_note, 128);
             }
         }
+        // the order of the two, which the symbol shows (ISO 2553:2019 Table 3 No. 5 a and b)
+        if state.weld_type == WeldType::Butt && state.root == 2 {
+            let orders = [tr!("ui.weld.back_run.before"), tr!("ui.weld.back_run.after")];
+            render(sink, [Field::choice("back_run_after", tr!("ui.weld.back_run"), &mut state.back_run_after, &orders)]);
+        }
         // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
         // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
         // section.

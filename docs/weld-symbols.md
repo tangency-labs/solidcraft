@@ -130,6 +130,16 @@ A later leader must use these junctions, terminating at the all-round circle bou
 its interior hollow. A fragment alone is not a complete welding symbol on a sheet.
 Later sheet composition must declare the system and engineering units (mm).
 
+A side of a groove weld may carry a `fillet` over it, by its leg or throat: its sign stands clear
+of the groove's, past it (ISO 2553:2019 Table 2 No. 4, AWS A2.4:2012 6.5), its size to its left, and the side's
+contour is then the fillet's. GOST's text has its leg behind the weld's code (GOST 2.312-72 2.2, Fig. 5).
+
+`draw_operations(operations, …, away, …)` draws several reference lines up one arrow line, each as
+`draw_tail_lines` draws it, the first operation nearest the arrowhead (ISO 2553:2019 4.7.3, AWS
+A2.4:2012 6.7.1), a lettering height of clear paper between their ink. `Weld::operations` gives
+them: where the standard says so (`Rules::back_run`, AWS's: A2.4:2012 7.7.2, 7.7.3) a groove
+weld with a back or backing weld takes a line for each, every other note one line.
+
 `format_number(value_mm)` supplies the drawing profile's decimal marker and precision for every
 size, length, pitch and derived ISO gap. It returns the formatted text and rounded value in mm;
 the caller must ensure those agree. Positive values that round to zero and non-finite rounded

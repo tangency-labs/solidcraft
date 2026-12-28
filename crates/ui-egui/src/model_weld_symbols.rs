@@ -89,6 +89,8 @@ pub(crate) struct Shown {
     /// Its tail's items, for a look that puts them below one another (W550).
     tail: Vec<String>,
     convention: weld::Convention,
+    /// Its backing run is welded after the groove (W51: AWS draws a line for each).
+    back_run_after: bool,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Stand>,
     /// The weld's type (`ui.weld.type.<type>` names it).
@@ -923,9 +925,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if away(w) || joined.iter().any(|(_, other)| other.id == w.id) {
             continue;
         }
-        let (symbol, convention, look) = match &live {
-            Some((id, symbol, convention, look)) if *id == w.id => (symbol, *convention, look.clone().or(design.clone())),
-            _ => (&w.symbol, w.convention, w.look.clone().or(design.clone())),
+        let (symbol, convention, look, tail, after) = match &live {
+            Some((id, symbol, convention, look, tail, after)) if *id == w.id => (symbol, *convention, look.clone().or(design.clone()), tail, *after),
+            _ => (&w.symbol, w.convention, w.look.clone().or(design.clone()), &w.tail, w.back_run_after),
         };
         let tail: &[String] = if look.tail_lines == Some(true) { tail } else { &[] };
         // W79: the font size scales the whole symbol; one line width for the arrow line, the
@@ -957,8 +959,42 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         let measure =
             |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::new(height as f32, family.clone()), ink).size().x);
-        let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
-        let glow = lit(app, w.id);
+        // (the open panel's, on the weld it edits)
+        let root = match app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Weld(state)) if state.editing == Some(w.id) => crate::weld_panel::symbol::root_sign(&state.panel),
+            _ => w.root,
+        };
+        // (the open panel's, on the weld it edits)
+        let finishing = match app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Weld(state)) if state.editing == Some(w.id) => crate::weld_panel::symbol::finishing(&state.panel),
+            _ => w.finishing.as_deref(),
+        };
+        // several lines stand along the way the arrow line comes to the elbow (W51)
+        let draw_on = |lines: &[weld::Weld], tail: &[String], away: egui::Vec2| {
+            let (style, away) = (weld::Style { height_mm: base, width_mm: width }, cad_values::Vec2::new(f64::from(away.x), -f64::from(away.y)));
+            // (a weld of two operations has a back run in its root: no spacer, no insert)
+            let mut drawing = match lines {
+                [line] => line.draw_with_root(root, convention, style, tail, format_number, &measure)?,
+                lines => weld::draw_operations(lines, convention, style, tail, away, format_number, &measure)?,
+            };
+            drawing.finish(finishing, &measure)?;
+            weld::Result::Ok(drawing)
+        };
+        let drawn = |symbol: &weld::Weld, tail: &[String]| {
+            let lines = symbol.operations(convention, after);
+            let drawing = draw_on(&lines, tail, vec2(ELBOW_OUT, -ELBOW_UP)).ok()?;
+            Some((lines, tail.to_vec(), drawing))
+        };
+        // (runs of several sizes: a symbol each, but while the panel shows its own)
+        let edited = live.as_ref().is_some_and(|(id, ..)| *id == w.id);
+        let signs: Vec<_> = if w.runs.is_empty() || edited {
+            let Some(drawing) = drawn(symbol, tail) else { continue };
+            places.into_iter().map(|stand| (stand, drawing.clone())).collect()
+        } else {
+            let lines = |own: &[String]| if look.tail_lines == Some(true) { own.to_vec() } else { Vec::new() };
+            w.runs.iter().filter_map(|(stand, symbol, tail)| Some((*stand, drawn(symbol, &lines(tail))?))).collect()
+        };
+        let glow = lit(app, w.id) || others.iter().any(|other| lit(app, other.id));
         let mut all = egui::Rect::NOTHING;
         // (a spot weld's own symbols keep the pattern of its spots)
         let others = taken.len();
@@ -1012,7 +1048,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 let line = (width * GLOW_WIDTH) as f32 * pixels_per_mm;
                 leader(painter, elbow, bend, arrow, head + line, half, Stroke::new(line, blue));
                 let wider = line - width as f32 * pixels_per_mm;
-                crate::weld_symbol_paint::paint_glow(&drawing, to_screen, pixels_per_mm, blue, wider, &family, painter);
+                crate::weld_symbol_paint::paint_glow(drawing, from(elbow), pixels_per_mm, blue, wider, &family, painter);
             }
             // (thinner than the signs, where the standard has it so)
             let width = width * convention.standard().rules.drawn.line_width;

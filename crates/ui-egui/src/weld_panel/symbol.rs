@@ -130,6 +130,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         root_radius: asked.radius,
         tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
+        back_run_after: state.back_run_after == 1,
+        root_height: state.mm(&state.root_height).filter(|h| *h > 0.0),
         root_insert: state.root_insert().map(str::to_owned),
         root_insert_note: kept(&state.root_insert_note).filter(|_| state.root_insert().is_some()),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
@@ -405,12 +407,22 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 /// unit a pixel the text and the lines are laid out at their real size and stay sharp.
 fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, h: f64) -> weld::Result<weld::Drawing> {
     let width = (h / 9.0).max(1.25).min(h / 4.0);
-    let convention = convention(state);
-    let mut drawing =
-        for_convention(record, convention).draw(convention, weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
-            f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
-        })?;
-    add_arrow(&mut drawing, h, width);
+    let convention = convention(state)?;
+    let tail = if tail_lines(state) { tail_items(state, record) } else { Vec::new() };
+    let (shown, style) = (written(state, record.shown(convention, state.unit.1))?, weld::Style { height_mm: h, width_mm: width });
+    let lines = shown.operations(convention, state.back_run_after == 1);
+    // (the arrow below comes up to the elbow from the left)
+    let away = cad_values::Vec2::new(1.0, 1.0);
+    let measure =
+        |text: &str, height: f64| f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x);
+    let mut drawing = match &lines[..] {
+        [line] => line.draw_with_root(root_sign(state), convention, style, &tail, format_number, measure)?,
+        lines => weld::draw_operations(lines, convention, style, &tail, away, format_number, measure)?,
+    };
+    drawing.finish(finishing(state), |text, height| {
+        f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
+    })?;
+    add_arrow(&mut drawing, h, width * convention.standard().rules.drawn.line_width);
     Ok(drawing)
 }
 
@@ -477,7 +489,7 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
     // at its own scale where it fits; a symbol wider than the box (a long tail), or higher with the
     // tail's items below one another or with two lines (W51), is made to fit
     let fit = crate::weld_symbol_paint::centre_in_rect(&drawing, inner, scale(inner.height(), t), &painter)
-        .filter(|fit| fit.size.x <= inner.width())
+        .filter(|fit| fit.size.x <= inner.width() && fit.size.y <= inner.height())
         .or_else(|| crate::weld_symbol_paint::fit_into_rect(&drawing, inner, &painter));
     if let Some(fit) = fit {
         crate::weld_symbol_paint::paint(&drawing, |point| fit.map(point), fit.pixels_per_mm, ink, 1.0, &painter);

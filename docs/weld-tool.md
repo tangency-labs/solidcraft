@@ -110,6 +110,10 @@ symbol and show a hint. `penetration` is `full` (default, omit `s`) or `partial`
 (requires `s`). `root` is `as_welded` (default), `melt_through`, `backing_run`,
 `backing_permanent` (a backing strip left in place, ISO 2553 `M`) or
 `backing_removable` (taken off after welding, `MR`).
+`back_run_after` (default false) says a `backing_run` is welded after the groove, not before
+it: an AWS symbol then has the groove on the reference line nearest the arrow and the run on
+the next one, else the other way round; ISO and GB/T name a run laid after in the tail, JIS
+either; GOST's text leaves it to the weld's code.
 Root treatment and cap height are shown in the sketch; the geometry symbol
 record cannot express them. `root_height`, with a `melt_through` root, is how high its
 root reinforcement is asked: the symbol gives it (ISO 2553:2019 4.5.5).

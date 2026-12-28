@@ -310,6 +310,9 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
             "`fusion_depth`, `fusion_shape`: they belong to a spot or seam weld that melts through its sheets: an arc (1x), friction stir (43), electron beam (51) or laser (52) `process`".into(),
         );
     }
+    if settings.back_run_after && settings.root != "backing_run" {
+        return Some("`back_run_after`: the order of a groove and its backing run belongs to the root backing_run".into());
+    }
     if settings.root_gap.is_some() && kind != "butt" {
         return Some("`root_gap`: a root gap belongs to a butt weld's groove".into());
     }

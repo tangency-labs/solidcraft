@@ -1409,6 +1409,7 @@ mod weld_tests {
             (json!({"weld_type":"butt","last_end":"rounded"}), "`last_end`: a butt weld"),
             (json!({"weld_type":"surfacing","ends":"rounded"}), "`ends`: a surfacing layer"),
             (json!({"weld_type":"butt","root":"backing_permanent"}), "`root` backing_permanent: backing strips are not modelled"),
+            (json!({"weld_type":"butt","back_run_after":true}), "`back_run_after`: the order of a groove and its backing run"),
             (json!({"weld_type":"spot","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
             (json!({"weld_type":"seam","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
             (json!({"weld_type":"seam","overlap":2}), "`overlap`: a seam weld is given by its width c"),

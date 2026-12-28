@@ -1010,7 +1010,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             fields.remove("weld_code");
             // (nor its colour or texture: the beads previewed take those as they are; nor what only
             // the symbol, its tail or the lists say, W120)
-            for look in ["symbol", "bead_colour", "plain_texture", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
+            // (nor the order of a groove and its backing run, which the symbol alone shows, W51)
+            fields.remove("back_run_after");
+            for look in ["symbol", "bead_colour", "plain_texture", "three_sides", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
                 fields.remove(look);
             }
         }
@@ -1812,6 +1814,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // a colour still being typed does not stop the preview: Done refuses it
         object.insert("symbol_look".into(), json!(crate::weld_panel::symbol::look(p).unwrap_or_else(|_| p.symbol_look.clone())));
         object.insert("reference_plane".into(), json!("sketch"));
+        object.insert("back_run_after".into(), json!((root == "backing_run" && p.back_run_after == 1).then_some(true)));
         // (left unsaid while no nugget is drawn: an edited weld keeps its saved one)
         if p.nugget_drawn() {
             let depth = p.nugget_fraction().ok_or("Nugget depth: type a percentage over 0 and under 100")?;
@@ -2220,6 +2223,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     } else {
         solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root)
     };
+    p.back_run_after = usize::from(s.back_run_after);
+    p.root_height = s.root_height.map(|h| p.shown(h)).unwrap_or_default();
     p.root_insert = s.root_insert.clone().unwrap_or_default();
     p.root_insert_note = s.root_insert_note.clone().unwrap_or_default();
     // a weld on both sides is the arrow side with the flag: the panel's third side choice

@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use cad_geom::Aabb2;
+use cad_geom::rigid::Rigid2;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use solidcraft_geom::paper::{Dashes, Item};
@@ -315,10 +317,20 @@ pub struct WeldSide {
     /// Table 8). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_deg: Option<f64>,
+    /// A fillet laid over a groove weld from this side, its leg or its throat: its sign stands past
+    /// the groove's (ISO 2553:2019 Table 2 No. 4, AWS A2.4:2012 6.5 and Figure 7), its size to its
+    /// left, and `contour` is then its face's. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fillet: Option<Size>,
 }
 
 impl WeldSide {
     pub fn validate(&self) -> Result<()> {
+        if let Some(fillet) = self.fillet {
+            dimension(fillet.value())?;
+            require(self.kind.is_butt(), "a fillet is laid over a groove weld")?;
+            require(matches!(fillet, Size::Leg(_) | Size::Throat(_)), "a fillet over a groove is given by its leg or its throat")?;
+        }
         if let Some(gap) = self.gap_mm {
             dimension(gap)?;
             require(self.kind.is_butt(), "a root gap belongs to a groove weld")?;
@@ -537,6 +549,30 @@ impl Weld {
         }
     }
 
+    /// The note as its reference lines, the first operation first (ISO 2553:2019 4.7.3, AWS
+    /// A2.4:2012 6.7.1). One line, but for a groove weld with a back or backing weld opposite where the
+    /// standard gives each a line ([`BackRun::Lines`](crate::symbol_standard::BackRun::Lines)): the back weld's
+    /// (`back_run_after`) past the groove's, the backing weld's before it (A2.4:2012 7.7.1 to 7.7.3).
+    #[must_use]
+    pub fn operations(&self, convention: Convention, back_run_after: bool) -> Vec<Weld> {
+        let run = |side: &Option<WeldSide>| side.as_ref().is_some_and(|s| s.kind == Kind::BackingRun);
+        let groove = |side: &Option<WeldSide>| side.as_ref().is_some_and(|s| s.kind.is_butt());
+        let arrow = Weld { other_side: None, ..self.clone() };
+        let other = Weld { arrow_side: None, ..self.clone() };
+        let (groove, run) = if convention.standard().rules.back_run != crate::symbol_standard::BackRun::Lines {
+            return vec![self.clone()];
+        } else if groove(&self.arrow_side) && run(&self.other_side) {
+            (arrow, other)
+        } else if run(&self.arrow_side) && groove(&self.other_side) {
+            (other, arrow)
+        } else {
+            return vec![self.clone()];
+        };
+        // (what the tail says is the weld's: once, on the groove's line)
+        let run = Weld { tail: None, ..run };
+        if back_run_after { vec![groove, run] } else { vec![run, groove] }
+    }
+
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
@@ -601,6 +637,9 @@ impl Weld {
                 }
                 if let Some(angle) = s.angle_deg {
                     text.push_str(&format!(", included angle={angle} degrees"));
+                }
+                if let Some(fillet) = s.fillet {
+                    text.push_str(&format!(", fillet over it, {}={} mm", fillet.name(), fillet.value()));
                 }
                 if let Some(length) = s.length_mm {
                     text.push_str(&format!(", length={length} mm"));
@@ -685,6 +724,8 @@ impl Default for Style {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
     Size(Side),
+    /// The size of a fillet laid over the side's groove.
+    Fillet(Side),
     Length(Side),
     /// A groove's root gap, inside its sign.
     Gap(Side),
@@ -714,8 +755,138 @@ pub struct Drawing {
     pub convention: Convention,
     pub items: Vec<Item>,
     pub text: Vec<Text>,
-    /// From the elbow (0,0) to the tail junction, along +x.
+    /// From the elbow (0,0) to the tail junction, along +x: the first line's, of several.
     pub reference_length_mm: f64,
+}
+
+impl Drawing {
+    /// The box round its lines and its lettering, each run of it from a quarter of its height under
+    /// the baseline, for the letters that hang.
+    fn ink(&self) -> Aabb2 {
+        use cad_geom::prelude::*;
+        let mut ink = Aabb2::EMPTY;
+        for item in &self.items {
+            let path = match item {
+                Item::Stroke { path, .. } => path,
+                Item::Fill { region } => &region.outer.segs,
+                Item::Text(_) | Item::Picture(_) => continue,
+            };
+            for seg in path {
+                ink = ink.union(&seg.bounds());
+            }
+        }
+        for t in &self.text {
+            ink.extend([t.baseline - Vec2::new(0.0, 0.25 * t.height_mm), t.baseline + Vec2::new(t.width_mm, t.height_mm)]);
+        }
+        ink
+    }
+
+    /// Its field flag on the other side of its staff, as it may point either way (AWS A2.4:2012 6.8): a
+    /// pennant is the same turned half round.
+    fn turn_flag(&mut self) {
+        use cad_geom::prelude::*;
+        for item in &mut self.items {
+            if let Item::Fill { region } = item {
+                let flag = region.outer.segs.iter().fold(Aabb2::EMPTY, |flag, seg| flag.union(&seg.bounds()));
+                *region = Rigid2::along_unit(Vec2::new(-1.0, 0.0), Vec2::new(0.0, (flag.min + flag.max).y)).region(region);
+            }
+        }
+    }
+
+    /// It, moved by `by`.
+    fn moved(mut self, by: Vec2) -> Self {
+        let shift = Rigid2::shifted(by);
+        for item in &mut self.items {
+            match item {
+                Item::Stroke { path, .. } => *path = path.iter().map(|seg| shift.seg(seg)).collect(),
+                Item::Fill { region } => *region = shift.region(region),
+                Item::Text(_) | Item::Picture(_) => {}
+            }
+        }
+        for t in &mut self.text {
+            t.baseline = shift.point(t.baseline);
+        }
+        self
+    }
+}
+
+/// Several reference lines up one arrow line ([`Weld::operations`]), the first operation on the
+/// line nearest the arrowhead (ISO 2553:2019 4.7.3, Figure 5; AWS A2.4:2012 6.7.1), its elbow at
+/// (0,0), each with its own circle and flag (A2.4:2012 6.7.3). `away` is the way the arrow line
+/// comes from the arrowhead to that elbow: it runs on so to the last line, but no flatter than the
+/// 135 degrees it is generally drawn at (ISO 2553:2019 3.3). `style`, `items`, `format_number` and
+/// `measure` as [`Weld::draw_tail_lines`]'s, which draws each line; one operation is drawn as that has it.
+pub fn draw_operations(
+    operations: &[Weld],
+    convention: Convention,
+    style: Style,
+    items: &[String],
+    away: Vec2,
+    format_number: impl Fn(f64) -> Result<(String, f64)>,
+    mut measure: impl FnMut(&str, f64) -> f64,
+) -> Result<Drawing> {
+    let [first, rest @ ..] = operations else { return Err(Invalid("a symbol needs a reference line")) };
+    if rest.is_empty() {
+        return first.draw_tail_lines(convention, style, items, format_number, measure);
+    }
+    // the flags on the side of their staffs the arrow line does not run on
+    let flag_left = if away.y >= 0.0 { away.x >= 0.0 } else { away.x <= 0.0 };
+    let mut drawings = Vec::with_capacity(operations.len());
+    for weld in operations {
+        let mut drawing = weld.draw_tail_lines(convention, style, items, &format_number, &mut measure)?;
+        if flag_left {
+            drawing.turn_flag();
+        }
+        drawings.push(drawing);
+    }
+    let inks: Vec<Aabb2> = drawings.iter().map(Drawing::ink).collect();
+    // (a lettering height between the lines' ink: a layout choice, neither standard gives one)
+    let places = cad_geom::aabb2::stacked(&inks, away, style.height_mm);
+    let reference_length_mm = drawings.first().map_or(0.0, |d| d.reference_length_mm);
+    let mut all = Drawing { convention, items: Vec::new(), text: Vec::new(), reference_length_mm };
+    for (line, place) in drawings.into_iter().zip(&places) {
+        let line = line.moved(*place);
+        all.items.extend(line.items);
+        all.text.extend(line.text);
+    }
+    if let Some(last) = places.last() {
+        // (the arrow line's width, which the standard may have thinner than the signs')
+        let thin = convention.standard().rules.drawn.line_width * style.width_mm;
+        stroke(&mut all.items, vec![Seg2::Line { a: Vec2::ZERO, b: *last }], false, thin);
+    }
+    Ok(all)
+}
+
+impl Drawing {
+    /// Puts the letter for `finishing`, a weld's `WeldSettings::finishing`, past each contour sign; none, or
+    /// one the standard has no letter for: takes away the places kept for it. Last, before it is painted.
+    ///
+    /// # Errors
+    /// [`Invalid`] for a letter whose width `measure` ([`Weld::draw`]'s) gives as none or no number.
+    pub fn finish(&mut self, finishing: Option<&str>, mut measure: impl FnMut(&str, f64) -> f64) -> Result<()> {
+        let letters = self.convention.standard().rules.finishing;
+        let Some((_, letter)) = letters.iter().find(|(method, _)| Some(*method) == finishing) else {
+            self.text.retain(|t| !matches!(t.role, TextRole::Finishing(_)));
+            return Ok(());
+        };
+        for t in self.text.iter_mut().filter(|t| matches!(t.role, TextRole::Finishing(_))) {
+            let width = measure(letter, t.height_mm);
+            require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+            // centred where it stands; capitals are some 0.7 of the height
+            t.baseline = Vec2::new(t.baseline.x - width / 2.0, t.baseline.y - 0.35 * t.height_mm);
+            (t.text, t.width_mm) = ((*letter).to_owned(), width);
+        }
+        Ok(())
+    }
+}
+
+/// Where a finishing method's letter is centred, [`Drawing::finish`] still to come: 0.7 of its height past a
+/// contour sign that takes `room` outside the weld's face at `face`, the way that looks (`outward`).
+fn finishing_place(side: Side, face: Vec2, outward: Vec2, room: f64, height_mm: f64) -> Text {
+    // (a fillet's face looks out along (1, 1) or (1, -1), any other straight away from the line)
+    let unit = if outward.x == 0.0 { 1.0 } else { std::f64::consts::FRAC_1_SQRT_2 };
+    let baseline = face + outward * (unit * (room + 0.7 * height_mm));
+    Text { role: TextRole::Finishing(side), text: String::new(), baseline, height_mm, width_mm: 0.0 }
 }
 
 impl Weld {
@@ -852,8 +1023,15 @@ impl Weld {
             if let Some(s) = spec {
                 let (size, length) = callout(s, convention, &format_number)?;
                 // (a plug's depth of filling goes inside its sign, below)
-                let size = if s.kind == Kind::Plug { String::new() } else { size };
-                for (role, text) in [(TextRole::Size(side), size), (TextRole::Length(side), length)] {
+                let size = if s.kind == Kind::Plug && matches!(s.size, Some(Size::Nominal(_))) { String::new() } else { size };
+                let over = match s.fillet {
+                    Some(size) => {
+                        let fillet = WeldSide { kind: Kind::Fillet, size: Some(size), length_mm: None, intermittent: None, ..s.clone() };
+                        callout(&fillet, convention, &format_number)?.0
+                    }
+                    None => String::new(),
+                };
+                for (role, text) in [(TextRole::Size(side), size), (TextRole::Fillet(side), over), (TextRole::Length(side), length)] {
                     if !text.is_empty() {
                         let width = measure(&text, h);
                         require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
@@ -927,13 +1105,19 @@ impl Weld {
         };
         for label in &mut labels {
             let (side, left_label) = match label.role {
-                TextRole::Size(s) => (s, true),
+                TextRole::Size(s) | TextRole::Fillet(s) => (s, true),
                 TextRole::Length(s) => (s, false),
                 // (placed with their sign below)
                 TextRole::Gap(_) | TextRole::Angle(_) | TextRole::Tail => continue,
                 TextRole::Finishing(_) | TextRole::Backing(_) => continue,
             };
             let (y, sign) = position(side);
+            // (beside its own sign, past the groove's)
+            let y = match (label.role, if side == Side::Arrow { &self.arrow_side } else { &self.other_side }) {
+                (TextRole::Fillet(_), Some(groove)) => y + sign * fillet_over(standard, groove.kind, g)?.0,
+                _ => y,
+            };
+            let x = along(side);
             label.baseline =
                 Vec2::new(if left_label { x - h - label.width_mm } else { x + symbol_width + h }, y + if sign > 0.0 { 0.25 * h } else { -1.25 * h });
         }
@@ -1031,8 +1215,8 @@ impl Weld {
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
                     // kernel takes each as its own direction.
-                    let (face, tangent, outward) = if s.kind == Kind::Fillet {
-                        (Vec2::new(x + g / 2.0, y + sign * g / 2.0), Vec2::new(1.0, -sign), Vec2::new(1.0, sign))
+                    let (face, tangent, outward) = if s.kind == Kind::Fillet || s.fillet.is_some() {
+                        (Vec2::new(x + g / 2.0, foot + sign * g / 2.0), Vec2::new(1.0, -sign), Vec2::new(1.0, sign))
                     } else {
                         (Vec2::new(x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
                     };
@@ -1064,7 +1248,9 @@ impl Weld {
                     Some(_) => CONTOUR_ROOM,
                     None => 0.0,
                 };
-                let beyond = height + g * room;
+                let room = own.contours.as_ref().zip(s.contour).map_or(room, |(marks, contour)| (marks.room)(contour));
+                let beyond = out + g * room;
+                let beyond = if standard.rules.contour_past_angle { out } else { beyond };
                 // a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7)
                 let (inside, role, high_at) = if s.kind == Kind::Plug {
                     (s.size.and_then(Size::filling).filter(|_| !standard.rules.no_filling), TextRole::Size(side), 0.5 * height)
@@ -1250,6 +1436,25 @@ const CONTOUR_ROOM: f64 = 0.7;
 /// What the toes-blended sign takes outside the sign: its cups 0.2 off the face and 0.25 deep,
 /// its stem 0.7 past their centres ([`crate::symbol_mark::toes_blended_mark`]).
 const TOES_ROOM: f64 = 1.2;
+
+/// The space between a groove's sign and the fillet's over it, as a part of the fillet's: neither
+/// standard gives a number, both draw 0.6 (measured in ISO 2553:2019 Table 2 No. 4 and AWS
+/// A2.4:2012 Figure 7 (C)).
+const FILLET_OFF: f64 = 0.6;
+
+/// The fillet's sign over a groove of `kind`: how far out from the line it begins, the sign the standard
+/// draws it with, and its width and height.
+fn fillet_over(standard: &crate::symbol_standard::Standard, kind: Kind, g: f64) -> Result<(f64, Kind, (f64, f64))> {
+    let groove = (standard.sign_size)((standard.sign)(kind)?, g)?.1;
+    let fillet = (standard.sign)(Kind::Fillet)?;
+    let size = (standard.sign_size)(fillet, g)?;
+    Ok((groove + FILLET_OFF * size.1, fillet, size))
+}
+
+/// Whether a groove's sign has its square edge upright at its left end, where a fillet's stands.
+fn has_upright(kind: Kind) -> bool {
+    matches!(kind, Kind::SquareButt | Kind::SingleBevelButt | Kind::BevelBroadRootButt | Kind::SingleJButt | Kind::FlareBevelButt)
+}
 
 /// Where across a groove's sign, as a part of its width, the gap has the most room: the middle of
 /// a sign open both ways, nearer the upright of one that leans one way.

@@ -144,6 +144,35 @@ impl Aabb2 {
     }
 }
 
+/// Where boxes stand when stacked along a slanted line through the origin: how far each is
+/// shifted, so that the origin it is drawn about lies on the line, the first box where it is and
+/// each next one `gap` clear of the one before it in y. The line leaves the origin the way `away`
+/// points, upwards where that is level, and never flatter than 45 degrees, which would carry the
+/// boxes far to the side. An empty box takes no room.
+pub fn stacked(boxes: &[Aabb2], away: Vec2, gap: f64) -> Vec<Vec2> {
+    let up = away.y >= 0.0;
+    let lean = if away.x.abs() < away.y.abs() {
+        away.x / away.y.abs()
+    } else {
+        1.0_f64.copysign(away.x)
+    };
+    let mut before: Option<(Aabb2, f64)> = None;
+    let mut places = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        let y = match before {
+            None => 0.0,
+            Some((_, y)) if b.is_empty() => y,
+            Some((last, y)) if up => y + last.max.y - b.min.y + gap,
+            Some((last, y)) => y + last.min.y - b.max.y - gap,
+        };
+        if !b.is_empty() {
+            before = Some((*b, y));
+        }
+        places.push(Vec2::new(lean * y.abs(), y));
+    }
+    places
+}
+
 /// The box around the finite points (non-finite ones are skipped, as [`Aabb2::add`] does).
 impl FromIterator<Vec2> for Aabb2 {
     fn from_iter<I: IntoIterator<Item = Vec2>>(points: I) -> Aabb2 {
@@ -194,6 +223,31 @@ mod tests {
         );
         assert_eq!(b.distance_to(Vec2::new(f64::NAN, 0.0)), f64::INFINITY);
         assert_eq!(b.distance_to(Vec2::new(f64::INFINITY, 0.0)), f64::INFINITY);
+    }
+
+    /// Boxes from 1 below their line to 2 above it, 0.5 apart: 2 + 1 + 0.5 = 3.5 from one to the
+    /// next, up or down, on a line no flatter than 45 degrees.
+    #[test]
+    fn stacked_boxes_stand_clear_of_each_other_along_a_slanted_line() {
+        let b = Aabb2 {
+            min: Vec2::new(0.0, -1.0),
+            max: Vec2::new(5.0, 2.0),
+        };
+        for (away, second, third) in [
+            ([1.0, 2.0], [1.75, 3.5], [3.5, 7.0]),
+            ([-9.0, 1.0], [-3.5, 3.5], [-7.0, 7.0]),
+            ([0.0, -1.0], [0.0, -3.5], [0.0, -7.0]),
+            ([0.0, 0.0], [3.5, 3.5], [7.0, 7.0]),
+        ] {
+            let got = stacked(&[b, b, b], away.into(), 0.5);
+            assert_eq!(
+                got,
+                [Vec2::ZERO, second.into(), third.into()],
+                "away {away:?}"
+            );
+        }
+        let got = stacked(&[b, Aabb2::EMPTY, b], Vec2::new(0.0, 1.0), 0.5);
+        assert_eq!(got, [Vec2::ZERO, Vec2::ZERO, Vec2::new(0.0, 3.5)]);
     }
 
     #[test]

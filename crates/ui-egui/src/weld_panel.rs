@@ -248,6 +248,8 @@ pub struct WeldPanelState {
     /// The weld previewed may have such depths, as its builder tells it.
     pub depth_may_change: bool,
     pub root: usize,
+    /// When a backing run is welded: 0 before the groove, 1 after it (W51).
+    pub back_run_after: usize,
     pub root_gap: String,
     pub add_fillet: bool,
     pub focus_dimension: Option<&'static str>,
@@ -577,6 +579,7 @@ impl Default for WeldPanelState {
             depths: Vec::new(),
             depth_may_change: false,
             root: 0,
+            back_run_after: 0,
             root_gap: String::new(),
             add_fillet: false,
             focus_dimension: None,

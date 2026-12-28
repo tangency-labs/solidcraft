@@ -1826,6 +1826,7 @@ fn a_flare_weld_offers_its_side_and_no_root_w422() {
         let flare = name != "v";
         assert_eq!((has("root"), state.root), (!flare, if flare { 0 } else { 2 }), "{name}");
         assert!(!flare || has("side"), "{name}: {:?}", host.0);
+        assert_eq!(has("back_run_after"), !flare, "W51: a backing run's order, {name}");
     }
 }
 
