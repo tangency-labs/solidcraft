@@ -27503,10 +27503,11 @@ fn a_flat_face_moved_out_takes_the_fillet_in_its_corner_along() {
 /// in, was 38828.584 for 38808.584. The volumes are the sharp part's plus the fillet's, as in
 /// [`a_flat_face_moved_out_takes_the_fillet_in_its_corner_along`]: `(1 - pi/4) r^2` along a
 /// straight edge, and round a circle of radius `R` that area turned about the axis at its centroid.
-/// A move that also slides the face along its own plane is the same move. A pocket's floor moved
-/// onto the underside is no face offset (Offset Face has no room for it): it leaves the through
-/// hole with the ledge under the fillet and the fillet, `57200 + 14 (5 r + (1 - pi/4) r^2)`, as
-/// before (solidcraft#36367).
+/// A move that also slides the face along its own plane is the same move. On a ledge 3 wide whose
+/// rim drops 3, wider than the fillet, the fillet follows the same way: the side past the ledge
+/// takes `34 x 3 x 24` away. A pocket's floor moved onto the underside is no face offset (Offset
+/// Face has no room for it): it leaves the through hole with the ledge under the fillet and the
+/// fillet, `57200 + 14 (5 r + (1 - pi/4) r^2)`, as before (solidcraft#36367).
 #[test]
 #[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
 fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
@@ -27529,6 +27530,11 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
         let side = make_box([-40.0, -20.0, 0.0], [80.0, 20.0, 24.0]).unwrap();
         let rib = make_box([-3.0, -1.0, 0.0], [6.0, 9.0, 10.0]).unwrap();
         op(side, rib, crate::BooleanOp::Union)
+    };
+    // the side past x = 6 lowered 3: the rib stands on a ledge 3 wide
+    let ledge = || {
+        let low = make_box([6.0, -3.0, -1.0], [40.0, 4.0, 26.0]).unwrap();
+        op(rib(), low, crate::BooleanOp::Subtract)
     };
     let block = || make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
     let boss = || {
@@ -27557,7 +27563,7 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
     };
     let issue: &[f64] = &[1.0, 2.0];
     let small: &[f64] = &[0.8, 1.5];
-    let cases: [Case<'_>; 10] = [
+    let cases: [Case<'_>; 12] = [
         (
             "the rib's wall",
             &rib,
@@ -27601,6 +27607,28 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
             11,
             issue,
             &[1.0],
+        ),
+        (
+            "the rib's wall on a ledge",
+            &ledge,
+            [3.0, 0.0, 5.0],
+            [3.0, 7.0, 5.0],
+            &|d| [-d, 0.0, 0.0],
+            &|r, d| 38400.0 - 2448.0 + (6.0 - d) * 80.0 + 10.0 * corner(r),
+            13,
+            &[2.0],
+            &[0.25, 1.0],
+        ),
+        (
+            "the ledge",
+            &ledge,
+            [3.0, 0.0, 5.0],
+            [-30.0, 0.0, 12.0],
+            &|d| [0.0, -d, 0.0],
+            &|r, d| 1920.0 * (20.0 - d) - 816.0 * (3.0 - d) + 60.0 * (8.0 + d) + 10.0 * corner(r),
+            13,
+            &[2.0],
+            &[0.5, 1.0],
         ),
         (
             "the top round a boss's foot",
@@ -27690,6 +27718,158 @@ fn a_flat_face_moved_in_takes_the_fillet_in_its_corner_along() {
                     b.counts().unwrap()[0],
                     faces,
                     "{what}, round {r}, moved {d}"
+                );
+            }
+        }
+    }
+}
+
+/// solidcraft#42585: a flat face moved straight in takes the fillet in its inside corner along where
+/// a notch, a slot or a hole cuts through it, as it does moved out
+/// ([`a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`], whose part this is): the flat
+/// and the pieces of fillet move as one, the cut's walls shrink and its floor stays. The part loses
+/// `d` times the top outside the boss and the cut, the boss growing down with the move, while `d`
+/// stays short of the cut's depth; half of that for the slot, whose top is two faces of which one
+/// moves. A pad standing on the flat grows down too: its 2 x 2 is not taken. These moves were
+/// refused. In the issue's rib, a notch through the fillet's foot that ends inside the rib (x from 2
+/// to 8, y from -1 to 3, z from 4 to 6) leaves the fillet two pieces, which come off and go back:
+/// the part loses what the notch takes of the floor, the rib and 2 of the fillet's 10, `12 + 6 (1 -
+/// d) + 2 (1 - pi/4) r^2` with the wall moved `d` in, `10 (1 - d) + 8 + 2 (1 - pi/4) r^2` with the
+/// side under the rib moved `d` in.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_face_moved_in_takes_the_cut_fillet_in_its_corner_along() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let boss = |pad: bool| {
+        let block = make_box([-20.0, -15.0, -20.0], [40.0, 30.0, 20.0]).unwrap();
+        let pin = make_cylinder([0.0, 0.0, -1.0], 4.0, 9.0).unwrap();
+        let whole = join(block, pin, crate::BooleanOp::Union);
+        let foot = edge_at(&whole, [0.0, 4.0, 0.0]);
+        blend(&whole, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+        if pad {
+            let pad = make_box([-15.0, 8.0, -1.0], [2.0, 2.0, 2.0]).unwrap();
+            return join(whole, pad, crate::BooleanOp::Union);
+        }
+        whole
+    };
+    let notch = || make_box([3.0, -2.0, -1.0], [3.0, 4.0, 30.0]).unwrap();
+    let slot = || make_box([-30.0, -1.0, -1.0], [60.0, 2.0, 40.0]).unwrap();
+    let hole = || make_cylinder([4.5, 0.0, -5.0], 1.0, 35.0).unwrap();
+    // the integral of sqrt(16 - y^2) over |y| < t
+    let chords = |t: f64| t * (16.0 - t * t).sqrt() + 16.0 * det::asin(t / 4.0);
+    let far = 4.5_f64;
+    let lens = 16.0 * det::acos((far * far + 15.0) / (8.0 * far))
+        + det::acos((far * far - 15.0) / (2.0 * far))
+        - 0.5 * ((5.0 - far) * (far + 3.0) * (far - 3.0) * (far + 5.0)).sqrt();
+    // the cut, the pad, a point of the flat that moves, the area of the flat taken (the top outside
+    // the boss and the cut, its share that moves) and the moves
+    type Cut<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        bool,
+        [f64; 3],
+        f64,
+        &'a [f64],
+    );
+    let top = |under: f64, off: f64| 1_200.0 - 16.0 * PI - (under - off);
+    let cuts: [Cut<'_>; 4] = [
+        (
+            "a notch",
+            &notch,
+            false,
+            [-15.0, 10.0, 0.0],
+            top(12.0, chords(2.0) - 12.0),
+            &[0.25, 0.75],
+        ),
+        (
+            "a slot",
+            &slot,
+            false,
+            [-15.0, 10.0, 0.0],
+            0.5 * top(80.0, 2.0 * chords(1.0)),
+            &[0.25, 0.75],
+        ),
+        (
+            "a hole",
+            &hole,
+            false,
+            [-15.0, 10.0, 0.0],
+            top(PI, lens),
+            &[0.75, 2.0, 4.0],
+        ),
+        (
+            "a notch beside a pad",
+            &notch,
+            true,
+            [-17.0, -12.0, 0.0],
+            top(12.0, chords(2.0) - 12.0) - 4.0,
+            &[0.5],
+        ),
+    ];
+    for (what, cut, pad, on, flat, moves) in cuts {
+        for &d in moves {
+            let part = join(boss(pad), cut(), crate::BooleanOp::Subtract);
+            let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
+            let o = order(&part);
+            let f = through(&part, &o, on);
+            let up = [0.0, 0.0, 1.0];
+            let moved = transform_face(&part, &o, f, [0.0, 0.0, -d], [0.0; 3], up, 0.0)
+                .unwrap_or_else(|e| panic!("{what}, moved {d} in: {e:?}"));
+            assert!(moved, "{what}, moved {d} in");
+            part.check_solid().unwrap();
+            let (got, want) = (volume(&part), before - d * flat);
+            assert!(
+                rel(got, want) < 1e-9,
+                "{what}, moved {d} in: {got} not {want}"
+            );
+            assert_eq!(part.counts().unwrap()[0], faces, "{what}, moved {d} in");
+        }
+    }
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    for r in [1.0, 2.0] {
+        for (what, on, by, want) in [
+            (
+                "the rib's wall",
+                [3.0, 7.0, 5.0],
+                [-1.0, 0.0, 0.0],
+                &(|d: f64| 38400.0 + 80.0 * (6.0 - d) - 12.0 - 6.0 * (1.0 - d))
+                    as &dyn Fn(f64) -> f64,
+            ),
+            (
+                "the side under the rib",
+                [-30.0, 0.0, 12.0],
+                [0.0, -1.0, 0.0],
+                &(|d: f64| 1920.0 * (20.0 - d) + 60.0 * (8.0 + d) - 10.0 * (1.0 - d) - 8.0)
+                    as &dyn Fn(f64) -> f64,
+            ),
+        ] {
+            for d in [0.25, 0.75] {
+                let side = make_box([-40.0, -20.0, 0.0], [80.0, 20.0, 24.0]).unwrap();
+                let rib = make_box([-3.0, -1.0, 0.0], [6.0, 9.0, 10.0]).unwrap();
+                let whole = join(side, rib, crate::BooleanOp::Union);
+                let foot = edge_at(&whole, [3.0, 0.0, 5.0]);
+                blend(&whole, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+                let notch = make_box([2.0, -1.0, 4.0], [6.0, 4.0, 2.0]).unwrap();
+                let part = join(whole, notch, crate::BooleanOp::Subtract);
+                let o = order(&part);
+                let f = through(&part, &o, on);
+                let by = by.map(|x| x * d);
+                let moved = transform_face(&part, &o, f, by, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                    .unwrap_or_else(|e| {
+                        panic!("{what} beside a notch, round {r}, moved {d}: {e:?}")
+                    });
+                assert!(moved, "{what} beside a notch, round {r}, moved {d}");
+                part.check_solid().unwrap();
+                let (got, want) = (volume(&part), want(d) + 8.0 * corner(r));
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "{what} beside a notch, round {r}, moved {d}: {got} not {want}"
+                );
+                assert_eq!(
+                    part.counts().unwrap()[0],
+                    18,
+                    "{what} beside a notch, round {r}, moved {d}"
                 );
             }
         }
@@ -28175,7 +28355,7 @@ fn a_flat_face_moved_out_takes_a_fillet_along_that_a_seam_and_a_slot_part() {
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way() {
-    use solidcore::offset::offset_faces::slide_out_with_fillets;
+    use solidcore::offset::offset_faces::slide_with_fillets;
     all_fixes();
     let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
     let block = make_box([-20.0, -15.0, -20.0], [40.0, 30.0, 20.0]).unwrap();
@@ -28196,7 +28376,7 @@ fn a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way()
     for (d, moves) in [(2.0, false), (0.5, true)] {
         let up = Point3::new(0.0, 0.0, d);
         let made = session::with_body("SlideOutWithFillets", &part, |k, b| {
-            slide_out_with_fillets(k, b, f, up)
+            slide_with_fillets(k, b, f, up)
         })
         .unwrap();
         assert_eq!(made, moves, "moved {d}");

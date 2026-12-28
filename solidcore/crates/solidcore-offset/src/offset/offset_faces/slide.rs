@@ -1,5 +1,5 @@
-//! (not in the fork, solidcraft#38382) A flat face moved straight out together with the pieces
-//! of fillet in its inside corners, the topology as it is.
+//! (not in the fork, solidcraft#38382) A flat face moved straight out or in together with the
+//! pieces of fillet in its inside corners, the topology as it is.
 //!
 //! [`OffsetFacesExecutive`](super::OffsetFacesExecutive) takes such a fillet off, moves the face
 //! and puts the fillet back. A slot or a notch through the fillet can stop the first step: the
@@ -16,8 +16,13 @@
 //! wall parallel to the move ([`clear`]). Then the space swept is all empty: from a point of the
 //! body in it, going back against the move, the body can end only at a face that is not such a
 //! wall, and that is either a moved face, which has the body behind it and not before it, or a
-//! face near the space swept, which there is none of. Anything else is left as it is, for the
-//! caller to move in another way.
+//! face near the space swept, which there is none of. Moved in, the same test makes the space
+//! swept all material: from a point of it outside the body, going back against the move towards
+//! the moved face it was swept from, the outside can end only at a face that is not such a wall,
+//! and that is a face near the space swept, which there is none of (the moved face is reached from
+//! behind, where the body is, and the pieces of fillet stand on its outer side). The moved faces
+//! then take that material away, and the walls they meet shrink along the move. Anything else is
+//! left as it is, for the caller to move in another way.
 
 use super::{
     face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
@@ -57,30 +62,25 @@ struct Slide {
     surfaces: Vec<(FaceId, Surface)>,
 }
 
-/// Moves the flat face `picked` of `b` out by the part of `by` along its normal, with every piece
-/// of fillet that fills an inside corner of it and is tangent to it along a whole edge, without
-/// changing the topology (module docs). `false`, with `b` as it came in, where the face is no
-/// plane or does not go out, where no such fillet is beside it, and where some other face near
-/// the space swept is not a plane or cylinder parallel to the move, or an edge cannot be drawn
-/// along it. The caller checks the body made.
+/// Moves the flat face `picked` of `b` by the part of `by` along its normal, out or in, with every
+/// piece of fillet that fills an inside corner of it and is tangent to it along a whole edge,
+/// without changing the topology (module docs). `false`, with `b` as it came in, where the face is
+/// no plane or does not leave its plane, where no such fillet is beside it, and where some other
+/// face near the space swept is not a plane or cylinder parallel to the move, or an edge cannot be
+/// drawn along it. The caller checks the body made.
 ///
 /// # Errors
 ///
 /// A cancellation; those of finding the fillets, of the copies and of the walls' continuation,
 /// with `b` as it came in; those of the edit, with `b` part way through it.
-pub fn slide_out_with_fillets(
-    k: &mut Kernel,
-    b: &mut Brep,
-    picked: FaceId,
-    by: Vec3,
-) -> Result<bool> {
+pub fn slide_with_fillets(k: &mut Kernel, b: &mut Brep, picked: FaceId, by: Vec3) -> Result<bool> {
     let tol = b.tolerance();
     let Some(plane) = consumed::plane(b, picked)? else {
         return Ok(false);
     };
     let along = plane.normal;
     let reach = along.dot(by);
-    if !reach.is_finite() || reach <= tol {
+    if !reach.is_finite() || reach.abs() <= tol {
         return Ok(false);
     }
     let moving = with_inside_fillets(k, b, picked, tol)?;
@@ -236,7 +236,7 @@ fn clear(
     }
     for &f in b.face_list() {
         k.check_cancelled(OP)?;
-        if moving.contains(&f) || is_upright(k, b, f, along, reach, tol)? {
+        if moving.contains(&f) || is_upright(k, b, f, along, reach.abs(), tol)? {
             continue;
         }
         let Some(at) = proved_face_box(k, b, f, &mut scratch)? else {
@@ -353,7 +353,7 @@ fn planned(
             .into_iter()
             .filter(|&s| round_the_axis(surface, s) != Some(true))
             .collect();
-        let grown = surface.extended_sides(k, &ends, Continuity::Natural, reach)?;
+        let grown = surface.extended_sides(k, &ends, Continuity::Natural, reach.abs())?;
         if grown.source + grown.extension > tol {
             return Ok(None);
         }

@@ -52,7 +52,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
-    outward_move, slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    outward_move, slide_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -1415,9 +1415,10 @@ fn transform_face_once(
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
                 Err(_) => {}
             }
-            // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat and
-            // the pieces of fillet beside it then move as one, where nothing is in the way
-            match slid_out_with_fillets(k, b, picked, by, contract, expect, kept) {
+            // (solidcraft#38382, solidcraft#42585) a slot or a notch through the fillet stops
+            // that: the flat and the pieces of fillet beside it then move as one, out or in,
+            // where nothing is in the way
+            match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1493,14 +1494,14 @@ fn moved_with_fillets(
     )
 }
 
-/// Moves the flat face `picked` of `b` out by `by` as one with the pieces of fillet in its inside
-/// corners ([`slide_out_with_fillets`]). `false`, with `b` as it came in, where that move does not
-/// apply or the body made does not meet `expect` under `contract`; the operation's error only
+/// Moves the flat face `picked` of `b` by `by`, out or in, as one with the pieces of fillet in its
+/// inside corners ([`slide_with_fillets`]). `false`, with `b` as it came in, where that move does
+/// not apply or the body made does not meet `expect` under `contract`; the operation's error only
 /// where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
 /// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
-fn slid_out_with_fillets(
+fn slid_with_fillets(
     k: &mut Kernel,
     b: &mut Brep,
     picked: FaceId,
@@ -1511,7 +1512,7 @@ fn slid_out_with_fillets(
 ) -> solidcore::Result<Result<bool>> {
     b.with_rollback(
         |b| {
-            if !slide_out_with_fillets(k, b, picked, by)? {
+            if !slide_with_fillets(k, b, picked, by)? {
                 return Ok(Ok(false));
             }
             let moved = std::mem::take(b);
