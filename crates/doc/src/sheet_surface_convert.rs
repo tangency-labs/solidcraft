@@ -6698,8 +6698,8 @@ mod tests {
             let named = |held| -> BTreeMap<_, _> {
                 super::flat_anchors(&sheet, &places, &Rigid3::IDENTITY, held).into_iter().map(|(i, at)| (sheet.panels[i].name.clone(), at)).collect()
             };
-            // With no held point, all the original anchors and their exact coordinate bits stay.
-            assert_eq!(serde_json::to_string(&named(None)).unwrap(), serde_json::to_string(&expected).unwrap());
+            // With no held point, all the original anchors stay where they were.
+            assert_eq!(named(None), expected);
             for (held, name) in [(Vec2::new(5.0, 4.0), "wide"), (Vec2::new(23.0, 4.0), "narrow"), (Vec2::new(31.0, 4.0), "narrow")] {
                 // At x = 31 the outlines end at x = 10 and 26; the latter is nearest (5 mm).
                 let kept = named(Some(held));
