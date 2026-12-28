@@ -34,8 +34,8 @@ use solidcore::nurbs::srf_tool::p3::remove_all_knots;
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_record::brep::{
-    knot_domain, Brep, Curve, Curve2, Edge, Face, Loop, Natural, OrientedEdge, Shell, Surface,
-    MAX_SPLINE_DEGREE,
+    knot_domain, Brep, Curve, Curve2, Edge, Face, Loop, Natural, OrientedEdge, Shared, Shell,
+    Surface, MAX_SPLINE_DEGREE,
 };
 
 use std::borrow::Cow;
@@ -1566,7 +1566,7 @@ fn splice_judged(
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
                 for (u, p) in edges.iter_mut().zip(ps) {
-                    u.pcurve = p;
+                    u.pcurve = p.into();
                 }
             }
         }
@@ -1713,7 +1713,12 @@ impl OnSide<'_> {
     /// zone of `tolerance` ([`GapFace::corner_line`]). `None` for a moved edge with a pace of its own
     /// along the side: the kernel finds its pcurve, by projection, which can come out a rounding off
     /// the side.
-    fn pcurve(&self, used: &OrientedEdge, edge: &Edge, tolerance: f64) -> Result<Option<Curve2>> {
+    fn pcurve(
+        &self,
+        used: &OrientedEdge,
+        edge: &Edge,
+        tolerance: f64,
+    ) -> Result<Option<Shared<Curve2>>> {
         if self.row == Row::Unmoved {
             return Ok(Some(used.pcurve.clone()));
         }
@@ -1726,7 +1731,8 @@ impl OnSide<'_> {
         let (Some(on), Some(ends)) = (self.on, convert::side_ends(sheet_use, used.forward)) else {
             return Ok(None);
         };
-        on.corner_line(edge.parameters(), edge.interval, ends, tolerance)
+        let line = on.corner_line(edge.parameters(), edge.interval, ends, tolerance)?;
+        Ok(line.map(Shared::from))
     }
 }
 
@@ -1769,7 +1775,7 @@ fn along_neighbour(
             let ends = if turned { [to, from] } else { [from, to] };
             let edge = b.edges.get(e).ok_or(Error::Argument)?;
             if let Some(line) = on.corner_line(edge.parameters(), edge.interval, ends, tol)? {
-                u.pcurve = line;
+                u.pcurve = line.into();
                 kept.push((l, p));
             }
         }
@@ -1805,7 +1811,7 @@ fn face_pcurves(
             let e = b.edges.get(i).ok_or(Error::Argument)?;
             uses.push(crate::pcurve::EdgeUse {
                 edge: u.edge,
-                curve: e.nurbs.as_ref().unwrap_or(&e.curve),
+                curve: e.nurbs.as_deref().unwrap_or(&e.curve),
                 interval: e.interval,
                 forward: u.forward,
                 tolerance: if proved && !edited && moved.contains(&i) {
@@ -1819,7 +1825,7 @@ fn face_pcurves(
         }
         loops.push(uses);
     }
-    let surface = f.nurbs.as_ref().unwrap_or(&f.surface);
+    let surface = f.nurbs.as_deref().unwrap_or(&f.surface);
     let domain = edited.then_some(f.domain);
     crate::pcurve::pcurves_within(surface, &loops, tol, domain).map_err(|e| match e {
         crate::pcurve::Error::Failed(_) if !edited && planar(f) => {
@@ -2879,7 +2885,7 @@ mod tests {
         };
         let mut moved = 0;
         for used in edges {
-            let Curve2::Spline { points, .. } = &mut used.pcurve else {
+            let Curve2::Spline { points, .. } = &mut *used.pcurve else {
                 panic!("a spline pcurve")
             };
             for (k, at) in [(0, u0), (1, v0)] {

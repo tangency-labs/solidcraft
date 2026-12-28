@@ -26,7 +26,7 @@ fn edges_off(record: &Brep, face: usize, surface: &Surface) -> f64 {
         let Loop::Edges { edges } = l else { continue };
         for u in edges {
             let e = &record.edges[u.edge as usize];
-            let curve: &Curve = e.nurbs.as_ref().unwrap_or(&e.curve);
+            let curve: &Curve = e.nurbs.as_deref().unwrap_or(&e.curve);
             let c =
                 solidcore::eval::CurveEval::new(&solidcore_convert::curve(curve).unwrap()).unwrap();
             let [t0, t1] = e.interval;
@@ -51,7 +51,7 @@ fn edges_off(record: &Brep, face: usize, surface: &Surface) -> f64 {
 
 /// The surface the face's (u, v) are on: its NURBS form when it carries one, else its own.
 fn parameterised(f: &Face) -> &Surface {
-    f.nurbs.as_ref().unwrap_or(&f.surface)
+    f.nurbs.as_deref().unwrap_or(&f.surface)
 }
 
 /// Converts every face of `kind` of `body` and checks the result against `area` (each such
@@ -777,7 +777,7 @@ fn uneven(record: &mut Brep, edge: usize, d: f64) {
     let w = 1.0 + d;
     let e = &mut record.edges[edge];
     let c = {
-        let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
+        let curve = e.nurbs.as_deref().unwrap_or(&e.curve);
         solidcore::eval::CurveEval::new(&solidcore_convert::curve(curve).unwrap()).unwrap()
     };
     let [t0, t1] = e.interval;
@@ -794,7 +794,8 @@ fn uneven(record: &mut Brep, edge: usize, d: f64) {
             u.pcurve = Curve2::RationalSpline {
                 knots: vec![t0, t0, t1, t1],
                 homogeneous: vec![[a[0], a[1], 1.0], [b[0] * w, b[1] * w, w]],
-            };
+            }
+            .into();
         }
     }
 }
@@ -1249,7 +1250,7 @@ fn a_fitted_edge_on_a_side_that_stays_keeps_its_pcurve() {
             Boundary::Bottom => (1, 1e-8),
             Boundary::Top => (1, -1e-8),
         };
-        let Curve2::Spline { points, .. } = &mut edges[at].pcurve else {
+        let Curve2::Spline { points, .. } = &mut *edges[at].pcurve else {
             panic!("a spline pcurve")
         };
         for p in points {
