@@ -682,7 +682,6 @@ crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::bo
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::step_size	int-div	1	proven	(l_min + l_max) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::trace_curve_2_in	Vec::remove	1	open	remove(0)	
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	add_break	Vec::insert	1	open	insert(insertion, new_break)	
-crates/solidcore-kernel/src/intersect/surface_drop_lib/boundary_moves.rs	copy_polygon	copy_from_slice	1	proven	copy_from_slice(input)	the length mismatch returns PointCountNotTaken before either slice changes
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	f64::clamp	1	proven	clamp(ivl.min(), ivl.max())	u_interval/v_interval order the bounds and NaN bounds return Err before clamp
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	step_by	1	proven	step_by(degree)	returns Ok(None) when degree == 0
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	pieces	windows	1	proven	windows(2)	constant non-zero size
@@ -939,7 +938,7 @@ crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	2	pro
 crates/solidcore-kernel/src/offset/construction/sheets.rs	span_of	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	Ord::clamp	1	proven	clamp(1, MAX_ORDER)	constant bounds 1 <= MAX_ORDER (3)
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	with_capacity	1	proven	Vec::with_capacity(gp.len())	the length of a Vec that already exists, so the capacity cannot overflow
-crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
+crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull_over	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
 crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
 crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full_as	with_capacity	1	open	Vec::with_capacity(faces.len())	
 crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
