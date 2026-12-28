@@ -32,8 +32,8 @@ use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
-    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_on, decline_all, decline_all_on, end_turn,
-    end_turn_on, interrupt_on, shown, start_turn_with_on, typed_request,
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_by_client, cancel_on, cancel_on_as, decline_all,
+    decline_all_on, end_turn, end_turn_on, interrupt_on, shown, start_turn_with_on, typed_request,
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
@@ -515,7 +515,15 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
 fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new(), request: None });
+        chat.pending.push(Pending {
+            text,
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            request: None,
+            from_client: true,
+        });
         return None;
     }
     chat.push(Item::User {
@@ -638,9 +646,11 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
 /// `assistant.send_now {document?}` (#35916): force-send the queued messages waiting in the tab's
 /// Assistant, as its Send now button does. When a turn is running (`Busy`), interrupts/steers it so
 /// the queue goes once it ends (`status: "steering"`). When idle (`Ready`), sends held queued
-/// messages immediately (`status: "started"`). Refuses when the queue is empty, while the person
-/// is editing a queued message, while sign-in is required, when not ready, while another message
-/// already waits for the Assistant to start, or for a non-owner tab when the conversation is shared.
+/// messages immediately (`status: "started"`). Refuses when the queue is empty, when any waiting
+/// message was not queued by an external client, after the person stopped the Assistant, while the
+/// person is editing a queued message, while sign-in is required, when not ready, while another
+/// message already waits for the Assistant to start, for a tab that does not own the shared
+/// conversation, or for the shared conversation's owner tab when it is behind the shown tab.
 pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSendNow) -> Result<Value, String> {
     require_shown(app)?;
     let shared = app.preferences.agent_shared_session;
@@ -648,9 +658,25 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
     own_chat(&tabs, tab, shared_owner, "assistant.send_now")?;
+    if shared && !tab.active {
+        return Err(String::from(
+            "assistant.send_now: Keep one chat across design tabs is on, and the conversation's tab is behind the shown tab: \
+             switch to it before sending queued messages",
+        ));
+    }
     let busy = with_chat(app, tab, shared, |chat, _| -> Result<bool, String> {
         if chat.pending.is_empty() {
             return Err("assistant.send_now: no queued messages are waiting in that Assistant".into());
+        }
+        if chat.pending.iter().any(|p| !p.from_client) {
+            return Err(
+                "assistant.send_now: the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into(),
+            );
+        }
+        if chat.stopped_by_person {
+            return Err(
+                "assistant.send_now: the person using SolidCraft stopped this Assistant: they send or clear its waiting messages first".into(),
+            );
         }
         if chat.pending_edit.is_some() {
             return Err("assistant.send_now: the person using SolidCraft is editing a queued message in that Assistant".into());
@@ -669,7 +695,7 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
     })
     .ok_or_else(gone)??;
     let status = if busy {
-        if tab.active || shared {
+        if tab.active {
             super::send_now(app, ctx);
         } else {
             with_chat(app, tab, false, |chat, _| {
@@ -682,7 +708,7 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
         "steering"
     } else {
         super::sync_all_instructions(app);
-        if tab.active || shared {
+        if tab.active {
             super::send_now(app, ctx);
         } else {
             super::send_background_queue(app, tab.index, false);
@@ -716,9 +742,9 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
     .ok_or_else(gone)?;
     if stopping {
         if tab.active || shared {
-            cancel(app);
+            cancel_by_client(app);
         } else {
-            with_chat(app, tab, false, |chat, _| cancel_on(chat)).ok_or_else(gone)?;
+            with_chat(app, tab, false, |chat, _| cancel_on_as(chat, false)).ok_or_else(gone)?;
         }
     }
     let mut out = with_chat(app, tab, shared, |chat, session| info(chat, session, tab, shared, true)).ok_or_else(gone)?;
@@ -788,6 +814,7 @@ fn clear_conversation(
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.stopped_by_person = false;
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
@@ -1225,6 +1252,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: false,
         });
         let listed = list(&mut app).expect("the tabs list");
         let tabs = listed["tabs"].as_array().expect("a list of tabs");
@@ -1400,6 +1428,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: false,
         });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
@@ -2111,6 +2140,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: false,
         });
 
         // Unknown agent is refused atomically, listing available agents, without clearing state.
@@ -2176,29 +2206,22 @@ mod tests {
         assert_eq!(probe.calls(), ["prompt: first".to_string(), "cancel".to_string(), format!("prompt: {}\n\nsecond", super::super::INTERRUPT_NOTE)]);
     }
 
-    /// `assistant.send_now` flushes held queued messages immediately when the Assistant is ready
-    /// (for example after `stop` held them back) (#35916).
+    /// `assistant.send_now` flushes held client-queued messages immediately when the Assistant is
+    /// ready (for example after `assistant.stop` held them back) (#35916).
     #[test]
     fn send_now_flushes_held_queue_when_ready() {
         let (mut app, probe, ctx) = fixture();
         send_to(&mut app, &ctx, None, "first").expect("started");
         send_to(&mut app, &ctx, None, "second").expect("queued");
+        send_to(&mut app, &ctx, None, "third").expect("queued");
         stop(&mut app, AssistantStop { document: None }).expect("stopped");
         app.agent_chat.on_event(Event::TurnEnded { reason: "cancelled".into() });
         end_turn(&mut app);
         super::super::after_turn(&mut app, &ctx, false);
         assert_eq!(app.agent_chat.state(), State::Ready);
-        assert!(app.agent_chat.stopped);
-        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert!(app.agent_chat.stopped && !app.agent_chat.stopped_by_person);
+        assert_eq!(app.agent_chat.pending.len(), 2);
 
-        app.agent_chat.pending.push(Pending {
-            text: "third".into(),
-            image: false,
-            context: Chips::default(),
-            files: Vec::new(),
-            quotes: Vec::new(),
-            request: None,
-        });
         let reply = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect("started");
         assert_eq!(
             (reply["status"].as_str(), reply["queued"].as_u64(), reply["running"].as_bool()),
@@ -2260,6 +2283,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: true,
         });
         behind(&mut app).pending.push(Pending {
             text: "bg held 2".into(),
@@ -2268,6 +2292,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: true,
         });
         let started = send_now(&mut app, &ctx, AssistantSendNow { document: doc("Behind") }).expect("bg started");
         assert_eq!(
@@ -2300,6 +2325,7 @@ mod tests {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_client: true,
         });
         app.agent_chat.pending_edit = Some((0, "editing".into()));
         let err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("editing refused");
@@ -2324,5 +2350,139 @@ mod tests {
         }
         assert_eq!(app.agent_chat.pending.len(), 1);
         assert!(probe.calls().is_empty());
+    }
+
+    /// `assistant.send_now` refuses a queue mixing a client message with the person's message, both
+    /// while a turn is running and when ready, leaving the queue, turn and backend untouched (#35916).
+    #[test]
+    fn send_now_refuses_mixed_queue_busy_and_ready() {
+        let (mut app, probe, ctx) = fixture();
+        send_to(&mut app, &ctx, None, "first").expect("started");
+        send_to(&mut app, &ctx, None, "from client").expect("queued");
+        app.agent_chat.pending.push(Pending {
+            text: "from person".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            request: None,
+            from_client: false,
+        });
+
+        let busy_err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("mixed busy refused");
+        assert!(busy_err.contains("left messages waiting"), "{busy_err}");
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        assert!(!app.agent_chat.steering && !app.agent_chat.stopped);
+        assert_eq!(app.agent_chat.pending.len(), 2);
+        assert_eq!(app.agent_chat.pending[0].text, "from client");
+        assert_eq!(app.agent_chat.pending[1].text, "from person");
+        assert_eq!(probe.calls(), ["prompt: first"]);
+
+        app.agent_chat.on_event(Event::TurnEnded { reason: "end_turn".into() });
+        end_turn(&mut app);
+        assert_eq!(app.agent_chat.state(), State::Ready);
+
+        let ready_err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("mixed ready refused");
+        assert!(ready_err.contains("left messages waiting"), "{ready_err}");
+        assert_eq!(app.agent_chat.state(), State::Ready);
+        assert!(!app.agent_chat.steering && !app.agent_chat.stopped);
+        assert_eq!(app.agent_chat.pending.len(), 2);
+        assert_eq!(app.agent_chat.pending[0].text, "from client");
+        assert_eq!(app.agent_chat.pending[1].text, "from person");
+        assert_eq!(probe.calls(), ["prompt: first"]);
+    }
+
+    /// After the person stops the Assistant, `assistant.send_now` refuses even client-queued
+    /// messages (both while cancelling and once ready). Stopping via `assistant.stop` does not set
+    /// the person's stop flag (#35916).
+    #[test]
+    fn send_now_refuses_after_persons_stop_but_allows_after_client_stop() {
+        let (mut app, probe, ctx) = fixture();
+        send_to(&mut app, &ctx, None, "first").expect("started");
+        send_to(&mut app, &ctx, None, "from client").expect("queued");
+        cancel(&mut app);
+        assert!(app.agent_chat.stopped && app.agent_chat.stopped_by_person);
+
+        let busy_err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("person stop busy refused");
+        assert!(busy_err.contains("stopped this Assistant"), "{busy_err}");
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        assert!(!app.agent_chat.steering);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(probe.calls(), ["prompt: first", "cancel"]);
+
+        app.agent_chat.on_event(Event::TurnEnded { reason: "cancelled".into() });
+        end_turn(&mut app);
+        super::super::after_turn(&mut app, &ctx, false);
+        assert_eq!(app.agent_chat.state(), State::Ready);
+
+        let ready_err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("person stop ready refused");
+        assert!(ready_err.contains("stopped this Assistant"), "{ready_err}");
+        assert_eq!(app.agent_chat.state(), State::Ready);
+        assert!(!app.agent_chat.steering && app.agent_chat.stopped_by_person);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(probe.calls(), ["prompt: first", "cancel"]);
+
+        // Contrast: after the person clears and a new turn is stopped by assistant.stop, send_now succeeds.
+        app.agent_chat.pending.clear();
+        send_to(&mut app, &ctx, None, "second").expect("started");
+        assert!(!app.agent_chat.stopped && !app.agent_chat.stopped_by_person);
+        send_to(&mut app, &ctx, None, "client follow-up").expect("queued");
+        stop(&mut app, AssistantStop { document: None }).expect("client stop");
+        assert!(app.agent_chat.stopped && !app.agent_chat.stopped_by_person);
+        app.agent_chat.on_event(Event::TurnEnded { reason: "cancelled".into() });
+        end_turn(&mut app);
+        super::super::after_turn(&mut app, &ctx, false);
+
+        let reply = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect("client stop allows send_now");
+        assert_eq!(reply["status"], "started", "{reply}");
+        assert!(app.agent_chat.pending.is_empty());
+        assert_eq!(probe.calls(), ["prompt: first", "cancel", "prompt: second", "cancel", "prompt: client follow-up"]);
+    }
+
+    /// Saving a non-empty edit in the window clears `from_client`, so `assistant.send_now` refuses
+    /// to send the person's revised words; cancelling or submitting blank text keeps the mark (#35916).
+    #[test]
+    fn send_now_refuses_client_message_edited_by_person() {
+        let (mut app, probe, ctx) = fixture();
+        send_to(&mut app, &ctx, None, "first").expect("started");
+        send_to(&mut app, &ctx, None, "from client").expect("queued");
+        assert!(app.agent_chat.pending[0].from_client);
+
+        super::super::panel::finish_pending_edit(&mut app.agent_chat, 0, None);
+        assert!(app.agent_chat.pending[0].from_client);
+        super::super::panel::finish_pending_edit(&mut app.agent_chat, 0, Some("   ".into()));
+        assert!(app.agent_chat.pending[0].from_client);
+
+        super::super::panel::finish_pending_edit(&mut app.agent_chat, 0, Some("person edit".into()));
+        assert!(!app.agent_chat.pending[0].from_client);
+        let err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("edited message refused");
+        assert!(err.contains("left messages waiting"), "{err}");
+        assert!(!app.agent_chat.steering);
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert_eq!(app.agent_chat.pending[0].text, "person edit");
+        assert_eq!(probe.calls(), ["prompt: first"]);
+    }
+
+    /// In shared-session mode, `assistant.send_now` refuses both a non-owner tab and the owner tab
+    /// when another tab is shown, without cancelling the running turn or setting `steering` (#35916).
+    #[test]
+    fn send_now_refuses_shared_owner_tab_behind_shown_tab() {
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "WorkTab".into();
+        let _other = tab_behind(&mut app, "OtherTab", None);
+        send_to(&mut app, &ctx, None, "work").expect("started");
+        send_to(&mut app, &ctx, None, "follow-up").expect("queued");
+        crate::documents::switch(&mut app, 1);
+        assert_eq!(app.session.doc.name, "OtherTab");
+
+        let non_owner = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("non-owner refused");
+        assert!(non_owner.contains("belongs to another tab"), "{non_owner}");
+
+        let behind_owner = send_now(&mut app, &ctx, AssistantSendNow { document: doc("WorkTab") }).expect_err("behind owner refused");
+        assert!(behind_owner.contains("behind the shown tab"), "{behind_owner}");
+        assert_eq!(app.agent_chat.pending.len(), 1);
+        assert!(!app.agent_chat.steering && !app.agent_chat.stopped);
+        assert_eq!(probe.calls(), ["prompt: work"]);
     }
 }

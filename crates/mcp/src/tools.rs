@@ -814,11 +814,14 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Send an Assistant's queued messages now",
             "Force-send the queued messages waiting in a design tab's built-in Assistant, as its Send now button does: interrupts/steers \
              the running turn when `Busy` so the queued messages go once it ends (`status: \"steering\"`), or flushes held queued \
-             messages immediately when `Ready` (`status: \"started\"`). Refuses when the queue is empty, while the person is editing a \
-             queued message, while it needs a sign-in, when it is not ready (`Starting`, `Off`, `Exited` or `Failed`), or for a \
-             background tab in shared-session mode. The person's approvals stay in force. A lost reply is never sent again by this \
-             server so a stale call cannot interrupt a later turn or flush later messages. External MCP clients only; not available in \
-             the in-app Assistant. Needs the desktop app: headless returns an error.",
+             messages immediately when `Ready` (`status: \"started\"`). Refuses when the queue is empty, when any waiting message was \
+             not queued by an external client (the person using SolidCraft must send or clear it first), after the person stopped the \
+             Assistant, while the person is editing a queued message, while it needs a sign-in, when it is not ready (`Starting`, `Off`, \
+             `Exited` or `Failed`), while another message already waits to start a `Ready` turn, for a tab that doesn't own the shared \
+             conversation, or for the shared conversation's owner tab when it is behind the shown tab. The person's approvals stay in \
+             force. A lost reply is never sent again by this server so a stale call cannot interrupt a later turn or flush later \
+             messages. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an \
+             error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},

@@ -446,6 +446,8 @@ pub struct Pending {
     /// agent (a message moved here from the startup queue); `None`: `text` itself, without its quote
     /// pills ([`typed_request`]).
     pub request: Option<String>,
+    /// Queued by an external client through `assistant.send` (not typed or edited by the person).
+    pub from_client: bool,
 }
 
 impl Pending {
@@ -658,6 +660,8 @@ pub struct AgentChat {
     steering: bool,
     /// The turn was stopped: its queue is not sent by itself.
     stopped: bool,
+    /// The turn was stopped by the person (not by `assistant.stop`).
+    stopped_by_person: bool,
     /// Why the last turn ended.
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
@@ -2584,7 +2588,10 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         }
         // The text already carries the selection and quotes, so there is no context to show again;
         // what the user asked stays as typed.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request) });
+        chat.pending.insert(
+            0,
+            Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request), from_client: false },
+        );
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3153,13 +3160,13 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files, quotes, request: None });
+        chat.pending.push(Pending { text, image, context, files, quotes, request: None, from_client: false });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None, from_client: false });
         send_queue(app, ctx, false);
         return;
     }
@@ -3289,6 +3296,7 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
     if app.agent_chat.state() == State::Busy {
         app.agent_chat.steering = true;
         app.agent_chat.stopped = false;
+        app.agent_chat.stopped_by_person = false;
         interrupt(app);
     } else {
         send_queue(app, ctx, false);
@@ -3362,6 +3370,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.stopped_by_person = false;
     chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
@@ -3601,6 +3610,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.stopped_by_person = false;
     chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
@@ -3742,14 +3752,27 @@ pub(crate) fn attach_dropped(app: &mut SolveApp, paths: impl Iterator<Item = std
 /// Stop: ask the agent to stop the message it is on; requests waiting for approval are declined.
 /// Messages queued meanwhile stay queued (they wait for Send).
 pub fn cancel(app: &mut SolveApp) {
+    cancel_as(app, true);
+}
+
+pub(super) fn cancel_by_client(app: &mut SolveApp) {
+    cancel_as(app, false);
+}
+
+fn cancel_as(app: &mut SolveApp, by_person: bool) {
     crate::edit_in_place::forget_after_turn(app);
     cancel_reviewed_edits(app);
-    cancel_on(&mut app.agent_chat);
+    cancel_on_as(&mut app.agent_chat, by_person);
 }
 
 fn cancel_on(chat: &mut AgentChat) {
+    cancel_on_as(chat, true);
+}
+
+pub(super) fn cancel_on_as(chat: &mut AgentChat, by_person: bool) {
     chat.steering = false;
     chat.stopped = true;
+    chat.stopped_by_person |= by_person;
     interrupt_on(chat);
 }
 
