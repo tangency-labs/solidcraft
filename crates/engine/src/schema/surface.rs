@@ -1141,9 +1141,10 @@ pub struct SurfaceLoftParams {
     /// through points sampled along each section, which rounds their corners, as surface lofts
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
-    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
-    /// with `connectors`.
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
+    /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
+    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
+    /// points, open or closed, and may round its sections' corners.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -1380,6 +1381,10 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_leave_schema")]
     pub leave: Option<Value>,
+    /// Start each full circle where it was drawn from, so circles drawn from different angles
+    /// twist the walls. By default a circle on a parallel plane starts in line with the one before.
+    #[serde(default)]
+    pub keep_circle_starts: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
     /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.

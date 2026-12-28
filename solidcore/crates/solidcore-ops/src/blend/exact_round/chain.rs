@@ -103,7 +103,7 @@ fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()>
         for l in &mut f.loops {
             if let Loop::Edges { edges } = l {
                 for u in edges.iter_mut().filter(|u| u.edge == edge) {
-                    u.pcurve = bare_pcurve();
+                    u.pcurve = bare_pcurve().into();
                 }
             }
         }
@@ -127,7 +127,7 @@ fn insert_between(out: &mut r::Brep, face: u32, a: u32, b: u32, new: u32) -> Opt
                     OrientedEdge {
                         edge: new,
                         forward: cur == a,
-                        pcurve: bare_pcurve(),
+                        pcurve: bare_pcurve().into(),
                     },
                 );
                 return Some(());
@@ -413,7 +413,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
         let ie = idx(out.edges.len())?;
         out.edges.push(Edge {
             curve: rc(section.curve.clone())?,
-            nurbs: Some(rc(section.form.clone())?),
+            nurbs: Some(rc(section.form.clone())?.into()),
             interval: [0.0, 1.0],
             vertices: [ia, ib],
             tolerance: tol,
@@ -467,7 +467,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             out.edges.push(Edge {
                 curve: rc(curve.clone())?,
                 nurbs: match form {
-                    Some(f) => Some(rc(f.clone())?),
+                    Some(f) => Some(rc(f.clone())?.into()),
                     None => None,
                 },
                 interval: [0.0, 1.0],
@@ -488,7 +488,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
                 let u = uses.get_mut(pi)?;
                 u.edge = new;
                 u.forward = fwd != l.reversed;
-                u.pcurve = bare_pcurve();
+                u.pcurve = bare_pcurve().into();
             }
             touched.push((f, new));
         }
@@ -502,12 +502,13 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             pcurve: Curve2::Spline {
                 knots: vec![0.0, 0.0, 1.0, 1.0],
                 points: vec![from, to],
-            },
+            }
+            .into(),
         };
         out.faces.push(Face {
             surface: record_surface(face.label.clone()).ok()?,
             nurbs: match &face.net {
-                Some(net) => Some(record_surface(net.clone()).ok()?),
+                Some(net) => Some(record_surface(net.clone()).ok()?.into()),
                 None => None,
             },
             domain: face.domain,
@@ -944,7 +945,7 @@ mod tests {
             let (
                 r::Surface::Torus { .. } | r::Surface::Blend { .. },
                 Some(r::Surface::RationalSpline { homogeneous, .. }),
-            ) = (&f.surface, &f.nurbs)
+            ) = (&f.surface, f.nurbs.as_deref())
             else {
                 continue;
             };

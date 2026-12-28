@@ -660,6 +660,22 @@ fn a_threads_fixes_do_not_reach_other_threads() {
     assert!(beside_is_the_process);
 }
 
+/// Work run under a thread's settings ([`ThreadSettings`]) runs with the process's fixes where
+/// that thread named none, also on a thread that named its own, which has them back after it.
+#[test]
+fn settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own() {
+    let process = FIXES.lock().unwrap().unwrap_or_default();
+    let none = std::thread::spawn(ThreadSettings::here).join().unwrap();
+    std::thread::spawn(move || {
+        all_fixes();
+        let reads = || run("reads its fixes", |k| Ok(k.fixes == process)).unwrap();
+        assert!(none.within(reads));
+        assert_eq!(fixes(), UpstreamFixes::NAMES);
+    })
+    .join()
+    .unwrap();
+}
+
 /// Setting the fixes from inside a kernel call (an application's provenance rule runs in one)
 /// is refused, not a wait on the kernel the call holds.
 #[test]
@@ -1283,6 +1299,7 @@ fn an_answer_without_a_walls_added_crossing_comes_first() {
             },
             |r| !refused.contains(r),
             |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r),
         )
     };
     assert_eq!(run(5000.0, &[], &[]), 2);
@@ -1330,6 +1347,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
             },
             |_| true,
             |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r),
         )
     };
     assert_eq!(run(5000.0, &[]), 1);
@@ -1357,9 +1375,57 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
         },
         |_| true,
         |r, dips| (!dips.is_empty()).then_some(100 + r),
+        |_, _| false,
     );
     assert_eq!(answer, 101);
     set_thread_second_try(own);
+}
+
+/// #41551: where a thin crossing was withheld, an answer that does not stand or is wrong at a dip of
+/// that curve is made again with it. That answer is taken only where it is right at the dips too, and
+/// else the first is, or its refusal where the dip it lost is far from thin.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_with_the_thin_crossing() {
+    use solidcore::kernel::Dip;
+    let doubted = Cell::new(0_u8);
+    let run = |tolerances: f64, falls: &[u8], wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    if ran == 1 {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |r| !falls.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r) && *r != doubted.get(),
+        )
+    };
+    assert_eq!(run(500.0, &[], &[]), 1);
+    assert_eq!(run(50.0, &[], &[1]), 1);
+    assert_eq!(run(500.0, &[], &[1]), 2);
+    assert_eq!(run(50.0, &[1], &[]), 2);
+    // (a third time with the touches of a curve taken for on the plane)
+    assert_eq!(run(50.0, &[1], &[2]), 3);
+    assert_eq!(run(500.0, &[2], &[1]), 3);
+    assert_eq!(run(500.0, &[], &[1, 2]), 3);
+    assert_eq!(run(50.0, &[1, 3], &[2]), 1);
+    assert_eq!(run(500.0, &[], &[1, 2, 3]), 1);
+    assert_eq!(run(5000.0, &[], &[1, 2, 3]), 101);
+    // an answer with a dip in doubt takes the place of a wrong one, never of a refusal
+    doubted.set(2);
+    assert_eq!(run(500.0, &[], &[1]), 2);
+    assert_eq!(run(500.0, &[1], &[]), 3);
+    doubted.set(3);
+    assert_eq!(run(500.0, &[1, 2], &[]), 1);
 }
 
 /// #35484: work tried again because the body check refused it does not settle for the answer
@@ -1392,6 +1458,35 @@ fn a_second_try_does_not_leave_the_crossings_out() {
     assert!(matches!(contacts, Err(Error::Empty)));
     assert!(matches!(crossings, Err(Error::Empty)));
     assert_eq!(ran, 1);
+}
+
+/// solidcraft#29806: an operation that fails after a short line was taken as running along its
+/// edge runs again with such lines crossing, and that answer is taken where it stands; one that
+/// stands, or fails without such a line, runs once.
+#[test]
+fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
+    let run = |doubt: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_short_lines(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.crosses_short_lines(), ran == 2);
+                    if doubt {
+                        c.note_short_line();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
@@ -1462,7 +1557,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
         (!dips.is_empty() && !valid(body)).then_some(Err(Error::Empty))
     };
 
-    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong)
+    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong, |_, _| false)
         .unwrap()
         .unwrap();
     assert_eq!(runs.take(), [false, false, true]);
@@ -1470,7 +1565,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     let got = body.volume(1e-8).unwrap();
     assert!((got - 54.961_316_965_485).abs() < 1e-10, "{got}");
 
-    let held = settling_contacts_held(cut, Result::is_ok, wrong);
+    let held = settling_contacts_held(cut, Result::is_ok, wrong, |_, _| false);
     assert!(matches!(held, Err(Error::Empty)));
     assert_eq!(runs.take(), [false, false]);
 
@@ -1540,6 +1635,78 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
     }
 }
 
+/// A kernel that has already numbered `bodies` B-reps.
+fn having_numbered(bodies: u64) -> Kernel {
+    let mut k = fresh();
+    for _ in 0..bodies {
+        solidcore::topology::brep::p3::notify_serial(&mut k.context, &mut Brep::new()).unwrap();
+    }
+    k
+}
+
+/// `work` with `k` the one idle kernel, so its first call runs on `k`.
+fn on_kernel<T>(k: Kernel, work: impl FnOnce() -> T) -> T {
+    *IDLE.lock().unwrap() = vec![k];
+    work()
+}
+
+/// A blend comes out the same whichever kernels ran the calls before it and how many bodies
+/// each has numbered (tangency-labs/solidcraft#41204). A plate with two edges rounded, mirrored
+/// in place on one kernel, keeps the names that kernel gave its faces; the blend of the upright
+/// edge between the rounds then runs on another. Where that one gave its own working body the
+/// number the plate had, a name meant a face of each and the blend was refused.
+#[test]
+fn a_blend_is_the_same_whatever_its_kernel_has_numbered() {
+    in_own_process(
+        "session::tests::a_blend_is_the_same_whatever_its_kernel_has_numbered",
+        || {
+            use crate::{blend, Blend, Corners};
+            all_fixes();
+            let mirror = [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let edge_at = crate::ball_corner_tests::edge_at;
+            let plate = |k: Kernel| {
+                let b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+                let rounded = [[0.0, 15.0, 10.0], [20.0, 30.0, 0.0]].map(|p| edge_at(&b, p));
+                blend(&b, Blend::Round, &rounded, &[1.25; 2], &[], Corners::Filled).unwrap();
+                on_kernel(k, || b.transform(&mirror)).unwrap();
+                b
+            };
+            for kind in [Blend::Round, Blend::Chamfer] {
+                let mut volume = None;
+                let mut check = |before: u64, then: u64, alone: bool| {
+                    let what = format!("{kind:?}: {before}, then {then}, workers held: {alone}");
+                    let b = plate(having_numbered(before));
+                    let upright = edge_at(&b, [0.0, 30.0, 5.0]);
+                    let blended = || blend(&b, kind, &[upright], &[1.5], &[], Corners::Filled);
+                    let made = on_kernel(having_numbered(then), || {
+                        if alone {
+                            solidcore::among_workers(blended)
+                        } else {
+                            blended()
+                        }
+                    });
+                    assert!(made.is_ok(), "{what}: {made:?}");
+                    let v = b.volume(1e-12).unwrap();
+                    assert_eq!(*volume.get_or_insert(v), v, "{what}");
+                };
+                for then in 0..14 {
+                    for before in [0, 1, 2, 5, 9] {
+                        // with the kernel's workers free, and held by another call: this one
+                        // then works everything out itself
+                        check(before, then, false);
+                        check(before, then, true);
+                    }
+                }
+            }
+        },
+    );
+}
+
 /// #37299: an operation that is refused with an edge's two crossings of a face kept apart, or whose
 /// answer is disproved, is done once more with one vertex for both, on this thread and on the ones it
 /// works on. The first answer is given where none were kept apart, where it stands and is not
@@ -1554,6 +1721,10 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
                 ran += 1;
                 let seen = map_parallel(vec![(); 4], |()| Ok(grazes().are_shared())).unwrap();
                 assert_eq!(seen, [ran == 2; 4]);
+                assert!(
+                    ran == 1 || later_try(),
+                    "no other later try inside the second"
+                );
                 if kept {
                     grazes().note_kept_apart();
                 }
