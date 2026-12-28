@@ -674,6 +674,41 @@ fn what_cannot_be_read_is_refused_by_name() {
     refusal("a wire edge on a face", &|m| m.shells[0].wire_edges.push("e0".into()), "it bounds a face (wire edge e0)");
     refusal("a free vertex on a face", &|m| m.shells[0].free_vertices.push("v0".into()), "the free vertex v0 bounds an edge or a face");
     refusal("a kind of its own", &|m| m.surfaces[0].carrier = model::SurfaceCarrier::Other { kind: "helicoid".into() }, "a helicoid");
+    let line =
+        model::NurbsCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0, 0.0, 0.0]], weights: None, periodic: false };
+    let patch = model::NurbsSurface {
+        u_degree: 1,
+        v_degree: 1,
+        u_knots: line.knots.clone(),
+        v_knots: line.knots.clone(),
+        points: vec![vec![[0.0; 3], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        weights: None,
+        u_periodic: false,
+        v_periodic: false,
+    };
+    refusal("a weighted curve", &|m| m.curves[0].carrier = model::CurveCarrier::NurbsWeighted(line.clone()), "multiplied by their weights");
+    let form = model::CurveForm { exact: "c1".into(), net: line.clone(), weighted: false, within: None };
+    refusal("a spline that is a line", &|m| m.curves[0].carrier = model::CurveCarrier::Form(Box::new(form.clone())), "says it is a line or a conic");
+    refusal("a weighted surface", &|m| m.surfaces[0].carrier = model::SurfaceCarrier::NurbsWeighted(patch.clone()), "multiplied by their weights");
+    let defined = model::Defined {
+        net: patch.clone(),
+        weighted: false,
+        definition: model::SurfaceDefinition::Form(model::definition::Form { surface: "s1".into(), start: None }),
+        source: None,
+        placement: None,
+        map: None,
+        claim: model::definition::Claim {
+            bound: None,
+            basis: model::definition::ClaimBasis::Estimated,
+            against: model::definition::Against::Definition,
+            aim: None,
+        },
+    };
+    refusal(
+        "a surface with a definition",
+        &|m| m.surfaces[0].carrier = model::SurfaceCarrier::Defined(Box::new(defined.clone())),
+        "given by its definition",
+    );
     refusal("a missing surface", &|m| m.faces[0].surface = "nowhere".into(), "no surface nowhere");
     refusal("two faces of one name", &|m| m.faces[1].id = m.faces[0].id.clone(), "are named f0");
     refusal("another's loop", &|m| m.loops[0].face = "f3".into(), "belongs to f3");

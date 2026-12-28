@@ -509,6 +509,14 @@ impl<'m> Reader<'m> {
                     }
                 }
             }
+            From::NurbsWeighted(_) => {
+                return Err(refused(format!(
+                    "curve {id} is a spline whose points are multiplied by their weights, which solidcore does not read yet"
+                )));
+            }
+            From::Form(_) => {
+                return Err(refused(format!("curve {id} is a spline that says it is a line or a conic, which solidcore does not read yet")));
+            }
             From::Other { kind } => return Err(refused(format!("curve {id} is a {kind}, which solidcore does not read"))),
         })
     }
@@ -618,6 +626,12 @@ impl<'m> Reader<'m> {
                 let (basis, extruded) = self.surface(basis, depth + 1)?;
                 (placed_surface(&motion, basis)?, extruded)
             }
+            From::NurbsWeighted(_) => {
+                return Err(refused(format!(
+                    "surface {id} is a spline whose points are multiplied by their weights, which solidcore does not read yet"
+                )));
+            }
+            From::Defined(_) => return Err(refused(format!("surface {id} is given by its definition, which solidcore does not read yet"))),
             From::Other { kind } => return Err(refused(format!("surface {id} is a {kind}, which solidcore does not read"))),
         })
     }
@@ -907,12 +921,12 @@ pub(super) fn loops_of(face: &model::Face) -> (Vec<&String>, Option<usize>) {
 }
 
 /// A model pcurve over the record edge's `interval`, its parameter through `param`; `None` where
-/// it does not run over just that interval, or is a conic's (the assembly then makes its own from
-/// the edge and the surface).
+/// it does not run over just that interval, is a conic's, or has its points multiplied by their
+/// weights (the assembly then makes its own from the edge and the surface).
 fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<Curve2>> {
     let finite = |points: &[[f64; 2]]| points.iter().flatten().all(|x| x.is_finite());
     match p {
-        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } => Ok(None),
+        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } | model::Pcurve::NurbsWeighted(_) => Ok(None),
         model::Pcurve::Line { origin, direction } => {
             let [a, b] = interval;
             let at = |t: f64| {

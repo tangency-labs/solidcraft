@@ -61,6 +61,7 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
             vertices: Vec::new(),
             curves: Vec::new(),
             surfaces: Vec::new(),
+            sources: Vec::new(),
         },
         vertices: vec![false; b.vertices.len()],
         edges: vec![None; b.edges.len()],

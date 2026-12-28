@@ -116,8 +116,6 @@
             lockFile = ./Cargo.lock;
             # Covers all crates from the temporary wgpu backport in Cargo.toml.
             outputHashes."wgpu-30.0.2" = "sha256-6C19DOejqQvIhuKFehblBBVo+02JQX7d9ZpmhaSP0AM=";
-            # scx's neutral CAD model, until it comes from crates.io.
-            outputHashes."scx-cadir-model-0.1.0" = "sha256-bjq6FwVq4UueQSpRPFdNgRygZcCZ2E0I6jpyJLNdhp4=";
           };
 
           # The CLI draws the same packaging icons as the other Linux distributions.
