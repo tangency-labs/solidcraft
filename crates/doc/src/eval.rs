@@ -1859,17 +1859,34 @@ fn cut_healed_of_cusps(cut: Body, outer: &Body, cavity: &Body) -> Result<Body> {
         }
         kernel::Validation::EachStep => return Ok(cut),
     }
-    match check_feature_body(&cut) {
+    #[cfg(test)]
+    cost_tests::count(|c| c.kept_checks += 1);
+    match kernel::check_kept_ahead(&cut) {
         Err(e) if e.to_string().contains("Bad CurveCusp") => {
-            match kernel::validating(kernel::Validation::EachStep, || kernel::boolean(outer, cavity, BoolOp::Cut)).0 {
-                Ok(Some(healed)) => Ok(healed),
-                Err(stop) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stop.into()),
-                _ => Ok(cut),
-            }
+            healed_or_cut(cut, kernel::validating(kernel::Validation::EachStep, || kernel::boolean(outer, cavity, BoolOp::Cut)).0)
         }
-        Err(stop) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stop.into()),
+        Err(e) if ends_the_work(&e) => Err(e.into()),
         _ => Ok(cut),
     }
+}
+
+/// `healed`, the second try of `cut`, or `cut` where that try was refused: its check at the feature's
+/// end says why. A stop and an internal failure are no refusal and are the answer (#35649 review).
+fn healed_or_cut(cut: Body, healed: kernel::Result<Option<Body>>) -> Result<Body> {
+    match healed {
+        Ok(Some(healed)) => Ok(healed),
+        Err(e) if ends_the_work(&e) => Err(e.into()),
+        _ => Ok(cut),
+    }
+}
+
+/// Whether `e` says that the work was stopped or that the kernel itself failed, and not that it
+/// refused what it was given.
+fn ends_the_work(e: &kernel::KernelError) -> bool {
+    matches!(e, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))
+        || kernel::failure::code_for(e).is_some_and(|c| c.class == "defect")
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
 }
 
 /// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
@@ -48152,6 +48169,22 @@ mod kept_refused_tests {
         assert!(matches!(&internal, kernel::KernelError::Internal(m) if m == "body `Box1`: SMLib copy: boom"), "{internal:?}");
         let refused = kept_refused("Box1", &kernel::KernelError::Failed("refused".into()), &inputs);
         assert!(matches!(refused, kernel::KernelError::Failed(_)), "{refused:?}");
+    }
+
+    /// (#35649 review) The second try of a shell's cut to both sides: an internal failure of the
+    /// kernel and a stop are the answer, with no work cancelled; a refusal leaves the first cut.
+    #[test]
+    fn an_internal_failure_of_the_healing_cut_is_its_answer() {
+        use kernel::KernelError as E;
+        let of = |size: f64| kernel::box_solid(Vec3::ZERO, Vec3::new(size, 1.0, 1.0)).unwrap();
+        let tried = |healed| healed_or_cut(of(1.0), healed);
+        assert!(matches!(tried(Err(E::Internal("boom".into()))), Err(DocError::Kernel(E::Internal(m))) if m == "boom"));
+        assert!(matches!(tried(Err(E::Stopped("cancelled".into()))), Err(DocError::Kernel(E::Stopped(_)))));
+        let volume = |made: Result<Body>| made.unwrap().volume_at(1e-9).unwrap();
+        for (healed, want) in [(Err(E::Failed("refused".into())), 1.0), (Ok(None), 1.0), (Ok(Some(of(2.0))), 2.0)] {
+            let got = volume(tried(healed));
+            assert!((got - want).abs() < 1e-9, "{got}, want {want}");
+        }
     }
 }
 

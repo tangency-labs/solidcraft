@@ -1223,8 +1223,11 @@ impl Context {
         self.user_notify_callback.as_deref_mut()
     }
 
-    /// Sets the application's notify callback (`SetUserNotifyCallback`).
+    /// Sets the application's notify callback (`SetUserNotifyCallback`). Calls held back for an edit
+    /// that has ended elsewhere since go to the callback it replaces, which saw that edit
+    /// (solidcraft#35649 review).
     pub fn set_user_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
+        self.settle_ended();
         self.user_notify_callback = callback;
     }
 
@@ -1241,8 +1244,10 @@ impl Context {
     }
 
     /// Sets the system notify callback (`SetSysNotifyCallback`; upstream only warns
-    /// in debug builds when one is already set).
+    /// in debug builds when one is already set). Held calls are settled first, as in
+    /// [`Context::set_user_notify_callback`].
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
+        self.settle_ended();
         self.sys_notify_callback = callback;
     }
 
@@ -2705,6 +2710,31 @@ mod tests {
                 want,
                 "its own observer, later {later:?}"
             );
+        }
+    }
+
+    /// (solidcraft#35649 review) A trial's lease goes to another context while the trial runs, and
+    /// the callback there is replaced once the trial has ended: the trial's call goes to the callback
+    /// that was there while it ran, where the trial was kept, and never to its successor.
+    #[test]
+    fn a_callback_replaced_after_a_trial_ended_elsewhere_is_told_its_own_calls() {
+        for kept in [true, false] {
+            let (mut k, mut other) = (Kernel::default(), Context::default());
+            let [first, successor] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            k.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(first.clone()))));
+            let trial = |k: &mut Kernel| {
+                relay_event(&mut k.context, 1);
+                let lease = k.context.take_notify_lease().unwrap();
+                other.restore_notify_lease(lease).unwrap();
+            };
+            Context::with_notifications_kept_if(&mut k, trial, |()| kept);
+            assert!(first.lock().unwrap().is_empty(), "nothing settles it yet");
+            other.set_user_notify_callback(Some(Box::new(RelayLog(successor.clone()))));
+            relay_event(&mut other, 2);
+            let want = if kept { vec![ObjectKey(1)] } else { Vec::new() };
+            assert_eq!(*first.lock().unwrap(), want, "kept {kept}");
+            assert_eq!(*successor.lock().unwrap(), [ObjectKey(2)], "kept {kept}");
         }
     }
 

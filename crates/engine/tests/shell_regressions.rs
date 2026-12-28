@@ -1308,6 +1308,9 @@ fn a_two_sided_tube_of_a_loft_keeps_its_names_and_takes_a_hole_and_a_new_wall() 
             let at = body.classify_point(cad_values::Vec3::new(0.0, 0.0, z)).unwrap();
             assert_eq!(at, solidcraft_kernel::PointClass::Outside, "{t} mm, hole {holed}: the axis at {z}");
         }
+        // along the hole's own axis a ray meets both skins of both walls, and nothing once it is cut
+        let hits = body.face_hits_by_ray([-100.0, 0.0, 8.0], [1.0, 0.0, 0.0]).unwrap().len();
+        assert_eq!(hits, if holed { 0 } else { 4 }, "{t} mm, hole {holed}: faces along the hole's axis");
         let (got, a) = volume_and_area(s);
         // the hole takes a disc of 3 mm radius out of each of the two walls it passes, longer
         // the more they lean; they lean by under 60°, so at most twice that

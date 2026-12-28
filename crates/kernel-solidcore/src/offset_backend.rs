@@ -14,6 +14,7 @@
 //! a sheet's open edge (a thickened sheet's wall) is recorded as made in place of that edge.
 
 use solidcraft_geom::prelude::*;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
@@ -369,16 +370,52 @@ fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, histor
 /// such an edge was taken.
 /// Pinned by `walls_of_crowned_six_sided_patches_build_on_both_sides` and
 /// `a_crowned_patch_keeps_the_walls_it_had` (engine).
-fn either_offset_edges(name: &str, b: &Body, attempt: impl FnMut() -> Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
+fn either_offset_edges(name: &str, b: &Body, mut attempt: impl FnMut() -> Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
     let deferred = crate::validation::step() == crate::validation::Step::Defer;
+    // a stop or an internal failure of that check, which is the answer whatever was made
+    let ended = RefCell::new(None);
     let refused = |made: &Result<(Body, Option<History>)>| match made {
         Err(e) => !ends_the_search(e) && !stopped(),
-        Ok((body, history)) if deferred => smlib_operand_ordered(b)
-            .and_then(|(sb, _)| check_result(name, b, &sb, body, history))
-            .is_err_and(|e| crate::validation::is_result_only_check_refusal(&e)),
+        Ok((body, history)) if deferred => match smlib_operand_ordered(b).and_then(|(sb, _)| check_result(name, b, &sb, body, history)) {
+            Err(e) if ends_the_search(&e) || stopped() => {
+                ended.replace(Some(e));
+                false
+            }
+            checked => checked.is_err_and(|e| crate::validation::is_result_only_check_refusal(&e)),
+        },
         Ok(_) => false,
     };
-    solidcore_ops::session::settling_offset_edges(attempt, |made| !refused(made))
+    let codes = RefCell::new(FirstCode::default());
+    let made = solidcore_ops::session::settling_offset_edges(|| codes.borrow_mut().noting(attempt(), |e| e), |made| !refused(made));
+    match ended.into_inner() {
+        Some(end) => Err(end),
+        None => made.map_err(|e| codes.into_inner().given_back(e)),
+    }
+}
+
+/// The code of the first try's refusal ([`crate::failure::code_for`]), kept while a second try runs:
+/// a thread keeps one error's code, so the second refusal took it, and the first, which is the one
+/// shown, was left with none (#35649 review).
+#[derive(Default)]
+struct FirstCode(Option<(KernelError, Option<solidcraft_kernel_api::ErrorCode>)>);
+
+impl FirstCode {
+    /// `made`, one try, its refusal (`error` of what it failed with) noted where it is the first.
+    fn noting<T, E>(&mut self, made: std::result::Result<T, E>, error: impl Fn(&E) -> &KernelError) -> std::result::Result<T, E> {
+        if let (Err(e), None) = (&made, &self.0) {
+            let e = error(e);
+            self.0 = Some((e.clone(), crate::failure::code_for(e)));
+        }
+        made
+    }
+
+    /// `error`, the refusal shown, with its own code where it is the one noted.
+    fn given_back(self, error: KernelError) -> KernelError {
+        match self.0 {
+            Some((first, code)) if first == error && crate::failure::code_for(&error) != code => crate::failure::remember(error, code),
+            _ => error,
+        }
+    }
 }
 
 /// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
@@ -565,8 +602,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` (engine).
         let usually = || settled(t, ShellRules::Usual);
         let mut usual = if further {
-            solidcore_ops::session::settling_offset_edges(usually, |done| {
+            let codes = RefCell::new(FirstCode::default());
+            let noted = || codes.borrow_mut().noting(usually(), |refusal| &refusal.0);
+            let made = solidcore_ops::session::settling_offset_edges(noted, |done| {
                 done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
+            });
+            made.map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((codes.into_inner().given_back(error), failure))
             })
         } else {
             usually()
@@ -1548,5 +1591,28 @@ mod retry_tests {
         let refusal = remember(E::Failed("SMLib shell: the wall is too thick".into()), code("refusal"));
         assert!(!ends_the_search(&refusal), "a refusal of the second try");
         assert!(!ends_the_search(&E::Failed("SMLib shell: no code".into())));
+    }
+
+    /// (#35649 review) Two tries refused each with a code of its own: the first refusal, which is the
+    /// one shown, has its code again after the second, and another error is given none by it.
+    #[test]
+    fn the_first_of_two_refusals_keeps_its_code() {
+        use crate::KernelError as E;
+        use crate::failure::{ErrorCode, code_for, remember};
+        let refused = |kind| {
+            let code = ErrorCode { call: "offset".into(), kind, operation: "offset".into(), class: "refusal".into() };
+            Err::<(), E>(remember(E::Failed(format!("SMLib offset: refusal {kind}")), Some(code)))
+        };
+        let mut codes = FirstCode::default();
+        let first = codes.noting(refused(1), |e| e).unwrap_err();
+        let second = codes.noting(refused(2), |e| e).unwrap_err();
+        assert!(code_for(&first).is_none(), "the second refusal took its place");
+        let shown = codes.given_back(first);
+        assert_eq!(code_for(&shown).map(|c| c.kind), Some(1));
+
+        let mut codes = FirstCode::default();
+        codes.noting(refused(1), |e| e).unwrap_err();
+        let shown = codes.given_back(second);
+        assert_eq!(code_for(&shown), None, "not the first one's code");
     }
 }

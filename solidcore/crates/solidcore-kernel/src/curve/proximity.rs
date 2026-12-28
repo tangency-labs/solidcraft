@@ -2602,12 +2602,12 @@ mod tests {
 
         // (#35649 review) no jump, but a stretch of 1e-15 of the range from (0, 1) down to (1, 0),
         // between two knots read as one: it was in no cone, and the angle came out as for the jump
-        // (its net is made as it stands: `from_data` would read the two knots as one, a jump)
+        // (its net is borrowed, so taken as it stands: an owned one has the two knots made one, a jump)
         let points = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 10.0]];
         let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
         let knots = vec![0.0, 0.0, 0.5, 0.5 + 1e-15, 1.0, 1.0];
         let net = crate::nurbs::crv_basic::Curve::new(points.to_vec(), 1, knots.clone()).unwrap();
-        let falls = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+        let falls = Curve::from(BSplineCurve::from_nurb(net, 3, true));
         let Some(Form::Spline(stored, _)) = form(&falls) else {
             panic!("a spline");
         };

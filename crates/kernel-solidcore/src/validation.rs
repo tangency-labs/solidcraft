@@ -238,14 +238,14 @@ enum Of {
 /// An operand of a step left unchecked: its record, or the body another kernel holds, whose
 /// record is read only should the step's result fail its check. With where its faces came from,
 /// to tell an imported edge from one made here ([`with_loose_edge_note`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Operand {
     form: OperandForm,
     sources: Option<Arc<Vec<Option<crate::FaceSource>>>>,
 }
 
 /// What an [`Operand`]'s record is read from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum OperandForm {
     Record(Arc<Record>),
     Held(Arc<crate::held::HeldCell>),
@@ -306,6 +306,13 @@ impl Unchecked {
             return None;
         }
         self.operands.lock().ok().and_then(|mut r| r.take())
+    }
+
+    /// Puts back what [`Self::take`] took, for a check still to come.
+    fn give_back(&self, operands: Vec<Operand>) {
+        if let Ok(mut held) = self.operands.lock() {
+            *held = Some(operands);
+        }
     }
 }
 
@@ -1098,6 +1105,19 @@ pub fn check_kept(body: &Body) -> Result<()> {
             None,
         ),
     }
+}
+
+/// [`check_kept`] of a body whose own check at the feature's end is still to come: the step's
+/// operands stay with the body, so that check too can tell a fault they already had (#35649 review).
+/// Pinned by `a_check_ahead_leaves_the_operands_to_the_kept_check`.
+pub fn check_kept_ahead(body: &Body) -> Result<()> {
+    let Some((step, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) else {
+        return check_kept(body);
+    };
+    step.give_back(operands.clone());
+    let judged = check_kept(body);
+    step.give_back(operands);
+    judged
 }
 
 /// Whether [`check_kept`] of `body` would still judge it as the step that made it left it: no
@@ -2074,6 +2094,24 @@ mod tests {
         stop.stop();
         let r = crate::par::kernel_thread("check").spawn(move || detached.run()).unwrap().join().unwrap();
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{r:?}");
+    }
+
+    /// (#35649 review) A check asked for ahead of the feature's end leaves the step's operands to the
+    /// check there, whether it passed or refused; [`check_kept`] takes them.
+    #[test]
+    fn a_check_ahead_leaves_the_operands_to_the_kept_check() {
+        use solidcore_record::Vec3;
+        let good = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        record.vertices[0].point[2] += 0.5;
+        let bad = Body::from_record(record).unwrap();
+        for (body, passes) in [(good.clone(), true), (bad, false)] {
+            let step = body.left_unchecked("SMLib subtract", &[&good]);
+            assert_eq!(check_kept_ahead(&step).is_ok(), passes);
+            assert!(kept_check_intact(&step), "passes {passes}");
+            assert_eq!(check_kept(&step).is_ok(), passes);
+            assert!(!kept_check_intact(&step), "passes {passes}");
+        }
     }
 
     /// Valid cylinders far from the origin and across small, typical and large diameters joined

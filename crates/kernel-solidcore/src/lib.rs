@@ -1009,6 +1009,7 @@ pub use validation::NotedFolds;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
+pub use validation::check_kept_ahead;
 pub use validation::detach_kept;
 pub use validation::failing_check;
 pub use validation::is_result_only_check_refusal;
