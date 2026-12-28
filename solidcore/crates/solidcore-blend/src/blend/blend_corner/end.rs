@@ -303,7 +303,7 @@ pub fn end_at_smooth_vertex(
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
 ) -> Result<bool> {
-    end_at_smooth_vertex_with_later_pass_edges(
+    end_at_smooth_vertex_or_steep_end(
         k,
         target,
         vertex,
@@ -311,17 +311,41 @@ pub fn end_at_smooth_vertex(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
-        &[],
+        SteepEnds::default(),
     )
 }
 
-/// [`end_at_smooth_vertex`], also taking `later_pass_edges`: edges scheduled for a later pass
-/// of the same blend command, into which this pass must not run on past the vertex (#41815).
+/// Whether, and how, a blend may run on past a slight bend up a steep end face
+/// (SolidCraft #41815, [`runs_up_a_steep_end`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SteepEnds<'a> {
+    /// Whether it may. Not in the second try of a blend that ran up one and was refused.
+    pub may: bool,
+    /// The edges the same command blends in a later pass: this one does not run on past
+    /// the vertex into them.
+    pub later_pass_edges: &'a [EdgeId],
+    /// The size of the blend, where it is one all along the edge.
+    pub size: Option<SteepSize>,
+    /// Told that a blend ran up one.
+    pub taken: Option<&'a std::cell::Cell<bool>>,
+}
+
+/// What a blend is known by where it is one size all along its edge ([`SteepEnds::size`]).
+#[derive(Clone, Copy, Debug)]
+pub enum SteepSize {
+    /// The radius of its ball.
+    Ball(f64),
+    /// How far from the edge it meets the faces, the farther of the two.
+    Setback(f64),
+}
+
+/// [`end_at_smooth_vertex`], where the blend may also run up a steep end face past the vertex
+/// as `steep` says (#41815).
 ///
 /// # Errors
 /// Those of [`continuing_edges`].
 #[allow(clippy::too_many_arguments)]
-pub fn end_at_smooth_vertex_with_later_pass_edges(
+pub fn end_at_smooth_vertex_or_steep_end(
     k: &Kernel,
     target: &mut Brep,
     vertex: VertexId,
@@ -329,7 +353,7 @@ pub fn end_at_smooth_vertex_with_later_pass_edges(
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
-    later_pass_edges: &[EdgeId],
+    steep: SteepEnds<'_>,
 ) -> Result<bool> {
     let found = continuing_edges_inner(
         k,
@@ -339,7 +363,7 @@ pub fn end_at_smooth_vertex_with_later_pass_edges(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
-        later_pass_edges,
+        steep,
         true,
         true,
         true,
@@ -736,7 +760,7 @@ pub fn continuing_edges(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
-        &[],
+        SteepEnds::default(),
         first,
         run_out,
         false,
@@ -752,7 +776,7 @@ fn continuing_edges_inner(
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
-    later_pass_edges: &[EdgeId],
+    steep: SteepEnds<'_>,
     first: bool,
     run_out: bool,
     include_smooth_faces: bool,
@@ -843,8 +867,7 @@ fn continuing_edges_inner(
             && leaves
             && leave0.dot(leave1) < -det::cos(tan_tol_deg * (PI / 180.0))
             && same_convexity_edges_round_vertex(k, target, fil_eu, other)?
-            && !(run_out
-                && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0, later_pass_edges)?)
+            && !(run_out && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0, steep)?)
         {
             found.push(other);
             if first {
@@ -907,7 +930,7 @@ fn run_on_leaves_the_part(
     fil_eu: EdgeuseId,
     other_eu: EdgeuseId,
     leave: Vec3,
-    later_pass_edges: &[EdgeId],
+    steep: SteepEnds<'_>,
 ) -> Result<bool> {
     use crate::curve::curve::CurveKind;
     use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
@@ -1019,20 +1042,20 @@ fn run_on_leaves_the_part(
         let first = (o1 - e1) * span;
         let second = (o2 - e2) * span * span;
         let third_bound = (o3.abs() + e3.abs()) * span * span * span;
-        // A sharp positive bend into face A between two straight edges at a 3-edge convex
-        // end vertex (e.g. a steep sloped end face capping both walls of the edge within the
-        // tangency tolerance, #41815) leaves E continued on the blend's side right from V.
-        // Skip this when `other_edge` is scheduled for a later pass of the same blend command,
-        // so an overflowing edge's first pass caps cleanly instead of running over it.
-        let steep_sloped_cap = !later_pass_edges.contains(&other_edge)
-            && first > tol
-            && o1 - e1 >= det::tan(LEAST_STEEP_BEND_DEG * (PI / 180.0))
+        let straight = first > tol
             && e2.abs() * span * span <= tol
             && o2.abs() * span * span <= tol
-            && third_bound <= tol
-            && vertex::edges(target, vertex, None)?.len() == 3
-            && concave_beside_material(k, target, fil_edge)? == Some(false);
-        let leaves = if steep_sloped_cap {
+            && third_bound <= tol;
+        let leaves = if straight
+            && runs_up_a_steep_end(
+                k,
+                target,
+                vertex,
+                [fil_eu, eu_a],
+                other_edge,
+                (o1 - e1, d),
+                steep,
+            )? {
             true
         } else if second.abs() > third_bound {
             second > tol
@@ -1049,6 +1072,64 @@ fn run_on_leaves_the_part(
 /// The least bend, in degrees, at which a blend runs on up an end face: under it a tangent
 /// chain takes the next edge along, and a blend asked for without its chain stops there.
 const LEAST_STEEP_BEND_DEG: f64 = crate::blend::round_chain::TANGENT_DEG;
+
+/// (SolidCraft #41815) Whether the blend of a straight edge E runs on past its end V where the
+/// next edge E' of the face A, straight too, bends into A by the slope `bend`: an end face that
+/// caps E, but so steep that E and E' are within the corner's tangency tolerance of one line. The
+/// blend leaves the part right from V then, and fades out along E'. `d` points into A at V, square
+/// to E; `eus` are the uses of E blended and on A.
+///
+/// Not under [`LEAST_STEEP_BEND_DEG`], and not into an edge that the same command blends in
+/// another pass: its blend and this one meet at V. Nor on a concave edge, at a vertex of more than
+/// three edges, or where the outline of A comes back out before the blend has left it
+/// ([`outline_comes_back`]).
+///
+/// # Errors
+/// The evaluations', the topology walks' and the convexity tests'. An edge that bounds no
+/// material (a sheet's) has no end face to run up: no error.
+fn runs_up_a_steep_end(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    [fil_eu, eu_a]: [EdgeuseId; 2],
+    other_edge: EdgeId,
+    (bend, d): (f64, Vec3),
+    steep: SteepEnds<'_>,
+) -> Result<bool> {
+    if !steep.may
+        || steep.later_pass_edges.contains(&other_edge)
+        || bend < det::tan(LEAST_STEEP_BEND_DEG * (PI / 180.0))
+        || vertex::edges(target, vertex, None)?.len() != 3
+    {
+        return Ok(false);
+    }
+    let fil_edge = edge_of(target, fil_eu)?;
+    let face_a = face_of(target, eu_a)?;
+    if concave_beside_material(k, target, fil_edge)? != Some(false)
+        || !edge::faces(target, other_edge, None)?.contains(&face_a)
+    {
+        return Ok(false);
+    }
+    let reach = match steep.size {
+        Some(SteepSize::Ball(r)) => blend_reach(k, target, vertex, fil_eu, r)?,
+        Some(SteepSize::Setback(s)) => s,
+        None => BIG_DOUBLE,
+    };
+    if outline_comes_back(
+        k,
+        target,
+        vertex,
+        [fil_edge, other_edge],
+        face_a,
+        (d, reach),
+    )? {
+        return Ok(false);
+    }
+    if let Some(taken) = steep.taken {
+        taken.set(true);
+    }
+    Ok(true)
+}
 
 /// [`is_concave_edge`]; `None` for an edge that bounds no material.
 ///
@@ -1070,6 +1151,110 @@ fn concave_beside_material(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<O
         Err(e) => Err(e),
     }
 }
+
+/// How far from the edge of `fil_eu` the blend of the ball `radius` meets its two faces, both read
+/// as flat at `vertex`: `r tan(φ / 2)` for normals `φ` apart.
+///
+/// # Errors
+/// The evaluations'; `SM_ERR_NULL_POINTER` for an edge use without radial or edge.
+fn blend_reach(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    radius: f64,
+) -> Result<f64> {
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+    let e = edge_of(target, fil_eu)?;
+    let ivl = edge::interval(target, e)?;
+    let t = if edge::start_vertex(target, e)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    let options = BinormalOptions::default();
+    let radial = radial_of(target, fil_eu)?;
+    let n0 = evaluate_binormal(k, target, fil_eu, t, false, &options)?.face_normal;
+    let n1 = evaluate_binormal(k, target, radial, t, false, &options)?.face_normal;
+    let apart = det::atan2(n0.cross(n1).length(), n0.dot(n1));
+    Ok(radius * det::tan(0.5 * apart))
+}
+
+/// Whether the outline of the face A, followed from `vertex` along `other_edge`, turns back out
+/// towards the blended edge continued, or meets a wall standing on A, before it is `reach` into A: a
+/// boss on the side of the part, which the blend run on would cut into, or run against. A hole
+/// or a notch in its way turns the outline in, and out again only at its far end. `d` points into A at
+/// `vertex`, square to the blended edge. Where the outline cannot be followed, `true`.
+///
+/// # Errors
+/// The topology walks' and the convexity test's.
+fn outline_comes_back(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    [fil_edge, other_edge]: [EdgeId; 2],
+    face_a: FaceId,
+    (d, reach): (Vec3, f64),
+) -> Result<bool> {
+    let from = vertex::point(target, vertex)?;
+    let tol = target.tolerance();
+    let (mut side, mut at, mut depth) = (other_edge, vertex, 0.0);
+    // whether `side` goes on smoothly from the edge before it: one that then comes back is a bulge
+    let mut smooth = false;
+    for _ in 0..SIDE_EDGE_CHAIN_STEPS {
+        if edge::is_closed(target, side)? {
+            return Ok(true);
+        }
+        let Some(far) = edge::other_vertex(target, side, Some(at))? else {
+            return Ok(true);
+        };
+        let here = (vertex::point(target, far)? - from).dot(d);
+        if here >= reach {
+            return Ok(false);
+        }
+        if smooth && here < depth - tol {
+            return Ok(true);
+        }
+        let mut next = None;
+        for e in vertex::edges(target, far, None)? {
+            if e == side || !edge::faces(target, e, None)?.contains(&face_a) {
+                continue;
+            }
+            if next.is_some() {
+                return Ok(true);
+            }
+            next = Some(e);
+        }
+        let Some(next) = next else {
+            return Ok(true);
+        };
+        if next == fil_edge {
+            return Ok(false);
+        }
+        let (Some(into), Some(out)) = (
+            leaving_vertex(k, target, side, far)?,
+            leaving_vertex(k, target, next, far)?,
+        ) else {
+            return Ok(true);
+        };
+        // the direction into A square to an edge that runs along the blended one: `d`, less what of
+        // it runs along the edge (A is flat enough here: the blend reaches no farther)
+        let Ok(in_a) = (d + into * -d.dot(into)).unitize() else {
+            return Ok(true);
+        };
+        let beside = d.dot(into).abs() < 0.5;
+        let comes_out = beside && out.dot(in_a) < -EFF_ZERO.sqrt();
+        if comes_out || concave_beside_material(k, target, next)? == Some(true) {
+            return Ok(true);
+        }
+        smooth = beside && out.dot(in_a) < SMOOTH_TURN;
+        (side, at, depth) = (next, far, here);
+    }
+    Ok(true)
+}
+
+/// The sine of the turn under which an outline goes on smoothly ([`outline_comes_back`]).
+const SMOOTH_TURN: f64 = 0.05;
 
 /// How deep the bend at V takes the continuing edge E' under the blended edge E continued,
 /// on the far side of it from the blend ([`run_on_leaves_the_part`]): E' stands
@@ -1783,6 +1968,9 @@ fn blend_runs_out_past_vertex(
     let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?;
     if continues.is_empty() {
         return Ok(false);
+    }
+    if corner.runs_up {
+        return Ok(true);
     }
     let capped = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, true)?;
     Ok(capped.is_empty())

@@ -627,6 +627,8 @@ struct SessionObjects<'target> {
     roll_over_classify: bool,
     /// Not upstream: see [`PastWalls`].
     past_walls: PastWalls,
+    /// Not upstream (#41815): the same of the blends that run on up a steep end face.
+    steep_ends: PastWalls,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -2470,6 +2472,7 @@ impl<'target> FilletSession<'target> {
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
                 past_walls: PastWalls::Allowed,
+                steep_ends: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
@@ -3253,8 +3256,11 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
+            steep_ends,
             ..
         } = &mut self.objects;
+        let steep_may = *steep_ends != PastWalls::Withheld;
+        let ran_up = std::cell::Cell::new(false);
         let turns = *turns;
         let edge_turns = edge_turns.as_slice();
         let roll_over_classify = *roll_over_classify;
@@ -3361,7 +3367,12 @@ impl<'target> FilletSession<'target> {
                     vertex,
                     &edgeuses,
                     &earlier_pass_faces,
-                    &later_pass_edges,
+                    crate::blend::blend_corner::end::SteepEnds {
+                        may: steep_may,
+                        later_pass_edges: &later_pass_edges,
+                        size: None,
+                        taken: Some(&ran_up),
+                    },
                     |edgeuse| {
                         let object =
                             FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
@@ -3874,6 +3885,9 @@ impl<'target> FilletSession<'target> {
                 return Err(refusal);
             }
         }
+        if ran_up.get() {
+            *steep_ends = PastWalls::Taken;
+        }
         created?;
         // Not the fork's (#17346 / solidcore#2546): upgrade Join pairs flanking a tighter
         // same-convexity vertical cylinder (r < R) to TightCornerJoin once geometric room is
@@ -4321,6 +4335,21 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn rolled_past_a_wall(&self) -> bool {
         self.objects.past_walls == PastWalls::Taken
+    }
+
+    /// Not upstream (SolidCraft #41815): no blend runs on past a slight bend up a steep end face
+    /// ([`crate::blend::blend_corner::end::SteepEnds`]); each stops at the bend. For the caller
+    /// whose blend failed after one did ([`Self::ran_up_a_steep_end`]). Set it before
+    /// [`Self::create_corners`].
+    pub fn withhold_steep_ends(&mut self) {
+        self.objects.steep_ends = PastWalls::Withheld;
+    }
+
+    /// Whether a blend of [`Self::create_corners`] ran on up a steep end face
+    /// ([`Self::withhold_steep_ends`]).
+    #[must_use]
+    pub fn ran_up_a_steep_end(&self) -> bool {
+        self.objects.steep_ends == PastWalls::Taken
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a

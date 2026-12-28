@@ -4606,3 +4606,40 @@ fn a_round_runs_on_past_a_bend_of_two_degrees_and_stops_at_less() {
         );
     }
 }
+
+/// (#41815) Where the plate's side comes back out past the bend before the round has faded, as a bump
+/// on it does, the round would cut into the bump: it stops at the bend. A bump behind the place where it has
+/// faded changes nothing, and nor does a notch: the round runs out into it.
+#[test]
+fn a_round_stops_at_a_bend_before_a_bump_on_the_next_side() {
+    all_fixes();
+    let bump = |x: f64, out: f64| [[x, 0.0], [x, -out], [x + 2.0, -out], [x + 2.0, 0.0]];
+    // it fades 1 / tan(5 degrees) = 11.4 past the bend
+    for (x, out, runs_on) in [(4.0, 0.3, 0), (4.0, 3.0, 0), (8.0, 1.0, 0), (20.0, 3.0, 1)] {
+        let b = plate_with_a_slight_bend(5.0, &bump(x, out));
+        let before = common::volume(&b);
+        let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "bump at {x}, {out} out"
+        );
+        let took = before - common::volume(&b);
+        let want = round_at_a_slight_bend(5.0, 1.0)[runs_on];
+        assert!(
+            (took - want).abs() < 1e-4,
+            "bump at {x}, {out} out: took {took}, want {want}"
+        );
+    }
+    let b = plate_with_a_slight_bend(5.0, &bump(4.0, -3.0));
+    let before = common::volume(&b);
+    let e = edge_at(&b, [-15.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "notch");
+    let took = before - common::volume(&b);
+    let [stops, on] = round_at_a_slight_bend(5.0, 1.0);
+    assert!(
+        took > stops + 0.05 && took < on - 0.02,
+        "notch: took {took}, between {stops} and {on}"
+    );
+}
