@@ -19,17 +19,17 @@ pub(super) type Pcurves = R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurf
 /// tolerance, pcurve tolerance and the gap it is noted raised for, if it is (as bits), and each of
 /// its vertices' tolerance (as bits).
 #[derive(Clone, PartialEq, Eq)]
-struct Start {
-    edges: Vec<(u32, u64, u64, Option<u64>)>,
-    vertices: Vec<(u32, u64)>,
+pub(super) struct Start {
+    pub(super) edges: Vec<(u32, u64, u64, Option<u64>)>,
+    pub(super) vertices: Vec<(u32, u64)>,
 }
 
 /// What a face's pcurves wrote: its edges and vertices as [`Start`] holds them, its face, whether
 /// it was reseamed, the loops it left touching, the farthest an edge of it lies off it
 /// ([`Assembly::off_a_face`]) and the counts it added.
 #[derive(Clone)]
-struct Wrote {
-    end: Start,
+pub(super) struct Wrote {
+    pub(super) end: Start,
     face: FaceB,
     reseamed: bool,
     left_touching: Vec<(u64, P3)>,
@@ -39,10 +39,10 @@ struct Wrote {
 
 /// A face made ahead: the numbers it started from, its pcurves and what it wrote.
 #[derive(Clone)]
-struct Done {
-    start: Start,
-    pcurves: Pcurves,
-    wrote: Wrote,
+pub(super) struct Done {
+    pub(super) start: Start,
+    pub(super) pcurves: Pcurves,
+    pub(super) wrote: Wrote,
 }
 
 /// The faces made ahead ([`Assembly::faces_ahead`]).
@@ -97,7 +97,7 @@ impl Drop for Publish<'_> {
 const COPIES: usize = 8;
 
 impl Assembly<'_> {
-    fn start_of(&self, fi: usize) -> Start {
+    pub(super) fn start_of(&self, fi: usize) -> Start {
         let (mut edges, mut vertices): (Vec<(u32, u64, u64, Option<u64>)>, Vec<u32>) = (Vec::new(), Vec::new());
         let Some(face) = self.faces.get(fi) else { return Start { edges, vertices: Vec::new() } };
         for l in &face.loops {
@@ -126,7 +126,7 @@ impl Assembly<'_> {
     }
 
     /// Face `fi`'s pcurves made here, with the numbers it started from and what it wrote.
-    fn made(&mut self, fi: usize) -> Option<Done> {
+    pub(super) fn made(&mut self, fi: usize) -> Option<Done> {
         let start = self.start_of(fi);
         let (counts, touching) = (self.counts(), self.loops_left_touching.len());
         let off_before = std::mem::replace(&mut self.off_a_face, 0.0);
@@ -147,7 +147,7 @@ impl Assembly<'_> {
     }
 
     /// What face `fi` wrote, written here.
-    fn take(&mut self, fi: usize, wrote: &Wrote) {
+    pub(super) fn take(&mut self, fi: usize, wrote: &Wrote) {
         for &(e, tolerance, pcurve_tolerance, raised) in &wrote.end.edges {
             if let Some(x) = self.edges.get_mut(e as usize) {
                 (x.tolerance, x.pcurve_tolerance) = (f64::from_bits(tolerance), f64::from_bits(pcurve_tolerance));
