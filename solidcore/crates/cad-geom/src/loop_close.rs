@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`close_chains`] | the closed loops of some open chains, and where their ends landed on the boundary |
 //! | [`without_runs_along`] | a chain less what its two ends run along the boundary |
+//! | [`parted_by_runs`] | a chain parted where a stretch of it runs along the boundary, a probe point for each part |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
 //! | [`unhook_ends`] | a fitted chain whose first and last pieces don't start or end by running backwards |
 //! | [`on_turn_near`] | a point of a roll's chart on the turn a chain is drawn on |
@@ -383,6 +384,94 @@ pub fn without_runs_along(segs: Vec<Seg2>, outline: &[Region2], tol: f64) -> Vec
     if left.is_empty() { segs } else { left }
 }
 
+/// `chain`, turned to have the hole on its left ([`orient_open_chain`]), parted where a stretch
+/// between its ends runs along a line of the boundary of `outline`, both within `tol` of one line.
+/// There the region had an edge before the cut (the floor of an older notch, level with the cut's
+/// wall and one face with it), and what lies beside it is open already: closed along the boundary
+/// in one piece, the loop would run over that stretch and back, two areas joined by nothing.
+///
+/// A part's probe point lies left of the middle of its longest segment, by `step` or by a quarter
+/// of that segment where it is shorter. A chain with no such stretch, or that runs along the
+/// boundary all the way, comes back as it is, with its own probe.
+#[must_use]
+pub fn parted_by_runs(
+    chain: OpenChain,
+    outline: &[Region2],
+    tol: f64,
+    step: f64,
+) -> Vec<OpenChain> {
+    let edges: Vec<[Vec2; 2]> = boundary_loops(outline)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| match s {
+            Seg2::Line { a, b } => Some([a, b]),
+            _ => None,
+        })
+        .collect();
+    let mut parts: Vec<Vec<Seg2>> = Vec::new();
+    let mut part: Vec<Seg2> = Vec::new();
+    let mut parted = false;
+    for seg in &chain.segs {
+        let Seg2::Line { a, b } = *seg else {
+            part.push(seg.clone());
+            continue;
+        };
+        let length = a.dist(b);
+        if length <= tol {
+            part.push(seg.clone());
+            continue;
+        }
+        let way = (b - a) * (1.0 / length);
+        // The stretches of the segment, in mm from its start, that edges run along.
+        let mut runs: Vec<[f64; 2]> = edges
+            .iter()
+            .filter(|e| e.iter().all(|p| way.cross(*p - a).abs() <= tol))
+            .map(|[c, d]| [way.dot(*c - a), way.dot(*d - a)])
+            .map(|[c, d]| [c.min(d).max(0.0), c.max(d).min(length)])
+            .filter(|[from, to]| to - from > tol)
+            .collect();
+        if runs.is_empty() {
+            part.push(seg.clone());
+            continue;
+        }
+        parted = true;
+        runs.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        let mut at = 0.0;
+        for [from, to] in runs {
+            if from - at > tol {
+                part.push(Seg2::Line {
+                    a: a + way * at,
+                    b: a + way * from,
+                });
+            }
+            parts.push(std::mem::take(&mut part));
+            at = to.max(at);
+        }
+        if length - at > tol {
+            part.push(Seg2::Line { a: a + way * at, b });
+        }
+    }
+    parts.push(part);
+    let parts: Option<Vec<OpenChain>> = parts
+        .into_iter()
+        .filter(|segs| !segs.is_empty())
+        .map(|segs| {
+            let longest = segs
+                .iter()
+                .max_by(|s, z| s.length().total_cmp(&z.length()))?;
+            let middle = longest.point_at(0.5);
+            let along = longest.point_at(0.501) - longest.point_at(0.499);
+            let off = step.min(longest.length() * 0.25) / along.len();
+            let probe = middle + Vec2::new(-along.y, along.x) * off;
+            (probe.x.is_finite() && probe.y.is_finite()).then_some(OpenChain { segs, probe })
+        })
+        .collect();
+    match parts {
+        Some(parts) if parted && !parts.is_empty() => parts,
+        _ => vec![chain],
+    }
+}
+
 /// Why [`orient_open_chain`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrientRefused {
@@ -729,6 +818,46 @@ mod tests {
         assert!((area(&closed.loops[0]) - 2.0).abs() < 1e-12);
         for kept in [notch().segs, lines(&[(2.0, 0.0), (5.0, 0.0)])] {
             assert_eq!(without_runs_along(kept.clone(), &sheet(false), 1e-6), kept);
+        }
+    }
+
+    /// A cut from (3, 0) to (9, 4), over a notch from (5, 0) to (6, 4) as deep as it is: its floor
+    /// runs along the notch's, and the chain is parted there. The two parts close beside the notch,
+    /// 2 x 4 and 3 x 4. In one piece the loop runs over the notch's floor and back. A cut deeper
+    /// than the notch has no such stretch, and stays whole.
+    #[test]
+    fn a_run_along_an_older_notchs_floor_parts_a_chain() {
+        let notched = [Region2 {
+            outer: Loop2::polygon(&[
+                pt(0.0, 0.0),
+                pt(5.0, 0.0),
+                pt(5.0, 4.0),
+                pt(6.0, 4.0),
+                pt(6.0, 0.0),
+                pt(10.0, 0.0),
+                pt(10.0, 10.0),
+                pt(0.0, 10.0),
+            ]),
+            holes: Vec::new(),
+        }];
+        let cut = |deep: f64| {
+            chain(
+                &[(9.0, 0.0), (9.0, deep), (3.0, deep), (3.0, 0.0)],
+                (8.0, 1.0),
+            )
+        };
+        let parts = parted_by_runs(cut(4.0), &notched, 1e-6, 0.05);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let closed = close_chains(&parts, &notched, 1e-3).unwrap();
+        let mut areas: Vec<f64> = closed.loops.iter().map(area).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "{closed:?}");
+        assert!(
+            (areas[0] - 8.0).abs() < 1e-9 && (areas[1] - 12.0).abs() < 1e-9,
+            "{areas:?}"
+        );
+        for deep in [3.9, 4.1] {
+            assert_eq!(parted_by_runs(cut(deep), &notched, 1e-6, 0.05), [cut(deep)]);
         }
     }
 

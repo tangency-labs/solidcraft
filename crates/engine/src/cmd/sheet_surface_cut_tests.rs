@@ -660,6 +660,37 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
     assert!((exact_volume(&old) - 12558.7954).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// A box over a bend's end and the plate on both sides of its bend relief, its wall level with the
+/// relief's floor: refused ("cutting the flat: ... planar regions: solidcore failed"), where 1e-7
+/// off that level it was cut. 60 x 40 x 2 plate, inside radius 2, a flange 15 high with its ends 6
+/// in from the corners, the reliefs 2 wide down to y = 35. The box takes the 5 mm strip left of the
+/// relief from `from` to x = 4, and right of it to `to` 1 mm of the plate, the bend's quarter ring
+/// and 11 mm of the flange for each mm from x = 6.
+#[test]
+fn a_cut_level_with_a_bend_reliefs_floor_is_cut() {
+    let each_mm = 2.0 + PI / 4.0 * (4.0_f64.powi(2) - 2.0_f64.powi(2)) + 22.0;
+    for (from, to) in [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0)] {
+        for floor in [35.0, 35.0 + 1e-6] {
+            let mut s = session();
+            rule(&mut s, "R", 2.0, 0.44, 2.0, 0.5);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            let flange = json!({"edges": [[30, 40, 2]], "height": 15, "start_setback": 6, "end_setback": 6, "bend_relief_shape": "rectangular"});
+            run(&mut s, "sheet.flange", flange);
+            let whole = exact_volume(&s);
+            run(&mut s, "solid.box", json!({"corner": [from, floor, -5], "length": to - from, "width": 20, "height": 40, "operation": "cut"}));
+            let want = whole - (4.0 - from) * 5.0 * 2.0 - (to - 6.0) * each_mm;
+            assert!((exact_volume(&s) - want).abs() < 1e-3, "{from} to {to}, y {floor}: {} vs {want}", exact_volume(&s));
+            assert!(s.model.state().bodies[0].body.validity().is_empty(), "{from} to {to}, y {floor}");
+            run(&mut s, "sheet.unfold", json!({}));
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((exact_volume(&s) - want).abs() < 1e-3, "{from} to {to}, y {floor}, refolded: {} vs {want}", exact_volume(&s));
+        }
+    }
+}
+
 /// The second of two boxes along a bend can leave a strip of the flange beside the first, loose at
 /// the sheet's side. It stays, also where it is narrower than the sheet is thick, as a bore's band
 /// past a panel's face is. 2 mm sheet, inside radius 3, the flange's flat from z 5 to 30.
