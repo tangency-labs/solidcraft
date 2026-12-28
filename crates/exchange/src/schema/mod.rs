@@ -57,6 +57,11 @@ pub struct Snapshot {
     /// Timeline features that failed, when the snapshot was taken with failures allowed
     /// ([`crate::Options::with_failures_allowed`]); the bodies are what the rest built.
     pub failures: Vec<Failure>,
+    /// What to say about a design a newer SolidCraft saved: that it did, then each part of the
+    /// design this build didn't read, which the snapshot may be missing. Empty, and left out of
+    /// the JSON, for any other design.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A timeline feature that failed to build.

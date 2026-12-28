@@ -191,13 +191,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("unfold")
         .contract(&UNFOLD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body? (default: the last sheet body) — all bends; fixed?: [x,y,z] on the flat panel that stays where it is (default: the largest flat panel, or the one an earlier unfold of the sheet fixed)", feature_common_doc!())),
+        .params(concat!("body? (default: the only one that isn't flat yet, or the one `fixed` is on) — all bends; fixed?: [x,y,z] on the flat panel that stays where it is (default: the largest flat panel, or the one an earlier unfold of the sheet fixed)", feature_common_doc!())),
     CommandSpec::new("sheet.refold", "Refold", crate::checked!("sheet.refold", refold)).begins_edit()
         .at("SHEET METAL", "MODIFY")
         .icon("refold")
         .contract(&UNFOLD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body? (default: the last unfolded sheet)", feature_common_doc!())),
+        .params(concat!("body? (default: the only unfolded sheet)", feature_common_doc!())),
     CommandSpec::new("sheet.convert", "Convert to Sheet Metal", crate::checked!("sheet.convert", convert)).begins_edit()
         .at("SHEET METAL", "CREATE")
         .icon("convert_sheet")
@@ -229,7 +229,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body (sheet metal already: a shell, a plate, an imported part, of one even thickness); face?: [x,y,z] on a face, or its \
              name from model.faces, whose side is the sheet's surface (default: the body's largest face's side); skip?: [faces left \
              out]; bends?: [[x,y,z] on sharp edges]; rule? | new_rule?: name (a new rule of the body's own thickness and the radius \
-             most of its modelled bends have, the rest the active rule's). (#6748) The body becomes the rule's sheet with no picks: \
+             most of its modelled bends have, the rest the active rule's); keep_radii?: bool (true: each bend modelled with its radius \
+             keeps it, for a part bent at several radii; default false: every bend takes the rule's). (#6748) The body becomes the rule's sheet with no picks: \
              a cylinder modelled between two planes is a bend, other cylinders and cones are rolls, every other sharp edge is cut \
              open with the rule's gap but the `bends`; a body of walls of two thicknesses is refused, naming them (Convert takes \
              its surfaces). sheet.measure_body reads what Recognize reads",
@@ -961,8 +962,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         position: position.clone(),
                         flip: own_flip.unwrap_or(flip),
                         body: body.clone().map(BodyName),
-                        corner_relief_shape: None,
-                        corner_relief: None,
+                        corner_relief_shape: corner_relief_shape.clone(),
+                        corner_relief: corner_relief.clone(),
                         height_from: height_from.clone(),
                         profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
@@ -1170,6 +1171,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "ease_out",
     "references",
     "clearance",
+    "allowance",
 ];
 
 fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1401,8 +1403,11 @@ fn settle_side(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
         ));
     }
     if let Ok(Some(side)) = s.doc.fold_side_at(&st, &authored, s.active_component)
-        && let FeatureKind::SheetFold { stays, fixed, .. } | FeatureKind::SheetJog { stays, fixed, .. } = kind
+        && let FeatureKind::SheetFold { stays, fixed, body, .. } | FeatureKind::SheetJog { stays, fixed, body, .. } = kind
     {
+        if let Some(sheet) = s.doc.fold_body(&st, &authored, s.active_component) {
+            *body = Some(sheet);
+        }
         *stays = Some(side);
         *fixed = None;
     }
@@ -1677,8 +1682,13 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => rule_param(s, p, cmd)?,
     };
+    let keep_radii = match p.get("keep_radii") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(bad(cmd, "`keep_radii` must be true or false")),
+    };
     let bends = bends.into_iter().map(Position).collect();
-    add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
+    add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule, keep_radii })
 }
 
 /// Body `body` measured for a rule made from it, as Recognize reads it and refused where Recognize
@@ -2122,6 +2132,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
         out["outline_shape"] = json!(summary_outline_shape(&p.region.outer)?);
     } else {
         out["outline"] = json!(p.region.outer.polyline(1e-3).iter().map(pt).collect::<Vec<_>>());
+        out["outline_shape"] = json!(loop_shape(&p.region.outer));
         out["cutouts"] = json!(p.region.holes.iter().map(|h| h.polyline(1e-3).iter().map(pt).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     Ok(out)

@@ -1,1 +1,0 @@
-offset: a face is no longer put on the wrong side of a near-tangent one where the two cross again within the tolerance of the edge's middle: a cylinder whose wall leaves a block's two leaning sides through hair-thin slivers is cut to the block, where Intersect gave the whole cylinder (#38174)
