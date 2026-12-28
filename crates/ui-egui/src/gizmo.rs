@@ -109,7 +109,9 @@ struct State {
     /// Grab point on the plane (planes, ball) or parameter along the axis.
     grab: Vec3,
     t0: f64,
-    /// Ring: last angle seen and the angle turned so far.
+    /// Ring: the directions it measures its turn from, as they were at the press (the turn can take
+    /// the triad along), the last angle seen and the angle turned so far.
+    basis: (Vec3, Vec3),
     last: f64,
     turned: f64,
     /// A head-on arrow: where the press was, the arrow's screen direction and mm per pixel.
@@ -558,7 +560,7 @@ fn show_with(
             let h = hovered?;
             let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
             let c = t.center;
-            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None };
+            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, basis: (Vec3::X, Vec3::Y), last: 0.0, turned: 0.0, head_on: None };
             match h {
                 Handle::Axis(i) => match sh.arrows.iter().find(|a| a.0 == i).and_then(|a| a.3) {
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
@@ -566,7 +568,8 @@ fn show_with(
                 },
                 Handle::Ring(i) => {
                     let q = on_plane(proj, from, c, t.frame[i])? - c;
-                    let (e1, e2) = t.basis(i);
+                    s.basis = t.basis(i);
+                    let (e1, e2) = s.basis;
                     s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 }
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
@@ -602,7 +605,7 @@ fn show_with(
         }
         Handle::Ring(i) => {
             if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
-                let (e1, e2) = t.basis(i);
+                let (e1, e2) = st.basis;
                 let th = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 let mut d = th - st.last;
                 while d > std::f64::consts::PI {
@@ -715,28 +718,11 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
-    let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
-    if angle < 1e-12 {
-        return (Vec3::Z, 0.0);
+    let mut pose = cad_geom::affine::IDENTITY;
+    for (i, axis) in pose[..3].iter_mut().enumerate() {
+        axis[..3].copy_from_slice(&m.map(|r| r[i]));
     }
-    let v = Vec3::new(m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]);
-    if let Some(a) = v.normalized().filter(|_| v.len() > 1e-6) {
-        return (a, angle);
-    }
-    // Half a turn: the axis from the diagonal.
-    let d = [((m[0][0] + 1.0) / 2.0).max(0.0).sqrt(), ((m[1][1] + 1.0) / 2.0).max(0.0).sqrt(), ((m[2][2] + 1.0) / 2.0).max(0.0).sqrt()];
-    let (x, mut y, mut z) = (d[0], d[1], d[2]);
-    if m[0][1] + m[1][0] < 0.0 && x > 1e-6 {
-        y = -y;
-    }
-    if m[0][2] + m[2][0] < 0.0 && x > 1e-6 {
-        z = -z;
-    }
-    if x <= 1e-6 && m[1][2] + m[2][1] < 0.0 {
-        z = -z;
-    }
-    (Vec3::new(x, y, z).normalized().unwrap_or(Vec3::Z), angle)
+    solidcraft_engine::cmd::placement_axis_angle(&pose)
 }
 
 #[cfg(test)]
@@ -826,6 +812,15 @@ mod tests {
         let tau = std::f64::consts::TAU;
         for (a, want) in [(tau, 0.0), (-tau, 0.0), (tau + 0.3, 0.3), (-tau - 0.3, -0.3), (1.0, 1.0), (-1.0, -1.0)] {
             assert!((within_turn(a) - want).abs() < 1e-12, "{a} -> {}", within_turn(a));
+        }
+    }
+
+    #[test]
+    fn small_and_near_half_turns_preserve_the_dragged_axis() {
+        for angle in [1.0e-9, 2.0e-7, std::f64::consts::PI - 1.0e-8] {
+            let (axis, turn) = axis_angle(&rotation(-Vec3::Y, angle));
+            assert!((axis + Vec3::Y).len() < 1e-10);
+            assert!((turn - angle).abs() < 1e-14);
         }
     }
 
