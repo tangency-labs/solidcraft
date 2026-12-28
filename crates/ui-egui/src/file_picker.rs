@@ -752,7 +752,9 @@ mod tests {
     }
 
     /// #37497: a new version put over the running app is named, with a restart to it: when a dialog
-    /// fails, and once when the user comes back to the window.
+    /// fails, and once when the user comes back to the window. (Not in the store build, see
+    /// `update::store_tests`.)
+    #[cfg(not(feature = "mas"))]
     #[test]
     fn an_app_replaced_while_it_runs_is_named_and_offers_a_restart() {
         use crate::update::{InstallKind, current_version, take_launch};
@@ -807,6 +809,12 @@ mod tests {
         assert!(status.contains("SolidCraft 999.1.0 is installed.") && status.contains("Quit and reopen SolidCraft"), "{status}");
         assert!(h.app.updater.open);
         assert!(!h.app.quit_requested);
+        // Taken away again before the click: nothing to open, so SolidCraft stays.
+        std::fs::remove_file(bundle.join("Contents/Info.plist")).unwrap();
+        click(&mut h, "Restart now");
+        assert!(!h.app.quit_requested && !h.app.updater.open);
+        put("999.1.0");
+        back(&mut h);
         click(&mut h, "Restart now");
         assert!(h.app.quit_requested);
         assert_eq!(take_launch(&mut h.app), Some(("/usr/bin/open".into(), vec!["-n".to_string(), bundle.display().to_string()])));

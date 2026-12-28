@@ -873,7 +873,11 @@ fn forget_cancelled_restart(app: &mut SolveApp) {
 /// The version of the `.app` on disk, when it is not the one that runs: on macOS a user can drag a
 /// new version over an open one, and the system then may not make its file dialogs any more (#37497).
 /// The bundle has the version without a nightly's or candidate's suffix, so only the numbers count.
+/// The store build has no Update window: the store replaces the app and says so itself.
 fn version_on_disk(app: &mut SolveApp) -> Option<String> {
+    if STORE_BUILD {
+        return None;
+    }
     let InstallKind::MacApp(bundle) = app.updater.kind() else { return None };
     let found = solidcraft_engine::slicers::bundle_version(bundle)?;
     let numbers = |v: &str| parse_version(v).map(|v| (v.major, v.minor, v.patch));
@@ -1321,6 +1325,11 @@ pub fn restart(app: &mut SolveApp) {
 
 /// Restart now, when the app on disk was replaced: macOS opens the new one as it does from Finder.
 fn restart_replaced(app: &mut SolveApp) {
+    // Gone since it was offered: quitting would open nothing.
+    if look_for_replaced(app).is_none() {
+        app.updater.open = false;
+        return;
+    }
     if let InstallKind::MacApp(bundle) = app.updater.kind().clone() {
         app.updater.launch = Some(("/usr/bin/open".into(), vec!["-n".into(), bundle.display().to_string()]));
         app.updater.graphics_restart = false;
@@ -1588,6 +1597,7 @@ fn show_replaced(app: &mut SolveApp, ctx: &egui::Context, version: &str) {
     let (closed, action) = ui_kit::Window::new(id, "update", tr!("update.title"))
         .cards(1.7)
         .actions(tr!("update.restart"), tr!("update.restart_later"), None)
+        .wrap_actions()
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.installed", version = version), ui_kit::Text::Report("installed", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
