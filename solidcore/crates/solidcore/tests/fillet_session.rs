@@ -853,7 +853,7 @@ fn turn_kernel() -> Kernel {
 
 /// The edge nearest `q`, within 0.1.
 #[allow(clippy::expect_used)] // a test helper
-fn turn_pick(k: &Kernel, b: &solidcore::Brep, q: Point3) -> solidcore::topology::EdgeId {
+fn turn_pick(k: &Kernel, b: &solidcore::Brep, q: Point3) -> EdgeId {
     b.edges()
         .ids()
         .filter_map(|e| {
@@ -910,7 +910,7 @@ fn turn_session(
     b: &mut solidcore::Brep,
     at: [Point3; 2],
     r: f64,
-) -> (solidcore::Result<()>, Vec<solidcore::topology::EdgeId>) {
+) -> (solidcore::Result<()>, Vec<EdgeId>) {
     let edges = at.map(|q| turn_pick(k, b, q));
     let circular = [solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Circular; 2];
     let mut s = FilletSession::new(k, b).unwrap();
