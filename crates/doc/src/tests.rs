@@ -2627,6 +2627,8 @@ fn numbers_picked_past_the_naming_limit_still_find_their_faces_edges_and_corners
         let hit = locate_face(&after, name, on(k)).unwrap_or_else(|| panic!("the face `{name}`"));
         assert_eq!((hit.face, hit.on_point), (k, true), "{name}");
         assert!(locate_face(&after, name, away).is_none(), "{name}");
+        // Without a point a number finds nothing, though the part lies at the origin.
+        assert!(crate::name_lookup::locate_one(&after, None, name).is_err(), "{name}");
     }
     for (e, name) in edges.iter().enumerate() {
         let hit = locate_edge(part, name, middle(e)).unwrap_or_else(|why| panic!("the edge `{name}`: {why}"));

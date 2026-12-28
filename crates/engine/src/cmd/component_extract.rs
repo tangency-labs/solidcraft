@@ -557,6 +557,38 @@ fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
 /// the same faces of the linked bodies (Import feature `import`).
 pub(super) fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) {
     rename_joint_faces_on(s, old, &|b| b.feature == import, own, false);
+    rename_lost_corners(s, old);
+}
+
+/// A component's history that becomes one import can bring the parts after it back under the naming
+/// limit, where their faces have names and not only numbers. A joint origin on a corner of such a
+/// part that no longer finds the corner's other edge takes the name that edge has now.
+fn rename_lost_corners(s: &mut Session, old: &ModelState) {
+    use solidcraft_doc::joints::{self, JointOrigin, Snap};
+    let state = s.model.state();
+    let doc = &s.doc;
+    let fix = |o: &mut JointOrigin| {
+        if !matches!(o.snap, Snap::Edge { corner: Some(_), .. }) || joints::resolve_origin(doc, &state, o).is_ok() {
+            return;
+        }
+        if let Snap::Edge { corner: Some(name), .. } = &mut o.snap
+            && let Some(now) = joints::renumbered_corner(old, &state, name)
+        {
+            *name = now;
+        }
+    };
+    let mut asm = doc.assembly.clone();
+    for j in &mut asm.joints {
+        fix(&mut j.a);
+        fix(&mut j.b);
+    }
+    for o in &mut asm.origins {
+        fix(&mut o.origin);
+    }
+    if asm != doc.assembly {
+        s.doc_mut().assembly = asm;
+        super::super::joints::resolve(s);
+    }
 }
 
 /// The joints and joint origins on the placements `own` that no longer find their face or edge
@@ -3235,6 +3267,16 @@ mod tests {
         for (now, then) in lid_at(&s).into_iter().zip(held) {
             assert!(now.dist(then) < 1e-6, "the lid stays where the joint held it: {now:?}, not {then:?}");
         }
+
+        // The corner's other edge has a name now. By its old number alone nobody could tell which end
+        // of the first edge was meant (the picked point is its middle), so that asks for a new pick.
+        let snap = json!(s.doc.assembly.joints[0].a.snap);
+        assert!(snap["corner"].as_str().is_some_and(|name| !name.starts_with("CleatBody:face:")), "{snap}");
+        if let solidcraft_doc::joints::Snap::Edge { corner, .. } = &mut s.doc_mut().assembly.joints[0].a.snap {
+            *corner = saved["corner"].as_str().map(str::to_string);
+        }
+        let solved = run(&mut s, "joint.solve", json!({}));
+        assert!(solved["errors"].to_string().contains("no longer exists"), "{solved}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

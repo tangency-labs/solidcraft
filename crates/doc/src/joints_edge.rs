@@ -150,13 +150,6 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
             let j = crate::name_lookup::locate_edge(b, other, pick)
                 .ok()
                 .map(|hit| hit.edge)
-                // A number from past the naming limit counts only at a point on its edge: the corner.
-                .or_else(|| {
-                    [e.first(), e.last()]
-                        .into_iter()
-                        .flatten()
-                        .find_map(|end| crate::name_lookup::formerly_numbered_edge(b, other, *end).ok().flatten())
-                })
                 .filter(|j| *j != i)
                 .ok_or_else(|| gone(&format!("the edge `{other}`")))?;
             let f = m.edges.get(j).ok_or_else(bad)?;
@@ -254,6 +247,20 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         }
     };
     Ok(Snap::Edge { pick, edge: names.get(i).cloned().filter(|n| !n.is_empty()), face, corner, axis: None })
+}
+
+/// What the corner's other edge `name` of an edge snap is called in `now`, when in `old` it was
+/// called by the numbers of its faces (its body was past the naming limit) and `now` names them.
+/// The snap's one point lies on its first edge, so from `now` alone nobody could tell which end the
+/// number meant: the edge is the one that runs where it ran in `old`. `None` when there is none.
+pub fn renumbered_corner(old: &ModelState, now: &ModelState, name: &str) -> Option<String> {
+    let first = name.split('|').next()?;
+    let was = old.bodies.iter().find(|b| crate::naming::is_own_number(b, first))?;
+    let j = crate::naming::edge_names(was).iter().position(|n| n == name)?;
+    let (at, _) = middle(was.mesh().edges.get(j)?)?;
+    let b = now.body(&was.name)?;
+    let (i, _) = nearest_edge(b, at).filter(|(_, d)| *d <= tol(b) * 0.05)?;
+    crate::naming::edge_names(b).into_iter().nth(i).filter(|n| !n.is_empty() && n != name)
 }
 
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the

@@ -188,7 +188,7 @@ fn by_former_numbers(b: &ModelBody, name: &str, named: impl FnOnce(&[String]) ->
 
 /// The edge of `b` that a reference made past the naming limit calls `name`, by the numbers of its
 /// faces, when `near` lies on it. A number alone is no proof: a change can order the faces anew.
-pub(crate) fn formerly_numbered_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Option<usize>, String> {
+fn formerly_numbered_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Option<usize>, String> {
     let Some(edge) = by_former_numbers(b, name, |numbers| naming::edge_names_from(b, numbers)) else { return Ok(None) };
     Ok(LookupEdges::of(b).near(edge, near).map_err(|e| e.to_string())?.then_some(edge))
 }
@@ -4379,7 +4379,8 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
             |miss| {
                 pick.zip(wanted.as_ref())
                     .and_then(|(p, wanted)| reconverted_face(bodies.clone(), wanted, p, None, &[saved_point_tolerance, loose_point_tolerance]))
-                    .or_else(|| formerly_numbered_face(bodies, name, found))
+                    // A number alone is no proof, so without a point it finds nothing.
+                    .or_else(|| pick.and_then(|_| formerly_numbered_face(bodies, name, found)))
                     .ok_or(miss)
             },
         );
