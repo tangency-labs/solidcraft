@@ -4494,7 +4494,7 @@ fn a_round_wider_than_its_face_builds_with_a_far_corner_off_its_edges() {
     assert_eq!(part.matches("8.0002").count(), 1);
     let half = 10.0_f64.to_radians();
     let adds = |r: f64| {
-        let t = r * half.tan();
+        let t = r * half.det_tan();
         let past = (t - 0.4).max(0.0);
         let (n, h) = (2000, past / 2000.0);
         let missing: f64 = (0..n)
@@ -4503,7 +4503,7 @@ fn a_round_wider_than_its_face_builds_with_a_far_corner_off_its_edges() {
                 u * (r - (r * r - (past - u) * (past - u)).sqrt()) * h
             })
             .sum();
-        8.0 * r * r * (half.tan() - half) - missing
+        8.0 * r * r * (half.det_tan() - half) - missing
     };
     for height in ["8.0", "8.0002", "8.0005", "7.9995"] {
         let path = std::env::temp_dir().join(format!("solidcraft-bent-wall-{}-{height}.step", std::process::id()));
