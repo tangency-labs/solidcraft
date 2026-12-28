@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::expr::{Kind, is_bare_number, references};
+use crate::feature_list::FeatureSlice;
 use crate::params::ParamUser;
 use crate::{BodyName, Document, Expr, Feature, FeatureKind, Mat, Position};
 
@@ -104,7 +105,7 @@ struct Own<'a> {
 }
 
 /// `None` for a feature with one distance. `earlier`: the features before it in the design.
-fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
+fn own<'a>(feature: &'a Feature, earlier: &FeatureSlice) -> Option<Own<'a>> {
     match &feature.kind {
         FeatureKind::Thicken { bodies, body_features, thickness, varying: Some(places), places_on, distances_saved_with, .. } => {
             // The places are in the frame of one of these sheets: an older build leaves them as they
@@ -131,7 +132,7 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
 /// A sheet by the feature that made it, `[id, its place among that feature's bodies]`, so that a new
 /// name leaves it the same sheet, and that feature's component after them where it isn't the root;
 /// by its name where no feature says it made one of that name.
-fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
+fn sheet_id(name: &str, earlier: &FeatureSlice) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
 }
@@ -165,8 +166,8 @@ pub(crate) fn move_places(kind: &mut FeatureKind, moved: &dyn Fn(&str) -> Option
 
 /// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
 /// model saved with the design says it was computed with them ([`crate::SavedModel::reads_own_distances`]).
-pub(crate) fn kinds(features: &[Feature]) -> BTreeSet<&'static str> {
-    features.iter().filter(|f| own(f, &[]).is_some()).map(|f| f.kind.kind_key()).collect()
+pub(crate) fn kinds(features: &FeatureSlice) -> BTreeSet<&'static str> {
+    features.iter().filter(|f| own(f, Default::default()).is_some()).map(|f| f.kind.kind_key()).collect()
 }
 
 /// The most distances a message names.
@@ -256,8 +257,7 @@ pub(crate) fn settle(design: &mut Document) -> Vec<String> {
     // of the features whose distances are kept, by their place in the timeline
     let mut kept: Vec<(usize, SavedInputs)> = Vec::new();
     for i in 0..design.features.len() {
-        let (earlier, rest) = design.features.split_at_mut(i);
-        let Some(feature) = rest.first_mut() else { continue };
+        let Some((earlier, feature)) = design.features.with_earlier(i) else { continue };
         let inputs = inputs_said(&feature.kind).cloned();
         match settle_one(feature, earlier) {
             Some(dropped) => {
@@ -383,7 +383,7 @@ fn name_the_nameless(design: &mut Document, kept: &[(usize, SavedInputs)], lost:
     for (i, saved) in kept {
         let Some(feature) = design.features.get_mut(*i) else { continue };
         // (one dropped since has no sizes left to name)
-        if own(feature, &[]).is_none() {
+        if own(feature, Default::default()).is_none() {
             continue;
         }
         let Some(first) = first_size(feature, saved) else { continue };
@@ -459,7 +459,7 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
 }
 
 /// [`settle`] one feature, `earlier` the features before it.
-fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
+fn settle_one(feature: &mut Feature, earlier: &FeatureSlice) -> Option<String> {
     let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
     if stale {
         return Some(drop_sizes(&mut feature.kind, CHANGED));
@@ -531,10 +531,10 @@ pub fn in_file(design: &Document) -> Cow<'_, Document> {
     }
     let mut noted = design.clone();
     for i in 0..noted.features.len() {
-        let (earlier, rest) = noted.features.split_at_mut(i);
-        let Some(feature) = rest.first_mut() else { continue };
-        let note = own(feature, earlier).map(|own| own.note(feature, &design.units));
-        if let Some(note) = note {
+        // only a feature that gets a note is copied, the others stay shared with the open design
+        let (earlier, rest) = noted.features.split_at(i);
+        let note = rest.first().and_then(|feature| Some(own(feature, earlier)?.note(feature, &design.units)));
+        if let (Some(note), Some(feature)) = (note, noted.features.get_mut(i)) {
             put_note(&mut feature.kind, note);
         }
     }
