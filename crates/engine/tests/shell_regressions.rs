@@ -1368,6 +1368,15 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
 }
 
+/// #35649: a wall of that shell which the usual way refuses and a later one builds, its quarters alike.
+/// The usual way made once more with its edges as traced builds this wall too, but tried before
+/// that later way it left the quarters 10.6 mm^3 apart: 18198.222 and 18187.612 instead of
+/// 18185.635 four times.
+#[test]
+fn a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike() {
+    quarters_are_alike(&[(ROUND_END, 4.7, 72_742.541)]);
+}
+
 /// A point of each face the dome of #25995 is opened at: its wide end, its narrow end, its bottom.
 const WIDE_END: [f64; 3] = [182.0, 0.0, -7.87];
 const NARROW_END: [f64; 3] = [0.0, 0.0, -8.3];
