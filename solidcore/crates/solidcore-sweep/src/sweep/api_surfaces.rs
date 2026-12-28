@@ -212,9 +212,9 @@ pub fn create_skin_primitive(
 /// `starts` says where each closed profile starts ([`SkinStarts`]). With `starts.matched` the
 /// profiles come matched and started alike
 /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): the skin then keeps each closed
-/// profile's start as given where its plane turns from the one before (it only winds it the way
-/// the one before winds), where it otherwise moves the start to the one nearest the profile
-/// before it. With `align_circle_seams` false a full circle keeps the start it was drawn from.
+/// profile's start and winding as given where its plane turns from the one before. Otherwise
+/// it aligns starts with the profile planes superposed by their least rotation, as closed-section
+/// matching does. With `align_circle_seams` false a full circle keeps its drawn start.
 /// With [`SkinStarts::default`] and both ends free the skin is `create_skin_primitive`'s.
 pub fn create_skin_primitive_with_ends(
     k: &mut Kernel,
