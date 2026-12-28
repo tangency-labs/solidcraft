@@ -2071,7 +2071,15 @@ mod tests {
             r#"class="i" style="display:inline""#,
         ];
         assert_eq!(drawn(sheet, &marked), [1.0, 2.0, 3.0, 4.0]);
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>text{font-size:4px} .big{font-size:32px}</style>
+        // A winning `!important` also beats the element's own `display:none`. Marks inside a
+        // string are not the sheet's structure, a value that is none decides nothing, and two
+        // ids ask for both.
+        assert_eq!(drawn(".a{display:inline!important}", &[r#"class="a" style="display:none""#]), [0.0]);
+        let sheet = r#".o{font-family:"{"} .h{display:none} .q{font-family:"a;display:none;b"}"#;
+        assert_eq!(drawn(sheet, &[r#"class="h""#, r#"class="q""#, r#"class="o""#]), [1.0, 2.0]);
+        let sheet = ".n{visibility:nonsense} #a#b{display:none}";
+        assert_eq!(drawn(sheet, &[r#"class="n" visibility="hidden""#, r#"id="b""#]), [1.0]);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>text{font-size:4px} .big{font-size:32px}</style><style type="text/plain">.big{font-size:1px}</style>
             <text x="0" y="0">a</text><text x="0" y="40" class="big" font-size="2">b</text></svg>"#;
         let heights: Vec<f64> = read_svg(svg)
             .unwrap()

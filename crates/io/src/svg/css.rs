@@ -57,7 +57,9 @@ impl Sheet {
                 Event::Start(e) if e.local_name().as_ref() == b"style" => {
                     let a = attrs(e);
                     let screen = |m: &str| m.split(',').any(|m| matches!(m.trim(), "" | "all" | "screen"));
-                    open = attr(&a, "media").is_none_or(screen).then(String::new);
+                    let css = |t: &str| matches!(t.trim().to_ascii_lowercase().as_str(), "" | "text/css");
+                    let read = attr(&a, "media").is_none_or(screen) && attr(&a, "type").is_none_or(css);
+                    open = read.then(String::new);
                 }
                 Event::End(e) if e.local_name().as_ref() == b"style" => {
                     if let Some(css) = open.take() {
@@ -76,7 +78,7 @@ impl Sheet {
     }
 
     fn add(&mut self, css: &str) -> Result<()> {
-        let css = without_comments(css);
+        let css = without_comments_and_strings(css);
         let mut rest = css.as_str();
         while let Some(open) = rest.find(['{', ';']) {
             let (head, tail) = rest.split_at(open);
@@ -178,24 +180,105 @@ impl Sheet {
         }
         a.retain(|(k, _)| !taken.contains(&k.as_str()));
         match a.iter_mut().find(|(k, _)| k == "style") {
-            Some((_, style)) => style.push_str(&add),
+            // What the sheet overrides goes: the reader hides on any `display: none` it finds.
+            Some((_, style)) => {
+                let overridden = |d: &str| d.split_once(':').is_some_and(|(k, _)| taken.iter().any(|p| k.trim().eq_ignore_ascii_case(p)));
+                let mut kept: Vec<&str> = style.split(';').filter(|d| !overridden(d)).collect();
+                kept.push(add.trim_start_matches(';'));
+                *style = kept.join(";");
+            }
             None => a.push(("style".into(), add)),
         }
         Ok(())
     }
 }
 
-/// `css` with each `/* … */` comment made a space.
-fn without_comments(css: &str) -> String {
+/// `css` with each `/* … */` comment made a space, each quoted string emptied and each escaped
+/// brace, semicolon or quote replaced, so that what is left of those marks the sheet's structure.
+/// No property read here takes a string.
+fn without_comments_and_strings(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some((before, after)) = rest.split_once("/*") {
-        out.push_str(before);
-        out.push(' ');
-        rest = after.split_once("*/").map_or("", |(_, after)| after);
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+                out.push(' ');
+            }
+            '"' | '\'' => {
+                // A string ends at its quote, or unclosed at the end of its line.
+                while let Some(d) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == c || d == '\n' {
+                        break;
+                    }
+                }
+                out.push(c);
+                out.push(c);
+            }
+            '\\' => {
+                out.push(c);
+                match chars.next() {
+                    Some('{' | '}' | ';' | '"' | '\'' | '/') => out.push('_'),
+                    Some(d) => out.push(d),
+                    None => {}
+                }
+            }
+            _ => out.push(c),
+        }
     }
-    out.push_str(rest);
     out
+}
+
+/// Whether `value` is one the reader takes for `property`: a declaration with any other is dropped,
+/// so that it decides nothing.
+fn valid(property: &str, value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    match property {
+        "display" => matches!(
+            value.as_str(),
+            "none"
+                | "inline"
+                | "block"
+                | "inline-block"
+                | "list-item"
+                | "run-in"
+                | "compact"
+                | "marker"
+                | "contents"
+                | "flex"
+                | "grid"
+                | "table"
+                | "inline-table"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-row"
+                | "table-column-group"
+                | "table-column"
+                | "table-cell"
+                | "table-caption"
+                | "inherit"
+        ),
+        "visibility" => matches!(value.as_str(), "visible" | "hidden" | "collapse" | "inherit"),
+        _ => {
+            let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+            let unit = value.get(number.len()..).unwrap_or("");
+            match number.parse::<f64>() {
+                Ok(n) => n >= 0.0 && matches!(unit, "" | "%" | "em" | "px" | "mm" | "cm" | "in" | "pt" | "pc" | "q"),
+                Err(_) => {
+                    matches!(value.as_str(), "inherit" | "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large")
+                }
+            }
+        }
+    }
 }
 
 /// The declarations of a block, or of a `style` attribute, that set a property the reader acts on.
@@ -209,7 +292,7 @@ fn declarations(body: &str) -> Vec<(&'static str, String, bool)> {
             Some((value, flag)) => (value.trim(), flag.trim().eq_ignore_ascii_case("important")),
             None => (value, false),
         };
-        if value.len() > MAX_VALUE {
+        if value.len() > MAX_VALUE || !valid(property, value) {
             continue;
         }
         match kept.iter_mut().find(|(p, ..)| p == property) {
@@ -238,6 +321,10 @@ fn selector_of(selector: &str) -> Option<Rule> {
             }
             rule.classes.push(Some(class).filter(|c| !c.is_empty())?.to_string());
         } else if let Some(id) = part.strip_prefix('#') {
+            // Two ids ask for both, which no element has: such a rule is not kept.
+            if rule.id.is_some() {
+                return None;
+            }
             rule.id = Some(Some(id).filter(|i| !i.is_empty())?.to_string());
         } else if !part.is_empty() && part != "*" {
             rule.element = Some(part.to_string());
