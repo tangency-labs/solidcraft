@@ -117,7 +117,16 @@ fn two_posts_on_a_plate_take_curved_beads_only_with_the_switch_on() {
     // each bead: a triangle of 3 by 5 along 20 mm; the app joins the beads that touch (item 18),
     // which leaves their volume as it is
     let total = |bodies: &[Body]| volumes(bodies).iter().sum::<f64>();
-    assert!((total(&on.bodies) - total(&cut)).abs() < 1e-3, "{:?} from the app, {:?} from the builder", volumes(&on.bodies), volumes(&cut));
+    // and goes round each post's four corners (W143): a quarter of a cone 5 out and 3 high each, but
+    // for its tip: 0.1 mm down the face the cone is cut straight across, t out, and from there the
+    // face runs to the quarter circle on the plate. With v from 0 at that cut to 1 on the plate, a
+    // level section is (1 - v)^2 t^2 / 2 + 2 v (1 - v) 5 t (2 / pi) + v^2 25 pi / 4, over the height
+    // below the cut; the flat tip above it is a pyramid on t^2 / 2
+    let pi = std::f64::consts::PI;
+    let part = 0.1 / 34.0_f64.sqrt();
+    let (t, below) = (5.0 * part, 3.0 * (1.0 - part));
+    let corners = 8.0 * (below * (t * t / 6.0 + 10.0 * t / (3.0 * pi) + 25.0 * pi / 12.0) + t * t * (3.0 - below) / 6.0);
+    assert!((total(&on.bodies) - total(&cut) - corners).abs() < 0.02, "{:?} from the app, {:?} from the builder", volumes(&on.bodies), volumes(&cut));
     assert!((total(&cut) - 8.0 * 150.0).abs() < 8e-3 && cut.len() == 8, "{:?}", volumes(&cut));
     assert!((1..=8).contains(&on.bodies.len()), "{} bodies", on.bodies.len());
 

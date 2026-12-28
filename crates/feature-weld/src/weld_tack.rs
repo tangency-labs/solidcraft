@@ -582,7 +582,9 @@ fn vertices_behind(part: &Body, planes: &[([f64; 3], [f64; 3])], tol: f64) -> bo
 }
 
 /// The convex polygon `section` (corners in order) cut to the side of the line through `on` that
-/// `normal` points to. A corner on the line is kept once, with no crossing made beside it.
+/// `normal` points to. A corner on the line (within `tol`) is kept once, with no crossing made
+/// beside it: across a gap at a square corner two of the corners lie on it but for rounding, and a
+/// crossing 1e-16 from one was a side of no length, which the kernel refuses (B39-10).
 fn clip_to_half_plane(section: &[[f64; 2]], normal: [f64; 2], on: [f64; 2]) -> Vec<[f64; 2]> {
     let height = |q: [f64; 2]| normal[0] * (q[0] - on[0]) + normal[1] * (q[1] - on[1]);
     let mut out = Vec::new();

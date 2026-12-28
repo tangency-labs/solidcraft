@@ -45,7 +45,7 @@ const MOST_LIFT: f64 = 2.0;
 /// to the picked one does: FT10, a square bar on a round tube, got its two straight sides only). The Weld
 /// panel asks it before the build starts, to show the beads as drafted.
 pub fn by_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    if !takes(s) {
+    if !takes(s) || super::round_a_bent_sheet(s, parts) {
         return false;
     }
     let Ok(line) = picked(s, "line", parts) else { return false };
