@@ -2120,15 +2120,29 @@ impl OffsetExecutive {
         if edges.len() != 3 || !edges.contains(&own) || !eu::edge_is_lamina(original, own)? {
             return Ok(None);
         }
-        let mut beside = None;
+        let (mut beside, mut crease) = (None, None);
         for e in edges {
             if e != own && eu::edge_is_lamina(original, e)? {
                 beside = Some(e);
+            } else if e != own {
+                crease = Some(e);
             }
         }
-        let Some(beside) = beside else {
+        let (Some(beside), Some(crease)) = (beside, crease) else {
             return Ok(None);
         };
+        // The edge runs on straight past the crease's end: a step. Two rims that meet at one height
+        // end each other where they cross, a hair off this line at a gentle bend.
+        let (Some(on), Some(back)) = (
+            edge_turn::leaving(kernel, original, own, v)?,
+            edge_turn::leaving(kernel, original, crease, v)?,
+        ) else {
+            return Ok(None);
+        };
+        let (aside, reach) = (on.cross(back), corner.distance(gap_end));
+        if on.dot(back) >= 0.0 || aside.dot(aside) * reach * reach > tol * tol {
+            return Ok(None);
+        }
         let [face] = edge::faces(original, beside, None)?[..] else {
             return Ok(None);
         };

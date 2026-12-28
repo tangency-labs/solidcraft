@@ -4356,6 +4356,50 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
     }
 }
 
+/// #42828 is about a step at a bend, where one wall ends below the other. Two walls trimmed by one
+/// sloping plane each, equally high at a bend of 0.42 degrees, are no step: their rims cross a few
+/// micrometres off the corner, and a side begun there lay almost on another one ("Face has partially
+/// Coincident Edges"). A wall holds the sheet's area by the thickness, less the mitre on the inside
+/// and more by it on the outside; what the slope changes in the mitre is below 1e-4.
+#[test]
+fn walls_equally_high_at_a_gentle_bend_with_rising_rims_thicken() {
+    // the first wall's length, the second one's end, the height at the bend, the slope, the thickness
+    for (first, end, height, slope, thickness, symmetric) in [
+        (26.34, [72.498_759_812_996_84, 0.338_367_442_388_700_4], 13.59, 0.1016, -2.32, false),
+        (26.34, [72.498_759_812_996_84, 0.338_367_442_388_700_4], 13.59, 0.1016, 2.32, true),
+        (58.12, [117.078_415_913_654_54, -0.432_195_502_669_795_84], 15.69, 0.1322, 0.99, false),
+        (46.25, [63.989_523_377_005_284, -0.130_039_827_295_830_7], 18.96, 0.1, 1.7, false),
+    ] {
+        let (dx, dy): (f64, f64) = (end[0] - first, end[1]);
+        let second = (dx * dx + dy * dy).sqrt();
+        let mut s = crate::session();
+        for (name, points, rise, middle) in [
+            ("A", json!([[0, 0], [first, 0]]), [-slope, 0.0], [first / 2.0, 0.0, 1.0]),
+            ("B", json!([[first, 0], end]), [slope * dx / second, slope * dy / second], [first + dx / 2.0, dy / 2.0, 1.0]),
+        ] {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.line", json!({"points": points})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": 60, "body_name": name})),
+                ("surface.trim", json!({"body": name, "plane": {"origin": [first, 0, height], "normal": [-rise[0], -rise[1], 1]}, "keep": [middle]})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+        }
+        let what = format!("{first} by {height}, {thickness}, symmetric: {symmetric}");
+        s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": thickness, "symmetric": symmetric, "body_name": "T"}))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let area = height * (first + second) + 0.5 * slope * (first * first + second * second);
+        let thick = f64::abs(thickness);
+        // (each of these goes to the inside; half to either side has no mitre left over)
+        let mitre = if symmetric { 0.0 } else { thick * thick * f64::abs(dy) / (second + dx) * height };
+        let (got, want) = (volume(&s, "T"), area * thick - mitre);
+        assert!((got - want).abs() < 1e-4, "{what}: {got}, not {want}");
+    }
+}
+
 /// Two hollowed twisted vanes crossing at right angles join into one valid body. Each vane is a
 /// 3 mm thickened ruled loft between two 40 mm lines a quarter turn apart, 50 mm apart in z,
 /// shelled 3 mm with both broad faces removed; the second is the first turned a quarter turn
