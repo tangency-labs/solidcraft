@@ -5526,6 +5526,34 @@ mod tests {
         }
     }
 
+    /// #40418: Repair Part with `patch_holes` on a 40 × 20 × 10 mm block whose missing top rises
+    /// slightly in the middle (`0.000015`, `0.001`, `0.01 mm`) closes smoothly at G0 near the rim
+    /// instead of building a 17 mm G1 dome (+46% volume).
+    #[test]
+    fn repair_part_closes_slightly_arched_top_on_planar_walls_without_dome() {
+        // Expected volumes derived from 8000 + 20 * (r^2 * asin(20 / r) - 20 * (r - rise)),
+        // r = (20^2 + rise^2) / (2 * rise).
+        let cases: [(f64, f64); 3] = [(0.000_015, 8_000.008_000_731_468), (0.001, 8_000.533_333_327_621), (0.01, 8_005.333_333_599_847)];
+        for (rise, want) in cases {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [40, 0], [40, 10]], "infer": false}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, 10], "end": [40, 10], "through": [20, 10.0 + rise]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": -20, "operation": "new", "body_name": "B"}));
+            run(&mut s, "surface.unstitch", json!({"body": "B", "faces": [[20, 10, 10.0 + rise]]}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Body1"]}));
+            let v = run(&mut s, "body.repair", json!({"body": "B", "patch_holes": true}));
+            let done = &v["repair"];
+            assert_eq!(done["closed"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["modelling"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["continuity"], json!("g0"), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["patched"], json!(true), "rise={rise}: {v}");
+            let got = done["volume"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
+        }
+    }
+
     /// A bowl as STEP: the paraboloid z = (x² + y²)/40 up to a flat lid at z = 10 (a disc of radius
     /// 20), with a hole in the paraboloid whose six sides stand over a regular hexagon 10 from the axis
     /// to its corners. Each side is a quadratic B-spline on the paraboloid with a knot at its
@@ -10427,8 +10455,8 @@ mod tests {
     /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
     /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
     /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
-    /// side shows none. The loft builds, and the check on request names the body and a point of the
-    /// fold.
+    /// side shows none. The loft builds, and the checks on request (`diagnostics.validation` with
+    /// `prove`, `inspect.check_body`) name the body and a point of the fold.
     #[test]
     fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
         let mut s = Session::default();
@@ -10451,6 +10479,17 @@ mod tests {
         // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
         // mirror points; which edge is met first depends on the body's edge order)
         assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
+
+        // Check Body gives the same edge, face and point, as an error (#39289).
+        let r = run(&mut s, "inspect.check_body", json!({}));
+        assert_eq!((&r["verdict"], &r["complete"]), (&json!("errors"), &json!(true)), "{r}");
+        let body = &r["bodies"][0];
+        assert_eq!((&body["body"], &body["errors"]), (&crossings[0]["body"], &json!(1)), "{r}");
+        let f = &body["findings"][0];
+        assert_eq!((&f["kind"], &f["severity"]), (&json!("crossing"), &json!("error")), "{r}");
+        for key in ["edge", "face", "at"] {
+            assert_eq!(f[key], crossings[0][key], "{key}: {r}");
+        }
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on

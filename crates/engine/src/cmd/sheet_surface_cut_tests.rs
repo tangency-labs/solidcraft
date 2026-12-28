@@ -1089,6 +1089,119 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
     }
 }
 
+/// A contour flange of a 40 line and a 90 degree arc of radius 20, 60 wide, of the default rule
+/// (2.5 thick): a flat panel x 0..40 and a roll rising from it about the line x = 40, z = 20,
+/// its metal 17.5 to 20 from that axis, ending level with it. Its volume is the flat's
+/// 40 x 60 x 2.5 and the roll's π/4 · (20² − 17.5²) · 60.
+fn rolled_sheet() -> Session {
+    let mut s = session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, -20], "start": [40, 0], "end": [60, -20], "clockwise": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let flange = json!({"type": "contour", "sketch": "Sketch1", "curves": ["l1", "a1"], "distance": 60, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", flange);
+    let v = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "{} vs {v}", exact_volume(&s));
+    s
+}
+
+/// Through All, up from the XY plane, of what `points` draw on it.
+fn cut_up(s: &mut Session, points: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(s, "sketch.line", json!({"points": points, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true}));
+}
+
+/// The roll of [`rolled_sheet`] after a cut took `angle` of its turn over 20 of its width, square
+/// through: the metal gone is angle · 20 · (20² − 17.5²)/2 = angle · 937.5, and the flat, whose
+/// roll is angle · 18.75 wide (at mid-thickness), loses angle · 18.75 · 20 of its outline's
+/// (40 + 18.75 · π/2) · 60, with no new cut-out. An unfold and a refold keep the volume.
+fn lost_from_the_roll(s: &mut Session, angle: f64) {
+    let want = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0 - angle * 937.5;
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(s));
+    let (area, cutouts) = flat_outline(s);
+    let flat_want = (40.0 + 18.75 * PI / 2.0) * 60.0 - angle * 18.75 * 20.0;
+    assert!((area - flat_want).abs() < 1e-3 && cutouts == 0, "{area} vs {flat_want}, {cutouts} cut-outs");
+    run(s, "sheet.unfold", json!({}));
+    run(s, "sheet.refold", json!({}));
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "refolded: {} vs {want}", exact_volume(s));
+}
+
+/// A square cut up through a roll, out through its end edge: its sides y = 20 and y = 40 stand
+/// square to the roll's axis, and its wall x = 45, which leans, lies inside the roll. That wall is
+/// first met on the face 20 from the axis, at sin θ = 5/20 round from the flat, so the sheet loses
+/// the roll from there to its end at π/2.
+#[test]
+fn a_cut_out_through_the_end_of_a_roll_is_cut_from_it() {
+    let mut s = rolled_sheet();
+    cut_up(&mut s, json!([[45, 20], [65, 20], [65, 40], [45, 40]]));
+    lost_from_the_roll(&mut s, PI / 2.0 - cad_geom::det::asin(0.25));
+}
+
+/// A wall through the roll's axis may run out through the roll's side: a wedge from 30 degrees
+/// round to the end, from the side y = 0 to y = 20, drawn on XZ (its y is −z).
+#[test]
+fn a_wall_through_a_rolls_axis_runs_out_through_its_side() {
+    let mut s = rolled_sheet();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wedge"}));
+    // From 15 to 25 along the ray 30 degrees round from the flat, then round outside the metal.
+    let points = json!([[47.5, -7.0096189432334], [52.5, 1.650635094611], [70, 1.650635094611], [70, -30], [47.5, -30]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "operation": "cut", "distance": 20, "direction": "positive"}));
+    lost_from_the_roll(&mut s, PI / 3.0);
+}
+
+/// The square cut ending inside the roll is as it was: x = 55 is last met on the face 17.5 from the
+/// axis, at sin θ = 15/17.5, so a cut-out of that turn from asin(1/4) over 20 of the width.
+#[test]
+fn a_cut_ending_inside_a_roll_is_a_cut_out_of_it() {
+    let mut s = rolled_sheet();
+    let v0 = exact_volume(&s);
+    cut_up(&mut s, json!([[45, 20], [55, 20], [55, 40], [45, 40]]));
+    let want = v0 - (cad_geom::det::asin(15.0 / 17.5) - cad_geom::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    assert_eq!(flat_outline(&mut s).1, 1);
+}
+
+/// A wall that leans where it runs out through a roll's outline is refused, and the roll stays as
+/// it was: the wall x = 45 run on past the side y = 0, and a side slanted in plan where it
+/// leaves by the end.
+#[test]
+fn a_leaning_wall_out_through_a_rolls_outline_is_refused() {
+    for points in [json!([[45, -10], [65, -10], [65, 20], [45, 20]]), json!([[45, 20], [65, 20], [65, 48], [45, 40]])] {
+        let mut s = rolled_sheet();
+        let v = exact_volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Cut", "operation": "cut", "through_all": true, "flip": true});
+        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("reaches the edge of") && e.contains("on a roll"), "{points}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{points}: the sheet changed");
+    }
+}
+
+/// 0.69.0 saved `sheet-cut-to-roll-edge-refused-0.69.0.sc`: [`rolled_sheet`] and the square cut
+/// out through the roll's end, refused. Opened, it is shown as saved, the rebuild says the plate
+/// came out differently, and Undo shows the cut made.
+#[test]
+fn a_cut_out_through_a_roll_refused_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-to-roll-edge-refused-0.69.0.sc");
+    let whole = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", exact_volume(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((exact_volume(&opened) - whole).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = whole - (PI / 2.0 - cad_geom::det::asin(0.25)) * 937.5;
+    assert!((exact_volume(&opened) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&opened));
+}
+
 /// What a roll can't keep is refused, and the roll stays as it was: a dimple that stops inside
 /// the metal; and on a plate, a drill at a slant through its edge that scoops into its bend and
 /// flange without going through them.
@@ -3592,6 +3705,46 @@ fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
     assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
 }
 
+/// #40451: a third hole through a bend brought back what the second one took of the wall, without a
+/// message, in 0.71.0 too: it parts the wall in two, each half on its own stretch of the bend, and
+/// the half away from the bend's middle was kept as a loose piece without the second hole. All three
+/// are cut in any order, at the volumes worked out apart from the kernel. So is a slot that parts
+/// the wall's upper half, which hangs on no bend, from the rest: that half keeps its hole.
+/// `sheet-cut-parts-a-wall-0.72.0.sc` is the part saved by the 0.72.0 release with the first two
+/// holes' material back: it opens as saved, says that it came out differently, and Undo shows it
+/// with all three.
+#[test]
+fn a_cut_that_parts_a_wall_brings_no_earlier_hole_back() {
+    let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
+    let [a, b, c] = [[73.714, 4.576, 3.509], [78.692, 5.57, 3.697], [74.057, 1.575, 5.473]];
+    for order in [[a, b, c], [b, a, c], [a, c, b], [c, b, a]] {
+        let mut s = bend_of(2.0, 0.33, 2.0);
+        for h in order {
+            run(&mut s, "solid.cylinder", hole(h));
+        }
+        assert!((exact_volume(&s) - 16549.9417).abs() < 0.05, "{order:?}: {}", exact_volume(&s));
+    }
+    let mut s = bend_of(2.0, 0.33, 2.0);
+    run(&mut s, "solid.cylinder", hole(b));
+    let before = exact_volume(&s);
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, 15], "length": 102, "width": 4, "height": 2, "operation": "cut"}));
+    // The hole is this wide where it leaves the wall, 3.57 mm off its axis.
+    let wide = 2.0 * (3.697_f64.det_powi(2) - 3.57_f64.det_powi(2)).sqrt();
+    let taken = (100.0 - wide) * 2.0 * 2.0;
+    assert!((before - exact_volume(&s) - taken).abs() < 0.01, "{} vs {taken}", before - exact_volume(&s));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-parts-a-wall-0.72.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 16671.7620;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 16549.9417).abs() < 0.05, "rebuilt: {}", exact_volume(&old));
+}
+
 /// Small holes straight down through a bend, each with its outline a hair from a point where the
 /// bend is looked at for being lost (#38758): they are cut as before. The volumes are worked out
 /// apart from the kernel.
@@ -3688,6 +3841,351 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }
 
+/// A 100 x 60 plate of `t` mm sheet, a flange `high` high along y = 0 (R 2, K 0.44), and the
+/// lengths of its flat across the bend: the plate past the bend, the bend, the flange past it.
+fn flanged(t: f64, high: f64) -> (Session, [f64; 3]) {
+    let mut s = session();
+    rule(&mut s, "Q", t, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": high}));
+    (s, [58.0 - t, std::f64::consts::FRAC_PI_2 * (2.0 + 0.44 * t), high - 2.0 - t])
+}
+
+/// The flat pattern's two sides, the shorter first.
+fn flat_sides(s: &mut Session) -> [f64; 2] {
+    let size = run(s, "sheet.flat_pattern", json!({}))["flat_size_mm"].clone();
+    let (a, b) = (size[0].as_f64().unwrap(), size[1].as_f64().unwrap());
+    [a.min(b), a.max(b)]
+}
+
+/// Offset Face on a side of a flanged plate moves it in the plane of the sheet, and the flat
+/// pattern follows, in and out: the plate's far side, the flange's top edge, and the end that the
+/// plate, the bend and the flange share. Folded, the end's area is `t` times the plate and the
+/// flange, and the bend's quarter ring.
+#[test]
+fn the_flat_pattern_follows_a_side_moved_in_the_plane_of_the_sheet() {
+    for (t, high) in [(1.0, 15.0), (2.0, 30.0)] {
+        let (_, [plate, bend, flange]) = flanged(t, high);
+        let end = t * (plate + flange) + std::f64::consts::FRAC_PI_4 * ((2.0 + t) * (2.0 + t) - 4.0);
+        for by in [-2.0, -1.0, 0.5, 3.0] {
+            let (wide, long) = (plate + bend + flange, 100.0);
+            for (face, wide, long, folded) in [
+                ([40.0, 60.0, t / 2.0], wide + by, long, long * (end + t * by)),
+                ([40.0, t / 2.0, high], wide + by, long, long * (end + t * by)),
+                ([100.0, 30.0, t / 2.0], wide, long + by, (long + by) * end),
+                ([0.0, t / 2.0, high - 3.0], wide, long + by, (long + by) * end),
+            ] {
+                let (mut s, _) = flanged(t, high);
+                run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": by}));
+                let got = flat_sides(&mut s);
+                assert!((got[0] - wide.min(long)).abs() < 1e-5 && (got[1] - wide.max(long)).abs() < 1e-5, "{face:?} by {by}: {got:?}");
+                assert!((exact_volume(&s) - folded).abs() < 1e-6 * folded, "{face:?} by {by}: {} of {folded}", exact_volume(&s));
+            }
+        }
+    }
+}
+
+/// After an end is moved out the sheet is as good as made so: a hole through the new stretch and
+/// a second move keep the flat pattern, and it follows an edit of the distance. Both ends moved in
+/// one feature do too.
+#[test]
+fn a_moved_side_can_be_cut_moved_again_and_edited() {
+    let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+    let wide = plate + bend + flange;
+    run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": 10, "name": "Out"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [105, 30, -4], "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[110, 40, 1], [0, 30, 1]], "distance": 5}));
+    let got = flat_sides(&mut s);
+    assert!((got[0] - wide).abs() < 1e-5 && (got[1] - 120.0).abs() < 1e-5, "{got:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Out", "set": {"distance": "20"}}));
+    let got = flat_sides(&mut s);
+    assert!((got[0] - wide).abs() < 1e-5 && (got[1] - 130.0).abs() < 1e-5, "{got:?}");
+}
+
+/// A move out of the sheet's plane still leaves a body the flat pattern can't show: refused, as
+/// before, never a wrong one.
+#[test]
+fn a_face_moved_across_the_sheet_still_has_no_flat_pattern() {
+    let (mut s, _) = flanged(2.0, 30.0);
+    run(&mut s, "solid.offset_face", json!({"faces": [[50, 30, 0]], "distance": 1, "name": "Thick"}));
+    let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("can't include Thick"), "{e}");
+}
+
+/// 0.70.0 kept a chamfer across the thickness of an end that Offset Face had moved, which the sheet
+/// has no place for: it stays on the body, as it did, and the flat pattern is refused for it. The
+/// chamfer runs along the plate, the bend and the flange on the outside of the end, 0.5 by 0.5 mm.
+#[test]
+fn a_chamfer_on_a_moved_end_stays_on_the_body() {
+    let (mut s, _) = flanged(2.0, 30.0);
+    run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": 10}));
+    let whole = exact_volume(&s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[110, 30, 2]], "distance": 0.5, "name": "Bevel"}));
+    let off = whole - exact_volume(&s);
+    assert!(off > 0.125 * 56.0 - 1e-6 && off < 0.125 * 90.0, "{off}");
+    let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("can't include Bevel"), "{e}");
+}
+
+/// `sheet-side-moved-0.70.0.sc`, saved by 0.70.0: [`flanged`]'s 2 mm plate with its end moved out
+/// 10 mm and a hole of radius 3 through it, which left no flat pattern. It opens as saved, and computed
+/// again it is the same solid, with its flat pattern.
+#[test]
+fn a_moved_side_saved_by_0_70_0_opens_as_saved() {
+    let (_, [plate, bend, flange]) = flanged(2.0, 30.0);
+    let want = 110.0 * (2.0 * (plate + flange) + std::f64::consts::FRAC_PI_4 * 12.0) - PI * 9.0 * 2.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-side-moved-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let right = |s: &Session| assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} of {want}", exact_volume(s));
+    right(&s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said:?}");
+    right(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    right(&s);
+    let got = flat_sides(&mut s);
+    assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - 110.0).abs() < 1e-5, "{got:?}");
+}
+
+/// A hole leaning by 1 in 2 through a plate whose end was moved stays on the body as cut, as in
+/// 0.70.0, and the flat pattern is refused for it: a sheet would have it square to itself. A round
+/// tool of radius 2 along (1, 0, 2) takes the ellipse pi * 4 * sqrt(5) / 2 at every height.
+#[test]
+fn a_leaning_hole_beside_a_moved_end_keeps_its_shape() {
+    let (mut s, _) = flanged(2.0, 30.0);
+    run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": 10}));
+    let whole = exact_volume(&s);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 40, "base": [60, 30, -15], "axis": [0.5, 0, 1], "operation": "cut", "name": "Leaning"}),
+    );
+    let off = whole - exact_volume(&s);
+    assert!((off - PI * 4.0 * 5f64.sqrt() / 2.0 * 2.0).abs() < 1e-5, "{off}");
+    let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("can't include Leaning"), "{e}");
+}
+
+/// The two pieces' volumes in `a_slanted_split_across_a_bend_loses_nothing`, the smaller first.
+fn slanted_pieces() -> [f64; 2] {
+    let area = 112.0 + 52.0 + 3.0 * PI;
+    let moment = 112.0 * 32.0 + 52.0 + 3.0 * PI * (4.0 - 56.0 / (9.0 * PI));
+    let lean = (moment - 30.0 * area) / 3f64.sqrt();
+    let (one, other) = (50.0 * area + lean, 50.0 * area - lean);
+    [one.min(other), one.max(other)]
+}
+
+/// The bodies' volumes, the smallest first.
+fn piece_sizes(s: &mut Session) -> Vec<f64> {
+    let m = run(s, "inspect.measure", json!({}));
+    let mut got: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+    got.sort_by(f64::total_cmp);
+    got
+}
+
+/// #38785. [`flanged`]'s plate split by an upright plane through (50, 30) that runs across the bend
+/// at 30 degrees: the two pieces hold what the whole did, where 0.70.0 squared the first one's end
+/// off in the bend and lost 33.1 mm³. The profile is the plate (y 4 to 60, 2 thick), a quarter ring of
+/// radii 2 and 4 about (4, 4) and the wall (y 0 to 2, z 4 to 30); at y the plane is at
+/// x = 50 - (y - 30) tan 30, so a piece follows from the profile's area and first moment in y.
+#[test]
+fn a_slanted_split_across_a_bend_loses_nothing() {
+    let (mut s, _) = flanged(2.0, 30.0);
+    run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [50, 30, 0], "normal": [0.75_f64.sqrt(), 0.5, 0]}, "name": "Slant"}));
+    let (got, want) = (piece_sizes(&mut s), slanted_pieces());
+    assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{got:?} of {want:?}");
+    let e = s.execute("sheet.flat_pattern", &json!({"body": "Plate"})).unwrap_err().to_string();
+    assert!(e.contains("can't include Slant"), "{e}");
+}
+
+/// A split square to the bend still leaves two sheets, each with its flat pattern.
+#[test]
+fn a_square_split_across_a_bend_keeps_both_flat_patterns() {
+    let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+    run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [40, 30, 0], "normal": [1, 0, 0]}}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let names: Vec<String> = m["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names.len(), 2, "{m}");
+    let mut wide: Vec<f64> = Vec::new();
+    for name in names {
+        let flat = run(&mut s, "sheet.flat_pattern", json!({"body": name}));
+        let size: Vec<f64> = flat["flat_size_mm"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert!((size[1] - (plate + bend + flange)).abs() < 1e-5, "{size:?}");
+        wide.push(size[0]);
+    }
+    wide.sort_by(f64::total_cmp);
+    assert!((wide[0] - 40.0).abs() < 1e-5 && (wide[1] - 60.0).abs() < 1e-5, "{wide:?}");
+}
+
+/// `sheet-slanted-split-0.70.0.sc`, the part of `a_slanted_split_across_a_bend_loses_nothing` as
+/// 0.70.0 saved it, 33.1 mm³ short. It opens as saved and says that it came out differently; Undo
+/// shows the rebuilt pieces, which are whole.
+#[test]
+fn a_slanted_split_saved_by_0_70_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-slanted-split-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = slanted_pieces();
+    let short = |s: &mut Session| want.iter().sum::<f64>() - piece_sizes(s).iter().sum::<f64>();
+    assert!((short(&mut s) - 33.102).abs() < 1e-3, "{}", short(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((short(&mut s) - 33.102).abs() < 1e-3, "{}", short(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let got = piece_sizes(&mut s);
+    assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{got:?} of {want:?}");
+}
+
+/// How many faces of the plate's body lie square to X at `x`.
+fn faces_at_x(s: &Session, x: f64) -> usize {
+    let state = s.model.state();
+    let b = &state.bodies.iter().find(|b| b.name == "Plate").unwrap().body;
+    (0..b.face_count())
+        .filter(|&f| match solidcraft_kernel::face_surface(b, f) {
+            Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => normal.vec().x.abs() > 0.999 && (point.x - x).abs() < 1e-6,
+            _ => false,
+        })
+        .count()
+}
+
+/// The end the plate, the bend and the flange share stays one face on the body when Offset Face moves
+/// it, and after a hole, so that a later step still picks it whole, while the flat pattern follows
+/// both. All its edges round by 0.4: (1 - pi / 4) r^2 along each, twice the strip's middle line and
+/// twice its thickness, which the flat pattern can't show.
+#[test]
+fn a_moved_end_stays_one_face_and_has_its_flat_pattern() {
+    for by in [-1.0, 10.0] {
+        let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+        let end = 100.0 + by;
+        run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": by}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}");
+        run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [90, 30, -4], "axis": "Z", "operation": "cut"}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}, with a hole");
+        let got = flat_sides(&mut s);
+        assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - end).abs() < 1e-5, "{by}: {got:?}");
+        let whole = exact_volume(&s);
+        run(&mut s, "solid.fillet", json!({"faces": [[end, 30, 1]], "radius": 0.4, "name": "Soft"}));
+        let middle = plate + flange + std::f64::consts::FRAC_PI_2 * 3.0;
+        let want = (1.0 - std::f64::consts::FRAC_PI_4) * 0.16 * 2.0 * (middle + 2.0);
+        let off = whole - exact_volume(&s);
+        assert!((off - want).abs() < 0.05 * want, "{by}: the rounds take {off}, not {want}");
+        let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("can't include Soft"), "{e}");
+    }
+}
+
+/// Two sides that share a corner, moved in one Offset Face or one after the other: the sheet's faces
+/// have the same names once a flange builds the body from it again.
+#[test]
+fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
+    let names = |moves: &[Value]| {
+        let mut s = session();
+        rule(&mut s, "Q", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        for faces in moves {
+            run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": 1}));
+        }
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+        let state = s.model.state();
+        // The flange's own faces are named by its number, which counts the moves before it.
+        let flange = format!("F{}:", 3 + moves.len());
+        let mut names: Vec<String> = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Plate").unwrap())
+            .iter()
+            .map(|n| n.replace(&flange, "flange:"))
+            .collect();
+        names.sort();
+        names
+    };
+    let apart = names(&[json!([[100, 30, 1]]), json!([[50, 60, 1]])]);
+    assert_eq!(names(&[json!([[100, 30, 1], [50, 60, 1]])]), apart);
+    assert_eq!(names(&[]), apart, "as if they had not moved");
+}
+
+/// A plate 87.534 x 55.655 x 2 with a flange on each long side, whose end at x = 87.534 is moved in
+/// by 1.386 and then again by 0.884. The first move edited, the body is the profile times what both
+/// leave of the length, and so is the flat pattern. Edited to 2.122, the second move no longer finds
+/// its face, as before a moved side had a flat pattern: it is named, and the body is without it.
+#[test]
+fn the_first_of_two_moves_of_an_end_can_be_edited() {
+    let mut s = session();
+    rule(&mut s, "Q", 2.0, 0.5, 3.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [87.534, 55.655]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[43.767, 0, 2]], "height": 16.287}));
+    run(&mut s, "sheet.flange", json!({"edges": [[43.767, 55.655, 2]], "height": 12.572}));
+    let profile = exact_volume(&s) / 87.534;
+    run(&mut s, "solid.offset_face", json!({"faces": [[87.534, 27.8275, 1]], "distance": -1.386, "name": "Move"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[86.148, 27.8275, 1]], "distance": -0.884, "name": "Again"}));
+    for by in [2.27, 2.122, 1.0, 1.386] {
+        let r = run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": -by}}));
+        let failing = r["failing"].as_array().cloned().unwrap_or_default();
+        let lost = failing.iter().any(|f| f["feature"] == "Again");
+        assert!(!lost || by == 2.122, "{by}: {r}");
+        let long = 87.534 - by - if lost { 0.0 } else { 0.884 };
+        assert!((exact_volume(&s) - profile * long).abs() < 1e-6 * profile * long, "{by}: {} of {}", exact_volume(&s), profile * long);
+        assert!((flat_sides(&mut s)[1] - long).abs() < 1e-5, "{by}");
+    }
+}
+
+/// A perforated sheet has the holes it was made with when a side of it is moved out: the sheet
+/// doesn't follow the move, so its flat pattern is refused. The plate is 100 x 60 x 3, its 1 mm
+/// margin and 10 mm grid of 2 mm holes give 16 more in the 20 mm added at x = 100.
+#[test]
+fn a_perforated_sheet_gains_no_holes_when_its_side_is_moved() {
+    for perforated in [false, true] {
+        let mut s = session();
+        rule(&mut s, "Q", 3.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 3]], "height": 30, "angle": "35 deg"}));
+        if perforated {
+            run(&mut s, "sheet.perforate", json!({"diameter": 2, "pitch": 10, "margin": 1, "pattern": "square"}));
+        }
+        let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let (body, all) = (exact_volume(&s), total(&mut s));
+        assert_eq!(perforated, body - all > 1.0, "the holes come off the measure: {body}, {all}");
+        run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1.5]], "distance": 20}));
+        let grown = body * 0.2;
+        assert!((exact_volume(&s) - body - grown).abs() < 1e-6 * body);
+        assert!((total(&mut s) - all - grown).abs() < 1e-6 * body, "{} vs {}", total(&mut s), all + grown);
+        assert_eq!(s.execute("sheet.flat_pattern", &json!({})).is_err(), perforated);
+    }
+}
+
+/// `sheet-perforated-side-moved-*.sc`, saved by 0.71.0 and 0.72.0: the perforated plate above with
+/// its side moved out 20 mm. It opens with the holes it was made with, and has the same when
+/// computed again and when the move is edited: 2 mm more adds the plate's section over 2 mm.
+#[test]
+fn a_saved_perforated_sheet_with_a_moved_side_gains_no_holes() {
+    let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/sheet-perforated-side-moved-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = 31280.632323;
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}: {}", total(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{release}: {said:?}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}, computed: {}", total(&mut s));
+        let section = exact_volume(&s) / 120.0;
+        run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": 22}}));
+        assert!((total(&mut s) - saved - 2.0 * section).abs() < 1e-3, "{release}, edited: {}", total(&mut s));
+    }
+}
+
 /// #39520: a box that takes a whole bend and ends exactly where the bend does, `radius + t` from
 /// the corner, takes no more than the bend. The bend came back whole, without a message. What is
 /// left is the flat of the plate and of the flange, 100 long and `t` thick: 60 and 30 less where
@@ -3745,4 +4243,40 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}
+
+/// #42424: an L, shortened by a cut across its bend, a flange on the cut edge and a flange on the
+/// end of that one. Laid flat the second reaches over what the cut took, and was clipped or lost.
+#[test]
+fn a_flange_on_a_flange_on_a_cut_edge_is_whole() {
+    for cut in [5.0, 25.0, 30.0] {
+        let mut s = session();
+        rule(&mut s, "R", 1.0, 0.3, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "contour", "sketch": "S", "curves": ["l1", "l2"], "distance": "100 mm", "orientation": "side1", "name": "Base"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "C", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [105, -5], [105, cut], [-5, cut]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "C", "operation": "cut", "through_all": true, "through_all2": true, "name": "Cut"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -1]], "angle": "90 deg", "height": "20 mm", "position": "inside", "start_setback": "20 mm", "end_setback": "20 mm", "name": "F1"}),
+        );
+        let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).map_or(f64::NAN, |m| m.volume);
+        let before = volume(&s);
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -20]], "angle": "90 deg", "height": "12 mm", "position": "inside", "name": "F2"}),
+        );
+        let added = volume(&s) - before;
+        assert!((added - 611.02).abs() < 0.05, "cut to {cut}: F2 adds {added}");
+    }
 }
