@@ -3887,6 +3887,30 @@ pub(crate) mod tests {
         assert!(reply.to_string().contains("changes the active design"), "{reply}");
     }
 
+    /// New Design picked in the command search opens a tab, so a caller with folders can't run it
+    /// among its intents: the ones after it would act on the new design.
+    #[test]
+    fn control_scoped_intent_refuses_new_design_from_the_search() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frame();
+        let front = h.app.session.document_id.clone();
+        let instance = json!({"module": "search", "instance": 0});
+        let intents = json!([
+            {"node": "search/query", "act": {"set": {"search": "file.new"}}, "phase": "commit", "instance": instance},
+            {"node": "search/results/file.new/run", "act": "activate", "phase": "commit", "instance": instance},
+        ]);
+        let scoped = json!({"intents": intents, "allow_paths": [std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call_queued("ui.intent", scoped).0;
+        assert!(reply["error"].as_str().unwrap_or_default().contains("runs file.new, which changes the active design"), "{reply}");
+        assert_eq!((h.app.docs.count(), &h.app.session.document_id), (1, &front));
+
+        // The same intents from a caller without folders do open it.
+        let reply = h.call_queued("ui.intent", json!({"intents": intents})).0;
+        assert_eq!((&reply["ok"], h.app.docs.count()), (&json!(true), 2), "{reply}");
+    }
+
     #[test]
     fn control_scoped_intent_applies_inside_its_request() {
         let mut h = crate::scenario::Harness::new();
