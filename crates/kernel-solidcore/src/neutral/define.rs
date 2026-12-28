@@ -25,7 +25,7 @@ use solidcraft_kernel_api::neutral::definition::{
 
 use super::cross;
 use super::prove::{off_ball, off_wall, turned_by};
-use super::rebuild::wall_tolerance;
+use super::rebuild::{RECEIVED, wall_tolerance};
 
 /// Why a definition is not stated, in words that end "...not kept: ".
 pub(super) type Stated<T> = std::result::Result<T, String>;
@@ -103,6 +103,10 @@ pub(super) fn defined(id: &str, surface: &Surface, record_net: &Surface, unprove
         }
         Surface::BallPatch { center, radius } => {
             let bound = off_ball(record_net, *center, *radius).ok_or_else(|| "its net is not on the ball it states".to_owned())?;
+            // No reader of ours takes one wider, so none is stated.
+            if !(bound <= RECEIVED) {
+                return Err(format!("its net is only proved to be within {bound} mm of the ball it states, and {RECEIVED} is the most taken"));
+            }
             basis = ClaimBasis::Proved;
             (SurfaceDefinition::BallPatch(BallPatch { centre: *center, radius: *radius }), None, bound, Against::Definition)
         }

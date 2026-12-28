@@ -1211,6 +1211,10 @@ fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<
                     *k = end;
                 }
             }
+            // A knot of its own that close to an end may now be past it.
+            if knots.windows(2).any(|w| w[0] > w[1]) {
+                return Ok(None);
+            }
             match &n.weights {
                 None => Ok(Some(Curve2::Spline { knots, points: n.points.clone() })),
                 Some(w) if w.len() == n.points.len() && w.iter().all(|w| w.is_finite() && *w > 0.0) => {
@@ -1222,5 +1226,25 @@ fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<
                 Some(_) => Err(refused("a pcurve's weights")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pcurve_with_a_knot_beside_its_end_is_not_taken() {
+        // Its end is 5e-10 past the edge's, and brought onto that. A knot of its own half way
+        // between the two would then be after its end.
+        let at = |inner: f64| {
+            let knots = vec![0.0, 0.0, inner, 1.0 + 5e-10, 1.0 + 5e-10];
+            let points = vec![[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]];
+            let made = model::Pcurve::Nurbs(model::NurbsPcurve { degree: 1, knots, points, weights: None });
+            pcurve(&made, Param { scale: 1.0, shift: 0.0 }, [0.0, 1.0]).unwrap()
+        };
+        assert!(at(1.0 + 2.5e-10).is_none(), "the assembly makes its own");
+        let Some(Curve2::Spline { knots, .. }) = at(0.5) else { panic!("a spline") };
+        assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
     }
 }

@@ -80,18 +80,34 @@ fn polar<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize,
     d.pop().filter(|(c, e)| c.iter().chain(e).all(|x| x.is_finite()))
 }
 
-/// [`piece`], each coefficient with its rounding.
-pub(super) fn piece_within<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], [a, b]: [f64; 2]) -> Option<Vec<Within<D>>> {
-    let middle = 0.5 * (a + b);
-    let last = points.len().checked_sub(1).filter(|last| *last >= p)?;
-    let k = knots.partition_point(|t| *t <= middle).saturating_sub(1).clamp(p, last);
+/// The pieces of a spline of `points` control points that have a length, first to last: the place
+/// of the knot each starts at, and its ends. A piece is known by that place and by nothing worked
+/// out: a middle can round onto the next one's start.
+pub(super) fn spans(knots: &[f64], p: usize, points: usize) -> impl Iterator<Item = (usize, [f64; 2])> + '_ {
+    (p..points).filter_map(|k| Some((k, [*knots.get(k)?, *knots.get(k + 1)?]))).filter(|(_, q)| q[0] < q[1])
+}
+
+/// The piece of [`spans`] that all of `q` is on, the first and the last also for what is before
+/// and after them; `None` where `q` is on two.
+pub(super) fn span_on(knots: &[f64], p: usize, points: usize, q: [f64; 2]) -> Option<usize> {
+    let (first, last) = (*knots.get(p)?, *knots.get(points)?);
+    // The last knot at or before `q`'s start, and the last of those as far on as it.
+    let from = if q[0] >= last { knots.partition_point(|t| *t < last) } else { knots.partition_point(|t| *t <= q[0].max(first)) };
+    let k = from.checked_sub(1).filter(|k| (p..points).contains(k))?;
+    let end = *knots.get(k + 1)?;
+    (end == last || q[1] <= end).then_some(k)
+}
+
+/// The Bernstein coefficients over `[a, b]`, which may fall and may leave the piece, of the piece of
+/// a spline that starts at its knot `k` ([`spans`]), each with its rounding: the piece's polar form
+/// at `a` and `b`.
+pub(super) fn piece_within<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize, [a, b]: [f64; 2]) -> Option<Vec<Within<D>>> {
     (0..=p).map(|j| polar(knots, p, points, k, &(1..=p).map(|r| if r <= p - j { a } else { b }).collect::<Vec<_>>())).collect()
 }
 
-/// The Bernstein coefficients over `[a, b]`, which may fall, of the piece of a spline that its
-/// middle is on, or that ends or starts nearest it: the piece's polar form at `a` and `b`.
-pub(super) fn piece<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], over: [f64; 2]) -> Option<Vec<[f64; D]>> {
-    Some(piece_within(knots, p, points, over)?.into_iter().map(|c| c.0).collect())
+/// [`piece_within`] without the rounding.
+pub(super) fn piece<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize, over: [f64; 2]) -> Option<Vec<[f64; D]>> {
+    Some(piece_within(knots, p, points, k, over)?.into_iter().map(|c| c.0).collect())
 }
 
 /// The knots and control points of a spline whose first piece starts at `lo` and whose last ends
@@ -138,19 +154,30 @@ fn raised(c: &[H], to: usize) -> Option<Vec<H>> {
     )
 }
 
+/// The places a net's domain is cut at ([`cuts`]).
+struct Cuts {
+    at: Vec<f64>,
+    /// For each of `at`, how many breaks of each list are there or before it, the net's own knots
+    /// first: which piece of each function follows it, known by counting.
+    upto: Vec<Vec<usize>>,
+}
+
 /// The places a net's domain is cut at: its own knots there, `own`, and the breaks of what it is
 /// compared with, `others`, each list by itself with no break twice. A break is one with a knot, or
 /// with a break of the other list, where they are within `near`, the rounding of its place. Every
 /// other two are over `4 near` apart, those just past the ends too, so between two cuts, but for
-/// `near` at each, there is one piece of each function and the middle is on it.
+/// `near` at each, there is one piece of each function, and the count of the breaks before it says
+/// which.
 ///
 /// Refused where two breaks are not one and too close for that, and where more than `most` places
 /// come together, before they are all gathered.
-fn cuts(own: &[f64], others: &[Vec<f64>], near: f64, most: usize) -> Stated<Vec<f64>> {
+fn cuts(own: &[f64], others: &[Vec<f64>], near: f64, most: usize) -> Stated<Cuts> {
     let large = || Err(TOO_LARGE.to_owned());
     let (Some(first), Some(last)) = (own.first().copied(), own.last().copied()) else { return Err("its net has no domain".into()) };
     let mut all: Vec<(f64, usize)> = Vec::new();
+    let mut count = Vec::with_capacity(others.len() + 1);
     for (list, from) in std::iter::once(own).chain(others.iter().map(Vec::as_slice)).enumerate() {
+        count.push(from.iter().filter(|x| **x < first - 4.0 * near).count());
         let here = from.iter().filter(|x| **x >= first - 4.0 * near && **x <= last + 4.0 * near);
         all.extend(here.take(most.saturating_add(1)).map(|x| (*x, list)));
         if all.len() > most.saturating_mul(list + 1) {
@@ -158,7 +185,7 @@ fn cuts(own: &[f64], others: &[Vec<f64>], near: f64, most: usize) -> Stated<Vec<
         }
     }
     all.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut at = Vec::with_capacity(all.len());
+    let (mut at, mut upto) = (Vec::with_capacity(all.len()), Vec::with_capacity(all.len()));
     for together in all.chunk_by(|x, y| y.0 - x.0 <= 4.0 * near) {
         let mut lists: Vec<usize> = together.iter().map(|x| x.1).collect();
         lists.sort_unstable();
@@ -167,9 +194,22 @@ fn cuts(own: &[f64], others: &[Vec<f64>], near: f64, most: usize) -> Stated<Vec<
         if !one || !(wide <= near) {
             return Err("two breaks of its definition or its net are too close together to be told apart".into());
         }
-        at.extend(together.iter().min_by_key(|x| x.1).map(|x| x.0).filter(|x| *x >= first && *x <= last));
+        for (list, count) in count.iter_mut().enumerate() {
+            *count += usize::from(lists.contains(&list));
+        }
+        if let Some((x, _)) = together.iter().min_by_key(|x| x.1).filter(|(x, _)| *x >= first && *x <= last) {
+            at.push(*x);
+            upto.push(count.clone());
+        }
     }
-    if at.len() > most { large() } else { Ok(at) }
+    if at.len() > most { large() } else { Ok(Cuts { at, upto }) }
+}
+
+/// The piece after `upto` of a list's `breaks`, by its place among the pieces between them; from
+/// the last where the list runs the other way (`turned`).
+fn after(upto: usize, breaks: usize, turned: bool) -> Option<usize> {
+    let i = if turned { breaks.checked_sub(upto + 1)? } else { upto.checked_sub(1)? };
+    (i + 1 < breaks).then_some(i)
 }
 
 /// The knots of a net's domain, each once.
@@ -308,23 +348,23 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         return Some(Err("its net runs past the profile or the turns it states".into()));
     }
 
-    // The span the turn t is on: its middle, half its width and τ.
-    let span = |t: f64| -> Option<(f64, f64, f64)> {
-        let i = d.stations.partition_point(|s| *s <= t).checked_sub(1)?.min(d.half_angles.len().checked_sub(1)?);
+    // A span of the turns: its middle, half its width and τ.
+    let span = |i: usize| -> Option<(f64, f64, f64)> {
         let (from, to, h) = (*d.stations.get(i)?, *d.stations.get(i + 1)?, *d.half_angles.get(i)?);
         let half = 0.5 * (to - from);
         (half > 0.0 && h > 0.0 && h < 1.0).then(|| (0.5 * (from + to), half, (0.5 * h).det_tan()))
     };
     // The place of a turn angle where the taper breaks: the spans' own turn is even at their ends
-    // alone.
+    // alone. Two angles that come to one place are still two, and are refused as such.
+    let mut angles = law.as_ref().map_or_else(Vec::new, |l| l.angles.clone());
+    angles.dedup();
+    let before = angles.partition_point(|x| *x <= t_first);
     let mut bends = Vec::new();
-    if let Some(l) = law {
-        for angle in l.angles.iter().filter(|x| **x > t_first && **x < t_last) {
-            let (m, half, tau) = span(*angle)?;
-            bends.push((m + half * (0.5 * (angle - m)).det_tan() / tau - a[1]) / b[1]);
-        }
-        bends.dedup();
+    for angle in angles.iter().filter(|x| **x > t_first && **x < t_last) {
+        let (m, half, tau) = span(d.stations.partition_point(|s| s <= angle).checked_sub(1)?)?;
+        bends.push((m + half * (0.5 * (angle - m)).det_tan() / tau - a[1]) / b[1]);
     }
+    let bent = bends.len();
     let distinct = |of: &[f64], i: usize| {
         let mut of = of.to_vec();
         of.dedup();
@@ -336,12 +376,16 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         return Some(Err("its profile is broken into pieces that need not meet".into()));
     }
     let most = MAX_COEFFICIENTS / (PARTS * (TURN_DEGREE + 1) * (p + 1));
-    let pieces = match cuts(&own_knots(across, p)?, &[distinct(own, 0)], near_w, most) {
+    let breaks = distinct(own, 0);
+    let profile_breaks = breaks.len();
+    let Cuts { at: pieces, upto: in_pieces } = match cuts(&own_knots(across, p)?, &[breaks], near_w, most) {
         Ok(pieces) => pieces,
         Err(why) => return Some(Err(why)),
     };
     let most = most / pieces.len().max(grid.len()).max(1);
-    let turns = match cuts(&own_knots(turning, n)?, &[distinct(&d.stations, 1), bends], near_t, most) {
+    let breaks = distinct(&d.stations, 1);
+    let station_breaks = breaks.len();
+    let Cuts { at: turns, upto: in_turns } = match cuts(&own_knots(turning, n)?, &[breaks, bends], near_t, most) {
         Ok(turns) => turns,
         Err(why) => return Some(Err(why)),
     };
@@ -370,10 +414,22 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
     }
 
     // The profile's own coefficients over each piece, from the axis's point.
+    let profile_spans: Vec<usize> = spans(profile_knots, p, profile.len()).map(|s| s.0).collect();
+    let across_spans: Vec<usize> = spans(across, p, grid.len()).map(|s| s.0).collect();
+    let turning_spans: Vec<usize> = spans(turning, n, grid.first()?.len()).map(|s| s.0).collect();
+    let station_spans: Vec<usize> = (0..d.half_angles.len()).filter(|i| d.stations.get(*i) < d.stations.get(i + 1)).collect();
+    // Each piece across, with the net's own span it is on.
+    let pieces_on: Vec<([f64; 2], usize)> = pieces
+        .windows(2)
+        .zip(&in_pieces)
+        .map(|(q, upto)| Some(([q[0], q[1]], *across_spans.get(upto.first()?.checked_sub(1)?)?)))
+        .collect::<Option<_>>()?;
     let profile: Vec<Vec<(P3, f64)>> = pieces
         .windows(2)
-        .map(|q| {
-            let c = piece(profile_knots, p, &profile, [a[0] + b[0] * q[0], a[0] + b[0] * q[1]])?;
+        .zip(&in_pieces)
+        .map(|(q, upto)| {
+            let k = *profile_spans.get(after(*upto.get(1)?, profile_breaks, b[0] < 0.0)?)?;
+            let c = piece(profile_knots, p, &profile, k, [a[0] + b[0] * q[0], a[0] + b[0] * q[1]])?;
             Some(c.into_iter().map(|h| (along([h[0], h[1], h[2]], *origin, -h[3]), h[3])).collect())
         })
         .collect::<Option<_>>()?;
@@ -381,34 +437,39 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
     let rise = pitch / std::f64::consts::TAU;
     let (mut off, mut far, mut widest) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut kept: Option<([u64; 2], Basis)> = None;
-    for q in turns.windows(2) {
-        let at = |i: usize| q[0] + (q[1] - q[0]) * i as f64 / PARTS as f64;
+    for (q, upto) in turns.windows(2).zip(&in_turns) {
+        let [own, stations, bends] = upto.as_slice() else { return None };
+        let on_net = *turning_spans.get(own.checked_sub(1)?)?;
+        let (m, half, tau) = span(*station_spans.get(after(*stations, station_breaks, b[1] < 0.0)?)?)?;
+        // The angles of the taper at or before this piece.
+        let passed = before + if b[1] < 0.0 { bent.checked_sub(*bends)? } else { *bends };
+        // The taper is straight between its angles, and still past them.
+        let (out, slope, direction) = match law {
+            None => (0.0, 0.0, [0.0; 3]),
+            Some(l) => {
+                let held = |i: usize| l.angles.get(i).zip(l.offsets.get(i));
+                let from = passed.checked_sub(1).and_then(|i| angles.get(i)).and_then(|x| held(l.angles.partition_point(|y| y <= x).checked_sub(1)?));
+                let to = angles.get(passed).and_then(|x| held(l.angles.partition_point(|y| y < x)));
+                match (from, to) {
+                    (Some((from, a)), Some((to, b))) => {
+                        let slope = (b - a) / (to - from);
+                        (a + slope * (m - from), slope, l.direction)
+                    }
+                    (None, Some((_, held))) | (Some((_, held)), None) => (*held, 0.0, l.direction),
+                    (None, None) => return None,
+                }
+            }
+        };
+        let at = |i: usize| if i == PARTS { q[1] } else { q[0] + (q[1] - q[0]) * i as f64 / PARTS as f64 };
         for part in 0..PARTS {
             let q = [at(part), at(part + 1)];
             let t = q.map(|q| a[1] + b[1] * q);
-            let (m, half, tau) = span(0.5 * (t[0] + t[1]))?;
             let x = t.map(|t| tau * (t - m) / half);
             widest = widest.max(x[0].abs()).max(x[1].abs());
             let key = x.map(f64::to_bits);
             let basis = match &kept {
                 Some((of, basis)) if *of == key => *basis,
                 _ => kept.insert((key, basis(x))).1,
-            };
-            // The taper is straight between its angles, and still past them.
-            let (out, slope, direction) = match law {
-                None => (0.0, 0.0, [0.0; 3]),
-                Some(l) => {
-                    let turn = m + 2.0 * (0.5 * (x[0] + x[1])).det_atan();
-                    let i = l.angles.partition_point(|x| *x <= turn);
-                    match (i.checked_sub(1).and_then(|j| Some((l.angles.get(j)?, l.offsets.get(j)?))), l.angles.get(i).zip(l.offsets.get(i))) {
-                        (Some((from, a)), Some((to, b))) => {
-                            let slope = (b - a) / (to - from);
-                            (a + slope * (m - from), slope, l.direction)
-                        }
-                        (None, Some((_, held))) | (Some((_, held)), None) => (*held, 0.0, l.direction),
-                        (None, None) => return None,
-                    }
-                }
             };
             let (sin, cos) = m.det_sin_cos();
             // `v` turned: what is on 1, on x and on x².
@@ -420,8 +481,8 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
                     sum(v, -cos, side, -sin, k, up * (1.0 + cos)),
                 ]
             };
-            let grid: Vec<Vec<H>> = grid.iter().map(|row| raised(&piece(turning, n, row, q)?, TURN_DEGREE)).collect::<Option<_>>()?;
-            for (c, q) in profile.iter().zip(pieces.windows(2)) {
+            let grid: Vec<Vec<H>> = grid.iter().map(|row| raised(&piece(turning, n, row, on_net, q)?, TURN_DEGREE)).collect::<Option<_>>()?;
+            for (c, (q, on)) in profile.iter().zip(&pieces_on) {
                 // Six vectors for each of the profile's coefficients, one for each polynomial.
                 let of: Vec<([P3; 6], f64)> = c
                     .iter()
@@ -435,7 +496,7 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
                 let (mut apart, mut weight, mut size) = (0.0_f64, 0.0_f64, 0.0_f64);
                 for j in 0..=TURN_DEGREE {
                     let column: Vec<H> = grid.iter().map(|row| row.get(j).copied()).collect::<Option<_>>()?;
-                    let got = piece(across, p, &column, [q[0], q[1]])?;
+                    let got = piece(across, p, &column, *on, *q)?;
                     let share = 1.0 / (1.0 + tau * tau);
                     for (h, (v, w)) in got.iter().zip(&of) {
                         let w = share * w * (basis[0][j] + basis[2][j]);
@@ -549,8 +610,14 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
         return None;
     }
     let p = degree(knots, points.len())?;
-    let at = own_knots(knots, p)?;
-    let pieces = at.windows(2).map(|q| piece(knots, p, &points, [q[0], q[1]])).collect::<Option<Vec<_>>>()?;
+    // Each piece runs from its first knot to the one after, however near the two are, and starts
+    // where the one before it ends: over a knot as often there as this the two share no point, and
+    // one that jumps back is not run along one way.
+    let at: Vec<(usize, [f64; 2])> = spans(knots, p, points.len()).collect();
+    if at.windows(2).any(|w| w[1].0 - w[0].0 > p && points.get(w[0].0) != points.get(w[1].0 - p)) {
+        return None;
+    }
+    let pieces = at.iter().map(|(k, q)| piece(knots, p, &points, *k, *q)).collect::<Option<Vec<_>>>()?;
     // What the coefficients, taken from `origin` and over `size`, and their weights are out by:
     // they are means of the control points.
     let error = |origin: P3, size: f64| {

@@ -9,12 +9,14 @@ use std::mem::discriminant;
 use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord, NurbsCurveRecord,
-    NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord, SupportRecord,
+    NurbsSurfaceRecord, ParameterMapRecord, ProceduralBlendRecord, RadiusRecord, SupportKindRecord, SupportRecord,
 };
 use solidcore_record::brep::{Curve, Edge, Frame, Shell, Surface, Vertex};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::neutral::definition::{AskedSize, ClaimBasis, Defined, Fullness, Section, Size, SmoothOrder, Stations, SurfaceDefinition};
+use solidcraft_kernel_api::neutral::definition::{
+    Against, AskedSize, ClaimBasis, Defined, Fullness, Section, Size, SmoothOrder, Stations, SurfaceDefinition,
+};
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral as model};
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
@@ -2397,6 +2399,28 @@ fn a_peak_in_a_walls_taper_as_narrow_as_rounding_costs_the_wall() {
 }
 
 #[test]
+fn angles_of_a_taper_that_come_to_one_place_are_not_one() {
+    // A peak of 0.02 over three angles next to one another, on a net whose own parameter starts
+    // 4096 away: all three are at one number of it.
+    let body = coil();
+    let face = &body.record().faces[held(&body)[0]];
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (mut d, mut net, by) = ((**definition).clone(), net.clone(), 4096.0);
+    let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = &mut net else { panic!("a net") };
+    (if d.map.swapped { u_knots } else { v_knots }).iter_mut().for_each(|t| *t += by);
+    d.map.a[1] -= d.map.b[1] * by;
+    assert!(super::prove::off_wall(&d, &net).is_ok(), "the wall as it was");
+    let first = d.stations[1] + 0.375 * (d.stations[2] - d.stations[1]);
+    let angles = vec![first, first.next_up(), first.next_up().next_up()];
+    let places: Vec<f64> = angles.iter().map(|x| (x - d.map.a[1]) / d.map.b[1]).collect();
+    assert!(places.windows(2).all(|w| w[0] == w[1]), "{places:?}");
+    let solidcore_record::brep::sweep::SweepMotion::Screw { law, .. } = &mut d.motion;
+    *law = Some(solidcore_record::brep::sweep::RadialLaw { direction: [1.0, 0.0, 0.0], angles, offsets: vec![0.0, 0.02, 0.0] });
+    let said = super::prove::off_wall(&d, &net);
+    assert!(said.as_ref().is_err_and(|why| why.contains(TOO_CLOSE)), "{said:?}");
+}
+
+#[test]
 fn a_net_that_runs_back_along_its_circle_or_line_is_not_taken_for_it() {
     // A circle by the half angle's sine S and cosine W, squares of one another: each quadratic by
     // its Bernstein coefficients, S starting back by `d` and W from as little.
@@ -2481,10 +2505,43 @@ fn an_edge_whose_net_leaves_its_line_between_the_quarters_stays_on_its_net() {
         assert!(off >= 0.0035 * k && off <= 0.05 * k, "{k}: {off}");
     }
     assert!(off(bend(0.0)).unwrap() <= 1e-11);
-    // One that turns back on itself is on the line and does not run along it.
+    // With its second and third from the end changed about, the points turn back and the net does
+    // not. Its places are 0, 1, 3, 2, 4 and 5 fifths, so its rate has the coefficients 1, 2, -1, 2
+    // and 1, which add up to 1 + 4 u - 20 u² with u = t (1 - t). That is 1 at the ends and falls
+    // no lower than 3/4, where u is at its largest, 1/4.
+    let mut close_by = bend(0.0);
+    close_by.swap(2, 3);
+    assert!(off(close_by).unwrap() <= 1e-11, "it slows and goes on");
+    // With the second and the last but one changed about it does: 4, -2, 1, -2 and 4 are
+    // (2 * 4 - 8 * 2 + 6 * 1) / 16 = -1/8 half way.
     let mut back_and_on = bend(0.0);
     back_and_on.swap(1, 4);
     assert_eq!(off(back_and_on), None);
+}
+
+/// How far a straight net through these places of a line 4 long is from it.
+fn off_a_line(knots: &[f64], x: &[f64]) -> Option<f64> {
+    let line = Curve::Line { start: [0.0; 3], end: [4.0, 0.0, 0.0] };
+    super::prove::off_curve(&line, &Curve::Spline { knots: knots.to_vec(), points: x.iter().map(|x| [*x, 0.0, 0.0]).collect() })
+}
+
+#[test]
+fn a_net_is_followed_over_a_piece_as_short_as_rounding() {
+    // Its second piece, between two numbers next to one another, is as much a piece as the rest.
+    let least = 2.0_f64.det_powi(-53);
+    let (a, b) = (0.5 + least, 0.5 + 2.0 * least);
+    let knots = [0.0, 0.0, a, b, b + 2.0_f64.det_powi(-20), 1.0, 1.0];
+    assert!(a.next_up() == b && 0.5 * (a + b) == b, "its middle rounds onto the next piece");
+    assert_eq!(off_a_line(&knots, &[0.0, 2.0, 1.0, 3.0, 4.0]), None, "from 2 back to 1");
+    assert!(off_a_line(&knots, &[0.0, 1.0, 2.0, 3.0, 4.0]).unwrap() <= 1e-11, "forward all the way");
+}
+
+#[test]
+fn a_net_is_followed_from_one_piece_to_the_next() {
+    // Two pieces that each run forward, the second from 1 where the first ends at 2; and from 2.
+    let broken = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+    assert_eq!(off_a_line(&broken, &[0.0, 2.0, 1.0, 4.0]), None, "a jump back");
+    assert!(off_a_line(&broken, &[0.0, 2.0, 2.0, 4.0]).unwrap() <= 1e-11, "no jump");
 }
 
 #[test]
@@ -2763,7 +2820,7 @@ fn whole_as_stated(what: &str, given: &NeutralBody) {
 fn cut_to<const D: usize>(knots: &[f64], degree: u32, points: &[[f64; D]], to: [f64; 2]) -> (Vec<f64>, Vec<[f64; D]>) {
     let p = degree as usize;
     assert_eq!(points.len(), p + 1, "one piece");
-    (to.iter().flat_map(|t| vec![*t; p + 1]).collect(), super::prove::piece(knots, p, points, to).unwrap())
+    (to.iter().flat_map(|t| vec![*t; p + 1]).collect(), super::prove::piece(knots, p, points, p, to).unwrap())
 }
 
 #[test]
@@ -2876,7 +2933,8 @@ fn a_round_over_the_start_of_a_closed_spine_crosses_as_it_is() {
         let turned = after.into_iter().map(|q| (q, 0.0)).chain(before.into_iter().map(|q| (q, hi - lo)));
         let (mut knots, mut turned_points) = (vec![0.0; p + 1], Vec::new());
         for (q, later) in turned {
-            let piece = super::prove::piece(&c.knots, p, &own, [q[0], q[1]]).unwrap();
+            let piece = super::prove::span_on(&c.knots, p, own.len(), [q[0], q[1]]);
+            let piece = super::prove::piece(&c.knots, p, &own, piece.unwrap(), [q[0], q[1]]).unwrap();
             turned_points.extend(piece.into_iter().skip(usize::from(!turned_points.is_empty())));
             knots.extend(vec![q[1] + later - start; p]);
         }
@@ -2903,26 +2961,81 @@ fn a_round_over_the_start_of_a_closed_spine_crosses_as_it_is() {
     written_again("over the start", &given, &back);
 }
 
-/// What was read written again: the same kinds of definition, on the same grounds and within the
-/// same bound, none lost.
+/// The definitions a model states on its surfaces.
+fn all_stated(m: &NeutralBody) -> Vec<&Defined> {
+    m.model.surfaces.iter().filter_map(|s| if let model::SurfaceCarrier::Defined(d) = &s.carrier { Some(d.as_ref()) } else { None }).collect()
+}
+
+/// What was read written again: each the same round, of one size where it was stated with one, and
+/// none lost. What `given` claims of it was its sender's; what is claimed now is of the net read,
+/// proved within the bound the body itself holds it to.
 fn written_again(what: &str, given: &NeutralBody, back: &HandedOver<Body>) {
     assert!(back.not_kept.is_empty(), "{what}: read: {:?}", back.not_kept);
     let again = to_neutral(&back.body).unwrap();
     assert_eq!(definitions(&again).count(), 0, "{what}: written again: {:?}", again.not_kept);
-    let claims = |m: &NeutralBody| {
-        let defined = m.model.surfaces.iter().filter_map(|s| if let model::SurfaceCarrier::Defined(d) = &s.carrier { Some(d) } else { None });
-        defined.map(|d| (discriminant(&d.definition), d.claim.basis, d.claim.bound.unwrap())).collect::<Vec<_>>()
-    };
-    let (was, is) = (claims(given), claims(&again));
-    assert_eq!(was.len(), is.len(), "{what}: its definitions");
-    for (a, b) in was.iter().zip(&is) {
-        // A round whose two sizes were a rounding apart, and its bound an estimate for that, has
-        // one size now.
-        let estimate = a.1 == ClaimBasis::Estimated;
-        assert!(a.0 == b.0 && (a.1 == b.1 || estimate), "{what}: its kind and its grounds: {:?} and then {:?}", a.1, b.1);
-        // The motion's rounding is taken in.
-        assert!(b.2 <= a.2 + 1e-10 && (b.2 >= a.2 - 1e-10 || estimate), "{what}: within {} and then {}", a.2, b.2);
+    let held = held(&back.body);
+    assert_eq!(all_stated(given).len(), held.len(), "{what}: its definitions");
+    for f in held {
+        let from = back.faces.iter().find(|(_, to)| *to as usize == f).unwrap().0;
+        let id = &given.faces.iter().find(|(f, _)| *f == from).unwrap().1;
+        let surface = &given.model.faces.iter().find(|f| f.id == *id).unwrap().surface;
+        let model::SurfaceCarrier::Defined(was) = &given.model.surfaces.iter().find(|s| s.id == *surface).unwrap().carrier else {
+            panic!("{what}: a face with a definition it was not sent with")
+        };
+        let is = stated(&again, f);
+        let (SurfaceDefinition::Blend(a), SurfaceDefinition::Blend(b)) = (&was.definition, &is.definition) else { panic!("{what}: a round") };
+        assert_eq!(a.section, b.section, "{what}: its section");
+        let Surface::Blend { definition } = &back.body.record().faces[f].surface else { panic!("{what}: a round") };
+        let BlendDefinition::Procedural(d) = definition.as_ref() else { panic!("{what}: a rolling ball's") };
+        match (&a.size, &b.size, &d.radius) {
+            (Size::Constant(r), Size::Constant(s), RadiusRecord::Constant { offsets }) => {
+                assert!(r == s && offsets == &[*r; 2], "{what}: a round of {r} is one of {s}, on {offsets:?}");
+            }
+            (Size::Law(r), Size::Law(s), RadiusRecord::Law(on)) => {
+                assert!(r.knots == s.knots && r.values == s.values && on.knots == r.knots, "{what}: its law, {r:?} and then {s:?}");
+            }
+            sizes => panic!("{what}: {sizes:?}"),
+        }
+        assert_eq!(
+            is.claim,
+            model::definition::Claim { bound: Some(d.bound), basis: ClaimBasis::Proved, against: Against::Definition, aim: None },
+            "{what}"
+        );
+        // Within what it was sent with, and the rounding of the motion taken in.
+        let sent = was.claim.bound.unwrap();
+        assert!((sent..=sent + 1e-10).contains(&d.bound), "{what}: within {sent} and then {}", d.bound);
     }
+}
+
+#[test]
+fn an_estimate_is_proved_anew_as_one_size_and_not_for_having_one() {
+    // The kernel's two sizes of this round are apart by rounding, and it is stated with one.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let plain = crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap();
+    let apart = [1.0, 1.0 - 2.0 * f64::EPSILON];
+    let body = redefined(&plain, |d| d.radius = RadiusRecord::Constant { offsets: apart });
+    let (was, _) = procedural(&body);
+    let given = to_neutral(&body).unwrap();
+    let sent = all_stated(&given)[0].claim;
+    assert!(sent.basis == ClaimBasis::Estimated && sent.bound.unwrap() > was.bound, "{sent:?} for {}", was.bound);
+    let back = from_neutral(&given).unwrap();
+    written_again("two sizes as one", &given, &back);
+    let (read, net) = procedural(&back.body);
+    assert_eq!(
+        (read.radius.clone(), Some(read.bound)),
+        (RadiusRecord::Constant { offsets: [1.0; 2] }, sent.bound),
+        "of one size, within what was sent"
+    );
+    // The sender's own word is as it was.
+    assert_eq!(all_stated(&given)[0].claim, sent);
+    // Of one size, but built with nothing proved: an estimate still.
+    let label = Surface::Blend { definition: Box::new(BlendDefinition::Procedural(Box::new(read.clone()))) };
+    let unproved = super::define::defined("d", &label, &net, true, &mut super::define::Made::default()).unwrap().claim;
+    assert_eq!((unproved.basis, unproved.bound), (ClaimBasis::Estimated, Some(read.bound)));
+    // And its two sizes put apart again are one again, by estimate.
+    let again = redefined(&back.body, |d| d.radius = RadiusRecord::Constant { offsets: apart });
+    let claim = all_stated(&to_neutral(&again).unwrap())[0].claim;
+    assert!(claim.basis == ClaimBasis::Estimated && claim.bound.unwrap() > read.bound, "{claim:?}");
 }
 
 /// A rod of radius 5 along Z, 10 long, cut flat at x = 3, its edge at (3, 4) rounded from 0.5 to 1:
@@ -3057,4 +3170,195 @@ fn a_balls_net_is_taken_within_the_readers_tolerance_of_it() {
     assert!(off.unwrap() > super::rebuild::RECEIVED, "{off:?}");
     let said = said.unwrap_err();
     assert!(said.contains("the ball it states, and"), "{said}");
+    // Nor is it written as one no reader takes.
+    let label = Surface::BallPatch { center: [0.0; 3], radius: 1.0 };
+    let written = super::define::defined("d", &label, &ball_piece(v(0.0, 0.0, 0.0), 1e3), false, &mut super::define::Made::default());
+    assert!(written.is_err_and(|why| why.contains("the ball it states, and")), "written");
+}
+
+/// A spine round the unit square, 4 long, its corners at whole parameters, with a radius law on it
+/// and two free nets, 10 by 10, met at their middles.
+fn round_a_square(law: NurbsCurveRecord) -> BlendDefinitionRecord {
+    let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+    let spine = NurbsCurveRecord { points_3d: true, dim: 3, points: corners.to_vec(), ..law.clone() };
+    let spine = NurbsCurveRecord { knots: [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0].to_vec(), ..spine };
+    let foot = NurbsCurveRecord { dim: 2, points_3d: false, points: vec![[5.0, 5.0, 0.0]; 5], ..spine.clone() };
+    let flat = NurbsSurfaceRecord {
+        u_degree: 1,
+        v_degree: 1,
+        u_count: 2,
+        v_count: 2,
+        u_knots: vec![0.0, 0.0, 10.0, 10.0],
+        v_knots: vec![0.0, 0.0, 10.0, 10.0],
+        points: vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+        weights: None,
+    };
+    let support = SupportRecord::Nurbs { kind: SupportKindRecord::Free, form: flat, revolution: None, plane: None };
+    BlendDefinitionRecord {
+        supports: [support.clone(), support],
+        sides: [1.0; 2],
+        radius: RadiusRecord::Law(law),
+        order: 1,
+        thumbweight: 0.0,
+        leader: spine,
+        seeds: [foot.clone(), foot],
+        bound: 1e-6,
+        map: ParameterMapRecord { a: [0.0; 2], b: [1.0; 2], swapped: false },
+        chamfer: None,
+    }
+}
+
+/// A radius that goes from 1 to 1.2 and back, twice, over `knots`.
+fn falling_and_rising(knots: [f64; 7]) -> NurbsCurveRecord {
+    let points = [1.0, 1.2, 1.0, 1.2, 1.0].map(|r| [r, 0.0, 0.0]).to_vec();
+    NurbsCurveRecord { dim: 2, points_3d: false, degree: 1, knots: knots.to_vec(), points, weights: None }
+}
+
+/// A net that runs from `start` to 4 of its spine.
+fn over(start: f64) -> NurbsSurfaceRecord {
+    let ends = vec![start, start, 4.0, 4.0];
+    net_record(&Surface::Spline { u_knots: ends, v_knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![vec![[0.0; 3]; 2]; 2] })
+}
+
+#[test]
+fn a_closed_spine_and_its_law_are_gone_round_by_one_decision() {
+    use super::cover::{Short, round};
+    // Its net starts 5e-10 before the spine's start: 5e-10 mm of it, which is within the 1e-9 the
+    // reader lets stand and past the 1e-10 the writer does.
+    let before = 5e-10;
+    let square = round_a_square(falling_and_rising([0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]));
+    let net = over(-before);
+    // As written: nothing is made longer, neither the spine nor its law.
+    let mut written = square.clone();
+    assert_eq!(round(&mut written, &net, Short::Lengthened), Ok(false));
+    assert_eq!(written, square, "written as it is");
+    // As read: both on the leg before the start, by which they come to it.
+    let mut read = square.clone();
+    assert_eq!(round(&mut read, &net, Short::Refused), Ok(true));
+    let at = |c: &NurbsCurveRecord| {
+        let k = super::prove::span_on(&c.knots, 1, c.points.len(), [-before, 0.0]).unwrap();
+        super::prove::piece(&c.knots, 1, &c.points, k, [-before; 2]).unwrap()[0]
+    };
+    let p = at(&read.leader);
+    assert!(p[0].abs() <= 1e-15 && (p[1] - before).abs() <= 1e-15, "down the last side to the corner, and not on along the first: {p:?}");
+    let RadiusRecord::Law(read) = &read.radius else { panic!("a law") };
+    let r = at(read)[0];
+    assert!((r - (1.0 + 0.2 * before)).abs() <= 1e-15, "falling to 1, and not rising to it: {r}");
+}
+
+#[test]
+fn a_law_that_closes_over_another_range_than_its_spine_is_not_carried_on() {
+    // It says nothing of where it is before the spine's start.
+    use super::cover::{Short, round};
+    let other = round_a_square(falling_and_rising([0.0, 0.0, 1.0, 2.0, 3.0, 5.0, 5.0]));
+    for short in [Short::Lengthened, Short::Refused] {
+        let said = round(&mut other.clone(), &over(-5e-10), short);
+        assert!(said.as_ref().is_err_and(|why| why.contains("its radius closes over")), "{short:?}: {said:?}");
+    }
+}
+
+/// The round of the arch's top edge, with its flat support put on a patch of its own: `u` runs
+/// out across the edge where the round's foot bends the most between two of its stations, and the
+/// patch ends `share` of the way from those two out to where the foot goes. `chords`: the foot is
+/// stated straight from each station to the next.
+fn on_a_patch(kind: SupportKindRecord, share: f64, chords: bool) -> (Body, BlendDefinitionRecord, Surface) {
+    let body = crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap();
+    let (mut d, net) = procedural(&body);
+    let flat = d.supports.iter().position(|s| matches!(s, SupportRecord::Nurbs { kind: SupportKindRecord::Plane, .. })).expect("the top");
+    let SupportRecord::Nurbs { form, .. } = &d.supports[flat] else { panic!("a net") };
+    assert_eq!((form.u_degree, form.v_degree, form.points.len(), &form.weights), (1, 1, 4, &None), "a plane by its corners");
+    let ([u0, u1], [v0, v1]) = (ends_of(&form.u_knots), ends_of(&form.v_knots));
+    let corner = |i: usize| Vec3::from(form.points[i]);
+    let (du, dv) = ((corner(2) - corner(0)) * (1.0 / (u1 - u0)), (corner(1) - corner(0)) * (1.0 / (v1 - v0)));
+    let origin = corner(0) - du * u0 - dv * v0;
+    let foot = d.seeds[flat].clone();
+    assert!(foot.weights.is_none(), "{foot:?}");
+    let mut stations = foot.knots.clone();
+    stations.dedup();
+    let p = foot.degree as usize;
+    let on = |t: f64| {
+        let k = super::prove::span_on(&foot.knots, p, foot.points.len(), [t, t]).unwrap();
+        let [u, v, _] = super::prove::piece(&foot.knots, p, &foot.points, k, [t, t]).unwrap()[0];
+        origin + du * u + dv * v
+    };
+    // The span that bends the most, and the way out across its chord.
+    let bend = |w: &[f64]| {
+        let (a, b, m) = (on(w[0]), on(w[1]), on(0.5 * (w[0] + w[1])));
+        let across = v(0.0, 0.0, 1.0).cross(b - a).normalized().unwrap();
+        let out = if across.dot(m - a) < 0.0 { across * -1.0 } else { across };
+        (out.dot(m - a), out, out.dot(a))
+    };
+    let (sag, out, level) = stations.windows(2).map(bend).max_by(|x, y| x.0.total_cmp(&y.0)).unwrap();
+    assert!(sag > 1e-3, "{sag} mm over {} spans", stations.len() - 1);
+    assert!(stations.iter().all(|t| out.dot(on(*t)) <= level + 1e-9), "no station is farther out");
+    // A patch of 1 mm to the parameter, facing as the plane did.
+    let side = du.cross(dv).normalized().unwrap().cross(out);
+    let (top, height) = (level + share * sag, corner(0).z);
+    let at = |a: f64, b: f64| out * a + side * b + v(0.0, 0.0, height);
+    let ([a0, a1], [b0, b1]) = ([top - 20.0, top], [-20.0, 20.0]);
+    let form = NurbsSurfaceRecord {
+        u_degree: 1,
+        v_degree: 1,
+        u_count: 2,
+        v_count: 2,
+        u_knots: vec![a0, a0, a1, a1],
+        v_knots: vec![b0, b0, b1, b1],
+        points: [at(a0, b0), at(a0, b1), at(a1, b0), at(a1, b1)].map(|p| [p.x, p.y, p.z]).to_vec(),
+        weights: None,
+    };
+    d.supports[flat] = SupportRecord::Nurbs { kind, form, revolution: None, plane: None };
+    let stated = |x: Vec3| [out.dot(x), side.dot(x), 0.0];
+    d.seeds[flat] = if chords {
+        let ends = [stations[0], stations[stations.len() - 1]];
+        let knots = [&ends[..1], &stations, &ends[1..]].concat();
+        NurbsCurveRecord { degree: 1, knots, points: stations.iter().map(|t| stated(on(*t))).collect(), ..foot }
+    } else {
+        let points = foot.points.iter().map(|q| stated(origin + du * q[0] + dv * q[1])).collect();
+        NurbsCurveRecord { points, ..foot }
+    };
+    let put = redefined(&body, |to| *to = d.clone());
+    (put, d, net)
+}
+
+#[test]
+fn a_foot_that_leaves_its_support_between_two_sections_costs_the_round() {
+    // As a reader is handed it: the definition beside its bare net.
+    let taken = |d: &BlendDefinitionRecord, net: &Surface| {
+        let mut record = super::loose::nothing(1e-6).brep;
+        let NurbsSurfaceRecord { u_knots, v_knots, .. } = net_record(net);
+        let domain = [ends_of(&u_knots), ends_of(&v_knots)];
+        record.faces.push(solidcore_record::brep::Face { surface: net.clone(), nurbs: None, domain, loops: Vec::new() });
+        let label = Surface::Blend { definition: Box::new(BlendDefinition::Procedural(Box::new(d.clone()))) };
+        super::rebuild::give(&mut record, 0, label, false).unwrap()
+    };
+    // A free patch that ends half way from the stations to the foot between them. The feet stated
+    // are on it, and those solved at the stations; the kernel takes the definition, for it carries
+    // the patch on.
+    let (body, d, net) = on_a_patch(SupportKindRecord::Free, 0.5, true);
+    let given = to_neutral(&body).unwrap();
+    let lost: Vec<&NotKept> = definitions(&given).collect();
+    assert!(
+        matches!(lost.as_slice(), [NotKept { reason: NotKeptReason::Other(why), .. }] if why.contains("not seen to stay on its supports")),
+        "written: {lost:?}"
+    );
+    let said = taken(&d, &net);
+    assert!(said.as_ref().is_err_and(|why| why.contains("not seen to stay on its supports")), "read: {said:?}");
+    // The net builds the face.
+    let (is, was) = (measure_mass(&from_neutral(&given).unwrap().body).unwrap(), measure_mass(&body).unwrap());
+    close("on its net", is.volume, was.volume, 1.0 + was.area);
+
+    // The same patch as far as the foot goes, and a plane that ends as the first did, with the
+    // foot stated where it is: the writer makes it longer.
+    for (what, kind, share, chords) in
+        [("a patch as wide as the foot", SupportKindRecord::Free, 1.5, true), ("a plane", SupportKindRecord::Plane, 0.5, false)]
+    {
+        let (body, d, net) = on_a_patch(kind, share, chords);
+        let given = to_neutral(&body).unwrap();
+        assert_eq!(definitions(&given).count(), 0, "{what}: {:?}", given.not_kept);
+        let back = from_neutral(&given).unwrap();
+        written_again(what, &given, &back);
+        if kind == SupportKindRecord::Free {
+            assert_eq!(taken(&d, &net), Ok(()), "{what}");
+        }
+    }
 }

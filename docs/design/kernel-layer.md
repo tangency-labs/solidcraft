@@ -776,14 +776,22 @@ a definition made from other surfaces and curves of the model.
 - **A definition is stated for the whole of its net.** Over the net's whole range along the spine,
   taken through the map, the spine and the law are defined, and each support is defined where the
   section meets it. A closed curve or a surface direction that is periodic is defined everywhere;
-  one is closed by its own ends, its weights included, not by where it is. What is short by a
-  rounding stands only where going on over it is proved to stay within what a section is solved to
-  and over 0.
+  one is closed by its own ends, its weights included, not by where it is, and what is not known
+  of its gap counts as a gap. A closed spine is never made longer: past its ends by anything at
+  all, it and its law are taken the one turn round they have, by the writer and the reader alike,
+  or the definition is lost. What else is short by a rounding stands only where going on over it is
+  proved to stay within what a section is solved to and over 0.
   Where that fails the definition is lost by name; the net still builds the face. The spine's ends
   are not the edge's ends; the face's trims say what is used. solidcore goes on past those ends by
   itself, so the writer makes the last pieces longer (the same polynomials, with no new knot) and
   has the kernel prove the net against the result before it writes it. It never does that to a
   freeform support, or where a weight or a radius is not seen to stay over 0.
+- **A section stays on its supports between the places it is solved at, too.** The kernel's proof
+  of a net carries a support's polynomial pieces on past their ends, and does not say that a foot
+  stayed on them. So for every rolled round written or read, and each it is made from, the kernel's
+  own enclosure of the solved feet is held to the piece of the support they are on, over each span
+  of the spine the net uses. Where that is not seen the definition is lost by name. An exact round
+  says nothing of its feet and is not asked.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.

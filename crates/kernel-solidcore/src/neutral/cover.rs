@@ -16,20 +16,23 @@
 //! is missing is proved to go no farther from the end than a section is solved to, and to keep its
 //! weights and a radius over 0: not because the parameters are near one another.
 //!
-//! The feet looked at are the stated ones, where a reader starts to solve. What keeps the feet the
-//! kernel solves from them on the support is its own proof, which every definition read has to
-//! pass: over each piece of the net it takes a box about each foot and refuses one that leaves the
-//! support's net (solidcore-kernel, blend/fillet_section/certificate.rs,
-//! `nurbs_partials_over_box_ending`), but for the directions in which a plane, a cylinder, a cone
-//! or an extrusion is a line, where going on is the support itself.
+//! The feet looked at so are the stated ones, where a reader starts to solve ([`round`]). Where the
+//! solved ones are is looked at by itself ([`solved`]), for every definition written or read: the
+//! kernel's proof of a net does not say it. That proof takes each support on the polynomial piece a
+//! foot is on at the middle of a span and carries the piece on past its ends, and asks of the
+//! feet at a span's two ends alone that no knot of the support is between them. A foot that leaves
+//! the piece in between and comes back is one of the piece's, and not of the support.
 
+use std::rc::Rc;
+
+use solidcore_ops::blend_feet::{Feet, FeetOver, Stand, feet as kernel_feet};
 use solidcore_record::brep::blend::{
-    BlendDefinitionRecord, ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord, RevolutionRecord,
-    SupportKindRecord, SupportRecord,
+    BlendDefinition, BlendDefinitionRecord, ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord,
+    RevolutionRecord, SupportKindRecord, SupportRecord,
 };
 
 use super::define::{SAME_END, Stated, run};
-use super::prove::{longer, piece, piece_within};
+use super::prove::{longer, piece, piece_within, span_on, spans};
 use super::{P3, cross, dot, sub, unit};
 
 /// What is done about a definition that ends short of its net.
@@ -93,20 +96,71 @@ fn solved_at(m: f64) -> f64 {
     SOLVED * m.max(1.0)
 }
 
+/// How often a list of knots or stations was looked at, for what it costs.
+#[cfg(test)]
+mod looks {
+    use std::cell::Cell;
+    thread_local!(static LOOKS: Cell<usize> = const { Cell::new(0) });
+    pub(super) fn one() {
+        LOOKS.with(|n| n.set(n.get() + 1));
+    }
+    pub(super) fn taken() -> usize {
+        LOOKS.with(|n| n.replace(0))
+    }
+}
+
+fn looked<T>(at: T) -> T {
+    #[cfg(test)]
+    looks::one();
+    at
+}
+
+/// `a b` and what it leaves out, by each cut into halves whose products are exact.
+fn exact_product(a: f64, b: f64) -> (f64, f64) {
+    let halves = |x: f64| {
+        let c = 134_217_729.0 * x;
+        let hi = c - (c - x);
+        (hi, x - hi)
+    };
+    let (p, (a0, a1), (b0, b1)) = (a * b, halves(a), halves(b));
+    (p, ((a0 * b0 - p) + a0 * b1 + a1 * b0) + a1 * b1)
+}
+
+/// How far the places of `a` and `b` are apart, and no less than that number is out by. It goes by
+/// `a w_b - b w_a`, what is left of it when the two products are taken off one another exactly, so
+/// where the two are does not come into it.
+fn apart(a: &H, b: &H) -> (f64, f64) {
+    let over = a[3] * b[3];
+    let mut doubt = 0.0;
+    let d: P3 = std::array::from_fn(|i| {
+        let ((p, ep), (q, eq)) = (exact_product(a[i], b[3]), exact_product(b[i], a[3]));
+        let (d, ed) = exact_sum(p, -q);
+        let left = (ep - eq) + ed;
+        doubt += f64::EPSILON * (4.0 * d.abs() + 4.0 * (ep.abs() + eq.abs() + ed.abs())) / over;
+        (d + left) / over
+    });
+    let far = length(d);
+    (far, doubt + 4.0 * f64::EPSILON * far)
+}
+
 /// Whether lines of control points end where they start, so that what they are of goes on round
 /// from its end into its start: at the same points, and with weights in one ratio, without which
-/// what lies between the lines does not meet.
+/// what lies between the lines does not meet. What is not known of how near they are counts as a
+/// gap, and what is not known of their size counts against it.
 fn close(lines: &[Vec<H>]) -> bool {
-    let Some(from) = lines.first().and_then(|l| l.first()).map(place) else { return false };
-    let size = lines.iter().flatten().fold(0.0_f64, |m, h| m.max(length(sub(place(h), from))));
+    let Some(from) = lines.first().and_then(|l| l.first()) else { return false };
+    let size = lines.iter().flatten().fold(0.0_f64, |m, h| {
+        let (far, doubt) = apart(h, from);
+        m.max(far - doubt)
+    });
     let mut one = None;
     lines.iter().all(|l| {
         let (Some(a), Some(b)) = (l.first(), l.last()) else { return false };
         let ratio = b[3] / a[3];
         let one = *one.get_or_insert(ratio);
-        // Taking a weight off rounds a point where it stands.
-        let rounding = if a[3] == 1.0 && b[3] == 1.0 { 0.0 } else { 4.0 * f64::EPSILON * length(place(a)) };
-        (ratio - one).abs() <= ONE_RATIO * one && length(sub(place(a), place(b))) <= CLOSED * size.min(1.0) + rounding
+        let mixed = (ratio - one).abs();
+        let (gap, doubt) = apart(a, b);
+        mixed <= ONE_RATIO * one && gap + doubt + mixed / one * size <= CLOSED * size.min(1.0)
     })
 }
 
@@ -123,21 +177,22 @@ fn exact_sum(a: f64, b: f64) -> (f64, f64) {
 }
 
 /// `knots`, one curve's a period on, each once and rising, on the `stations` that taking the
-/// period off rounded them away from. A section is solved at each station by the piece that starts
-/// there and the one that ends there, so a knot a rounding to one side of it gives it the wrong
-/// one. One that is on a station stays, one with a single station within `near` goes there, and one
-/// with none is no station. `None` where one has two to choose from, or two come to one.
+/// period off rounded them away from; the stations each once and rising. A section is solved at
+/// each station by the piece that starts there and the one that ends there, so a knot a rounding to
+/// one side of it gives it the wrong one. One that is on a station stays, one with a single station
+/// within `near` goes there, and one with none is no station. `None` where one has two to choose
+/// from, or two come to one.
 fn onto_stations(knots: &[f64], stations: &[f64], near: f64) -> Option<Vec<f64>> {
-    let mut stations = stations.to_vec();
-    stations.dedup();
+    let first = |before: &dyn Fn(f64) -> bool| stations.partition_point(|s| looked(before(*s)));
     let placed: Option<Vec<f64>> = knots
         .iter()
         .map(|t| {
-            if stations.contains(t) {
+            if stations.get(first(&|s| s < *t)) == Some(t) {
                 return Some(*t);
             }
-            let mut beside = stations.iter().filter(|s| (**s - t).abs() <= near);
-            match (beside.next(), beside.next()) {
+            let i = first(&|s| s - t < -near);
+            let beside = |i: usize| stations.get(i).filter(|s| **s - t <= near);
+            match (beside(i), beside(i + 1)) {
                 (None, _) => Some(*t),
                 (Some(s), None) => Some(*s),
                 (Some(_), Some(_)) => None,
@@ -151,8 +206,8 @@ fn onto_stations(knots: &[f64], stations: &[f64], near: f64) -> Option<Vec<f64>>
 fn fastest(c: &NurbsCurveRecord) -> Option<f64> {
     let (p, own) = (c.degree as usize, homogeneous(&c.points, c.weights.as_deref()));
     let mut most = 0.0_f64;
-    for q in c.knots.windows(2).filter(|q| q[0] < q[1]) {
-        let c = piece(&c.knots, p, &own, [q[0], q[1]])?;
+    for (k, q) in spans(&c.knots, p, own.len()) {
+        let c = piece(&c.knots, p, &own, k, q)?;
         let (lo, hi) = c.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| (lo.min(h[3]), hi.max(h[3])));
         let leg = c.windows(2).fold(0.0_f64, |m, w| m.max(length(sub(place(&w[1]), place(&w[0])))));
         most = most.max(p as f64 * (hi / lo) * (hi / lo) * leg / (q[1] - q[0]));
@@ -163,7 +218,8 @@ fn fastest(c: &NurbsCurveRecord) -> Option<f64> {
 /// `c`, a closed curve, carried on once round before its start or after its end, where `at` runs
 /// past them. The pieces are its own, moved by its period, their knots on `stations`
 /// ([`onto_stations`]). What the rounding of the knots moves the curve by is no more than a
-/// section is solved to, so what holds for the curve returned holds for `c` gone round.
+/// section is solved to, so what holds for the curve returned holds for `c` gone round. That is of
+/// a curve in one: one whose pieces need not meet at some knot is refused.
 fn carried_round(c: &NurbsCurveRecord, at: [f64; 2], stations: &[f64], what: &str) -> Stated<NurbsCurveRecord> {
     let lost = |why: &str| format!("{what} is closed, and could not be carried round it: {why}");
     let shape = || lost("its knots");
@@ -178,6 +234,15 @@ fn carried_round(c: &NurbsCurveRecord, at: [f64; 2], stations: &[f64], what: &st
     let own = homogeneous(&c.points, c.weights.as_deref());
     let (Some(first), Some(last)) = (own.first().map(|h| h[3]), own.last().map(|h| h[3])) else { return Err(shape()) };
     let inner = c.knots.get(p + 1..n - p - 1).ok_or_else(shape)?;
+    let rising = |x: &[f64]| x.windows(2).all(|w| w[0] <= w[1]);
+    if !rising(&c.knots) || inner.windows(p + 1).any(|w| w.first() == w.last()) {
+        return Err(shape());
+    }
+    if !rising(stations) {
+        return Err(lost("its stations"));
+    }
+    let mut stations = stations.to_vec();
+    stations.dedup();
     let mut breaks = inner.to_vec();
     breaks.dedup();
     let mut most = 0.0_f64;
@@ -192,15 +257,18 @@ fn carried_round(c: &NurbsCurveRecord, at: [f64; 2], stations: &[f64], what: &st
         let exact: Vec<(f64, f64)> = from.iter().map(|x| exact_sum(*x, by)).collect();
         let near = 4.0 * f64::EPSILON * period.max(of[0].abs()).max(of[1].abs());
         let to: Vec<f64> = exact.iter().map(|x| x.0).collect();
-        let to = onto_stations(&to, stations, near).ok_or_else(|| lost("its knots and its stations are too close together to be told apart"))?;
+        let to = onto_stations(&to, &stations, near).ok_or_else(|| lost("its knots and its stations are too close together to be told apart"))?;
         let beside = if by < 0.0 { to.last().is_some_and(|x| *x < of[0]) } else { to.first().is_some_and(|x| *x > of[1]) };
         if !beside {
             return Err(shape());
         }
         most = to.iter().zip(&exact).fold(most, |m, (t, (s, e))| m.max((t - s).abs() + e.abs()));
-        let new = |x: &f64| from.iter().position(|b| b == x).and_then(|i| to.get(i)).copied();
-        let inner: Option<Vec<f64>> = inner.iter().map(new).collect();
-        Ok((inner.ok_or_else(shape)?, new(&far).ok_or_else(shape)?))
+        // As often as the curve has each of its own: `from` in its order, the far end apart.
+        let far = if by < 0.0 { to.first() } else { to.last() };
+        let mut new = to.iter().skip(usize::from(by < 0.0));
+        let of = inner.chunk_by(|x, y| looked(x == y)).map(|same| Some(vec![*new.next()?; same.len()]));
+        let of: Option<Vec<Vec<f64>>> = of.collect();
+        Ok((of.ok_or_else(shape)?.concat(), *far.ok_or_else(shape)?))
     };
     let (mut knots, mut points) = (c.knots.clone(), own.clone());
     if at[0] < of[0] {
@@ -243,7 +311,9 @@ fn carried_round(c: &NurbsCurveRecord, at: [f64; 2], stations: &[f64], what: &st
 /// is not seen not to.
 fn over_nothing(c: &NurbsCurveRecord, q: [f64; 2], positive: bool, what: &str) -> Stated<Vec<H>> {
     let points = homogeneous(&c.points, c.weights.as_deref());
-    let made = piece_within(&c.knots, c.degree as usize, &points, q).ok_or_else(|| format!("{what} could not be followed over {q:?}"))?;
+    let p = c.degree as usize;
+    let made = span_on(&c.knots, p, points.len(), q).and_then(|k| piece_within(&c.knots, p, &points, k, q));
+    let made = made.ok_or_else(|| format!("{what} could not be followed over {q:?}"))?;
     if !made.iter().all(|(h, e)| h[3] > e[3]) {
         return Err(format!("{what} is not seen to keep its weights over 0 where it is carried on over {q:?}"));
     }
@@ -305,19 +375,37 @@ fn lengthened(c: &NurbsCurveRecord, at: [f64; 2], positive: bool, what: &str) ->
 /// section is solved to there.
 type Foot = ([[f64; 2]; 2], f64);
 
+/// How near a section is solved to anywhere over `q`, of the spine `leader` whose piece there
+/// starts at its knot `k`: the spine is no nearer the origin than the box of its points there.
+fn least_solved(leader: &NurbsCurveRecord, spine: &[H], k: usize, q: [f64; 2]) -> Option<f64> {
+    let m: Vec<P3> = piece(&leader.knots, leader.degree as usize, spine, k, q)?.iter().map(place).collect();
+    let least: P3 = std::array::from_fn(|i| {
+        let (lo, hi) = m.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x[i]), hi.max(x[i])));
+        lo.max(-hi).max(0.0)
+    });
+    Some(solved_at(length(least)))
+}
+
+/// `at` cut at those of `knots` inside it.
+fn cut_at<'a>(at: [f64; 2], knots: impl Iterator<Item = &'a f64>) -> Vec<[f64; 2]> {
+    let mut cuts = vec![at[0]];
+    cuts.extend(knots.filter(|t| at[0] < **t && **t < at[1]));
+    cuts.push(at[1]);
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    cuts.windows(2).map(|q| [q[0], q[1]]).collect()
+}
+
 /// Where `foot` is on its support over each part of `at`, of the spine `leader`.
 fn feet(foot: &NurbsCurveRecord, leader: &NurbsCurveRecord, at: [f64; 2]) -> Stated<Vec<Foot>> {
     let bad = || "where its section meets a support could not be followed on it".to_owned();
     let (points, spine) = (homogeneous(&foot.points, foot.weights.as_deref()), homogeneous(&leader.points, leader.weights.as_deref()));
-    let mut cuts = vec![at[0]];
-    cuts.extend(foot.knots.iter().chain(&leader.knots).filter(|t| at[0] < **t && **t < at[1]));
-    cuts.push(at[1]);
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup();
-    let mut found = Vec::with_capacity(cuts.len());
-    for q in cuts.windows(2).map(|q| [q[0], q[1]]) {
+    let (p, m) = (foot.degree as usize, leader.degree as usize);
+    let mut found = Vec::new();
+    for q in cut_at(at, foot.knots.iter().chain(&leader.knots)) {
         let mut range = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
-        for (c, e) in piece_within(&foot.knots, foot.degree as usize, &points, q).ok_or_else(bad)? {
+        let on = span_on(&foot.knots, p, points.len(), q).and_then(|k| piece_within(&foot.knots, p, &points, k, q));
+        for (c, e) in on.ok_or_else(bad)? {
             for (r, x) in range.iter_mut().zip([c[0] / c[3], c[1] / c[3]]) {
                 if !(x.is_finite() && c[3] > e[3]) {
                     return Err(bad());
@@ -325,13 +413,8 @@ fn feet(foot: &NurbsCurveRecord, leader: &NurbsCurveRecord, at: [f64; 2]) -> Sta
                 *r = [r[0].min(x), r[1].max(x)];
             }
         }
-        // The spine is no nearer the origin than the box of its points there.
-        let m: Vec<P3> = piece(&leader.knots, leader.degree as usize, &spine, q).ok_or_else(bad)?.iter().map(place).collect();
-        let least: P3 = std::array::from_fn(|i| {
-            let (lo, hi) = m.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x[i]), hi.max(x[i])));
-            lo.max(-hi).max(0.0)
-        });
-        found.push((range, solved_at(length(least))));
+        let near = span_on(&leader.knots, m, spine.len(), q).and_then(|k| least_solved(leader, &spine, k, q));
+        found.push((range, near.ok_or_else(bad)?));
     }
     Ok(found)
 }
@@ -361,7 +444,8 @@ fn past_its_end(knots: &[f64], degree: u32, lines: &[Vec<H>], q: [f64; 2], start
     let mut far = 0.0_f64;
     let mut ratios = vec![(f64::INFINITY, 0.0_f64); degree as usize + 1];
     for (line, end) in lines.iter().zip(&ends) {
-        for ((h, e), r) in piece_within(knots, degree as usize, line, q)?.into_iter().zip(&mut ratios) {
+        let k = span_on(knots, degree as usize, line.len(), q)?;
+        for ((h, e), r) in piece_within(knots, degree as usize, line, k, q)?.into_iter().zip(&mut ratios) {
             if !(h[3] > e[3]) {
                 return None;
             }
@@ -477,38 +561,39 @@ pub(super) fn round(d: &mut BlendDefinitionRecord, net: &NurbsSurfaceRecord, sho
     // The definition's first parameter is the spine's.
     let at = along(net, d.map.swapped, d.map.a[0], d.map.b[0])?;
     let mut changed = false;
-    // A closed spine is there everywhere, and a law that closes with it: whether it is closed comes
-    // before how much is missing, so the writer and the reader take the same one round, and it is
-    // never made longer. solidcore's go on along their last pieces, so it is handed the pieces they
-    // come to.
-    let round_it = is_closed(&d.leader) && !stands(&d.leader, at, 1.0, false, "the spine").unwrap_or(false);
-    let mut law_too = false;
-    let leader = if round_it {
-        let stations = &d.seeds[0].knots;
-        let whole = gone_round(&d.leader, at, stations, false, "the spine")?;
-        if let RadiusRecord::Law(law) = &mut d.radius
-            && is_closed(law)
-            && run(&law.knots, law.degree, 0.0, 1.0)? == run(&d.leader.knots, d.leader.degree, 0.0, 1.0)?
-        {
-            let round = gone_round(law, at, stations, true, "its radius")?;
-            law_too = true;
-            if short == Short::Refused {
-                *law = round;
-            }
-        }
-        if short == Short::Refused {
-            d.leader = whole.clone();
-            changed = true;
-        }
-        whole
-    } else {
+    // A closed spine is there everywhere, and a law that closes with it. Whether the two are gone
+    // round is one decision, for the writer and the reader and for both of them: closed, and `at`
+    // past the ends by anything at all. How much that is, and what room either has for it, does not
+    // come into it, for the last piece carried on is not where the curve goes. solidcore goes on
+    // along the last pieces, so it is handed the pieces they come to.
+    let own = run(&d.leader.knots, d.leader.degree, 0.0, 1.0)?;
+    let closed = is_closed(&d.leader);
+    let stations = &d.seeds[0].knots;
+    let leader = if !closed {
         changed |= curve(&mut d.leader, at, short, false, "the spine")?;
         d.leader.clone()
+    } else if reaches(own, at, 0.0) {
+        d.leader.clone()
+    } else {
+        gone_round(&d.leader, at, stations, false, "the spine")?
     };
-    if let RadiusRecord::Law(law) = &mut d.radius
-        && !law_too
-    {
-        changed |= curve(law, at, short, true, "its radius")?;
+    if let RadiusRecord::Law(law) = &mut d.radius {
+        let of = run(&law.knots, law.degree, 0.0, 1.0)?;
+        if !(closed && is_closed(law)) {
+            changed |= curve(law, at, short, true, "its radius")?;
+        } else if !reaches(of, at, 0.0) {
+            if of != own {
+                return Err(format!("its net runs over {at:?} of its closed spine, and its radius closes over {of:?}, not the spine's {own:?}"));
+            }
+            let round = gone_round(law, at, stations, true, "its radius")?;
+            if short == Short::Refused {
+                (*law, changed) = (round, true);
+            }
+        }
+    }
+    if short == Short::Refused && closed && !reaches(own, at, 0.0) {
+        d.leader = leader.clone();
+        changed = true;
     }
     for (foot, s) in d.seeds.iter().zip(&mut d.supports) {
         // A foot is where a reader starts to solve, and is not carried on.
@@ -522,6 +607,199 @@ pub(super) fn round(d: &mut BlendDefinitionRecord, net: &NurbsSurfaceRecord, sho
         }
     }
     Ok(changed)
+}
+
+/// How often a part of the spine is halved to see its feet on their supports, and how many
+/// halvings one round is given.
+const FOOT_HALVINGS: usize = 24;
+const MORE_FOOT_HALVINGS: usize = 4096;
+
+/// One direction of a support a foot goes along.
+struct Along<'a> {
+    knots: &'a [f64],
+    degree: usize,
+    /// Where the net starts and ends.
+    ends: [f64; 2],
+    /// Whether the last piece carried on past the net's end is the support still: that of a
+    /// cylinder, a cone, a sphere or a torus that closes that way, whose every piece is on the one
+    /// surface.
+    round: bool,
+}
+
+impl Along<'_> {
+    /// The piece that `[a, b]` leaves by the least, by the knot it starts at.
+    fn piece(&self, [a, b]: [f64; 2]) -> Option<usize> {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let points = self.knots.len().checked_sub(self.degree + 1)?;
+        let out = |[from, to]: [f64; 2]| (from - lo).max(hi - to).max(0.0);
+        spans(self.knots, self.degree, points).min_by(|x, y| out(x.1).total_cmp(&out(y.1))).map(|(k, _)| k)
+    }
+
+    /// How far `[lo, hi]` is past the piece at knot `k`, but where that is the support still.
+    fn past(&self, k: usize, [lo, hi]: [f64; 2]) -> Option<f64> {
+        let (from, to) = (*self.knots.get(k)?, *self.knots.get(k + 1)?);
+        let before = if self.round && from == self.ends[0] { 0.0 } else { from - lo };
+        let after = if self.round && to == self.ends[1] { 0.0 } else { hi - to };
+        // (either may be no number, and then is no answer)
+        (before.is_finite() && after.is_finite()).then(|| before.max(after).max(0.0))
+    }
+}
+
+/// Where a foot is over a part of the spine `h` long, by its box there `on`, its boxes at the two
+/// ends and its rate between them: from each end it has gone no farther than its rate takes it.
+fn between(on: [f64; 2], [a, b]: [[f64; 2]; 2], rate: [f64; 2], h: f64) -> [f64; 2] {
+    let (down, up) = (rate[0].min(0.0) * h, rate[1].max(0.0) * h);
+    // Backwards from the end: a foot that only rises was no higher than where it ends.
+    let lo = on[0].max(a[0] + down).max(b[0] - up);
+    let hi = on[1].min(a[1] + up).min(b[1] - down);
+    let off = 16.0 * f64::EPSILON * (lo.abs().max(hi.abs()) + up - down);
+    [lo - off, hi + off]
+}
+
+/// What is asked of a round's solved feet over one part of its spine.
+enum Seen {
+    /// They stay on their supports.
+    On,
+    /// Not seen: over less of the spine they may be.
+    Unseen,
+    /// At one of its ends they are not seen on them, and no shorter part shows more.
+    Off(String),
+}
+
+/// Whether the feet over `q`, between the sections `a` and `b` solved at its ends, stay on the
+/// piece of each support that they are on, but for `near`, mm.
+fn stay(feet: &Feet<'_>, along: &[[Along<'_>; 2]; 2], q: [f64; 2], [a, b]: [&Stand; 2], spine: usize, near: f64) -> Seen {
+    let (from, to) = (a.feet(), b.feet());
+    let mut pieces = [[0; 2]; 2];
+    for (i, row) in pieces.iter_mut().enumerate() {
+        for (j, k) in row.iter_mut().enumerate() {
+            let Some(on) = along[i][j].piece([from[i][j], to[i][j]]) else { return Seen::Off("a support has no piece there".into()) };
+            *k = on;
+        }
+    }
+    let [Some(first), Some(last)] = [a, b].map(|end| feet.over(end, end, spine, pieces)) else { return Seen::Unseen };
+    // How far past its piece the foot on support `i` may be, mm: over a box no wider than the
+    // one its support's steepest was taken over.
+    let past = |over: &FeetOver, on: [f64; 2], i: usize, j: usize| Some(along[i][j].past(pieces[i][j], on)? * over.speeds[i][j]);
+    let at = |i: usize, j: usize| (["first", "second"][i], ["first", "second"][j]);
+    for i in 0..2 {
+        for j in 0..2 {
+            for (end, s) in [(&first, q[0]), (&last, q[1])] {
+                let off = past(end, end.on[i][j], i, j).filter(|off| off.is_finite());
+                if !off.is_some_and(|off| off <= near) {
+                    let own = end.on[i][j];
+                    if along[i][j].piece(own) != Some(pieces[i][j]) {
+                        // On another piece than the one taken for the whole of the part.
+                        return Seen::Unseen;
+                    }
+                    let ((n, way), on) = (at(i, j), end.on[i][j]);
+                    return Seen::Off(format!("at {s} of its spine its section, as solved, meets its {n} support at {on:?} of the {way} parameter"));
+                }
+            }
+        }
+    }
+    let Some(whole) = feet.over(a, b, spine, pieces) else { return Seen::Unseen };
+    let stays = |i: usize, j: usize| {
+        let (on, ends) = (whole.on[i][j], [first.on[i][j], last.on[i][j]]);
+        // One foot, and not two: the box over the part has those at its ends in it.
+        let one = ends.iter().all(|e| e[0] <= on[1] && on[0] <= e[1]);
+        let on = between(on, ends, whole.rates[i][j], q[1] - q[0]);
+        one && past(&whole, on, i, j).is_some_and(|off| off <= near)
+    };
+    if (0..2).all(|i| (0..2).all(|j| stays(i, j))) { Seen::On } else { Seen::Unseen }
+}
+
+/// Sees that the feet the kernel solves for the round `d`, stated over the whole of `net`
+/// ([`round`]), stay on its supports as they are stated, between the sections it solves too and
+/// not at those alone, and those of each round it is made from. An error is a stop.
+///
+/// Each part of the spine the net runs over is cut at the feet's stations and at the knots of the
+/// spine and the law. The kernel encloses the feet over a part with each support on one piece,
+/// carried on. They are the round's own where they are on that piece, but for what a section is
+/// solved to; where that is not seen the part is halved, and what is still not seen after
+/// [`FOOT_HALVINGS`] is refused.
+pub(super) fn solved(d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> crate::Result<Stated<()>> {
+    for s in &d.supports {
+        if let SupportRecord::Blend(b) = s
+            && let Err(why) = solved(&b.definition, &b.net)?
+        {
+            return Ok(Err(format!("the round it is made from is lost: {why}")));
+        }
+    }
+    let made = super::rebuild::spline(net);
+    let label = BlendDefinition::Procedural(Box::new(d.clone()));
+    match kernel_feet(&label, &made, |feet| stay_on(feet, d, net)) {
+        Ok(seen) => Ok(seen.map_err(|why| format!("its section is not seen to stay on its supports: {why}"))),
+        Err(e) => match crate::body::ops_failure("following a round on its supports", e) {
+            stopped @ crate::KernelError::Stopped(_) => Err(stopped),
+            refused => Ok(Err(format!("its section could not be followed on its supports ({refused})"))),
+        },
+    }
+}
+
+fn stay_on(kernel: &Feet<'_>, d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> Stated<()> {
+    let bad = || "it could not be followed".to_owned();
+    let of = run(&d.seeds[0].knots, d.seeds[0].degree, 0.0, 1.0)?;
+    let at = along(net, d.map.swapped, d.map.a[0], d.map.b[0])?;
+    // What the net runs past the stated feet by is a rounding ([`round`]).
+    let at = [at[0].max(of[0]), at[1].min(of[1])];
+    if !(at[0] < at[1]) {
+        return Err(bad());
+    }
+    fn way(knots: &[f64], degree: usize, round: bool) -> Option<Along<'_>> {
+        let ends = [*knots.get(degree)?, *knots.get(knots.len().checked_sub(degree + 1)?)?];
+        Some(Along { knots, degree, ends, round })
+    }
+    let ways = |i: usize| -> Option<[Along<'_>; 2]> {
+        let turned = match &d.supports[i] {
+            SupportRecord::Nurbs { kind, form, .. } => {
+                use SupportKindRecord::{Cone, Cylinder, Sphere, Torus};
+                matches!(kind, Cylinder | Cone | Sphere | Torus).then_some(form)
+            }
+            SupportRecord::Blend(_) => None,
+        };
+        let [u, v] = kernel.support(i)?;
+        let closes = |second: bool| turned.is_some_and(|form| close(&lines(form, second)));
+        Some([way(u.0, u.1, closes(false))?, way(v.0, v.1, closes(true))?])
+    };
+    let ways = [ways(0).ok_or_else(bad)?, ways(1).ok_or_else(bad)?];
+    let spine = homogeneous(&d.leader.points, d.leader.weights.as_deref());
+    let (knots, p) = kernel.spine();
+    if knots != d.leader.knots.as_slice() || p != d.leader.degree as usize {
+        return Err(bad());
+    }
+    let stand = |k: usize, s: f64| {
+        let m = piece(knots, p, &spine, k, [s, s])?;
+        kernel.stand(s, solved_at(length(place(m.first()?))))
+    };
+    let law: &[f64] = if let RadiusRecord::Law(law) = &d.radius { &law.knots } else { &[] };
+    let mut room = MORE_FOOT_HALVINGS;
+    for q in cut_at(at, d.seeds.iter().flat_map(|s| &s.knots).chain(knots).chain(law)) {
+        let unseen = |q: [f64; 2]| format!("over {q:?} of its spine");
+        let k = span_on(knots, p, spine.len(), q).ok_or_else(|| unseen(q))?;
+        let ends = stand(k, q[0]).zip(stand(k, q[1])).ok_or_else(|| unseen(q))?;
+        let mut left = vec![(q, Rc::new(ends.0), Rc::new(ends.1), 0)];
+        while let Some((q, a, b, depth)) = left.pop() {
+            // The kernel takes the law on the piece the part's middle is on, so that has to be
+            // inside the part.
+            let middle = 0.5 * (q[0] + q[1]);
+            if !(q[0] < middle && middle < q[1]) {
+                return Err(unseen(q));
+            }
+            let near = least_solved(&d.leader, &spine, k, q).ok_or_else(|| unseen(q))?;
+            match stay(kernel, &ways, q, [&a, &b], k, near) {
+                Seen::On => {}
+                Seen::Off(why) => return Err(why),
+                Seen::Unseen => {
+                    room = room.checked_sub(1).filter(|_| depth < FOOT_HALVINGS).ok_or_else(|| unseen(q))?;
+                    let half = Rc::new(stand(k, middle).ok_or_else(|| unseen(q))?);
+                    left.push(([middle, q[1]], half.clone(), b, depth + 1));
+                    left.push(([q[0], middle], a, half, depth + 1));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sees that the spine of a round of an exact class is stated over the whole of `net`, and each
@@ -597,6 +875,73 @@ mod tests {
         assert_eq!(round.knots[2..=6], [-1.1, -0.7, -0.3, 0.1, 0.5]);
         assert_eq!(round.points, [&square.points[..4], &square.points[..]].concat());
         assert!(gone_round(&square, [-1.6, 0.5], &stations, false, "it").unwrap_err().contains("more than once round"));
+    }
+
+    #[test]
+    fn a_long_curve_is_carried_round_without_looking_at_every_station_for_every_knot() {
+        // A spine of as many corners as a large record may well have, with a station at each and at
+        // each of a turn before.
+        let n = 4096_usize;
+        let corner = |i: usize| {
+            let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+            [100.0 * a.det_cos(), 100.0 * a.det_sin(), 0.0]
+        };
+        let knots = [vec![0.0], (0..=n).map(|i| i as f64).collect(), vec![n as f64]].concat();
+        let c = NurbsCurveRecord { dim: 3, points_3d: true, degree: 1, knots, points: (0..=n).map(corner).collect(), weights: None };
+        let stations: Vec<f64> = (0..=2 * n).map(|i| i as f64 - n as f64).collect();
+        looks::taken();
+        let round = carried_round(&c, [-(n as f64), n as f64], &stations, "it").unwrap();
+        let looks = looks::taken();
+        assert_eq!((round.knots.len(), round.knots[1]), (2 * n + 3, -(n as f64)));
+        // 2^13 stations and one: fourteen looks find a place among them, two places at most to a
+        // knot, and one look more to see which knots are the same.
+        assert!(looks > 0 && looks <= (2 * 14 + 1) * (n + 1), "{looks} looks for {n} knots and {} stations", stations.len());
+    }
+
+    #[test]
+    fn a_curve_in_pieces_that_need_not_meet_is_not_carried_round() {
+        let mut c = square(0.0, 1.0);
+        let stations = [-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+        assert!(carried_round(&c, [-4.0, 4.0], &stations, "it").is_ok());
+        // Its corner at 2 twice, a millimetre apart.
+        c.knots.insert(3, 2.0);
+        c.points.insert(3, [2.0, 1.0, 0.0]);
+        assert!(carried_round(&c, [-4.0, 4.0], &stations, "it").unwrap_err().contains("its knots"));
+    }
+
+    #[test]
+    fn a_piece_as_short_as_rounding_is_followed_as_itself() {
+        // From 2 back to 1 between two numbers next to one another, whose middle is the second.
+        let least = 2.0_f64.det_powi(-53);
+        let (a, b) = (0.5 + least, 0.5 + 2.0 * least);
+        let knots = vec![0.0, 0.0, a, b, b + 2.0_f64.det_powi(-20), 1.0, 1.0];
+        let points = [0.0, 2.0, 1.0, 3.0, 4.0].map(|x| [x, 0.0, 0.0]).to_vec();
+        let c = NurbsCurveRecord { knots, points, ..line([0.0; 2], None) };
+        let fastest = fastest(&c).unwrap();
+        assert!(fastest >= 1.0 / (b - a), "1 mm over {}: {fastest}", b - a);
+        let over: Vec<[f64; 2]> = feet(&c, &c, [0.0, 1.0]).unwrap().iter().map(|(on, _)| on[0]).collect();
+        assert_eq!(over[1], [1.0, 2.0], "{over:?}");
+    }
+
+    #[test]
+    fn a_curve_of_weights_closes_by_its_places_wherever_it_is() {
+        // A side out and a side back of 1 mm, its ends `gap` apart, each weight 2.
+        let c = |x: f64, gap: f64| {
+            let points = [[x, 0.0, 0.0], [x, 1.0, 0.0], [x + gap, 0.0, 0.0]];
+            let points = points.iter().map(|p| p.map(|x| 2.0 * x)).collect();
+            NurbsCurveRecord { knots: vec![0.0, 0.0, 0.5, 1.0, 1.0], points, weights: Some(vec![2.0; 3]), ..line([0.0; 2], None) }
+        };
+        let (far, gap) = (2.0_f64.det_powi(30), 2.0_f64.det_powi(-21));
+        assert_eq!((far + gap) - far, gap, "a gap there");
+        for x in [0.0, far] {
+            assert!(is_closed(&c(x, 0.0)), "at {x}");
+            assert!(!is_closed(&c(x, gap)), "{gap} mm apart at {x}");
+        }
+        // Of three times the weight at its end, and still at one place.
+        let mut thirds = c(far, 0.0);
+        thirds.points[2] = [far * 6.0, 0.0, 0.0];
+        thirds.weights = Some(vec![2.0, 2.0, 6.0]);
+        assert!(is_closed(&thirds));
     }
 
     #[test]

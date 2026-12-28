@@ -49,7 +49,7 @@ use solidcraft_kernel_api::neutral::definition::{
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
 
-use super::cover::{Short, exact_round, inner, round};
+use super::cover::{Short, exact_round, inner, round, solved};
 use super::define::{EQUAL_AREA, SAME_END, Stated, class_name, kind_name, net_kind_name, run};
 use super::prove::{edges_on_ball, off_ball, off_wall, turned_by};
 use super::read::{frame, rigid};
@@ -744,7 +744,7 @@ fn net_record(s: &Surface) -> Stated<NurbsSurfaceRecord> {
 }
 
 /// A definition's net as the record's surface.
-fn spline(n: &NurbsSurfaceRecord) -> Surface {
+pub(super) fn spline(n: &NurbsSurfaceRecord) -> Surface {
     let row = (n.v_count as usize).max(1);
     let (u_knots, v_knots) = (n.u_knots.clone(), n.v_knots.clone());
     match &n.weights {
@@ -916,6 +916,31 @@ fn covers(d: &mut BlendDefinition, net: &Surface, short: Short) -> Stated<bool> 
     }
 }
 
+/// Whether the sections the kernel solves for `d`, stated over the whole of `net` ([`covers`]), stay
+/// on its supports ([`solved`]). An exact round's class says nothing of where they meet them, so of
+/// one only the rounds it is made from are asked. An error is a stop.
+fn stays(d: &BlendDefinition, net: &Surface) -> Result<Stated<()>> {
+    let supports = match d {
+        BlendDefinition::Procedural(d) => {
+            return match net_record(net) {
+                Ok(net) => solved(d, &net),
+                Err(why) => Ok(Err(why)),
+            };
+        }
+        BlendDefinition::BlendOffset(o) => return solved(&o.blend.definition, &o.blend.net),
+        BlendDefinition::ExactRound(d) => &d.supports,
+        BlendDefinition::Offset(_) => return Ok(Ok(())),
+    };
+    for s in supports {
+        if let SupportRecord::Blend(b) = s
+            && let Err(why) = solved(&b.definition, &b.net)?
+        {
+            return Ok(Err(format!("the round it is made from is lost: {why}")));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// The definition `surface`, a face's on `net`, as it is to be written: `None` where it is stated
 /// over the whole of the net as it stands; else with its last pieces longer. Where it is changed,
 /// or runs over the start of a closed spine, the kernel has to prove the net to be what the reader
@@ -929,10 +954,15 @@ pub(super) fn as_written(surface: &Surface, net: &Surface) -> Result<Stated<Opti
         Err(why) => return Ok(Err(why)),
     };
     let mut read = long.clone();
-    match covers(&mut read, net, Short::Refused) {
-        Ok(round) if longer || round => {}
-        Ok(_) => return Ok(Ok(None)),
+    let round = match covers(&mut read, net, Short::Refused) {
+        Ok(round) => round,
         Err(why) => return Ok(Err(why)),
+    };
+    if let Err(why) = stays(&read, net)? {
+        return Ok(Err(why));
+    }
+    if !(longer || round) {
+        return Ok(Ok(None));
     }
     let proved = crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || kernel_proves(&read, net))?;
     Ok(match proved {
@@ -1045,6 +1075,11 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
     }
     if let Surface::Blend { definition } = &mut label
         && let Err(why) = covers(definition, &f.surface, Short::Refused)
+    {
+        return Ok(Err(why));
+    }
+    if let Surface::Blend { definition } = &label
+        && let Err(why) = stays(definition, &f.surface)?
     {
         return Ok(Err(why));
     }
