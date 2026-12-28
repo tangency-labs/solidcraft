@@ -942,7 +942,8 @@ fn stays(d: &BlendDefinition, net: &Surface) -> Result<Stated<()>> {
 }
 
 /// The definition `surface`, a face's on `net`, as it is to be written: `None` where it is stated
-/// over the whole of the net as it stands; else with its last pieces longer. Where it is changed,
+/// over the whole of the net as it stands; else with its last pieces longer, or its
+/// radius's knots on the stations they are a rounding from. Where it is changed,
 /// or runs over the start of a closed spine, the kernel has to prove the net to be what the reader
 /// makes of it, within the bound it states: the new points are rounded, and that solidcore goes on
 /// past an end the way the pieces do is only what they are said to be. An error is a stop.
@@ -967,7 +968,7 @@ pub(super) fn as_written(surface: &Surface, net: &Surface) -> Result<Stated<Opti
     let proved = crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || kernel_proves(&read, net))?;
     Ok(match proved {
         Ok(()) => Ok(longer.then(|| Surface::Blend { definition: Box::new(long) })),
-        Err(why) if longer => Err(format!("it ends short of its net, and carried on over the whole of it {why}")),
+        Err(why) if longer => Err(format!("carried on over the whole of its net, its radius's knots on its stations, {why}")),
         Err(why) => Err(format!("it runs over the start of its closed spine, and there {why}")),
     })
 }

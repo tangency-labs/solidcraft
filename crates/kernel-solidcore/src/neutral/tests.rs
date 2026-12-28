@@ -259,14 +259,24 @@ fn same_round(what: &str, a: &BlendDefinitionRecord, b: &BlendDefinitionRecord) 
     assert_eq!((a.sides, a.order, a.thumbweight, a.chamfer), (b.sides, b.order, b.thumbweight, b.chamfer), "{what}: its section");
     assert_eq!(a.map, b.map, "{what}: its map");
     same_or_longer(&format!("{what}: its spine"), &a.leader, &b.leader);
+    let seeds = &b.seeds;
     match (&a.radius, &b.radius) {
         // The kernel works out a round's two sizes, one but for rounding; one crosses.
         (RadiusRecord::Constant { offsets: [a0, a1] }, RadiusRecord::Constant { offsets: [b0, b1] }) => {
             assert!((a0 - b0).abs().max((a1 - b1).abs()) <= (a0 - a1).abs(), "{what}: its sizes");
         }
         // The radius is the curve's x; what else a law's points hold says nothing.
-        (RadiusRecord::Law(a), RadiusRecord::Law(b)) => {
+        (RadiusRecord::Law(law), RadiusRecord::Law(b)) => {
             let sizes = |c: &NurbsCurveRecord| NurbsCurveRecord { points: c.points.iter().map(|p| [p[0], 0.0, 0.0]).collect(), ..c.clone() };
+            // A knot a rounding from a station is written as the station.
+            let near = 4.0 * f64::EPSILON * ends_of(&law.knots).iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+            let mut a = law.clone();
+            for (t, is) in a.knots.iter_mut().zip(&b.knots) {
+                if (*t - is).abs() <= near && seeds[0].knots.contains(is) {
+                    *t = *is;
+                }
+            }
+            let a = &a;
             same_or_longer(&format!("{what}: its law"), &sizes(a), &sizes(b));
         }
         (a, b) => assert_eq!(a, b, "{what}: its size"),
@@ -868,6 +878,42 @@ fn a_varying_round_has_its_laws_radius_at_the_spines_own_parameter() {
         let on_the_wall = (0.0..=6.0).contains(&curve_at(&spine.carrier, t).x);
         if t - ends[0] < rim || ends[1] - t < rim || !on_the_wall { f64::NAN } else { off }
     });
+}
+
+#[test]
+fn a_radius_is_written_with_its_knots_on_the_stations_they_are_a_rounding_from_and_no_others() {
+    let body = crate::fillet_variable(&arch(), v(3.0, 7.0, 5.0), v(0.0, 4.0, 5.0), 0.3, 0.6).unwrap();
+    let (d, net) = procedural(&body);
+    let RadiusRecord::Law(law) = &d.radius else { panic!("a law") };
+    let [first, last] = ends_of(&law.knots);
+    let unit = f64::EPSILON * first.abs().max(last.abs());
+    // The law goes on past what the round needs, with knots there that say nothing here.
+    let stations = &d.seeds[0].knots;
+    let [from, to] = ends_of(stations);
+    let inner = |t: &f64| first.max(from) + 8.0 * unit < *t && *t < last.min(to) - 8.0 * unit;
+    let written = |off: f64| {
+        let mut law = law.clone();
+        let mut moved = 0;
+        for t in law.knots.iter_mut().filter(|t| inner(t)) {
+            let near = stations.iter().copied().min_by(|a, b| (a - *t).abs().total_cmp(&(b - *t).abs())).unwrap();
+            assert!((near - *t).abs() <= 4.0 * unit, "{t} at {near}");
+            (*t, moved) = (near + off, moved + 1);
+        }
+        assert!(moved > 0, "a knot to move");
+        let label = BlendDefinition::Procedural(Box::new(BlendDefinitionRecord { radius: RadiusRecord::Law(law), ..d.clone() }));
+        super::rebuild::as_written(&Surface::Blend { definition: Box::new(label) }, &net).unwrap()
+    };
+    // What the law says at a station is what is written: its knots are stations to the bit.
+    for off in [-3.0 * unit, 3.0 * unit] {
+        let Surface::Blend { definition } = written(off).unwrap().expect("another law") else { panic!("a round") };
+        let BlendDefinition::Procedural(is) = *definition else { panic!("a rolling ball's") };
+        let RadiusRecord::Law(is) = &is.radius else { panic!("a law") };
+        assert!(is.knots.iter().filter(|t| inner(t)).all(|t| stations.contains(t)), "{:?}", is.knots);
+        assert_eq!((&is.points, &is.weights), (&law.points, &law.weights));
+    }
+    for off in [-6.0 * unit, 6.0 * unit] {
+        assert!(written(off).is_err_and(|why| why.contains("its radius has a knot at")), "{off}");
+    }
 }
 
 #[test]
@@ -3311,6 +3357,48 @@ fn feet_are_followed_over_all_of_the_net_and_past_the_stations() {
         one.seeds[i].knots[..k].fill(stations[0] + short);
         one.seeds[1 - i].knots[n - k..].fill(stations[1] - short);
         assert!(super::cover::followed(&one, &net).unwrap().is_err(), "the feet on support {i} start later");
+    }
+}
+
+#[test]
+fn a_spine_that_turns_past_its_stations_under_the_net_is_not_followed() {
+    // The round of a block's straight edge. Its net is taken to run past the one end of its stations by
+    // 5e-10 of them, and the spine to turn off square 2e-10 past it: a knot under the net and at no
+    // station, on whose far side the spine is another piece than the one between the stations.
+    let (d, net) = procedural(&crate::fillet_g2(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap());
+    let net = net_record(&net);
+    let [from, to] = ends_of(if d.map.swapped { &net.v_knots } else { &net.u_knots });
+    let at = |c: &NurbsCurveRecord, t: f64| {
+        assert!(c.weights.is_none());
+        let k = super::prove::span_on(&c.knots, c.degree as usize, c.points.len(), [t, t]).unwrap();
+        super::prove::piece(&c.knots, c.degree as usize, &c.points, k, [t, t]).unwrap()[0]
+    };
+    // The spine goes on past the block. The stations here are the two ends of the round's own net, where
+    // its supports end too.
+    let [first, last] = [from, to].map(|k| d.map.a[0] + d.map.b[0] * k);
+    assert!(first < last);
+    let seeds = d.seeds.clone().map(|c| {
+        let points = vec![at(&c, first), at(&c, last)];
+        NurbsCurveRecord { degree: 1, knots: vec![first, first, last, last], points, ..c }
+    });
+    let on = |t: f64| at(&d.leader, t);
+    let (far, near) = (5e-10 * (last - first), 2e-10 * (last - first));
+    let off = |t: f64| on(t).map(|x| x + 1.0);
+    for (at, knots, points, turn) in [
+        ([first - far, last], [first - far, first - near, last], [off(first), on(first), on(last)], first - near),
+        ([first, last + far], [first, last + near, last + far], [on(first), on(last), off(last)], last + near),
+    ] {
+        let mut d = d.clone();
+        let slope = (at[1] - at[0]) / (to - from);
+        (d.map.a[0], d.map.b[0]) = (at[0] - slope * from, slope);
+        let straight = |knots: Vec<f64>, points: Vec<[f64; 3]>| NurbsCurveRecord { degree: 1, knots, points, ..d.leader.clone() };
+        let plain = straight(vec![at[0], at[0], at[1], at[1]], vec![on(first), on(last)]);
+        let turned = straight(vec![at[0], at[0], knots[1], at[1], at[1]], points.to_vec());
+        (d.leader, d.seeds) = (plain, seeds.clone());
+        assert_eq!(super::cover::followed(&d, &net).unwrap().map(|_| ()), Ok(()), "straight on");
+        d.leader = turned;
+        let said = super::cover::followed(&d, &net).unwrap();
+        assert!(said.as_ref().is_err_and(|why| why.contains(&format!("its spine has a knot at {turn}, "))), "{said:?}");
     }
 }
 

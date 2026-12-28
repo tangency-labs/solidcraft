@@ -106,15 +106,28 @@ pub(super) fn piece_within<const D: usize>(knots: &[f64], p: usize, points: &[[f
     (0..=p).map(|j| polar(knots, p, points, k, &(1..=p).map(|r| if r <= p - j { a } else { b }).collect::<Vec<_>>())).collect()
 }
 
-/// [`piece_within`] without the rounding.
+/// No less than the place of a homogeneous point worked out as `h` is off by, each number of it
+/// within `e`: `x / w - h / v = ((x - h) - (h / v) (w - v)) / w`. No number that is any use where
+/// its weight is not seen to be over 0.
+pub(super) fn out_by(h: &H, e: &H) -> f64 {
+    let weight = h[3] - e[3];
+    if !(weight > 0.0) {
+        return f64::INFINITY;
+    }
+    (length([e[0], e[1], e[2]]) + length([h[0], h[1], h[2]]) / h[3] * e[3]) / weight * (1.0 + ROUNDING)
+}
+
+/// [`piece_within`] without the rounding, for what is compared with nothing.
+#[cfg(test)]
 pub(super) fn piece<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize, over: [f64; 2]) -> Option<Vec<[f64; D]>> {
     Some(piece_within(knots, p, points, k, over)?.into_iter().map(|c| c.0).collect())
 }
 
 /// The knots and control points of a spline whose first piece starts at `lo` and whose last ends
 /// at `hi`, each its own or past it: the same polynomials over longer pieces, with no knot where
-/// they ended. A control point is its piece's polar form at the knots it is under. `None` for a
-/// spline that does not start and end on its first and last control points.
+/// they ended. A control point is its piece's polar form at the knots it is under, rounded: what is
+/// made of it is its own curve, and is to be proved as that. `None` for a spline that does not
+/// start and end on its first and last control points.
 pub(super) fn longer<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], [lo, hi]: [f64; 2]) -> Option<(Vec<f64>, Vec<[f64; D]>)> {
     let n = points.len();
     let sound = p >= 1 && n > p && knots.len() == n + p + 1 && knots.windows(2).all(|w| w[0] <= w[1]);
@@ -425,13 +438,13 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
         .zip(&in_pieces)
         .map(|(q, upto)| Some(([q[0], q[1]], *across_spans.get(upto.first()?.checked_sub(1)?)?)))
         .collect::<Option<_>>()?;
-    let profile: Vec<Vec<(P3, f64)>> = pieces
+    let profile: Vec<Vec<(P3, f64, H)>> = pieces
         .windows(2)
         .zip(&in_pieces)
         .map(|(q, upto)| {
             let k = *profile_spans.get(after(*upto.get(1)?, profile_breaks, b[0] < 0.0)?)?;
-            let c = piece(profile_knots, p, &profile, k, [a[0] + b[0] * q[0], a[0] + b[0] * q[1]])?;
-            Some(c.into_iter().map(|h| (along([h[0], h[1], h[2]], *origin, -h[3]), h[3])).collect())
+            let c = piece_within(profile_knots, p, &profile, k, [a[0] + b[0] * q[0], a[0] + b[0] * q[1]])?;
+            Some(c.into_iter().map(|(h, e)| (along([h[0], h[1], h[2]], *origin, -h[3]), h[3], e)).collect())
         })
         .collect::<Option<_>>()?;
     let k = *axis;
@@ -482,24 +495,32 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
                     sum(v, -cos, side, -sin, k, up * (1.0 + cos)),
                 ]
             };
-            let grid: Vec<Vec<H>> = grid.iter().map(|row| raised(&piece(turning, n, row, on_net, q)?, TURN_DEGREE)).collect::<Option<_>>()?;
+            // The net's lines over the turns, and by line the most any of its numbers is out by.
+            let mut lines = Vec::with_capacity(grid.len());
+            for row in &grid {
+                let made = piece_within(turning, n, row, on_net, q)?;
+                let out = made.iter().fold([0.0_f64; 4], |m, (_, e)| std::array::from_fn(|i| m[i].max(e[i])));
+                lines.push((raised(&made.iter().map(|m| m.0).collect::<Vec<_>>(), TURN_DEGREE)?, out));
+            }
+            // Of a mean of them; twice, for a place a rounding past the piece's ends.
+            let lines_out: H = lines.iter().fold([0.0; 4], |m, (_, e)| std::array::from_fn(|i| m[i].max(2.0 * e[i])));
             for (c, (q, on)) in profile.iter().zip(&pieces_on) {
                 // Six vectors for each of the profile's coefficients, one for each polynomial.
-                let of: Vec<([P3; 6], f64)> = c
+                let of: Vec<([P3; 6], f64, H)> = c
                     .iter()
-                    .map(|(v, w)| {
+                    .map(|(v, w, e)| {
                         let [a0, a1, a2] = turned(along(*v, direction, out * w));
                         let [b0, b1, b2] = turned(direction.map(|x| x * slope * w));
                         let up = rise * w;
-                        ([along(a0, k, up * m), a1, along(a2, k, up * m), along(b0, k, up), b1, along(b2, k, up)], *w)
+                        ([along(a0, k, up * m), a1, along(a2, k, up * m), along(b0, k, up), b1, along(b2, k, up)], *w, *e)
                     })
                     .collect();
                 let (mut apart, mut weight, mut size) = (0.0_f64, 0.0_f64, 0.0_f64);
                 for j in 0..=TURN_DEGREE {
-                    let column: Vec<H> = grid.iter().map(|row| row.get(j).copied()).collect::<Option<_>>()?;
-                    let got = piece(across, p, &column, *on, *q)?;
+                    let column: Vec<H> = lines.iter().map(|(row, _)| row.get(j).copied()).collect::<Option<_>>()?;
+                    let got = piece_within(across, p, &column, *on, *q)?;
                     let share = 1.0 / (1.0 + tau * tau);
-                    for (h, (v, w)) in got.iter().zip(&of) {
+                    for ((h, e), (v, w, of_profile)) in got.iter().zip(&of) {
                         let w = share * w * (basis[0][j] + basis[2][j]);
                         let mut want = [0.0; 3];
                         for (v, b) in v.iter().zip(&basis) {
@@ -509,7 +530,15 @@ fn compared(d: &SweepDefinition, net: &Surface) -> Option<Stated<f64>> {
                         if !(w > 0.0 && h[3] > 0.0) {
                             return None;
                         }
-                        let (e, dw, r) = (length(sub(is, want)) / w, (h[3] - w).abs() / w, length(is) / h[3]);
+                        // What the two are out by: the net's coefficient, and the profile's, turned,
+                        // moved out and raised by its weight, under polynomials no more than 4 in
+                        // all, twice that with the angle on them.
+                        let net_out: H = std::array::from_fn(|i| e[i] + lines_out[i]);
+                        let moved = |e: &H, by: f64| length([e[0], e[1], e[2]]) + by * e[3];
+                        let by = out.abs() + slope.abs() + rise.abs() * (m.abs() + 1.0);
+                        let out = moved(&net_out, length(*origin)) + 8.0 * moved(of_profile, length(*origin) + by);
+                        let weight_out = net_out[3] + of_profile[3];
+                        let (e, dw, r) = ((length(sub(is, want)) + out) / w, ((h[3] - w).abs() + weight_out) / w, length(is) / h[3]);
                         if !(e.is_finite() && dw.is_finite() && r.is_finite()) {
                             return None;
                         }
@@ -618,22 +647,24 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
     if at.windows(2).any(|w| w[1].0 - w[0].0 > p && points.get(w[0].0) != points.get(w[1].0 - p)) {
         return None;
     }
-    let pieces = at.iter().map(|(k, q)| piece(knots, p, &points, *k, *q)).collect::<Option<Vec<_>>>()?;
+    let within = at.iter().map(|(k, q)| piece_within(knots, p, &points, *k, *q)).collect::<Option<Vec<_>>>()?;
+    let pieces: Vec<Vec<H>> = within.iter().map(|c| c.iter().map(|c| c.0).collect()).collect();
     // What the coefficients, taken from `origin` and over `size`, and their weights are out by:
     // they are means of the control points.
     let error = |origin: P3, size: f64| {
         let most = points.iter().fold(0.0_f64, |m, h| m.max((length([h[0], h[1], h[2]]) + length(origin) * h[3]) / size + h[3]));
-        (4 * p + 16) as f64 * f64::EPSILON * most
+        let made = within.iter().flatten().fold(0.0_f64, |m, (_, e)| m.max((length([e[0], e[1], e[2]]) + length(origin) * e[3]) / size + e[3]));
+        made + 16.0 * f64::EPSILON * most
     };
     let (origin, x, y, radii) = match curve {
         Curve::Line { start, end } => {
             let u = unit(sub(*end, *start))?;
             // The distance from a line is convex.
             let (mut off, mut size) = (0.0_f64, 0.0_f64);
-            for h in pieces.iter().flatten() {
+            for (h, e) in within.iter().flatten() {
                 let v = sub([h[0] / h[3], h[1] / h[3], h[2] / h[3]], *start);
                 size = size.max(length(v));
-                off = off.max(length(along(v, u, -dot(v, u))));
+                off = off.max(length(along(v, u, -dot(v, u))) + out_by(h, e));
             }
             // The place S/W along it goes the way (W, S) turns about the origin. From the net's own
             // start and of its own length, so that a piece far along the line is as good as any.
@@ -655,27 +686,33 @@ pub(super) fn off_curve(curve: &Curve, net: &Curve) -> Option<f64> {
     let up = cross(x, y);
     let (mut across, mut round, mut size) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut flats = Vec::with_capacity(pieces.len());
-    for c in &pieces {
-        // In the unit circle's plane: (X, Y, W).
+    let least = radii[0].min(radii[1]);
+    for c in &within {
+        // In the unit circle's plane: (X, Y, W), and what they are out by together.
+        let mut out = Vec::with_capacity(c.len());
         let flat: Vec<P3> = c
             .iter()
-            .map(|h| {
+            .map(|(h, e)| {
                 let v = along([h[0], h[1], h[2]], origin, -h[3]);
-                across = across.max((dot(v, up) / h[3]).abs());
+                across = across.max((dot(v, up) / h[3]).abs() + out_by(h, e));
+                out.push((length([e[0], e[1], e[2]]) + length(origin) * e[3]) / least + e[3]);
                 size = size.max(length(v) / h[3]);
                 [dot(v, x) / radii[0], dot(v, y) / radii[1], h[3]]
             })
             .collect();
         // X² + Y² − W² over W², coefficient by coefficient.
         for k in 0..=2 * p {
-            let (mut f, mut w) = (0.0, 0.0);
+            let (mut f, mut w, mut doubt) = (0.0, 0.0, 0.0);
             for i in k.saturating_sub(p)..=k.min(p) {
                 let (a, b) = (flat.get(i)?, flat.get(k - i)?);
+                let (off_a, off_b) = (*out.get(i)?, *out.get(k - i)?);
+                let most = |a: &P3| a[0].abs() + a[1].abs() + a[2];
                 let c = choose(p, i) * choose(p, k - i) / choose(2 * p, k);
                 f += c * (a[0] * b[0] + a[1] * b[1] - a[2] * b[2]);
                 w += c * a[2] * b[2];
+                doubt += c * (most(a) * off_b + most(b) * off_a + off_a * off_b);
             }
-            let e = (f / w).abs();
+            let e = (f.abs() + 2.0 * doubt) / w;
             if !e.is_finite() {
                 return None;
             }

@@ -792,9 +792,14 @@ a definition made from other surfaces and curves of the model.
   own enclosure of the solved feet over the whole of a part of the spine is held to the piece of the
   support that proof takes there, for every part of what the net runs over, to its very ends. The
   stated feet are where a solve starts and shorten nothing. Where that is not seen, a part is
-  halved, up to a limit; what is still not seen loses the definition by name, and the net builds the
-  face. The spine's knots have to be stations. An exact round says nothing of its feet and is not
-  asked.
+  halved, up to a limit on the additional halvings of one round; what is still not seen loses the
+  definition by name, and the net builds the face. The sections solved at a part's ends and half way
+  have to be in the box over it, which else may be of another solution than the proof's. The knots
+  of the spine and of the radius under the net have to be stations. solidcore's own law may have one a
+  rounding from its station (0 for -8e-17), so the writer puts such a knot, 4 units in the last
+  place of the range off or less, on the station, writes the law so, and has the kernel prove the
+  net against that law. The reader moves none. An exact round says nothing of
+  its feet and is not asked.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.
