@@ -7,6 +7,7 @@ use cad_values::{Loop2, Seg2, Vec2};
 
 use crate::label_place::segments_meet;
 use crate::prelude::*;
+use crate::profile::Seg2Geom;
 use crate::ring::Ring;
 
 /// How much longer than the move itself the way of a corner may be. A corner sharper than about 60°
@@ -137,7 +138,7 @@ fn moved(contour: &[Seg2], by: f64) -> Option<Vec<Seg2>> {
 
 /// Ends `contour` at `to`, by a line where it ends elsewhere.
 fn across_to(contour: &mut Vec<Seg2>, to: Vec2) {
-    if let Some(end) = contour.last().map(|s| s.end())
+    if let Some(end) = contour.last().map(Seg2Geom::end)
         && end != to
     {
         contour.push(Seg2::Line { a: end, b: to });
@@ -303,7 +304,7 @@ fn trimmed(mut contour: Vec<Seg2>, side: f64, by: f64) -> Option<Vec<Seg2>> {
         if area(&dropped) * side < -tiny {
             return None;
         }
-        contour = without_specks(kept, tol)?;
+        contour = without_specks(&kept, tol)?;
     }
     None
 }
@@ -322,13 +323,13 @@ fn without_tight_turn(segment: Seg2, by: f64) -> Seg2 {
 }
 
 /// `contour` without pieces too short to see, their ends joined.
-fn without_specks(contour: Vec<Seg2>, tol: f64) -> Option<Vec<Seg2>> {
+fn without_specks(contour: &[Seg2], tol: f64) -> Option<Vec<Seg2>> {
     let mut out: Vec<Seg2> = contour
         .iter()
         .filter(|s| s.length() > 0.01 * tol)
         .copied()
         .collect();
-    let starts: Vec<Vec2> = out.iter().map(|s| s.start()).collect();
+    let starts: Vec<Vec2> = out.iter().map(Seg2Geom::start).collect();
     for (s, next) in out.iter_mut().zip(starts.iter().cycle().skip(1)) {
         *s = between(s, s.start(), *next);
     }
@@ -432,11 +433,11 @@ mod tests {
         let stroke = polygon(&[(1.0, 0.0), (2.0, 0.0), (2.0, 10.0), (1.0, 10.0)]);
         for loops in [
             stroke.clone(),
-            stroke.iter().rev().map(|s| s.reversed()).collect(),
+            stroke.iter().rev().map(Seg2Geom::reversed).collect(),
         ] {
             let heavy = heavier_glyph(&[loops], 0.25, 10.0, 0.25).unwrap();
             assert!((area(&heavy).abs() - 1.5 * 10.0).abs() < 1e-12);
-            for p in heavy.iter().flatten().map(|s| s.start()) {
+            for p in heavy.iter().flatten().map(Seg2Geom::start) {
                 assert!((p.x - 1.0).abs().min((p.x - 2.5).abs()) < 1e-12, "{p:?}");
                 assert!(p.y.abs().min((p.y - 10.0).abs()) < 1e-12, "{p:?}");
             }
@@ -447,7 +448,7 @@ mod tests {
     fn a_counter_gets_smaller_whichever_way_it_runs() {
         let outer = polygon(&[(0.0, 0.0), (8.0, 0.0), (8.0, 10.0), (0.0, 10.0)]);
         let counter = polygon(&[(2.0, 2.0), (6.0, 2.0), (6.0, 8.0), (2.0, 8.0)]);
-        let back = counter.iter().rev().map(|s| s.reversed()).collect();
+        let back = counter.iter().rev().map(Seg2Geom::reversed).collect();
         for counter in [counter, back] {
             let heavy = moved_out(&[outer.clone(), counter], 0.5).unwrap().0;
             assert!((area(&heavy[..1]) - 9.0 * 11.0).abs() < 1e-12);
@@ -473,7 +474,7 @@ mod tests {
         assert_eq!((by, heavy.len(), heavy[0].len()), (0.3, 1, 7));
         let along_x = 0.3 * 1.01f64.sqrt();
         let floor = 5.0 + (along_x - 0.1) * 10.0;
-        let meets = heavy[0].iter().map(|s| s.start());
+        let meets = heavy[0].iter().map(Seg2Geom::start);
         assert!(
             meets.clone().any(|p| p.dist(Vec2::new(5.0, floor)) < 1e-9),
             "{:?} {floor}",
