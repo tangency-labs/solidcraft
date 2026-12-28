@@ -3422,6 +3422,22 @@ fn midpoint_holds_a_point_halfway_along_an_arc() {
     }
 }
 
+#[test]
+fn moving_a_mirrored_fillet_with_a_midpoint_reaches_the_cursor() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [44.75, 0], [17.576789335255352, 30.65]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start", "fixed": true}));
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 3.15}));
+    run(&mut s, "sketch.point", json!({"point": [41.6, 1.575], "id": "m", "connect": false}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": "m", "line": "a1"}));
+    for (point, to) in [("l2.end", [-17.55, -28.16]), ("l2.end", [77.83, 18.1]), ("l1.end", [69.75, -6.72])] {
+        run(&mut s, "sketch.move_point", json!({"point": point, "to": to}));
+    }
+    let sk = sketch(&s);
+    let end = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(69.75, -6.72)) < 1e-6, "{end:?}");
+}
+
 /// What MidPoint on an arc refuses: a circle, which has no middle, and one of the arc's own
 /// ends, which would shrink the arc to a point.
 #[test]

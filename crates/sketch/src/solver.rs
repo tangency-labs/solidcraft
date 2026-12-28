@@ -4995,6 +4995,7 @@ fn solve_sensed(
         return report;
     }
     let mut turns = settle(sk, &before, false);
+    let mut mirrored = false;
     let mirrors: Vec<(usize, usize, usize)> =
         turns.iter().filter_map(|(arc, t)| if let Turn::Mirror { p, across } = t { Some((*arc, *p, *across)) } else { None }).collect();
     if !mirrors.is_empty() {
@@ -5007,6 +5008,7 @@ fn solve_sensed(
         if again.ok() && again_turns.iter().all(|(_, t)| matches!(t, Turn::Swap)) {
             report = again;
             turns = again_turns;
+            mirrored = true;
         } else {
             *sk = solved;
         }
@@ -5025,17 +5027,20 @@ fn solve_sensed(
         .flat_map(|(arc, _)| before.iter().find(|b| b.arc == *arc).map(|b| b.lines.iter().map(|l| l.2).collect::<Vec<_>>()).unwrap_or_default())
         .collect();
     let mut folded: Vec<String> = over.into_iter().chain(mirrored_still).filter_map(|ci| sk.constraints.get(ci).map(|c| c.id.clone())).collect();
-    // A swap puts the arc on the other side of its chord. Recheck its midpoint and length
-    // against the arc that stays, including after the second solve of a mirrored corner.
+    // A swap changes the length that Equal sees, even after solving a mirrored corner again.
+    // Keep the midpoint check on the first solve only. Applying it to the mirrored solution
+    // can stop a drag short of the cursor in existing sketches.
     for (arc, t) in &turns {
         if !matches!(t, Turn::Swap) {
             continue;
         }
         for (ci, c) in sk.constraints.iter().enumerate() {
-            if matches!(c.kind, ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { b: l, .. } if l == *arc)
-                && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6)
-                && !folded.contains(&c.id)
-            {
+            let measures = match c.kind {
+                ConstraintKind::Midpoint { l, .. } => !mirrored && l == *arc,
+                ConstraintKind::EqualLineArc { b, .. } => b == *arc,
+                _ => false,
+            };
+            if measures && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6) && !folded.contains(&c.id) {
                 folded.push(c.id.clone());
             }
         }
