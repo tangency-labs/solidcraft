@@ -16,6 +16,22 @@ use super::check::whole;
 use super::drawing_view::{LineGroupParam, SheetParam, TangentEdgesParam};
 use super::types::present;
 
+fn first_sheet_border<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) if matches!(s.as_str(), "iso" | "gost") => Ok(Some(s)),
+        _ => Err(serde::de::Error::custom(whole("`first_sheet_border` is \"iso\" or \"gost\""))),
+    }
+}
+
+fn first_sheet_title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if !v.is_null() && !v.as_str().is_some_and(|name| solidcraft_doc::drawing::template::named_block(name).is_some()) {
+        serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
+            .map_err(|e| serde::de::Error::custom(whole(format!("`first_sheet_title_block`: {e}"))))?;
+    }
+    Ok(Some(v))
+}
+
 /// Make a drawing of the design from a template, with ids of its own, and open it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +55,17 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SheetParam")]
     pub first_sheet_paper: Option<SheetParam>,
+    /// The first sheet's drawing border: `"iso"` for ISO 5457 or `"gost"` for GOST 2.104's (the
+    /// template's when not given).
+    #[serde(default, deserialize_with = "first_sheet_border", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub first_sheet_border: Option<String>,
+    /// The first sheet's title block: a definition, a named block such as `"built-in"`,
+    /// `"iso-7200"`, `"compact"`, `"gost-form-1"`, `"gost-form-1-assembly"` or `"gost-form-2a"`, or
+    /// `null` for none (the template's when not given).
+    #[serde(default, deserialize_with = "first_sheet_title_block", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub first_sheet_title_block: Option<Value>,
     /// Starts the first sheet without a title block when true.
     #[serde(default)]
     pub omit_first_sheet_title_block: bool,

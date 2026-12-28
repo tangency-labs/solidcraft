@@ -16,10 +16,11 @@ use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
-use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, template};
+use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, gost, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
+use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
 use solidcraft_geom::drawing_view::ProjectedSide;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
@@ -48,7 +49,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the ISO built-ins and ru for the GOST ones); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; first_sheet_border?: \"iso\" for ISO 5457 or \"gost\" for GOST 2.104's border, instead of the template's; first_sheet_title_block?: a definition, a named block (built-in, iso-7200, compact, gost-form-1, gost-form-1-assembly, gost-form-2a) or null for none, instead of the template's; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the ISO built-ins and ru for the GOST ones); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -190,7 +191,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = s.undo.iter().chain(&s.redo).filter_map(|step| step.part);
     let taken: BTreeSet<u64> = s.doc.drawings.iter().map(|d| d.id).chain(steps).collect();
     let mut d = template::instantiate(&chosen, &name, &taken, &mut s.ids).map_err(fail)?;
-    if (request.omit_first_sheet_title_block || request.first_sheet_name.is_some() || request.first_sheet_paper.is_some())
+    if (request.omit_first_sheet_title_block
+        || request.first_sheet_name.is_some()
+        || request.first_sheet_paper.is_some()
+        || request.first_sheet_border.is_some()
+        || request.first_sheet_title_block.is_some())
         && let Some(sheet) = d.sheets.first_mut()
     {
         let sheet = Arc::make_mut(sheet);
@@ -202,9 +207,23 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             sheet.sheet.orientation = paper.orientation;
             sheet.dpi = paper.dpi;
         }
+        if let Some(border) = request.first_sheet_border.as_deref() {
+            sheet.border = Some(if border == "gost" { gost::border() } else { DrawingBorderProfile::iso() });
+        }
+        if let Some(block) = request.first_sheet_title_block {
+            let block = if block.is_null() {
+                None
+            } else {
+                Some(match block.as_str().and_then(template::named_block) {
+                    Some(made) => made,
+                    None => serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(block)
+                        .map_err(|e| bad(cmd, format!("`first_sheet_title_block`: {e}")))?,
+                })
+            };
+            sheet.set_title_block(block);
+        }
         if request.omit_first_sheet_title_block {
-            sheet.title_block = None;
-            sheet.title_block_overrides.clear();
+            sheet.set_title_block(None);
         }
     }
     if let Some(language) = request.language {

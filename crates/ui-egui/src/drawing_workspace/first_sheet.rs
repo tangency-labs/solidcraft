@@ -4,7 +4,7 @@ use egui::{Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
-use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet, SheetSize};
+use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, Sheet, SheetSize};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -15,6 +15,7 @@ use super::panels::{self, PaperChoice};
 pub(super) struct BlankSheet {
     paper: PaperChoice,
     name: String,
+    border: usize,
     title_block: usize,
 }
 
@@ -24,6 +25,7 @@ impl BlankSheet {
         Self {
             paper: PaperChoice::new(Sheet { size: SheetSize::Standard(size), orientation: Orientation::Landscape }),
             name: String::new(),
+            border: 0,
             title_block: 0,
         }
     }
@@ -195,16 +197,39 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("cmd.drawing_create"), tr!("ui.cancel"), None)
         .show(ctx, can_create(app) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
             panels::sheet_columns(ui, &mut form.paper, |fields, paper| {
-                panels::paper_preview(fields, paper, true, form.title_block == 0);
+                panels::paper_preview(fields, paper, true, form.title_block < panels::NAMED_BLOCKS.len());
                 ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, "Sheet 1");
-                panels::paper_border(fields, paper, Some(&DrawingBorderProfile::iso()));
-                ui_kit::choice_row(
-                    fields,
-                    tr!("ui.drawing_panel.title_block"),
-                    "drawing_first_title_block",
-                    &mut form.title_block,
-                    &[tr!("ui.drawing_panel.built_in"), tr!("ui.drawing_panel.none")],
-                );
+                let border_labels = [panels::standard_border_label("iso", paper), panels::standard_border_label("gost", paper)];
+                let current_border = border_labels.get(form.border).map(String::as_str).unwrap_or(&border_labels[0]);
+                ui_kit::row(fields, tr!("ui.drawing_panel.border"), |ui| {
+                    ui_kit::dropdown_menu(ui, "drawing_first_border", current_border, |ui| {
+                        for (index, label) in border_labels.iter().enumerate() {
+                            if ui_kit::list_picker(ui, &format!("drawing_first_border_{index}"), label, form.border == index).clicked() {
+                                form.border = index;
+                                ui.close();
+                            }
+                        }
+                    })
+                });
+                let none = tr!("ui.drawing_panel.none");
+                let blocks = panels::NAMED_BLOCKS.iter().map(|(name, _)| panels::named_label(name)).chain([none]).collect::<Vec<_>>();
+                let current_block = blocks.get(form.title_block).copied().unwrap_or(none);
+                ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
+                    ui_kit::dropdown_menu(ui, "drawing_first_title_block", current_block, |ui| {
+                        for (index, label) in blocks.iter().enumerate() {
+                            if ui_kit::list_picker(ui, &format!("drawing_first_title_block_{index}"), label, form.title_block == index).clicked() {
+                                form.title_block = index;
+                                // A named block brings its standard's frame; None leaves the chosen frame alone.
+                                if let Some((name, _)) = panels::NAMED_BLOCKS.get(index)
+                                    && let Some(kind) = panels::named_border(name)
+                                {
+                                    form.border = usize::from(kind == "gost");
+                                }
+                                ui.close();
+                            }
+                        }
+                    })
+                });
             });
         });
     if closed || action == ui_kit::Action::Cancel {
@@ -215,9 +240,11 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         && panels::valid_sheet_name(&form.name)
         && let Some(paper) = form.paper.selected()
     {
+        let block = panels::NAMED_BLOCKS.get(form.title_block).map_or(Value::Null, |(name, _)| json!(name));
         let mut params = json!({
             "first_sheet_paper": paper,
-            "omit_first_sheet_title_block": form.title_block != 0,
+            "first_sheet_border": if form.border == 0 { "iso" } else { "gost" },
+            "first_sheet_title_block": block,
         });
         if !form.name.is_empty() {
             params["first_sheet_name"] = json!(form.name);

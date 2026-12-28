@@ -1336,10 +1336,10 @@ impl AddSheet {
 
 /// The blocks a sheet can name (`template::BLOCK_NAMES`), each built once: the menus compare a sheet's block with
 /// them every frame.
-static NAMED_BLOCKS: LazyLock<Vec<(&str, TitleBlock)>> =
+pub(super) static NAMED_BLOCKS: LazyLock<Vec<(&str, TitleBlock)>> =
     LazyLock::new(|| template::BLOCK_NAMES.into_iter().filter_map(|name| Some((name, template::named_block(name)?))).collect());
 
-fn named_label(name: &str) -> &'static str {
+pub(super) fn named_label(name: &str) -> &'static str {
     match name {
         "built-in" => tr!("ui.drawing_panel.built_in"),
         "iso-7200" => tr!("ui.drawing_panel.iso_7200"),
@@ -1381,7 +1381,7 @@ fn standard_border_name(kind: &str) -> &'static str {
     }
 }
 
-fn standard_border_label(kind: &str, paper: Option<Paper>) -> String {
+pub(super) fn standard_border_label(kind: &str, paper: Option<Paper>) -> String {
     let name = standard_border_name(kind);
     match paper.map(|paper| paper.size) {
         Some(SheetSize::Standard(size)) => format!("{name} · {}", size_name(size)),
@@ -1417,7 +1417,7 @@ fn title_block_border(choice: usize) -> Option<usize> {
 
 /// The standard border that goes with a named title block: GOST forms take GOST 2.104, ISO forms
 /// take ISO 5457. None for Inherit, None (the no-block choice) or a custom block.
-fn named_border(name: &str) -> Option<&'static str> {
+pub(super) fn named_border(name: &str) -> Option<&'static str> {
     if !template::BLOCK_NAMES.contains(&name) {
         return None;
     }
@@ -1686,11 +1686,6 @@ pub(super) fn paper_preview(ui: &mut egui::Ui, paper: Option<Paper>, has_border:
         }
     }
     ui.add_space(t.space_8);
-}
-
-pub(super) fn paper_border(ui: &mut egui::Ui, paper: Option<Paper>, border: Option<&DrawingBorderProfile>) {
-    let label = border_label(paper, border);
-    ui.add_enabled_ui(false, |ui| choice(ui, tr!("ui.drawing_panel.border"), 0, &[&label]));
 }
 
 pub(super) struct SheetNotice {

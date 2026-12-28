@@ -378,6 +378,30 @@ fn first_sheet_overrides_apply_in_one_undo_step() {
     assert_eq!(s.undo.len(), undo_steps + 1);
 }
 
+/// A blank first sheet can take GOST's border and Form 1 instead of the ISO template's, in the same
+/// single undo step; an unknown border or block changes nothing.
+#[test]
+fn first_sheet_border_and_title_block_are_chosen_by_name() {
+    let mut s = design();
+    let undo_steps = s.undo.len();
+    let made = run(&mut s, "drawing.create", json!({"first_sheet_border": "gost", "first_sheet_title_block": "gost-form-1"}));
+    let sheet = &open_one(&s).sheets[0];
+    assert_eq!(sheet.border, Some(solidcraft_doc::drawing::gost::border()));
+    assert_eq!(sheet.title_block, Some(solidcraft_doc::drawing::gost::form_1(false)));
+    assert_eq!(made["sheets"][0]["title_block_cells"].as_array().map(Vec::len), Some(63));
+    assert_eq!(s.undo.len(), undo_steps + 1);
+    for (params, why) in [
+        (json!({"first_sheet_border": "ansi"}), "`first_sheet_border` is \"iso\" or \"gost\""),
+        (json!({"first_sheet_title_block": "gost-form-3"}), "`first_sheet_title_block`"),
+    ] {
+        run(&mut s, "drawing.close", json!({}));
+        let (drawings, undo) = (s.doc.drawings.len(), s.undo.len());
+        let refusal = refused(&mut s, "drawing.create", params);
+        assert!(refusal.contains(why), "{refusal}");
+        assert_eq!((s.doc.drawings.len(), s.undo.len()), (drawings, undo));
+    }
+}
+
 /// A template applied to the drawing open: a dry run answers what would change and changes nothing;
 /// applying it is one undo step, and applying it again none. The views the new paper leaves
 /// outside are listed and stay where they were.
