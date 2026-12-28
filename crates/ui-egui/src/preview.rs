@@ -234,6 +234,10 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// The box of each body the ground shadow lies under in place of the `replaced` ones
+    /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
+    /// (a tool shown alone), and the design's bodies keep their shadows.
+    pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
@@ -436,6 +440,8 @@ pub struct PreviewState {
     plugin_inputs: Option<(u64, f64)>,
     /// Bodies the preview stands in for (hidden in the model scene).
     pub replaced: Vec<String>,
+    /// [`Built::casts`] of the preview shown.
+    pub(crate) casts: Option<Vec<Aabb3>>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
@@ -595,6 +601,12 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
+    /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
+    pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
+        self.casts.as_deref().filter(|_| self.active && !self.rolled_back)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -705,6 +717,7 @@ impl PreviewState {
         self.plates.clear();
         self.members.clear();
         self.row_boxes.clear();
+        self.casts = None;
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -874,6 +887,7 @@ impl PreviewState {
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
+                self.casts = b.casts;
                 self.outlines = b.outlines;
                 self.bounds = b.bounds;
                 self.plugin_view = b.plugin_view;
@@ -1751,6 +1765,16 @@ fn places_components(command: &str, params: &Value) -> bool {
         })
 }
 
+/// Whether `command` splits a body by planes into all its pieces, which Keep One Piece then picks
+/// from: an edit of a split reads like a new one.
+fn offers_trim_pieces(command: &str, params: &Value) -> bool {
+    let split = match command {
+        "timeline.redefine" => params.get("params").filter(|_| params.get("command").and_then(Value::as_str) == Some("solid.split_body")),
+        _ => (command == "solid.split_body").then_some(params),
+    };
+    split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1767,6 +1791,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             "sketch.redefine"
                 | "sketch.mirror"
                 | "sketch.move"
+                | "sketch.scale"
                 | "sketch.pattern.rectangular"
                 | "sketch.pattern.circular"
                 | "sketch.offset"
@@ -1800,7 +1825,11 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     // design with components placed away from their frames is shown here too, and still says
     // whether a copy meets its body: without it the dialog never set its operation, and OK set
     // it unseen (#34433).
-    if let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors) {
+    // The pieces to keep come from the evaluation, which only the whole preview below hands on;
+    // it draws them where the view shows them.
+    if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
+        && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
+    {
         let job = job.map(|mut b| {
             if let Some(p) = mirror_of(cmds) {
                 b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
@@ -1929,12 +1958,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
             b.flange_faces = flange_faces(&p.after, &b.flange_corners);
         }
-        let split = if command == "timeline.redefine" && params["command"] == "solid.split_body" {
-            params.get("params")
-        } else {
-            (command == "solid.split_body").then_some(params)
-        };
-        if split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+        if offers_trim_pieces(command, params)
             && let Some(evaluation) = evaluated.as_mut()
             && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
         {
@@ -2237,6 +2261,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2341,6 +2366,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2494,6 +2520,8 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
+    // It is still there, so its shadow is too.
+    b.casts.get_or_insert_default().push(m.bounds());
 }
 
 fn same(a: &Mesh, b: &Mesh) -> bool {
@@ -2601,6 +2629,7 @@ fn build_scene(
     // chamfer, as they are), never with a ghost of the old shape.
     let mut shrunk = Vec::new();
     let mut changed = std::collections::HashSet::new();
+    let mut casts = Vec::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     let mut directions = Vec::new();
@@ -2653,6 +2682,7 @@ fn build_scene(
         // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
+        casts.push(am.bounds());
         let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
         if lost {
             shrunk.push(a.name.clone());
@@ -2831,6 +2861,9 @@ fn build_scene(
         if gone || kept_cutter {
             replaced.push(b.name.clone());
         }
+        if kept_cutter {
+            casts.push(b.mesh().bounds());
+        }
     }
     let sketches = after.sketches.iter().filter_map(|sketch| sketch_changes(before.sketch(sketch.feature), sketch)).collect();
     Built {
@@ -2862,6 +2895,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2889,7 +2923,11 @@ fn mark_grown(
             [y.x as f32, y.y as f32, y.z as f32]
         }
     };
-    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(place(p, true), place(n, false), colour));
+    crate::viewport::mesh_faces(
+        &body.mesh(),
+        |f| grown.faces.contains(&(f as usize)),
+        |_, p, n| sc.xray_tri(place(p, true), place(n, false), colour),
+    );
 }
 
 /// Combine `id`'s target and first tool, the body its placement moves.
@@ -3260,7 +3298,8 @@ mod tests {
         assert!(dialogs::apply_commands(app, &d).is_err());
         let commands = dialogs::preview_commands(app, &d).unwrap();
         assert!(commands[0].1.get("trim_piece").is_none());
-        let mut built = compute_whole(&app.session, &commands, super::colors(app), &[]).unwrap();
+        // As the window computes it: the design has a copy placed 40 mm along Y.
+        let mut built = compute(&app.session, &commands, super::colors(app)).unwrap();
         let evaluation = built.evaluated.as_mut().unwrap();
         evaluation.revision = app.session.revision;
         assert_eq!(evaluation.trim_pieces.len(), 3);
@@ -3279,6 +3318,13 @@ mod tests {
         let apply = dialogs::apply_commands(app, &d).unwrap();
         assert_eq!(apply, dialogs::preview_commands(app, &d).unwrap());
         assert_eq!(apply[0].1["trim_piece"]["sides"], json!([true, false]));
+        // With its piece picked, only that piece is left, x 2 to 7, in both places, 40 apart along Y.
+        let kept = compute(&app.session, &apply, super::colors(app)).unwrap();
+        assert!(kept.error.is_none() && kept.evaluated.is_none());
+        let (min, max) = (kept.bounds.min, kept.bounds.max);
+        for (got, want) in [(min.x, 2.0), (max.x, 7.0), (min.y, 0.0), (max.y, 44.0)] {
+            assert!((got - want).abs() < 1e-6, "{min:?} to {max:?}");
+        }
         let mut changed = d;
         changed.inputs[1].items.swap(0, 1);
         assert!(dialogs::apply_commands(app, &changed).is_err(), "changing plane order invalidates the pick");
@@ -3597,6 +3643,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            casts: None,
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,

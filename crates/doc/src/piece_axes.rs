@@ -261,6 +261,7 @@ mod tests {
             a: Box::new(crate::construct::GeoRef::Plane { plane: on("F2:top#1") }),
             b: Box::new(crate::construct::GeoRef::Edge { at: Vec3::ZERO, name: Some("F2:side:l1|F4:end#2".into()) }),
             old_frame: false,
+            other_bisector: false,
         };
         let plane = crate::PlaneRef::Offset { base: Box::new(deep), distance: crate::Expr::from("5 mm") };
         let mut doc = crate::Document::new("Planes");
