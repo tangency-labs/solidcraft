@@ -31,7 +31,8 @@ fn leaf(node: &Node, bindings: &solidcraft_ui_egui::MenuBindings) -> Option<Item
         Item::action(&id, &present::resolve(&a.label), "").alias(&format!("intent:{}", node.id)).on_if(a.availability == Availability::Enabled);
     item.params = params;
     if let Some(chord) = bindings.standard_chord(node.id.as_str()) {
-        item.shortcut = solidcraft_ui_egui::ui_kit::chord_label_for_platform(chord, true);
+        // AppKit owns these application shortcuts, including Command-Q for Quit.
+        item.shortcut = chord.replacen("Ctrl+", "Cmd+", 1);
     }
     Some(item)
 }
