@@ -70,7 +70,8 @@
 //! (+1 or -1 throughout), so each face's sum enters by its magnitude. The area of a face on a
 //! plane is that inside its edges: how far the area inside its trims, which the cells sum, can
 //! be from it is bounded ([`flat_edges`]) and enters as a fixed term, as a volume's caps do. On
-//! any other surface the area is that inside the trims, and the gaps to the edges do not enter.
+//! any other surface, and where an edge's curve has no NURBS form, the area is that inside the
+//! trims, and the gaps to the edges do not enter.
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
@@ -214,7 +215,8 @@ const IZ: Ivl = Ivl::new(0.0, 0.0);
 /// What an enclosure cost, machine independent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnclosureCounts {
-    /// Cells evaluated, strips included.
+    /// Cells evaluated, strips included (the strips beside a flat face's edges, which an area
+    /// carries as a fixed term, are not counted).
     pub cells: usize,
     /// Cells enclosed by their Taylor model.
     pub taylor: usize,
@@ -465,7 +467,8 @@ pub fn enclose_quantity(
 /// The area of a face on a plane is that inside its edges. Its trims run beside them within the
 /// edges' tolerances, so the enclosure is never narrower than twice the bound on the area
 /// between the two ([`VolumeEnclosure::least`]): a width below it is not reached
-/// ([`EnclosureStop::Floor`]). A face on any other surface is measured inside its trims.
+/// ([`EnclosureStop::Floor`]). A face on any other surface, or with an edge whose curve has no
+/// NURBS form, is measured inside its trims.
 ///
 /// # Errors
 ///
@@ -3989,10 +3992,10 @@ impl<'a> Work<'a> {
         if w.weight.is_area() {
             // an area is the faces' alone: no strips or caps close a surface, but a flat
             // face's edges are where it ends, and its trims run beside them
-            for face in 0..w.faces.len() {
-                let f = w.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?.id;
-                let gap = flat_edges::area_gap(k, b, f)?;
-                w.fixed = w.fixed + Ivl::new(-gap, gap);
+            for face in &w.faces {
+                if let Some(gap) = flat_edges::area_gap(k, b, face.id, &face.cn)? {
+                    w.fixed = w.fixed + Ivl::new(-gap, gap);
+                }
             }
             w.budget = w.refinement_budget();
             return Ok(w);

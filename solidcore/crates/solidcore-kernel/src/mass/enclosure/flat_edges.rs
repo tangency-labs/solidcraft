@@ -26,23 +26,22 @@
 //! the cell with no remainder, and the weights are positive. A trim that is its edge's own image
 //! then has a strip as wide as the rounding, on one cell a piece; enclosing the two curves apart
 //! would leave the width of either enclosure. The edge's tolerance is not read, as it may come
-//! from samples. The curves are read in their NURBS form and the plane by its placement.
+//! from samples. The curves are read in their NURBS form, and the plane in the net the face's
+//! area is integrated on, so both sides of the difference are on one map.
 //!
 //! Deviations: none (not upstream). Bounded work: at most [`STRIP_CELLS`] cells a strip beyond
-//! its knot pieces, no recursion, the kernel's cancel token polled at each edge use.
+//! its knot pieces, no recursion, the kernel's cancel token polled at each cell.
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3, VZ};
-use crate::blend::fillet_section::station::{knot, span};
+use crate::blend::fillet_section::station::{knot, span, Nurbs};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::mass::MassFailure;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::curve_enclosure::ders_basis_flat;
-use crate::surface::plane::Plane;
-use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{Brep, FaceId};
 use crate::{Result, SolidError};
@@ -51,6 +50,10 @@ use super::{defect, inverse_factorial, null_defect, NO_DERIVATIVE, NO_ENTRY, OP}
 
 /// The most cells one strip is cut into beyond its knot pieces.
 const STRIP_CELLS: usize = 256;
+
+/// The most, in its corners' greatest coordinate, a bilinear net's fourth corner is off the
+/// parallelogram's for the net to be a plane's: some roundings of the corners.
+const CORNER_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
 /// A strip is cut until what cutting can still take off its bound is at most this part of it.
 const STRIP_SLACK: f64 = 0.1;
@@ -61,21 +64,18 @@ const STRIP_SLACK: f64 = 0.1;
 const STRIP_ROUNDING: f64 = 1024.0 * f64::EPSILON;
 
 /// A bound, rounded up, on the difference between the area inside the trims of face `f` of `b`,
-/// which exist, and the area inside its edges; 0 for a face that lies on no plane, whose
-/// difference is not bounded here.
+/// which exist, and the area inside its edges, for the face's surface as the net `net` its area
+/// is integrated on; `None` where the difference is not bounded here, and the area stays the one
+/// inside the trims: a net that is not a plane's ([`Plane::of`]), or an edge whose curve has no
+/// NURBS form (a Hermite curve).
 ///
 /// # Errors
 ///
-/// [`SolidError::Unsupported`] for a trim or an edge's curve with no NURBS form;
-/// [`SolidError::Mass`] for a missing link; those of the topology walks and evaluations.
-pub(super) fn area_gap(k: &Kernel, b: &Brep, f: FaceId) -> Result<f64> {
-    let surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutSurface))?;
-    let SurfaceKind::Plane(plane) = surface.kind() else {
-        return Ok(0.0);
+/// [`SolidError::Mass`] for a missing link; [`SolidError::Cancelled`]; those of the topology
+/// walks and evaluations.
+pub(super) fn area_gap(k: &Kernel, b: &Brep, f: FaceId, net: &Nurbs) -> Result<Option<f64>> {
+    let Some(plane) = Plane::of(net) else {
+        return Ok(None);
     };
     let fu = crate::topology::face::p2::upward_faceuse(b, f)?
         .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutFaceuse))?;
@@ -86,7 +86,6 @@ pub(super) fn area_gap(k: &Kernel, b: &Brep, f: FaceId) -> Result<f64> {
         }
         let mut strips = Vec::new();
         for eu in eu1::loopuse_edgeuses(b, lu)? {
-            k.check_cancelled(OP)?;
             let trim = eu1::uv_trim_curve(b, eu)?.0.ok_or_else(|| {
                 null_defect("the edge use has no pcurve though the face's area was read over it")
             })?;
@@ -104,15 +103,17 @@ pub(super) fn area_gap(k: &Kernel, b: &Brep, f: FaceId) -> Result<f64> {
                 .ok_or_else(|| SolidError::mass(OP, MassFailure::EdgeuseWithoutEdge))?;
             let interval = b.edge(e)?.interval;
             let edge = match crate::topology::edge::curve(b, e)? {
-                Some(c) => Some((nurbs_form(c)?, [interval.min(), interval.max()])),
+                Some(c) => match nurbs_form(c)? {
+                    Some(c) => Some((c, [interval.min(), interval.max()])),
+                    None => return Ok(None),
+                },
                 None => None,
             };
-            let pair = Pair {
-                image: Image::about(plane, vertex),
-                trim: nurbs_form(trim)?,
-                edge,
+            let Some(trim) = nurbs_form(trim)? else {
+                return Ok(None);
             };
-            let mut strip = pair.strip()?;
+            let image = plane.about(&trim, vertex);
+            let mut strip = Pair { image, trim, edge }.strip(k)?;
             if eu1::orientation(b, eu)? != OrientType::Same {
                 strip.ends.reverse();
             }
@@ -134,18 +135,15 @@ pub(super) fn area_gap(k: &Kernel, b: &Brep, f: FaceId) -> Result<f64> {
             gap = gap + cone(around);
         }
     }
-    Ok(gap.hi)
+    Ok(Some(gap.hi))
 }
 
-/// A curve's data in its NURBS form.
-fn nurbs_form(c: &Curve) -> Result<NurbsCurve> {
+/// A curve's data in its NURBS form, `None` for a kind that has none.
+fn nurbs_form(c: &Curve) -> Result<Option<NurbsCurve>> {
     if let CurveKind::Line(l) = c.kind() {
-        return NurbsCurve::of(&*l.base_with_nurb()?);
+        return NurbsCurve::of(&*l.base_with_nurb()?).map(Some);
     }
-    NurbsCurve::of(c.b_spline_base().ok_or(SolidError::Unsupported {
-        operation: OP,
-        reason: "a trim or an edge of a flat face with no NURBS form",
-    })?)
+    c.b_spline_base().map(NurbsCurve::of).transpose()
 }
 
 /// `a - b`, enclosed.
@@ -163,6 +161,94 @@ fn cone(around: Ivl) -> Ivl {
     around * around / Ivl::from(4.0)
 }
 
+/// The net of a plane: bilinear, of one weight, its fourth corner the parallelogram's to rounding.
+struct Plane {
+    /// The least u and v, and the net's extent in each.
+    low: [f64; 2],
+    extent: [Ivl; 2],
+    /// The corner at `low`, the sides from it along u and v, and what the fourth corner is off
+    /// the parallelogram's.
+    corner: Point3,
+    sides: [V3<Ivl>; 2],
+    twist: V3<Ivl>,
+}
+
+impl Plane {
+    fn of(net: &Nurbs) -> Option<Self> {
+        let (&[u0, _, u1, _], &[v0, _, v1, _]) = (&net.u[..], &net.v[..]) else {
+            return None;
+        };
+        let &[ax, ay, az, aw, bx, by, bz, bw, cx, cy, cz, cw, dx, dy, dz, dw] = &net.pw[..] else {
+            return None;
+        };
+        let bilinear = [net.p, net.q, net.nu, net.nv] == [1, 1, 2, 2] && u0 < u1 && v0 < v1;
+        if !bilinear || [aw, bw, cw, dw] != [1.0; 4] {
+            return None;
+        }
+        // (the net is u-major: `a` and `b` are its corners at the least u)
+        let [a, b, c, d] = [
+            Point3::new(ax, ay, az),
+            Point3::new(bx, by, bz),
+            Point3::new(cx, cy, cz),
+            Point3::new(dx, dy, dz),
+        ];
+        let sides = [difference(c, a), difference(b, a)];
+        let twist = v_sub(difference(d, c), difference(b, a));
+        let size = [a, b, c, d]
+            .iter()
+            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+            .fold(0.0, f64::max);
+        let flat = [twist.x, twist.y, twist.z]
+            .iter()
+            .all(|t| t.mag() <= CORNER_ROUNDING * size);
+        flat.then(|| Self {
+            low: [u0, v0],
+            extent: [Ivl::from(u1) - Ivl::from(u0), Ivl::from(v1) - Ivl::from(v0)],
+            corner: a,
+            sides,
+            twist,
+        })
+    }
+
+    /// The map over the parameters `trim` runs in, less the point `p`: `S(u, v)` is the corner,
+    /// `u - u0` times the side along u at that v and `v - v0` times the side along v, each side
+    /// enclosed over the control points of the trim, which its points lie between.
+    fn about(&self, trim: &NurbsCurve, p: Point3) -> Image {
+        let range = |axis: usize, low: f64, extent: Ivl| {
+            (trim.pw.chunks_exact(4))
+                .filter_map(|c| Some(Ivl::from(*c.get(axis)?) / Ivl::from(*c.get(3)?)))
+                .reduce(Ivl::hull)
+                .map_or(Ivl::whole(), |x| (x - Ivl::from(low)) / extent)
+        };
+        let ([u0, v0], [along_u, along_v]) = (self.low, self.extent);
+        // (and the net's least sides, which the map starts along)
+        let (at_u, at_v) = (
+            range(0, u0, along_u).hull(Ivl::from(0.0)),
+            range(1, v0, along_v).hull(Ivl::from(0.0)),
+        );
+        let side = |side: V3<Ivl>, across: Ivl, extent: Ivl| {
+            let s = v_add(side, v_scale(self.twist, across));
+            V3 {
+                x: s.x / extent,
+                y: s.y / extent,
+                z: s.z / extent,
+            }
+        };
+        let [side_u, side_v] = self.sides;
+        let (along_u, along_v) = (side(side_u, at_v, along_u), side(side_v, at_u, along_v));
+        let low = v_add(
+            v_scale(along_u, Ivl::from(u0)),
+            v_scale(along_v, Ivl::from(v0)),
+        );
+        Image {
+            about: p,
+            origin: v_sub(difference(self.corner, p), low),
+            along_u,
+            along_v,
+        }
+    }
+}
+
 /// The map of a plane's parameters into space, less a point near the curves read: a face's
 /// distance from the origin then widens no enclosure.
 struct Image {
@@ -173,16 +259,6 @@ struct Image {
 }
 
 impl Image {
-    fn about(plane: &Plane, p: Point3) -> Self {
-        let (at, scale) = (plane.position(), plane.uv_scale());
-        Self {
-            about: p,
-            origin: difference(at.origin(), p),
-            along_u: v_scale(V3::from_vec3(at.x_axis()), Ivl::from(scale.x)),
-            along_v: v_scale(V3::from_vec3(at.y_axis()), Ivl::from(scale.y)),
-        }
-    }
-
     /// The image of a trim's derivatives of all orders (`d[0]` its point).
     fn of(&self, d: &[V3<Ivl>]) -> Vec<V3<Ivl>> {
         d.iter()
@@ -238,30 +314,33 @@ struct Piece {
 }
 
 impl Piece {
-    /// The piece of `c` that `mid` lies on, about `mid`, its points less `about`: taken off each
-    /// control point, so a small curve far from the origin rounds at its own size.
-    fn at(c: &NurbsCurve, mid: f64, about: Point3) -> Result<Self> {
-        let piece = span(&c.u, c.p, c.n, mid);
+    /// The piece of `c` that starts at or before `from`, about `mid`, its points less `about`:
+    /// taken off each control point, so a small curve far from the origin rounds at its own
+    /// size. Its weights are divided by their greatest, so none of their products overflows, and
+    /// a rational control point is held to the two roundings its data went through
+    /// ([`NurbsCurve::of`]).
+    fn at(c: &NurbsCurve, from: f64, mid: f64, about: Point3) -> Result<Self> {
+        let piece = span(&c.u, c.p, c.n, from);
         let first = 4 * piece.checked_sub(c.p).ok_or_else(|| defect(NO_ENTRY))?;
         let controls = (c.pw.get(first..first + 4 * (c.p + 1))).ok_or_else(|| defect(NO_ENTRY))?;
         let basis = ders_basis_flat(&c.u, piece, c.p, Ivl::from(mid), c.p);
-        let less = |x: f64, o: f64, w: f64| {
-            let o = if w == 1.0 {
-                Ivl::from(o)
-            } else {
-                Ivl::from(o) * Ivl::from(w)
-            };
-            Ivl::from(x) - o
-        };
+        let greatest = (controls.chunks_exact(4))
+            .filter_map(|c| c.last().copied())
+            .fold(0.0, f64::max);
         let controls: Vec<[Ivl; 4]> = controls
             .chunks_exact(4)
             .filter_map(|c| match c {
-                &[x, y, z, w] => Some([
-                    less(x, about.x, w),
-                    less(y, about.y, w),
-                    less(z, about.z, w),
-                    Ivl::from(w),
-                ]),
+                &[x, y, z, w] if w == 1.0 && greatest == 1.0 => {
+                    let [x, y, z] = [(x, about.x), (y, about.y), (z, about.z)]
+                        .map(|(x, o)| Ivl::from(x) - Ivl::from(o));
+                    Some([x, y, z, Ivl::from(1.0)])
+                }
+                &[x, y, z, w] => {
+                    let w = Ivl::from(w) / Ivl::from(greatest);
+                    let [x, y, z] = [(x, about.x), (y, about.y), (z, about.z)]
+                        .map(|(x, o)| Ivl::checked(x, x) / Ivl::from(greatest) - Ivl::from(o) * w);
+                    Some([x, y, z, w])
+                }
                 _ => None,
             })
             .collect();
@@ -308,17 +387,18 @@ fn domain(c: &NurbsCurve) -> [f64; 2] {
 }
 
 impl Pair {
-    /// The trim's image and its derivatives to order `n` over `t`, on the knot piece at `mid`.
-    fn trim_at(&self, t: Ivl, n: usize, mid: f64) -> Result<Vec<V3<Ivl>>> {
+    /// The trim's image and its derivatives to order `n` over `t`, on the knot piece that starts
+    /// at or before `from` (a cell's start: its middle may round to the knot it ends at).
+    fn trim_at(&self, t: Ivl, n: usize, from: f64) -> Result<Vec<V3<Ivl>>> {
         let c = &self.trim;
-        let piece = Some(span(&c.u, c.p, c.n, mid));
+        let piece = Some(span(&c.u, c.p, c.n, from));
         let d = curve_derivs_over_about(c, t, n, piece, [0.0; 3])?;
         Ok(self.image.of(&d))
     }
 
-    /// The edge's curve and its derivatives to order `n` over `t`, on the knot piece at `mid`.
-    fn edge_at(&self, c: &NurbsCurve, t: Ivl, n: usize, mid: f64) -> Result<Vec<V3<Ivl>>> {
-        let piece = Some(span(&c.u, c.p, c.n, mid));
+    /// The edge's curve and its derivatives to order `n` over `t`, as [`Pair::trim_at`].
+    fn edge_at(&self, c: &NurbsCurve, t: Ivl, n: usize, from: f64) -> Result<Vec<V3<Ivl>>> {
+        let piece = Some(span(&c.u, c.p, c.n, from));
         let Point3 { x, y, z } = self.image.about;
         curve_derivs_over_about(c, t, n, piece, [x, y, z])
     }
@@ -329,6 +409,7 @@ impl Pair {
 
     /// A bound on a curve's length over `range`, `speed` its derivative over a knot piece.
     fn run(
+        k: &Kernel,
         c: &NurbsCurve,
         range: [f64; 2],
         speed: impl Fn(Ivl, f64) -> Result<V3<Ivl>>,
@@ -336,25 +417,26 @@ impl Pair {
         let mut sum = Ivl::from(0.0);
         for piece in cuts(range, &[c]).windows(2) {
             if let &[a, z] = piece {
-                let along = length(speed(Ivl::new(a, z), 0.5 * (a + z))?);
+                k.check_cancelled(OP)?;
+                let along = length(speed(Ivl::new(a, z), a)?);
                 sum = sum + Ivl::from(along.hi) * (Ivl::from(z) - Ivl::from(a));
             }
         }
         Ok(sum)
     }
 
-    fn trim_run(&self, range: [f64; 2]) -> Result<Ivl> {
-        Self::run(&self.trim, range, |t, mid| {
-            nth(&self.trim_at(t, 1, mid)?, 1)
+    fn trim_run(&self, k: &Kernel, range: [f64; 2]) -> Result<Ivl> {
+        Self::run(k, &self.trim, range, |t, from| {
+            nth(&self.trim_at(t, 1, from)?, 1)
         })
     }
 
-    fn strip(&self) -> Result<Strip> {
+    fn strip(&self, k: &Kernel) -> Result<Strip> {
         let [c0, c1] = domain(&self.trim);
         let (first, last) = (self.trim_point(c0)?, self.trim_point(c1)?);
         let Some((edge, [e0, e1])) = &self.edge else {
             // the trim's whole image closes onto the vertex, the point all is taken about
-            let around = self.trim_run([c0, c1])? + length(first) + length(last);
+            let around = self.trim_run(k, [c0, c1])? + length(first) + length(last);
             let end = |trim| End {
                 trim,
                 edge: VZ,
@@ -368,15 +450,15 @@ impl Pair {
         let (e0, e1) = (*e0, *e1);
         let edge_point = |t: f64| nth(&self.edge_at(edge, Ivl::from(t), 0, t)?, 0);
         let edge_run = |range| {
-            Self::run(edge, range, |t, mid| {
-                nth(&self.edge_at(edge, t, 1, mid)?, 1)
+            Self::run(k, edge, range, |t, from| {
+                nth(&self.edge_at(edge, t, 1, from)?, 1)
             })
         };
         let (t0, t1) = (c0.max(e0), c1.min(e1));
         let (start, stop) = (edge_point(e0)?, edge_point(e1)?);
         if t0.partial_cmp(&t1) != Some(core::cmp::Ordering::Less) {
             // no shared parameters: both curves whole, closed end to end
-            let around = self.trim_run([c0, c1])?
+            let around = self.trim_run(k, [c0, c1])?
                 + edge_run([e0, e1])?
                 + length(v_sub(start, first))
                 + length(v_sub(stop, last));
@@ -391,7 +473,7 @@ impl Pair {
             });
         }
         let end = |trim, edge, rest: [f64; 2], t: f64, own: [f64; 2]| -> Result<End> {
-            let mut open = self.trim_run(rest)? + edge_run(own)?;
+            let mut open = self.trim_run(k, rest)? + edge_run(own)?;
             if rest[0] < rest[1] || own[0] < own[1] {
                 // the strip ends at the shared parameter, short of an end
                 open = open + length(v_sub(edge_point(t)?, self.trim_point(t)?));
@@ -399,7 +481,7 @@ impl Pair {
             Ok(End { trim, edge, open })
         };
         Ok(Strip {
-            area: self.cells(edge, [t0, t1])?,
+            area: self.cells(k, edge, [t0, t1])?,
             ends: [
                 end(first, start, [c0, t0], t0, [e0, t0])?,
                 end(last, stop, [t1, c1], t1, [t1, e1])?,
@@ -409,11 +491,12 @@ impl Pair {
 
     /// The strip's area over the shared parameters `range`: a cell for each piece between the
     /// knots of either curve, the one with the most slack cut in two until the slack is small.
-    fn cells(&self, edge: &NurbsCurve, range: [f64; 2]) -> Result<Ivl> {
+    fn cells(&self, k: &Kernel, edge: &NurbsCurve, range: [f64; 2]) -> Result<Ivl> {
         let mut cells = Vec::new();
         let mut run = 0.0_f64;
         for piece in cuts(range, &[&self.trim, edge]).windows(2) {
             if let &[a, z] = piece {
+                k.check_cancelled(OP)?;
                 let (cell, along) = self.cell(edge, [a, z])?;
                 run += along;
                 cells.push(cell);
@@ -424,6 +507,7 @@ impl Pair {
             (cells.iter()).fold(Ivl::from(0.0), |sum, c| sum + Ivl::from(c.area.hi))
         };
         for _ in 0..STRIP_CELLS {
+            k.check_cancelled(OP)?;
             let (area, slack) = (sum(&cells).hi, cells.iter().map(|c| c.slack).sum::<f64>());
             if slack <= STRIP_SLACK * area || area <= floor {
                 break;
@@ -457,13 +541,13 @@ impl Pair {
         let (up, down) = (Ivl::from(z) - Ivl::from(mid), Ivl::from(mid) - Ivl::from(a));
         let half = Ivl::from(up.hi.max(down.hi));
         // the trim's image and the edge's curve, both less the point all is taken about
-        let mut p = Piece::at(&self.trim, mid, Point3::ZERO)?;
+        let mut p = Piece::at(&self.trim, a, mid, Point3::ZERO)?;
         for (x, w) in p.point.iter_mut().zip(&p.weight) {
             let image = &self.image;
             let along = v_add(v_scale(image.along_u, x.x), v_scale(image.along_v, x.y));
             *x = v_add(v_scale(image.origin, *w), along);
         }
-        let e = Piece::at(edge, mid, self.image.about)?;
+        let e = Piece::at(edge, a, mid, self.image.about)?;
         // `B a - A b`, coefficient by coefficient
         let mut apart = vec![VZ; p.point.len() + e.point.len()];
         for (i, (pp, pw)) in p.point.iter().zip(&p.weight).enumerate() {
@@ -481,17 +565,14 @@ impl Pair {
         }
         let most = most / least;
         let middle = length(nth(&apart, 0)?) / (nth(&p.weight, 0)? * nth(&e.weight, 0)?);
-        let (trim_over, edge_over) = (
-            self.trim_at(over, 1, mid)?,
-            self.edge_at(edge, over, 1, mid)?,
-        );
+        let (trim_over, edge_over) = (self.trim_at(over, 1, a)?, self.edge_at(edge, over, 1, a)?);
         let speed = |d: &[V3<Ivl>]| -> Result<Ivl> { Ok(Ivl::from(length(nth(d, 1)?).hi)) };
         let along = speed(&trim_over)?;
         let half_wide = wide / Ivl::from(2.0);
         let area = Ivl::from(most.hi) * half_wide * (along + speed(&edge_over)?);
         // what the gap and the speeds at the middle sweep: the cell's area to second order
         let at = Ivl::from(mid);
-        let speeds = speed(&self.trim_at(at, 1, mid)?)? + speed(&self.edge_at(edge, at, 1, mid)?)?;
+        let speeds = speed(&self.trim_at(at, 1, a)?)? + speed(&self.edge_at(edge, at, 1, a)?)?;
         let swept = Ivl::from(middle.hi) * half_wide * speeds;
         let cell = Cell {
             range: [a, z],
@@ -524,12 +605,24 @@ mod tests {
     use super::super::{
         enclose_face_area, enclose_face_area_relative, EnclosureStop, VolumeEnclosure,
     };
-    use super::area_gap;
+    use super::{area_gap, Pair, Plane};
+    use crate::blend::fillet_section::certificate::NurbsCurve;
+    use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
+    use crate::curve::curve::Curve;
+    use crate::curve::hermite_curve::HermiteCurve;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::kernel::Kernel;
     use crate::math::{Point3, Vec3, PI};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::{Brep, EdgeId, FaceId};
+    use crate::SolidError;
+
+    /// The bound of face `f` on the net its area is integrated on.
+    fn gap(k: &Kernel, b: &Brep, f: FaceId) -> crate::Result<Option<f64>> {
+        let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+        let net = Nurbs::of(&as_b_spline(k, surface).unwrap().unwrap()).unwrap();
+        area_gap(k, b, f, &net)
+    }
 
     /// The edges of face `f`.
     fn edges(b: &Brep, f: FaceId) -> Vec<EdgeId> {
@@ -637,7 +730,124 @@ mod tests {
             let mut b = create_cylinder(&mut k, Point3::ZERO, r, 8.0).unwrap();
             let ends = [0.0, 8.0].map(|z| reaches(&k, &mut b, z, PI * r * r));
             let side = b.faces().ids().find(|f| !ends.contains(f)).unwrap();
-            assert_eq!(area_gap(&k, &b, side).unwrap(), 0.0);
+            assert_eq!(gap(&k, &b, side).unwrap(), None);
+        }
+    }
+
+    /// An edge whose curve has no NURBS form (a Hermite curve along the same segment) leaves its
+    /// face measured inside its trims, as it was before the edges were read: not refused.
+    #[test]
+    fn a_face_with_a_hermite_edge_is_enclosed_over_its_trims() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let f = face_at(&k, &b, 10.0);
+        let e = edges(&b, f)[0];
+        let [p, q] = (b.edge(e).unwrap().vertices).map(|v| b.vertex(v).unwrap().point);
+        let hermite = Curve::from(HermiteCurve::new(p, q - p, q, q - p, 3));
+        b.edge_mut(e).unwrap().curve = Some(hermite);
+        assert_eq!(gap(&k, &b, f).unwrap(), None);
+        let found = enclose_face_area(&k, &mut b, &[f], 1e-8).unwrap();
+        assert_eq!(found.stop, EnclosureStop::Reached, "{found:?}");
+        holds(&found, 100.0, 1e-8);
+    }
+
+    /// A cancelled kernel stops the bound: on a face with a gap to refine.
+    #[test]
+    fn a_cancelled_bound_returns_cancelled() {
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 8.0).unwrap();
+        let f = face_at(&k, &b, 0.0);
+        let e = edges(&b, f)[0];
+        move_edge(&k, &mut b, e, Vec3::ZERO, Some(Vec3::new(1.1, 1.1, 1.1)));
+        assert!(gap(&k, &b, f).unwrap().is_some_and(|g| g > 0.0));
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let r = gap(&k, &b, f);
+        assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+    }
+
+    /// A quarter circle and its trim on the unit square's plane, 1e-3 apart along x, each `pi / 2`
+    /// long: the strip's bound is `1e-3 pi / 2`, stated to a tenth. Scaling every weight of either
+    /// curve by 1e200, which moves no point of it, leaves it finite and the same to rounding.
+    #[test]
+    fn a_strip_does_not_depend_on_its_weights_scale() {
+        let arc = |shift: f64, scale: f64| {
+            let s = 0.5_f64.sqrt();
+            let points = [[1.0, 0.0, 1.0], [1.0, 1.0, s], [0.0, 1.0, 1.0]];
+            NurbsCurve {
+                p: 2,
+                n: 3,
+                u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                pw: (points.iter())
+                    .flat_map(|&[x, y, w]| [(x + shift) * w, y * w, 0.0, w].map(|c| c * scale))
+                    .collect(),
+            }
+        };
+        let square = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+                .iter()
+                .flat_map(|&[x, y]| [x, y, 0.0, 1.0])
+                .collect(),
+        };
+        let k = Kernel::default();
+        let strip = |trim: f64, edge: f64| {
+            let trim = arc(0.0, trim);
+            let image = Plane::of(&square).unwrap().about(&trim, Point3::ZERO);
+            let pair = Pair {
+                image,
+                trim,
+                edge: None,
+            };
+            pair.cells(&k, &arc(1e-3, edge), [0.0, 1.0]).unwrap().hi
+        };
+        let one = strip(1.0, 1.0);
+        let exact = 1e-3 * PI / 2.0;
+        assert!(exact <= one && one <= 1.12 * exact, "{one}");
+        for (trim, edge) in [(1e200, 1.0), (1.0, 1e200), (1e200, 1e-200)] {
+            let scaled = strip(trim, edge);
+            assert!((scaled - one).abs() <= 1e-9 * one, "{scaled} for {one}");
+        }
+    }
+
+    /// A net whose corners are no parallelogram is not a plane's, and one whose are is read as it
+    /// stands, whatever parameters it runs over.
+    #[test]
+    fn a_plane_is_read_from_its_nets_corners() {
+        let net = |dx: f64| Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![2.0, 2.0, 4.0, 4.0],
+            v: vec![-1.0, -1.0, 0.0, 0.0],
+            pw: [[0.0, 0.0], [0.0, 3.0], [0.5, 0.0], [0.5 + dx, 3.0]]
+                .iter()
+                .flat_map(|&[x, y]| [x, y, 7.0, 1.0])
+                .collect(),
+        };
+        assert!(Plane::of(&net(1e-3)).is_none());
+        let trim = super::super::segment([3.0, -1.0], [4.0, 0.0]).unwrap();
+        let image = Plane::of(&net(0.0)).unwrap().about(&trim, Point3::ZERO);
+        let pair = Pair {
+            image,
+            trim,
+            edge: None,
+        };
+        for (t, at) in [(0.0, [0.25, 0.0, 7.0]), (1.0, [0.5, 3.0, 7.0])] {
+            let p = pair.trim_point(t).unwrap();
+            for (x, at) in [p.x, p.y, p.z].into_iter().zip(at) {
+                assert!(
+                    x.lo <= at && at <= x.hi && x.hi - x.lo < 1e-13,
+                    "{x:?} {at}"
+                );
+            }
         }
     }
 }
