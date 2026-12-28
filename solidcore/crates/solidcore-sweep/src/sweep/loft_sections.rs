@@ -563,10 +563,12 @@ fn cut_gap(s: &Seg2) -> f64 {
     }
 }
 
-/// `t` held inside `s` for a cut: [`cut_gap`] from its ends, and never at them.
-fn held_inside(s: &Seg2, t: f64) -> f64 {
+/// `t` held inside `s` for a cut: [`cut_gap`] from its ends, and never at them. `None` where that
+/// leaves no room, or `t` is not a number.
+fn held_inside(s: &Seg2, t: f64) -> Option<f64> {
     let (gap, (least, most)) = (cut_gap(s), RATIONAL_CUTS);
-    t.clamp(least.max(gap), most.min(1.0 - gap))
+    let (low, high) = (least.max(gap), most.min(1.0 - gap));
+    (low <= high && !t.is_nan()).then(|| t.max(low).min(high))
 }
 
 /// A homogeneous span split at `t` by de Casteljau: its left and right control points.
@@ -1352,7 +1354,7 @@ impl Cursor<'_, '_> {
             let next = wrap(self.seg + 1, n);
             if d < self.before + l || next == wrap(self.end, n) {
                 let s = self.side.segs.get(self.seg)?;
-                return Some((self.seg, held_inside(s, param_at(s, d - self.before, l))));
+                return Some((self.seg, held_inside(s, param_at(s, d - self.before, l))?));
             }
             self.before += l;
             self.seg = next;

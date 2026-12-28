@@ -784,17 +784,28 @@ fn a_weighted_profile_tapers_past_its_bend() {
 }
 
 /// A thin wall 5 mm inside a weighted curve whose tightest bend is 4.13 mm has no inner side of its
-/// own, and builds along 24 chords, with the volume 0.75.0 gives for those chords.
+/// own there, and builds along 24 chords, whichever way the curve is drawn, with the volume 0.75.0
+/// gives for those chords. By hand the wall fills the dome: every point under the curve is within
+/// 5 mm of a side, so 708.03; the chords at the two ends lean and let it out by a little over 1%.
+/// Outside the same curve the wall has its exact side. An arc of that radius builds as well.
 #[test]
 fn a_thin_wall_thicker_than_a_weighted_curves_bend_builds() {
-    let mut s = crate::session();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
     let points = [[0, 0], [0, 10], [10, 10], [10, 0]];
-    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Open", "distance": 10, "thin": true, "thickness": 5, "side": "inside", "body_name": "T"}));
-    let got = volume_of(&mut s, "T");
-    assert!((got - 716.0397).abs() < 1e-2, "{got}");
+    let back = [[10, 0], [10, 10], [0, 10], [0, 0]];
+    for points in [points, back] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+        run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Open", "distance": 10, "thin": true, "thickness": 5, "side": "inside", "body_name": "T"}));
+        let got = volume_of(&mut s, "T");
+        assert!((got - 716.0397).abs() < 1e-2, "{points:?}: {got}");
+        assert!(got > 708.03 && got < 708.03 * 1.012, "{points:?}: {got} by hand");
+        run(&mut s, "solid.extrude", json!({"sketch": "Open", "distance": 10, "thin": true, "thickness": 5, "side": "outside", "body_name": "O"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["O"]}));
+        let faces = m["bodies"][0]["faces"].as_u64().unwrap();
+        assert_eq!(faces, 6, "{points:?}: the exact side is kept: {m}");
+    }
 }
 
 /// A member with a weighted profile coped onto another keeps the weld gap: V runs up from the
