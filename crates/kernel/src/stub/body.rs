@@ -415,6 +415,12 @@ impl Body {
         refused("the centres of the faces' meshes")
     }
 
+    /// Where the centres of [`Body::mesh_face_centres`] can lie; none (counted) in the stub build.
+    #[must_use]
+    pub fn mesh_face_centre_balls(&self, _faces: &[usize], _tol: f64) -> Option<Vec<(Vec3, f64)>> {
+        unanswered("Body::mesh_face_centre_balls", None)
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
@@ -496,6 +502,14 @@ impl Body {
     /// The stub's refusal: no kernel meshes its edges.
     pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
         refused("the edges of the body as polylines")
+    }
+
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
     }
 
     /// Where the line through `through` along `direction` meets face `face_index`.
@@ -2435,6 +2449,14 @@ pub fn offset_surface_with(
     _tolerance: f64,
     _corners: solidcraft_kernel_api::OffsetCorners,
 ) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
+    refused("offset")
+}
+
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
     refused("offset")
 }
 

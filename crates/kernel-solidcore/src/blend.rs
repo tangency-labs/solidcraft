@@ -194,19 +194,21 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    then_at_end_rims(|| {
-        let mut gone = Vec::new();
-        let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
-            .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
-            .map(|(b, dropped)| {
-                gone = dropped;
-                b
-            });
-        let one = |b: &Body| crate::blend_smlib::fillet_g2(b, edges, radius);
-        let straight = |b: &Body, made: Body| straight_over_mouths(b, made, edges, (Reaches::Round(radius), Beside::Read), &one);
-        let plain = plain.and_then(|made| straight(body, made));
-        let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
-        Ok((b, gone))
+    or_hole_named(body, edges, ("fillet", radius), |body| {
+        then_at_end_rims(|| {
+            let mut gone = Vec::new();
+            let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
+                .and_then(|(b, dropped)| Ok((joined(body, closed(body, b)?)?, dropped)))
+                .map(|(b, dropped)| {
+                    gone = dropped;
+                    b
+                });
+            let one = |b: &Body| crate::blend_smlib::fillet_g2(b, edges, radius);
+            let straight = |b: &Body, made: Body| straight_over_mouths(b, made, edges, (Reaches::Round(radius), Beside::Read), &one);
+            let plain = plain.and_then(|made| straight(body, made));
+            let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
+            Ok((b, gone))
+        })
     })
 }
 
@@ -386,8 +388,10 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
-    let out = then_at_end_rims(|| fillet_or_in_turn(body, edges, radius, turn));
-    let out = unless_overlapping(body, edges, radius, out);
+    let out = or_hole_named(body, edges, ("fillet", radius), |b| {
+        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
+        unless_overlapping(b, edges, radius, out)
+    });
     op.end(&out);
     out
 }
@@ -1037,6 +1041,89 @@ fn carried_on_round(
     carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
 }
 
+thread_local! {
+    /// How often [`carried_on_found`] found no blend on this thread past the end of a face that turns
+    /// back smoothly there ([`solidcore_ops::CarriedFace::turn`]).
+    static STOPPED_PAST_TURNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The blend of `edges` that `blend` makes of `body`, `what` in words, and where it is refused with a
+/// hole beside its edge in the way, a refusal that says so (#42428). Only where the blend runs past the
+/// end of a face that turns back smoothly there ([`STOPPED_PAST_TURNS`]): it is built only with nothing
+/// in its way, and the refusal then names the largest size under the hole, or none, though larger ones
+/// build. That the hole can be made after the blend is tried, not assumed: the body with the holes near
+/// its edge closed is blended once. Where that builds, the refusal names the hole and no size. Where it
+/// doesn't, a refusal as too large keeps its words but for the size, which may be the one under the hole,
+/// and any other says that the blend doesn't build at this size. Not asked in a search for a size, which
+/// reads a refusal only for where to look next. `reach`: the blend's radius or larger distance.
+pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str, f64), blend: impl Fn(&Body) -> Result<T>) -> Result<T> {
+    let stopped = || STOPPED_PAST_TURNS.with(std::cell::Cell::get);
+    let counted = stopped();
+    let e = match blend(body) {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => e,
+        out => return out,
+    };
+    if stopped() == counted || solidcore_ops::estimated_sizes() || solidcore_ops::session::tries_sizes() || cancelled() {
+        return Err(e);
+    }
+    // the proofs may build the blend, or the one without the holes, where the fast run does not
+    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+        crate::rigor::worded_by_rigor();
+        if crate::rigor::certified_retry_follows() {
+            return Err(e);
+        }
+    }
+    let code = crate::failure::code_for(&e);
+    // Deliberate: where the holes can't be read, the refusal is the one it was.
+    let holes = holes_near(body, edges, reach).unwrap_or_default();
+    let Some([x, y, z]) = holes.first().map(|hole| hole.at) else {
+        return Err(crate::failure::remember(e, code));
+    };
+    let builds = builds_without(body, &holes, blend).is_ok();
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("blend"));
+    }
+    let (at, count) = (format!("({x:.3}, {y:.3}, {z:.3})"), holes.len());
+    let why = match (builds, count) {
+        (true, 1) => format!("the hole at {at} is in the way of the {what}, which builds without it: make the hole after the {what}"),
+        (true, _) => format!(
+            "a hole is in the way of the {what}, which builds without the {count} holes near its edge, the first at {at}: make them after the {what}"
+        ),
+        (false, _) => match e {
+            KernelError::TooLarge(why) => {
+                let why = without_fit_note(&why);
+                why.split_once("; the geometry limits the ").map_or(why.as_str(), |(cause, _)| cause).to_owned()
+            }
+            _ => format!("the {what} does not build at this size beside the hole at {at}"),
+        },
+    };
+    Err(crate::failure::remember(KernelError::Failed(why), code))
+}
+
+/// The holes that come out near `edges` ([`solidcore_ops::open_holes_ordered`]).
+fn holes_near(body: &Body, edges: &[Vec3], reach: f64) -> Result<Vec<solidcore_ops::OpenHole>> {
+    let Some(form) = body.ops_body() else { return Ok(Vec::new()) };
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    let (ops, order) = &*form;
+    solidcore_ops::open_holes_ordered(ops, order, &picked, reach).map_err(|e| crate::body::ops_failure("blend", e))
+}
+
+/// Whether `blend` builds on `body` with `holes` closed, all at once: its failure, or that of closing
+/// them.
+fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl Fn(&Body) -> Result<T>) -> Result<()> {
+    let mut closed = body.clone();
+    for hole in holes {
+        // each closing gives the faces other numbers
+        let points = hole.faces.iter().map(|&f| body.point_inside_face(f)).collect::<Result<Vec<_>>>()?;
+        let faces: Vec<usize> = closed.faces_at_points(&points)?.into_iter().flatten().collect();
+        closed = crate::delete_face::delete_faces(&closed, &faces)?;
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("blend"));
+        }
+    }
+    crate::validation::validating(crate::Validation::EachStep, || blend(&closed)).0.map(drop)
+}
+
 /// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`, for a
 /// blend of `reach`.
 ///
@@ -1083,6 +1170,9 @@ fn carried_on_found(
         if passed_over.get() || !matches!(carried, Ok(Some(_))) {
             lost.set(lost.get().or(first));
         }
+    }
+    if found.iter().any(|c| c.turn.is_some()) && !(matches!(carried, Ok(Some(_))) && lost.get().is_none()) {
+        STOPPED_PAST_TURNS.with(|n| n.set(n.get().saturating_add(1)));
     }
     match carried {
         Ok(Some(c)) if lost.get().is_none() => Ok(Some(carried_over_body(c, body, e))),
@@ -2684,7 +2774,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
     op.note("distance", &distance);
-    let out = chamfer_carrying_face_tried(body, edges, distance);
+    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance));
     op.end(&out);
     out
 }
@@ -2803,7 +2893,8 @@ fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide
     op.note("picks", &edges.len());
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
-    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first);
+    let reach = chamfer_reach(d1, side);
+    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first));
     op.end(&out);
     out
 }
