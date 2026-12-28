@@ -2630,10 +2630,15 @@ mod tests {
         }
         let file = format!(r"{private}\b.sc");
         // The local folder that became a link, and the same link named through the share under the
-        // server's other name (where the system follows it).
+        // server's other name. Windows follows a link that lies on a share itself only where it is
+        // set to; elsewhere that folder is not there at all, and is turned down for that.
         for given in [link.clone(), on("127.0.0.1", "approved").into()] {
             let scope = super::PathScope::of_agent([], [given.clone()]);
             assert!(scope.roots().is_empty(), "{given:?}: {scope:?}");
+            let why = &scope.rejected().first().unwrap_or_else(|| panic!("{given:?}: nothing says why")).reason;
+            let followed = std::fs::read_dir(&given).is_ok();
+            assert!(followed || given != link, "{given:?} is a link to a folder that can be read");
+            assert_eq!(why.contains("leads to a network folder"), followed, "{given:?}: {why}");
             assert!(scope.check(&file).is_err(), "{given:?}");
         }
         let named = super::PathScope::of_agent([], [private.into()]);
