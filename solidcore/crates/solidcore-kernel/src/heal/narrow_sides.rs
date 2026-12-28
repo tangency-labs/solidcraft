@@ -258,7 +258,9 @@ fn edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
 /// ends, stays clear of everything they do not bound: an edge's tube along its whole length
 /// ([`edge_tube_reaches_trimmed`]) and a vertex's ball ([`vertex_ball_reaches`]). A place is where a
 /// side's corners were and the tolerance they were given: a corner moved by less than half of it,
-/// and no other vertex is within two ([`narrow_sides`]). A proof that fails counts as reaching. Asked of
+/// and no other vertex is within two ([`narrow_sides`]). A proof that fails counts as reaching. The proof
+/// for a tube passes over the faces and edges that share a vertex with its edge, as it does for the
+/// tolerance heal and the check, so one that turns back to the middle of the edge is not found. Asked of
 /// the healed B-rep, where each of the side's ends is one vertex: before, its corners lie in each
 /// other's balls. Only what the proofs keep in `b` is written, so `b` should be a copy.
 ///
