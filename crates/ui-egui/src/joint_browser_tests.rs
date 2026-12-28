@@ -2395,7 +2395,14 @@ fn an_aws_plug_welds_symbol_is_sized_by_its_hole_and_follows_it() {
         assert!(saved.as_ref().is_some_and(|s| s.arrow_side.as_ref().is_some_and(|side| side.size.is_none())), "{saved:?}");
         assert_eq!(caption(&h), sizes[0], "{standard}");
         h.app.run("parameters.change", json!({"name": "hole_d", "expression": "14 mm"})).unwrap();
-        // (once the view has built the bead in the larger hole)
+        // no size while the bead is still the one in the smaller hole, nor from a bead a scratch
+        // copy built on parts of its own; then the larger hole's, once the view has built it
+        let unsized_ = "W1 ⊓";
+        assert_eq!(caption(&h), unsized_, "{standard}, the bead not built again yet");
+        let mut scratch = h.app.session.scratch();
+        scratch.execute("parameters.change", &json!({"name": "hole_d", "expression": "16 mm"})).unwrap();
+        scratch.with_weld_beads(scratch.world_state().unwrap());
+        assert_eq!(caption(&h), unsized_, "{standard}, a scratch copy's bead");
         crate::open_meshing::shown_world(&h.app);
         assert_eq!(caption(&h), sizes[1], "{standard}, the hole made larger");
         assert_eq!(h.app.session.doc.welds[0].symbol, saved, "the saved symbol is as it was");

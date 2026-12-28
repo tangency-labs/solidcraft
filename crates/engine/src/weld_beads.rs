@@ -314,6 +314,23 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     changed.iter().all(|c| clear(&c.body, region))
 }
 
+/// [`untouched`], with the worlds it said yes of remembered in `built`.
+fn current_on(built: &mut Built, model: &Arc<ModelState>) -> bool {
+    if built.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, model))) {
+        return true;
+    }
+    let now = untouched(built, model);
+    if now && !Arc::ptr_eq(&built.model, model) {
+        // the few worlds the view draws in turn; a dropped one is let go
+        built.seen.retain(|w| w.strong_count() > 0);
+        if built.seen.len() >= SEEN_WORLDS {
+            built.seen.remove(0);
+        }
+        built.seen.push(Arc::downgrade(model));
+    }
+    now
+}
+
 /// The bodies that changed from `before` to `now` (moved, edited, added, removed): each as it is
 /// now, or as it was where it is gone.
 fn changed<'a>(before: &'a ModelState, now: &'a ModelState) -> Vec<&'a ModelBody> {
@@ -985,22 +1002,26 @@ impl Session {
         (!held.early.contains(&id)).then(|| built.notices.clone())
     }
 
-    /// The hole diameter each AWS A2.4 plug weld's symbol shows ([`plug_size`]), by weld id: what
-    /// its builder told of the beads as last built, those the view draws, so the two agree also
-    /// while beads are built again. A weld that does not build now, is suppressed or is bodies now
-    /// has none.
-    pub fn weld_plug_sizes(&self) -> BTreeMap<u64, f64> {
+    /// The diameter of the hole each plug weld fills on `world` ([`plug_size`]), by weld id, as its
+    /// builder told it. Only of beads that are up to date there: a weld whose beads are to be built
+    /// again, or do not build, one that is suppressed and one that is bodies now have none.
+    pub fn weld_plug_sizes(&self, world: &Arc<ModelState>) -> BTreeMap<u64, f64> {
         let mut sizes = BTreeMap::new();
-        if let Ok(held) = self.weld_beads.lock() {
-            for weld in self.doc.welds.iter().filter(|w| w.settings.symbol_standard == "aws_a2_4_2020" && !w.suppressed) {
-                let Some(built) = held.built.get(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
+        if self.doc.welds.is_empty() {
+            return sizes;
+        }
+        if let Ok(mut held) = self.weld_beads.lock() {
+            let held = &mut *held;
+            for weld in self.doc.welds.iter().filter(|w| !w.suppressed && !held.early.contains(&w.id)) {
+                let Some(built) = held.built.get_mut(&weld.id).filter(|b| b.beads.is_ok() && b.failed.is_none()) else { continue };
                 let Some(size) = plug_size(&built.notices) else { continue };
-                if !held.early.contains(&weld.id) && shape_of(&built.settings) == shape_of(&weld.settings) {
+                let same = built.settings == weld.settings || shape_of(&built.settings) == shape_of(&weld.settings);
+                if same && current_on(built, world) {
                     sizes.insert(weld.id, size);
                 }
             }
         }
-        if !sizes.is_empty() {
+        if self.doc.weld_bodies.iter().any(|b| sizes.contains_key(&b.weld)) {
             for id in self.converted_welds() {
                 sizes.remove(&id);
             }
@@ -1299,21 +1320,8 @@ impl Session {
                     }
                     rebuilt = true;
                 }
-                let current = held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| {
-                    if b.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model))) {
-                        return true;
-                    }
-                    let now = untouched(b, &model);
-                    if now && !Arc::ptr_eq(&b.model, &model) {
-                        // the few worlds the view draws in turn; a dropped one is let go
-                        b.seen.retain(|w| w.strong_count() > 0);
-                        if b.seen.len() >= SEEN_WORLDS {
-                            b.seen.remove(0);
-                        }
-                        b.seen.push(Arc::downgrade(&model));
-                    }
-                    now
-                });
+                let current =
+                    held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| current_on(b, &model));
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
                 if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {

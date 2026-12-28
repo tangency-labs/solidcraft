@@ -162,7 +162,7 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
 /// the model: only the sizes are written again then, nothing else worked out.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let welds = unsized_worked(app);
-    let plugs = app.session.weld_plug_sizes();
+    let plugs = plug_sizes(app);
     if plugs.is_empty() {
         return welds;
     }
@@ -174,6 +174,14 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let sized: Arc<Vec<Shown>> = Arc::new(welds.iter().map(size).collect());
     PLUGS_SIZED.with(|c| *c.borrow_mut() = Some((welds, plugs, sized.clone())));
     sized
+}
+
+/// The hole diameter of each plug weld whose bead is up to date, by weld id.
+fn plug_sizes(app: &SolveApp) -> BTreeMap<u64, f64> {
+    if app.session.doc.welds.is_empty() {
+        return BTreeMap::new();
+    }
+    app.session.weld_plug_sizes(&crate::open_meshing::still_world(app))
 }
 
 /// [`worked`] before the plug welds are sized, kept while the design and the model stay as they are.
@@ -439,8 +447,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         Some(crate::dialogs::Kind::Weld(state)) => state.editing.zip(crate::weld_panel::symbol::record(&state.panel).ok()).map(|(id, symbol)| {
             // the panel's hole diameter only while it is the saved weld's, at whose hole the arrow
             // stands: a plug picked on another hole has none here until Done
-            let saved = app.session.weld_plug_sizes().get(&id).copied();
-            let size = saved.filter(|s| state.panel.plug_size.is_some_and(|d| (s - d).abs() < 1e-6));
+            let saved = plug_sizes(app).get(&id).and_then(|d| format_number(*d).ok());
+            let size = state.panel.plug_size.filter(|d| saved.is_some() && format_number(*d).ok() == saved);
             let symbol = symbol.with_plug_size(crate::weld_panel::symbol::convention(&state.panel), size);
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
