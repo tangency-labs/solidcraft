@@ -1138,6 +1138,56 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let draw = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = draw(&mut s, json!([[10, 0, 5], [30, 0, 25]]));
+    let b = draw(&mut s, json!([[-12, 1, 5], [-29, 0, 24]]));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": a}));
+    let made = run(&mut s, "sketch.constraint.symmetry", json!({"a": a, "b": b, "line": "yz"}));
+    assert_eq!(made["constraints"].as_array().unwrap().len(), 2, "{made}");
+    near(fit(&s, &b, 0), Vec3::new(-10.0, 0.0, 5.0));
+    near(fit(&s, &b, 1), Vec3::new(-30.0, 0.0, 25.0));
+    // Across the box's side at x = 100.
+    let q = run(&mut s, "sketch.point3d", json!({"point": [165, 3, 24]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": format!("{a}.end"), "b": q, "line": {"face": [100, 10, 10]}}));
+    near(fit(&s, &q, 0), Vec3::new(170.0, 0.0, 25.0));
+    let e = s.execute("sketch.constraint.symmetry", &json!({"a": a, "b": b, "line": "x"})).unwrap_err().to_string();
+    assert!(e.contains("across a plane"), "{e}");
+    // What only the planar command does is refused, not read as something else.
+    for (key, value) in [("point", json!("origin")), ("point", Value::Null), ("mode", json!("lines"))] {
+        let mut p = json!({"a": a, "b": b, "line": "yz"});
+        p[key] = value;
+        let e = s.execute("sketch.constraint.symmetry", &p).unwrap_err().to_string();
+        assert!(e.contains("leave out"), "{key}: {e}");
+    }
+}
+
+#[test]
+fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    // Half a turn of radius 10, off the sketch plane.
+    let arc = json!({"start": [-10, 0, 5], "through": [0, 0, 15], "end": [10, 0, 5]});
+    let arc = run(&mut s, "sketch.arc3d", arc)["curves"][0].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "diameter", "value": 30}));
+    assert_eq!(d["type"], "diameter", "{d}");
+    assert!((d["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{d}");
+    let l = run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "arc_length", "value": 40}));
+    assert_eq!(l["type"], "arc_length", "{l}");
+    assert!((l["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{l}");
+    // An arc whose diameter is over the limit now takes one within it.
+    let wide = json!({"start": [-6e5, 0, 0], "through": [0, 6e5, 0], "end": [6e5, 0, 0]});
+    let wide = run(&mut s, "sketch.arc3d", wide)["curves"][0].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [wide], "type": "diameter", "value": 1e6}));
+    assert!((d["measured"].as_f64().unwrap() - 1e6).abs() < 1e-3, "{d}");
+}
+
+#[test]
 fn dimensions_3d_drive_measure_and_follow_their_parameters() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
@@ -1723,16 +1773,117 @@ fn moving_a_line_and_a_lone_point_off_the_plane_keeps_the_other_lines() {
     assert!(fits.iter().any(|q| q.dist(Vec3::new(25.0, 5.0, 5.0)) < 1e-9), "{fits:?}");
 }
 
-/// What can't leave the plane says so and changes nothing: `z` on a circle is refused, the
+/// What can't leave the plane says so and changes nothing: `z` on an ellipse is refused, the
 /// doc is the same afterwards.
 #[test]
-fn move_z_refuses_a_circle_and_changes_nothing() {
+fn move_z_refuses_an_ellipse_and_changes_nothing() {
     let (mut s, _) = plane_3d_sketch();
-    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"diameter":10,"id":"c1"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}))["curves"][0].as_str().unwrap().to_string();
     let before = s.doc.to_json();
-    let e = s.execute("sketch.move", &json!({"entities":["c1"],"translate":[1,0],"z":2})).unwrap_err().to_string();
-    assert!(e.contains("is a circle"), "{e}");
+    let err = s.execute("sketch.move", &json!({"entities":[e],"translate":[1,0],"z":2})).unwrap_err().to_string();
+    assert!(err.contains("is an ellipse"), "{err}");
     assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+}
+
+/// The exact circle `id` of `sketch`: its centre, its in-plane axes and its radius.
+fn exact_circle(s: &Session, sketch: u64, id: &str) -> (Vec3, Vec3, Vec3, f64) {
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    let sk = s.doc.sketch(sketch).unwrap();
+    let w = &sk.wires[sk.wire_index(id).unwrap_or_else(|| panic!("no 3D curve `{id}`: {:?}", sk.wires))];
+    assert!(w.fit.is_empty() && w.arc.is_none(), "one exact circle, not drawn arcs or a spline: {w:?}");
+    let [piece] = w.exact.as_slice() else { panic!("one exact piece: {:?}", w.exact) };
+    let Curve::Circle { frame: Frame { origin, x_axis, y_axis }, radius } = &piece.curve else { panic!("a circle: {:?}", piece.curve) };
+    let v = |a: &[f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    (v(origin), v(x_axis), v(y_axis), *radius)
+}
+
+/// #35496: `z` takes a whole circle off the plane, with the in-plane turn and move before it, as
+/// one exact circle that keeps its id: its centre where the move put it, its radius, its plane
+/// parallel to the sketch's. It is a closed 3D profile, and saving and opening keeps it so.
+#[test]
+fn move_z_takes_a_circle_off_the_plane_as_one_exact_circle() {
+    let (mut s, sketch) = plane_3d_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":50}));
+    let r = run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":-10,"z":10,"translate":[-26,0],"copy":false}));
+    assert_eq!(r["curves"], json!(["c1"]), "{r}");
+    let check = |s: &mut Session| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        assert!(sk.curves.is_empty(), "the plane circle went");
+        assert_eq!(sk.points.len(), 1, "only the origin is left: the circle's centre went");
+        let (centre, x, y, radius) = exact_circle(s, sketch, "c1");
+        // Turned -10 degrees about the origin (its centre stays there), moved by (-26, 0) and 10 up.
+        near(centre, Vec3::new(-26.0, 0.0, 10.0));
+        assert!((radius - 50.0).abs() < 1e-9, "{radius}");
+        // Its plane is the sketch's (XY) raised: both axes have no Z.
+        assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{x:?} {y:?}");
+        let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+        let profiles = info["profiles_3d"].as_array().unwrap();
+        assert_eq!(profiles.len(), 1, "{info}");
+        assert_eq!(profiles[0]["curves"], json!(["c1"]));
+        let area = profiles[0]["area_mm2"].as_f64().unwrap();
+        assert!((area - std::f64::consts::PI * 2500.0).abs() < 1.0, "{area}");
+        let normal = &profiles[0]["plane"]["normal"];
+        assert!((normal[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-9, "{normal}");
+    };
+    check(&mut s);
+    let saved = s.doc.to_json();
+    let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), ..Default::default() };
+    reopened.refresh();
+    check(&mut reopened);
+}
+
+/// #35496: a circle off the plane, by `z` or by world Move (`spatial`), takes the ordinary Move
+/// and Copy (`translate`, `angle`, `z`) and stays one exact circle. A drawn point pick on it and
+/// a linked 3D curve are still refused.
+#[test]
+fn an_exact_circle_off_the_plane_takes_ordinary_move_and_copy() {
+    for spatial in [false, true] {
+        let (mut s, sketch) = plane_3d_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center":[10,0],"radius":5}));
+        let lift = if spatial { json!({"entities":["c1"],"spatial":{"translate":[0,0,10]}}) } else { json!({"entities":["c1"],"z":10}) };
+        run(&mut s, "sketch.move", lift);
+        let circle_at = |s: &Session, id: &str, centre: Vec3| {
+            let (c, x, y, radius) = exact_circle(s, sketch, id);
+            near(c, centre);
+            assert!((radius - 5.0).abs() < 1e-9, "{spatial}: {radius}");
+            assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{spatial}: the plane stays parallel: {x:?} {y:?}");
+        };
+        let closed = |s: &mut Session| {
+            let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+            info["profiles_3d"].as_array().unwrap().len()
+        };
+        circle_at(&s, "c1", Vec3::new(10.0, 0.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[1,0]}));
+        circle_at(&s, "c1", Vec3::new(11.0, 0.0, 10.0));
+        assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1);
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":90}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"z":5}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[0,20],"copy":true}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        let sk = s.doc.sketch(sketch).unwrap().clone();
+        assert_eq!(sk.wires.len(), 2, "{spatial}: {:?}", sk.wires);
+        let copy = sk.wires[1].id.clone();
+        assert_ne!(copy, "c1");
+        circle_at(&s, &copy, Vec3::new(0.0, 31.0, 15.0));
+        sk.validate_wires().unwrap();
+        assert_eq!(closed(&mut s), 2, "{spatial}");
+        // A drawn point of an exact circle has no meaning; a linked 3D curve stays put.
+        let e = s.execute("sketch.move", &json!({"entities":["c1@0"],"translate":[1,0]})).unwrap_err().to_string();
+        assert!(e.contains("exact curve"), "{e}");
+        let mut linked = sk.wires[0].clone();
+        linked.id = "ref".into();
+        linked.link = Some("e1".into());
+        s.doc_mut().sketch_mut(sketch).unwrap().wires.push(linked);
+        let before = s.doc.to_json();
+        for copy in [false, true] {
+            assert!(s.execute("sketch.move", &json!({"entities":["ref"],"translate":[1,0],"copy":copy})).is_err(), "{spatial} {copy}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
 }
 
 /// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
@@ -2569,12 +2720,165 @@ fn a_paste_into_another_design_drops_what_is_held_to_this_designs_model() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
     let mut t = Session { foreign_copy: s.foreign_copy.clone(), ..Default::default() };
-    let pasted = run(&mut t, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    let reply = run(&mut t, "timeline.paste", json!({"from_design": true}));
+    let pasted = reply["pasted"][0]["id"].as_u64().unwrap();
     let kinds: Vec<_> = t.doc.sketch(pasted).unwrap().wire_constraints.iter().map(|c| c.kind.clone()).collect();
     assert_eq!(kinds.len(), 1, "{kinds:?}");
+    let gone = &s.doc.sketch(s.doc.features[1].id).unwrap().wire_constraints[0].id;
+    let notices = reply["notices"].as_array().unwrap();
+    assert!(notices.len() == 1 && notices[0].as_str().unwrap().ends_with(&format!(": {gone}")), "{reply}");
     assert!(kinds[0].model_plane().is_none());
     assert!(matches!(&kinds[0], solidcraft_sketch::WireConstraintKind::OnPlane { p, plane }
         if p.wire == r && p.index == 0 && plane.origin_plane() == Some(solidcraft_sketch::OriginPlane::Xy)));
+}
+
+/// A box `h` high and the 3D sketch `Path` of two points: `q` on the box's top face, `r` on the
+/// construction plane `Shelf`, 5 up. The sketch is finished; its id and the points come back.
+fn path_on_a_face_and_a_shelf(s: &mut Session) -> (u64, String, String) {
+    run(s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "name": "Block"}));
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
+    let sketch = sketch_3d_on_xy(s);
+    let q = run(s, "sketch.point3d", json!({"point": [3, 4, 9]}))["point"].as_str().unwrap().to_string();
+    let r = run(s, "sketch.point3d", json!({"point": [6, 4, 9]}))["point"].as_str().unwrap().to_string();
+    run(s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [20, 10, 10]}}));
+    run(s, "sketch.constraint.on_plane", json!({"point": r, "plane": "Shelf"}));
+    run(s, "sketch.finish", json!({}));
+    (sketch, q, r)
+}
+
+fn paste_of(s: &mut Session, features: Value, params: Value) -> Value {
+    run(s, "timeline.copy", json!({"features": features}));
+    let reply = run(s, "timeline.paste", params);
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    reply
+}
+
+fn pasted_id(reply: &Value, from: &str) -> u64 {
+    reply["pasted"].as_array().unwrap().iter().find(|p| p["from"] == from).unwrap()["id"].as_u64().unwrap()
+}
+
+/// #40172: the copy is held to the same face and plane as its original and follows them.
+#[test]
+fn a_paste_in_the_same_design_stays_held_to_its_face_and_plane() {
+    let mut s = Session::default();
+    let (sketch, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let reply = paste_of(&mut s, json!(["Path"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let dof = |s: &mut Session, id: u64| run(s, "sketch.inspect", json!({"sketch": id}))["dof"].clone();
+    assert_eq!(dof(&mut s, copy), dof(&mut s, sketch));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Shelf", "set": {"plane.distance": "8"}}));
+    let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&s, &reopened] {
+        near(solved_fit(s, copy, &q, 0), Vec3::new(3.0, 4.0, 25.0));
+        near(solved_fit(s, copy, &r, 0), Vec3::new(6.0, 4.0, 8.0));
+    }
+}
+
+/// Moved off its face, the copy is as far from it as it was pasted, as from an origin plane;
+/// moved along it, it stays on it.
+#[test]
+fn a_moved_paste_keeps_its_distance_from_the_face() {
+    let mut s = Session::default();
+    let (_, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let off = pasted_id(&paste_of(&mut s, json!(["Path"]), json!({"translate": [1, 0, 7]})), "Path");
+    let along = pasted_id(&paste_of(&mut s, json!(["Path"]), json!({"translate": [1, 2, 0]})), "Path");
+    near(solved_fit(&s, off, &q, 0), Vec3::new(4.0, 4.0, 17.0));
+    let kinds = |id: u64| s.doc.sketch(id).unwrap().wire_constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    assert!(kinds(off).iter().all(|k| matches!(k, solidcraft_sketch::WireConstraintKind::PlaneDistance { .. })), "{:?}", kinds(off));
+    assert!(kinds(along).iter().all(|k| matches!(k, solidcraft_sketch::WireConstraintKind::OnPlane { .. })), "{:?}", kinds(along));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "20 mm"}));
+    near(solved_fit(&s, off, &q, 0), Vec3::new(4.0, 4.0, 27.0));
+    near(solved_fit(&s, off, &r, 0), Vec3::new(7.0, 4.0, 12.0));
+    near(solved_fit(&s, along, &q, 0), Vec3::new(4.0, 6.0, 20.0));
+}
+
+/// Symmetry across a face goes with the copy as well, unless the paste moves it off the face's middle.
+#[test]
+fn a_paste_keeps_its_symmetry_across_a_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "name": "Block"}));
+    sketch_3d_on_xy(&mut s);
+    let mut point = |at: Value| run(&mut s, "sketch.point3d", json!({"point": at}))["point"].as_str().unwrap().to_string();
+    let (low, high) = (point(json!([3, 4, 2])), point(json!([5, 5, 17])));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": low}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": low, "b": high, "line": {"face": [20, 10, 10]}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = paste_of(&mut s, json!(["Path"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &high, 0), Vec3::new(3.0, 4.0, 18.0));
+    let off = paste_of(&mut s, json!(["Path"]), json!({"translate": [0, 0, 5]}));
+    assert_eq!(off["notices"].as_array().unwrap().len(), 1, "{off}");
+    let off = pasted_id(&off, "Path");
+    // The face goes up by 5: the copy's upper point by 10, the moved copy's not at all.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    near(solved_fit(&s, copy, &low, 0), Vec3::new(3.0, 4.0, 2.0));
+    near(solved_fit(&s, copy, &high, 0), Vec3::new(3.0, 4.0, 28.0));
+    near(solved_fit(&s, off, &high, 0), Vec3::new(3.0, 4.0, 23.0));
+}
+
+/// Pasted together with its body and plane, the copy is held to theirs.
+#[test]
+fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
+    let mut s = Session::default();
+    let (_, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let reply = paste_of(&mut s, json!(["Block", "Shelf", "Path"]), json!({"translate": [100, 0, 30]}));
+    let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
+    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
+    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+}
+
+/// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.
+#[test]
+fn a_paste_names_the_constraints_whose_plane_is_gone() {
+    let mut s = Session::default();
+    let (sketch, q, _) = path_on_a_face_and_a_shelf(&mut s);
+    let shelf = s.doc.sketch(sketch).unwrap().wire_constraints[1].id.clone();
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Shelf"}));
+    let reply = run(&mut s, "timeline.paste", json!({}));
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(3.0, 4.0, 10.0));
+    assert_eq!(s.doc.sketch(copy).unwrap().wire_constraints.len(), 1);
+    let notices = reply["notices"].as_array().unwrap();
+    assert!(notices.len() == 1 && notices[0].as_str().unwrap().ends_with(&format!(": {shelf}")), "{reply}");
+}
+
+/// Out of a component placed elsewhere, the copy in the root stays on the face where it is in the
+/// world; a face of a further placement is found as well.
+#[test]
+fn a_paste_into_the_root_stays_on_a_placed_parts_face() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (_, q, _) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [50, 0, 30], "capture": true}));
+    let reply = paste_of(&mut s, json!(["Path"]), json!({"component": 0}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(53.0, 4.0, 40.0));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "20 mm"}));
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(53.0, 4.0, 50.0));
+
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 100]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let p = run(&mut s, "sketch.point3d", json!({"point": [60, 10, 155]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": p, "plane": {"face": [60, 10, 150], "body": "Body1 (Part:2)"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = paste_of(&mut s, json!(["Second"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Second");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    near(solved_fit(&s, copy, &p, 0), Vec3::new(60.0, 10.0, 145.0));
 }
 
 #[test]
@@ -3344,6 +3648,34 @@ fn perpendicular_3d_line_to_origin_plane_construction_plane_and_planar_face() {
 }
 
 #[test]
+fn equal_3d_follows_a_2d_circle_and_a_model_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 35}));
+    sketch_3d_on_xy(&mut s);
+    let c2 = run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 8}))["curves"][0].as_str().unwrap().to_string();
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [0, 0, 0], "through": [10, 10, 3], "end": [20, 0, 6]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": c2}));
+    let measured = |s: &mut Session, id: &str| run(s, "sketch.dimension", json!({"entities": [id], "driven": true}))["measured"].as_f64().unwrap();
+    assert!((measured(&mut s, &arc) - 8.0).abs() < 1e-6);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 30, 0], [5, 40, 9]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.equal", json!({"a": line, "b": {"edge": [100, 0, 17]}}));
+    assert!((measured(&mut s, &line) - 35.0).abs() < 1e-6);
+    // Deleting the 2D circle takes the Equal held to it along, and nothing else.
+    let sketch = s.active_sketch.unwrap();
+    let equals = |s: &Session| {
+        let all = &s.doc.sketch(sketch).unwrap().wire_constraints;
+        all.iter().filter(|c| matches!(c.kind, solidcraft_sketch::WireConstraintKind::Equal { .. })).count()
+    };
+    assert_eq!(equals(&s), 2);
+    run(&mut s, "sketch.delete", json!({"entities": [c2]}));
+    assert_eq!(equals(&s), 1);
+    s.doc.sketch(sketch).unwrap().validate_wire_constraints().unwrap();
+}
+
+#[test]
 fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "20 mm"}));
@@ -3511,6 +3843,80 @@ fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
     );
     let (sp0, sp1) = (fit(&reopened, &sp, 0), fit(&reopened, &sp, 1));
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+}
+
+/// A STEP assembly has a component's curves at each of its placements, also a curve of an older
+/// design that stays where it is in the world: with the component placed twice, the reply says so.
+/// The flat file has that curve once, where it is, and nothing to say.
+#[test]
+fn an_exported_assembly_says_that_a_world_curve_is_at_each_placement() {
+    let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(17.0, 32.0, 45.0), Vec3::new(17.0, 32.0, 55.0)]).unwrap();
+    s.refresh();
+    run(&mut s, "sketch.finish", json!({}));
+    let path = std::env::temp_dir().join(format!("solidcraft-world-curve-{}.step", std::process::id()));
+    let file = path.to_string_lossy().into_owned();
+    let mut export = |mut p: Value| {
+        p["path"] = Value::from(file.as_str());
+        p["sketch_curves"] = Value::from(true);
+        let reply = run(&mut s, "file.export_step", p);
+        let sets = std::fs::read_to_string(&path).unwrap().matches("=GEOMETRIC_CURVE_SET(").count();
+        (sets, reply["warnings"].to_string().contains("do not move with the component"))
+    };
+    assert_eq!(export(json!({})), (1, true));
+    assert_eq!(export(json!({"structure": "products"})), (1, false));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Beside chosen bodies the placements are parts of their own, so a curve that stays where it is in
+/// the world is in the file once: in the part at the placement the sketch is drawn at, in that
+/// part's coordinates. The curve that moves with the component is at each. With a body chosen at
+/// the other placement alone the first curve has no place, and the reply says so.
+#[test]
+fn a_world_curve_beside_chosen_bodies_is_where_it_stands_or_said_to_be_missing() {
+    let (mut s, component, first, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(17.0, 32.0, 45.0), Vec3::new(17.0, 32.0, 55.0)]).unwrap();
+    s.refresh();
+    // In the component from (1,1,1) to (1,1,8): (x,y,z) of it is (20-y,30+x,40+z) of the world here.
+    run(&mut s, "sketch.line3d", json!({"points":[[19,31,41],[19,31,48]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Block"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-world-curve-chosen-{}.step", std::process::id()));
+    let file = path.to_string_lossy().into_owned();
+    // The first point of each line of each part's curve set, and whether the reply says that one is
+    // missing.
+    let export = |s: &mut Session, bodies: &[&str]| {
+        let reply = run(s, "file.export_step", json!({"path": file, "bodies": bodies, "sketch_curves": true}));
+        let text = std::fs::read_to_string(&path).unwrap().replace('\n', "");
+        let entity: std::collections::BTreeMap<&str, &str> = text.split(';').filter_map(|e| e.split_once('=')).collect();
+        // The references in one entity's text, in order.
+        let refs = |of: &str| -> Vec<String> {
+            let ids = of.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect::<String>());
+            ids.map(|id| format!("#{id}")).collect()
+        };
+        // `TRIMMED_CURVE(name, basis, (first point, parameter), …)`
+        let first = |line: &str| -> Vec<i64> {
+            let point = entity[refs(entity[line])[1].as_str()].strip_prefix("CARTESIAN_POINT('',(").unwrap();
+            point.trim_end_matches(')').split(',').map(|x| x.parse::<f64>().unwrap().round() as i64).collect()
+        };
+        let sets = entity.values().filter(|e| e.starts_with("GEOMETRIC_CURVE_SET("));
+        let mut lines: Vec<Vec<i64>> = sets.flat_map(|set| refs(set)).map(|line| first(&line)).collect();
+        lines.sort();
+        (lines, reply["warnings"].to_string().contains("so they are left out"))
+    };
+    let (at_first, at_second) = ("Block", "Block (Wire owner:2)");
+    // While the second placement is edited the sketch is drawn there: (2,3,5) of the component.
+    assert_eq!(export(&mut s, &[at_second]), (vec![vec![1, 1, 1], vec![2, 3, 5]], false));
+    assert_eq!(export(&mut s, &[at_first]), (vec![vec![1, 1, 1]], true));
+    // At the first placement, which moves nothing, it is the world's own point.
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":first,"path":[first]}));
+    assert_eq!(export(&mut s, &[at_first]), (vec![vec![1, 1, 1], vec![17, 32, 45]], false));
+    assert_eq!(export(&mut s, &[at_first, at_second]), (vec![vec![1, 1, 1], vec![1, 1, 1], vec![17, 32, 45]], false));
+    assert_eq!(export(&mut s, &[at_second]), (vec![vec![1, 1, 1]], true));
+    assert!(s.doc.occurrences.iter().any(|o| o.id == second));
+    let _ = std::fs::remove_file(&path);
 }
 
 fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {

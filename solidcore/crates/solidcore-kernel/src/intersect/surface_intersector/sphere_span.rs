@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::station::{ders_basis, Nurbs};
+use crate::blend::fillet_section::station::{ders_basis_flat, Mat, Nurbs};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -969,7 +969,11 @@ fn derivative(q: &[Iv3]) -> Vec<Iv3> {
 /// degree), enclosed: de Casteljau's algorithm with argument `ts[l]` at level `l`. With
 /// every argument `t` it is the curve's point at `t`.
 fn blossom(q: &[Iv3], ts: &[f64]) -> Option<Iv3> {
-    let mut work = q.to_vec();
+    let mut held = [[Ivl::from(0.0); 3]; 4];
+    let work = held.get_mut(..q.len())?;
+    for (slot, point) in work.iter_mut().zip(q) {
+        *slot = *point;
+    }
     for level in 1..work.len() {
         let t = Ivl::from(*ts.get(level - 1)?);
         let s = Ivl::from(1.0) - t;
@@ -995,8 +999,9 @@ fn piece_hull(q: &[Iv3], a: f64, b: f64) -> Option<Iv3> {
     let degree = q.len().checked_sub(1)?;
     let mut out: Option<Iv3> = None;
     for j in 0..=degree {
-        let ts: Vec<f64> = (0..degree).map(|i| if i < j { b } else { a }).collect();
-        let c = blossom(q, &ts)?;
+        let mut ts = [a; 3];
+        ts.get_mut(..j)?.fill(b);
+        let c = blossom(q, ts.get(..degree)?)?;
         out = Some(match out {
             None => c,
             Some(o) => hull3(o, c),
@@ -1137,9 +1142,10 @@ fn hull3(a: Iv3, b: Iv3) -> Iv3 {
 /// derivatives past `order` are not computed and must not be read.
 fn patch_box(net: &Shifted, ku: usize, kv: usize, u: Ivl, v: Ivl, order: usize) -> Option<Ders> {
     let order = order.min(2);
-    let nu = ders_basis(&net.nurbs.u, ku, net.nurbs.p, u, order);
-    let nv = ders_basis(&net.nurbs.v, kv, net.nurbs.q, v, order);
-    let basis = |m: &Vec<Vec<Ivl>>, a: usize, i: usize| m.get(a).and_then(|r| r.get(i)).copied();
+    let nu = ders_basis_flat(&net.nurbs.u, ku, net.nurbs.p, u, order);
+    let nv = ders_basis_flat(&net.nurbs.v, kv, net.nurbs.q, v, order);
+    // (orders and degrees are small)
+    let basis = |m: &Mat<Ivl>, a: usize, i: usize| m.at(a as isize, i as isize);
     let mut h = [[[Ivl::from(0.0); 4]; 3]; 3];
     for (a, row) in h.iter_mut().enumerate() {
         for (b, hab) in row.iter_mut().enumerate() {
@@ -1151,7 +1157,7 @@ fn patch_box(net: &Shifted, ku: usize, kv: usize, u: Ivl, v: Ivl, order: usize) 
                     let li = 4
                         * ((ku + i).checked_sub(net.nurbs.p)? * net.nurbs.nv
                             + (kv + j).checked_sub(net.nurbs.q)?);
-                    let c = basis(&nu, a, i)? * basis(&nv, b, j)?;
+                    let c = basis(&nu, a, i) * basis(&nv, b, j);
                     for (e, he) in hab.iter_mut().enumerate() {
                         *he = *he + c * *net.pw.get(li + e)?;
                     }

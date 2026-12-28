@@ -79,7 +79,7 @@ fn a_new_table_has_its_defaults_and_saves() {
     let record = &list["record"];
     assert_eq!(record["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}), "{record}");
     assert_eq!((&record["table"]["heading"], &record["table"]["row_height_mm"]), (&json!("top"), &json!(7.0)));
-    assert_eq!(record["table"]["columns"][1]["heading"], json!("QTY"));
+    assert_eq!(record["table"]["columns"][1]["heading"], json!({"message": "drawing.paper.heading.quantity"}), "QTY, in the drawing's language");
     let names: Vec<_> = record["table"]["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["item", "quantity", "name", "description", "material", "mass", "ballooned"], "a new list has no finish column");
     assert_eq!((&record["table"]["columns"][6]["name"], &record["table"]["columns"][6]["printed"]), (&json!("ballooned"), &json!(false)));
@@ -299,6 +299,39 @@ fn a_list_of_a_linked_design_is_never_filled_from_this_one() {
     assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("failed"), Some(0)), "{reply}");
 }
 
+/// An override may name its row by the part number the row shows: it is saved under that row's key,
+/// so it holds when the list's order changes. One that names no row is kept as given, and said
+/// (#29787).
+#[test]
+fn an_override_names_its_row_by_part_number() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let overrides = json!([{"row": "B-200", "column": "name", "text": "Bolt, M10"}, {"row": "Z-999", "column": "name", "text": "Lost"}]);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"overrides": overrides}}));
+    let id = id_of(&reply);
+    let d = s.drawing("test").unwrap();
+    let record = d.tables.by_id(id).unwrap();
+    let rows = crate::drawing_table_paper::rows_of(&s, d, record).unwrap();
+    let bolt = rows.iter().find(|row| row.fields.get("part_number").is_some_and(|number| number == "B-200")).unwrap();
+    let saved: Vec<(&str, &str)> = record.table.overrides.iter().map(|o| (o.row.as_str(), o.text.as_str())).collect();
+    assert_eq!(saved, [(bolt.key.as_str(), "Bolt, M10"), ("Z-999", "Lost")], "{reply}");
+    let said = |reply: &Value| reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let warnings = said(&reply);
+    assert_eq!(warnings.iter().filter(|w| w.contains("`Z-999` names no row")).count(), 1, "{reply}");
+    assert!(!warnings.iter().any(|w| w.contains("B-200")), "{reply}");
+
+    // Edit says the same; an override by key, or none given, says nothing.
+    let key = bolt.key.clone();
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": "P-100", "column": "name", "text": "Plate"}]}}));
+    let saved = &s.drawing("test").unwrap().tables.by_id(id).unwrap().table.overrides;
+    assert!(saved.len() == 1 && saved[0].row != "P-100" && saved[0].row != key, "{edited}");
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": key, "column": "name", "text": "Bolt"}]}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"heading": "bottom"}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+}
+
 /// Inspect gives what a placed table shows: its outline (the scene's box round it), each row with its
 /// key and rectangle, a cell an override changed with the value it replaced, named by its column even
 /// past a column that isn't printed, a filter that leaves nothing, and a word wider than its column.
@@ -391,7 +424,7 @@ fn a_tables_words_stand_where_their_cells_say() {
     let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
     let mut words = 0;
     for (align, along) in [(HAlign::Left, 0.0), (HAlign::Centre, 0.5), (HAlign::Right, 1.0)] {
-        put_table(&mut s, table, |record| record.table.columns.iter_mut().for_each(|column| column.align = align));
+        put_table(&mut s, table, |record| record.table.columns.iter_mut().for_each(|column| column.align = align.into()));
         let d = s.drawing("test").unwrap().clone();
         let scene = crate::drawing_scene::build(&s, &d, sheet).unwrap().scene;
         let lettering = PaperFonts::new(&d.font, &d.language, true);
@@ -417,6 +450,82 @@ fn a_tables_words_stand_where_their_cells_say() {
     let svg = exported["svg"].as_str().unwrap();
     let group = svg.split(&format!("data-object=\"{table}\"")).nth(1).unwrap().split("</g>").next().unwrap();
     assert_eq!(group.matches("<path fill=\"#000\" stroke=\"none\" d=\"").count(), words, "each word is in the file: {group}");
+}
+
+/// A new table's headings print in the drawing's language (#19884), on the window's sheet as a build
+/// draws them, and a change of the language reprints them; a word no catalog has prints its English.
+/// A heading someone typed, saved as plain text as a 0.49.0 drawing saved every heading, prints as
+/// typed in every language.
+#[test]
+fn a_tables_headings_print_in_the_drawings_language_and_typed_ones_as_typed() {
+    use solidcraft_geom::paper::Item;
+
+    crate::paper_words::install_test_catalogs();
+    let mut s = assembly();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    let printed_in = |s: &mut Session, language: &str| {
+        s.execute("drawing.set", &json!({"language": language})).unwrap();
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) {}
+        let view = crate::drawing_scene::extract(s, sheet).unwrap();
+        let d = s.drawing("test").unwrap().clone();
+        assert_eq!(*view.scene, crate::drawing_scene::build(s, &d, sheet).unwrap().scene, "as a build draws it");
+        let group = view.scene.groups.iter().find(|g| g.object == table).unwrap();
+        group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    let has = |words: &[String], word: &str| words.iter().any(|one| one == word);
+    let french = printed_in(&mut s, "fr");
+    assert!(has(&french, "REP") && has(&french, "QTÉ") && has(&french, "NAME") && !has(&french, "QTY"), "{french:?}");
+    let german = printed_in(&mut s, "de");
+    assert!(has(&german, "POS.") && has(&german, "MENGE") && !has(&german, "QTÉ"), "{german:?}");
+
+    let mut columns = serde_json::to_value(&s.drawing("test").unwrap().tables.by_id(table).unwrap().table.columns).unwrap();
+    let quantity = columns.as_array_mut().unwrap().iter_mut().find(|column| column["name"] == "quantity").unwrap();
+    assert_eq!(quantity["heading"], json!({"message": "drawing.paper.heading.quantity"}));
+    quantity["heading"] = json!("Stück");
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"columns": columns}}));
+    for (language, item) in [("de", "POS."), ("fr", "REP"), ("en", "ITEM")] {
+        let printed = printed_in(&mut s, language);
+        assert!(has(&printed, "Stück") && has(&printed, item), "{language}: {printed:?}");
+        assert!(!["MENGE", "QTÉ", "QTY"].iter().any(|word| has(&printed, word)), "{language}: {printed:?}");
+    }
+    let saved = serde_json::to_value(&s.drawing("test").unwrap().tables.by_id(table).unwrap().table.columns).unwrap();
+    assert_eq!(saved.as_array().unwrap().iter().find(|column| column["name"] == "quantity").unwrap()["heading"], "Stück");
+}
+
+/// A parts list of an untitled design names its one row by the design's default name in the drawing's
+/// language (#19884), as the design's tab shows it, and a change of the language reprints it. A name
+/// someone typed prints as typed, even another language's word for Untitled.
+#[test]
+fn a_parts_list_names_an_untitled_design_in_the_drawings_language_and_a_typed_name_as_typed() {
+    use solidcraft_geom::paper::Item;
+
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
+    let printed_in = |s: &mut Session, language: &str| {
+        s.execute("drawing.set", &json!({"language": language})).unwrap();
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(s, &d, sheet).unwrap().scene;
+        let group = scene.groups.iter().find(|g| g.object == table).unwrap();
+        group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    let has = |words: &[String], word: &str| words.iter().any(|one| one == word);
+    assert_eq!(s.doc.name, "Untitled");
+    for (language, name) in [("fr", "Sans titre"), ("de", "Ohne Titel"), ("en", "Untitled")] {
+        let printed = printed_in(&mut s, language);
+        assert!(has(&printed, name), "{language}: {printed:?}");
+        assert!(["Sans titre", "Ohne Titel", "Untitled"].iter().filter(|other| has(&printed, other)).count() == 1, "{language}: {printed:?}");
+    }
+    s.doc_mut().name = "Sans titre".into();
+    for language in ["de", "en"] {
+        let printed = printed_in(&mut s, language);
+        assert!(has(&printed, "Sans titre") && !has(&printed, "Ohne Titel"), "{language}: {printed:?}");
+    }
 }
 
 /// A word no font can set is left off and its table says why; the table and the rest of its words
@@ -988,7 +1097,7 @@ fn a_table_edits_moves_and_goes_with_its_sheet() {
 
     let edited = set(&mut s, json!({"heading": "bottom", "row_height_mm": 9.0, "place": {"at": [20.0, 30.0]}}));
     assert_eq!((&edited["record"]["table"]["heading"], &edited["record"]["place"]), (&json!("bottom"), &json!({"at": [20.0, 30.0]})), "{edited}");
-    assert_eq!(edited["record"]["table"]["columns"][1]["heading"], json!("QTY"), "the rest stays");
+    assert_eq!(edited["record"]["table"]["columns"][1]["heading"], json!({"message": "drawing.paper.heading.quantity"}), "the rest stays");
     let steps = s.undo.len();
     set(&mut s, json!({"heading": "bottom"}));
     assert_eq!(s.undo.len(), steps, "nothing changed, no step");
@@ -1116,10 +1225,12 @@ fn listed_rows(s: &Session, hardware: bool) -> Vec<(String, String, String, Stri
     let bom = solidcraft_doc::bom::list_with(&mut tree, &list.request(), true).unwrap();
     let counted = if hardware { tree.press_in_hardware(&bom) } else { Vec::new() };
     let field = |row: &solidcraft_geom::table::Row, key: &str| row.fields.get(key).cloned().unwrap_or_default();
-    list.rows_with(&bom, "mm", &counted)
-        .iter()
-        .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
-        .collect()
+    list.rows_with(&bom, "mm", solidcraft_doc::display_units::DecimalMarker::Point, &counted, &|kind| {
+        crate::paper_words::hardware_name("en", kind).to_string()
+    })
+    .iter()
+    .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
+    .collect()
 }
 
 /// A parts list counts the press-in hardware of the parts it lists: two M5 flush nuts and one M4 x 10 mm stud
@@ -1141,6 +1252,38 @@ fn a_parts_list_counts_the_press_in_hardware_of_its_parts() {
         hardware,
         [("hardware:flush-nut.m5", "Flush nut M5", "M5", "flush-nut.m5", "2"), ("hardware:stud.m4:10", "Stud M4", "M4 \u{d7} 10 mm", "stud.m4", "1"),]
     );
+}
+
+/// A parts list names its press-in hardware in the drawing's language and writes its sizes with the
+/// drawing's decimal mark (#22084); in a drawing saved before that, in English with a point.
+#[test]
+fn hardware_rows_are_named_in_the_drawings_language() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    crate::paper_words::install_test_catalogs();
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10.5 mm", "position": [50, 45, 2]}));
+    s.execute("drawing.create", &json!({"language": crate::paper_words::PSEUDO})).unwrap();
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let printed = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+        let list = scene.groups.iter().find(|group| group.kind == ObjectKind::PartsList).expect("the list is on the sheet");
+        let texts = list.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None });
+        texts.collect::<Vec<_>>().join(" ")
+    };
+    let text = printed(&s);
+    assert!(text.contains("‹Flush nut› M5") && text.contains("‹Stud› M4") && text.contains("M4 \u{d7} 10.5 mm"), "{text}");
+    s.execute("drawing.set", &json!({"profile": "iso_129_1"})).unwrap();
+    assert!(printed(&s).contains("M4 \u{d7} 10,5 mm"), "{}", printed(&s));
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    let text = printed(&s);
+    assert!(text.contains("Flush nut M5") && !text.contains("‹Flush nut›") && text.contains("M4 \u{d7} 10.5 mm"), "{text}");
 }
 
 /// Every copy of a patterned nut is a nut to fit; a nut whose hole a later cut removed is not.
@@ -1698,6 +1841,17 @@ fn the_ribbons_revision_table_goes_on_the_sheet() {
     assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
     assert_eq!(s.undo.len(), steps + 1);
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
+
+/// The first row placed with a revision table takes its date as any row does (#22084): one typed in
+/// the drawing's date format is saved as a day.
+#[test]
+fn a_revision_tables_first_row_saves_its_date_as_a_day() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.execute("drawing.set", &json!({"dates": "day_month_year_slash"})).unwrap();
+    run(&mut s, REVISION_TABLE, json!({"sheet": sheet, "first": {"date": "03/04/2026"}}));
+    assert_eq!(s.drawing("test").unwrap().revisions.rows()[0].date, "2026-04-03");
 }
 
 /// A revision table placed with its first row clears the tables already on the sheet with that row

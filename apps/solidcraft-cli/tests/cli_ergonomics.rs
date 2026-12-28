@@ -28,7 +28,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn json_output(output: Output) -> Value {
@@ -145,6 +145,54 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("mcp: --in may be given only once"), "{stderr}");
+}
+
+/// `check`, `recipe` and `icon` took the first file or value they understood and left the rest
+/// out: `check a.sc b.sc` checked `a.sc` alone and exited 0.
+#[test]
+fn check_recipe_and_icon_refuse_what_they_would_leave_out() {
+    let dir = Scratch::new("left-out");
+    let design = parametric_design(&dir);
+    let design = design.to_str().unwrap();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle/70-sm-flange-45/recipe.json");
+    let recipe = recipe.to_str().unwrap();
+    let png = dir.0.join("icon.png");
+    let png = png.to_str().unwrap();
+    let cases: [(&[&str], &str); 9] = [
+        (&["check", design, "other.sc"], "check takes one design, and `other.sc` is a second one"),
+        (&["check", "-q", design], "check doesn't take -q"),
+        (&["recipe", recipe, "other.json"], "recipe takes one recipe, and `other.json` is a second one"),
+        (&["recipe", recipe, "--out", png], "recipe doesn't take --out"),
+        (&["icon", "--out", png, "--sise", "32"], "icon doesn't take --sise"),
+        (&["icon", "--out", png, "32"], "icon doesn't take 32"),
+        (&["icon", "--out", png, "--size"], "icon: --size needs a value"),
+        (&["icon", "--out", png, "--size", "16", "--size", "32"], "icon: --size may be given only once"),
+        (&["icon", "--out"], "icon: --out needs a value"),
+    ];
+    for (args, expected) in cases {
+        let output = cli().args(args).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!Path::new(png).exists(), "{args:?}: wrote a file");
+    }
+}
+
+/// A hole recipe whose point range can't be expanded (too long, backwards, not a number) said
+/// nothing: a 4-billion range aborted the process asking for 96 GB, the others wrote no points.
+#[test]
+fn recipe_refuses_a_hole_point_range_it_cannot_expand() {
+    let dir = Scratch::new("hole-range");
+    for range in ["p1..p4000000000", "p1..pX", "p1..", "p5..p1"] {
+        let file = dir.0.join("repro.json");
+        let recipe = json!({"features": [{"op": "hole", "positions_from": format!("sketch S points {range}")}]});
+        std::fs::write(&file, recipe.to_string()).unwrap();
+        let output = cli().arg("recipe").arg(&file).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{range}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error: recipe: hole positions_from point range") && stderr.contains(range), "{range}: {stderr}");
+    }
 }
 
 #[test]
@@ -686,6 +734,68 @@ fn thumbnail_refuses_a_link_as_out_and_a_pipe_as_the_design() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("pipe.sc") && stderr.contains("not a regular file"), "{stderr}");
     assert!(!out.exists());
+}
+
+/// A 20 x 20 x 10 mm box on `plane`, then `features`, as a recipe.
+fn box_recipe(origin: Value, features: &[Value]) -> Value {
+    let line = |id: &str, start: [i32; 2], end: [i32; 2]| json!({"type": "line", "id": id, "start": start, "end": end});
+    let mut all = vec![
+        json!({"op": "sketch", "name": "S", "plane": {"ref": "XY", "origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
+            "entities": [line("a", [0, 0], [20, 0]), line("b", [20, 0], [20, 20]), line("c", [20, 20], [0, 20]), line("d", [0, 20], [0, 0])]}),
+        json!({"op": "extrude", "sketch": "S", "distance": "10 mm"}),
+    ];
+    all.extend_from_slice(features);
+    json!({"features": all})
+}
+
+/// The volume and the z range of what `recipe` builds.
+fn built(recipe: &Value) -> (f64, f64, f64) {
+    let measured = json_output(run_with_stdin(&["run", "-"], &recipe.to_string()));
+    let bbox = &measured["bodies"][0]["bbox"];
+    (measured["total"]["volume_mm3"].as_f64().unwrap(), bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap())
+}
+
+/// A recipe's draft angle and plane origin may be text, as its other sizes may (#41985).
+#[test]
+fn a_recipe_uses_a_draft_angle_and_a_plane_origin_written_as_text() {
+    let draft = |angle: Value, flipped: bool| json!({"op": "draft", "angle": angle, "flipped": flipped, "faces": [{"point": [20, 10, 5]}]});
+    let at_zero = json!([0, 0, 0]);
+    // 20 x 10² x tan 5° / 2 = 87.489 mm³ goes, or comes on when flipped.
+    for (flipped, volume) in [(false, 3912.511), (true, 4087.489)] {
+        for angle in [json!(5), json!("5"), json!("5 deg"), json!("2 deg + 3 deg")] {
+            let (v, ..) = built(&box_recipe(at_zero.clone(), &[draft(angle.clone(), flipped)]));
+            assert!((v - volume).abs() < 0.01, "{angle}, flipped {flipped}: {v}");
+        }
+    }
+    for origin in [json!([0, 0, 5]), json!([0, 0, "5 mm"]), json!([0, "0 mm", "2 mm + 3 mm"])] {
+        let (_, low, high) = built(&box_recipe(origin.clone(), &[]));
+        assert!((low - 5.0).abs() < 1e-6 && (high - 15.0).abs() < 1e-6, "{origin}: {low} to {high}");
+    }
+}
+
+/// What a recipe can't use is refused with its field named, not read as 0 (#41985).
+#[test]
+fn a_recipe_names_a_value_it_cannot_use() {
+    let scratch = Scratch::new("recipe-refused");
+    let file = scratch.0.join("recipe.json");
+    let hole = |face: Value, position: Value| json!({"op": "hole", "name": "H", "face": face, "position": position, "diameter": 4, "depth": 5});
+    let round = |axis: Value| json!({"type": "cylinder", "axis_origin": [0, 0, 0], "axis": axis, "plane_normal_outward": [1, 0, 0]});
+    let helix = json!([[5, 0, 0], [0, 5, 1], [-5, 0, "2 mm"]]);
+    for (feature, field) in [
+        (json!({"op": "draft", "name": "D", "faces": [{"point": [20, 10, 5]}]}), "`D`: `angle`"),
+        (json!({"op": "draft", "name": "D", "angle": true, "faces": [{"point": [20, 10, 5]}]}), "`D`: `angle`"),
+        (hole(json!({"plane_normal_outward": [0, 0, "1"]}), json!([5, 5, 10])), "`H`: `plane_normal_outward`"),
+        (hole(json!({"normal_at_point_on_face": [0, 1]}), json!([5, 5, 10])), "`H`: `normal_at_point_on_face`"),
+        (hole(round(json!([0, 0, "1"])), json!([5, 0, 5])), "`H`: `axis`"),
+        (hole(round(json!([0, 0, 1])), json!(["5 mm", 0, 5])), "`H`: `position`"),
+        (json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": helix}]}), "`P`: `fit_points`"),
+    ] {
+        std::fs::write(&file, box_recipe(json!([0, 0, 0]), std::slice::from_ref(&feature)).to_string()).unwrap();
+        let output = cli().arg("recipe").arg(&file).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{feature}: {stderr}");
+        assert!(stderr.contains(field), "{feature}: {stderr}");
+    }
 }
 
 #[test]
