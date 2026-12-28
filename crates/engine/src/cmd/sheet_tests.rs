@@ -4716,6 +4716,72 @@ fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
 }
 
+/// Two walls from separate features that close a corner (#25042's first recipe: 2 mm sheet, R 2, the
+/// bends started inside the base's edges, so each bend ends where the other starts, R + T = 4 from the
+/// base's corner). Each wall runs on past its bend's end to the mitre: its inner face (2 from the
+/// corner) lies √2 past the wall beside it, half the rule's 2 mm gap off the mitre's plane on each
+/// side, so it ends at 2 + √2 = 3.414214, and the strip past the bend is 2 − √2 = 0.585786 long. The
+/// edge under that strip, on either face of either wall, is no bend's line: the bend ended at 4. It
+/// is an edge of the closed corner, and nothing bends there: laid flat, a flange on it lies in the
+/// corner's notch, which is as long as one bend's allowance, so any leg past its own bend would lie
+/// over the bend of the wall beside. The refusal says that (#24682), as it does for the wall's end,
+/// for equal walls and for a 60 mm wall beside a 30 mm one. Where the bend runs, its line is still
+/// refused as a bend's line. A hem and a path flange (drawn across the first wall's strip) are told
+/// the same there as an edge flange, with the body named and without.
+#[test]
+fn the_edge_under_a_wall_past_its_bends_end_in_a_closed_corner_says_why_it_is_refused() {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let mid = 4.0 - (2.0 - 2f64.sqrt()) / 2.0;
+    for beside in [30.0, 60.0] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        base(&mut s, 200.0, 100.0);
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 0, 2]], "height": 30, "position": "inside"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[0, 50, 2]], "height": beside, "position": "inside"}));
+        assert!(no_errors_or_warnings(&s), "{beside}: {:?}", s.model.results);
+        // The strip: the wall's metal from 2 + √2 to 4 above z = 4, and nothing under it.
+        assert!(contains(&s, [mid, 1.0, 4.2]) && !contains(&s, [mid, 1.0, 3.8]) && !contains(&s, [3.3, 1.0, 4.2]), "{beside}");
+        assert!(contains(&s, [1.0, mid, 4.2]) && !contains(&s, [1.0, mid, 3.8]) && !contains(&s, [1.0, 3.3, 4.2]), "{beside}");
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [mid, 0, 4], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [-10, 10]], "ids": ["p1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&mut s);
+        let body = s.model.state().surface_sheets[0].body.to_string();
+        for pick in [[mid, 0.0, 4.0], [mid, 2.0, 4.0], [0.0, mid, 4.0], [2.0, mid, 4.0]] {
+            let mut asks = vec![
+                ("sheet.flange", json!({"type": "edge", "edges": [pick], "height": 15, "position": "outside"})),
+                ("sheet.hem", json!({"edges": [pick], "length": 8})),
+            ];
+            if pick == [mid, 0.0, 4.0] {
+                asks.push(("sheet.path_flange", json!({"edge": pick, "sketch": "Path", "curves": ["p1"]})));
+            }
+            for (command, ask) in asks {
+                let mut named = ask.clone();
+                named["body"] = json!(body);
+                for ask in [ask, named] {
+                    let e = s.execute(command, &ask).map(|_| ()).unwrap_err().to_string();
+                    assert!(e.contains(why) && !e.contains("bend line"), "{beside}, {command} {ask}: {e}");
+                }
+            }
+        }
+        // Beside the bend, half a millimetre from its end and at its middle, on the walls and on the base.
+        for pick in [
+            [4.5, 0.0, 4.0],
+            [4.5, 2.0, 4.0],
+            [0.0, 4.5, 4.0],
+            [2.0, 4.5, 4.0],
+            [100.0, 0.0, 4.0],
+            [0.0, 50.0, 4.0],
+            [100.0, 4.0, 2.0],
+            [4.0, 50.0, 2.0],
+        ] {
+            let e = s.execute("sheet.flange", &json!({"type": "edge", "edges": [pick], "height": 15, "position": "outside"}));
+            assert!(e.as_ref().is_err_and(|e| e.to_string().contains("that edge is the bend line of a flange")), "{beside}, {pick:?}: {e:?}");
+        }
+        assert_eq!(volume(&mut s), before, "{beside}");
+    }
+}
+
 /// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
 /// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
 /// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
@@ -5844,6 +5910,28 @@ fn split_body_sheet_keep_name_preserves_the_hole_on_reopen() {
         let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
         sheet.flat_matches_body().unwrap();
         assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - area).abs() < 1e-6);
+    }
+}
+
+/// #39553: the larger blank keeps the name on the plane's negative side too, and each name has its
+/// own flat pattern: the hole at x = 20 is in the 60 x 60 blank, not in the 40 x 60 one.
+#[test]
+fn split_body_sheet_largest_blank_keeps_the_name_and_its_flat_pattern() {
+    let mut s = Session::default();
+    base(&mut s, 100., 60.);
+    run(&mut s, "solid.hole", json!({"position":[20,30,2.5],"diameter":6}));
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[60,0,0],"normal":[1,0,0]}}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [s, reopened] {
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let state = s.model.state();
+        for (name, area) in [("Body1", 3600. - 9. * PI), ("Body1 (1)", 2400.)] {
+            let volume = state.body(name).unwrap().body.volume_at(0.02).unwrap();
+            assert!(rel(volume, area * 2.5) < 1e-4, "{name}: {volume}");
+            let sheet = state.surface_sheets.iter().find(|s| s.body == name).unwrap();
+            sheet.flat_matches_body().unwrap();
+            assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - area).abs() < 1e-6, "{name}");
+        }
     }
 }
 
@@ -15340,34 +15428,232 @@ fn a_profile_flange_short_of_its_edge_gets_the_bend_relief_where_the_base_runs_o
     }
 }
 
+/// A 100 x 50 base 2 thick (R 2, K 0.5) with a 90° edge flange 20 high on its y = 0 edge, its
+/// drawn profile (x along the bend, y out from the outer sharp) redrawn as `points`, as a user
+/// edits it.
+fn redrawn_profile_flange(points: &[[f64; 2]], flip: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
+    base(&mut s, 100.0, 50.0);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[50, 0, 2]], "height": 20, "angle": "90 deg", "profile_sketch": true, "flip": flip, "name": "F1"}),
+    );
+    run(&mut s, "sketch.edit", json!({"sketch": "F1 Profile"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The outline of the flat pattern `f`: its corners, in order.
+fn flat_corners(f: &Value) -> Vec<(f64, f64)> {
+    f["outline"][0]
+        .as_array()
+        .map(|l| l.iter().map(|p| (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN))).collect())
+        .unwrap_or_default()
+}
+
+/// A side that leans at the bend line tapers from it: the flange past the bend stays as drawn, and
+/// in the flat the side is one straight line across the bend's zone, turned up and turned down.
+#[test]
+fn a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds() {
+    // Setback (R + T)·tan 45° = 4 and neutral radius R + K T = 3, so the zone is w = 1.5π wide,
+    // the flange 16 past it, and the base ends at y = 4. Flat area × T is the volume at K = 0.5.
+    // A rectangle: 2 × (100 × 46 + 100 × (w + 16)) = 12400 + 300π.
+    //
+    // The trapezoid 0…100 on the edge and 20…80 at 20 moves in 1 for each mm out. Past the bend it
+    // is as drawn: 92 wide at 4 out and 60 at 20, 76 × 16 = 1216. Across the zone each side runs
+    // straight from the bend's end on the base (0 in) to its place at the flange's tangent line
+    // (4 in), so it takes the triangle 4 × w / 2 = 3π. That is the same turned up (not flipped) and
+    // turned down (flipped).
+    // Area = 4600 + (100 w − 2 × 3π) + 1216 = 5816 + 144π.
+    let trapezoid = [[0.0, 0.0], [100.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
+    let square = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]];
+    let w = 1.5 * PI;
+    let want = 2.0 * (5816.0 + 144.0 * PI);
+    for flip in [false, true] {
+        let what = format!("flip {flip}");
+        let mut rectangle = redrawn_profile_flange(&square, flip);
+        assert!((volume(&mut rectangle) - (12400.0 + 300.0 * PI)).abs() < 1e-2, "{what}: {}", volume(&mut rectangle));
+        let mut s = redrawn_profile_flange(&trapezoid, flip);
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: {} vs {want}", volume(&mut s));
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}: {:?}", body.validity());
+        // The flat's corners, in the base sketch's frame, and no others: the base's far edge and
+        // where it ends at the bend, the flange's tangent line 4 in from each end, and its top.
+        let f = flat(&mut s);
+        let got = flat_corners(&f);
+        let (far, top) = (4.0 - w, 4.0 - w - 16.0);
+        for (x, y) in [(0.0, 50.0), (0.0, 4.0), (4.0, far), (20.0, top)] {
+            for x in [x, 100.0 - x] {
+                assert!(got.iter().any(|q| (q.0 - x).abs() < 1e-6 && (q.1 - y).abs() < 1e-6), "{what}: no corner at ({x}, {y}) in {f}");
+            }
+        }
+        assert!(got.iter().all(|q| q.1 > 4.0 - 1e-6 || q.1 < far + 1e-6), "{what}: a corner in the bend: {f}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: unfolded {} vs {want}", volume(&mut s));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: refolded {} vs {want}", volume(&mut s));
+    }
+}
+
+/// In the flat a leaning side has no edge along the bend between the base and the flange's tangent
+/// line: one line joins the bend's end on the base to the drawn side's place on the tangent line,
+/// turned up and down, for sides leaning in and out, with the base ending there or running on.
+#[test]
+fn a_leaning_profile_side_has_no_step_across_the_bend() {
+    // The sheet of `redrawn_profile_flange`: the base ends at y = 4 at the bend and the flange's
+    // tangent line is 4 out, w = 1.5π further down in the flat. A side moves 0.5 for each mm out,
+    // so it is 2 along by then.
+    let far = 4.0 - 1.5 * PI;
+    // Each bottom line's ends, and how far its sides have moved out at the profile's top, 20 up.
+    for (x0, x1) in [(0.0, 100.0), (20.0, 80.0)] {
+        for out in [-10.0, 10.0] {
+            for flip in [false, true] {
+                let what = format!("{x0}…{x1}, out {out}, flip {flip}");
+                let mut s = redrawn_profile_flange(&[[x0, 0.0], [x1, 0.0], [x1 + out, 20.0], [x0 - out, 20.0]], flip);
+                assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+                let body = &s.model.state().bodies[0].body;
+                assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}: {:?}", body.validity());
+                let f = flat(&mut s);
+                let corners = flat_corners(&f);
+                let is = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() < 1e-6 && (p.1 - q.1).abs() < 1e-6;
+                for (from, to) in [((x0, 4.0), (x0 - out / 5.0, far)), ((x1, 4.0), (x1 + out / 5.0, far))] {
+                    let joined =
+                        corners.iter().zip(corners.iter().cycle().skip(1)).any(|(&p, &q)| (is(p, from) && is(q, to)) || (is(p, to) && is(q, from)));
+                    assert!(joined, "{what}: no one line from {from:?} to {to:?} in {f}");
+                }
+            }
+        }
+    }
+}
+
+/// SolidCraft 0.69.0 saved `profile-flange-leaning-sides-refused-0.69.0.sc` (`solidcraft-cli run`)
+/// from the design of `redrawn_profile_flange` with the trapezoid 0…100 on the edge and 20…80 at
+/// 20: its flange was refused, which left the plate, 100 × 50 × 2. Opened, the part is shown as
+/// saved, the rebuild says it came out differently, and Undo shows the flange, by hand as in
+/// `a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds`.
+#[test]
+fn a_leaning_profile_flange_refused_by_0_69_0_builds_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/profile-flange-leaning-sides-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let want = 2.0 * (5816.0 + 144.0 * PI);
+    assert!((volume(&mut s) - want).abs() < 2e-2, "rebuilt: {} vs {want}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+#[test]
+fn a_profile_flange_with_sides_leaning_in_or_out_builds() {
+    // The default rule: setback 5, neutral radius 2.5 + 0.44 × 2.5 = 3.6, so the zone is 1.8π
+    // wide. The base ends at y = 5 under the flange and the flange is 15 past its tangent line.
+    // Where the base runs on past an end it has a relief 2.5 wide and 6.25 deep.
+    //
+    // A side that moves 0.5 for each mm out takes (leaning in) or adds (leaning out):
+    // past the bend ∫₅²⁰ 0.5 h dh = 93.75 of area, × 2.5 = 234.375. Across the bend it runs
+    // straight in the flat from the bend's end to 0.5 × 5 = 2.5 along at the tangent line, 1.25
+    // along on average, and the bend's metal is 4.6875π for each mm along it: 5.859375π in all.
+    let side = 234.375 + 1.25 * PROFILE_BEND_PER_MM;
+    // Each profile, its bottom line's length, the reliefs, and the sides leaning out less those in.
+    let cases: [([[f64; 2]; 4], f64, f64, f64); 4] = [
+        ([[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]], 60.0, 2.0, -2.0),
+        ([[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [30.0, 20.0]], 60.0, 2.0, -1.0),
+        // Flared over the relief beside it by 2.5, its whole width.
+        ([[20.0, 0.0], [80.0, 0.0], [90.0, 20.0], [20.0, 20.0]], 60.0, 2.0, 1.0),
+        // Flared past the base's corners.
+        ([[0.0, 0.0], [100.0, 0.0], [110.0, 20.0], [-10.0, 20.0]], 100.0, 0.0, 2.0),
+    ];
+    for (points, l, reliefs, sides) in cases {
+        let mut s = Session::default();
+        profile_on_front(&mut s, &points, None);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+        assert!(no_errors_or_warnings(&s), "{points:?}: {:?}", s.model.results);
+        let area = 6000.0 - PROFILE_SETBACK * l - reliefs * 2.5 * 6.25 + 15.0 * l;
+        let want = 2.5 * area + PROFILE_BEND_PER_MM * l + sides * side;
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{points:?}: {} vs {want}", volume(&mut s));
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{points:?}: {:?}", body.validity());
+    }
+}
+
+/// A cut-out beside a bend is no end of the flange, also where one of its slanted sides points at
+/// the bend's end on the outer sharp, as a flange's own leaning side does. The base is 100 wide
+/// with a 20 high flange along all of it, and a tab carries the flange 15 past the bend, from 2.5
+/// above the outer sharp up. A bend relief 2.5 wide takes the tab's corner beside the bend to 6.25.
+///
+/// By hand, in x past the bend's end and h above the outer sharp, 2.5 thick:
+/// - from the sharp, (0, 0), (0, 11.5), (10, 11.5), (6, 3.5) has 74.5 of area. The tab starts at
+///   h = 2.5, where that slanted side is at 30 / 7, so 75 / 14 of it lies below. The relief's
+///   2.5 x 3.75 lies in it whole.
+/// - from the tab's corner, (0, 2.5), (1, 11.5), (10, 11.5), (6, 3.5) has 62.5. The relief's
+///   rectangle lies in it but for the triangles 3.75 x 5/12 and 2.5 x 5/12 beside its two sides.
+#[test]
+fn a_cut_out_beside_a_bend_that_points_at_its_end_is_cut() {
+    let sharp = [[100.0, 0.0], [100.0, 11.5], [110.0, 11.5], [106.0, 3.5]];
+    let corner = [[100.0, 2.5], [101.0, 11.5], [110.0, 11.5], [106.0, 3.5]];
+    let relief = 2.5 * 3.75;
+    let beside = (3.75 + 2.5) * (5.0 / 12.0) / 2.0;
+    let cases = [
+        ("tear", sharp, 74.5 - 75.0 / 14.0),
+        ("rectangular", sharp, 74.5 - 75.0 / 14.0 - relief),
+        ("tear", corner, 62.5),
+        ("rectangular", corner, 62.5 - (relief - beside)),
+    ];
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    for (shape, cut, area) in cases {
+        let mut s = Session::default();
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "bend_relief_shape": shape}));
+        run(&mut s, "sketch.create", json!({"plane": front, "name": "Ear"}));
+        run(&mut s, "sketch.line", json!({"points": [[95, 8], [100, 8], [100, 2.5], [115, 2.5], [115, 20], [95, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"sketch": "Ear"}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": front, "name": "Window"}));
+        run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Window", "operation": "cut", "distance": 2.6, "two_sided": true, "distance2": 2.6}));
+        assert!(no_errors_or_warnings(&s), "{shape}, {cut:?}: {:?}", s.model.results);
+        let taken = before - volume(&mut s);
+        assert!((taken - 2.5 * area).abs() < 1e-3, "{shape}, {cut:?}: {taken}, not {}", 2.5 * area);
+    }
+}
+
+/// Where a leaning side cannot be followed it is refused, and nothing changes.
+#[test]
+fn a_leaning_profile_side_that_meets_something_is_refused() {
+    // Flared 5 over a relief 2.5 wide, into the base beside it.
+    let mut s = Session::default();
+    profile_on_front(&mut s, &[[20.0, 0.0], [80.0, 0.0], [100.0, 20.0], [20.0, 20.0]], None);
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"})).unwrap_err().to_string();
+    assert!(e.contains("flares 5.000 mm past its bend's end, more than the bend relief's width, 2.500 mm"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // A flange on the base's side edge makes a corner with the leaning end.
+    let mut s = Session::default();
+    profile_on_front(&mut s, &[[0.0, 0.0], [100.0, 0.0], [90.0, 20.0], [10.0, 20.0]], None);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.flange", &json!({"edges": [[0, 30, 2.5]], "height": 20})).unwrap_err().to_string();
+    assert!(e.contains("leans across the bend where its end meets another bend"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn a_profile_sketch_that_cannot_be_a_flange_is_refused() {
-    let cases: [(&[[f64; 2]], Option<([f64; 2], f64)>, &str); 8] = [
+    let cases: [(&[[f64; 2]], Option<([f64; 2], f64)>, &str); 4] = [
         // Below the edge, into the base.
         (&[[20.0, -3.0], [80.0, -3.0], [80.0, 20.0], [20.0, 20.0]], None, "runs 3.000 mm below the edge, into the base"),
         // Past the end of the edge.
         (&[[-10.0, 0.0], [80.0, 0.0], [80.0, 20.0], [-10.0, 20.0]], None, "runs 10.000 mm past the end of its edge"),
-        // A side leaning across the bend, out to its tangent line 5 up, is refused, naming the
-        // side as the sketch shows it and how far it leans by then (see `sheet_surface_profile`):
-        // a trapezoid narrowing 10 over 20 up each side leans 2.5 in on both (whichever side is read
-        // first is named); one side leaning in, one leaning out; a flange flared past the base's
-        // corners.
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]],
-            None,
-            "0.000) in the sketch), 2.500 mm in toward the middle by the bend's tangent line, 5.000 mm out from the edge. Draw that side square to the edge out to there; past it the profile may taper",
-        ),
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [30.0, 20.0]],
-            None,
-            "not supported yet: the flange's profile leans across the bend at its left side (standing on the edge at (20.000, 0.000) in the sketch), 2.500 mm in toward the middle",
-        ),
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [90.0, 20.0], [20.0, 20.0]],
-            None,
-            "leans across the bend at its right side (standing on the edge at (80.000, 0.000) in the sketch), 2.500 mm out past the end of the bottom line",
-        ),
-        (&[[0.0, 0.0], [100.0, 0.0], [110.0, 20.0], [-10.0, 20.0]], None, "2.500 mm out past the end of the bottom line by the bend's tangent line"),
         // A side that stops short of the bend's tangent line, 5 out.
         (
             &[[20.0, 0.0], [80.0, 0.0], [80.0, 3.0], [85.0, 3.0], [85.0, 20.0], [20.0, 20.0]],
