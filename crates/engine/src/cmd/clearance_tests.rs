@@ -3117,7 +3117,7 @@ fn a_review_of_bodies_of_cubic_metres_opens_again() {
     run(&mut s, "file.save", json!({"path": path}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
-    let mut expected = s.doc.clone();
+    let mut expected = (*s.doc).clone();
     expected.kernel = solidcraft_doc::kernel_stamp::stamp(&s.model);
     assert_eq!(opened.doc.to_json(), expected.to_json());
     let r = reviewed(&mut opened);
