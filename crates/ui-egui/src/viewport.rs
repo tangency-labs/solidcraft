@@ -233,6 +233,9 @@ pub struct ViewportState {
     pub(crate) transform_drag: Option<crate::sketch_transform_ui::Drag>,
     /// The arrow turning the view that is still down (`navigation::step_key_hold`).
     pub(crate) key_hold: Option<crate::navigation::KeyHold>,
+    /// Last timestamp (seconds) when a blocked navigation input showed the camera-locked status
+    /// hint, used to throttle status notifications during drags.
+    pub(crate) camera_lock_hint_at: Option<f64>,
     /// A two-point drawing tool's (by preference also the Line tool's, #7247) first point was
     /// placed by a press (here) that became a drag: the release places the second (#1630), unless
     /// it lands within [`DRAW_DRAG_MIN`] of the press. Such a drag was a click that moved on the

@@ -217,6 +217,10 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
     angles.help = Some(message("ui.view_angles_help"));
     rows.row("view_angles", angles)?;
+    let lock_icon = if state.camera_locked { "camera_lock" } else { "camera_unlock" };
+    let mut lock = choice("navbar.camera_lock", lock_icon, command("view.camera.lock", json!({"locked": !state.camera_locked})), state.camera_locked);
+    lock.help = Some(message("help.view.camera.lock"));
+    rows.row("camera_lock", lock)?;
     if crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some() {
         rows.separator()?;
         let value = crate::drawing_sheet_page::line_width_scale_now(app) * 100.0;

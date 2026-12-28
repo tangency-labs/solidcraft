@@ -656,6 +656,16 @@ pub struct UiState {
     pub view_angles_lock_yaw: bool,
     pub view_angles_lock_pitch: bool,
     pub view_angles_lock_roll: bool,
+    /// Transient viewport camera navigation lock (`view.camera.lock`): blocks interactive pointer,
+    /// wheel, touch, view-key and 3D-mouse camera moves while keeping selection, picking and
+    /// programmatic `view.apply` active. Never saved in preferences or the design.
+    #[serde(skip)]
+    pub camera_locked: bool,
+    /// Transient per-view perspective field of view set by `view.apply` (`camera.fov`), in
+    /// radians, taking precedence over `preferences.perspective_fov` until a subsequent view without
+    /// a custom angle, a projection toggle or a `perspective_fov` preference edit clears it.
+    #[serde(skip)]
+    pub applied_fov: Option<f64>,
     pub palette_open: bool,
     /// Whether sketch and Show Dimensions labels omit the design's length unit (#16315).
     /// A Sketch Palette display choice, never a saved Preferences row or geometry edit.
@@ -741,6 +751,8 @@ impl UiState {
             dimension_hide_design_unit,
             constraint_glyphs_selected_only,
             sketch_open_view,
+            camera_locked,
+            applied_fov,
             ..
         } = now;
         self.mode_return_tab.clone_from(mode_return_tab);
@@ -752,6 +764,8 @@ impl UiState {
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
         self.sketch_open_view = *sketch_open_view;
+        self.camera_locked = *camera_locked;
+        self.applied_fov = *applied_fov;
         self.last_shaded_style = now.shaded_style();
     }
 }
@@ -776,6 +790,8 @@ impl Default for UiState {
             view_angles_lock_yaw: false,
             view_angles_lock_pitch: false,
             view_angles_lock_roll: false,
+            camera_locked: false,
+            applied_fov: None,
             palette_open: false,
             dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
@@ -797,6 +813,15 @@ impl Default for UiState {
             recent_colors: Vec::new(),
         }
     }
+}
+
+/// Valid perspective field-of-view bounds (radians) for an explicit angle applied by `view.apply`:
+/// safely inside `(0, π)` so `tan(fov / 2)` stays finite and non-degenerate.
+const MIN_APPLIED_FOV: f64 = 1e-3;
+const MAX_APPLIED_FOV: f64 = std::f64::consts::PI - 1e-3;
+
+fn sanitized_applied_fov(fov: f64) -> Option<f64> {
+    (fov.is_finite() && fov > 0.0 && fov < std::f64::consts::PI).then(|| fov.clamp(MIN_APPLIED_FOV, MAX_APPLIED_FOV))
 }
 
 /// Host services injected by the app so this crate stays portable.
@@ -3254,6 +3279,12 @@ impl SolveApp {
                 && let Some(perspective) = v.get("enabled").and_then(Value::as_bool)
             {
                 self.ui.perspective = perspective;
+                self.ui.applied_fov = None;
+            }
+            if id == "view.camera.lock"
+                && let Some(locked) = v.get("locked").and_then(Value::as_bool)
+            {
+                self.set_camera_locked(locked);
             }
             if id == "view.angle_readout" {
                 self.preferences.show_view_angles = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -4113,6 +4144,7 @@ impl SolveApp {
                 | "view.quick_measure"
                 | "view.ground_shadow"
                 | "view.navigation_bar"
+                | "view.camera.lock"
                 | "view.browser"
                 | "view.timeline"
                 | "view.parts_library"
@@ -5601,11 +5633,40 @@ impl SolveApp {
         self.picking_project_geometry() || self.keeps_hidden_origin()
     }
 
-    /// The field of view the view is drawn with: the `perspective_fov` preference while the view is
-    /// in perspective ([`Self::perspective_view`]), and 0 (parallel) otherwise. The one place the
+    /// The field of view the view is drawn with: an explicit perspective angle from `view.apply`
+    /// (`camera.fov`) when set, else the `perspective_fov` preference while the view is in
+    /// perspective ([`Self::perspective_view`]), and 0 (parallel) otherwise. The one place the
     /// drawn angle is decided.
     pub fn view_fov(&self) -> f64 {
-        if self.perspective_view() { prefs::perspective_fov(&self.preferences) } else { 0.0 }
+        if !self.perspective_view() {
+            return 0.0;
+        }
+        if let Some(fov) = self.ui.applied_fov.and_then(sanitized_applied_fov) {
+            return fov;
+        }
+        prefs::perspective_fov(&self.preferences)
+    }
+
+    /// Whether interactive viewport camera navigation (orbit, pan, zoom, wheel, pinch, touch,
+    /// view keys and 3D mouse) is currently locked (`view.camera.lock`).
+    pub fn camera_locked(&self) -> bool {
+        self.ui.camera_locked
+    }
+
+    /// Set the transient viewport camera lock state, stopping any active interactive navigation
+    /// mode or continuous spin when locking.
+    pub fn set_camera_locked(&mut self, locked: bool) {
+        self.ui.camera_locked = locked;
+        self.session.camera_locked = locked;
+        if locked {
+            self.viewport.spin = false;
+            self.viewport.nav = None;
+            self.viewport.nav_toggle = None;
+            self.viewport.nav_toggle_at = None;
+            self.viewport.key_hold = None;
+            self.viewport.device_motion = None;
+            self.viewport.camera_lock_hint_at = None;
+        }
     }
 
     /// Is the view drawn in perspective? The perspective preference, except while a sketch is
@@ -6612,6 +6673,18 @@ impl SolveApp {
             self.ui.up_axis = to.up;
         } else {
             to.up = self.cam.up;
+            if let Some(fov) = sanitized_applied_fov(to.fov) {
+                to.fov = fov;
+                self.ui.auto_ortho_faces = false;
+                self.ui.perspective = true;
+                self.ui.applied_fov = Some(fov);
+                // Keep `drawn_fov` in step so `prefs::follow_view_fov` never rescales the
+                // calibrated camera distance on the next frame.
+                self.prefs_window.drawn_fov = self.view_fov();
+            } else if self.ui.applied_fov.is_some() {
+                self.ui.applied_fov = None;
+                self.prefs_window.drawn_fov = self.view_fov();
+            }
         }
         if animate {
             self.animate_to(to);

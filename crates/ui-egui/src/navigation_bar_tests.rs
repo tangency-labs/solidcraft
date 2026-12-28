@@ -728,3 +728,32 @@ fn navigation_board_drops_menu_value_text_before_folding_slots() {
     assert!(!folded.values && !folded.overflow.is_empty());
     assert_eq!(folded.more.size(), vec2(32.0, 32.0));
 }
+
+#[test]
+fn camera_lock_slot_surfaces_on_navigation_bar_and_toggles_lock() {
+    crate::navigation_slots::install();
+    for icon in ["camera_lock", "camera_unlock"] {
+        let resolved = crate::icon_svg::resolve(icon);
+        assert!(!resolved.placeholder, "{icon} must resolve to a real master");
+        assert_eq!(resolved.master, icon);
+    }
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    let describe_slot = |h: &mut crate::scenario::Harness| {
+        let module = h.call("ui.describe", json!({"module": "navigation"}))["result"]["modules"][0].clone();
+        let instance = module["instance"].clone();
+        let slot = module["root"]["kind"]["group"]["children"].as_array().unwrap().iter().find(|row| row["id"] == "navigation/camera_lock").cloned();
+        (instance, slot)
+    };
+    assert!(describe_slot(&mut h).1.is_none(), "unlocked default bar stays unchanged");
+    h.app.run("view.camera.lock", json!({"locked": true})).unwrap();
+    h.frames(2);
+    let (instance, slot) = describe_slot(&mut h);
+    let slot = slot.expect("locking camera surfaces padlock toggle on the navigation bar");
+    assert_eq!(slot["kind"]["action"]["pressed"], true);
+    assert_eq!(slot["kind"]["action"]["icon"], "camera_lock");
+    let reply = h.call_queued("ui.intent", json!({"instance": instance, "node": "navigation/camera_lock", "act": "activate", "phase": "commit"})).0;
+    assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+    assert!(!h.app.camera_locked(), "clicking the padlock toggle unlocks the camera");
+}

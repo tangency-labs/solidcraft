@@ -704,6 +704,7 @@ fn field_of_view_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         let response = ui_kit::slider(ui, &mut degrees, 15.0..=90.0, ui_kit::Slider { format: |v| format!("{v:.0}°"), ..Default::default() });
         if response.changed() {
             app.preferences.perspective_fov = degrees.round().to_radians();
+            app.ui.applied_fov = None;
         }
         response
     });

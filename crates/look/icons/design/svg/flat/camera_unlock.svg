@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Unlock Camera</title>
+  <path d="M21 29L21 18A11 11 0 0 1 41.53 12.5" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 29L48 29Q51 29 51 32L51 50Q51 53 48 53L16 53Q13 53 13 50L13 32Q13 29 16 29Z" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="32" cy="41" r="3" fill="currentColor"/>
+</svg>

@@ -1295,7 +1295,7 @@ pub struct PrefsWindow {
     /// Import callbacks fill the same slot as a card click; never persisted in preferences.
     theme_picker_night: bool,
     /// The perspective angle the view was last drawn with ([`follow_view_fov`]); 0 before the first.
-    drawn_fov: f64,
+    pub(crate) drawn_fov: f64,
     /// The search text of the interface font list.
     font_filter: String,
     /// Search text on the Plugins page.
@@ -5378,6 +5378,9 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
     }
     if p.get("plugin_grants").is_some() {
         app.prefs_window.grants_revision += 1;
+    }
+    if p.get("perspective_fov").is_some() || new.perspective_fov != app.preferences.perspective_fov {
+        app.ui.applied_fov = None;
     }
     app.preferences = new;
     crate::plugins::sync_policy(app);

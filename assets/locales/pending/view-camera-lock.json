@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.view.camera.lock": "Lock Camera",
+    "help.view.camera.lock": "Lock the viewport camera so accidental drags, wheel ticks, touch gestures, arrow keys and 3D-mouse motion leave the view unchanged while selection and picking keep working. Programmatic view changes such as Restore Named View still move the camera.",
+    "navbar.camera_lock": "Lock camera",
+    "navbar.camera_unlock": "Unlock camera",
+    "navbar.description.camera_lock": "Prevent accidental orbit, pan and zoom in the viewport while keeping selection and picking active.",
+    "ui.camera_locked_hint": "Camera is locked. Click the padlock or run Lock Camera to unlock."
+  },
+  "ar": {
+    "cmd.view.camera.lock": "قفل الكاميرا",
+    "help.view.camera.lock": "قفل كاميرا منفذ العرض بحيث لا تغيّر حركات السحب أو عجلة التمرير أو اللمس أو مفاتيح الأسهم أو الفأرة ثلاثية الأبعاد زاوية العرض مع بقاء التحديد والاختيار متاحَين. تظل أوامر تغيير العرض البرمجية مثل استعادة العرض المسمّى قادرة على تحريك الكاميرا.",
+    "navbar.camera_lock": "قفل الكاميرا",
+    "navbar.camera_unlock": "إلغاء قفل الكاميرا",
+    "navbar.description.camera_lock": "منع التدوير والتحريك والتكبير غير المقصود في منفذ العرض مع إبقاء التحديد والاختيار نشطَين.",
+    "ui.camera_locked_hint": "الكاميرا مقفلة. انقر على القفل أو شغّل «قفل الكاميرا» لإلغاء القفل."
+  },
+  "de": {
+    "cmd.view.camera.lock": "Kamera sperren",
+    "help.view.camera.lock": "Sperrt die Ansichtskamera, sodass versehentliches Ziehen, Mausrad, Gesten, Pfeiltasten und 3D-Maus die Ansicht nicht verändern, während Auswahl und Picken weiter funktionieren. Programmatische Ansichtsänderungen wie Benannte Ansicht wiederherstellen bewegen die Kamera weiterhin.",
+    "navbar.camera_lock": "Kamera sperren",
+    "navbar.camera_unlock": "Kamera entsperren",
+    "navbar.description.camera_lock": "Verhindert versehentliches Drehen, Schwenken und Zoomen im Ansichtsfenster bei aktiver Auswahl.",
+    "ui.camera_locked_hint": "Kamera ist gesperrt. Auf das Schloss klicken oder „Kamera sperren“ ausführen, um zu entsperren."
+  },
+  "he": {
+    "cmd.view.camera.lock": "נעל מצלמה",
+    "help.view.camera.lock": "נועל את מצלמת חלון התצוגה כך שגרירה, גלגלת, מגע, מקשי חצים ועכבר תלת־ממדי לא ישנו את התצוגה, בעוד הבחירה והדגימה ממשיכות לעבוד. שינויי תצוגה מתוכנתים כגון שחזור תצוגה שמורה עדיין מזיזים את המצלמה.",
+    "navbar.camera_lock": "נעל מצלמה",
+    "navbar.camera_unlock": "בטל נעילת מצלמה",
+    "navbar.description.camera_lock": "מונע סיבוב, הזזה וזום בשוגג בחלון התצוגה תוך שמירה על בחירה פעילה.",
+    "ui.camera_locked_hint": "המצלמה נעולה. לחץ על המנעול או הפעל \"נעל מצלמה\" לביטול הנעילה."
+  },
+  "ja": {
+    "cmd.view.camera.lock": "カメラをロック",
+    "help.view.camera.lock": "ビューポートのカメラをロックし、誤操作による回転・パン・ズーム・タッチ・矢印キー・3Dマウス移動を防ぎつつ選択やピックを継続できます。名前付きビューの復元などプログラムからの視点変更は引き続き動作します。",
+    "navbar.camera_lock": "カメラをロック",
+    "navbar.camera_unlock": "カメラのロックを解除",
+    "navbar.description.camera_lock": "選択やピックを有効にしたまま、ビューポートの誤った回転・パン・ズームを防止します。",
+    "ui.camera_locked_hint": "カメラはロックされています。南京錠をクリックするか「カメラをロック」を実行して解除してください。"
+  },
+  "ko": {
+    "cmd.view.camera.lock": "카메라 잠금",
+    "help.view.camera.lock": "뷰포트 카메라를 잠가 실수로 인한 드래그, 휠, 터치, 화살표 키 및 3D 마우스 이동이 시점을 바꾸지 않도록 하면서 선택과 픽은 유지합니다. 명명된 뷰 복원 같은 프로그래밍 방식의 뷰 변경은 계속 카메라를 이동합니다.",
+    "navbar.camera_lock": "카메라 잠금",
+    "navbar.camera_unlock": "카메라 잠금 해제",
+    "navbar.description.camera_lock": "선택과 픽을 유지하면서 뷰포트의 의도치 않은 회전, 이동, 확대/축소를 방지합니다.",
+    "ui.camera_locked_hint": "카메라가 잠겨 있습니다. 자물쇠를 클릭하거나 '카메라 잠금'을 실행해 잠금을 해제하세요."
+  },
+  "vi": {
+    "cmd.view.camera.lock": "Khóa máy ảnh",
+    "help.view.camera.lock": "Khóa máy ảnh khung nhìn để thao tác kéo, cuộn chuột, cảm ứng, phím mũi tên và chuột 3D ngoài ý muốn không làm lệch góc nhìn trong khi chọn đối tượng vẫn hoạt động bình thường. Các lệnh đặt góc nhìn như Khôi phục góc nhìn đã lưu vẫn di chuyển máy ảnh.",
+    "navbar.camera_lock": "Khóa máy ảnh",
+    "navbar.camera_unlock": "Mở khóa máy ảnh",
+    "navbar.description.camera_lock": "Ngăn xoay, di chuyển và thu phóng ngoài ý muốn trong khung nhìn nhưng vẫn giữ thao tác chọn.",
+    "ui.camera_locked_hint": "Máy ảnh đang bị khóa. Nhấp biểu tượng ổ khóa hoặc chạy Khóa máy ảnh để mở khóa."
+  },
+  "zh": {
+    "cmd.view.camera.lock": "锁定相机",
+    "help.view.camera.lock": "锁定视口相机，防止误触拖动、滚轮、触控手势、方向键和 3D 鼠标改变视角，同时保留选择与拾取功能。恢复命名视图等程序化视图切换仍可移动相机。",
+    "navbar.camera_lock": "锁定相机",
+    "navbar.camera_unlock": "解锁相机",
+    "navbar.description.camera_lock": "在保持选择和拾取可用的同时防止视口意外旋转、平移和缩放。",
+    "ui.camera_locked_hint": "相机已锁定。点击挂锁图标或运行“锁定相机”以解锁。"
+  }
+}

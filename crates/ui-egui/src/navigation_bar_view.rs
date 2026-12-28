@@ -2,7 +2,7 @@
 use crate::SolveApp;
 pub(crate) use crate::modules::view_navigation::canvas_caps;
 use crate::modules::view_navigation::{
-    ISOLATE, LINE_WIDTH, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
+    CAMERA_LOCK, ISOLATE, LINE_WIDTH, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
 };
 use crate::nav_bar::{self, Bar, BarLabels, ContextItem, NavAction, SlotView};
 use crate::navigation::NavCaps;
@@ -101,6 +101,8 @@ fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
         tr!("navbar.value_tip", name = app.tr_by_id(slot.label), value = value)
     } else if slot.id == ISOLATE && isolating(app) {
         tr!(app, "navbar.unisolate").to_owned()
+    } else if slot.id == CAMERA_LOCK && app.camera_locked() {
+        tr!(app, "navbar.camera_unlock").to_owned()
     } else if slot.id == "projection" && projection_locked(app) {
         tr!(app, "nav.perspective.sketch").to_owned()
     } else if slot.id == LINE_WIDTH {

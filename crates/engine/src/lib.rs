@@ -2254,6 +2254,10 @@ pub struct Session {
     pub camera: Option<solidcraft_viewport::Camera>,
     /// The host viewport's up axis, used for camera requests in world coordinates.
     pub view_up_axis: solidcraft_viewport::UpAxis,
+    /// Transient viewport camera navigation lock (`view.camera.lock`): blocks interactive pointer,
+    /// wheel, touch, key and 3D-mouse camera moves while preserving selection/picking and allowing
+    /// programmatic `view.apply`. Never saved in the design or recorded in undo history.
+    pub camera_locked: bool,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
     /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
     pub render_camera: Option<solidcraft_viewport::Camera>,
@@ -3491,6 +3495,7 @@ impl Session {
             visibility,
             camera: None,
             view_up_axis: Default::default(),
+            camera_locked: false,
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -7932,6 +7937,7 @@ impl Session {
             visibility: self.visibility.clone(),
             camera: self.camera,
             view_up_axis: self.view_up_axis,
+            camera_locked: self.camera_locked,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
@@ -8234,6 +8240,7 @@ impl Session {
             visibility: Default::default(),
             camera: None,
             view_up_axis: Default::default(),
+            camera_locked: false,
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),

@@ -784,6 +784,29 @@ pub struct PerspectiveResult {
     pub param_warnings: Vec<String>,
 }
 
+/// `view.camera.lock`: lock or unlock interactive viewport camera navigation (orbit, pan, zoom,
+/// wheel, pinch, touch, view keys and 3D-mouse motion) while keeping hover, picking, selection and
+/// programmatic `view.apply` active. Transient viewport/session state: never marks the design dirty
+/// and never pushes an undo step.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraLockParams {
+    /// True locks viewport camera navigation, false unlocks it; omitted toggles the current state.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub locked: Option<bool>,
+}
+
+/// What `view.camera.lock` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CameraLockResult {
+    /// Whether viewport camera navigation is locked now.
+    pub locked: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What a navigation turns the camera by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

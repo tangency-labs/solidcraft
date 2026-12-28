@@ -2,10 +2,11 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    AmbientOcclusionParams, AmbientOcclusionResult, AngleReadoutParams, CameraReply, DisplayToggleParams, FitHomeParams, FitHomeResult,
-    GraphicsPresetParams, GraphicsPresetResult, HistoryLayoutParams, HistoryLayoutResult, LayoutParams, LayoutResult, NavigateParams, NavigateResult,
-    NavigationBarParams, NormalToParams, PerspectiveParams, PerspectiveResult, RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderStage,
-    RenderStageParams, RenderStageResult, StandardViewParams, TabStep, TabStepParams, ToolParams, ToolResult, VisualStyleParams, VisualStyleResult,
+    AmbientOcclusionParams, AmbientOcclusionResult, AngleReadoutParams, CameraLockParams, CameraLockResult, CameraReply, DisplayToggleParams,
+    FitHomeParams, FitHomeResult, GraphicsPresetParams, GraphicsPresetResult, HistoryLayoutParams, HistoryLayoutResult, LayoutParams, LayoutResult,
+    NavigateParams, NavigateResult, NavigationBarParams, NormalToParams, PerspectiveParams, PerspectiveResult, RenderPanelVisibilityParams,
+    RenderPanelVisibilityResult, RenderStage, RenderStageParams, RenderStageResult, StandardViewParams, TabStep, TabStepParams, ToolParams,
+    ToolResult, VisualStyleParams, VisualStyleResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, closed_list, conforms, names_of};
@@ -23,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<HistoryLayoutParams>(), &["collapsed", "dock", "width"]);
     assert_keys(input_schema_for::<GraphicsPresetParams>(), &["preset"]);
     assert_keys(input_schema_for::<AmbientOcclusionParams>(), &["enabled"]);
+    assert_keys(input_schema_for::<CameraLockParams>(), &["locked"]);
     assert_keys(input_schema_for::<DisplayToggleParams>(), &["on"]);
     assert_keys(input_schema_for::<NavigationBarParams>(), &["visible"]);
     assert_keys(input_schema_for::<FitHomeParams>(), &[]);
@@ -1055,4 +1057,24 @@ fn every_navigation_action_the_handler_takes_passes_the_strict_check() {
         let p = json!({"camera": camera(json!({"roll": 0.4})), "action": action});
         s.execute("view.navigate", &p).unwrap_or_else(|e| panic!("{action}: {e}"));
     }
+}
+
+#[test]
+fn camera_lock_schema_accepts_toggles_and_refuses_invalid_inputs() {
+    let schema = output_schema_for::<CameraLockResult>();
+    let schema = schema.as_value();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    for (params, expected) in [(json!({}), true), (json!({}), false), (json!({"locked": true}), true), (json!({"locked": false}), false)] {
+        let r = s.execute("view.camera.lock", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert!(conforms(schema, schema, &r), "{params}: {r}");
+        assert_eq!(r["locked"], json!(expected));
+    }
+    for bad in [json!({"locked": null}), json!({"locked": "yes"}), json!({"locked": 1}), json!({"extra": true})] {
+        assert!(s.execute("view.camera.lock", &bad).is_err(), "{bad} must be refused in strict mode");
+    }
+    assert_strict_keeps_todays_errors(&[
+        ("view.camera.lock", json!({"locked": null})),
+        ("view.camera.lock", json!({"locked": "yes"})),
+        ("view.camera.lock", json!({"locked": 1})),
+    ]);
 }
