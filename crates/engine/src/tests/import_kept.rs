@@ -40,6 +40,15 @@ fn compute_all_keeps_an_import_whose_file_reads_as_nothing() {
                 built(&mut s, when, true);
             }
         });
+        // Compute All reads the file again where the process's cache of recent reads no longer
+        // holds it (other tests read files of their own, and some empty it), and the read's check
+        // of its parts runs on after the import shows. A save while it runs keeps the model as
+        // unchecked, and opening the file evaluates the design again (#20133), without the note.
+        // This save is made once the check has ended.
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
         let path = dir.path().join("kept.sc");
         run(&mut s, "file.save", json!({"path": path, "overwrite": true}));
         let mut s = Session::default();

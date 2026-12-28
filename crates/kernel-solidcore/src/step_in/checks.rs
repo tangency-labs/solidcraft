@@ -392,7 +392,8 @@ fn settled_as(
 }
 
 /// Check `jobs` on up to `workers` threads, under the validation mode `scope`, under `over` too
-/// when given, and under the run's own token; then say what they found.
+/// when given, and under the run's own token; then say what they found. Not before the test
+/// that holds the run open (`held`) lets go of it.
 fn run(
     shared: &Shared,
     jobs: &[Job],
@@ -400,10 +401,12 @@ fn run(
     workers: usize,
     scope: Option<Arc<crate::validation::Scope>>,
     over: Option<solidcraft_smlib::stop::Stop>,
+    held: Option<Arc<HeldOpen>>,
 ) {
     let own = shared.stop.clone();
-    // A test that holds the runs open ([`ImportChecks::hold_open_for_tests`]) lets this one end.
-    drop(HOLD_OPEN.read().unwrap_or_else(PoisonError::into_inner));
+    if let Some(held) = held {
+        held.wait();
+    }
     shared.begin(ImportCheckStage::Checking, jobs.len());
     // Whatever happens here, a waiter is woken: a panic outside the per-check guard ends the run
     // as stopped (its list incomplete) instead of leaving `wait` blocked.
@@ -486,8 +489,45 @@ fn part_item(jobs: &[Job]) -> u64 {
     jobs.first().map_or(0, |j| j.item)
 }
 
-/// Held for writing by a test that keeps the check runs open ([`ImportChecks::hold_open_for_tests`]).
-static HOLD_OPEN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// A test's hold of the check runs its thread starts ([`ImportChecks::hold_open_for_tests`]): open
+/// until the test lets go of it.
+struct HeldOpen {
+    open: Mutex<bool>,
+    let_go: Condvar,
+}
+
+impl HeldOpen {
+    /// Wait until the test lets go of the hold.
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while *open {
+            open = self.let_go.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The guard [`ImportChecks::hold_open_for_tests`] gives: dropped, it lets the runs go, and the
+/// thread has the hold it had before.
+struct HoldOpen {
+    held: Arc<HeldOpen>,
+    before: Option<Arc<HeldOpen>>,
+    /// The test's turn among those that hold runs open ([`HOLD_TURN`]), let go of last; held by
+    /// the thread whose runs it holds.
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for HoldOpen {
+    fn drop(&mut self) {
+        *self.held.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.held.let_go.notify_all();
+        HELD_OPEN.with(|h| *h.borrow_mut() = self.before.take());
+    }
+}
+
+/// Taken by each test that holds runs open ([`ImportChecks::hold_open_for_tests`]): such tests
+/// take turns, as they did when a hold held every run. One lets go of the recent reads while it
+/// holds, where another counts on two sessions sharing one read through them.
+static HOLD_TURN: Mutex<()> = Mutex::new(());
 
 /// A run whose checks wait to run on the thread that started it, a part at a time, between the
 /// frames of a window with no other thread to run them on ([`ImportChecks::defer_on_this_thread`]):
@@ -589,6 +629,8 @@ thread_local! {
     static DEFERRED: std::cell::RefCell<Vec<(u64, std::sync::Weak<Shared>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How many times this thread has called [`ImportChecks::run_deferred`].
     static TICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The hold a test keeps on the check runs this thread starts ([`ImportChecks::hold_open_for_tests`]).
+    static HELD_OPEN: std::cell::RefCell<Option<Arc<HeldOpen>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// This thread's import checks wait to be run ([`ImportChecks::defer_on_this_thread`]).
@@ -897,12 +939,19 @@ impl ImportChecks {
         })
     }
 
-    /// Keep every check run started from now on from ending until the returned guard is
-    /// dropped: for callers' tests of what happens while an import's check still runs after the
-    /// import has shown (a check of a few boxes otherwise ends at once).
+    /// Keep every check run this thread starts from now on from ending until the returned guard
+    /// is dropped: for callers' tests of what happens while an import's check still runs after
+    /// the import has shown (a check of a few boxes otherwise ends at once). This thread's runs
+    /// alone: under `cargo test` a crate's tests run on threads of one process, and a hold of
+    /// every run kept the checks of the tests beside it running too (a test that saved then
+    /// kept its model as unchecked, and its design was evaluated again when it opened). The
+    /// tests that hold runs open still take turns ([`HOLD_TURN`]).
     #[doc(hidden)]
     pub fn hold_open_for_tests() -> impl Drop {
-        HOLD_OPEN.write().unwrap_or_else(PoisonError::into_inner)
+        let turn = HOLD_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = Arc::new(HeldOpen { open: Mutex::new(true), let_go: Condvar::new() });
+        let before = HELD_OPEN.with(|h| h.borrow_mut().replace(held.clone()));
+        HoldOpen { held, before, _turn: turn }
     }
 
     /// Checks that have already run, with these outcomes (a read with no threads ran them in its
@@ -941,12 +990,15 @@ impl ImportChecks {
         {
             let input = Arc::new((jobs, heals));
             let (input_t, shared_t, scope_t, over_t) = (input.clone(), shared.clone(), scope.clone(), over.clone());
-            if crate::par::kernel_thread("step-checks").spawn(move || run(&shared_t, &input_t.0, &input_t.1, workers, scope_t, over_t)).is_err() {
-                run(&shared, &input.0, &input.1, workers, scope, over);
+            let held = HELD_OPEN.with(|h| h.borrow().clone());
+            if crate::par::kernel_thread("step-checks").spawn(move || run(&shared_t, &input_t.0, &input_t.1, workers, scope_t, over_t, held)).is_err()
+            {
+                // Here, on the thread that would let go of a hold, the run would wait for itself.
+                run(&shared, &input.0, &input.1, workers, scope, over, None);
             }
         }
         #[cfg(target_arch = "wasm32")]
-        run(&shared, &jobs, &heals, workers, scope, over);
+        run(&shared, &jobs, &heals, workers, scope, over, None);
         checks
     }
 
