@@ -266,6 +266,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.resize", json!({"width":1600,"height":2000}));
         h.app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1]})).unwrap();
+        // Interchange is under the card's More.
+        h.app.forms_prototype.more_open_by_default = true;
         prepare_panel(&mut h);
         let original = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let document = h.app.session.execute("document.revision", &json!({})).unwrap();

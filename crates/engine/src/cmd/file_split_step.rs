@@ -18,9 +18,10 @@ use crate::{EngineError, Result, Session};
 const CMD: &str = "file.split_step";
 const STEM_MAX_BYTES: usize = 120;
 
-/// A STEP file the split option applies to (`.step` / `.stp`), not IGES or a native CAD path.
+/// A STEP file the split option applies to (`.step` / `.stp`, or one packed as `.stpZ` or
+/// `.step.gz`), not IGES or a native CAD path.
 pub(super) fn is_step_file(path: &str) -> bool {
-    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+    solidcraft_io::is_step_file_path(path)
 }
 
 /// What [`write`] put on disk.
@@ -243,7 +244,10 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
     if let Some(n) = options.split_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return sanitize_stem(n);
     }
-    Path::new(path).file_stem().map(|s| sanitize_stem(&s.to_string_lossy())).unwrap_or_else(|| "Part".into())
+    Path::new(solidcraft_io::step_package::unpacked_name(path))
+        .file_stem()
+        .map(|s| sanitize_stem(&s.to_string_lossy()))
+        .unwrap_or_else(|| "Part".into())
 }
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
@@ -293,9 +297,10 @@ fn is_format_or_bidi(c: char) -> bool {
     )
 }
 
-/// ASCII case-folded key so `Gear.sc` and `gear.sc` collide (Windows / macOS; also within one run on Linux).
+/// Case-folded, NFC key so `Gear.sc` and `gear.sc`, `Étagère.sc` and `étagère.sc`, and one name in
+/// its composed and decomposed forms collide (Windows / macOS; also within one run on Linux).
 fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    solidcraft_io::vfs::name_key(name)
 }
 
 /// File / directory names already in `folder`, keyed by [`name_key`]. Missing folder → empty.
@@ -527,10 +532,11 @@ fn export_owned_bodies<'a>(
         if let Some(turn) = turn {
             offset = solidcraft_doc::mat_mul(&turn, &offset);
         }
+        let base = body.exchange_body().map_err(|e| EngineError::Other(format!("split: {e}")))?;
         let local = if solidcraft_doc::is_identity(&offset) {
-            body.body.clone()
+            base.into_owned()
         } else {
-            solidcraft_kernel::place_matrix(&body.body, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
+            solidcraft_kernel::place_matrix(&base, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
         };
         let color = source.doc.body_color(body);
         locals.push((bname.clone(), local, color));
@@ -548,8 +554,20 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
     if wrap {
-        let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+        let _ = import::add_in_component(
+            dest,
+            sf.kind,
+            name,
+            sf.body_names,
+            &sf.invisible,
+            &layers,
+            &materials,
+            name,
+            import::Tree::Step(&sf.import),
+            false,
+        )?;
     } else {
         let _ = import::add_into_component(
             dest,
@@ -560,6 +578,7 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
             sf.body_names,
             &sf.invisible,
             &layers,
+            &materials,
             import::Tree::StepFlat(&sf.import),
             false,
         )?;

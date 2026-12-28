@@ -5,17 +5,26 @@ use solidcraft_sketch::{PatternDistance, SketchPattern, SketchPatternKind, Sketc
 
 use super::*;
 use crate::cmd::{alignment_param, pattern_distance_param, pattern_length_param, pattern_spacing_list_param, reversed_param};
-use crate::schema::sketch_modify::PatternResult;
+use crate::schema::sketch_modify::{LostWithCopy, PatternResult};
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let cmd = if circular { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
     let sketch_id = super::sketch_store::target(s, p, cmd).ok();
+    // What was on copies that an edited pattern no longer makes.
+    let mut lost = Vec::new();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
         }
         let old_index = str_(p, "pattern").and_then(|id| sk.patterns.iter().position(|x| x.id == id));
+        let edited = old_index.map(|_| sk.clone());
         let mut old = if let Some(id) = str_(p, "pattern") {
+            if let Some(group) = sk.group_carrying_pattern(id) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is part of group {}, which keeps its shape: open it with Edit Group Contents to change it", group.label()),
+                ));
+            }
             let i = sk.patterns.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "unknown sketch pattern"))?;
             Some(sk.patterns.remove(i))
         } else {
@@ -81,13 +90,43 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 expressions.remove(spacing_key);
             }
         }
+        // A value the edit gives is checked as one typed (#37974). One the pattern was saved with
+        // stays as it is, given again or not, so its other values can still be edited (#38118).
+        let saved = |key: &str| {
+            let old = old.as_ref()?;
+            old.expressions.get(key).or(old.count_expression.as_ref().filter(|_| key == "count")).map(String::as_str)
+        };
+        for (key, expression) in &expressions {
+            if p.get(key).is_some() && saved(key) != Some(expression.as_str()) {
+                crate::cmd::features::typed(expression).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            }
+        }
+        let rows = old.as_ref().and_then(|old| match &old.kind {
+            SketchPatternKind::Rectangular { row, row2, .. } => Some([row, row2]),
+            SketchPatternKind::Circular { .. } => None,
+        });
+        for (i, k) in ["1", "2"].into_iter().enumerate().filter(|_| !circular) {
+            let row = rows.and_then(|rows| rows.get(i).copied());
+            let (extent, list) = (format!("extent{k}"), format!("spacing_list{k}"));
+            if let Some(given) = pattern_length_param(p, &extent, cmd)?
+                && row.and_then(|row| row.extent.as_ref()) != Some(&given)
+            {
+                crate::cmd::features::typed(&given).map_err(|e| bad(cmd, format!("`{extent}`: {e}")))?;
+            }
+            for (j, given) in pattern_spacing_list_param(p, &list, cmd)?.iter().enumerate() {
+                if row.and_then(|row| row.spacing_list.get(j)) != Some(given) {
+                    crate::cmd::features::typed(given).map_err(|e| bad(cmd, format!("`{list}`: {e}")))?;
+                }
+            }
+        }
+        let _saved = crate::cmd::features::SavedValues::keep(doc, ["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,
                 "angle" => solidcraft_doc::expr::Kind::Angle,
                 _ => solidcraft_doc::expr::Kind::Length,
             };
-            let value = doc.eval(expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+            let value = crate::cmd::features::typed_value(doc, expression, kind).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
             params[key] = json!(if key == "angle" { value.to_degrees() } else { value });
         }
         if !circular
@@ -97,9 +136,71 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         {
             expressions.insert("spacing2".into(), e);
         }
-        let (mut cs, mut ps) = entities(sk, &params, cmd)?;
-        if !sk.groups_touching(&cs, &ps).is_empty() {
-            return Err(bad(cmd, "not supported yet: patterns of a group's curves (ungroup the group to pattern its curves)"));
+        let (mut cs, mut ps, mut seed_groups) = pattern_entities(sk, &params, cmd)?;
+        if let Some(open) = sk.open_group_now()
+            && let Some((free, inside)) = sk.open_contents()
+        {
+            if let Some(gid) = seed_groups.first() {
+                return Err(bad(
+                    cmd,
+                    format!("`{gid}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
+            if let Some(id) = cs.iter().find(|&&c| !inside.get(c).copied().unwrap_or(false)).and_then(|&c| sk.curves.get(c)).map(|c| c.id.clone()) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
+            if let Some(id) = ps.iter().find(|&&q| !free.get(q).copied().unwrap_or(false)).and_then(|&q| sk.points.get(q)).map(|p| p.id.clone()) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
+        }
+        // Any touched closed group is patterned whole (by its curves and axis), while members of
+        // an open group are patterned individually inside that open group.
+        for gid in sk.groups_touching(&cs, &ps) {
+            if sk.groups.iter().any(|b| b.id == gid && !b.is_open()) && !seed_groups.contains(&gid) {
+                seed_groups.push(gid);
+            }
+        }
+        if !seed_groups.is_empty() {
+            let mut axes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut group_pts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            for gid in &seed_groups {
+                if let Some(group) = sk.groups.iter().find(|b| b.id == *gid) {
+                    if let Some(axis) = sk.curve_index(&group.axis) {
+                        axes.insert(axis);
+                        if let Some((o, x)) = sk.curves.get(axis).and_then(|c| c.kind.ends()) {
+                            group_pts.insert(o);
+                            group_pts.insert(x);
+                        }
+                    }
+                    for cid in &group.curves {
+                        if let Some(ci) = sk.curve_index(cid)
+                            && !cs.contains(&ci)
+                        {
+                            cs.push(ci);
+                        }
+                    }
+                    for (pid, _) in &group.points {
+                        if let Some(pi) = sk.point_index(pid) {
+                            group_pts.insert(pi);
+                        }
+                    }
+                }
+            }
+            cs.retain(|c| !axes.contains(c));
+            ps.retain(|q| !group_pts.contains(q));
+        }
+        // Canonicalize seed group order by their order in `sk.groups` so count-only edits compare
+        // stably even if groups were originally picked in reverse order.
+        if seed_groups.len() > 1 {
+            let order: std::collections::HashMap<&str, usize> = sk.groups.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
+            seed_groups.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+            seed_groups.dedup();
         }
         cs.sort_unstable();
         cs.dedup();
@@ -111,25 +212,30 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             .chain(ps.iter().filter_map(|i| sk.points.get(*i).map(|p| p.id.clone())))
             .collect();
         if let Some(old) = &mut old {
-            if entity_ids != old.entities {
+            let same_groups = {
+                let a: std::collections::BTreeSet<&str> = seed_groups.iter().map(String::as_str).collect();
+                let b: std::collections::BTreeSet<&str> = old.groups.iter().map(String::as_str).collect();
+                a == b
+            };
+            if entity_ids != old.entities || !same_groups {
                 // A changed seed list (#10649) rebuilds every copy: the old copies go, and the
                 // new ones get fresh ids. A copy cannot seed the pattern that makes it.
-                if old
+                let copy_axes: std::collections::HashSet<String> = old
                     .instances
                     .iter()
-                    .any(|instance| entity_ids.iter().any(|id| instance.curves.contains(id) || instance.points.iter().any(|(_, copy)| copy == id)))
-                {
+                    .flat_map(|inst| inst.groups.iter().map(|(_, c)| c))
+                    .filter_map(|cg| sk.groups.iter().find(|b| b.id == *cg).map(|b| b.axis.clone()))
+                    .collect();
+                if old.instances.iter().any(|instance| {
+                    entity_ids
+                        .iter()
+                        .any(|id| instance.curves.contains(id) || instance.points.iter().any(|(_, copy)| copy == id) || copy_axes.contains(id))
+                        || seed_groups.iter().any(|gid| instance.groups.iter().any(|(_, copy)| copy == gid))
+                }) {
                     return Err(bad(cmd, "a pattern cannot copy its own copies"));
                 }
                 for instance in std::mem::take(&mut old.instances) {
-                    sk.constraints.retain(|c| !instance.constraints.contains(&c.id));
-                    let curves: Vec<_> = instance.curves.iter().filter_map(|id| sk.curve_index(id)).collect();
-                    sk.remove_curves(&curves);
-                    // A curve drawn from a copy's point keeps it: removing the point would take the curve.
-                    let kept: Vec<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-                    let points: Vec<_> =
-                        instance.points.iter().filter_map(|(_, id)| sk.resolve_point(id)).filter(|point| !kept.contains(point)).collect();
-                    sk.remove_points(&points);
+                    sk.retire_pattern_instance(&instance);
                 }
             }
             if old.instances.len() >= MAX_COPIES {
@@ -139,6 +245,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 instance.curves.iter().any(|id| sk.curve_index(id).is_none())
                     || instance.points.iter().any(|(p, q)| sk.resolve_point(p).is_none() || sk.resolve_point(q).is_none())
                     || instance.constraints.iter().any(|id| !sk.constraints.iter().any(|c| c.id == *id))
+                    || instance.groups.iter().any(|(s, c)| !sk.groups.iter().any(|b| b.id == *s) || !sk.groups.iter().any(|b| b.id == *c))
             }) {
                 return Err(bad(cmd, "the pattern has deleted geometry or relations; undo the deletion before editing it"));
             }
@@ -147,7 +254,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let expression =
                 expressions.remove("count").or_else(|| old.as_ref().and_then(|p| p.count_expression.clone()).filter(|_| p.get("count").is_none()));
             if let Some(expression) = &expression {
-                let value = doc.eval(expression, solidcraft_doc::expr::Kind::Unitless)?;
+                let value = crate::cmd::features::typed_value(doc, expression, solidcraft_doc::expr::Kind::Unitless)?;
                 params["count"] = json!(SketchPattern::circular_quantity(value).map_err(|e| bad(cmd, format!("`count`: {e}")))?);
             }
             expression
@@ -262,46 +369,68 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             instances: old.map(|old| old.instances).unwrap_or_default(),
             expressions,
             count_expression,
+            groups: seed_groups,
         };
-        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
-        // copies' ids collected.
+        // Only a sketch a thin extrude follows has copies for it to follow, so only then are the
+        // patterns as they were kept.
         let followed = sketch_id.filter(|id| {
             doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
         });
-        let copies_before: Vec<String> = if followed.is_some() {
-            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
-        } else {
-            Vec::new()
-        };
+        let before: Vec<SketchPattern> =
+            if followed.is_some() { sk.patterns.iter().chain(std::iter::once(&pattern)).cloned().collect() } else { Vec::new() };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
-        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
-        // them stops following them instead of failing on an unknown curve (#30887).
-        if let Some(sketch_id) = followed {
-            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
-            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
-            if !gone.is_empty() {
-                for f in &mut doc.features {
-                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
-                        && sketch.0 == sketch_id
-                    {
-                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
-                        if !kept.is_empty() {
-                            thin.curves = kept;
-                        }
-                    }
-                }
-            }
+        if let Some(edited) = &edited {
+            lost = sk.lost_with_pattern_copies(edited);
         }
+        // A pattern that now makes more or fewer copies: a thin extrude that followed its copies
+        // follows the ones it makes now, instead of failing on an unknown curve (#30887).
+        if let Some(sketch_id) = followed {
+            crate::follow_thin_copies(&mut doc.features, sketch_id, &before, sk);
+        }
+        // Retiring a copy group can prune an earlier chained pattern, shifting this pattern's index.
+        let index = sk.patterns.iter().position(|pat| pat.id == id).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
         let constraints: Vec<_> = pattern.instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
-        Ok((id, center_id, curves, constraints, dimensions))
+        let groups: Vec<_> = pattern.instances.iter().flat_map(|i| i.groups.iter().map(|(_, c)| c.clone())).collect();
+        Ok((id, center_id, curves, constraints, dimensions, groups))
     })?;
-    let (pattern, center, curves, constraints, dimensions) = out;
+    let (pattern, center, curves, constraints, dimensions, groups) = out;
     s.doc_mut().prune_model_params();
-    reply(cmd, PatternResult { pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings: Vec::new() })
+    let lost_with_copies = lost.into_iter().map(|(constraint, kind)| LostWithCopy { sketch: None, constraint, kind: kind.to_string() }).collect();
+    let param_warnings = Vec::new();
+    reply(
+        cmd,
+        PatternResult { lost_with_copies, pattern, center, curves, constraints, dimensions, groups, sketch: info, created: None, param_warnings },
+    )
+}
+
+/// Curves, points and closed sketch group ids named in `entities` for `sketch.pattern.*`.
+fn pattern_entities(sk: &Sketch, p: &Value, cmd: &str) -> Result<(Vec<usize>, Vec<usize>, Vec<String>)> {
+    let ids = string_list(cmd, p, "entities")?;
+    if ids.is_empty() {
+        return Err(bad(cmd, "`entities` must list sketch curves or points"));
+    }
+    let (mut cs, mut ps, mut groups) = (Vec::new(), Vec::new(), Vec::new());
+    for id in &ids {
+        if let Some(c) = sk.curve_index(id) {
+            cs.push(c);
+        } else if let Some(q) = sk.resolve_point(id) {
+            ps.push(q);
+        } else if let Some(group) = sk.groups.iter().find(|b| b.id == *id) {
+            if group.is_open() {
+                return Err(bad(cmd, format!("group {} is open for editing its contents: close it first", group.label())));
+            }
+            if !groups.contains(&group.id) {
+                groups.push(group.id.clone());
+            }
+        } else {
+            return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
+        }
+    }
+    Ok((cs, ps, groups))
 }
 
 /// One spacing dimension for each direction of a rectangular pattern set by count and spacing

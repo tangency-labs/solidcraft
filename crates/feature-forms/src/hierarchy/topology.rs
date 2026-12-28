@@ -1,7 +1,7 @@
 //! Logical deletion and region merging preserve all evaluator control identities.
 use super::*;
 
-fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
+pub(crate) fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
     let mut uses: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (id, face) in faces.iter().enumerate() {
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
@@ -11,6 +11,109 @@ fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
     uses
 }
 
+/// Why faces cannot be merged across a set of edges; each tool words it for its own users.
+pub(crate) enum MergeRefusal {
+    /// An edge given twice.
+    Duplicate,
+    /// An edge without exactly two faces, as its sorted ends.
+    NotInterior([usize; 2]),
+    /// The merged boundary leaves or reaches this point twice.
+    Branching(usize),
+    /// The merged boundary has fewer or more corners than the caller accepts.
+    Corners,
+    /// The merged boundary breaks off.
+    Open,
+    /// The merged boundary is more than one loop.
+    Hole,
+}
+
+/// Faces joined across edges that have two faces each: Dissolve on the logical layout, Delete Edges on
+/// the base cage.
+pub(crate) struct Merge<'a> {
+    faces: &'a [Vec<usize>],
+    uses: BTreeMap<(usize, usize), Vec<usize>>,
+    /// The joined faces, in order of their lowest face.
+    pub(crate) groups: Vec<BTreeSet<usize>>,
+}
+
+impl<'a> Merge<'a> {
+    pub(crate) fn across(faces: &'a [Vec<usize>], edges: &[[usize; 2]]) -> std::result::Result<Self, MergeRefusal> {
+        let uses = edge_uses(faces);
+        let mut adjacency: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for &[a, b] in edges {
+            if !seen.insert(key(a, b)) {
+                return Err(MergeRefusal::Duplicate);
+            }
+            let Some(&[first, second]) = uses.get(&key(a, b)).map(Vec::as_slice) else {
+                return Err(MergeRefusal::NotInterior([a.min(b), a.max(b)]));
+            };
+            adjacency.entry(first).or_default().insert(second);
+            adjacency.entry(second).or_default().insert(first);
+        }
+        let mut groups = Vec::new();
+        let mut grouped = BTreeSet::new();
+        for &start in adjacency.keys() {
+            if grouped.contains(&start) {
+                continue;
+            }
+            let mut group = BTreeSet::new();
+            let mut pending = vec![start];
+            while let Some(id) = pending.pop() {
+                if group.insert(id) {
+                    pending.extend(adjacency.get(&id).into_iter().flatten().copied().filter(|n| !group.contains(n)));
+                }
+            }
+            grouped.extend(group.iter().copied());
+            groups.push(group);
+        }
+        Ok(Self { faces, uses, groups })
+    }
+
+    /// The boundary of `group` as one loop in face winding, from its lowest point. An edge whose two
+    /// faces are both in the group lies inside it.
+    pub(crate) fn boundary(
+        &self,
+        group: &BTreeSet<usize>,
+        corners: std::ops::RangeInclusive<usize>,
+    ) -> std::result::Result<Vec<usize>, MergeRefusal> {
+        let mut next = BTreeMap::new();
+        let mut incoming = BTreeSet::new();
+        for face in group.iter().filter_map(|&id| self.faces.get(id)) {
+            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+                if self.uses.get(&key(a, b)).is_some_and(|ids| ids.len() == 2 && ids.iter().all(|i| group.contains(i))) {
+                    continue;
+                }
+                if next.insert(a, b).is_some() {
+                    return Err(MergeRefusal::Branching(a));
+                }
+                if !incoming.insert(b) {
+                    return Err(MergeRefusal::Branching(b));
+                }
+            }
+        }
+        if !corners.contains(&next.len()) {
+            return Err(MergeRefusal::Corners);
+        }
+        let Some(&begin) = next.keys().next() else {
+            return Err(MergeRefusal::Corners);
+        };
+        let mut ring = Vec::with_capacity(next.len());
+        let mut vertex = begin;
+        for _ in 0..next.len() {
+            ring.push(vertex);
+            vertex = *next.get(&vertex).ok_or(MergeRefusal::Open)?;
+            if vertex == begin {
+                break;
+            }
+        }
+        if vertex != begin || ring.len() != next.len() {
+            return Err(MergeRefusal::Hole);
+        }
+        Ok(ring)
+    }
+}
+
 pub(super) fn dissolved_layout(mut layout: Layout, edges: &[[usize; 2]]) -> Result<Layout> {
     if edges.is_empty() {
         return Ok(layout);
@@ -18,57 +121,23 @@ pub(super) fn dissolved_layout(mut layout: Layout, edges: &[[usize; 2]]) -> Resu
     if edges.len() > MAX_LEAVES * 4 {
         return Err(bad("dissolved seam budget exceeded"));
     }
-    let uses = edge_uses(&layout.faces);
-    let mut adjacency: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for &[a, b] in edges {
-        if !seen.insert(key(a, b)) {
-            return Err(bad("duplicate dissolved seam"));
-        }
-        let pair = uses.get(&key(a, b)).filter(|ids| ids.len() == 2).ok_or_else(|| bad("dissolve requires interior logical edges"))?;
-        let (&first, &second) = (pair.first().ok_or_else(|| bad("missing first region"))?, pair.get(1).ok_or_else(|| bad("missing second region"))?);
-        adjacency.entry(first).or_default().insert(second);
-        adjacency.entry(second).or_default().insert(first);
-    }
+    let refused = |refusal| {
+        bad(match refusal {
+            MergeRefusal::Duplicate => "duplicate dissolved seam",
+            MergeRefusal::NotInterior(_) => "dissolve requires interior logical edges",
+            MergeRefusal::Branching(_) => "dissolved region has a branching boundary",
+            MergeRefusal::Corners => "dissolved region requires one boundary within 256 corners",
+            MergeRefusal::Open => "dissolved boundary is open",
+            MergeRefusal::Hole => "dissolved region cannot contain holes",
+        })
+    };
+    let merged = {
+        let merge = Merge::across(&layout.faces, edges).map_err(refused)?;
+        merge.groups.iter().map(|group| Ok((group.clone(), merge.boundary(group, 3..=256).map_err(refused)?))).collect::<Result<Vec<_>>>()?
+    };
     let mut representatives = BTreeMap::new();
-    for &start in adjacency.keys() {
-        if representatives.contains_key(&start) {
-            continue;
-        }
-        let mut group = BTreeSet::new();
-        let mut pending = vec![start];
-        while let Some(id) = pending.pop() {
-            if group.insert(id) {
-                pending.extend(adjacency.get(&id).into_iter().flatten().copied().filter(|n| !group.contains(n)));
-            }
-        }
-        let mut next = BTreeMap::new();
-        let mut incoming = BTreeSet::new();
-        for &id in &group {
-            let face = layout.faces.get(id).ok_or_else(|| bad("missing dissolved face"))?;
-            for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
-                let interior = uses.get(&key(a, b)).is_some_and(|ids| ids.len() == 2 && ids.iter().all(|i| group.contains(i)));
-                if !interior && (next.insert(a, b).is_some() || !incoming.insert(b)) {
-                    return Err(bad("dissolved region has a branching boundary"));
-                }
-            }
-        }
-        if !(3..=256).contains(&next.len()) {
-            return Err(bad("dissolved region requires one boundary within 256 corners"));
-        }
-        let begin = *next.keys().next().ok_or_else(|| bad("dissolved region has no boundary"))?;
-        let mut boundary = Vec::with_capacity(next.len());
-        let mut vertex = begin;
-        for _ in 0..next.len() {
-            boundary.push(vertex);
-            vertex = *next.get(&vertex).ok_or_else(|| bad("dissolved boundary is open"))?;
-            if vertex == begin {
-                break;
-            }
-        }
-        if vertex != begin || boundary.len() != next.len() {
-            return Err(bad("dissolved region cannot contain holes"));
-        }
+    for (group, boundary) in merged {
+        let start = group.first().copied().ok_or_else(|| bad("missing merged region"))?;
         for &id in &group {
             representatives.insert(id, start);
             layout.faces.get_mut(id).ok_or_else(|| bad("missing region slot"))?.clear();
@@ -740,9 +809,9 @@ impl Hierarchy {
         let [a, b] = endpoints.map(|uv| uv[varying] as f64);
         let value = a + (b - a) * fraction;
         if value.fract() != 0.0 || !(0.0..=GRID as f64).contains(&value) || ((value - a) / (b - a)) != fraction {
-            return Err(bad(
-                "mixed-depth Insert Loop currently needs an exact aligned dyadic station; arbitrary-fraction corridor solving is not implemented yet",
-            ));
+            let steps = (b - a).abs();
+            let possible = if steps < 2.0 { "cannot cut this edge".into() } else { format!("can only cut this edge in steps of 1/{steps}") };
+            return Err(bad(&format!("the faces along this loop are refined to different depths, so it {possible}")));
         }
         let root = leaf.root;
         let entry = segment.uv[0][1 - varying];

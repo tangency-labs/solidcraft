@@ -83,7 +83,7 @@
 //!   first runs the torus's special cases (`torus_special_cases_into`, which also take a
 //!   cylinder) with the torus first and swaps the UV curves, so both orders take the same
 //!   closed form; upstream's dispatch of the first surface has no torus case, and the
-//!   torus's own takes no cylinder.
+//!   torus's own takes no cylinder and no second torus.
 //! - **Touching loops** (not upstream, WR-405, tangency-labs/solidcore#892):
 //!   `create_plane_with_3d_curves`
 //!   joins a loop touching another loop of its face at a vertex into that loop
@@ -247,7 +247,8 @@ use super::p1::ignored_surface_result;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::p8::CurveIntersectOptions;
-use crate::curve::curve::{Curve, CurvePropertyType};
+use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
+use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
 use crate::error::topology::DropStop;
@@ -281,6 +282,7 @@ use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectId, TsectPnt};
 use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, LocationType, SurfParamType};
@@ -312,7 +314,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -798,11 +800,36 @@ impl Surface {
         // These stored variants own no nested geometry when no definition is retained.
         // Preserve the depth-limit error
         // through the general walker, but avoid its stack allocation for leaves.
-        if initial_depth <= MAX_GEOMETRY_NESTING
-            && self.definition.is_none()
-            && matches!(&self.kind, SurfaceKind::BSpline(_) | SurfaceKind::Plane(_))
-        {
-            return Ok(());
+        if initial_depth <= MAX_GEOMETRY_NESTING && self.definition.is_none() {
+            use crate::curve::curve::CurveKind;
+            let is_leaf_curve = |c: &Curve| {
+                matches!(
+                    c.kind(),
+                    CurveKind::BSpline(_)
+                        | CurveKind::Hermite(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Conic(_)
+                        | CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Parabola(_)
+                )
+            };
+            let gen_leaf = |gen: Option<&Curve>| match gen {
+                None => true,
+                Some(c) => initial_depth < MAX_GEOMETRY_NESTING && is_leaf_curve(c),
+            };
+            let is_shallow_leaf = match &self.kind {
+                SurfaceKind::BSpline(_) | SurfaceKind::BallPatch(_) | SurfaceKind::Plane(_) => true,
+                SurfaceKind::Cone(s) => gen_leaf(s.rev().gen_curve()),
+                SurfaceKind::Sphere(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::Torus(s) => gen_leaf(s.base().gen_curve()),
+                SurfaceKind::SurfOfRevolution(s) => gen_leaf(s.gen_curve()),
+                SurfaceKind::SurfOfExtrusion(s) => gen_leaf(s.gen_curve()),
+                _ => false,
+            };
+            if is_shallow_leaf {
+                return Ok(());
+            }
         }
         check_geometry_nesting(
             NestedGeometry::Surface(self),
@@ -1105,6 +1132,8 @@ impl Surface {
                 base: s.base().clone_for_evaluation(depth + 1)?,
                 radius: s.radius,
                 inside_out: s.inside_out,
+                latitude_from_axis: s.latitude_from_axis,
+                poles_in: s.poles_in,
             })),
             SurfaceKind::Torus(s) => SurfaceKind::Torus(Box::new(Torus {
                 base: s.base().clone_for_evaluation(depth + 1)?,
@@ -1196,10 +1225,21 @@ impl Surface {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         self.check_evaluation_copy_depth(0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Surface::snapshot_copy`] of a surface whose nesting the caller has checked
+    /// ([`Surface::check_evaluation_copy_depth`]).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.cache_slot = CacheSlot::default();
+        copy.start_cache_again();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
+    }
+
+    /// Gives this surface an empty cache slot, as a snapshot's surfaces have.
+    pub(crate) fn start_cache_again(&mut self) {
+        self.cache_slot = CacheSlot::default();
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
@@ -1996,6 +2036,12 @@ impl Surface {
         self.continuity_memo.polar()
     }
 
+    /// The memo of the decomposition the surface's trimmed caches start from (see
+    /// `BaseTreeMemo`): kept in the continuity memo, as [`Surface::polar_memo`].
+    pub(crate) const fn base_tree_memo(&self) -> &BaseTreeMemo {
+        self.continuity_memo.base_tree()
+    }
+
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
     /// surface of revolution's missing NURB ([`Surface::kind_with_nurb`]), the made kind
     /// kept on this surface (`MadeKindSlot`), as upstream keeps the made NURB on the
@@ -2764,6 +2810,236 @@ impl Surface {
                     ),
                 }
             }
+        }
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` [`Surface::evaluate`] gives at `uv` with
+    /// derivatives to `(1, 1)`, without its arrays, for a plane; `None` for every other kind
+    /// (the caller evaluates). A plane's derivatives read neither the sides nor the
+    /// zero-tangent flag.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`] on a plane.
+    pub fn plane_first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        if !matches!(self.kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
+            _ => None,
+        })
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly on the stack and `Ok(false)` when the caller should fall back to
+    /// [`Surface::evaluate`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                *out = [[Vec3::ZERO; 4]; 4];
+                let [p, du, dv] = s.first_partials(uv);
+                out[0][0] = p;
+                if order >= 1 {
+                    out[1][0] = du;
+                    out[0][1] = dv;
+                }
+                Ok(true)
+            }
+            SurfaceKind::Cone(s) => {
+                s.evaluate_upper_into(k, uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base().base().evaluate_upper_into(uv, order, flags, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(1, 1)`
+    /// (`only_upper_half = true`, `non_zero_tangents = true`): returns `[P, S_u, S_v]`
+    /// without heap allocation for planes, B-splines, analytic forms backed by NURBs,
+    /// curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn first_partials_fast(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.check_evaluation_copy_depth(0)?;
+        let mut out = [Vec3::ZERO; 3];
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Ok(Some(s.first_partials(uv))),
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(None);
+                };
+                net.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+                Ok(Some(out))
+            }
+            SurfaceKind::CurveBounded(s) => s.basis().first_partials_fast(k, uv, u_side, v_side),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(None),
+        }
+    }
+
+    /// Stack-allocated fast path for [`Surface::evaluate`] at order `(2, 2)`
+    /// (`only_upper_half = true`): writes the upper half into `out` and returns
+    /// `Ok(true)` without heap allocation for planes, B-splines, analytic forms backed
+    /// by NURBs, curve-bounded wrappers, and procedural blends answered by their net.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`].
+    pub fn second_partials_fast_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.check_evaluation_copy_depth(0)?;
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => {
+                let [p, du, dv] = s.first_partials(uv);
+                *out = [
+                    [p, dv, Vec3::ZERO],
+                    [du, Vec3::ZERO, Vec3::ZERO],
+                    [Vec3::ZERO; 3],
+                ];
+                Ok(true)
+            }
+            SurfaceKind::BSpline(s) => {
+                s.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::BallPatch(s) => {
+                s.net()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::ProceduralBlend(s) => {
+                let Some(net) = s.net_if_answers(k) else {
+                    return Ok(false);
+                };
+                net.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfRevolution(s) => {
+                s.base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluate_2nd_into(
+                    uv,
+                    u_side,
+                    v_side,
+                    non_zero_tangents,
+                    out,
+                )?;
+                Ok(true)
+            }
+            SurfaceKind::Sphere(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::Torus(s) => {
+                s.base()
+                    .base()
+                    .evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+                Ok(true)
+            }
+            SurfaceKind::CurveBounded(s) => {
+                s.basis()
+                    .second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+            }
+            SurfaceKind::Cone(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::OffsetSurface(_) => Ok(false),
         }
     }
 
@@ -3726,6 +4002,7 @@ impl Surface {
                     crate::surface::plane::p2::PlaneOwner::NoFace,
                     other_uv_domain,
                     approx_tol_3d,
+                    &mut Vec::new(),
                 )
                 .map(|x| {
                     (
@@ -4426,6 +4703,38 @@ impl Surface {
         }
     }
 
+    /// (not upstream, solidcraft#33860) `analytic`, a surface proved on this B-spline's own net,
+    /// in this one's place on its face: with this one's owner, that owner's tolerance and,
+    /// where it has one, its exact round's definition. `None` where this surface is no
+    /// B-spline or keeps a definition of another kind, which is read on the net.
+    pub fn in_its_place(&self, analytic: Self) -> Option<Self> {
+        if !matches!(self.kind(), SurfaceKind::BSpline(_))
+            || !matches!(
+                self.definition.as_deref(),
+                None | Some(KeptDefinition::Round(_))
+            )
+        {
+            return None;
+        }
+        let mut placed = self.carry_definition(analytic);
+        placed.set_owner(self.owner());
+        placed.set_owner_zone_tol_3d(self.owner_zone_tol_3d());
+        Some(placed)
+    }
+
+    /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
+                c.cylinder = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An exact round's definition carried onto `continuation`, this surface's own NURBS
     /// net continued Natural (`surface::extend`'s analytic kinds): the analytic class
     /// continued, still on S (#2487). A corner's face (#2488), whose net continued leaves its
@@ -4727,6 +5036,47 @@ impl Surface {
         context: Option<SurfaceIntersectContext<'_, O>>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
+        use crate::surface::plane::spline_section::add_lost_crossings;
+        self.find_surface_intersection_into(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            context,
+            out,
+        )?;
+        // A spline wall that runs along a plane meets it in rulings. A crossing of the two that
+        // was lost beside a touch is added, and everything found stays as it is.
+        let added = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
+                add_lost_crossings(k, s, uv_domain, p, other_uv_domain, approx_tol_3d, out)
+            }
+            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
+                add_lost_crossings(k, s, other_uv_domain, p, uv_domain, approx_tol_3d, out)
+            }
+            _ => Ok(()),
+        };
+        native_failure(added)?;
+        Ok(())
+    }
+
+    /// [`Self::global_surface_intersect_into`] before the crossings it lost are added.
+    #[allow(clippy::too_many_arguments)]
+    fn find_surface_intersection_into<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+        context: Option<SurfaceIntersectContext<'_, O>>,
+        out: &mut SurfaceIntersection,
+    ) -> Result<()> {
         // A two-row spline loft can have a plane section at a single parameter.
         // Test the control net in either order. If constructing the section fails,
         // the general intersector still needs to classify the surface pair.
@@ -4758,7 +5108,9 @@ impl Surface {
         // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
         // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
         {
-            use crate::surface::procedural_sweep::cylinder_section::intersect as screw_section;
+            use crate::surface::procedural_sweep::cylinder_section::{
+                intersect as screw_section, SectionOptions,
+            };
             let swept = match (
                 screw_wall(self),
                 other.kind(),
@@ -4772,7 +5124,10 @@ impl Surface {
                     (c, other),
                     other_uv_domain,
                     tolerance,
-                    true,
+                    SectionOptions {
+                        wall_first: true,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, false))),
                 (_, _, Some(wall), SurfaceKind::Cone(c)) => screw_section(
@@ -4782,7 +5137,10 @@ impl Surface {
                     (c, self),
                     uv_domain,
                     tolerance,
-                    false,
+                    SectionOptions {
+                        wall_first: false,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, true))),
                 _ => Ok(None),
@@ -4838,6 +5196,14 @@ impl Surface {
                 }
                 return Ok(());
             }
+        }
+        // (not upstream, #36877) two walls read back from records, tangent
+        // along one ruling
+        if let Some(r) =
+            crate::surface::surf_of_extrusion::p2::tangent_ruling(k, self, other, approx_tol_3d)?
+        {
+            *out = SurfaceIntersection::from(r);
+            return Ok(());
         }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
@@ -4922,6 +5288,41 @@ impl Surface {
                     approx_tol_3d,
                     out,
                 )?;
+                // (not upstream) two tori's circles keep the general intersection's order; where
+                // that one fails, as it can on tori that all but touch, they keep their own. Where
+                // it finds parts of circles in which the two cross at a small angle, its own curves
+                // stay (`shallow_arcs`)
+                if !more
+                    && matches!(other.kind(), SurfaceKind::Torus(_))
+                    && (out.curves_3d.len() > 1
+                        || out.curve_types.contains(&TsectCurveType::Crossing))
+                {
+                    let mut general = SurfaceIntersection::default();
+                    let found = base_global_surface_intersect_into(
+                        k,
+                        self,
+                        uv_domain,
+                        other,
+                        other_uv_domain,
+                        use_surface_edges,
+                        approx_tol_3d,
+                        ang_tol_rad,
+                        context,
+                        &mut general,
+                    );
+                    if native_failure(found)?.is_some() {
+                        // a thin band beside a shallow crossing is proved from whole circles
+                        // (`boolean::wall_strips`); beside a part of one its side is read at the
+                        // crossing itself, which must then be the curve it always was
+                        if shallow_arcs(out) {
+                            *out = general;
+                            return Ok(());
+                        }
+                        let exact = core::mem::take(out);
+                        *out = in_general_order(k, exact, &general)?;
+                    }
+                    return Ok(());
+                }
                 if more {
                     base_global_surface_intersect_into(
                         k,
@@ -5320,17 +5721,12 @@ fn join_touching_loops(
         return Err(bad());
     }
 
-    // where a curve starts as its loop runs it
-    let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
-        let c = curves.get(index).ok_or_else(bad)?;
-        let ivl = c.natural_interval();
-        let t = if orient == OrientType::Same {
-            ivl.min()
-        } else {
-            ivl.max()
-        };
-        c.evaluate_point(k, t)
-    };
+    // where a curve starts as its loop runs it: evaluated once, on its first use by the
+    // search below (not upstream, which evaluates it again for every pair of loops)
+    let mut starts = JoinStarts::new(curves.len());
+    // (not upstream) loops whose starts lie farther apart than the tolerance cannot touch:
+    // their pairs are passed over without comparing their starts (see `JoinStarts`)
+    let skip_tol = join_skip_tolerance(tol_3d);
 
     let mut joined = false;
     // every join removes a loop, so a set joins at most its loop count less one times
@@ -5339,12 +5735,23 @@ fn join_touching_loops(
         while found {
             found = false;
             let mut join = None;
+            // each loop's box of starts, once all of them are known (reset after a join)
+            let mut boxes: Vec<Option<LoopStartBox>> = vec![None; set.len()];
             'search: for (aa, loop_a) in set.iter().enumerate() {
                 for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                    if let Some(tol) = skip_tol {
+                        let box_a = starts.loop_box(&mut boxes, aa, loop_a);
+                        let box_b = starts.loop_box(&mut boxes, bb, loop_b);
+                        if let (Some(box_a), Some(box_b)) = (box_a, box_b) {
+                            if box_a.apart_from(&box_b, tol) {
+                                continue;
+                            }
+                        }
+                    }
                     for (ia, &curve_a) in loop_a.iter().enumerate() {
-                        let a = start(curve_a)?;
+                        let a = starts.start(k, curves, curve_a, bad)?;
                         for (ib, &curve_b) in loop_b.iter().enumerate() {
-                            if a.distance(start(curve_b)?) >= tol_3d {
+                            if a.distance(starts.start(k, curves, curve_b, bad)?) >= tol_3d {
                                 continue;
                             }
                             join = Some((aa, bb, ia, ib));
@@ -5386,6 +5793,132 @@ fn join_touching_loops(
         }
     }
     Ok(())
+}
+
+/// Not upstream: the starts [`join_touching_loops`] compares, each curve's start (as its
+/// loop runs it) evaluated once, on its first use. The search walks its pairs in upstream's
+/// order and evaluates a start where upstream first does, so it evaluates the same curves in
+/// the same order (the same first failing one) and compares the same values: a curve's
+/// start depends on the curve and its orientation only.
+///
+/// A pair of loops is passed over only when every start of both is already known, all
+/// finite, and their boxes are farther apart along some axis than the tolerance (with
+/// margin, [`join_skip_tolerance`]): then no start of one is within the tolerance of a
+/// start of the other, so upstream compares them all and joins nothing. Passing over a pair
+/// evaluates nothing (its starts are known), so the evaluations are not reordered.
+struct JoinStarts {
+    /// Each curve's start run forwards (`[0]`) and backwards (`[1]`), once evaluated.
+    known: Vec<[Option<Point3>; 2]>,
+}
+
+/// The box of the starts of one loop of [`join_touching_loops`], all finite.
+#[derive(Debug, Clone, Copy)]
+struct LoopStartBox {
+    lo: Point3,
+    hi: Point3,
+}
+
+impl LoopStartBox {
+    /// Whether every point of `self` is farther than `tol` from every point of `other`
+    /// along some axis. With `tol` above the tolerance by more than the rounding of a
+    /// distance ([`join_skip_tolerance`]), each pair of their starts is then at least the
+    /// tolerance apart as `Point3::distance` computes it: the rounded difference of two
+    /// coordinates is no smaller than the rounded gap between the boxes (rounding is
+    /// monotone), and its square neither underflows (the gap is above `1e-150`) nor rounds
+    /// the distance below it by more than a few units in the last place.
+    fn apart_from(&self, other: &Self, tol: f64) -> bool {
+        let gap =
+            |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| (lo_b - hi_a > tol) || (lo_a - hi_b > tol);
+        gap(self.lo.x, self.hi.x, other.lo.x, other.hi.x)
+            || gap(self.lo.y, self.hi.y, other.lo.y, other.hi.y)
+            || gap(self.lo.z, self.hi.z, other.lo.z, other.hi.z)
+    }
+}
+
+/// The gap past which [`LoopStartBox::apart_from`] passes a pair of loops over: the
+/// tolerance and a margin far above the rounding of a computed distance. `None` (nothing
+/// is passed over) for a tolerance that is not finite, is below `1e-150` (where squares
+/// of coordinate differences may underflow) or above `1e150`.
+fn join_skip_tolerance(tol_3d: f64) -> Option<f64> {
+    (tol_3d.is_finite() && (1e-150..=1e150).contains(&tol_3d)).then_some(tol_3d * (1.0 + 1e-6))
+}
+
+impl JoinStarts {
+    fn new(curve_count: usize) -> Self {
+        Self {
+            known: vec![[None, None]; curve_count],
+        }
+    }
+
+    fn slot((index, orient): (usize, OrientType)) -> (usize, usize) {
+        (index, usize::from(orient != OrientType::Same))
+    }
+
+    /// The start already evaluated for `member`, if any.
+    fn known(&self, member: (usize, OrientType)) -> Option<Point3> {
+        let (index, side) = Self::slot(member);
+        self.known.get(index)?.get(side).copied().flatten()
+    }
+
+    /// Where curve `member.0` starts as its loop runs it (its natural start, or its end
+    /// when run backwards), evaluated on first use.
+    fn start(
+        &mut self,
+        k: &Kernel,
+        curves: &[Curve],
+        member: (usize, OrientType),
+        bad: impl Fn() -> SolidError,
+    ) -> Result<Point3> {
+        if let Some(point) = self.known(member) {
+            return Ok(point);
+        }
+        let (index, orient) = member;
+        let c = curves.get(index).ok_or_else(&bad)?;
+        let ivl = c.natural_interval();
+        let t = if orient == OrientType::Same {
+            ivl.min()
+        } else {
+            ivl.max()
+        };
+        let point = c.evaluate_point(k, t)?;
+        let (index, side) = Self::slot(member);
+        if let Some(slot) = self.known.get_mut(index).and_then(|s| s.get_mut(side)) {
+            *slot = Some(point);
+        }
+        Ok(point)
+    }
+
+    /// The box of the starts of loop `at` (`members`), kept in `boxes` once known; `None`
+    /// while a start of the loop is not yet evaluated or when one is not finite (or the
+    /// loop is empty).
+    fn loop_box(
+        &self,
+        boxes: &mut [Option<LoopStartBox>],
+        at: usize,
+        members: &[(usize, OrientType)],
+    ) -> Option<LoopStartBox> {
+        if let Some(known) = boxes.get(at).copied().flatten() {
+            return Some(known);
+        }
+        let mut found: Option<LoopStartBox> = None;
+        for &member in members {
+            let p = self.known(member)?;
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return None;
+            }
+            found = Some(match found {
+                None => LoopStartBox { lo: p, hi: p },
+                Some(b) => LoopStartBox {
+                    lo: Point3::new(b.lo.x.min(p.x), b.lo.y.min(p.y), b.lo.z.min(p.z)),
+                    hi: Point3::new(b.hi.x.max(p.x), b.hi.y.max(p.y), b.hi.z.max(p.z)),
+                },
+            });
+        }
+        if let (Some(slot), Some(b)) = (boxes.get_mut(at), found) {
+            *slot = Some(b);
+        }
+        found
+    }
 }
 
 // ---- generic evaluation interface --------------------------------------------------------
@@ -5450,6 +5983,56 @@ pub trait SurfaceEvaluate {
         highest_v_deriv: usize,
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>>;
+
+    /// Not upstream: the point, `S_u` and `S_v` of [`SurfaceEvaluate::evaluate`] to `(1, 1)`
+    /// (`only_upper_half = true`, `non_zero_tangents = true`) when the surface gives them
+    /// without its arrays; `None` makes the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        Ok(None)
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), returning `Ok(true)` when filled
+    /// directly into `out`.
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _order: usize,
+        _flags: EvaluateFlags,
+        _out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Not upstream: the upper half of [`SurfaceEvaluate::evaluate`] to `(2, 2)`
+    /// (`only_upper_half = true`) written into `out` without heap allocation when
+    /// supported; returns `Ok(false)` to make the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        _uv: Point2,
+        _u_side: Side,
+        _v_side: Side,
+        _non_zero_tangents: bool,
+        _out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// `EvaluatePoint`.
     ///
@@ -5522,6 +6105,14 @@ pub trait SurfaceEvaluate {
         guess_uv: Point2,
         guess_t: f64,
     ) -> Result<Option<(f64, Point2)>>;
+
+    /// `GetSingularities()`: the `SS_*` sides of the natural domain that are poles, singular
+    /// or approximately singular ([`Surface::get_singularities`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::get_singularities`].
+    fn pole_sides(&self, k: &Kernel) -> Result<u32>;
 }
 
 impl SurfaceEvaluate for Surface {
@@ -5591,6 +6182,39 @@ impl SurfaceEvaluate for Surface {
         Self::evaluate(self, k, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
+    fn first_partials(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        self.first_partials_fast(k, uv, u_side, v_side)
+    }
+
+    fn second_partials_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.second_partials_fast_into(k, uv, u_side, v_side, non_zero_tangents, out)
+    }
+
+    fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        Self::evaluate_upper_into(self, k, uv, order, flags, out)
+    }
+
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, k, uv)
     }
@@ -5647,6 +6271,11 @@ impl SurfaceEvaluate for Surface {
                 guess_t,
             )?
             .map(|s| (s.t, s.uv)))
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        let found = self.get_singularities(k, false, false)?;
+        Ok(found.singular | found.approx_singular)
     }
 }
 
@@ -5719,6 +6348,46 @@ impl SurfaceEvaluate for BSplineSurface {
         Self::evaluate(self, uv, highest_u_deriv, highest_v_deriv, flags)
     }
 
+    fn evaluate_upper_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<bool> {
+        if !flags.only_upper_half || order > 3 {
+            return Ok(false);
+        }
+        Self::evaluate_upper_into(self, uv, order, flags, out)?;
+        Ok(true)
+    }
+
+    fn first_partials(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Result<Option<[Vec3; 3]>> {
+        let mut out = [Vec3::ZERO; 3];
+        self.evaluate_1st_into(uv, u_side, v_side, true, &mut out)?;
+        Ok(Some(out))
+    }
+
+    fn second_partials_into(
+        &self,
+        _k: &Kernel,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+        non_zero_tangents: bool,
+        out: &mut [[Vec3; 3]; 3],
+    ) -> Result<bool> {
+        self.evaluate_2nd_into(uv, u_side, v_side, non_zero_tangents, out)?;
+        Ok(true)
+    }
+
     fn evaluate_point(&self, _k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, uv)
     }
@@ -5734,6 +6403,11 @@ impl SurfaceEvaluate for BSplineSurface {
 
     fn is_kind_of(&self, t: i64) -> Result<bool> {
         Self::is_kind_of(self, t)
+    }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        // the SmSurface body, on a Surface holding a copy
+        Surface::from(self.clone_exact()).pole_sides(k)
     }
 }
 
@@ -5876,6 +6550,199 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
     }
 }
 
+/// The tolerance of the coaxial intersection of the torus `t`: `approx_tol_3d`, or without one
+/// that intersection's own default for the torus's size.
+fn coaxial_tol(t: &Torus, approx_tol_3d: Option<f64>) -> f64 {
+    let reach = t.major_radius() + t.minor_radius();
+    approx_tol_3d.unwrap_or(EFF_ZERO_SQRT * (1.0 + 2.0 * reach))
+}
+
+/// Whether the tube of `t` stays clear of the torus's axis by more than the tolerance of the
+/// coaxial intersection ([`coaxial_tol`]). The closed form of two coaxial tori meets their
+/// tubes' circles in one plane through the axis, on one side of it. A tube that reaches over the
+/// axis (a minor radius above the major one) also meets the other torus's tube on the far side,
+/// in circles that meeting doesn't show.
+fn clear_of_axis(t: &Torus, approx_tol_3d: Option<f64>) -> bool {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    major - minor > coaxial_tol(t, approx_tol_3d)
+}
+
+/// Whether some of the exact circles `out`, in which two tori about one axis meet, are only parts
+/// of circles, and in some the tori meet at so small an angle that they read as touching.
+fn shallow_arcs(out: &SurfaceIntersection) -> bool {
+    let part = |c: &Curve| match c.kind() {
+        CurveKind::Ellipse(e) => e.step_interval().length() < 360.0 - crate::math::EFF_ZERO_DEG,
+        _ => false,
+    };
+    out.curve_types
+        .iter()
+        .any(|ty| *ty != TsectCurveType::Crossing)
+        && out.curves_3d.iter().any(part)
+}
+
+/// Gives the exact circles `exact`, in which two tori about one axis cross, the order and the
+/// direction of the curves `general`, the general intersector's answer for the same pair. The
+/// faces of a cut follow its curves, so both settle the order of a body's edges, and a saved
+/// design names an edge by its place there. They follow from which side of a seam the general
+/// intersector's boundary solves land on, which no rule on the tori alone gives.
+///
+/// Each general curve takes the circle nearest to it, once (of a circle's arcs, the one whose
+/// middle is nearest to its own). A circle no general curve takes keeps its place among those
+/// left, after the others: the general intersector can miss one of two that all but touch.
+fn in_general_order(
+    k: &Kernel,
+    exact: SurfaceIntersection,
+    general: &SurfaceIntersection,
+) -> Result<SurfaceIntersection> {
+    // (the closed form gives no UV curves, so there are none to reorder or turn)
+    let mut left: Vec<_> = exact
+        .curves_3d
+        .into_iter()
+        .zip(exact.curve_types)
+        .zip(exact.deviations)
+        .map(Some)
+        .collect();
+    let mut ordered = Vec::new();
+    for curve in &general.curves_3d {
+        let interval = curve.natural_interval();
+        let middle = curve.evaluate(k, interval.evaluate(0.5), 1, true, false)?;
+        let [at, along] = middle[..] else {
+            continue;
+        };
+        let mut nearest: Option<([f64; 2], usize)> = None;
+        for (i, entry) in left.iter().enumerate() {
+            let Some(((circle, _), _)) = entry else {
+                continue;
+            };
+            let CurveKind::Ellipse(e) = circle.kind() else {
+                continue;
+            };
+            let position = e.position();
+            let from_centre = at - position.origin();
+            let up = position.z_axis().dot(from_centre);
+            let outward = (from_centre - up * position.z_axis()).length() - e.x_radius();
+            let own = circle.evaluate_point(k, circle.natural_interval().evaluate(0.5))?;
+            let off = [det::hypot(up, outward), own.distance(at)];
+            if nearest.is_none_or(|(least, _)| off < least) {
+                nearest = Some((off, i));
+            }
+        }
+        let taken = nearest.and_then(|(_, i)| left.get_mut(i)?.take());
+        let Some(((mut circle, ty), deviation)) = taken else {
+            continue;
+        };
+        let interval = circle.natural_interval();
+        let start = circle.evaluate(k, interval.min(), 1, true, false)?;
+        if let (CurveKind::Ellipse(e), [from, runs]) = (circle.kind(), &start[..]) {
+            let centre = e.position().origin();
+            let turns = (*from - centre).cross(*runs);
+            if turns.dot((at - centre).cross(along)) < 0.0 {
+                circle.reverse_parameterization(k, &interval)?;
+            }
+        }
+        ordered.push(((circle, ty), deviation));
+    }
+    let mut out = SurfaceIntersection::default();
+    for ((circle, ty), deviation) in ordered.into_iter().chain(left.into_iter().flatten()) {
+        out.curves_3d.push(circle);
+        out.surface1_uv_curves.push(None);
+        out.surface2_uv_curves.push(None);
+        out.curve_types.push(ty);
+        out.deviations.push(deviation);
+    }
+    Ok(out)
+}
+
+/// Moves the exact circles `out`, in which the two tori `tori` about one axis cross, onto both
+/// tubes to rounding. The generators' solve stops where a circle is within its tolerance of both
+/// tubes. That left it up to some `1e-12` off a tube, too far for a check that it lies on both
+/// tori to their rounding ([`crate::surface::implicit::curve_lies_on`]). And where the tubes
+/// cross at a small angle, a circle that near both can be far along them from the crossing,
+/// by that tolerance over the angle.
+///
+/// In a plane through the axis the tubes are two circles of known centres and radii, which cross
+/// at equal distances on either side of the line of their centres. A circle is moved to the
+/// crossing it is less than half that distance from, and stays where there is none: where the
+/// tubes touch to the rounding of their sizes, the solve's circle is their contact.
+fn onto_both_tubes(k: &Kernel, tori: [&Torus; 2], out: &mut SurfaceIntersection) -> Result<()> {
+    let position = &tori[0].as_surf_of_revolution().position;
+    let (origin, axis) = (position.origin(), position.z_axis());
+    // each tube's circle: its centre's distance from the axis and height, and its radius
+    let tubes = tori.map(|t| {
+        let centre = t.as_surf_of_revolution().position.origin();
+        (
+            t.major_radius(),
+            axis.dot(centre - origin),
+            t.minor_radius(),
+        )
+    });
+    let Some((crossings, half)) = tubes_cross(tubes) else {
+        return Ok(());
+    };
+    // how far `(radius, height)` is from the farther of the tubes
+    let off = |radius: f64, height: f64| {
+        tubes
+            .map(|(major, up, minor)| (det::hypot(radius - major, height - up) - minor).abs())
+            .into_iter()
+            .fold(0.0, f64::max)
+    };
+    for curve in &mut out.curves_3d {
+        let CurveKind::Ellipse(e) = curve.kind() else {
+            continue;
+        };
+        let place = e.position();
+        let solved = (e.x_radius(), axis.dot(place.origin() - origin));
+        let Some(&(radius, height)) = crossings
+            .iter()
+            .find(|(r, h)| 2.0 * det::hypot(r - solved.0, h - solved.1) < half)
+        else {
+            continue;
+        };
+        if off(radius, height) < off(solved.0, solved.1) {
+            *curve = Curve::from(Ellipse::new_circle(
+                k,
+                origin + height * axis,
+                place.x_axis(),
+                place.y_axis(),
+                e.step_interval(),
+                radius,
+                &EllipseOptions::default(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+/// The two points where the circles `tubes` cross, each circle given by its centre and radius,
+/// and half the distance between them; none where they touch or miss each other to the rounding
+/// of their sizes. The half distance comes from how far the circles reach past touching, a
+/// difference that keeps its digits however small it is.
+fn tubes_cross(tubes: [(f64, f64, f64); 2]) -> Option<([(f64, f64); 2], f64)> {
+    let [(x1, y1, r1), (x2, y2, r2)] = tubes;
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let apart = det::hypot(dx, dy);
+    let size = [x1, y1, r1, x2, y2, r2]
+        .into_iter()
+        .fold(0.0, |m: f64, v| m.max(v.abs()));
+    let rounding = 8.0 * f64::EPSILON * size;
+    // past touching from outside, and from inside
+    let (outside, inside) = (r1 + r2 - apart, apart - (r1 - r2).abs());
+    if !(outside > rounding && inside > rounding) {
+        return None;
+    }
+    let along = 0.5 * (apart + (r1 - r2) * (r1 + r2) / apart);
+    let product = outside * (r1 + r2 + apart) * inside * (apart + (r1 - r2).abs());
+    let half = product.sqrt() / (2.0 * apart);
+    let (ex, ey) = (dx / apart, dy / apart);
+    let at = |side: f64| {
+        (
+            x1 + along * ex - side * half * ey,
+            y1 + along * ey + side * half * ex,
+        )
+    };
+    Some(([at(1.0), at(-1.0)], half))
+}
+
 /// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
 /// into `out`, and whether the general intersection is still needed: the inherited
 /// `SmSurfOfRevolution::GlobalSurfaceIntersect`. The plane case runs the inherited
@@ -5887,7 +6754,11 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
 ///
 /// Not upstream: a cylinder takes the cone's case (an `SmCylinder` is not `SmCone_TYPE`
 /// there and goes to the general intersection), so a torus and a cylinder about one axis
-/// meet in their exact circles.
+/// meet in their exact circles. So do two tori about one axis (an `SmTorus` is not
+/// `SmSurfOfRevolution_TYPE` there), whose crossings were fitted curves
+/// (tangency-labs/solidcraft#29892). Two tori that share a stretch of their tubes keep the
+/// general intersection, which gives that region its UV curves, and so do two tori of which
+/// one reaches the axis ([`clear_of_axis`]).
 #[allow(clippy::too_many_arguments)]
 fn torus_special_cases_into(
     t: &Torus,
@@ -5933,6 +6804,22 @@ fn torus_special_cases_into(
         )?,
         SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
         SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        // (a torus that reaches its axis has circles the generators don't show)
+        SurfaceKind::Torus(o)
+            if !clear_of_axis(t, approx_tol_3d) || !clear_of_axis(o.as_ref(), approx_tol_3d) =>
+        {
+            true
+        }
+        SurfaceKind::Torus(o) => {
+            let more = revolved(o.as_ref(), out)?;
+            onto_both_tubes(k, [t, o.as_ref()], out)?;
+            more || out.curve_types.iter().any(|ty| {
+                matches!(
+                    ty,
+                    TsectCurveType::RegionBoundary | TsectCurveType::Coincident
+                )
+            })
+        }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
             t,
@@ -6362,6 +7249,18 @@ impl<'s> SurfaceEval<'s> {
         let surface = self
             .surface
             .ok_or_else(|| SolidError::surface(OP_EVAL, SurfaceFailure::NoSurfaceGiven))?;
+        // A plane is affine. Use the same clamped position and tangents as
+        // Plane::evaluate without allocating its rows at each solver step.
+        // Leave the unused triangle intact. Preparation failures take the
+        // ordinary path below, including its partial-output error handling.
+        if let Ok(Some([point, du, dv])) = surface.plane_first_partials(k, self.uv) {
+            self.pvv[0] = [point, dv, Vec3::ZERO];
+            self.pvv[1][0] = du;
+            self.pvv[1][1] = Vec3::ZERO;
+            self.pvv[2][0] = Vec3::ZERO;
+            self.uv_set = true;
+            return Ok(());
+        }
         let flags = EvaluateFlags {
             u_side: if self.u_from_left {
                 Side::Left
@@ -6376,6 +7275,28 @@ impl<'s> SurfaceEval<'s> {
             only_upper_half: true,
             non_zero_tangents: self.non_zero_tangents,
         };
+        let mut fast = [[Vec3::ZERO; 3]; 3];
+        if matches!(
+            surface.second_partials_fast_into(
+                k,
+                self.uv,
+                flags.u_side,
+                flags.v_side,
+                flags.non_zero_tangents,
+                &mut fast,
+            ),
+            Ok(true)
+        ) {
+            for (i, (row, fast_row)) in self.pvv.iter_mut().zip(&fast).enumerate() {
+                for (j, (slot, value)) in row.iter_mut().zip(fast_row).enumerate() {
+                    if i + j <= 2 {
+                        *slot = *value;
+                    }
+                }
+            }
+            self.uv_set = true;
+            return Ok(());
+        }
         let (status, derivs) = eval_second_derivatives_with_output(k, surface, self.uv, flags);
         // Upstream Evaluate writes this array even when zero-tangent correction
         // ultimately fails. Its accessors still read the partially written values.
@@ -7092,6 +8013,7 @@ impl DerivSurfDefinition<'_> {
                 deriv_surfs: Some([None, None]),
                 degree,
                 section_params: None,
+                homogeneous_spacing: false,
             },
         )
     }
@@ -7760,7 +8682,12 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
 
     // compute principal curvature values
     let mut hhk = h * h - k;
-    if hhk < EFF_ZERO_SQ {
+    // Not upstream: also zero below the rounding of `h * h - k` itself (four ulps of the
+    // larger term). At an umbilic (a sphere: `h * h == k`) the difference is rounding, and
+    // its square root split the two curvatures by ~1e-8 relative, which side of zero the
+    // last bit fell on deciding whether a sphere read `1/r` twice.
+    let rounding = 4.0 * f64::EPSILON * (h * h).max(k.abs());
+    if hhk < EFF_ZERO_SQ || hhk <= rounding {
         // was SM_EFF_ZERO_SQRT, but it's a square
         hhk = 0.0; // [B16, 091015]
     }
@@ -9726,6 +10653,82 @@ mod tests {
         );
     }
 
+    /// The derivative array of the sphere `S(u, v) = r (cos v cos u, cos v sin u, sin v)`
+    /// at `(u, v)`, as [`evaluate_geometric`] reads it.
+    fn sphere_eval(r: f64, u: f64, v: f64) -> [[Vec3; 3]; 3] {
+        use crate::math::det::{cos, sin};
+        let (su, cu, sv, cv) = (sin(u), cos(u), sin(v), cos(v));
+        let mut e = [[Vec3::ZERO; 3]; 3];
+        e[0][0] = Vec3::new(r * cv * cu, r * cv * su, r * sv);
+        e[1][0] = Vec3::new(-r * cv * su, r * cv * cu, 0.0);
+        e[0][1] = Vec3::new(-r * sv * cu, -r * sv * su, r * cv);
+        e[2][0] = Vec3::new(-r * cv * cu, -r * cv * su, 0.0);
+        e[1][1] = Vec3::new(r * sv * su, -r * sv * cu, 0.0);
+        e[0][2] = Vec3::new(-r * cv * cu, -r * cv * su, -r * sv);
+        e
+    }
+
+    /// #35102: every point of a sphere is an umbilic, `h * h == k` exactly, so its two
+    /// principal curvatures are `1/r` (here `-1/r`: the second derivatives point against
+    /// the outward normal `Su x Sv`) twice. Computed, `h * h - k` is rounding, a few ulps of
+    /// `h * h` either side of zero; where it fell above zero its square root split the two
+    /// by up to `2 sqrt(4 eps) |h|`, 7.5e-9 for `r = 4` at `(-3, -1.4)` on main. Now both
+    /// read one value, the mean curvature `h`, within its own rounding of `-1/r` (a few
+    /// ulps, bounded here by `1e-12` relative).
+    #[test]
+    fn a_sphere_reads_one_principal_curvature_at_every_point() {
+        for r in [4.0_f64, 1.0, 0.3, 7.25, 250.0] {
+            for i in 0..24 {
+                for j in 0..24 {
+                    let u = -3.0 + 0.25 * f64::from(i);
+                    let v = -1.4 + 2.8 * f64::from(j) / 23.0;
+                    let mut e = sphere_eval(r, u, v);
+                    let g = evaluate_geometric(&mut e).unwrap();
+                    let (k1, k2) = (g.principle_curvature1, g.principle_curvature2);
+                    assert_eq!(k1, k2, "r {r} at ({u}, {v}): split {}", k1 - k2);
+                    assert!(
+                        (k1 * r + 1.0).abs() <= 1e-12,
+                        "r {r} at ({u}, {v}): {k1} against {}",
+                        -1.0 / r
+                    );
+                }
+            }
+        }
+    }
+
+    /// #35102 control: a genuine split well inside the old umbilic tolerance is kept. The
+    /// spheroid `S(u, v) = (cos v cos u, cos v sin u, c sin v)` at `(0, 0)` has `E = 1`,
+    /// `F = 0`, `G = c^2`, `L = N = -1`, `M = 0` against the normal `(1, 0, 0)`: principal
+    /// curvatures `-1/c^2` (the meridian) and `-1` (the equator), a split of `1 - 1/c^2`.
+    /// With `1/c^2 = 1 - s`, `s = 1e-6` and `s = 2e-7`, `h * h - k = (s/2)^2` (2.5e-13,
+    /// 1e-14) stands well above the new zeroing bound `4 eps max(h^2, |k|)` (about 8.9e-16):
+    /// the split stays, to the rounding of `h * h - k` (a few ulps of `h^2 ~ 1`, under 1e-15,
+    /// at most 5% of 1e-14 under the square root: a bound of 5% on the split).
+    #[test]
+    fn a_near_umbilic_keeps_its_two_principal_curvatures() {
+        for s in [1e-6_f64, 2e-7] {
+            let c = 1.0 / (1.0 - s).sqrt();
+            let mut e = [[Vec3::ZERO; 3]; 3];
+            e[0][0] = Vec3::new(1.0, 0.0, 0.0);
+            e[1][0] = Vec3::new(0.0, 1.0, 0.0);
+            e[0][1] = Vec3::new(0.0, 0.0, c);
+            e[2][0] = Vec3::new(-1.0, 0.0, 0.0);
+            e[1][1] = Vec3::ZERO;
+            e[0][2] = Vec3::new(-1.0, 0.0, 0.0);
+            let g = evaluate_geometric(&mut e).unwrap();
+            let split = g.principle_curvature1 - g.principle_curvature2;
+            assert!((split - s).abs() <= 0.05 * s, "{s}: split {split}");
+            assert!(
+                (g.principle_curvature2 + 1.0).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+            assert!(
+                (g.principle_curvature1 + 1.0 - s).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+        }
+    }
+
     /// `TestSmPrincipalDirectionPairing` (`SM_API_test`, `TestSmGeneral.cpp`): curvatures 1
     /// and 0 with directions (5,-12,0)/13 and (12,5,0)/13 on a skewed UV frame.
     #[test]
@@ -9848,6 +10851,50 @@ mod tests {
             e.surface_failure(),
             Some(&SurfaceFailure::UnknownSurfaceType { code: 12345 })
         );
+    }
+
+    #[test]
+    fn plane_stepper_matches_derivative_rows_bit_for_bit() {
+        let k = Kernel::default();
+        let plane = Plane::new(
+            Point3::new(-15.0, 4.2, 100.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            crate::math::Vec2::new(3.5, 7.2),
+            &Extent2d::from_bounds(-2.0, -1.0, 4.0, 5.0),
+        );
+        let surface = Surface::from(plane);
+        let mut ev = SurfaceEval::new(&k, Some(&surface));
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for (u, v) in [
+            (-2.0, -1.0),
+            (0.25, 3.125),
+            (4.0, 5.0),
+            (9.0, -8.0),
+            (-0.0, 0.0),
+        ] {
+            let uv = Point2::new(u, v);
+            let flags = EvaluateFlags {
+                u_side: Side::Left,
+                v_side: Side::Left,
+                only_upper_half: true,
+                non_zero_tangents: true,
+            };
+            let (status, rows) = eval_second_derivatives_with_output(&k, &surface, uv, flags);
+            status.unwrap();
+            ev.set_uv(uv);
+            ev.eval().unwrap();
+            ev.eval().unwrap();
+            for (i, row) in ev.values().iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    if i + j <= 2 {
+                        assert_eq!(bits(value), bits(rows[i][j]));
+                    } else {
+                        assert!(!value.is_initialized());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -11022,6 +12069,468 @@ mod order_dependence_tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// The torus of radii `major` and `minor` about the axis of `at`.
+    fn torus_at(k: &Kernel, at: &Axis2Placement, major: f64, minor: f64) -> Surface {
+        Surface::from(
+            Torus::create_canonical(k, at, major, minor, TorusOptions::default(), None).unwrap(),
+        )
+    }
+
+    /// The intersection of two tori over their whole domains, `approx_tol` given or not.
+    fn torus_pair(
+        k: &Kernel,
+        a: &Surface,
+        b: &Surface,
+        approx_tol: Option<f64>,
+    ) -> SurfaceIntersection {
+        let (da, db) = (
+            a.natural_uv_domain_with_nurb(k).unwrap(),
+            b.natural_uv_domain_with_nurb(k).unwrap(),
+        );
+        a.global_surface_intersect(k, &da, b, &db, [false; 2], approx_tol, None)
+            .unwrap()
+    }
+
+    /// The general intersector's answer for the same pair, without the closed form.
+    fn torus_pair_in_general(
+        k: &Kernel,
+        a: &Surface,
+        b: &Surface,
+        approx_tol: Option<f64>,
+    ) -> SurfaceIntersection {
+        let (da, db) = (
+            a.natural_uv_domain_with_nurb(k).unwrap(),
+            b.natural_uv_domain_with_nurb(k).unwrap(),
+        );
+        base_global_surface_intersect_in::<crate::surface::surface::p4::NoObject>(
+            k, a, &da, b, &db, [false; 2], approx_tol, None, None,
+        )
+        .unwrap()
+    }
+
+    /// Two tori about one axis meet in circles about it, stored as circles, whichever comes
+    /// first and whichever way the second one's axis points. By hand, the first torus
+    /// (rho - 10)² + z² = 9 and the second (rho - R)² + (z - h)² = r²:
+    /// - R 10, r 3, h 4: z = 2, rho = 10 ± √5;
+    /// - R 10, r 2, h 4: z = (16 + 9 - 4) / 8 = 21 / 8, rho = 10 ± √(9 - (21 / 8)²);
+    /// - R 12, r 3, h 0: rho = 11, z = ±√8.
+    ///
+    /// Touching, they meet in one circle: from outside at R 10, r 3, h 6 (z = 3, rho = 10), and
+    /// from inside at R 10, r 2, h 1 (z = 3, rho = 10) and R 11, r 2, h 0 (z = 0, rho = 13).
+    #[test]
+    fn coaxial_tori_meet_in_their_exact_circles() {
+        // (R, r and h of the second torus; the circles' z and rho; how they meet)
+        type Row<'a> = ((f64, f64, f64), &'a [(f64, f64)], TsectCurveType);
+        let k = Kernel::default();
+        let first = torus(&k);
+        let (five, eight) = (5.0f64.sqrt(), 8.0f64.sqrt());
+        let (z, w) = (21.0 / 8.0, (9.0 - 21.0 * 21.0 / 64.0f64).sqrt());
+        let crossing = TsectCurveType::Crossing;
+        let tangent = TsectCurveType::Tangent;
+        let rows: [Row<'_>; 6] = [
+            (
+                (10.0, 3.0, 4.0),
+                &[(2.0, 10.0 - five), (2.0, 10.0 + five)],
+                crossing,
+            ),
+            ((10.0, 2.0, 4.0), &[(z, 10.0 - w), (z, 10.0 + w)], crossing),
+            ((12.0, 3.0, 0.0), &[(-eight, 11.0), (eight, 11.0)], crossing),
+            ((10.0, 3.0, 6.0), &[(3.0, 10.0)], tangent),
+            ((10.0, 2.0, 1.0), &[(3.0, 10.0)], tangent),
+            ((11.0, 2.0, 0.0), &[(0.0, 13.0)], tangent),
+        ];
+        // A loose bound, not a derived one, as in `typed_circle_failures`; where the circles
+        // touch, the point is good to the square root of the rounding only.
+        let bound = gamma(32) * 20.0;
+        let mut failures = Vec::new();
+        for ((major, minor, h), want, ty) in rows {
+            let bound = if ty == tangent { 1e-6 } else { bound };
+            for down in [false, true] {
+                let y = if down { -Vec3::Y } else { Vec3::Y };
+                let at = Axis2Placement::new(Point3::new(0.0, 0.0, h), Vec3::X, y);
+                let second = torus_at(&k, &at, major, minor);
+                for (order, out) in [
+                    ("first", torus_pair(&k, &first, &second, None)),
+                    ("second", torus_pair(&k, &second, &first, None)),
+                ] {
+                    let what = format!("R {major} r {minor} h {h}, down {down}, {order}");
+                    let circles = out.curves_3d.iter().all(|c| match c.kind() {
+                        CurveKind::Ellipse(e) => e.is_circle(),
+                        _ => false,
+                    });
+                    if !circles || out.curve_types != vec![ty; want.len()] {
+                        failures.push(format!("{what}: circles {circles}, {:?}", out.curve_types));
+                        continue;
+                    }
+                    let found = points(&k, &out);
+                    for (z, rho) in want {
+                        let off = |p: &Point3| det::hypot(det::hypot(p.x, p.y) - rho, p.z - z);
+                        let on = found
+                            .iter()
+                            .filter(|c| c.iter().all(|p| off(p) <= bound))
+                            .count();
+                        if on != 1 {
+                            failures.push(format!("{what}: {on} circles at z {z}, rho {rho}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A circle the generators' solve left 3e-12 off the crossing of two tori about one axis is
+    /// put on both to rounding, for the check that a cut piece of it lies on them
+    /// ([`curve_lies_on`]), which refused it (#29892): tubes 5.2 and 4 whose centres are 6 apart
+    /// up the axis cross at z = (5.2² + 36 - 4²) / 12 = 3.92, rho = 20 ± √(5.2² - 3.92²). Where
+    /// two tubes touch (tubes 5.2 and 0.8), the solve's circle stays as it is.
+    #[test]
+    fn a_circle_just_off_two_coaxial_tori_is_put_on_both() {
+        use crate::surface::implicit::{curve_lies_on, AnalyticSupport};
+        let k = Kernel::default();
+        let ring = |minor: f64, h: f64| {
+            Torus::create_canonical(&k, &frame(h), 20.0, minor, TorusOptions::default(), None)
+                .unwrap()
+        };
+        let (z, w) = (3.92, (5.2 * 5.2 - 3.92 * 3.92_f64).sqrt());
+        let circle = |radius: f64, z: f64| {
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let at = Point3::new(0.0, 0.0, z);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, at, Vec3::X, Vec3::Y, whole, radius, &options).unwrap();
+            SurfaceIntersection {
+                curves_3d: vec![Curve::from(c)],
+                ..SurfaceIntersection::default()
+            }
+        };
+        let place = |out: &SurfaceIntersection| match out.curves_3d[0].kind() {
+            CurveKind::Ellipse(e) => (e.x_radius(), e.position().origin().z),
+            _ => panic!("no circle"),
+        };
+        let (first, second) = (ring(5.2, 0.0), ring(4.0, 6.0));
+        for rho in [20.0 - w, 20.0 + w] {
+            for tori in [[&first, &second], [&second, &first]] {
+                let on_both = |out: &SurfaceIntersection| {
+                    tori.iter().all(|t| {
+                        let support = Surface::from((*t).copy());
+                        let implicit = AnalyticSupport::of(&support).unwrap().implicit();
+                        match out.curves_3d[0].kind() {
+                            CurveKind::Ellipse(e) => curve_lies_on(e.base(), &implicit).unwrap(),
+                            _ => false,
+                        }
+                    })
+                };
+                let mut out = circle(rho, z - 3e-12);
+                assert!(!on_both(&out), "rho {rho}: on both before the move");
+                onto_both_tubes(&k, tori, &mut out).unwrap();
+                assert!(on_both(&out), "rho {rho}");
+                let (r, h) = place(&out);
+                assert!((r - rho).abs() <= 1e-14 * 20.0 && (h - z).abs() <= 1e-14 * 20.0);
+            }
+        }
+        // (6 = 5.2 + 0.8: one circle, at rho = 20 and z = 5.2)
+        let touching = ring(0.8, 6.0);
+        let mut out = circle(20.0, 5.2 + 1e-9);
+        onto_both_tubes(&k, [&first, &touching], &mut out).unwrap();
+        assert_eq!(place(&out), (20.0, 5.2 + 1e-9));
+    }
+
+    /// Two large tubes 2e-5 past touching cross at an angle of 1e-4, so a circle within a
+    /// millionth of both can be 0.01 along them from the crossing; it is put on the crossing.
+    /// Tubes 8000 and 6000 with centres d = 14000 - 2e-5 apart up the axis cross at
+    /// z = (d² + 8000² - 6000²) / (2 d) and at the ring's radius ± w, where w² is the product
+    /// (r₁ + r₂ - d)(r₁ + r₂ + d)(d - r₁ + r₂)(d + r₁ - r₂) / (2 d)².
+    #[test]
+    fn a_circle_beside_a_shallow_crossing_of_two_coaxial_tori_is_put_on_it() {
+        let k = Kernel::default();
+        let up = 14000.0 - 2e-5;
+        let ring = |minor: f64, h: f64| {
+            let options = TorusOptions::default();
+            Torus::create_canonical(&k, &frame(h), 30000.0, minor, options, None).unwrap()
+        };
+        let (first, second) = (ring(8000.0, 0.0), ring(6000.0, up));
+        let past = 14000.0 - up;
+        let w = (past * (14000.0 + up) * (up - 2000.0) * (up + 2000.0)).sqrt() / (2.0 * up);
+        assert!((0.3..0.4).contains(&w));
+        for side in [-1.0, 1.0] {
+            let at = Point3::new(0.0, 0.0, 8000.0 - 1e-5);
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let options = EllipseOptions::default();
+            let radius = 30000.0 + side * (w - 0.01);
+            let c = Ellipse::new_circle(&k, at, Vec3::X, Vec3::Y, whole, radius, &options).unwrap();
+            let mut out = SurfaceIntersection {
+                curves_3d: vec![Curve::from(c)],
+                ..SurfaceIntersection::default()
+            };
+            onto_both_tubes(&k, [&first, &second], &mut out).unwrap();
+            let CurveKind::Ellipse(e) = out.curves_3d[0].kind() else {
+                panic!("no circle");
+            };
+            let off = e.x_radius() - (30000.0 + side * w);
+            assert!(off.abs() < 1e-6, "side {side}: {off} from the crossing");
+        }
+    }
+
+    /// Over a half turn of a ring, two tori about one axis that cross at 0.26 degrees (tubes 8
+    /// and 6 overlapping by 7e-5) keep the general intersection's curves, to the last bit; the
+    /// same halves crossing at 30 degrees or more, and the whole rings, take the exact circles.
+    #[test]
+    fn parts_of_coaxial_tori_keep_the_general_curves_at_a_shallow_crossing() {
+        let k = Kernel::default();
+        let first = torus_at(&k, &frame(0.0), 30.0, 8.0);
+        let shallow = torus_at(&k, &frame(14.0 - 7e-5), 30.0, 6.0);
+        let steep = torus_at(&k, &frame(10.0), 30.0, 6.0);
+        for (what, second, half, exact) in [
+            ("a shallow half", &shallow, true, false),
+            ("shallow rings", &shallow, false, true),
+            ("a steep half", &steep, true, true),
+        ] {
+            let whole = first.natural_uv_domain_with_nurb(&k).unwrap();
+            let mut part = Extent2d::new();
+            part.add_point(whole.min());
+            let turn = if half { 0.5 } else { 1.0 };
+            let end = whole.min().x + turn * (whole.max().x - whole.min().x);
+            part.add_point(Point2::new(end, whole.max().y));
+            let other = second.natural_uv_domain_with_nurb(&k).unwrap();
+            let got = first
+                .global_surface_intersect(&k, &part, second, &other, [false; 2], None, None)
+                .unwrap();
+            let general =
+                base_global_surface_intersect_in::<crate::surface::surface::p4::NoObject>(
+                    &k, &first, &part, second, &other, [false; 2], None, None, None,
+                )
+                .unwrap();
+            assert!(!got.curves_3d.is_empty(), "{what}");
+            let circles = got
+                .curves_3d
+                .iter()
+                .all(|c| matches!(c.kind(), CurveKind::Ellipse(_)));
+            assert_eq!(circles, exact, "{what}");
+            if !exact {
+                assert_eq!(points(&k, &got), points(&k, &general), "{what}");
+                assert_eq!(got.curve_types, general.curve_types, "{what}");
+            }
+        }
+    }
+
+    /// The circles of two tori about one axis come in the order the general intersector gives
+    /// them and run the way it runs them, over whole tori and over parts of the first one's
+    /// tube, inside out or not: a saved design names the edges of a cut by their order, which
+    /// follows both (#29892).
+    #[test]
+    fn coaxial_tori_give_their_circles_in_the_general_order() {
+        let k = Kernel::default();
+        let made = |at: &Axis2Placement, major: f64, minor: f64, inside_out: bool| {
+            let options = TorusOptions {
+                inside_out,
+                ..TorusOptions::default()
+            };
+            Surface::from(Torus::create_canonical(&k, at, major, minor, options, None).unwrap())
+        };
+        // (each circle by its radius and height, to a thousandth, since the general one is
+        // fitted, and by whether it runs counterclockwise about z)
+        let circles = |out: &SurfaceIntersection| -> Vec<(f64, f64, bool)> {
+            let round = |x: f64| (x * 1e3).round() / 1e3 + 0.0;
+            points(&k, out)
+                .iter()
+                .map(|c| {
+                    let turns = c[0].x * c[1].y - c[0].y * c[1].x > 0.0;
+                    (round(det::hypot(c[0].x, c[0].y)), round(c[0].z), turns)
+                })
+                .collect()
+        };
+        let mut failures = Vec::new();
+        let mut compared = 0;
+        for (r1, m1, r2, m2, h) in [
+            (10.0, 3.0, 10.0, 3.0, 4.0),
+            (10.0, 3.0, 10.0, 2.0, 4.0),
+            (10.0, 3.0, 12.0, 3.0, 0.0),
+            (10.0, 3.0, 12.0, 3.0, 1.0),
+            (10.0, 3.0, 8.0, 3.0, 2.0),
+            (30.0, 8.0, 36.0, 5.0, -4.0),
+            (30.0, 8.0, 24.0, 5.0, -4.0),
+            (15.0, 3.0, 16.0, 2.0, 1.5),
+        ] {
+            for (down, inside_out) in [(false, false), (true, false), (false, true), (true, true)] {
+                let y = if down { -Vec3::Y } else { Vec3::Y };
+                let a = made(&frame(0.0), r1, m1, inside_out);
+                let at = Axis2Placement::new(Point3::new(0.0, 0.0, h), Vec3::X, y);
+                let b = made(&at, r2, m2, false);
+                for (which, one, two) in [("ab", &a, &b), ("ba", &b, &a)] {
+                    let whole = one.natural_uv_domain_with_nurb(&k).unwrap();
+                    let other = two.natural_uv_domain_with_nurb(&k).unwrap();
+                    for (start, end) in [(0.0, 1.0), (0.05, 0.95), (0.4, 1.0), (0.0, 0.7)] {
+                        let v = whole.v_interval();
+                        let at = |t: f64| v.min() + t * v.length();
+                        let mut part = Extent2d::new();
+                        part.add_point(Point2::new(whole.min().x, at(start)));
+                        part.add_point(Point2::new(whole.max().x, at(end)));
+                        let exact = one
+                            .global_surface_intersect(
+                                &k, &part, two, &other, [false; 2], None, None,
+                            )
+                            .unwrap();
+                        let general = base_global_surface_intersect_in::<
+                            crate::surface::surface::p4::NoObject,
+                        >(
+                            &k, one, &part, two, &other, [false; 2], None, None, None
+                        )
+                        .unwrap();
+                        let (exact, general) = (circles(&exact), circles(&general));
+                        // (the closed form gives the whole tube's circles, which the caller clips)
+                        let inside: Vec<_> = exact
+                            .iter()
+                            .filter(|c| general.contains(c))
+                            .copied()
+                            .collect();
+                        compared += usize::from(general.len() == 2);
+                        if inside != general {
+                            failures.push(format!(
+                                "R {r1} r {m1}, R {r2} r {m2} h {h}, down {down}, inside out \
+                                 {inside_out}, {which}, {start}..{end}: {exact:?}, general {general:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of them: {failures:#?}",
+            failures.len()
+        );
+        assert!(compared > 100, "only {compared} pairs of circles compared");
+    }
+
+    /// Only tori about one axis take the closed form. Its limit is the other revolved pairs':
+    /// axes parallel, and apart by no more than a hundredth of the tolerance. Given 1e-3, a
+    /// second torus 0.9e-5 off the first's axis meets it in circles, and one 1.1e-5 off it,
+    /// or on it but tilted by a thousandth, has the general intersector's curves to the last
+    /// bit. So does a torus met by its own copy, which shares its whole surface.
+    #[test]
+    fn tori_off_one_axis_or_the_same_keep_the_general_intersection() {
+        let k = Kernel::default();
+        let first = torus(&k);
+        let tol = Some(1e-3);
+        let placed = |x: f64, z: f64, tilt: f64| {
+            let across = Vec3::new(det::cos(tilt), 0.0, det::sin(tilt));
+            let at = Axis2Placement::new(Point3::new(x, 0.0, z), across, Vec3::Y);
+            torus_at(&k, &at, 10.0, 3.0)
+        };
+        let near = torus_pair(&k, &first, &placed(0.9e-5, 4.0, 0.0), tol);
+        assert_eq!(near.curves_3d.len(), 2);
+        for c in &near.curves_3d {
+            assert!(matches!(c.kind(), CurveKind::Ellipse(_)));
+        }
+        for (what, second) in [
+            ("off the axis", placed(1.1e-5, 4.0, 0.0)),
+            ("tilted", placed(0.0, 4.0, 1e-3)),
+            ("the same torus", placed(0.0, 0.0, 0.0)),
+        ] {
+            let (got, want) = (
+                torus_pair(&k, &first, &second, tol),
+                torus_pair_in_general(&k, &first, &second, tol),
+            );
+            assert_eq!(points(&k, &got), points(&k, &want), "{what}");
+            assert_eq!(got.curve_types, want.curve_types, "{what}");
+        }
+    }
+
+    /// A torus that reaches its axis meets another about it on both sides of the axis, so two
+    /// tori of which one does keep the general intersection, to the last bit. By hand, two of
+    /// R 2 and r 3 with their middles 4 apart meet in four circles. On one side their tubes
+    /// (rho - 2)² + z² = 9 and (rho - 2)² + (z - 4)² = 9 meet at z = 2, rho = 2 ± √5, the
+    /// inner one past the axis. The first tube and the second's far side,
+    /// (rho + 2)² + (z - 4)² = 9, meet at rho = ±1/√2, z = 2 ± 1/√2. The limit is the
+    /// tolerance: given 1e-3, a tube 2e-3 clear of the axis takes the closed form, and one
+    /// 5e-4 clear of it doesn't.
+    #[test]
+    fn tori_that_reach_their_axis_keep_the_general_intersection() {
+        let k = Kernel::default();
+        // (R and r of the first; R, r and height of the second)
+        for ((major, minor), (major2, minor2, h)) in [
+            ((2.0, 3.0), (2.0, 3.0, 4.0)),
+            ((2.0, 3.0), (5.0, 4.5, 1.0)),
+            ((2.0, 3.0), (2.0, 2.0, 3.0)),
+            ((3.0, 3.0), (3.0, 3.0, 2.0)),
+            ((3.0, 3.0), (5.0, 3.0, 1.0)),
+        ] {
+            let a = torus_at(&k, &frame(0.0), major, minor);
+            let b = torus_at(&k, &frame(h), major2, minor2);
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let (got, want) = (
+                    torus_pair(&k, first, second, None),
+                    torus_pair_in_general(&k, first, second, None),
+                );
+                let what = format!("R {major} r {minor}, R {major2} r {minor2} h {h}");
+                assert_eq!(points(&k, &got), points(&k, &want), "{what}");
+                assert_eq!(got.curve_types, want.curve_types, "{what}");
+            }
+        }
+
+        let tol = 1e-4;
+        let (five, half) = (5.0f64.sqrt(), 0.5f64.sqrt());
+        let pair = [0.0, 4.0].map(|z| torus_at(&k, &frame(z), 2.0, 3.0));
+        let found = points(&k, &torus_pair(&k, &pair[0], &pair[1], Some(tol)));
+        let on = |c: &[Point3], (z, rho): (f64, f64)| {
+            c.iter()
+                .all(|p| det::hypot(det::hypot(p.x, p.y) - rho, p.z - z) <= tol)
+        };
+        let circles = [
+            (2.0, five + 2.0),
+            (2.0, five - 2.0),
+            (2.0 - half, half),
+            (2.0 + half, half),
+        ];
+        for circle in circles {
+            assert!(
+                found.iter().any(|c| on(c, circle)),
+                "no curve on {circle:?}"
+            );
+        }
+        for c in &found {
+            assert!(circles.iter().any(|&circle| on(c, circle)), "{c:?}");
+        }
+
+        for (gap, exact) in [(2e-3, true), (5e-4, false)] {
+            let pair = [0.0, 2.0].map(|z| torus_at(&k, &frame(z), 3.0, 3.0 - gap));
+            let out = torus_pair(&k, &pair[0], &pair[1], Some(1e-3));
+            assert_eq!(out.curves_3d.len(), 2, "gap {gap}");
+            for c in &out.curves_3d {
+                assert_eq!(
+                    matches!(c.kind(), CurveKind::Ellipse(_)),
+                    exact,
+                    "gap {gap}"
+                );
+            }
+        }
+    }
+
+    /// Two tori that cross at a shallow angle have the label every pair of revolved surfaces
+    /// has at that angle: tangent below two degrees. Tubes of r 8 overlapping by g cross at
+    /// 2 acos(1 - g / 16): 0.18 degrees for 2e-5, 1.28 for 1e-3 and 4.05 for 1e-2. A cylinder
+    /// or a revolved line at rho = 30 + 8 cos of that angle crosses the torus at it too.
+    #[test]
+    fn tori_crossing_at_a_shallow_angle_are_labelled_as_other_revolved_pairs() {
+        let k = Kernel::default();
+        let first = torus_at(&k, &frame(0.0), 30.0, 8.0);
+        for (g, ty) in [
+            (2e-5, TsectCurveType::Tangent),
+            (1e-3, TsectCurveType::Tangent),
+            (1e-2, TsectCurveType::Crossing),
+        ] {
+            let rho = 30.0 + 8.0 * det::cos(2.0 * det::acos(1.0 - g / 16.0));
+            for (what, second) in [
+                ("torus", torus_at(&k, &frame(16.0 - g), 30.0, 8.0)),
+                ("cylinder", cylinder(&k, rho)),
+                ("line", revolved_line(&k, rho)),
+            ] {
+                let out = torus_pair(&k, &first, &second, None);
+                assert_eq!(out.curve_types, [ty; 2], "{what} at {g:e}");
+            }
+        }
+    }
+
     /// A sphere and a cylinder of its radius about one axis touch along the sphere's
     /// equator, and the torus touches the cylinders rho = 13 and rho = 7 and the revolved
     /// line x = 13 along its outer and inner equators: each pair meets in one circle at
@@ -11129,5 +12638,384 @@ mod order_dependence_tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// `join_touching_loops` before its starts were memoized and its loops boxed: every pair
+    /// of loops compares every pair of starts, each evaluated again.
+    #[allow(clippy::too_many_arguments)]
+    fn join_touching_loops_reference(
+        k: &Kernel,
+        curves: &[Curve],
+        ordered: &mut Vec<usize>,
+        loop_counts: &mut Vec<usize>,
+        orients: &mut Vec<OrientType>,
+        outer_loop_counts: &mut Vec<usize>,
+        tol_3d: f64,
+    ) -> Result<()> {
+        let mut sets: Vec<Vec<Vec<(usize, OrientType)>>> = Vec::new();
+        let (mut curve, mut lp) = (0usize, 0usize);
+        for &loops in outer_loop_counts.iter() {
+            let mut set = Vec::new();
+            for _ in 0..loops {
+                let count = loop_counts[lp];
+                lp += 1;
+                let mut members = Vec::new();
+                for _ in 0..count {
+                    members.push((ordered[curve], orients[curve]));
+                    curve += 1;
+                }
+                set.push(members);
+            }
+            sets.push(set);
+        }
+        let start = |(index, orient): (usize, OrientType)| -> Result<Point3> {
+            let c = &curves[index];
+            let ivl = c.natural_interval();
+            let t = if orient == OrientType::Same {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
+            c.evaluate_point(k, t)
+        };
+        let mut joined = false;
+        for set in &mut sets {
+            let mut found = true;
+            while found {
+                found = false;
+                let mut join = None;
+                'search: for (aa, loop_a) in set.iter().enumerate() {
+                    for (bb, loop_b) in set.iter().enumerate().skip(aa + 1) {
+                        for (ia, &curve_a) in loop_a.iter().enumerate() {
+                            let a = start(curve_a)?;
+                            for (ib, &curve_b) in loop_b.iter().enumerate() {
+                                if a.distance(start(curve_b)?) >= tol_3d {
+                                    continue;
+                                }
+                                join = Some((aa, bb, ia, ib));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                if let Some((aa, bb, ia, ib)) = join {
+                    let loop_b = set.remove(bb);
+                    let loop_a = &mut set[aa];
+                    let rest = loop_a.split_off(ia);
+                    loop_a.extend(loop_b.iter().skip(ib).copied());
+                    loop_a.extend(loop_b.iter().take(ib).copied());
+                    loop_a.extend(rest);
+                    found = true;
+                    joined = true;
+                }
+            }
+        }
+        if !joined {
+            return Ok(());
+        }
+        ordered.clear();
+        orients.clear();
+        loop_counts.clear();
+        outer_loop_counts.clear();
+        for set in &sets {
+            outer_loop_counts.push(set.len());
+            for members in set {
+                loop_counts.push(members.len());
+                for &(index, orient) in members {
+                    ordered.push(index);
+                    orients.push(orient);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The memoized, boxed `join_touching_loops` joins exactly the loops (in the same order,
+    /// with the same outputs) its plain pairwise search joined: on a grid of separate square
+    /// holes (no join; the boxes pass most pairs over), on holes touching the outer loop or
+    /// each other at a corner (one or several joins, chained), on starts that are not
+    /// finite, and at tolerances where nothing may be passed over.
+    #[test]
+    fn join_touching_loops_matches_the_pairwise_search() {
+        type Case = (Vec<Curve>, Vec<Vec<Vec<(usize, OrientType)>>>);
+        let k = Kernel::default();
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        // a square loop's curves, counter-clockwise or clockwise (the orientations of a
+        // clockwise loop run every curve backwards)
+        let square = |curves: &mut Vec<Curve>, x: f64, y: f64, w: f64, cw: bool| {
+            let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+            let mut members = Vec::new();
+            for s in c.windows(2) {
+                members.push((
+                    curves.len(),
+                    if cw {
+                        OrientType::Opposite
+                    } else {
+                        OrientType::Same
+                    },
+                ));
+                curves.push(line(s[0], s[1]));
+            }
+            if cw {
+                members.reverse();
+            }
+            members
+        };
+        let mut cases: Vec<(&str, Case)> = Vec::new();
+        // 1. an outer square with a 12 x 12 grid of separate holes, and a second set
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 100.0, false)];
+            for i in 0..12 {
+                for j in 0..12 {
+                    let (x, y) = (5.0 + 7.5 * f64::from(i), 5.0 + 7.5 * f64::from(j));
+                    set.push(square(&mut curves, x, y, 3.0, true));
+                }
+            }
+            let other = vec![
+                square(&mut curves, 200.0, 0.0, 10.0, false),
+                square(&mut curves, 202.0, 2.0, 2.0, true),
+            ];
+            cases.push(("grid", (curves, vec![set, other])));
+        }
+        // 2. holes touching the outer loop and each other at corners (chained joins)
+        {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 30.0, false)];
+            set.push(square(&mut curves, 0.0, 0.0, 5.0, true)); // touches the outer loop
+            set.push(square(&mut curves, 20.0, 20.0, 5.0, true));
+            set.push(square(&mut curves, 25.0, 25.0, 5.0, true)); // touches the one before
+            set.push(square(&mut curves, 10.0, 10.0, 2.0, true));
+            for i in 0..40 {
+                set.push(square(
+                    &mut curves,
+                    12.0 + 0.3 * f64::from(i),
+                    2.0,
+                    0.1,
+                    true,
+                ));
+            }
+            cases.push(("touching", (curves, vec![set])));
+        }
+        // 3. a hole whose curve does not evaluate to a finite start (when such a line can be
+        //    made at all)
+        let nan_line = |a: (f64, f64), b: (f64, f64)| {
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+            )
+            .ok()
+            .map(Curve::from)
+        };
+        if let (Some(c0), Some(c1)) = (
+            nan_line((f64::NAN, 1.0), (2.0, 2.0)),
+            nan_line((2.0, 2.0), (f64::NAN, 1.0)),
+        ) {
+            let mut curves = Vec::new();
+            let mut set = vec![square(&mut curves, 0.0, 0.0, 10.0, false)];
+            let i = curves.len();
+            curves.push(c0);
+            curves.push(c1);
+            set.push(vec![(i, OrientType::Same), (i + 1, OrientType::Same)]);
+            set.push(square(&mut curves, 4.0, 4.0, 1.0, true));
+            cases.push(("not finite", (curves, vec![set])));
+        }
+        for (name, (curves, sets)) in &cases {
+            for tol in [1e-6, 1e-3, 0.5, 0.0, -1.0, 1e-200, f64::NAN, f64::INFINITY] {
+                let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+                let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+                let mut ordered: Vec<usize> =
+                    sets.iter().flatten().flatten().map(|m| m.0).collect();
+                let mut orients: Vec<OrientType> =
+                    sets.iter().flatten().flatten().map(|m| m.1).collect();
+                let (mut o2, mut c2, mut d2, mut r2) = (
+                    outer.clone(),
+                    counts.clone(),
+                    ordered.clone(),
+                    orients.clone(),
+                );
+                let got = join_touching_loops(
+                    &k,
+                    curves,
+                    &mut ordered,
+                    &mut counts,
+                    &mut orients,
+                    &mut outer,
+                    tol,
+                );
+                let want = join_touching_loops_reference(
+                    &k, curves, &mut d2, &mut c2, &mut r2, &mut o2, tol,
+                );
+                assert_eq!(got.is_ok(), want.is_ok(), "{name} tol={tol}");
+                assert_eq!(
+                    (&ordered, &counts, &orients, &outer),
+                    (&d2, &c2, &r2, &o2),
+                    "{name} tol={tol}"
+                );
+            }
+        }
+        // the touching case does join (the test is not vacuous)
+        let (curves, sets) = &cases[1].1;
+        let mut outer: Vec<usize> = sets.iter().map(Vec::len).collect();
+        let mut counts: Vec<usize> = sets.iter().flatten().map(Vec::len).collect();
+        let mut ordered: Vec<usize> = sets.iter().flatten().flatten().map(|m| m.0).collect();
+        let mut orients: Vec<OrientType> = sets.iter().flatten().flatten().map(|m| m.1).collect();
+        join_touching_loops(
+            &k,
+            curves,
+            &mut ordered,
+            &mut counts,
+            &mut orients,
+            &mut outer,
+            1e-6,
+        )
+        .unwrap();
+        assert!(outer[0] < sets[0].len(), "{outer:?}");
+    }
+
+    #[test]
+    fn first_and_second_partials_fast_match_evaluate_bit_for_bit() {
+        use crate::surface::surface::p1::{evaluate_1st_derivatives, evaluate_2nd_derivatives};
+        use crate::surface::torus::TorusOptions;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
+        let sphere = Surface::from(Sphere::create_canonical(&k, &frame, 2.0).unwrap());
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap(),
+        );
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 4.0),
+                None,
+            )
+            .unwrap(),
+        );
+        let rev = Surface::from(
+            SurfOfRevolution::create_canonical(&k, line, Point3::ZERO, Vec3::Z, false).unwrap(),
+        );
+        let bspline = match torus.kind() {
+            SurfaceKind::Torus(t) => Surface::from(t.base().base().clone()),
+            _ => panic!("torus kind"),
+        };
+        let surfaces = [
+            ("plane", plane),
+            ("sphere", sphere),
+            ("torus", torus),
+            ("rev", rev),
+            ("bspline", bspline),
+        ];
+        for (name, s) in &surfaces {
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            for &fu in &[0.1, 0.37, 0.72] {
+                for &fv in &[0.15, 0.48, 0.83] {
+                    let uv = dom.evaluate(fu, fv);
+                    let f1 = EvaluateFlags {
+                        u_side: Side::Left,
+                        v_side: Side::Right,
+                        only_upper_half: true,
+                        non_zero_tangents: true,
+                    };
+                    let e1 = s.evaluate(&k, uv, 1, 1, f1).unwrap();
+                    let (p, du, dv) =
+                        evaluate_1st_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [(p, e1[0][0]), (du, e1[1][0]), (dv, e1[0][1])] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 1st mismatch at ({fu},{fv})"
+                        );
+                    }
+                    let e2 = s.evaluate(&k, uv, 2, 2, f1).unwrap();
+                    let d2 = evaluate_2nd_derivatives(&k, s, uv, Side::Left, Side::Right).unwrap();
+                    for (got, exp) in [
+                        (d2.point, e2[0][0]),
+                        (d2.du, e2[1][0]),
+                        (d2.dv, e2[0][1]),
+                        (d2.duv, e2[1][1]),
+                        (d2.duu, e2[2][0]),
+                        (d2.dvv, e2[0][2]),
+                    ] {
+                        assert_eq!(
+                            [got.x.to_bits(), got.y.to_bits(), got.z.to_bits()],
+                            [exp.x.to_bits(), exp.y.to_bits(), exp.z.to_bits()],
+                            "{name} 2nd mismatch at ({fu},{fv})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn bench_surface_eval_1st_2nd_stack_vs_vec() {
+        use crate::surface::surface::p1::{evaluate_1st_derivatives, evaluate_2nd_derivatives};
+        use crate::surface::torus::TorusOptions;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let torus = Surface::from(
+            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap(),
+        );
+        let dom = torus.natural_uv_domain_with_nurb(&k).unwrap();
+        let uvs: Vec<Point2> = (0..1000)
+            .map(|i| dom.evaluate(f64::from(i) / 999.0, f64::from(i % 37) / 36.0))
+            .collect();
+        let flags = EvaluateFlags {
+            u_side: Side::Right,
+            v_side: Side::Right,
+            only_upper_half: true,
+            non_zero_tangents: true,
+        };
+        let run = |f: &dyn Fn(Point2) -> Vec3| {
+            let mut best = f64::INFINITY;
+            let mut acc = Vec3::ZERO;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                let mut s = Vec3::ZERO;
+                for &uv in &uvs {
+                    s += std::hint::black_box(f(uv));
+                }
+                acc = s;
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / uvs.len() as f64);
+            }
+            (best, acc)
+        };
+        let (v1, a1) = run(&|uv| torus.evaluate(&k, uv, 1, 1, flags).unwrap()[0][0]);
+        let (s1, b1) = run(&|uv| {
+            evaluate_1st_derivatives(&k, &torus, uv, Side::Right, Side::Right)
+                .unwrap()
+                .0
+        });
+        assert_eq!(a1, b1);
+        println!(
+            "SURFACE_EVAL 1st (torus rational): evaluate(Vec) {v1:.4} us | stack {s1:.4} us ({:.1}%, {:.2}x)",
+            (s1 / v1 - 1.0) * 100.0,
+            v1 / s1
+        );
+        let (v2, a2) = run(&|uv| torus.evaluate(&k, uv, 2, 2, flags).unwrap()[2][0]);
+        let (s2, b2) = run(&|uv| {
+            evaluate_2nd_derivatives(&k, &torus, uv, Side::Right, Side::Right)
+                .unwrap()
+                .duu
+        });
+        assert_eq!(a2, b2);
+        println!(
+            "SURFACE_EVAL 2nd (torus rational): evaluate(Vec) {v2:.4} us | stack {s2:.4} us ({:.1}%, {:.2}x)",
+            (s2 / v2 - 1.0) * 100.0,
+            v2 / s2
+        );
     }
 }

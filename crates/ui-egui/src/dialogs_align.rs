@@ -1,4 +1,6 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
+pub(crate) mod cumulative;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
@@ -6,6 +8,8 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, plane_value, sels};
 use crate::selection::{SelectionExt as _, point_value as pt};
+
+pub(crate) mod frames;
 
 /// The Align dialog's command and its parameters: `solid.align` for bodies, `occurrence.align`
 /// for components.
@@ -25,17 +29,66 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
         let paths = crate::dialogs::align_components(app, d)?;
         json!({"paths": paths, "flip": flip})
     } else {
-        moved = if picked.is_empty() {
-            vec![owner.ok_or("the From pick is on no body: pick the bodies to move")?.to_string()]
+        let mut p = json!({"flip": flip});
+        if picked.is_empty() {
+            moved = vec![owner.ok_or("the From pick is on no body: pick the bodies to move")?.to_string()];
+            p["bodies"] = json!(moved);
         } else {
-            picked.body_names()
-        };
-        let mut p = json!({"bodies": moved, "flip": flip});
-        if *axes != [true; 3] {
+            let explicit_bodies = picked.body_names();
+            let features = crate::dialogs::sel_feature_ids(picked);
+            // Resolve picked features to live world body names so `moved.contains(...)` and
+            // `circle_frame`/`face_frame` treat feature-picked bodies identically to explicit ones.
+            moved = match d.editing {
+                None => {
+                    let st = crate::open_meshing::session_world(s);
+                    crate::dialogs::resolve_sel_body_names(&s.doc, &st, picked)
+                }
+                Some((eid, _)) => {
+                    let before = s.model.state_before(eid);
+                    let raw = crate::dialogs::resolve_sel_body_names(&s.doc, &before, picked);
+                    if s.doc.occurrences.is_empty() {
+                        raw
+                    } else {
+                        let frames = s.placed_document().body_frames_with_source(&before);
+                        let mut world_names = Vec::new();
+                        for name in raw {
+                            let mut matched = false;
+                            for (world, own, ..) in &frames {
+                                if world == &name || own == &name {
+                                    if !world_names.contains(world) {
+                                        world_names.push(world.clone());
+                                    }
+                                    matched = true;
+                                }
+                            }
+                            if !matched && !world_names.contains(&name) {
+                                world_names.push(name);
+                            }
+                        }
+                        world_names
+                    }
+                }
+            };
+            if !explicit_bodies.is_empty() || features.is_empty() {
+                p["bodies"] = json!(explicit_bodies);
+            }
+            if !features.is_empty() {
+                p["body_features"] = json!(features);
+            }
+        }
+        if *axes != [true; 3] && !frames::enabled(d) {
             p["axes"] = json!(axes);
         }
         p
     };
+    if frames::enabled(d) {
+        if let Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) = sels(d, 2).first()
+            && moved.contains(body)
+        {
+            return Err("the To pick is on a body that moves: pick the target on another body".into());
+        }
+        return frames::command(app, d, p, *components, angle);
+    }
     // Round to round (Gabe, round 3): with both picks ends (a rim, or an end face for its rim) the
     // picked ends meet; with a side face on either, coaxial only: the part keeps its place along
     // the axis. Each pick stands for one of its rims either way. Only Auto (and the round snaps)
@@ -112,6 +165,8 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
                 p[key] = json!("origin")
             }
             (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
+            // A component's origin, where its placement now stands (#32392).
+            (Some(Sel::ConstructionPoint { name, .. }), _) if s.origin_point(name).is_some() => p[key] = json!(s.origin_point(name).map(pt)),
             // A plane stays a plane, so the bodies follow it when it moves.
             (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
             _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),
@@ -167,6 +222,9 @@ pub(crate) fn objects_tip(components: bool) -> &'static str {
 /// Why Flip has no effect, as a message id: it needs one side that faces a way. `None` while
 /// either side is unpicked or the command cannot be built yet (it says why).
 pub(crate) fn flip_blocked(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
+    if frames::enabled(d) {
+        return (!frames::axes(d)[3..].contains(&true)).then_some("align.axes_tip");
+    }
     let (_, p) = command(app, d).ok()?;
     (!faces_a_way(&p, "from") && !faces_a_way(&p, "to")).then_some("dialog.align_flip_needs")
 }
@@ -347,9 +405,32 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
     let id = p.replies.first()?.get("feature")?.as_u64()?;
     let f = p.doc.feature(id)?;
     let (vals, _) = p.doc.param_values();
-    let local = align_motion(&p.doc, &vals, &f.kind, f.component, &p.model.state_before(id)).ok()?;
-    let bodies: Vec<&str> = params.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    let before = p.model.state_before(id);
+    let local = align_motion(&p.doc, &vals, &f.kind, f.component, &before).ok()?;
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let own_of = |body: &str| -> String {
+        frames.iter().find(|(world, own, ..)| world == body || own == body).map_or_else(|| body.to_string(), |(_, own, ..)| own.clone())
+    };
+    let mut bodies: Vec<String> = Vec::new();
+    if let Some(arr) = params.get("bodies").and_then(Value::as_array) {
+        for name in arr.iter().filter_map(Value::as_str) {
+            let own = own_of(name);
+            if !bodies.contains(&own) {
+                bodies.push(own);
+            }
+        }
+    }
+    if let Some(arr) = params.get("body_features").and_then(Value::as_array) {
+        for fid in arr.iter().filter_map(Value::as_u64) {
+            if p.doc.feature(fid).is_some_and(|f| !f.suppressed) {
+                for name in before.feature_body_names(fid) {
+                    if !bodies.iter().any(|b| b == name) {
+                        bodies.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
     let frame_of =
         |body: &str| frames.iter().find(|(world, own, ..)| world == body || own == body).map_or(solidcraft_engine::doc::IDENTITY, |(.., m)| *m);
     // Bodies in differently placed frames each move otherwise in the world: no one move to ease.

@@ -51,6 +51,38 @@ fn volume_admission_refuses_glass_surface_denoising_legacy_lighting_and_lost_pos
     assert_eq!(a.estimated_total_bytes, b.estimated_total_bytes, "homogeneous metadata fits the existing task allowance, no unbilled voxel buffers");
 }
 
+/// A volume 100 m from the scene centre, at the camera target and 1 mm pixels: the centre is kept as
+/// the preferred origin, but there the volume's bounds collapse (or its mean free path falls below the
+/// position precision). Admission takes the camera-target frame, where it fits, as main did.
+#[test]
+fn volume_refused_around_the_scene_centre_is_admitted_in_the_camera_target_frame() {
+    let unit = sphere(white());
+    let mut far = unit.meshes[0].clone();
+    for point in &mut Arc::make_mut(&mut far.mesh).positions {
+        *point += Vec3::new(-100_000.0, 0.0, 0.0);
+    }
+    let mut near = unit.meshes[0].clone();
+    for point in &mut Arc::make_mut(&mut near.mesh).positions {
+        *point += Vec3::new(100_000.0, 0.0, 0.0);
+    }
+    let bounds = far.mesh.bounds().union(&near.mesh.bounds());
+    let scene = ProductScene { meshes: vec![far, near], bounds };
+    let mut image = camera();
+    image.camera.fov = 0.0;
+    image.camera.distance = 10.0; // half height 4 mm over 8 rows: 1 mm pixels
+    image.camera.target = Vec3::new(100_000.0, 0.0, 0.0);
+    let options = settings(slab());
+    let origins = scene::rebase_origins(&scene, image.camera.target, traced_pixel_mm(&image, options), &scene::MeshMemo::default());
+    assert_eq!(origins.len(), 2, "the centre must be kept at 1 mm pixels: {origins:?}");
+    let thin = HomogeneousVolume { min_mm: [100_000.0, -1.0, -1.0], max_mm: [100_000.001, 1.0, 1.0], extinction_per_mm: 1.0, ..slab() };
+    let dense = HomogeneousVolume { min_mm: [100_000.0, -1.0, -1.0], max_mm: [100_001.0, 1.0, 1.0], extinction_per_mm: 100.0, ..slab() };
+    for (name, volume) in [("collapsing", thin), ("dense", dense)] {
+        let centre = origins[0];
+        assert!(volume.relative_bounds([centre.x, centre.y, centre.z]).is_err(), "{name}: the centred frame must refuse it");
+        admission(&scene, &image, JobOptions { volume: Some(volume), ..options }).unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
 #[test]
 fn gpu_volume_beer_coverage_and_single_scatter_match_independent_slab_quadrature() {
     let Some(executor) = executor() else { return };
@@ -387,7 +419,7 @@ fn optical_line_png_alpha(case: OpticalLineCase, samples: u32, seed: u32, png: &
 
 #[test]
 fn gpu_orthographic_volume_signed_line_absorption_matches_every_complete_prefix() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let cases = [
         OpticalLineCase {
             name: "empty_origin_inside_slab",

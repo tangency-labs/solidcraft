@@ -160,6 +160,15 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
         return Ok((s.clone(), s));
     }
     let b = partials_over_piece(net, ku, kv, ua, ub, va, vb, lk + 1, None, shift)?;
+    Ok((offset_of_base(&b, d, lk), b))
+}
+
+/// The partials `Q[a][b]`, `a + b <= lk` (`lk <= 2`), of the offset `Q = S + d n` from the
+/// base's partials `b` up to order `lk + 1` over one box, by the formulas of
+/// [`offset_and_base_partials_over_piece`], whatever encloses `b` (a NURBS net's piece, or a
+/// blend's definition, #20432). An entry of `b` that is missing reads as zero, so `b` must hold
+/// every order up to `lk + 1`.
+pub(crate) fn offset_of_base(b: &Partials<Ivl>, d: Ivl, lk: usize) -> Partials<Ivl> {
     let s = b.at(0, 0);
     let bu = b.at(1, 0);
     let bv = b.at(0, 1);
@@ -171,7 +180,7 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
     let mut out = Partials::default();
     out.set(0, 0, v_add(s, v_scale(n, d)));
     if lk == 0 {
-        return Ok((out, b));
+        return out;
     }
 
     let b20 = b.at(2, 0);
@@ -188,7 +197,7 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
     let nv = v_scale(v_sub(cv, v_scale(n, mv)), inv_len);
     out.set(0, 1, v_add(bv, v_scale(nv, d)));
     if lk == 1 {
-        return Ok((out, b));
+        return out;
     }
 
     let two = Ivl::from(2.0);
@@ -229,8 +238,7 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
         inv_len,
     );
     out.set(0, 2, v_add(b02, v_scale(nvv, d)));
-
-    Ok((out, b))
+    out
 }
 
 /// The offset surface's partials to total order `lk` (`lk <= 2`) over every part of the box

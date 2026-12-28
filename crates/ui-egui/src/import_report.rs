@@ -356,6 +356,16 @@ pub(crate) fn detail_lines(report: &LossReport) -> Vec<String> {
     lines
 }
 
+/// The width the longest type label needs in the current language, so none is cut off.
+fn type_width(ui: &egui::Ui) -> f32 {
+    let t = solidcraft_theme::Tokens::get();
+    let width = |severity| {
+        let label = tr_by_id(severity_label(severity)).to_owned();
+        ui.painter().layout_no_wrap(label, egui::FontId::proportional(t.font_label), t.text).size().x
+    };
+    ORDER.into_iter().map(width).fold(0.0, f32::max).ceil() + t.space_4
+}
+
 /// The window, while a report is open.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(shown) = app.import_report.as_ref().filter(|shown| shown.open) else { return };
@@ -365,69 +375,74 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let heading = tr!("import_report.heading", name = &shown.design, plugin = &shown.plugin);
     let counts = ORDER.map(|severity| (severity, shown.report.items.iter().filter(|i| i.severity == severity).count()));
     let (mut copy, mut save_it) = (false, false);
-    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_import_report"), "import", &title)
+    let mut confirm = ui_kit::Confirm::new(egui::Id::unique("sc_import_report"), "import", &title)
         .tone(if counts[0].1 > 0 { ui_kit::Tone::Warning } else { ui_kit::Tone::Info })
-        .actions(&ok, "", None)
-        .show(ctx, true, |ui| {
-            ui_kit::text(ui, &heading, ui_kit::Text::Heading("import_report_heading"));
-            if !shown.report.summary.is_empty() {
-                ui_kit::text(ui, &shown.report.summary, ui_kit::Text::Report("import_report_summary", false));
-            }
-            if shown.report.items.is_empty() {
-                ui_kit::text(ui, tr!("import_report.nothing_lost"), ui_kit::Text::Hint("import_report_nothing"));
-            } else {
-                let tally: Vec<String> =
-                    counts.iter().filter(|(_, n)| *n > 0).map(|(severity, n)| std::format!("{} {n}", tr_by_id(severity_label(*severity)))).collect();
-                ui_kit::text(ui, &tally.join(" · "), ui_kit::Text::Hint("import_report_tally"));
-            }
-            if !shown.report.items.is_empty() || !shown.outline.is_empty() {
-                egui::ScrollArea::vertical().id_salt("import_report_items").max_height(320.0).show(ui, |ui| {
-                    if !shown.report.items.is_empty() {
-                        let columns =
-                            [ui_kit::Column::new(tr!("report.type"), 1.0).flex(), ui_kit::Column::new(tr!("report.description"), 3.0).flex()];
-                        ui_kit::report_list(ui, "import_report_items", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
-                            for (i, (severity, line)) in lines(&shown.report).iter().enumerate() {
+        .actions(&ok, "", None);
+    // Twice the usual width, so a plugin's note fits beside its type (#25662). The window stays
+    // within a smaller screen.
+    confirm.window = confirm.window.cards(3.0);
+    let (closed, action) = confirm.show(ctx, true, |ui| {
+        ui_kit::text(ui, &heading, ui_kit::Text::Heading("import_report_heading"));
+        if !shown.report.summary.is_empty() {
+            ui_kit::text(ui, &shown.report.summary, ui_kit::Text::Report("import_report_summary", false));
+        }
+        if shown.report.items.is_empty() {
+            ui_kit::text(ui, tr!("import_report.nothing_lost"), ui_kit::Text::Hint("import_report_nothing"));
+        } else {
+            let tally: Vec<String> =
+                counts.iter().filter(|(_, n)| *n > 0).map(|(severity, n)| std::format!("{} {n}", tr_by_id(severity_label(*severity)))).collect();
+            ui_kit::text(ui, &tally.join(" · "), ui_kit::Text::Hint("import_report_tally"));
+        }
+        if !shown.report.items.is_empty() || !shown.outline.is_empty() {
+            egui::ScrollArea::vertical().id_salt("import_report_items").max_height(320.0).show(ui, |ui| {
+                if !shown.report.items.is_empty() {
+                    let columns = [
+                        ui_kit::Column::new(tr!("report.type"), 0.0).min_content_width(type_width(ui)),
+                        ui_kit::Column::new(tr!("report.description"), 1.0).flex(),
+                    ];
+                    ui_kit::report_list(ui, "import_report_items", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
+                        for (i, (severity, line)) in lines(&shown.report).iter().enumerate() {
+                            table.row(ui, &i.to_string(), false, |row| {
+                                row.cell(|ui| ui_kit::text(ui, tr_by_id(severity_label(*severity)), ui_kit::Text::Cell));
+                                let text = line.split_once(": ").map_or(line.as_str(), |(_, text)| text);
+                                row.cell(|ui| {
+                                    let response =
+                                        ui_kit::text(ui, text, ui_kit::Text::Value("import_report_item", *severity == LossSeverity::Dropped));
+                                    crate::scenario::publish_rect("dialog:report:import_report_item", response.rect);
+                                });
+                            });
+                        }
+                    });
+                }
+                // The importer's own data: how it checked what it made, feature by feature.
+                if !shown.outline.is_empty() {
+                    ui_kit::section(ui, "import_report_importer", tr!("import_report.importer_details"), true, |ui| {
+                        draw_outline(ui, &shown.outline);
+                    });
+                }
+                // The plugin's own wording and codes, for a bug report, folded away.
+                if !shown.report.items.is_empty() {
+                    ui_kit::section(ui, "import_report_details", tr!("import_report.show_details"), false, |ui| {
+                        let columns = [ui_kit::Column::new(tr!("report.description"), 1.0).flex()];
+                        ui_kit::report_list(ui, "import_report_details", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
+                            for (i, line) in detail_lines(&shown.report).iter().enumerate() {
                                 table.row(ui, &i.to_string(), false, |row| {
-                                    row.cell(|ui| ui_kit::text(ui, tr_by_id(severity_label(*severity)), ui_kit::Text::Cell));
-                                    let text = line.split_once(": ").map_or(line.as_str(), |(_, text)| text);
                                     row.cell(|ui| {
-                                        let response =
-                                            ui_kit::text(ui, text, ui_kit::Text::Value("import_report_item", *severity == LossSeverity::Dropped));
-                                        crate::scenario::publish_rect("dialog:report:import_report_item", response.rect);
+                                        let detail = ui_kit::text(ui, line, ui_kit::Text::Cell);
+                                        crate::scenario::publish_rect("dialog:note:import_report_detail", detail.rect);
                                     });
                                 });
                             }
                         });
-                    }
-                    // The importer's own data: how it checked what it made, feature by feature.
-                    if !shown.outline.is_empty() {
-                        ui_kit::section(ui, "import_report_importer", tr!("import_report.importer_details"), true, |ui| {
-                            draw_outline(ui, &shown.outline);
-                        });
-                    }
-                    // The plugin's own wording and codes, for a bug report, folded away.
-                    if !shown.report.items.is_empty() {
-                        ui_kit::section(ui, "import_report_details", tr!("import_report.show_details"), false, |ui| {
-                            let columns = [ui_kit::Column::new(tr!("report.description"), 1.0).flex()];
-                            ui_kit::report_list(ui, "import_report_details", ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
-                                for (i, line) in detail_lines(&shown.report).iter().enumerate() {
-                                    table.row(ui, &i.to_string(), false, |row| {
-                                        row.cell(|ui| {
-                                            let detail = ui_kit::text(ui, line, ui_kit::Text::Cell);
-                                            crate::scenario::publish_rect("dialog:note:import_report_detail", detail.rect);
-                                        });
-                                    });
-                                }
-                            });
-                        });
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                copy = ui_kit::icon_label_button(ui, tr!("import_report.copy"), "copy", true, false).clicked();
-                save_it = ui_kit::icon_label_button(ui, tr!("import_report.save"), "export_tray", true, false).clicked();
+                    });
+                }
             });
+        }
+        ui.horizontal(|ui| {
+            copy = ui_kit::icon_label_button(ui, tr!("import_report.copy"), "copy", true, false).clicked();
+            save_it = ui_kit::icon_label_button(ui, tr!("import_report.save"), "export_tray", true, false).clicked();
         });
+    });
     if copy {
         ctx.copy_text(report_text(shown));
         app.set_status(tr!("import_report.copied").to_string(), false);
@@ -573,6 +588,41 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:column:import_report_outline:Name").is_some());
         assert!(crate::scenario::rect_of("dialog:table:import_report_outline:group:root:0").is_some());
         assert!(report_text(h.app.import_report.as_ref().unwrap()).contains("Features without editable history"));
+    }
+
+    /// The Type column holds its longest label and a usual note fits beside it, in English and in
+    /// German. In a small window the table stays inside the window (#25662).
+    #[test]
+    fn import_report_shows_whole_type_labels_and_notes() {
+        let note = "Fillets with a variable radius are kept as plain faces, not features";
+        let t = solidcraft_theme::Tokens::get();
+        for (language, size) in [("en", (1280.0, 720.0)), ("de", (1280.0, 720.0)), ("de", (480.0, 600.0))] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.language = language.into();
+            h.call("ui.resize", serde_json::json!({"width": size.0, "height": size.1}));
+            let reply = serde_json::json!({"name":"Bracket","plugin":"Sample","loss_report":{"summary":"","items":[
+                item("dropped", note, "", "", ""), item("degraded", note, "", "", ""), item("info", note, "", "", "")]}});
+            offer(&mut h.app, &reply);
+            h.frames(5);
+            let _language = solidcraft_ui_text::scope(language);
+            let width = |text: &str, font: egui::FontId| h.ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, t.text).size().x);
+            let cell = |row: usize, column: &str| {
+                let key = std::format!("dialog:table:import_report_items:{row}:cell:{column}");
+                crate::scenario::rect_of(&key).unwrap_or_else(|| panic!("{key} in {language}"))
+            };
+            for (row, severity) in ORDER.into_iter().enumerate() {
+                let label = tr_by_id(severity_label(severity));
+                let (shown, needed) = (cell(row, tr!("report.type")).width(), width(label, egui::FontId::proportional(t.font_label)));
+                assert!(shown >= needed, "{language} at {size:?}: {label:?} needs {needed}, its cell has {shown}");
+                let description = cell(row, tr!("report.description"));
+                assert!(description.right() <= size.0, "{language} at {size:?}: the table leaves the window: {description:?}");
+                if size.0 >= 1280.0 {
+                    let needed = width(note, egui::FontId::monospace(t.font_body));
+                    assert!(description.width() >= needed, "{language}: the note needs {needed}, its cell has {}", description.width());
+                }
+            }
+        }
     }
 
     #[test]

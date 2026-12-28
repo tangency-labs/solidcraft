@@ -68,6 +68,8 @@ enum Binding {
     DesignFile(FileAction),
     Start(&'static str),
     ClearRecent,
+    ExportOptions(&'static str),
+    VisibleOnly,
     Help(String),
     Plugin { command: String, needs_design: bool },
     Package,
@@ -84,7 +86,10 @@ impl Binding {
             Self::File(action) | Self::DesignFile(action) => action.menu_command(),
             Self::Start(id) => (*id, None),
             Self::ClearRecent => ("ui.file.clear_recent", None),
-            Self::Help(topic) if matches!(topic.as_str(), "docs" | "about" | "version") => {
+            Self::ExportOptions("step") => return ActionRef::Ui(UiAction::OpenPanel { panel: "export_step_options".into() }),
+            Self::ExportOptions(_) => return ActionRef::Ui(UiAction::OpenPanel { panel: "export_iges_options".into() }),
+            Self::VisibleOnly => return ActionRef::Ui(UiAction::Toggle),
+            Self::Help(topic) if matches!(topic.as_str(), "docs" | "about" | "version" | "kofi" | "discord" | "connect") => {
                 return ActionRef::Ui(UiAction::ShowHelp { topic: topic.clone() });
             }
             Self::Help(item) => ("ui.help", Some(json!({"item":item}))),
@@ -107,9 +112,10 @@ impl Binding {
             Self::Start("file.send_to_slicer") => toolbar::design_shown(app) && crate::dialogs_save_mesh::available(app),
             Self::Start(_) => toolbar::design_shown(app),
             Self::Plugin { needs_design, .. } => !*needs_design || toolbar::design_shown(app),
-            Self::ClearRecent => !app.file_picker_busy() && !app.file_load_holds() && app.issue_report.draft.is_none(),
+            Self::ClearRecent => !app.home.recent.is_empty() && !app.file_picker_busy() && !app.file_load_holds() && app.issue_report.draft.is_none(),
             Self::Help(item) => crate::help::available(app, item) && crate::help::listed(item),
-            Self::Package | Self::Download => toolbar::design_shown(app),
+            Self::ExportOptions(format) => toolbar::design_shown(app) && FileAction::Export(format).enabled(app),
+            Self::Package | Self::Download | Self::VisibleOnly => toolbar::design_shown(app),
             _ => true,
         }
     }
@@ -119,7 +125,7 @@ impl Binding {
     fn popup_enabled(&self, app: &SolveApp) -> bool {
         use FileAction as F;
         match self {
-            Self::File(F::New | F::Open | F::OpenRecent(_) | F::Settings | F::Shortcuts | F::Quit) | Self::ClearRecent => true,
+            Self::File(F::New | F::Open | F::OpenRecent(_) | F::Settings | F::Shortcuts | F::Quit) => true,
             Self::File(F::Save | F::SaveAs | F::SaveAll | F::Command(_) | F::Export("glb" | "usd")) | Self::DesignFile(_) => {
                 toolbar::design_shown(app)
             }
@@ -133,6 +139,8 @@ impl Binding {
             Self::File(action) | Self::DesignFile(action) => action.run(app),
             Self::Start(id) => app.start(id),
             Self::ClearRecent => FileAction::ClearRecent.run(app),
+            Self::ExportOptions(format) => toolbar::run_export_options(app, format),
+            Self::VisibleOnly => app.preferences.export_visible_only = !app.preferences.export_visible_only,
             Self::Help(item) => app.run_menu_help(&item),
             Self::Plugin { command, .. } => crate::plugin_slots::begin(app, &command),
             Self::Package => crate::dialogs_package::open(app),
@@ -230,7 +238,7 @@ impl<'a> Menu<'a> {
         // Save As shows the effective, rebindable shortcut in the popup. Its AppKit
         // accelerator, like Settings and Quit in the application menu, is fixed.
         let shortcut = match action {
-            FileAction::SaveAs => shortcut,
+            FileAction::SaveAs | FileAction::Undo | FileAction::Redo => shortcut,
             FileAction::Settings | FileAction::Quit if !cfg!(target_os = "macos") => None,
             _ => shortcut.or_else(|| action.standard_chord().map(crate::keymap::chord_label)),
         };
@@ -250,7 +258,7 @@ impl<'a> Menu<'a> {
     /// in-window menu also ends the running tool. Give the two activations distinct ids.
     fn format(&mut self, format: &'static str, label: &str, icon: &str) {
         let id = format!("file.export_{format}");
-        let Some(command) = solidcraft_engine::find_command(&id) else { return };
+        let Some(command) = solidcraft_engine_app::find_command(&id) else { return };
         self.command(command.id, label, icon);
         let source = format!("{}…", command.label);
         let action = if matches!(format, "3mf" | "stl") { FileAction::ExportMesh(format) } else { FileAction::Export(format) };
@@ -341,7 +349,7 @@ fn disabled_reason(app: &SolveApp, reference: &ActionRef, label: &Text) -> Text 
             "file.send_to_slicer" => return msg("ui.send_to_slicer_unavailable"),
             _ => {}
         }
-        if let Some(spec) = solidcraft_engine::find_command(id)
+        if let Some(spec) = solidcraft_engine_app::find_command(id)
             && let Some(reason) = crate::render_workspace::interactive_command_info(app, spec).disabled_reason
         {
             return super::command_catalog::label(&reason, app.tr_label(&reason));
@@ -361,17 +369,17 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
     menu.file("new_drawing_file", "app_menu.new_drawing_file.dialog", "new", F::NewDrawingFile, None);
     menu.file("open", "app_menu.open.dialog", "open", F::Open, None);
     menu.menu("file.open_recent", "ui.open_recent", "open", |menu| {
-        for (i, path) in recent.iter().enumerate() {
+        let mut seen = std::collections::BTreeSet::new();
+        for path in recent {
+            if !seen.insert(path) {
+                continue;
+            }
             let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
             let (label, full) = toolbar::recent_row_text(path, missing);
-            // Keep the popup row's legacy index, but never let a queued click open its replacement.
-            let hash = format!("{:x}", Sha256::digest(path.as_bytes()));
-            let Ok(parent) = menu.id.child(&hash) else { continue };
-            let mut entry = Menu::new(parent, app, menu.capture);
-            if let Some(action) = entry.add(&format!("recent:{i}"), Text::User(label), "open", Binding::File(F::OpenRecent(path.clone())), None) {
+            let key = format!("recent:{:x}", Sha256::digest(path.as_bytes()));
+            if let Some(action) = menu.add(&key, Text::User(label), "open", Binding::File(F::OpenRecent(path.clone())), None) {
                 action.help = Some(Text::User(full));
             }
-            menu.append(entry);
         }
         menu.sep("before_clear");
         menu.add("clear_recent", msg("ui.clear_recent"), "delete", Binding::ClearRecent, None);
@@ -403,9 +411,15 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
         menu.start("drawing.export", "app_menu.drawing_export.title.dialog", "export");
     }
     menu.menu("file.menu.export", "file_menu.export", "export", |m| {
+        if let Some(action) = m.add(toolbar::EXPORT_VISIBLE_ONLY, msg("file_menu.visible_bodies_only"), "eye", Binding::VisibleOnly, None) {
+            action.checked = Some(app.preferences.export_visible_only);
+        }
+        m.sep("after_visible_only");
         m.menu("file.menu.cad_2d", "file_menu.cad_2d", "export", |m| {
             m.format("step", "file_menu.step", "export");
+            m.add("export_step_options", msg("file_menu.step_options"), "export", Binding::ExportOptions("step"), None);
             m.file("export_iges", "file_menu.iges", "export", F::Export("igs"), None);
+            m.add("export_iges_options", msg("file_menu.iges_options"), "export", Binding::ExportOptions("igs"), None);
             m.command("file.export_view_dxf", "file_menu.view_dxf", "export");
         });
         m.menu("file.menu.mesh", "file_menu.mesh", "mesh_export", |m| {
@@ -507,17 +521,19 @@ impl AppMenu {
         let mut root = Menu::new(self.0.as_node_id().clone(), app, capture);
         root.menu("file", "ui.file", "", |m| file(m, recent));
         root.menu("edit", "Edit", "", |m| {
-            m.file("edit.undo", "ui.undo", "", FileAction::Undo, None);
-            m.file("edit.redo", "ui.redo", "", FileAction::Redo, None);
+            m.file("edit.undo", "ui.undo", "", FileAction::Undo, crate::keymap::display_for(app, "edit.undo"));
+            m.file("edit.redo", "ui.redo", "", FileAction::Redo, crate::keymap::display_for(app, "edit.redo"));
         });
         root.menu("window", "window_menu.window", "", |m| {
-            m.add(
+            if let Some(action) = m.add(
                 "ui.agent_chat",
                 super::command_catalog::label("Agent Chat", app.tr_label("Agent Chat")),
                 "",
                 Binding::File(FileAction::AgentChat),
                 None,
-            );
+            ) {
+                action.checked = Some(app.agent_chat.open);
+            }
         });
         root.menu("help", "ui.help", "", help);
         root
@@ -528,6 +544,12 @@ impl AppMenu {
         // Main runs Send to App from command search without listing it in the File menu.
         if row == "file.send_to_app" {
             app.start(row);
+            return;
+        }
+        if let Some(index) = row.strip_prefix("recent:").and_then(|i| i.parse::<usize>().ok()) {
+            if let Some(path) = app.home.recent.get(index).cloned() {
+                FileAction::OpenRecent(path).run(app);
+            }
             return;
         }
         let row = if row == "save_json" { "ui.file.save_json" } else { row };
@@ -619,13 +641,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_recent_list_disables_clear_recent() {
+        let h = crate::scenario::Harness::new();
+        assert!(h.app.home.recent.is_empty());
+        let recent = toolbar::file_rows(&h.app).into_iter().find(|r| r.id == "file.open_recent").unwrap();
+        assert!(!recent.children.iter().find(|row| row.id == "clear_recent").unwrap().enabled);
+    }
+
+    #[test]
+    fn edit_menu_shows_the_effective_undo_and_redo_bindings() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.keymap.custom.insert("edit.undo".into(), vec!["Ctrl+U".into()]);
+        h.app.keymap.custom.insert("edit.redo".into(), Vec::new());
+        let rows = h.app.app_menu_rows("edit");
+        assert_eq!(rows.iter().find(|row| row.id == "edit.undo").unwrap().shortcut, crate::keymap::chord_label("Ctrl+U"));
+        assert!(rows.iter().find(|row| row.id == "edit.redo").unwrap().shortcut.is_empty());
+    }
+
+    #[test]
     fn replacing_a_recent_file_does_not_retarget_an_old_activation() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.recent = vec!["/previous.sc".into()];
         let recent = toolbar::file_rows(&h.app).into_iter().find(|r| r.id == "file.open_recent").unwrap();
         let target = recent.children[0].aliases.iter().find_map(|s| s.strip_prefix("intent:")).unwrap();
-        h.app.home.recent = vec!["/replacement.sc".into()];
         let menu = AppMenu::new().unwrap();
-        assert!(menu.contents(&h.app, &h.app.home.recent, Capture::Activate(&NodeId::new(target).unwrap())).bindings.0.is_empty());
+        let target = NodeId::new(target).unwrap();
+        h.app.home.recent.insert(0, "/replacement.sc".into());
+        assert!(matches!(
+            menu.contents(&h.app, &h.app.home.recent, Capture::Activate(&target)).bindings.0.get(target.as_str()),
+            Some(Binding::File(FileAction::OpenRecent(path))) if path == "/previous.sc"
+        ));
+        h.app.home.recent.pop();
+        assert!(menu.contents(&h.app, &h.app.home.recent, Capture::Activate(&target)).bindings.0.is_empty());
     }
 }

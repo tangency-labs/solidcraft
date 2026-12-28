@@ -3,6 +3,7 @@
 use super::{boxed, dot, norm, subtract, Kernel, Result, Surface, SurfaceKind, Vec3};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::surface::procedural_blend::{exact::circle_round_torus, BlendRef};
+use solidcore_kernel::blend::fillet_section::interval::box3::scale;
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
 
 fn cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
@@ -95,20 +96,17 @@ pub(super) fn offset_on_cap(
     tolerance: f64,
 ) -> Result<Option<Surface>> {
     let [before, target] = caps;
-    if ![Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis) {
-        return Ok(None);
-    }
     let (Some((centre, round_axis, major, minor)), Some((stored, _))) =
         (circle_round_torus(round)?, stored_supports(k, round)?)
     else {
         return Ok(None);
     };
-    if round_axis.cross(axis) != Vec3::ZERO || round_axis.dot(axis) == 0.0 || major <= minor {
+    if round_axis.dot(axis) == 0.0 || major <= minor {
         return Ok(None);
     }
-    let side = (stored.origin() - centre).dot(axis).signum();
-    if !cap_fit(&stored, centre, axis, side * minor, major, tolerance)
-        || !cap_fit(before, centre, axis, side * minor, major, tolerance)
+    let side = (stored.origin() - centre).dot(round_axis).signum();
+    if !cap_fit(&stored, centre, round_axis, side * minor, major, tolerance)
+        || !cap_fit(before, centre, round_axis, side * minor, major, tolerance)
     {
         return Ok(None);
     }
@@ -118,12 +116,14 @@ pub(super) fn offset_on_cap(
     let Some((new_centre, new_axis, new_major, new_minor)) = circle_round_torus(&offset)? else {
         return Ok(None);
     };
-    if new_axis.cross(axis) != Vec3::ZERO || new_axis.dot(axis) == 0.0 || new_major <= new_minor {
+    let orientation = new_axis.dot(round_axis);
+    if orientation == 0.0 || new_major <= new_minor {
         return Ok(None);
     }
-    let new_contact = new_centre + axis * (side * new_minor);
+    let new_axis = new_axis * orientation.signum();
+    let new_contact = new_centre + new_axis * (side * new_minor);
     let n = target.x_axis().cross(target.y_axis());
-    let axial = n.dot(axis);
+    let axial = n.dot(new_axis);
     if axial == 0.0 || !axial.is_finite() {
         return Ok(None);
     }
@@ -133,7 +133,7 @@ pub(super) fn offset_on_cap(
     }
     offset.transform(
         k,
-        &Axis2Placement::new(axis * shift, Vec3::X, Vec3::Y),
+        &Axis2Placement::new(new_axis * shift, Vec3::X, Vec3::Y),
         None,
     )?;
     let Some((translated, _, translated_major, translated_minor)) = circle_round_torus(&offset)?
@@ -143,7 +143,7 @@ pub(super) fn offset_on_cap(
     if !cap_fit(
         target,
         translated,
-        axis,
+        new_axis,
         side * translated_minor,
         translated_major,
         tolerance,
@@ -179,10 +179,10 @@ pub(super) fn terminal_round(
     else {
         return Ok(None);
     };
-    if round_axis.cross(axis) != Vec3::ZERO || round_axis.dot(axis) == 0.0 || major <= minor {
+    if round_axis.dot(axis) == 0.0 || major <= minor {
         return Ok(None);
     }
-    let side = (stored.origin() - centre).dot(axis).signum();
+    let side = (stored.origin() - centre).dot(round_axis).signum();
     let mut pending = vec![start];
     let mut seen = BTreeSet::from([start]);
     let mut members = Vec::new();
@@ -210,7 +210,7 @@ pub(super) fn terminal_round(
                     if cap_fit(
                         plane.position(),
                         centre,
-                        axis,
+                        round_axis,
                         side * minor,
                         major,
                         body.tolerance(),
@@ -227,8 +227,14 @@ pub(super) fn terminal_round(
     })
 }
 
-use crate::surface::procedural_sweep::section_order::{Affine, Flank};
+use crate::surface::procedural_sweep::section_order::{unit_screw_axis, Affine, Flank};
 use solidcore_kernel::blend::fillet_section::interval::sin_cos_certified;
+
+#[derive(Clone, Copy)]
+struct RoundTilt {
+    cosine: Ivl,
+    slope: Ivl,
+}
 
 pub(super) struct RoundMotion {
     height: Affine,
@@ -236,6 +242,7 @@ pub(super) struct RoundMotion {
     minor: Affine,
     shift: Ivl,
     transverse_travel: Ivl,
+    tilt: Option<RoundTilt>,
     axial_side: f64,
     inner_rail: bool,
 }
@@ -282,26 +289,56 @@ impl RoundMotion {
         else {
             return Ok(None);
         };
-        if [ka, kb]
-            .into_iter()
-            .any(|k| k.cross(axis) != Vec3::ZERO || k.dot(axis) == 0.0)
+        // A coordinate direction proves parallelism even when reading the
+        // two rounds yields different scales. Otherwise the two retained
+        // round axes must agree, up to orientation, throughout the move.
+        let cardinal = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
+            && [ka, kb]
+                .into_iter()
+                .all(|k| k.cross(axis) == Vec3::ZERO && k.dot(axis) != 0.0);
+        if !cardinal && ((kb != ka && kb != -ka) || ka.dot(axis) == 0.0) {
+            return Ok(None);
+        }
+        let torus_axis = if cardinal {
+            axis
+        } else {
+            ka * ka.dot(axis).signum()
+        };
+        let side = (ca.origin() - a).dot(torus_axis).signum();
+        if !cap_fit(&ca, a, torus_axis, side * ra, ma, tolerance)
+            || !cap_fit(&cb, b, torus_axis, side * rb, mb, tolerance)
         {
             return Ok(None);
         }
-        let side = (ca.origin() - a).dot(axis).signum();
-        if !cap_fit(&ca, a, axis, side * ra, ma, tolerance)
-            || !cap_fit(&cb, b, axis, side * rb, mb, tolerance)
-        {
-            return Ok(None);
-        }
-        let axis_box = boxed(axis.to_array());
+        let axis_box = unit_screw_axis(axis)?;
         let qa = subtract(boxed(a.to_array()), boxed(origin.to_array()));
         let qb = subtract(boxed(b.to_array()), boxed(origin.to_array()));
-        let shift = norm(cross(qa, axis_box)).hull(norm(cross(qb, axis_box)));
-        let transverse_travel = norm(cross(
-            subtract(boxed(b.to_array()), boxed(a.to_array())),
-            axis_box,
-        ));
+        let movement = subtract(boxed(b.to_array()), boxed(a.to_array()));
+        let (height, shift, transverse_travel, tilt) = if torus_axis == axis {
+            (
+                between(dot(qa, axis_box), dot(qb, axis_box)),
+                norm(cross(qa, axis_box)).hull(norm(cross(qb, axis_box))),
+                norm(cross(movement, axis_box)),
+                None,
+            )
+        } else {
+            let k = axis_box;
+            let t = unit_screw_axis(torus_axis)?;
+            let cosine = dot(t, k);
+            if cosine.lo <= 0.0 || !cosine.is_finite() {
+                return Ok(None);
+            }
+            let slope = Ivl::from((norm(cross(t, k)) / cosine).hi);
+            let axial_level = |q| dot(t, q) / cosine;
+            // Project along the screw axis onto the torus's transverse plane.
+            let transverse = |q| subtract(q, scale(k, axial_level(q)));
+            (
+                between(axial_level(qa), axial_level(qb)),
+                norm(transverse(qa)).hull(norm(transverse(qb))),
+                norm(transverse(movement)),
+                Some(RoundTilt { cosine, slope }),
+            )
+        };
         if !(shift.hi < tolerance && ra > tolerance && rb > tolerance && ma > ra && mb > rb) {
             return Ok(None);
         }
@@ -315,11 +352,12 @@ impl RoundMotion {
             return Ok(None);
         }
         Ok(Some(Self {
-            height: between(dot(qa, axis_box), dot(qb, axis_box)),
+            height,
             major: between(Ivl::from(ma), Ivl::from(mb)),
             minor: between(Ivl::from(ra), Ivl::from(rb)),
             shift: Ivl::from(shift.hi),
             transverse_travel: Ivl::from(transverse_travel.hi),
+            tilt,
             axial_side: side,
             inner_rail: inner_a,
         }))
@@ -329,7 +367,73 @@ impl RoundMotion {
     /// adjacent crest land and disk have to be proved at its two tangent rails.
     pub(super) fn slab(&self) -> Ivl {
         let family = Ivl::new(0.0, 1.0);
-        self.height.at(family) + self.minor.at(family) * Ivl::new(0.0, 1.0).mul_f64(self.axial_side)
+        let minor = self.minor.at(family);
+        let height = minor * Ivl::new(0.0, 1.0).mul_f64(self.axial_side);
+        let Some(tilt) = self.tilt else {
+            return self.height.at(family) + height;
+        };
+        let radius = self.major.at(family) + minor + self.shift + minor * tilt.slope;
+        let skew = (tilt.slope * radius).hi;
+        self.height.at(family) + height / tilt.cosine + Ivl::new(-skew, skew)
+    }
+
+    fn slanted_crossing(
+        &self,
+        flank: &Flank,
+        rise: Ivl,
+        pad: f64,
+        [sin, radial]: [Ivl; 2],
+        tilt: RoundTilt,
+    ) -> Result<(f64, f64)> {
+        let family = Ivl::new(0.0, 1.0);
+        let initial = self.major.origin + self.minor.origin * radial;
+        let circle_rate = self.major.rate + self.minor.rate * radial;
+        let circle = initial + circle_rate * family;
+        let minimum = Ivl::from(circle.lo);
+        let slice = sin.mul_f64(self.axial_side);
+
+        // At fixed meridian, the torus is a circle of radius R. A screw ray
+        // projected into that circle's plane has directional scale in
+        // [1, sqrt(1 + slope²)], and its centre displacement is bounded by
+        // the projected torus centre plus the meridian's own axial travel.
+        let shift = self.shift + tilt.slope * Ivl::from((self.minor.at(family) * slice).mag());
+        if shift.hi >= circle.lo || !circle.is_finite() {
+            return Err(super::bad("slanted round does not surround the screw axis"));
+        }
+        let scale = (Ivl::from(1.0) + tilt.slope.square()).sqrt();
+        let disc = (minimum.square() - shift.square()).sqrt();
+        let gain = Ivl::new((Ivl::from(1.0) / scale).lo, (minimum / disc).hi);
+        let centre_rate =
+            self.transverse_travel + tilt.slope * Ivl::from((self.minor.rate * slice).mag());
+        let centre_effect = (centre_rate * gain).hi;
+        let rho = Affine {
+            origin: (initial + Ivl::new(-shift.hi, shift.hi)) / Ivl::new(1.0, scale.hi),
+            rate: gain * circle_rate + Ivl::new(-centre_effect, centre_effect),
+        };
+        let radius = Ivl::from((circle + shift).hi);
+        // The mixed term between a projected ray and its tangent is bounded by slope².
+        let radius_by_angle = radius * (shift * scale + radius * tilt.slope.square()) / disc;
+        let domain = flank.domain([rho; 2], family, pad)?;
+        let root = flank.inverse(domain, rho, family)?;
+
+        // The circle's world height is z(lambda) - rho * m(phi), with
+        // |m| and |m'| <= slope. The flank height is G(rho,lambda) + rise * phi.
+        let z_rate = Ivl::from((self.height.rate + self.minor.rate * slice / tilt.cosine).mag());
+        let lower = Ivl::from(rise.mig())
+            - (Ivl::from(root.height_by_radius.mag()) + tilt.slope) * radius_by_angle
+            - radius * tilt.slope;
+        if lower.lo <= 0.0 || !lower.is_finite() {
+            return Err(super::bad(
+                "slanted round crossing is not proved transverse",
+            ));
+        }
+        let at_fixed_angle = z_rate + tilt.slope * Ivl::from(rho.rate.mag());
+        let angle = (at_fixed_angle + Ivl::from(root.height_rate.mag())) / lower;
+        let height = at_fixed_angle + tilt.slope * (radius_by_angle + radius) * angle;
+        if !angle.is_finite() || !height.is_finite() {
+            return Err(super::bad("slanted round crossing motion is unbounded"));
+        }
+        Ok((height.hi, angle.hi))
     }
 
     /// Bound the traced intersection in each meridian cell. At a fixed
@@ -350,6 +454,12 @@ impl RoundMotion {
             } else {
                 cos
             };
+            if let Some(tilt) = self.tilt {
+                let (axial, turn) = self.slanted_crossing(flank, rise, pad, [sin, radial], tilt)?;
+                travel_axial = travel_axial.max(axial);
+                travel_turn = travel_turn.max(turn);
+                continue;
+            }
             let initial = self.major.origin + self.minor.origin * radial;
             let circle_rate = self.major.rate + self.minor.rate * radial;
             let circle = initial + circle_rate * family;

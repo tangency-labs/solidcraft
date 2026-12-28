@@ -1,1 +1,0 @@
-takes a mesh body's facet normal from its triangles (a B-rep face's comes from its exact plane)

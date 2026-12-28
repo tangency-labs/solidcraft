@@ -42,6 +42,7 @@ fn ballooned() -> (Drawing, [u64; 2]) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let mut added = [0; 2];
     for ((path, at), id) in [(vec![3], [40.0, 25.0]), (vec![3, 7], [-35.5, 60.0])].into_iter().zip(&mut added) {

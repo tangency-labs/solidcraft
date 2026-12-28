@@ -13,7 +13,7 @@ extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::history::{Change, FaceOrigin};
-use solidcraft_kernel::{Body, BoolOp, PointClass, boolean, box_solid, chamfer_vertices, extrude};
+use solidcraft_kernel::{Body, BoolOp, PointClass, boolean, box_solid, chamfer_vertices, extrude, transform};
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -143,13 +143,17 @@ fn what_is_not_a_plain_corner_is_refused() {
     assert!(refused(&[Vec3::ZERO], [0.0, 1.0, 1.0]).contains("more than 0"));
     assert!(refused(&[Vec3::ZERO], [-1.0; 3]).contains("more than 0"));
     assert!(refused(&[Vec3::ZERO], [f64::NAN; 3]).contains("more than 0"));
-    // As long as the X edge (10) or longer.
-    assert!(refused(&[Vec3::ZERO], [10.0, 1.0, 1.0]).contains("reaches the end"));
+    // Longer than the X edge (10).
+    assert!(refused(&[Vec3::ZERO], [10.1, 1.0, 1.0]).contains("longer than"));
     // The same vertex twice.
     assert!(refused(&[Vec3::ZERO, Vec3::ZERO], [1.0; 3]).contains("twice"));
-    // Two corners whose cuts meet on the 10 long X edge between them: 5 + 5 reaches it.
-    assert!(refused(&[Vec3::ZERO, v(10.0, 0.0, 0.0)], [5.0, 1.0, 1.0]).contains("meet on the edge"));
-    // 4.9 + 4.9 does not.
+    // Two corners whose cuts overlap on the 10 long X edge between them: 5.1 + 5.1 exceeds it.
+    assert!(refused(&[Vec3::ZERO, v(10.0, 0.0, 0.0)], [5.1, 1.0, 1.0]).contains("overlap on the edge"));
+    // 5.0 + 5.0 meets at the midpoint (valid), and 4.9 + 4.9 leaves a segment.
+    let meeting = chamfer_vertices(&b, &[Vec3::ZERO, v(10.0, 0.0, 0.0)], [5.0, 1.0, 1.0]).unwrap();
+    assert!(meeting.validity().is_empty(), "{:?}", meeting.validity());
+    close(volume(&b) - volume(&meeting), 2.0 * 5.0 / 6.0, "two corners meeting on an edge");
+    assert_eq!(chamfer_faces(&meeting).len(), 2);
     let both = chamfer_vertices(&b, &[Vec3::ZERO, v(10.0, 0.0, 0.0)], [4.9, 1.0, 1.0]).unwrap();
     close(volume(&b) - volume(&both), 2.0 * 4.9 / 6.0, "two corners sharing an edge");
     // No vertex picked.
@@ -199,4 +203,93 @@ fn a_convex_corner_of_a_large_body_loses_exactly_d_cubed_over_six() {
     assert!(made.validity().is_empty(), "{:?}", made.validity());
     close(volume(&plate) - volume(&made), 1.0 / 6.0, "removed");
     assert_eq!(chamfer_faces(&made).len(), 1);
+}
+
+/// #32077: a distance equal to an edge's length places the cutting plane through the edge's far
+/// vertex, cutting away the full tetrahedron of volume `d1 * d2 * d3 / 6` and leaving one valid
+/// solid whose chamfer triangle meets the far vertex.
+#[test]
+fn issue_32077_distance_equal_to_edge_length_cuts_the_corner_to_its_far_vertex() {
+    // Rotate a point around `axis` (unit) by `angle` using Rodrigues' formula, matching `transform`.
+    let rot = |p: Vec3, axis: Vec3, angle: f64| -> Vec3 {
+        let c = angle.det_cos();
+        let s = angle.det_sin();
+        let k_dot_p = axis.x * p.x + axis.y * p.y + axis.z * p.z;
+        let k_cross_p = Vec3::new(axis.y * p.z - axis.z * p.y, axis.z * p.x - axis.x * p.z, axis.x * p.y - axis.y * p.x);
+        Vec3::new(
+            p.x * c + k_cross_p.x * s + axis.x * k_dot_p * (1.0 - c),
+            p.y * c + k_cross_p.y * s + axis.y * k_dot_p * (1.0 - c),
+            p.z * c + k_cross_p.z * s + axis.z * k_dot_p * (1.0 - c),
+        )
+    };
+    let axis_len = 3f64.sqrt();
+    let axis = Vec3::new(1.0 / axis_len, 1.0 / axis_len, 1.0 / axis_len);
+    // 0.25 rad (~14.3 deg) keeps the box's X, Y, Z edges strictly most along world X, Y, Z.
+    let angle = 0.25;
+
+    for (label, scale, turned, shift) in [
+        ("scale 0.01 turned", 0.01, true, Vec3::ZERO),
+        ("scale 1 origin", 1.0, false, Vec3::ZERO),
+        ("scale 1 turned+far", 1.0, true, v(100_000.0, -200_000.0, 50_000.0)),
+        ("scale 1000 origin", 1000.0, false, Vec3::ZERO),
+    ] {
+        let (a, b, c) = (60.0 * scale, 40.0 * scale, 25.0 * scale);
+        let (d1, d2, d3) = (6.0 * scale, 4.0 * scale, 25.0 * scale);
+        let mut body = box_solid(Vec3::ZERO, v(a, b, c)).unwrap();
+        let mut corner = v(a, b, c);
+        let mut far_z = v(a, b, 0.0);
+        if turned {
+            body = transform(&body, shift, Vec3::ZERO, axis, angle).unwrap();
+            corner = rot(corner, axis, angle) + shift;
+            far_z = rot(far_z, axis, angle) + shift;
+        }
+        let made = chamfer_vertices(&body, &[corner], [d1, d2, d3]).unwrap_or_else(|e| panic!("{label}: chamfer failed: {e}"));
+        assert!(made.validity().is_empty(), "{label}: {:?}", made.validity());
+        let expected_removed = d1 * d2 * d3 / 6.0;
+        let expected_vol = a * b * c - expected_removed;
+        let got_vol = volume(&made);
+        assert!((got_vol - expected_vol).abs() <= 1e-6 * expected_vol, "{label}: volume {got_vol} vs {expected_vol}");
+        assert_eq!(made.face_count(), 7, "{label}: 6 box faces + 1 chamfer triangle");
+        let faces = chamfer_faces(&made);
+        assert_eq!(faces.len(), 1, "{label}: one chamfer face");
+        let expected_area = 0.5 * ((d1 * d2).det_powi(2) + (d2 * d3).det_powi(2) + (d3 * d1).det_powi(2)).sqrt();
+        let got_area = made.face_area(faces[0]).unwrap().unwrap();
+        assert!((got_area - expected_area).abs() <= 1e-6 * expected_area, "{label}: area {got_area} vs {expected_area}");
+        assert_eq!(made.classify_point(far_z).unwrap(), PointClass::OnBoundary, "{label}: far vertex lies on the chamfer triangle");
+    }
+
+    // All three edges cut to their far vertices on a unit-scale block (removes a*b*c/6).
+    let cube = block();
+    let made = chamfer_vertices(&cube, &[Vec3::ZERO], [10.0, 20.0, 30.0]).unwrap();
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    close(volume(&cube) - volume(&made), 10.0 * 20.0 * 30.0 / 6.0, "all three full edges");
+    assert_eq!(made.face_count(), 7);
+    assert_eq!(chamfer_faces(&made).len(), 1);
+
+    // All 8 corners of a 10x10x10 cube cut by d = 5 (every edge split 5 + 5): a cuboctahedron
+    // with 6 square faces + 8 triangular chamfer faces = 14 faces and volume 1000 * 5/6.
+    let unit_cube = box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0)).unwrap();
+    let mut all_eight = Vec::new();
+    for x in [0.0, 10.0] {
+        for y in [0.0, 10.0] {
+            for z in [0.0, 10.0] {
+                all_eight.push(v(x, y, z));
+            }
+        }
+    }
+    let cuboctahedron = chamfer_vertices(&unit_cube, &all_eight, [5.0; 3]).unwrap();
+    assert!(cuboctahedron.validity().is_empty(), "{:?}", cuboctahedron.validity());
+    close(volume(&cuboctahedron), 1000.0 * 5.0 / 6.0, "cuboctahedron volume");
+    assert_eq!(cuboctahedron.face_count(), 14);
+    assert_eq!(chamfer_faces(&cuboctahedron).len(), 8);
+
+    // Two corners meeting at the midpoint of a shared edge on a turned+far block.
+    let far_shift = v(100_000.0, -200_000.0, 50_000.0);
+    let moved = transform(&cube, far_shift, Vec3::ZERO, axis, angle).unwrap();
+    let c0 = rot(Vec3::ZERO, axis, angle) + far_shift;
+    let c1 = rot(v(10.0, 0.0, 0.0), axis, angle) + far_shift;
+    let met = chamfer_vertices(&moved, &[c0, c1], [5.0, 1.0, 1.0]).unwrap();
+    assert!(met.validity().is_empty(), "{:?}", met.validity());
+    close(volume(&moved) - volume(&met), 2.0 * 5.0 / 6.0, "turned+far two corners meeting");
+    assert_eq!(chamfer_faces(&met).len(), 2);
 }

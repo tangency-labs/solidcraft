@@ -244,9 +244,49 @@ impl Scale {
         Ok(Scale { paper, model })
     }
 
+    /// A scale someone typed, read as [`FromStr`] reads one, each of its numbers with a decimal point or
+    /// a decimal comma (`1:2,5`), as a numeric keypad types either and a comma drawing prints it
+    /// (#22084). A number with both, or with two commas, is none.
+    ///
+    /// # Errors
+    /// Text that isn't a scale, or one out of range ([`Scale::new`]).
+    pub fn typed(text: &str) -> Result<Scale> {
+        let mark = |number: &str| if number.contains('.') { number.to_string() } else { number.replacen(',', ".", 1) };
+        let marked: Vec<String> = text.split_inclusive([':', '/']).map(mark).collect();
+        marked.concat().parse()
+    }
+
     /// Paper millimetres per model millimetre.
     pub fn factor(self) -> f64 {
         self.paper / self.model
+    }
+
+    /// Twice this scale, a detail view's default: `X:1` and `1:X` as `2X:1` and `1:X/2` (1:1 is
+    /// 2:1, 1:5 is 1:2.5, 1:2 is 1:1), and any other pair with its paper side doubled, in the
+    /// smallest whole numbers when both sides are whole (2:3 is 4:3, 3:4 is 3:2), not rebuilt from
+    /// the factor, which wrote 2:3's double as 1.3333333333333333:1 (#33774).
+    ///
+    /// # Errors
+    /// The doubled scale past [`MAX_SCALE`] or a side past [`MAX_PART`], as [`Scale::new`].
+    pub fn doubled(self) -> Result<Scale> {
+        let (paper, model) = (self.paper * 2.0, self.model);
+        let factor = paper / model;
+        let by_factor = || Scale::new(factor.max(1.0), (1.0 / factor).max(1.0));
+        if self.paper == 1.0 || self.model == 1.0 {
+            return by_factor();
+        }
+        let whole = |v: f64| v.fract() == 0.0 && v <= 1e15;
+        let mut divisor = 1.0;
+        if whole(paper) && whole(model) {
+            let (mut a, mut b) = (paper, model);
+            while b != 0.0 {
+                (a, b) = (b, a % b);
+            }
+            divisor = a;
+        }
+        // A pair whose doubled side is past MAX_PART (600000:600001 is 1200000:600001) is
+        // written from the factor, as before.
+        Scale::new(paper / divisor, model / divisor).or_else(|_| by_factor())
     }
 
     /// The largest preset at which a view `size_mm` wide and high (in model millimetres) fits

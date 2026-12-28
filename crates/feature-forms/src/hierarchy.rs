@@ -15,7 +15,9 @@ mod trim_wall;
 
 pub use fill::{FreeRimSide, QuadCapRim, QuadCapSide};
 pub use fitting::{FaceFrameSite, Region};
+pub(crate) use topology::edge_uses;
 pub use topology::{AlignedLoop, BoundaryCollapse, LeafCut, LoopPoint, ParameterEdge, ParameterLeaf, UnweldSplit};
+pub(crate) use topology::{Merge, MergeRefusal};
 pub use trim_attachment::TrimAttachment;
 pub use trim_wall::TrimWall;
 
@@ -416,20 +418,24 @@ impl Hierarchy {
         Ok(())
     }
     fn tags(&self) -> Result<(Cage, Vec<Tag>, Vec<usize>)> {
+        self.tags_at(self.depth)
+    }
+    /// The evaluator's topology at `depth` (its points are not placed) and each face's chart.
+    fn tags_at(&self, depth: usize) -> Result<(Cage, Vec<Tag>, Vec<usize>)> {
         self.validate_extrusion_levels()?;
         let mut cage = self.base.clone();
         cage.points.fill(Vec3::ZERO);
         let mut counts = Vec::with_capacity(self.depth + 1);
         let mut charts = cage.faces.len();
         let mut tags: Vec<_> = (0..charts).map(|f| (f, [[0, 0], [GRID, 0], [GRID, GRID], [0, GRID]])).collect();
-        for level in 0..=self.depth {
+        for level in 0..=depth {
             for operation in self.extrusions_at(level) {
                 let result = operation.replay(&cage, true)?;
                 operation.rechart(&mut tags, &mut charts, &result.walls)?;
                 cage = result.cage;
             }
             counts.push(cage.points.len());
-            if level == self.depth {
+            if level == depth {
                 break;
             }
             let mut next = Vec::with_capacity(tags.len() * 4);
@@ -446,6 +452,36 @@ impl Hierarchy {
             tags = next;
         }
         Ok((cage, tags, counts))
+    }
+    /// The faces of the evaluator at `level` of which the Form still has a part, and for each
+    /// edge of a coarser level, from either end, the first point of the Form's evaluator along it.
+    pub(crate) fn level_faces(&self, level: usize) -> Result<(Vec<Vec<usize>>, BTreeMap<[usize; 2], usize>)> {
+        let (cage, tags, _) = self.tags_at(level)?;
+        // At the Form's own depth that point is the edge's other end: no need to look it up.
+        let locations = if level < self.depth { self.locations()?.0 } else { BTreeMap::new() };
+        // An edge of this level is `finer` edges of the Form's evaluator long.
+        let finer = 1 << self.depth.saturating_sub(level);
+        let toward = |from: [usize; 2], to: [usize; 2]| [0, 1].map(|axis| (from[axis] * (finer - 1) + to[axis]) / finer);
+        let mut active: BTreeMap<usize, Vec<[usize; 4]>> = BTreeMap::new();
+        for leaf in self.leaves.iter().filter(|leaf| leaf.active) {
+            active.entry(leaf.root).or_default().push(leaf.domain);
+        }
+        let mut faces = Vec::new();
+        let mut first = BTreeMap::new();
+        for (face, (root, uv)) in cage.faces.into_iter().zip(tags) {
+            for (corner, (&a, &b)) in face.iter().zip(face.iter().cycle().skip(1)).enumerate() {
+                let (here, next) = (uv[corner % 4], uv[(corner + 1) % 4]);
+                for (edge, [u, v]) in [([a, b], toward(here, next)), ([b, a], toward(next, here))] {
+                    first.extend(locations.get(&(root, u, v)).map(|&point| (edge, point)));
+                }
+            }
+            let [u, v] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).min().unwrap_or(0));
+            let [x, y] = [0, 1].map(|axis| uv.iter().map(|corner| corner[axis]).max().unwrap_or(0));
+            if active.get(&root).into_iter().flatten().any(|&[a, b, c, d]| a < x && u < c && b < y && v < d) {
+                faces.push(face);
+            }
+        }
+        Ok((faces, first))
     }
     fn locations(&self) -> Result<(BTreeMap<(usize, usize, usize), usize>, Vec<Tag>, Vec<usize>)> {
         let (cage, tags, counts) = self.tags()?;
@@ -599,6 +635,18 @@ impl Hierarchy {
             return Err(bad("logical boundary lost a selectable corner"));
         }
         Ok(layout)
+    }
+    /// The logical faces before dissolved seams merge them and a boundary collapse turns a quad
+    /// into a triangle, `None` when there is neither: the leaves as refined, each with the corners
+    /// of finer neighbours on its sides. The cage check counts a point's edges here, so the ends
+    /// of a dissolved edge and the tip of a collapsed side are no T-points. These faces leave a
+    /// quad cap out, but every side of a cap is a whole side of the face beside it, so no edge
+    /// is missing (and a collapse needs a Form without caps).
+    pub fn unmerged_faces(&self) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.dissolved_edges.is_empty() && !self.has_boundary_collapse() {
+            return Ok(None);
+        }
+        Ok(Some(self.raw_layout()?.faces))
     }
     fn skin_layout(&self) -> Result<Layout> {
         topology::dissolved_layout(self.raw_layout()?, &self.dissolved_edges)

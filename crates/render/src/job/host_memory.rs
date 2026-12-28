@@ -46,6 +46,110 @@ pub struct HostMemoryAdmission {
     pub policy: NativeMemoryPolicy,
 }
 
+#[cfg(target_os = "linux")]
+fn child_groups(dir: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    // Admission runs on the render path. Bound the work even on a busy shared host.
+    let mut groups = Vec::new();
+    for (index, entry) in std::fs::read_dir(dir).ok()?.enumerate() {
+        if index >= 256 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_dir() {
+            groups.push(entry.path());
+        }
+    }
+    Some(groups)
+}
+
+/// sysinfo counts file cache as used in memory.current. Estimate the headroom after reclaiming
+/// inactive file pages at each limit separately: a parent's current includes its other children.
+/// Fall back to the original probe on an uncertain hierarchy or a changed limit (#33204).
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "linux", test)))]
+pub(crate) fn with_file_cache(
+    total: u64,
+    free: u64,
+    read: impl Fn(&std::path::Path) -> std::io::Result<String>,
+    children: impl Fn(&std::path::Path) -> Option<Vec<std::path::PathBuf>>,
+) -> Option<u64> {
+    use std::path::Path;
+
+    let inactive_file = |dir: &Path| {
+        let stats = read(&dir.join("memory.stat")).ok()?;
+        stats.lines().find_map(|line| line.strip_prefix("inactive_file "))?.trim().parse::<u64>().ok()
+    };
+    let protected_cache = |dir: &Path| {
+        // For reclaim at this limit, each immediate child's memory.min bounds
+        // protection for its entire subtree (Linux cgroup v2 memory protection).
+        let controls = read(&dir.join("cgroup.subtree_control")).ok()?;
+        if !controls.split_ascii_whitespace().any(|name| name == "memory") {
+            return Some(0);
+        }
+        let mut protected = 0u64;
+        for child in children(dir)? {
+            let value = read(&child.join("memory.min")).ok()?;
+            let min = match value.trim() {
+                "max" => u64::MAX,
+                n => n.parse::<u64>().ok()?,
+            };
+            if min > 0 {
+                protected = protected.saturating_add(min.min(inactive_file(&child)?));
+            }
+        }
+        Some(protected)
+    };
+
+    // Only the unified hierarchy with an unambiguous mount. A legacy memory controller
+    // takes precedence in sysinfo, even on a machine that also mounts cgroup v2.
+    let groups = read(Path::new("/proc/self/cgroup")).ok()?;
+    let mut lines = groups.lines();
+    let group = lines.next()?.strip_prefix("0::/")?;
+    if lines.next().is_some() || !Path::new(group).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let mounts = read(Path::new("/proc/self/mountinfo")).ok()?;
+    let mut unified = mounts.lines().filter_map(|line| line.split_once(" - cgroup2 "));
+    let mut fields = unified.next()?.0.split_ascii_whitespace().skip(3);
+    let root = Path::new("/sys/fs/cgroup");
+    if unified.next().is_some() || fields.next()? != "/" || Path::new(fields.next()?) != root {
+        return None;
+    }
+
+    let mut limit = u64::MAX;
+    let mut unused = u64::MAX;
+    let mut available = u64::MAX;
+    let leaf = root.join(group);
+    for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
+        let max = match read(&dir.join("memory.max")) {
+            Ok(max) if max.trim() == "max" => continue,
+            Ok(max) => max.trim().parse::<u64>().ok()?,
+            // The real hierarchy root has no memory controller files. A delegated group
+            // at the root of a container mount still has cgroup.type and must be checked.
+            Err(e)
+                if dir == root
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && read(&dir.join("cgroup.controllers")).is_ok()
+                    && read(&dir.join("cgroup.type")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let current = read(&dir.join("memory.current")).ok()?.trim().parse::<u64>().ok()?;
+        let inactive = inactive_file(dir)?;
+        if inactive > current {
+            return None;
+        }
+        // Unreadable protection state means no cache credit at this limit.
+        let credit = if inactive == 0 { 0 } else { protected_cache(dir).map_or(0, |protected| inactive.saturating_sub(protected)) };
+        limit = limit.min(max);
+        unused = unused.min(max.saturating_sub(current));
+        available = available.min(max.saturating_sub(current - credit));
+    }
+    // The counters can move between probes. Credit only the difference attributable to cache.
+    (limit == total && limit != u64::MAX).then(|| available.min(free.saturating_add(available.saturating_sub(unused))))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{HostMemoryAdmission, HostMemorySource, NativeMemoryPolicy};
@@ -80,11 +184,18 @@ mod native {
         let cgroup = {
             let pid = sysinfo::Pid::from_u32(std::process::id());
             system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), false, sysinfo::ProcessRefreshKind::nothing());
-            system.process(pid).and_then(sysinfo::Process::cgroup_limits).or_else(|| system.cgroup_limits())
+            system
+                .process(pid)
+                .and_then(sysinfo::Process::cgroup_limits)
+                .map(|limits| {
+                    let free = limits.free_memory.min(limits.total_memory);
+                    super::with_file_cache(limits.total_memory, free, |path| std::fs::read_to_string(path), super::child_groups).unwrap_or(free)
+                })
+                .or_else(|| system.cgroup_limits().map(|limits| limits.free_memory.min(limits.total_memory)))
         };
         #[cfg(not(target_os = "linux"))]
-        let cgroup = system.cgroup_limits();
-        MemorySnapshot::from_probe(system.total_memory(), system.available_memory(), cgroup.map(|limits| limits.free_memory.min(limits.total_memory)))
+        let cgroup = system.cgroup_limits().map(|limits| limits.free_memory.min(limits.total_memory));
+        MemorySnapshot::from_probe(system.total_memory(), system.available_memory(), cgroup)
     }
 
     struct State {

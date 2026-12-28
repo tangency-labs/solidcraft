@@ -1,5 +1,7 @@
 //! macOS placement of the AppMenu role. The OS owns its application and window chrome.
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use solidcraft_ui_egui::toolbar::FileAction;
 use solidcraft_ui_egui::{
     SolveApp,
     ui_kit::{
@@ -9,7 +11,7 @@ use solidcraft_ui_egui::{
             ui_intent::{ActionRef, Availability, Node, NodeKind, UiAction},
         },
     },
-    window_chrome::native_menu::{self, MenuBar},
+    window_chrome::native_menu::{self, EditLabels, MenuBar},
 };
 
 const RECENT: &str = "menu.file.recent";
@@ -31,7 +33,6 @@ fn leaf(node: &Node, bindings: &solidcraft_ui_egui::MenuBindings) -> Option<Item
     if let Some(chord) = bindings.standard_chord(node.id.as_str()) {
         item.shortcut = solidcraft_ui_egui::ui_kit::chord_label_for_platform(chord, true);
     }
-    item.checked = a.checked;
     Some(item)
 }
 
@@ -88,7 +89,7 @@ impl Placement {
             }
             "new" | "new_drawing" | "new_part" | "new_assembly" | "new_drawing_file" | "open" => 0,
             "file.insert_step" | "file.insert_mesh" | "component.insert_design" | "file.export_view_dxf" | "document.metadata" => {
-                let Some(command) = solidcraft_engine::find_command(row) else { return };
+                let Some(command) = solidcraft_engine_app::find_command(row) else { return };
                 let title = if matches!(row, "component.insert_design" | "document.metadata") {
                     command.label.into()
                 } else {
@@ -161,6 +162,8 @@ fn build(app: &SolveApp, recent: &[String]) -> (MenuBar, solidcraft_ui_egui::Men
             let rows = if name == "file" {
                 placement.file(app, node, &bindings);
                 placement.file_items()
+            } else if name == "edit" {
+                Vec::new()
             } else {
                 children
                     .iter()
@@ -182,7 +185,25 @@ fn build(app: &SolveApp, recent: &[String]) -> (MenuBar, solidcraft_ui_egui::Men
             menus.push(submenu(&format!("menu.{name}"), &label, rows));
         }
     }
-    (MenuBar { title: "SolidCraft".into(), version: env!("CARGO_PKG_VERSION").into(), app: placement.app, quit: placement.quit, menus }, bindings)
+    let edit_labels = EditLabels {
+        undo: solidcraft_ui_egui::tr!(app, "ui.undo").into(),
+        redo: solidcraft_ui_egui::tr!(app, "ui.redo").into(),
+        cut: solidcraft_ui_egui::tr!(app, "ui.cut").into(),
+        copy: solidcraft_ui_egui::tr!(app, "ui.copy").into(),
+        paste: solidcraft_ui_egui::tr!(app, "ui.paste").into(),
+        select_all: app.tr_label("Select All").into(),
+    };
+    (
+        MenuBar {
+            title: "SolidCraft".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            app: placement.app,
+            quit: placement.quit,
+            menus,
+            edit_labels,
+        },
+        bindings,
+    )
 }
 
 fn find<'a>(items: &'a [Item], id: &str, params: Option<&Value>) -> Option<&'a Item> {
@@ -208,6 +229,7 @@ impl NativeMenu {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         let (bar, bindings) = build(app, &recent_paths);
         let menu = native_menu::NativeMenu::new(&bar, ctx)?;
+        winit::platform::macos::validate_edit_menus();
         let native = Self { menu, bar, recent_paths, bindings };
         native.update(app, ctx);
         Ok(native)
@@ -219,19 +241,25 @@ impl NativeMenu {
 
     pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for (id, params) in self.menu.events() {
-            if matches!(id.as_str(), "edit.undo" | "edit.redo") && Self::focused_editor(app, ctx) {
-                raw.events.push(egui::Event::Key {
-                    key: egui::Key::Z,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers { command: true, mac_cmd: true, shift: id == "edit.redo", ..Default::default() },
-                });
-            } else if let Some(item) = entry(&self.bar, &id, params.as_ref()) {
+            if let Some(item) = entry(&self.bar, &id, params.as_ref()) {
                 let mut picked = item.clone();
                 picked.enabled = self.enabled(app, item);
                 app.activate_menu_item(ctx, &picked);
             }
+        }
+        // Edit menu items chosen with the mouse (their keys come as key presses).
+        for action in winit::platform::macos::take_chosen_edit_actions() {
+            use solidcraft_ui_egui::edit_clipboard::{self, MenuEdit};
+            use winit::platform::macos::EditAction;
+            let edit = match action {
+                EditAction::Undo => MenuEdit::Undo,
+                EditAction::Redo => MenuEdit::Redo,
+                EditAction::Cut => MenuEdit::Cut,
+                EditAction::Copy => MenuEdit::Copy,
+                EditAction::Paste => MenuEdit::Paste,
+                EditAction::SelectAll => MenuEdit::SelectAll,
+            };
+            edit_clipboard::menu_edit(app, ctx, raw, edit);
         }
     }
 
@@ -241,8 +269,17 @@ impl NativeMenu {
 
     fn update(&self, app: &SolveApp, ctx: &egui::Context) {
         let focus = Self::focused_editor(app, ctx);
-        self.menu.update(|id, params| {
-            entry(&self.bar, id, params).is_some_and(|i| self.enabled(app, i)) || focus && matches!(id, "edit.undo" | "edit.redo")
+        self.menu.update(|id, params| entry(&self.bar, id, params).is_some_and(|i| self.enabled(app, i)));
+        // The Edit menu's entries are the system's: winit's view answers them, greyed as here.
+        let edit = solidcraft_ui_egui::edit_clipboard::edit_menu(app, ctx);
+        winit::platform::macos::set_edit_actions(winit::platform::macos::EditActions {
+            undo: FileAction::Undo.menu_enabled(app, focus),
+            redo: FileAction::Redo.menu_enabled(app, focus),
+            cut: edit.cut,
+            copy: edit.copy,
+            paste: edit.paste,
+            paste_text: edit.paste_text,
+            select_all: edit.select_all,
         });
     }
 
@@ -290,15 +327,13 @@ mod tests {
     }
 
     /// The entries with a key, as menu accelerators.
-    const SHORTCUTS: [(FileAction, &str); 8] = [
+    const SHORTCUTS: [(FileAction, &str); 6] = [
         (FileAction::Settings, "Cmd+,"),
         (FileAction::Quit, "Cmd+Q"),
         (FileAction::New, "Cmd+N"),
         (FileAction::Open, "Cmd+O"),
         (FileAction::Save, "Cmd+S"),
         (FileAction::SaveAs, "Cmd+Shift+S"),
-        (FileAction::Undo, "Cmd+Z"),
-        (FileAction::Redo, "Cmd+Shift+Z"),
     ];
 
     /// The entry with `id` and `params`, `None` for one this menu doesn't have.
@@ -338,8 +373,6 @@ mod tests {
             FileAction::SaveJson,
             FileAction::VerifySignature,
             FileAction::Command("document.metadata"),
-            FileAction::Undo,
-            FileAction::Redo,
             FileAction::AgentChat,
             FileAction::Command("file.insert_step"),
             FileAction::Command("file.insert_mesh"),
@@ -366,7 +399,7 @@ mod tests {
             assert_eq!(entry_of(&id, params.as_ref()), Some(Entry::File(action)), "`{id}` {params:?}");
             seen.push((id, params));
         }
-        for h in HELP {
+        for h in HELP.into_iter().filter(|h| *h != "updates" || !solidcraft_ui_egui::update::STORE_BUILD) {
             assert_eq!(entry_of(HELP_ID, Some(&json!({ "item": h }))), Some(Entry::Help(h)));
         }
         // The control channel's ids where it has one.
@@ -411,8 +444,6 @@ mod tests {
             Accelerator::new(cmd, Code::KeyO),
             Accelerator::new(cmd, Code::KeyS),
             Accelerator::new(shift, Code::KeyS),
-            Accelerator::new(cmd, Code::KeyZ),
-            Accelerator::new(shift, Code::KeyZ),
         ];
         for ((action, key), want) in SHORTCUTS.iter().zip(want) {
             assert_eq!(key.parse::<Accelerator>().ok(), Some(want), "{action:?}");
@@ -436,11 +467,21 @@ mod tests {
         leaves(&bar.app, &mut entries);
         leaves(std::slice::from_ref(&bar.quit), &mut entries);
         leaves(&bar.menus, &mut entries);
-        entries.retain(|i| i.id != "-");
+        // Not separators, nor a menu with no entries of its own (Edit has only the system's).
+        entries.retain(|i| i.id != "-" && !i.id.starts_with("menu."));
         // App menu 2 + Quit; File: New, New Drawing, New Part, New Assembly, New Drawing File, Open,
         // 1 recent, Clear, 3 inserts, Save, Save As, Save All, Revert, JSON, Verify Signature,
-        // 9 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 9 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
+        // 9 exports, Properties; Edit none of its own (the system's); Window 1; Help 7.
+        assert_eq!(
+            entries.len(),
+            38 - usize::from(solidcraft_ui_egui::update::STORE_BUILD),
+            "{:?}",
+            entries.iter().map(|i| &i.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            entries.iter().any(|i| i.id == HELP_ID && i.params.as_ref().is_some_and(|p| p["item"] == "updates")),
+            !solidcraft_ui_egui::update::STORE_BUILD
+        );
         for item in &entries {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }
@@ -459,7 +500,7 @@ mod tests {
         }
         fn check(app: &SolveApp, rows: &[Item], nodes: &std::collections::BTreeMap<String, &Node>, paths: &mut Vec<String>) {
             for item in rows {
-                if item.is_sep() {
+                if item.is_sep() || item.id == native_menu::EDIT {
                     continue;
                 }
                 if !item.children.is_empty() {
@@ -508,9 +549,20 @@ mod tests {
                     let NodeKind::Action(a) = &nodes[&format!("intent:{path}")].kind else { panic!("expected a menu action") };
                     assert_eq!(bindings.enabled(&h.app, path), a.availability == Availability::Enabled, "{path}");
                 }
-                assert_eq!(paths.len(), 39 + h.app.home.recent.len() - usize::from(solidcraft_ui_egui::update::STORE_BUILD));
+                assert_eq!(paths.len(), 37 + h.app.home.recent.len() - usize::from(solidcraft_ui_egui::update::STORE_BUILD));
             }
         }
+    }
+
+    /// The Edit menu is the one that takes the system's editing entries, named in the app's
+    /// language.
+    #[test]
+    fn the_edit_menu_names_the_system_editing_entries() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let bar = menu_bar(&app, &[]);
+        assert_eq!(bar.menus.iter().filter(|m| m.id == native_menu::EDIT).count(), 1, "one Edit menu");
+        let l = &bar.edit_labels;
+        assert_eq!([l.undo.as_str(), &l.redo, &l.cut, &l.copy, &l.paste, &l.select_all], ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);
     }
 
     /// The entries whose ids are control actions do over the control channel what they do in
@@ -533,7 +585,7 @@ mod tests {
             assert_eq!(out["ok"], true, "{action:?}: {out}");
         }
         // install_cli links into the system; its menu and control paths are the same `help::run`.
-        for item in HELP.into_iter().filter(|h| *h != "install_cli") {
+        for item in HELP.into_iter().filter(|h| *h != "install_cli" && (*h != "updates" || !solidcraft_ui_egui::update::STORE_BUILD)) {
             let out = h.call(HELP_ID, json!({ "item": item }));
             assert_eq!(out["ok"], true, "{item}: {out}");
         }

@@ -291,6 +291,10 @@ pub struct ExportedFile {
     /// The slot asks for the design's plugin data, which no export passes yet: a note saying so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// exporter wrote from (#24613).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -480,7 +484,7 @@ pub enum GrantStatus {
     Changed,
     /// No plugin of this id is installed.
     NotInstalled,
-    /// The installed plugin could not be read (the caller's file scope, a damaged package).
+    /// The app could not read the installed plugin, for example because the package is damaged.
     Unreadable,
 }
 /// What the user approved for one plugin.

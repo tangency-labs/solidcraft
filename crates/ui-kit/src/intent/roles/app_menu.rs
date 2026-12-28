@@ -17,6 +17,7 @@ pub fn rows(described: &Described, name: &str) -> Vec<Item> {
 }
 
 fn classic_ids(items: &mut Vec<Item>, nodes: &std::collections::HashMap<String, &Node>) {
+    let mut recent_index = 0;
     items.retain_mut(|item| {
         let Some(node) = nodes.get(&item.id) else { return true };
         let row = item.id.rsplit('/').next().unwrap_or(&item.id);
@@ -30,12 +31,18 @@ fn classic_ids(items: &mut Vec<Item>, nodes: &std::collections::HashMap<String, 
             NodeKind::Action(Action { action: ActionRef::Command { id, .. }, .. }) if row.starts_with("plugin:") => {
                 if item.id.contains("/file.menu.additional_formats/") { format!("plugin_export:{id}") } else { id.clone() }
             }
+            _ if row.starts_with("recent:") => {
+                let id = format!("recent:{recent_index}");
+                recent_index += 1;
+                id
+            }
             _ => row.into(),
         };
         // Settings and Quit advertise accelerators in the macOS menu bar only.
         if matches!(row, "settings" | "quit") {
             item.shortcut.clear();
         }
+        item.keep_open = row == "export_visible_only";
         item.id = legacy;
         if !item.children.is_empty() {
             classic_ids(&mut item.children, nodes);

@@ -152,6 +152,27 @@ fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
     assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
 }
 
+/// The Drag slot shows the robot arm of the choice it holds, and its icons are real masters.
+#[test]
+fn the_drag_scope_slot_shows_each_choices_icon() {
+    use solidcraft_engine::schema::drag_scope::DragScope;
+    crate::navigation_slots::install();
+    let slot = find(crate::navigation_slots::DRAG_SCOPE).unwrap();
+    for scope in DragScope::ALL {
+        let icon = crate::drag_scope::bar_icon(scope);
+        let resolved = crate::icon_svg::resolve(icon);
+        assert!(!resolved.placeholder, "{scope:?}: {icon}");
+        let ui = crate::UiState { drag_scope: scope, ..Default::default() };
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+    }
+    assert!(slot.available(false, true) && !slot.available(true, false), "where a click picks from the model, flat canvases too");
+    let caps = crate::navigation::NavCaps::MODEL;
+    assert!(
+        crate::modules::view_navigation::shows(slot, caps, false) && !crate::modules::view_navigation::shows(slot, caps, true),
+        "not in a sketch or Render"
+    );
+}
+
 #[test]
 fn selection_mode_icons_resolve_to_real_masters() {
     crate::navigation_slots::install();
@@ -204,7 +225,7 @@ fn slot_catalogue_uses_registered_commands_and_existing_icons() {
         assert!(ids.insert(slot.id), "duplicate catalogue id {}", slot.id);
         match slot.command {
             Some(command) => assert!(solidcraft_engine_app::find_command(command).is_some(), "{}", slot.id),
-            None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate"].contains(&slot.id)),
+            None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate", "line_width"].contains(&slot.id)),
         }
         if slot.kind != NavigationKind::Separator {
             assert!(!crate::icon_svg::resolve(slot.icon).placeholder, "{}: {}", slot.id, slot.icon);

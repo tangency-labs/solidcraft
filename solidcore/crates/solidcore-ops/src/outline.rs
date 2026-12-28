@@ -136,8 +136,22 @@ pub fn meet_at_shared_ends(geom: Vec<Piece>, gap: f64) -> Vec<Piece> {
     all_from_kernel(pieces)
 }
 
+/// The pieces with each conic that is an arc of a circle as that arc, and arcs of one circle that
+/// follow each other joined, a whole turn into the circle ([`k::round_conics`]).
+#[must_use]
+pub fn round_conics(geom: Vec<Piece>) -> Vec<Piece> {
+    all_from_kernel(k::round_conics(all_to_kernel(geom)))
+}
+
 /// The pieces with those that coincide within `tol` drawn once ([`k::drop_coincident`]).
 #[must_use]
 pub fn drop_coincident(geom: Vec<Piece>, tol: f64) -> Vec<Piece> {
     all_from_kernel(k::drop_coincident(all_to_kernel(geom), tol))
+}
+
+/// Indexes of the straight pieces whose ends lie strictly inside two different other pieces
+/// ([`k::interior_line_indexes`]). `None` when nothing is removed.
+#[must_use]
+pub fn interior_line_indexes(geom: &[Piece], tol: f64) -> Option<Vec<usize>> {
+    k::interior_line_indexes(&all_to_kernel(geom.to_vec()), tol)
 }

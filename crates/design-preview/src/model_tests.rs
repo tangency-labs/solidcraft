@@ -28,6 +28,90 @@ fn manifest(entries: &[(usize, usize, Option<[f32; 3]>)]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"format":"solidcraft-preview/1","build":"0.1.0","document":"x","payload":"y","meshes":meshes})).unwrap()
 }
 
+/// [`manifest`] with the cache's tag given: `solidcraft-preview/2` has placed copies.
+fn manifest_of(format: &str, entries: &[(usize, usize, Option<[f32; 3]>)]) -> Vec<u8> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(&manifest(entries)).unwrap();
+    manifest["format"] = format.into();
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// An `SCCOPY01` blob: slice `of` placed again by `placement` (a point is a row vector on its left).
+fn copy(of: u64, placement: [[f64; 4]; 4]) -> Vec<u8> {
+    let mut bytes = b"SCCOPY01".to_vec();
+    bytes.extend_from_slice(&of.to_le_bytes());
+    placement.as_flattened().iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
+    bytes
+}
+
+/// A quarter turn about Z, then a move by `by`.
+fn turned_and_moved(by: [f64; 3]) -> [[f64; 4]; 4] {
+    [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by[0], by[1], by[2], 1.0]]
+}
+
+/// The manifest and data of `blobs`, one after the other.
+fn cache(format: &str, blobs: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    let mut entries = Vec::new();
+    let mut data = Vec::new();
+    for blob in blobs {
+        entries.push((data.len(), blob.len(), None));
+        data.extend_from_slice(blob);
+    }
+    (manifest_of(format, &entries), data)
+}
+
+/// #31607: a part placed again is kept as its placement; the picture is the one of the file that
+/// kept the moved mesh whole.
+#[test]
+fn a_placed_copy_draws_as_the_mesh_it_shows_moved() {
+    let positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let normals = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+    let part = shaded(&positions, &[0, 1, 2], &normals);
+    // (x, y, z) turns to (-y, x, z), then moves by (10, 0, 2); normals only turn.
+    let moved = shaded(&[10.0, 0.0, 2.0, 10.0, 1.0, 2.0, 9.0, 0.0, 2.0], &[0, 1, 2], &[0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let (manifest, data) = cache("solidcraft-preview/2", &[part.clone(), copy(0, turned_and_moved([10.0, 0.0, 2.0])), triangle(5.0)]);
+    let (whole_manifest, whole_data) = cache("solidcraft-preview/2", &[part.clone(), moved.clone(), triangle(5.0)]);
+    let model = decode(&manifest, &data).unwrap();
+    assert_eq!(model.vertices.len(), 9);
+    assert_eq!(model, decode(&whole_manifest, &whole_data).unwrap());
+    // A cache from before placed copies still shows, and has none.
+    let (old_manifest, old_data) = cache("solidcraft-preview/1", &[part.clone(), moved, triangle(5.0)]);
+    assert_eq!(model, decode(&old_manifest, &old_data).unwrap());
+    let (old_manifest, _) = cache("solidcraft-preview/1", &[part, copy(0, turned_and_moved([10.0, 0.0, 2.0])), triangle(5.0)]);
+    assert!(decode(&old_manifest, &data).is_none());
+}
+
+#[test]
+fn hostile_placed_copies_are_misses() {
+    let good = triangle(0.0);
+    let ok = |blobs: &[Vec<u8>]| {
+        let (manifest, data) = cache("solidcraft-preview/2", blobs);
+        decode(&manifest, &data).is_some()
+    };
+    let at = turned_and_moved([3.0, 0.0, 0.0]);
+    assert!(ok(&[good.clone(), copy(0, at)]));
+    // A copy of itself, of a later slice, of nothing, of a copy; a copy alone.
+    assert!(!ok(&[good.clone(), copy(1, at)]));
+    assert!(!ok(&[good.clone(), copy(2, at), good.clone()]));
+    assert!(!ok(&[good.clone(), copy(u64::MAX, at)]));
+    assert!(!ok(&[good.clone(), copy(0, at), copy(1, at)]));
+    assert!(!ok(&[copy(0, at)]));
+    // A number that is not one, a placement out of reach, one that puts the mesh out of reach, and
+    // a blob cut short or run long.
+    for (row, column, value) in [(0, 0, f64::NAN), (3, 0, f64::INFINITY), (0, 0, 2e9), (3, 1, 1e9)] {
+        let mut bad = at;
+        bad[row][column] = value;
+        assert!(!ok(&[good.clone(), copy(0, bad)]), "cell {row}, {column} = {value}");
+    }
+    let whole = copy(0, at);
+    assert!(!ok(&[good.clone(), whole[..whole.len() - 8].to_vec()]));
+    assert!(!ok(&[good.clone(), [whole.clone(), vec![0; 8]].concat()]));
+    assert!(!ok(&[good.clone(), [whole, vec![0; 3]].concat()]));
+    // The triangle bound counts each copy as the mesh it shows.
+    let big = blob(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[0, 1, 2].repeat(60_000));
+    assert!(ok(std::slice::from_ref(&big)));
+    assert!(!ok(&[big, copy(0, at)]));
+}
+
 /// A unit right triangle in the XY plane, at `x` along X.
 fn triangle(x: f64) -> Vec<u8> {
     blob(&[x, 0.0, 0.0, x + 1.0, 0.0, 0.0, x, 1.0, 0.0], &[0, 1, 2])

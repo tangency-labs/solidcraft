@@ -20,7 +20,9 @@ versions. Two preferences opt into holding the model:
   (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
   The view's centre also has a depth, which pans and zooms in a parallel view don't change. When
   earlier turns left it far in front of the model or behind it, the next turn first brings it back to
-  the model in view, which moves nothing on screen (#20257).
+  the model in view, which moves nothing on screen (#20257). That happens only as the cap leaves
+  rest: during a turn the centre stays where it was, so a part swinging across the middle of the
+  view goes on round instead of stopping there (#32316).
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target
@@ -40,7 +42,7 @@ page in Preferences has an on/off switch, a speed control and, for each of the c
 invert switch and a speed for the 3D mouse. The cap's zoom direction comes from its own invert
 switch; **Reverse zoom direction** under Wheel and trackpad reverses the wheel only (#8993). The web app reads
 it too, through the browser; Firefox needs a 3DxWare setting first (see
-[Getting started › 3D mouse in the browser](book/src/guide/getting-started.md#3d-mouse-in-the-browser)).
+[Getting started › 3D mouse in the browser](book/src/guide/install-reference.md#3d-mouse-in-the-browser)).
 
 With 3DxWare on Windows, SolidCraft follows 3DxWare's profile for it when there is one, and
 3DxWare's object mode (tilt to roll, twist to spin) until there is. The mouse-wheel turns that
@@ -115,6 +117,28 @@ The driver keeps the device to itself, and sends it only to a program it can ide
 as an `.app` (the packaged app). Without the driver, or with its helper not running, SolidCraft reads the device through IOKit like on Windows.
 
 SolidCraft does not follow 3DxWare's profile on macOS. Its default is 3DxWare's object mode.
+
+## How the cap's reading becomes motion
+
+All six axes move the view together, as in other CAD programs:
+
+- **Dead zone.** A calibrated device has only the dead zone its calibration measured (plus the
+  calibration's own **Dead zone** setting), taken off each axis on its own, and the motion eases in
+  from its edge; nothing more is taken after it. A device that is not calibrated has a dead zone of
+  20 raw units (of 350 at full deflection), and that one is round: it is taken off the length of the
+  push and of the turn as a whole, so a push a little off one axis moves in its own direction from
+  the start instead of snapping to the axis.
+- **Resting hand.** On a calibrated cap, a reading that stays put close to rest on *every* axis for a
+  quarter of a second counts as rest, so a hand leaning on the cap or a cap that sprang back slightly
+  off its rest doesn't creep the view. While any axis is in use, nothing is cut: a gentle pan held
+  through a turn keeps panning. A brief, slight drift once the hand is off is the price of that.
+  A lean that counts as rest doesn't hold the mouse wheel either, or keep the web app's page awake.
+- **Frames.** Each frame moves the view by the mean of what the device reported since the last
+  frame, and while the cap moves the view is drawn at the display's rate.
+- **spacenavd** sends nothing once the cap is back at rest, only the last small leftover. When the
+  records fall quickly towards rest (the cap let go), the leftover counts as rest after 0.1 s. A
+  reading that just stops changing is a steady hold and is kept for a second before it counts as
+  rest.
 
 ## Device apps: the navigation bridge
 
@@ -191,9 +215,11 @@ and `tz` down, then `rx`, `ry` and `rz` the turns about those axes (right-handed
 directly, 3DxWare's object mode applies: `rx` tilts the view, `ry` rolls it and `rz` spins it.
 **Invert** in the 3D mouse settings reverses any axis that goes the wrong way for the device.
 
-A share `s` becomes the raw reading `sign(s) × (20 + 330 × |s|)`, rounded, on a cap whose full
-deflection reads 350 and whose dead zone is ±20, so the cap reads back the share that was sent.
-Shares below about 0.0015 round to rest, and shares past ±1 count as ±1. At 1× speed with the
+The shares of each group (`tx`, `ty`, `tz`, and `rx`, `ry`, `rz`) become a raw reading along the
+same direction, placed past the round dead zone of 20 on a cap whose full deflection reads 350: a
+push `s` of length `|s|` becomes `s × (330 + 20 / |s|)`, rounded (one axis alone, `sign(s) × (20 +
+330 × |s|)`), so the cap reads back the shares that were sent. A push shorter than about 0.0015
+rounds to rest, and shares past ±1 count as ±1. At 1× speed with the
 axis's speed at 1, a share of 1 turns the view 2 radians per second, pans 0.6 view heights per
 second and zooms by a factor of e^1.5 per second. A device that measures how fast it turns, such
 as a trackball reading its ball's rotation in radians per second (`ω`), sends `ω / 2` on each turn
@@ -209,6 +235,51 @@ app gave for its device in `hello` (else its own name), and its calibration and 
 under that name. A 3D mouse read through HID, spacenavd or smed waits until the device app
 disconnects or the bridge is switched off. No calibration is offered for the device app's device,
 since the app sends calibrated motion; **Calibrate** still works on it.
+
+### What SolidCraft tells a device app
+
+A device app with a display can show a different screen for each place in SolidCraft (a sketch,
+a ribbon tab, a workspace) and grey the keys whose command would do nothing now. It asks for this
+with `"state":1` in its `hello`, for example
+`{"t":"hello","server":"MAKMOUSE","device":"MAKMOUSE","state":1}`. Without it SolidCraft sends
+nothing after its own hello. With it, SolidCraft says where the user is after the hellos, and
+again whenever that changes. To hear which commands would not start, the app names the commands
+on its keys:
+
+| The device app sends | Meaning |
+|---|---|
+| `{"t":"watch","commands":["sketch.line","solid.extrude"]}` | The command ids on its keys. It replaces the list sent before; send it again whenever the keys change. Ids that are not strings of a command id's shape (`^[a-z][a-z0-9._-]{0,63}$`) are passed over, and so are ids past the first ones that an `unavailable` line naming them all can carry in 4096 bytes. |
+
+| SolidCraft sends | Meaning |
+|---|---|
+| `{"t":"context","ids":["sketch","sheetmetal","design"]}` | Where the user is, most specific first: `sketch` while a sketch is being edited; then the ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a sketch or Assemble mode goes back to; then the workspace. Show the screen of the first id you have one for. |
+| `{"t":"unavailable","commands":["sketch.line"]}` | Of the commands in the last `watch`, the ones that would not start now, as the toolbar greys them (for example the sketch tools while no sketch is open). A command SolidCraft does not know, or one that is planned but not there yet, never starts, so it is listed too. It replaces the list sent before; an empty list means all of them can start. It goes after each `watch` whose answer differs from the last, and whenever the answer changes; never before the first `watch`. |
+
+The place ids are part of the protocol and stay when a tab is renamed or translated:
+
+| Place | Id |
+|---|---|
+| Editing a sketch | `sketch` |
+| Ribbon tabs | `model`, `surface`, `assemble`, `insert`, `inspect`, `annotate`, `manage`, `view`, `sheetmetal`, `weldments` |
+| Tabs a mode opens | `assemblemode` (Assemble mode), `form` (a form) |
+| Drawing tabs | `drawinglayout`, `drawingannotate`, `drawingparts`, `drawingreview` |
+| Render | `render` (the workspace and its tab) |
+| Workspaces | `design`, `drawing`, `render` |
+
+A plugin's own tabs and workspaces get ids made from the names the plugin gives them, so they
+change only when the plugin changes them: spaces are dropped, `:` and `/` become `.` and `_`
+becomes `-` (the workspace `plugin:maker/cam` is `plugin.maker.cam`). Every id is lowercase and
+matches `^[a-z][a-z0-9.-]{0,39}$`. A `context` line names at most 8 places.
+
+`watch` is meant for a device app that keeps its own key assignment and starts commands another
+way, for example with their keyboard shortcuts. Keys sent as `button` run the jobs set in the
+Buttons section, which SolidCraft does not report: an app that uses them can name those jobs'
+commands in its `watch`.
+
+The `unavailable` list is sorted and names each command once. Each kind of line goes at most ten
+times a second, and the last state always goes. Every line is shorter than 4096 bytes, newline
+included. When a line waits two seconds for a device app that does not read, SolidCraft closes the
+connection, and connects again a second later.
 
 ## Rotatrix
 

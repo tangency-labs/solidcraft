@@ -24,8 +24,8 @@ const REACH: f64 = 1e-3;
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a pick at no vertex, a vertex picked twice, a vertex that is not
-/// three straight edges, a distance that is not finite, not positive or not shorter than its edge,
-/// and two corners whose cuts meet on the edge between them; [`KernelError::Failed`] where the
+/// three straight edges, a distance that is not finite, not positive or longer than its edge,
+/// and two corners whose cuts overlap on the edge between them; [`KernelError::Failed`] where the
 /// corner is not convex or its faces are not flat (the cut would take away more or less than the
 /// corner's tetrahedron), or the result fails the check.
 pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> Result<Body> {

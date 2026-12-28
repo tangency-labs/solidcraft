@@ -14,6 +14,7 @@
 //! | [`Vec3::from_nl`]                            | `SmVector3d(double *, bool fromNL)`              |
 //! | [`Vec3::between`]                            | `SmVector3d(const SmPoint3d&, const SmPoint3d&)` |
 //! | `From<Vec2>`                                 | `SmVector3d(const SmVector2d&)`                  |
+//! | `From<cad_values::Vec3>`, `Into<cad_values::Vec3>` | none: the plain value vector, field by field |
 //! | `Copy` / assignment, `core::mem::swap`       | copy constructor, `operator=`, `Copy`, `Swap`    |
 //! | [`Vec3::UNDEF`], [`Vec3::set_uninitialized`] | `SmVector3d()` (default ctor), `SetUninitialized` |
 //! | [`Vec3::is_initialized`]                     | `IsInitialized`                                  |
@@ -329,16 +330,7 @@ impl Vec3 {
     /// or an invalid minimum (negative or not finite).
     #[must_use]
     pub fn direction_cosine(self, other: Self, min_length: f64) -> Option<f64> {
-        if !min_length.is_finite() || min_length < 0.0 {
-            return None;
-        }
-        let (la, a) = self.length_and_unit()?;
-        let (lb, b) = other.length_and_unit()?;
-        if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
-            return None;
-        }
-        let cosine = a.dot(b);
-        cosine.is_finite().then_some(cosine)
+        cad_geom::vector::direction_cosine(self.to_array(), other.to_array(), min_length)
     }
 
     /// Triple product `self · (b × c)` (`TripleProduct`).
@@ -949,11 +941,35 @@ impl From<[f64; 3]> for Vec3 {
     }
 }
 
+/// The plain value vector ([`cad_values::Vec3`]): the same three `f64`s, copied field by field,
+/// so a vector crosses between the kernel and the open maths crates with no change in bits.
+impl From<cad_values::Vec3> for Vec3 {
+    fn from(v: cad_values::Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+/// The kernel's vector as the plain value vector ([`cad_values::Vec3`]), field by field.
+impl From<Vec3> for cad_values::Vec3 {
+    fn from(v: Vec3) -> Self {
+        cad_values::Vec3::new(v.x, v.y, v.z)
+    }
+}
+
 /// `SmVector3d(const SmVector2d&)`: `z = 0`.
 impl From<Vec2> for Vec3 {
     fn from(v: Vec2) -> Self {
         Self::new(v.x, v.y, 0.0)
     }
+}
+
+/// A point and two derivatives from the plan evaluator (`solidcore_nurbs::plan`, on the plain
+/// value vector) as the kernel's vectors, field by field.
+#[must_use]
+pub fn from_plain3(
+    (a, b, c): (cad_values::Vec3, cad_values::Vec3, cad_values::Vec3),
+) -> (Vec3, Vec3, Vec3) {
+    (a.into(), b.into(), c.into())
 }
 
 impl Neg for Vec3 {
@@ -1042,6 +1058,28 @@ impl DivAssign<f64> for Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_plain_value_vector_round_trips_bit_for_bit() {
+        for v in [
+            Vec3::new(1.0, -2.5, 3e-300),
+            Vec3::new(-0.0, f64::INFINITY, f64::NAN),
+            Vec3::UNDEF,
+        ] {
+            let plain: cad_values::Vec3 = v.into();
+            let back = Vec3::from(plain);
+            for (a, b) in [
+                (v.x, back.x),
+                (v.y, back.y),
+                (v.z, back.z),
+                (v.x, plain.x),
+                (v.y, plain.y),
+                (v.z, plain.z),
+            ] {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
     #[test]
     fn signed_unit_angles_keep_orientation_and_choose_positive_half_turns() {
         for (normal, start, quarter) in [

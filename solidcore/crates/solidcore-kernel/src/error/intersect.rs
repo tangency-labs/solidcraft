@@ -338,6 +338,10 @@ pub enum IntersectFailure {
     /// A touch the loop crossing found on the face's seam drops to a uv point that is not on
     /// the surface's seam. Class `failed`.
     SeamTouchOffSeam,
+    /// A body's section by a plane does not join into closed loops: a loop stays open at the
+    /// failure's site (not upstream, #25109). Class `failed`; its cause is the `Unsupported`
+    /// it is. solidcore-ops reads it as its own `SectionOpen`.
+    SectionNotClosed,
     /// The basic intersector was asked for a self intersection, which it does not test.
     /// [`ErrorKind::Unsupported`].
     SelfIntersectionUnsupported,
@@ -497,6 +501,7 @@ impl IntersectFailure {
             | Self::PositionNotAnEnd
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SelfIntersectionUnsupported
             | Self::SingularPointInside
             | Self::SphereTrimNotCertified { .. }
@@ -547,7 +552,8 @@ impl IntersectFailure {
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::StageFailed`] for
     /// [`IntersectFailure::StageFailed`] and [`IntersectFailure::Defect`], a defect;
     /// [`ErrorKind::Missing`] for [`IntersectFailure::Missing`],
-    /// [`IntersectFailure::NoEndSector`], [`IntersectFailure::NoSectorEdgeuse`] and
+    /// [`ErrorKind::StageFailed`] for [`IntersectFailure::NoEndSector`] and
+    /// [`IntersectFailure::NoSectorEdgeuse`], [`ErrorKind::Failed`] for
     /// [`IntersectFailure::SurfaceCacheNotBuilt`], [`ErrorKind::OutsideDomain`] for
     /// [`IntersectFailure::OutsideDomain`], [`IntersectFailure::SeamJumpNotSnapped`] and
     /// [`IntersectFailure::ParameterOffClassifiedCurve`],
@@ -623,22 +629,24 @@ impl IntersectFailure {
             | Self::PointClassNotInserted
             | Self::RepairDidNotSettle { .. }
             | Self::SeamTouchOffSeam
+            | Self::SectionNotClosed
             | Self::SphereTrimNotCertified { .. }
             | Self::SqueezeStalled
             | Self::StepTangentTooShort
             | Self::Tangent
             | Self::ThroughPointNotEvaluated
             | Self::TouchesUnpaired { .. }
-            | Self::UvPolygonNotInDomain => ErrorKind::Failed,
+            | Self::UvPolygonNotInDomain
+            | Self::SurfaceCacheNotBuilt => ErrorKind::Failed,
             Self::DegenerateDomain
             | Self::DegenerateTangent
             | Self::NoSurfaceNormal
             | Self::PointAtEye
             | Self::TangentAlongNormal { .. } => ErrorKind::Degenerate,
-            Self::Missing(_)
-            | Self::NoEndSector
-            | Self::NoSectorEdgeuse
-            | Self::SurfaceCacheNotBuilt => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
+            Self::NoEndSector | Self::NoSectorEdgeuse | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::OutsideDomain(_)
             | Self::ParameterOffClassifiedCurve { .. }
             | Self::PointOutsideDomain { .. }
@@ -646,7 +654,6 @@ impl IntersectFailure {
             Self::PointsWhereAPlaneCrosses { .. } | Self::MoveNotProved { .. } => {
                 ErrorKind::NotWithinTolerance
             }
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
         }
     }
 }
@@ -819,6 +826,7 @@ impl core::fmt::Display for IntersectFailure {
             Self::SeamTouchOffSeam => {
                 f.write_str("the seam touch does not drop onto the surface's seam")
             }
+            Self::SectionNotClosed => f.write_str(crate::error::OPEN_SECTION),
             Self::SelfIntersectionUnsupported => {
                 f.write_str("the basic intersector does not test self intersection")
             }
@@ -965,6 +973,11 @@ pub(super) mod tests {
     /// recorded with (#21871).
     #[test]
     fn intersect_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (IntersectFailure::NoEndSector, ErrorKind::StageFailed),
+            (IntersectFailure::NoSectorEdgeuse, ErrorKind::StageFailed),
+            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Failed),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
             (IntersectFailure::ApproachHitBoundary, ErrorKind::Failed),
             (
@@ -997,11 +1010,9 @@ pub(super) mod tests {
                 IntersectFailure::NoDeltaStep { tries: 3 },
                 ErrorKind::Failed,
             ),
-            (IntersectFailure::NoEndSector, ErrorKind::Missing),
             (IntersectFailure::NoFoot, ErrorKind::Failed),
             (IntersectFailure::NoIntersection, ErrorKind::Failed),
             (IntersectFailure::NoKnots, ErrorKind::Failed),
-            (IntersectFailure::NoSectorEdgeuse, ErrorKind::Missing),
             (
                 IntersectFailure::NotClassifiedWithinSamples { limit: 8 },
                 ErrorKind::Failed,
@@ -1034,6 +1045,7 @@ pub(super) mod tests {
                 ErrorKind::OutsideDomain,
             ),
             (IntersectFailure::SeamTouchOffSeam, ErrorKind::Failed),
+            (IntersectFailure::SectionNotClosed, ErrorKind::Failed),
             (
                 IntersectFailure::SphereTrimNotCertified {
                     why:
@@ -1043,7 +1055,6 @@ pub(super) mod tests {
             ),
             (IntersectFailure::SqueezeStalled, ErrorKind::Failed),
             (IntersectFailure::StepTangentTooShort, ErrorKind::Failed),
-            (IntersectFailure::SurfaceCacheNotBuilt, ErrorKind::Missing),
             (IntersectFailure::Tangent, ErrorKind::Failed),
             (
                 IntersectFailure::ThroughPointNotEvaluated,
@@ -1424,19 +1435,20 @@ pub(super) mod tests {
                 SM_ERR,
                 K::InvalidInput,
             ),
-            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Missing),
+            (F::SurfaceCacheNotBuilt, SM_ERR_NULL_POINTER, K::Failed),
             (
                 F::TouchesUnpaired { count: 3 },
                 SM_ERR_ASSERT_FAILURE,
                 K::Failed,
             ),
             (F::SeamTouchOffSeam, SM_ERR, K::Failed),
-            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::Missing),
+            (F::SectionNotClosed, SM_ERR, K::Failed),
+            (F::NoSectorEdgeuse, SM_ERR_NULL_POINTER, K::StageFailed),
             (F::SqueezeStalled, SM_ERR, K::Failed),
             (F::RepairDidNotSettle { restarts: 4 }, SM_ERR, K::Failed),
             (F::IntervalEndMisplaced, SM_ERR, K::Failed),
             (F::PointClassNotInserted, SM_ERR, K::Failed),
-            (F::NoEndSector, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoEndSector, SM_ERR_NULL_POINTER, K::StageFailed),
             (
                 F::IntervalCountsDiffer { this: 2, other: 3 },
                 SM_ERR,
@@ -1484,7 +1496,12 @@ pub(super) mod tests {
             );
             assert_eq!(e.kind(), kind, "{failure:?}");
             assert_eq!(e.intersect_failure(), Some(&failure));
-            assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
+            assert_eq!(
+                e.is_defect(),
+                matches!(failure, F::NoEndSector | F::NoSectorEdgeuse),
+                "{failure:?}"
+            );
+            assert!(!e.is_refusal(), "{failure:?}");
         }
         // a cache or squeeze failure keeps the error it chains as its cause
         let why = "a step the kernel got wrong";

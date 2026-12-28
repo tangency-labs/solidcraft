@@ -434,7 +434,7 @@ fn sample_harness() -> Harness {
         offer: Box::new(|| Some(solidcraft_ui_egui::install::Offer::Prompt)),
         prompt: Box::new(|| {}),
     });
-    h.app.preferences.radial_context_menu = true;
+    h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
     h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
     h.frames(3);
@@ -512,8 +512,14 @@ fn main_design_part() -> BTreeMap<String, bool> {
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
+    // Drag is in the catalogue, not on the default bar: its menu opens while the catalogue shows.
+    h.frames(3);
+    click(&mut h, "nav:slot:drag_scope");
+    h.frames(3);
+    collect(&mut h, "navigation drag scopes", &mut requested);
+    click(&mut h, "nav:slot:drag_scope");
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
     h.frames(3);
@@ -690,6 +696,29 @@ fn menus_part() -> BTreeMap<String, bool> {
         collect(&mut h, "Select Other", &mut requested);
         h.call("ui.selectOther", json!({"close":true}));
     }
+    // Joint Limits opens a chooser only when more than one joint is available.
+    let mut assembly = harness();
+    assembly.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 30), ("C", 60)] {
+        assembly.app.run("component.activate", json!({"component":"root"})).unwrap();
+        assembly.app.run("component.create", json!({"name":name})).unwrap();
+        assembly.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+    }
+    assembly.app.run("component.activate", json!({"component":"root"})).unwrap();
+    assembly.app.run("occurrence.ground", json!({"occurrence":"A:1","grounded":true})).unwrap();
+    for (part, x) in [("B:1", 40), ("C:1", 70)] {
+        let a = json!({"occurrence":"A:1","face":[10,10,10]});
+        let b = json!({"occurrence":part,"face":[x,10,0]});
+        assembly.app.run("joint.create", json!({"type":"revolute","name":format!("Hinge {x}"),"a":a,"b":b})).unwrap();
+    }
+    assembly.frames(3);
+    assembly.app.start("joint.limits");
+    assembly.frames(3);
+    let menu = assembly.call("ui.menu", json!({}));
+    let rows = menu["result"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["icon"] == "joint" && row["placeholder"] == false));
+    collect(&mut assembly, "Joint Limits chooser", &mut requested);
     requested
 }
 
@@ -747,7 +776,8 @@ fn history_part() -> BTreeMap<String, bool> {
     collect(&mut history, "history transport menu", &mut requested);
     escape(&mut history);
     let features = history.app.session.doc.features.iter().take(2).map(|f| f.id).collect::<Vec<_>>();
-    let group = history.app.run("timeline.group", json!({"features":features,"name":"Audit history folder"})).unwrap()["group"].as_u64().unwrap();
+    let reply = history.app.run("timeline.group", json!({"features":features,"name":"Audit history folder"})).unwrap();
+    let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     history.frames(3);
     context_rows(&mut history, "timeline-folder:", &mut requested);
     history.app.tree.picked_timeline_groups.clear();
@@ -963,6 +993,7 @@ fn scenarios_part() -> BTreeMap<String, bool> {
         ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
         ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
         ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
+        ("T-spline cage menu", include_str!("scenarios/surface_tspline_split_from_menu.json")),
     ] {
         let mut scenario = harness();
         scenario.run(&serde_json::from_str(source).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));

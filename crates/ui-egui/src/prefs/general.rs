@@ -48,6 +48,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
             });
         });
+        kernel_section(app, ui, labels);
         ui_kit::settings_section(ui, "startup", tr!(app, "ui.on_startup"), |ui| {
             ui_kit::settings_form(ui, labels, |ui| {
                 ui_kit::row(ui, tr!(app, "ui.on_startup"), |ui| {
@@ -76,6 +77,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     tr!(app, "Reopen the designs that were open when SolidCraft was last closed"),
                     &mut app.preferences.reopen_designs,
                 )
+                .backing_on_hover_text(tr!(app, "prefs.reopen_designs_tip"))
+                // Locked by a policy the checkbox is disabled: the help shows then too.
+                .backing_on_disabled_hover_text(tr!(app, "prefs.reopen_designs_tip"))
             });
             crate::scenario::publish_target("prefs:reopen_designs", reopen.rect);
             // Only the web app keeps designs in the browser (#10220).
@@ -116,6 +120,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        // A collapsed section must draw the target once for the reveal to scroll to it.
+        if let Some(reveal) = ui_kit::settings_search::current_reveal(ui.ctx())
+            && reveal.page == PAGE_GENERAL
+            && reveal.until.is_nan()
+            && [tr!(app, "prefs.max_file_size"), tr!(app, "prefs.max_file_size_step"), tr!(app, "prefs.max_file_size_design")]
+                .contains(&reveal.label.as_str())
+        {
+            let id = ui.make_persistent_id("files");
+            ui.ctx().data_mut(|data| data.insert_persisted(id, true));
+        }
         ui_kit::settings_section(ui, "files", tr!(app, "FILES"), |ui| {
             file_size_rows(app, ui, labels);
             ui.horizontal(|ui| {
@@ -244,11 +258,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::crash_ui::open(app);
                 }
             });
+            let accept_failed = setting::accept_failed_features(app, ui);
+            crate::scenario::publish_target("prefs:accept_failed_features", accept_failed.rect);
         });
     });
 }
 
-/// Preferences › General › Largest file to open (#4086): the STEP/import and design file limits,
+/// Preferences › General › File size limits (#4086): the STEP/import and design file limits,
 /// in MB. The browser keeps its limits, so there it is a note instead.
 fn file_size_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     use solidcraft_engine::io::limits;
@@ -375,6 +391,39 @@ fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f3
                     }
                 });
             });
+        });
+    });
+}
+
+/// The kernel the designs are built on (`Prefs::kernel`): solidcore, or another kernel this build
+/// has (`solidcraft_kernel::held_kernel::offered`). Shown only in a build with more than one, so
+/// the builds we ship show no row. Choosing one switches the kernel and rebuilds the open designs ([`super::apply_kernel`]).
+fn kernel_section(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
+    let offered = solidcraft_engine::kernel::held_kernel::offered();
+    if offered.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    ui_kit::settings_section(ui, "kernel", tr!(app, "prefs.kernel"), |ui| {
+        ui_kit::settings_form(ui, labels, |ui| {
+            ui_kit::row(ui, tr!(app, "prefs.kernel_build_on"), |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 11.0 + t.space_16, |ui| {
+                    let chosen = super::kernel_shown(&app.preferences.kernel, &offered);
+                    let choice = ui_kit::dropdown_menu(ui, "pref_kernel", chosen.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE), |ui| {
+                        for name in std::iter::once(None).chain(offered.iter().copied().map(Some)) {
+                            let label = name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE);
+                            let response = ui_kit::list_picker(ui, label, label, chosen == name);
+                            crate::scenario::publish_rect(&format!("prefs:kernel_{label}"), response.rect);
+                            if response.clicked() {
+                                app.preferences.kernel = name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE).to_owned();
+                                ui.close();
+                            }
+                        }
+                    });
+                    crate::scenario::publish_rect("prefs:kernel", choice.rect);
+                });
+            });
+            ui_kit::text(ui, tr!(app, "prefs.kernel_note"), ui_kit::Text::Note("kernel"));
         });
     });
 }

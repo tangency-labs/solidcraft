@@ -531,3 +531,131 @@ fn to_object_takes_a_parts_origin_plane_and_edit_shows_it_again() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
 }
+
+/// Turn's To Object reference as stored.
+fn stored_to_ref(h: &Harness) -> Option<solidcraft_engine::doc::ObjectRef> {
+    let FeatureKind::Revolve { to_ref, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    to_ref.clone()
+}
+
+/// A Revolve whose To Object is `to`, over a box with its -z face on z=8 at `corner` (if any):
+/// Edit Feature with the To Object untouched sends the `to` that keeps the stored reference
+/// (`sent` says it, from the stored reference when `None`), and OK leaves the reference and the
+/// volume as they were. The angle is dormant under To Object; changing it makes OK redefine.
+fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>) {
+    let mut h = Harness::new();
+    if let Some(corner) = corner {
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":corner,"body_name":"Stop"})).unwrap();
+    }
+    let mut h = fixture(h, json!({ "to": to }));
+    // A form the schema refuses is a refusal for a control or MCP client too.
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let before = stored_to_ref(&h);
+    assert!(before.is_some(), "{to}: the reference is stored");
+    let volume_before = volume(&h);
+    open(&mut h);
+    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "45 deg".into();
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let FeatureKind::Revolve { to: Some(at), .. } = h.app.session.doc.find_feature("Turn").unwrap().kind.clone() else { panic!("revolve") };
+    match sent {
+        Some(want) => assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the face"),
+        // Any other reference is sent as its point: the redefine puts the stored reference back.
+        None => {
+            let sent: Vec<f64> = serde_json::from_value(commands[0].1["params"]["to"].clone()).expect("a point");
+            let at = [at.0.x, at.0.y, at.0.z];
+            assert!(sent.iter().zip(at).all(|(a, b)| (a - b).abs() < 1e-9), "{to}: OK sends the stored point: {sent:?} {at:?}");
+        }
+    }
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{to}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(stored_to_ref(&h), before, "{to}: an unchanged OK keeps the reference");
+    assert!((volume(&h) - volume_before).abs() < 1e-6, "{to}: {} != {volume_before}", volume(&h));
+}
+
+/// A Revolve that ends in a planar face's plane (`to: {face: [..]}`) keeps that face when Edit
+/// Feature is opened and OK is pressed unchanged: it is not turned into "turn to that point".
+#[test]
+fn edit_feature_ok_keeps_a_revolves_face_to_object() {
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8]}), Some(json!({"face": [12.0, 2.0, 8.0]})));
+}
+
+/// A fixed plane from a face (its origin is not on the face), a script plane over a face and one
+/// with an expression keep their kind: none is refused or re-attached to the face.
+#[test]
+fn edit_feature_ok_keeps_a_revolves_fixed_and_script_plane_to_object() {
+    edit_keeps_to_object(Some([5, -20, 8]), json!({"face": [12, 2, 8], "fixed": true}), None);
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8], "fixed": true}), None);
+    edit_keeps_to_object(Some([5, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
+    edit_keeps_to_object(None, json!({"plane": {"origin": [0, 0, "8 mm"], "normal": [0, 0, 1]}}), None);
+    // Offset and At Angle planes, saved as such.
+    let offset = json!({"type": "plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "8 mm"}});
+    edit_keeps_to_object(None, offset.clone(), None);
+    let at_angle = json!({"type": "plane", "plane": {"type": "at_angle", "base": offset["plane"], "axis_origin": [0, 0, 8], "axis_dir": [1, 0, 0], "angle": "5 deg"}});
+    edit_keeps_to_object(None, at_angle, None);
+    // A plane through a point.
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    let through = PlaneRef::ThroughPoint {
+        base: Box::new(PlaneRef::Origin { name: "XY".into() }),
+        point: Box::new(GeoRef::Point { p: cad_values::Vec3::new(30.0, 30.0, 8.0) }),
+    };
+    edit_keeps_to_object(None, json!({"type": "plane", "plane": serde_json::to_value(through).unwrap()}), None);
+}
+
+/// A Placed plane To Object in a moved component, and one whose construction plane was deleted:
+/// the reference survives Edit Feature with the To Object untouched (a moved component's frame
+/// is not applied twice), and a reference that no longer resolves still lets OK succeed.
+#[test]
+fn edit_feature_ok_keeps_a_revolves_placed_plane_in_a_moved_component() {
+    for (translate, turn) in [(json!([0, 0, 2]), None), (json!([100, 0, 20]), Some(17.0))] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "H", "expression": "8 mm"})).unwrap();
+        let created = h.app.run("component.create", json!({"name": "Owner", "grounded": false})).unwrap();
+        let occurrence = created["occurrence"].as_u64().unwrap();
+        let mut h = fixture(h, json!({"to": {"plane": {"origin": [0, 0, "H"], "normal": [0, 0, 1]}}}));
+        h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+        let mut moved = json!({"occurrence": occurrence, "translate": translate});
+        if let Some(degrees) = turn {
+            moved["axis"] = json!([0, 0, 1]);
+            moved["angle"] = json!(format!("{degrees} deg"));
+        }
+        h.app.run("occurrence.move", moved).unwrap();
+        h.frames(4);
+        let feature = |h: &Harness| h.app.session.doc.find_feature("Turn").unwrap().kind.clone();
+        let before = feature(&h);
+        let volume_before = volume(&h);
+        open(&mut h);
+        if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *angle = "45 deg".into();
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{translate}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let (FeatureKind::Revolve { to, to_ref, .. }, FeatureKind::Revolve { to: to0, to_ref: ref0, .. }) = (feature(&h), before) else {
+            panic!("revolve")
+        };
+        assert_eq!((to, to_ref), (to0, ref0), "{translate}: the reference is kept as it was stored");
+        assert!((volume(&h) - volume_before).abs() < 1e-6, "{translate}: {} != {volume_before}", volume(&h));
+    }
+}
+
+#[test]
+fn edit_feature_ok_sends_the_point_of_a_deleted_construction_plane_to_object() {
+    let mut h = Harness::new();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "Stop"})).unwrap();
+    let mut h = fixture(h, json!({"to": "Stop"}));
+    h.app.run("timeline.delete", json!({"feature":"Stop"})).unwrap();
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    assert!(h.app.session.doc.find_feature("Turn").is_some(), "the revolve stays");
+    h.frames(4);
+    open(&mut h);
+    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "45 deg".into();
+    }
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let FeatureKind::Revolve { to, to_ref, angle, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    assert!(to_ref.is_none() && to.is_some_and(|p| (p.0.z - 8.0).abs() < 1e-6), "the shown point stays: {to:?} {to_ref:?}");
+    assert_eq!(format!("{angle:?}"), r#"Expr("45 deg")"#);
+}

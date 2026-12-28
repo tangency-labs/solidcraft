@@ -35,6 +35,22 @@ pub fn validate_built(b: &Brep) -> Result<()> {
     geometry(b)
 }
 
+/// Whether every use's pcurve is given over all of its edge's interval, so that it can be read
+/// at each of the edge's parameters.
+#[must_use]
+pub fn pcurves_cover_edges(b: &Brep) -> bool {
+    use solidcore_record::brep::Loop;
+    let uses = b.faces.iter().flat_map(|f| &f.loops).flat_map(|l| match l {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    });
+    uses.into_iter().all(|u| {
+        let edge = b.edges.get(u.edge as usize).map(|e| e.interval);
+        edge.zip(u.pcurve.interval())
+            .is_some_and(|([a, z], [lo, hi])| lo <= a && a < z && z <= hi)
+    })
+}
+
 /// Every edge's and face's geometric records ([`curve`], [`surface`]). Call on a record its
 /// structural validation accepted.
 ///
@@ -43,7 +59,7 @@ pub fn validate_built(b: &Brep) -> Result<()> {
 pub fn geometry(b: &Brep) -> Result<()> {
     for e in &b.edges {
         curve(&e.curve)?;
-        if let Some(n) = &e.nurbs {
+        if let Some(n) = e.nurbs.as_deref() {
             curve(n)?;
         }
     }
@@ -53,7 +69,7 @@ pub fn geometry(b: &Brep) -> Result<()> {
         if !matches!(f.surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
             surface(&f.surface)?;
         }
-        if let Some(n) = &f.nurbs {
+        if let Some(n) = f.nurbs.as_deref() {
             surface(n)?;
         }
     }
@@ -130,6 +146,147 @@ pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
         }
         _ => None,
     })
+}
+
+/// A vertex where two parts of the record meet that no edge joins: faces that share an edge are one
+/// part, and the vertex is on edges of two of them (a shell can be joined at a vertex alone). The
+/// lowest such vertex, `None` where the parts are clear of one another or there is only one. It goes
+/// by the record's topology only: two vertices in one place are two.
+#[must_use]
+pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
+    use crate::prism::root;
+    let mut parent: Vec<usize> = (0..b.faces.len()).collect();
+    for edge in &b.edges {
+        for pair in edge.uses.windows(2) {
+            let [u, v] = pair else { continue };
+            let (x, y) = (
+                root(&mut parent, u.face as usize),
+                root(&mut parent, v.face as usize),
+            );
+            if let Some(slot) = parent.get_mut(x.max(y)) {
+                *slot = x.min(y);
+            }
+        }
+    }
+    let mut part_at = std::collections::BTreeMap::new();
+    let mut meeting = None::<u32>;
+    for edge in &b.edges {
+        let Some(u) = edge.uses.first() else {
+            continue;
+        };
+        let part = root(&mut parent, u.face as usize);
+        for v in edge.vertices {
+            if *part_at.entry(v).or_insert(part) != part {
+                meeting = Some(meeting.map_or(v, |least| least.min(v)));
+            }
+        }
+    }
+    meeting
+}
+
+/// The faces of a flat sheet that `patches` would only double: closed by them, it would be a shell
+/// of no volume. Each patch is the record edges it runs along. Faces and patches that share an
+/// edge are one piece, read from the edges' uses (a record shell can also be joined at a vertex
+/// alone); a piece is closed when a patch runs along every edge only one face uses. The faces of a
+/// closed piece all in one plane, within the record's tolerance inside the box from `min` to `max`
+/// ([`crate::face_surface::same_surface`]; the body's box), are such a sheet: the patches between
+/// edges of that plane are taken to lie in it. A patch along some of a sheet's edges, or one that
+/// joins it to faces out of its plane, does not double it. Of several sheets the one with the
+/// lowest face, its faces ascending; `None` where no patch does so.
+///
+/// # Errors
+/// [`crate::Error::Argument`] for a patch along an edge past the record's; the kernel's for a
+/// plane of no normal or a box that is empty or not finite.
+pub fn sheet_doubled_by(
+    b: &Brep,
+    patches: &[Vec<usize>],
+    min: [f64; 3],
+    max: [f64; 3],
+) -> crate::Result<Option<Vec<usize>>> {
+    use crate::prism::root;
+    // The faces, then the patches, as one union-find whose roots are each piece's lowest index.
+    let faces = b.faces.len();
+    let mut parent: Vec<usize> = (0..faces + patches.len()).collect();
+    let mut along: Vec<Vec<usize>> = vec![Vec::new(); b.edges.len()];
+    for (i, edges) in patches.iter().enumerate() {
+        for &e in edges {
+            let by = along.get_mut(e).ok_or(crate::Error::Argument)?;
+            by.push(faces + i);
+        }
+    }
+    for (edge, by) in b.edges.iter().zip(&along) {
+        let mut sides = edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .chain(by.iter().copied());
+        let Some(first) = sides.next() else {
+            continue;
+        };
+        for side in sides {
+            let (x, y) = (root(&mut parent, first), root(&mut parent, side));
+            if let Some(slot) = parent.get_mut(x.max(y)) {
+                *slot = x.min(y);
+            }
+        }
+    }
+    let mut closed = std::collections::BTreeMap::new();
+    for patch in faces..parent.len() {
+        closed.insert(root(&mut parent, patch), Vec::new());
+    }
+    for (edge, by) in b.edges.iter().zip(&along) {
+        if let ([open], []) = (edge.uses.as_slice(), by.as_slice()) {
+            closed.remove(&root(&mut parent, open.face as usize));
+        }
+    }
+    for f in 0..faces {
+        if let Some(piece) = closed.get_mut(&root(&mut parent, f)) {
+            piece.push(f);
+        }
+    }
+    for piece in closed.into_values() {
+        if in_one_plane(b, &piece, min, max)? {
+            return Ok(Some(piece));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `faces` are all planes, and one plane within the record's tolerance inside the box
+/// from `min` to `max` ([`crate::face_surface::same_surface`]); not for no faces.
+fn in_one_plane(b: &Brep, faces: &[usize], min: [f64; 3], max: [f64; 3]) -> crate::Result<bool> {
+    use crate::datum::{face_analytic, Analytic as Datum};
+    use crate::face_surface::{same_surface, Analytic};
+    let plane = |f: usize| -> crate::Result<Option<Analytic>> {
+        let planar = b.faces.get(f).is_some_and(|f| {
+            matches!(
+                f.surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        });
+        if !planar {
+            return Ok(None);
+        }
+        Ok(match face_analytic(b, f)? {
+            Datum::Plane { point, normal } => Some(Analytic::Plane { point, normal }),
+            _ => None,
+        })
+    };
+    let Some((&first, rest)) = faces.split_first() else {
+        return Ok(false);
+    };
+    let Some(support) = plane(first)? else {
+        return Ok(false);
+    };
+    for &f in rest {
+        let Some(other) = plane(f)? else {
+            return Ok(false);
+        };
+        if !same_surface(support, other, b.tolerance, min, max)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// That the record's geometry agrees with its topology, within its tolerances

@@ -7,6 +7,7 @@ use serde_json::json;
 use crate::history_rows::{HistoryFeature, HistoryRows};
 use crate::timeline::{TimelineKind, delete_features, selected_feature_ids};
 use crate::{SolveApp, icons};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 
 mod plan;
@@ -29,11 +30,11 @@ struct DragItems {
     /// Features selected directly, whose folder membership changes on an indented drop.
     features: Vec<u64>,
     /// Folders selected directly, whose parent changes on an indented drop.
-    groups: Vec<u64>,
+    groups: Vec<ObjectId>,
     /// Pointer position and folder level at drag start. Indentation follows horizontal movement
     /// from this level, independent of whether the row was grabbed by its icon or its text.
     origin_x: f32,
-    source_group: Option<u64>,
+    source_group: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,14 +42,14 @@ struct VerticalSlot {
     y: f32,
     position: usize,
     /// Folder containing an item inserted at this boundary without extra indentation.
-    group: Option<u64>,
+    group: Option<ObjectId>,
     /// Folder being exited at this boundary; dragging right keeps the item inside it.
-    indent_group: Option<u64>,
+    indent_group: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimelineItem {
-    Group(u64),
+    Group(ObjectId),
     Feature(u64),
 }
 
@@ -83,7 +84,7 @@ fn nearest_vertical_slot(slots: &[VerticalSlot], y: f32) -> Option<VerticalSlot>
     slots.iter().min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs())).copied()
 }
 
-fn valid_folder_target(items: &DragItems, groups: &[solidcraft_engine::doc::TimelineGroup], target: u64) -> bool {
+fn valid_folder_target(items: &DragItems, groups: &[solidcraft_engine::doc::TimelineGroup], target: ObjectId) -> bool {
     !items.groups.iter().any(|source| *source == target || group_is_descendant(groups, target, *source))
 }
 
@@ -93,12 +94,12 @@ fn valid_folder_target(items: &DragItems, groups: &[solidcraft_engine::doc::Time
 fn vertical_drop_group(
     pointer: egui::Pos2,
     slot: VerticalSlot,
-    folder_drop_zones: &[(Rect, u64)],
+    folder_drop_zones: &[(Rect, ObjectId)],
     groups: &[solidcraft_engine::doc::TimelineGroup],
     panel_left: f32,
     drag_x: f32,
-    source_group: Option<u64>,
-) -> Option<u64> {
+    source_group: Option<ObjectId>,
+) -> Option<ObjectId> {
     if let Some((_, group)) = folder_drop_zones.iter().find(|(rect, _)| rect.shrink2(vec2(0.0, 5.0)).contains(pointer)) {
         return Some(*group);
     }
@@ -138,11 +139,11 @@ fn vertical_drop_group(
     target
 }
 
-fn drop_level_anchor(panel_left: f32, group: Option<u64>, groups: &[solidcraft_engine::doc::TimelineGroup]) -> f32 {
+fn drop_level_anchor(panel_left: f32, group: Option<ObjectId>, groups: &[solidcraft_engine::doc::TimelineGroup]) -> f32 {
     panel_left + DROP_LEVEL_ANCHOR + group.map(|id| (group_depth(groups, id) + 1) as f32 * FOLDER_INDENT).unwrap_or(0.0)
 }
 
-fn vertical_drop_bar_left(panel_left: f32, target: Option<u64>, groups: &[solidcraft_engine::doc::TimelineGroup]) -> f32 {
+fn vertical_drop_bar_left(panel_left: f32, target: Option<ObjectId>, groups: &[solidcraft_engine::doc::TimelineGroup]) -> f32 {
     target.map(|group| panel_left + DROP_BAR_INSET + (group_depth(groups, group) + 1) as f32 * FOLDER_INDENT).unwrap_or(panel_left + DROP_BAR_INSET)
 }
 
@@ -151,7 +152,8 @@ fn vertical_drop_bar_left(panel_left: f32, target: Option<u64>, groups: &[solidc
 fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag>) -> f32 {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_12), Sense::drag());
-    crate::ui_kit::history_marker(ui.painter(), rect, true, crate::workspace::tab_accent(&t, &app.ui.tab));
+    // The same margin at both ends, so the line sits centred under the rows.
+    crate::ui_kit::history_marker(ui.painter(), rect.shrink2(vec2(t.space_8, 0.0)), true, crate::workspace::tab_accent(&t, &app.ui.tab));
     crate::scenario::publish_handle("timeline:rollback", rect.center());
     crate::scenario::publish_rect("history:marker", rect);
     if response.drag_started() {
@@ -164,7 +166,7 @@ fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag
     rect.center().y
 }
 
-pub(crate) fn group_for(groups: &[solidcraft_engine::doc::TimelineGroup], feature: u64) -> Option<u64> {
+pub(crate) fn group_for(groups: &[solidcraft_engine::doc::TimelineGroup], feature: u64) -> Option<ObjectId> {
     groups.iter().find(|group| group.features.contains(&feature)).map(|group| group.id)
 }
 
@@ -183,8 +185,8 @@ pub(crate) fn drop_items(
     app: &mut SolveApp,
     plan: &HistoryRows,
     features: &[u64],
-    groups: &[u64],
-    group: Option<u64>,
+    groups: &[ObjectId],
+    group: Option<ObjectId>,
     position: usize,
     active: bool,
 ) {
@@ -206,7 +208,7 @@ pub(crate) fn drop_items(
     }
 }
 
-fn selected_drag_items(app: &SolveApp, origin_x: f32, source_group: Option<u64>) -> DragItems {
+fn selected_drag_items(app: &SolveApp, origin_x: f32, source_group: Option<ObjectId>) -> DragItems {
     DragItems { features: selected_feature_ids(app), groups: app.tree.picked_timeline_groups.clone(), origin_x, source_group }
 }
 
@@ -219,7 +221,7 @@ fn drag_x(items: &DragItems, pointer_x: f32) -> f32 {
 }
 
 fn select_only(app: &mut SolveApp, item: TimelineItem) {
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     match item {
         TimelineItem::Group(id) => {
             app.tree.picked_timeline_groups.clear();
@@ -237,7 +239,7 @@ fn select_only(app: &mut SolveApp, item: TimelineItem) {
 fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[TimelineItem]) {
     let modifiers = ui.input(|input| input.modifiers);
     if !modifiers.command && !modifiers.ctrl {
-        app.tree.picked_joints.clear();
+        crate::browser::let_go_of_picks(app);
     }
     if modifiers.shift
         && let Some(anchor) = app.tree.timeline_anchor.as_deref()
@@ -245,7 +247,7 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
     {
         let (lo, hi) = (from.min(to), from.max(to));
         let range = &order[lo..=hi];
-        let mut group_ids: Vec<u64> = range
+        let mut group_ids: Vec<ObjectId> = range
             .iter()
             .filter_map(|entry| match entry {
                 TimelineItem::Group(id) => Some(*id),
@@ -305,24 +307,16 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
     }
 }
 
-pub(crate) fn selection_items(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], feature_menu: bool) -> Vec<crate::ui_kit::Item> {
+pub(crate) fn selection_items(app: &SolveApp, feature_menu: bool) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let features = selected_feature_ids(app);
     let selected_groups = app.tree.picked_timeline_groups.clone();
     let mut items = Vec::new();
     if !features.is_empty() || !selected_groups.is_empty() {
-        items.push(
-            Item::action("ui.history.newFolder", "Add to New Folder", "feature_group").with(json!({"features":features,"groups":selected_groups})),
-        );
-        if features.iter().any(|feature| group_for(groups, *feature).is_some()) || !selected_groups.is_empty() {
-            let mut params = json!({"group":null});
-            if !features.is_empty() {
-                params["features"] = json!(features);
-            }
-            if !selected_groups.is_empty() {
-                params["groups"] = json!(selected_groups);
-            }
-            items.push(Item::action("ui.history.removeFromFolder", "Remove from Folder", "feature_group").with(params));
+        items.extend(crate::timeline_folders::menu_items(app, &features, &selected_groups));
+        // A new folder shows open in this layout, with its name typed in its row.
+        if let Some(new) = items.iter_mut().find(|item| item.id == "ui.groupFeatures") {
+            new.id = "ui.history.newFolder".into();
         }
     }
     if !selected_groups.is_empty() {
@@ -373,23 +367,25 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
     let p = item.params.clone().unwrap_or_else(|| json!({}));
     let ids =
         |key: &str| p.get(key).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_u64).collect::<Vec<_>>();
+    let folders = || p.get("groups").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(ObjectId::from_json).collect::<Vec<_>>();
     match item.id.as_str() {
         "ui.history.newFolder" => {
             if let Ok(result) = app.run("timeline.group", p.clone())
-                && let Some(group) = result.get("group").and_then(serde_json::Value::as_u64)
+                && let Some(group) = result.get("group").and_then(ObjectId::from_json)
             {
                 crate::timeline_folders::set_open(app, group, true);
                 start_folder_rename(app, group);
             }
         }
-        "ui.history.removeFromFolder" => {
-            let _ = app.run("timeline.move_to_group", p.clone());
+        "timeline.move_to_group" => {
+            // Into a folder, or out of the middle of one, this rebuilds the features that move.
+            let _ = app.run_heavy("timeline.move_to_group", p.clone());
         }
         "ui.history.rollFolderBack" => {
             // The last feature the folders and the folders nested in them hold, which is the last
             // one in timeline order: `timeline.roll_to` keeps that feature and everything before it
             // active.
-            let groups = ids("groups");
+            let groups = folders();
             if let Some(last) = folder_features(app, &groups).last().copied() {
                 let _ = app.run_heavy("timeline.roll_to", json!({"feature": last}));
             }
@@ -402,7 +398,7 @@ pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item)
             let _ = app.run_heavy("timeline.suppress", p.clone());
         }
         "ui.history.deleteFoldersWithFeatures" => {
-            crate::timeline::delete_folders(app, ids("groups"), ids("features"));
+            crate::timeline::delete_folders(app, folders(), ids("features"));
             app.tree.picked_timeline_groups.clear();
         }
         "ui.history.deleteSelectedFeatures" => delete_features(app, ids("features")),
@@ -445,7 +441,7 @@ pub fn reveal_feature(app: &mut SolveApp, feature: u64) {
 }
 
 /// The features of these folders and of the folders nested in them, in timeline order.
-pub(crate) fn folder_features(app: &SolveApp, roots: &[u64]) -> Vec<u64> {
+pub(crate) fn folder_features(app: &SolveApp, roots: &[ObjectId]) -> Vec<u64> {
     let groups = &app.session.doc.timeline_groups;
     let inside = |feature: u64| {
         group_for(groups, feature).is_some_and(|group| roots.contains(&group) || roots.iter().any(|root| group_is_descendant(groups, group, *root)))
@@ -453,7 +449,7 @@ pub(crate) fn folder_features(app: &SolveApp, roots: &[u64]) -> Vec<u64> {
     app.session.doc.features.iter().map(|feature| feature.id).filter(|feature| inside(*feature)).collect()
 }
 
-fn folder_joints(app: &SolveApp, roots: &[u64]) -> Vec<u64> {
+fn folder_joints(app: &SolveApp, roots: &[ObjectId]) -> Vec<u64> {
     let groups = &app.session.doc.timeline_groups;
     groups
         .iter()
@@ -462,7 +458,7 @@ fn folder_joints(app: &SolveApp, roots: &[u64]) -> Vec<u64> {
         .collect()
 }
 
-fn group_is_descendant(groups: &[solidcraft_engine::doc::TimelineGroup], group: u64, ancestor: u64) -> bool {
+fn group_is_descendant(groups: &[solidcraft_engine::doc::TimelineGroup], group: ObjectId, ancestor: ObjectId) -> bool {
     let mut current = groups.iter().find(|candidate| candidate.id == group).and_then(|candidate| candidate.parent);
     let mut steps = 0usize;
     while let Some(id) = current {
@@ -479,7 +475,7 @@ fn group_is_descendant(groups: &[solidcraft_engine::doc::TimelineGroup], group: 
 }
 
 /// A parent sorts immediately before its descendants, including folders with only joints.
-fn group_path(groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> Vec<u64> {
+fn group_path(groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> Vec<ObjectId> {
     let mut path = Vec::new();
     let mut current = Some(id);
     for _ in 0..groups.len() {
@@ -491,7 +487,7 @@ fn group_path(groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> Vec<
     path
 }
 
-fn group_depth(groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> usize {
+fn group_depth(groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> usize {
     let mut depth = 0;
     let mut current = groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
     while let Some(parent) = current {
@@ -504,7 +500,7 @@ fn group_depth(groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> usi
     depth
 }
 
-fn group_is_open(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> bool {
+fn group_is_open(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> bool {
     let mut current = Some(id);
     let mut steps = 0usize;
     while let Some(group_id) = current {
@@ -522,7 +518,7 @@ fn group_is_open(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup
 
 /// The reference the cached [`RowPlan`] is tested against.
 #[cfg(test)]
-fn group_ancestors_are_open(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], id: u64) -> bool {
+fn group_ancestors_are_open(app: &SolveApp, groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> bool {
     let mut current = groups.iter().find(|group| group.id == id).and_then(|group| group.parent);
     let mut steps = 0usize;
     while let Some(group_id) = current {
@@ -543,7 +539,7 @@ fn group_ancestors_are_open(app: &SolveApp, groups: &[solidcraft_engine::doc::Ti
 fn group_first_feature(
     groups: &[solidcraft_engine::doc::TimelineGroup],
     features: &[(u64, String, &'static str, bool, &'static str, TimelineKind)],
-    id: u64,
+    id: ObjectId,
 ) -> Option<usize> {
     let group = groups.iter().find(|group| group.id == id)?;
     let direct = group.features.iter().filter_map(|feature| features.iter().position(|item| item.0 == *feature)).min();
@@ -556,7 +552,7 @@ fn group_first_feature(
 fn group_last_feature(
     groups: &[solidcraft_engine::doc::TimelineGroup],
     features: &[(u64, String, &'static str, bool, &'static str, TimelineKind)],
-    id: u64,
+    id: ObjectId,
 ) -> Option<usize> {
     let group = groups.iter().find(|group| group.id == id)?;
     let direct = group.features.iter().filter_map(|feature| features.iter().position(|item| item.0 == *feature)).max();
@@ -569,7 +565,7 @@ fn group_last_feature(
 fn group_position(
     groups: &[solidcraft_engine::doc::TimelineGroup],
     features: &[(u64, String, &'static str, bool, &'static str, TimelineKind)],
-    id: u64,
+    id: ObjectId,
 ) -> Option<usize> {
     let mut current = Some(id);
     for _ in 0..groups.len() {
@@ -645,7 +641,7 @@ fn visible_order(
 }
 
 /// Start a folder rename typed in its History row: no floating box (#16217).
-pub(crate) fn start_folder_rename(app: &mut SolveApp, group: u64) {
+pub(crate) fn start_folder_rename(app: &mut SolveApp, group: ObjectId) {
     crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::TimelineGroup(group), pos2(0.0, 0.0));
     if let Some(rename) = app.menu.rename.as_mut() {
         rename.inline = true;
@@ -665,7 +661,7 @@ fn timeline_group_name(
     // The folder's name is edited in its row as a browser row's is, however the rename began.
     let row = folder_row_id(group.id);
     crate::row_rename::adopt(app, &crate::context_menu::RenameWhat::TimelineGroup(group.id), row);
-    let label_left = rect.left() + 40.0 + offset;
+    let label_left = rect.left() + 42.0 + offset;
     let label = Rect::from_min_max(pos2(label_left, rect.top() + 1.0), pos2(rect.right() - 3.0, rect.bottom() - 1.0));
     if crate::row_rename::editor(app, ui, row, label, &format!("timeline-folder-rename:{}", group.name)).is_some() {
         return true;
@@ -677,7 +673,7 @@ fn timeline_group_name(
             pos2(label_left, rect.center().y),
             egui::Align2::LEFT_CENTER,
             &display_name,
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
+            egui::FontId::proportional(t.font_button),
             if faint { t.text.gamma_multiply(0.42) } else { t.text },
         );
     }
@@ -685,7 +681,7 @@ fn timeline_group_name(
 }
 
 /// The History folder row `group`, for renaming it in place (`row_rename`).
-fn folder_row_id(group: u64) -> egui::Id {
+fn folder_row_id(group: ObjectId) -> egui::Id {
     egui::Id::unique(("history_folder_row", group))
 }
 
@@ -702,9 +698,9 @@ fn vertical_group_row(
     depth: usize,
     position: usize,
     end_position: usize,
-    previous_visible_group: Option<u64>,
+    previous_visible_group: Option<ObjectId>,
     slots: &mut Vec<VerticalSlot>,
-    drop_zones: &mut Vec<(Rect, u64)>,
+    drop_zones: &mut Vec<(Rect, ObjectId)>,
 ) -> bool {
     let t = Tokens::get();
     let open = crate::timeline_folders::is_open(app, group.id, true);
@@ -715,7 +711,7 @@ fn vertical_group_row(
         group: group.parent,
         indent_group: previous_visible_group.filter(|previous| Some(*previous) != group.parent),
     });
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::TREE_ROW_HEIGHT), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::HistoryStyle::Names.height()), Sense::click_and_drag());
     drop_zones.push((rect, group.id));
     slots.push(VerticalSlot { y: rect.bottom(), position: if open { position } else { end_position }, group: Some(group.id), indent_group: None });
     if selected || response.hovered() {
@@ -736,7 +732,8 @@ fn vertical_group_row(
     if suppressed {
         painter.multiply_opacity(0.42);
     }
-    let icon = Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), vec2(17.0, 17.0));
+    let icon =
+        Rect::from_center_size(pos2(rect.left() + 27.5 + offset, rect.center().y), egui::Vec2::splat(crate::ui_kit::HistoryChip::names_icon()));
     let kind = crate::timeline::folder_kind_icon(app, group.id).unwrap_or("feature_group");
     icons::paint_icon(&painter, icon, kind, f32::from(t.icon.a()) / 255.0);
     if suppressed {
@@ -796,7 +793,7 @@ fn vertical_group_row(
         let mut menu = vec![crate::ui_kit::Item::action("rename_folder", "Rename Folder", "rename")];
         menu.extend(crate::timeline::edit_holes_item(app, group.id));
         menu.push(crate::ui_kit::Item::sep());
-        menu.extend(selection_items(app, &table.groups, false));
+        menu.extend(selection_items(app, false));
         if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
             if picked.id == "rename_folder" {
                 start_folder_rename(app, group.id);
@@ -883,7 +880,7 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
         ui.cursor().top()
     });
     let among_features = |y: f32| features_top.is_none_or(|top| y >= top);
-    ui.spacing_mut().item_spacing.y = if names { t.space_2 } else { t.space_4 };
+    ui.spacing_mut().item_spacing.y = if names { 0.0 } else { t.space_4 };
     // The narrow icon strip has no room for nesting: it keeps the creation order.
     let under_feature = names && nests(app);
     let table = RowPlan::cached(app, ui, under_feature);
@@ -1092,7 +1089,8 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     let reference = matches!(row_kind, RowKind::Reference { .. });
     let listed =
         (row_kind == RowKind::Own).then(|| plan.row_at(index)).flatten().map(|row| row.listed.as_slice()).filter(|listed| !listed.is_empty());
-    // Its patterns and projections fold under a sketch.
+    // Its patterns and groups fold under a sketch, and its projections with the panel's
+    // "Show sketch contents" on (off by default, T-7454).
     let has_patterns = !reference && matches!(kind, TimelineKind::Sketch) && table.has_patterns.get(index).copied().unwrap_or(false);
     // One fold per row: a feature's listed sketches, or a sketch's patterns.
     let fold = match listed {
@@ -1145,7 +1143,9 @@ fn feature_row(app: &mut SolveApp, ui: &mut egui::Ui, rows: &mut Rows, index: us
     if names && has_patterns && fold_open {
         let depth = group_id.map_or(1, |group| table.depth_of(group) + 2) + usize::from(row_kind == RowKind::Nested);
         crate::sketch_pattern_tree::rows(app, ui, id, depth, "timeline", None, false);
-        crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        if app.preferences.history_sketch_contents {
+            crate::sketch_link_tree::rows(app, ui, id, depth, "timeline", false);
+        }
         crate::sketch_group_tree::rows(app, ui, id, depth, "timeline", None, false);
     }
     if let Some(listed) = listed.filter(|_| names && fold_open) {
@@ -1199,7 +1199,7 @@ fn feature_row_body(
     ROWS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
     let t = Tokens::get();
     let (table, names, order, marker) = (rows.table, rows.names, rows.order, rows.marker);
-    let (features, plan, groups) = (&table.features, &table.rows, &table.groups);
+    let (features, plan) = (&table.features, &table.rows);
     let Some((id, name, icon, suppressed, ty, kind)) = features.get(index) else { return };
     let id = *id;
     let group_id = table.group_of.get(index).copied().flatten();
@@ -1235,8 +1235,10 @@ fn feature_row_body(
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
+        editing: crate::timeline::editing_feature(app) == Some(id),
+        recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
-        dim: rolled,
+        dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
         error: error.is_some(),
         warning: warning.is_some(),
@@ -1262,8 +1264,10 @@ fn feature_row_body(
     crate::ui_kit::Container::show_tooltip(response.id, tooltip, |ui| {
         // The tooltip the bottom History shows, so the two stay identical (#14027); written only
         // while it shows.
-        let transfer = app.session.doc.feature(id).and_then(|f| crate::timeline::transfer_tip(&app.session.doc, &f.kind));
-        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let doc = &app.session.doc;
+        let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
+        let label = doc.feature(id).map(|f| crate::timeline::type_label(f.kind.default_name_kind())).unwrap_or_default();
+        crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);
@@ -1304,9 +1308,15 @@ fn feature_row_body(
     }
     if crate::ui_kit::Menu::context_active(&response) {
         let mut menu = crate::timeline::feature_items(app, id);
-        // Folder selection actions belong to this History layout; the remaining feature actions
-        // reuse the same definitions as the bottom History and Browser.
-        menu.retain(|item| !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"));
+        // The folder entries come with the other selection actions below, which also act on the
+        // folders picked with the features; the remaining feature actions reuse the same
+        // definitions as the bottom History and Browser.
+        menu.retain(|item| {
+            !matches!(
+                item.id.as_str(),
+                "ui.groupFeatures" | "ui.moveToFolder" | "timeline.move_to_group" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"
+            )
+        });
         for item in &mut menu {
             if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
                 item.label = if *suppressed { "Unsuppress Feature" } else { "Suppress Feature" }.into();
@@ -1319,7 +1329,7 @@ fn feature_row_body(
             roll.label = "Roll Back Here".into();
         }
         let delete_at = menu.iter().position(|item| item.id == "ui.deleteFeatures").unwrap_or(menu.len());
-        let selection = selection_items(app, groups, true);
+        let selection = selection_items(app, true);
         menu.splice(delete_at..delete_at, selection);
         menu.extend(crate::timeline::delete_after_marker_item(app, id, index, marker, None));
         if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &menu) {
@@ -1338,6 +1348,17 @@ fn feature_row_body(
 mod tests {
     use super::*;
     use crate::scenario::{Harness, handle_at};
+
+    /// The folder a `timeline.group` reply made.
+    trait Made {
+        fn folder(&self) -> ObjectId;
+    }
+
+    impl Made for serde_json::Value {
+        fn folder(&self) -> ObjectId {
+            ObjectId::from_json(&self["group"]).unwrap()
+        }
+    }
 
     #[test]
     fn history_folder_delete_tooltip_uses_the_language() {
@@ -1394,8 +1415,8 @@ mod tests {
         let mut harness = Harness::new();
         harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
         harness.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "name": "Base", "body_name": "Plate"})).unwrap();
-        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Base"]})).unwrap()["group"].as_u64().unwrap();
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap()["group"].as_u64().unwrap();
+        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Base"]})).unwrap().folder();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap().folder();
         crate::timeline_folders::set_open(&mut harness.app, inner, false);
         crate::timeline_folders::set_open(&mut harness.app, outer, false);
         harness.frames(4);
@@ -1566,8 +1587,8 @@ mod tests {
             .app
             .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Loose"}))
             .unwrap();
-        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap()["group"].as_u64().unwrap();
-        let destination = harness.app.run("timeline.group", json!({"name": "Destination"})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap().folder();
+        let destination = harness.app.run("timeline.group", json!({"name": "Destination"})).unwrap().folder();
         harness.frames(4);
 
         harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
@@ -1589,34 +1610,39 @@ mod tests {
 
     #[test]
     fn vertical_folder_drop_targets_follow_each_available_indent_level() {
-        let inside = VerticalSlot { y: 40.0, position: 1, group: Some(7), indent_group: None };
-        let at_end = VerticalSlot { y: 60.0, position: 2, group: None, indent_group: Some(3) };
+        let g = ObjectId::numbered;
+        let inside = VerticalSlot { y: 40.0, position: 1, group: Some(g(7)), indent_group: None };
+        let at_end = VerticalSlot { y: 60.0, position: 2, group: None, indent_group: Some(g(3)) };
         let folder_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 20.0));
         let groups = vec![
-            solidcraft_engine::doc::TimelineGroup { id: 1, name: "Outer".into(), parent: None, features: vec![], joints: vec![] },
-            solidcraft_engine::doc::TimelineGroup { id: 2, name: "Middle".into(), parent: Some(1), features: vec![], joints: vec![] },
-            solidcraft_engine::doc::TimelineGroup { id: 3, name: "Inner".into(), parent: Some(2), features: vec![], joints: vec![] },
-            solidcraft_engine::doc::TimelineGroup { id: 7, name: "Target".into(), parent: None, features: vec![], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup { id: g(1), name: "Outer".into(), parent: None, features: vec![], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup { id: g(2), name: "Middle".into(), parent: Some(g(1)), features: vec![], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup { id: g(3), name: "Inner".into(), parent: Some(g(2)), features: vec![], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup { id: g(7), name: "Target".into(), parent: None, features: vec![], joints: vec![] },
         ];
 
         assert_eq!(
-            vertical_drop_group(pos2(80.0, 10.0), at_end, &[(folder_rect, 7)], &groups, 0.0, 80.0, None),
-            Some(7),
+            vertical_drop_group(pos2(80.0, 10.0), at_end, &[(folder_rect, g(7))], &groups, 0.0, 80.0, None),
+            Some(g(7)),
             "dropping over a folder row"
         );
-        assert_eq!(vertical_drop_group(pos2(80.0, 40.0), inside, &[], &groups, 0.0, 80.0, None), Some(7), "dropping between expanded folder items");
-        assert_eq!(vertical_drop_group(pos2(20.0, 60.0), at_end, &[], &groups, 0.0, 0.0, None), None);
-        assert_eq!(vertical_drop_group(pos2(30.0, 60.0), at_end, &[], &groups, 0.0, 14.0, None), Some(1));
-        assert_eq!(vertical_drop_group(pos2(44.0, 60.0), at_end, &[], &groups, 0.0, 28.0, None), Some(2));
-        assert_eq!(vertical_drop_group(pos2(58.0, 60.0), at_end, &[], &groups, 0.0, 42.0, None), Some(3));
-
-        let same_inner_row = VerticalSlot { y: 80.0, position: 2, group: Some(3), indent_group: None };
         assert_eq!(
-            vertical_drop_group(pos2(44.0, 80.0), same_inner_row, &[], &groups, 0.0, -14.0, Some(3)),
-            Some(2),
+            vertical_drop_group(pos2(80.0, 40.0), inside, &[], &groups, 0.0, 80.0, None),
+            Some(g(7)),
+            "dropping between expanded folder items"
+        );
+        assert_eq!(vertical_drop_group(pos2(20.0, 60.0), at_end, &[], &groups, 0.0, 0.0, None), None);
+        assert_eq!(vertical_drop_group(pos2(30.0, 60.0), at_end, &[], &groups, 0.0, 14.0, None), Some(g(1)));
+        assert_eq!(vertical_drop_group(pos2(44.0, 60.0), at_end, &[], &groups, 0.0, 28.0, None), Some(g(2)));
+        assert_eq!(vertical_drop_group(pos2(58.0, 60.0), at_end, &[], &groups, 0.0, 42.0, None), Some(g(3)));
+
+        let same_inner_row = VerticalSlot { y: 80.0, position: 2, group: Some(g(3)), indent_group: None };
+        assert_eq!(
+            vertical_drop_group(pos2(44.0, 80.0), same_inner_row, &[], &groups, 0.0, -14.0, Some(g(3))),
+            Some(g(2)),
             "dragging left on the same row should outdent without vertical movement"
         );
-        assert_eq!(vertical_drop_bar_left(0.0, Some(2), &groups), 32.0, "the bar should begin before the target level's feature icon");
+        assert_eq!(vertical_drop_bar_left(0.0, Some(g(2)), &groups), 32.0, "the bar should begin before the target level's feature icon");
         let root_drag = DragItems { features: vec![9], groups: vec![], origin_x: 100.0, source_group: None };
         assert_eq!(drag_x(&root_drag, 114.0), 14.0, "every folder level should require the same 14-point drag");
     }
@@ -1630,7 +1656,7 @@ mod tests {
             .app
             .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Loose"}))
             .unwrap();
-        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Inside"]})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Inside"]})).unwrap().folder();
         harness.frames(4);
 
         let loose = handle_at("timeline:Loose").unwrap();
@@ -1650,7 +1676,7 @@ mod tests {
             .app
             .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Loose"}))
             .unwrap();
-        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap().folder();
         harness.frames(4);
 
         let folder = handle_at("timeline-folder:Folder").unwrap();
@@ -1684,7 +1710,7 @@ mod tests {
         harness.frames(4);
         harness.step(&json!({"click": {"handle": "timeline:Feature"}})).unwrap();
         harness.step(&json!({"click": {"handle": "timeline:Feature"}, "button": "right"})).unwrap();
-        harness.step(&json!({"widget": "Add to New Folder"})).unwrap();
+        harness.step(&json!({"widget": "New Folder"})).unwrap();
         harness.frames(2);
         harness.step(&json!({"key": "Enter"})).unwrap();
         let name = harness.app.session.doc.timeline_groups.first().unwrap().name.clone();
@@ -1709,7 +1735,7 @@ mod tests {
 
         harness.step(&json!({"click": {"handle": "timeline:Feature"}})).unwrap();
         harness.step(&json!({"click": {"handle": "timeline:Feature"}, "button": "right"})).unwrap();
-        harness.step(&json!({"widget": "Add to New Folder"})).unwrap();
+        harness.step(&json!({"widget": "New Folder"})).unwrap();
         harness.frames(2);
 
         let original = harness.app.session.doc.timeline_groups.first().unwrap().name.clone();
@@ -1786,7 +1812,7 @@ mod tests {
         let mut harness = Harness::new();
         harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
         harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Feature"})).unwrap();
-        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Feature"]})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Feature"]})).unwrap().folder();
         harness.frames(4);
 
         harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
@@ -1819,7 +1845,7 @@ mod tests {
 
         harness.step(&json!({"click": {"handle": "timeline:Feature"}})).unwrap();
         harness.step(&json!({"click": {"handle": "timeline:Feature"}, "button": "right"})).unwrap();
-        harness.step(&json!({"widget": "Add to New Folder"})).unwrap();
+        harness.step(&json!({"widget": "New Folder"})).unwrap();
         harness.frames(2);
 
         let original = harness.app.session.doc.timeline_groups.first().unwrap().name.clone();
@@ -1835,9 +1861,8 @@ mod tests {
         let mut harness = Harness::new();
         harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
         harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Feature"})).unwrap();
-        let root = harness.app.run("timeline.group", json!({"name": "Root"})).unwrap()["group"].as_u64().unwrap();
-        let child =
-            harness.app.run("timeline.group", json!({"name": "Child", "parent": root, "features": ["Feature"]})).unwrap()["group"].as_u64().unwrap();
+        let root = harness.app.run("timeline.group", json!({"name": "Root"})).unwrap().folder();
+        let child = harness.app.run("timeline.group", json!({"name": "Child", "parent": root, "features": ["Feature"]})).unwrap().folder();
         harness.frames(4);
         harness.step(&json!({"click": {"handle": "timeline-folder:Child"}})).unwrap();
         harness.step(&json!({"key": "Delete"})).unwrap();
@@ -1865,8 +1890,8 @@ mod tests {
         for name in ["A", "B", "C"] {
             h.app.run("joint.as_built", json!({"type":"rigid", "a":0, "b":"Part", "name":name})).unwrap();
         }
-        let outer = h.app.run("timeline.group", json!({"name":"Outer", "features":["Profile"]})).unwrap()["group"].as_u64().unwrap();
-        let first = h.app.run("timeline.group", json!({"name":"First", "joints":["A"], "parent":outer})).unwrap()["group"].as_u64().unwrap();
+        let outer = h.app.run("timeline.group", json!({"name":"Outer", "features":["Profile"]})).unwrap().folder();
+        let first = h.app.run("timeline.group", json!({"name":"First", "joints":["A"], "parent":outer})).unwrap().folder();
         h.app.run("timeline.group", json!({"name":"Second", "joints":["C"], "parent":outer})).unwrap();
         h.app.run("timeline.group", json!({"name":"Nested", "joints":["B"], "parent":first})).unwrap();
         h.frames(4);
@@ -1913,7 +1938,7 @@ mod tests {
             let params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name});
             harness.app.run("solid.box", params).unwrap();
         }
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Inside"]})).unwrap()["group"].as_u64().unwrap();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Inside"]})).unwrap().folder();
         harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Nested"], "parent": outer})).unwrap();
         harness.frames(4);
         let suppressed = |harness: &Harness| {
@@ -1946,7 +1971,7 @@ mod tests {
             let params = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name});
             harness.app.run("solid.box", params).unwrap();
         }
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Nested"]})).unwrap()["group"].as_u64().unwrap();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["Nested"]})).unwrap().folder();
         harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"], "parent": outer})).unwrap();
         harness.frames(4);
         let drawn = |harness: &Harness| harness.app.session.model.state().bodies.len();
@@ -1971,11 +1996,10 @@ mod tests {
         harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
         harness.app.run("component.create", json!({"name":"Part"})).unwrap();
         let joint = harness.app.run("joint.as_built", json!({"type":"rigid", "a":0, "b":"Part", "name":"Glue"})).unwrap()["joint"].as_u64().unwrap();
-        let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name":"Joints", "joints":[joint]})).unwrap().folder();
         harness.frames(4);
         harness.app.tree.picked_timeline_groups = vec![group];
-        let groups = harness.app.session.doc.timeline_groups.clone();
-        let roll = selection_items(&harness.app, &groups, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
+        let roll = selection_items(&harness.app, false).into_iter().find(|item| item.id == "ui.history.rollFolderBack");
         assert!(roll.is_some_and(|item| !item.enabled), "a joint folder is not a place to roll back to");
     }
 
@@ -2062,7 +2086,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["First", "Second"]})).unwrap()["group"].as_u64().unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["First", "Second"]})).unwrap().folder();
         harness.frames(4);
         harness.step(&json!({"click": {"handle": "timeline-folder-fold:Folder"}})).unwrap();
         let folder = handle_at("timeline-folder:Folder").unwrap();
@@ -2089,8 +2113,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"]})).unwrap()["group"].as_u64().unwrap();
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap()["group"].as_u64().unwrap();
+        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["Inside"]})).unwrap().folder();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap().folder();
         harness.frames(4);
         let loose_row = handle_at("timeline:Loose").unwrap();
 
@@ -2116,10 +2140,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["First", "Penultimate", "Last"]})).unwrap()["group"]
-            .as_u64()
-            .unwrap();
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap()["group"].as_u64().unwrap();
+        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["First", "Penultimate", "Last"]})).unwrap().folder();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "groups": [inner]})).unwrap().folder();
         harness.frames(4);
         harness.step(&json!({"click": {"handle": "timeline:Penultimate"}})).unwrap();
         harness.step(&json!({"click": {"handle": "timeline:Last"}, "ctrl": true})).unwrap();
@@ -2182,16 +2204,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["InnerFeature"]})).unwrap()["group"].as_u64().unwrap();
+        let inner = harness.app.run("timeline.group", json!({"name": "Inner", "features": ["InnerFeature"]})).unwrap().folder();
         let middle = harness
             .app
             .run("timeline.group", json!({"name": "Middle", "features": ["MiddleFirst", "MiddleLast"], "groups": [inner]}))
-            .unwrap()["group"]
-            .as_u64()
-            .unwrap();
-        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["OuterFeature"], "groups": [middle]})).unwrap()["group"]
-            .as_u64()
-            .unwrap();
+            .unwrap()
+            .folder();
+        let outer = harness.app.run("timeline.group", json!({"name": "Outer", "features": ["OuterFeature"], "groups": [middle]})).unwrap().folder();
         harness.frames(4);
         harness.step(&json!({"click": {"handle": "timeline:MiddleFirst"}})).unwrap();
         harness.step(&json!({"click": {"handle": "timeline:MiddleLast"}, "ctrl": true})).unwrap();
@@ -2225,7 +2244,7 @@ mod tests {
                 .unwrap();
         }
         harness.app.run("timeline.group", json!({"name": "Top", "features": ["TopFeature"]})).unwrap();
-        let middle = harness.app.run("timeline.group", json!({"name": "Middle", "features": ["MiddleFeature"]})).unwrap()["group"].as_u64().unwrap();
+        let middle = harness.app.run("timeline.group", json!({"name": "Middle", "features": ["MiddleFeature"]})).unwrap().folder();
         harness.app.run("timeline.group", json!({"name": "Bottom", "features": ["BottomFeature"]})).unwrap();
         harness.frames(4);
         let start = handle_at("timeline:MiddleFeature").unwrap();
@@ -2356,7 +2375,7 @@ mod tests {
         assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "creation order: {ys:?}");
         assert!(handle_at("timeline-sketches-fold:Block").is_none());
         let row = crate::scenario::rect_of("history:feature:Block").unwrap();
-        assert_eq!(row.height(), crate::ui_kit::TREE_ROW_HEIGHT);
+        assert_eq!(row.height(), crate::ui_kit::HistoryStyle::Names.height());
     }
 
     #[test]
@@ -2607,9 +2626,9 @@ mod tests {
     fn tangled_folders(h: &mut Harness) {
         let ids: Vec<u64> = h.app.session.doc.features.iter().map(|feature| feature.id).collect();
         let group = |id: u64, name: &str, parent: Option<u64>, features: Vec<u64>, joints: Vec<u64>| solidcraft_engine::doc::TimelineGroup {
-            id,
+            id: ObjectId::numbered(id),
             name: name.into(),
-            parent,
+            parent: parent.map(ObjectId::numbered),
             features,
             joints,
         };
@@ -2641,7 +2660,7 @@ mod tests {
                 sketch && table.has_patterns[index],
                 sketch
                     && (crate::sketch_pattern_tree::has_patterns(app, feature.0)
-                        || crate::sketch_link_tree::has_links(app, feature.0)
+                        || (app.preferences.history_sketch_contents && crate::sketch_link_tree::has_links(app, feature.0))
                         || crate::sketch_group_tree::has_groups(app, feature.0))
             );
         }
@@ -2672,7 +2691,8 @@ mod tests {
         assert_eq!(table.trailing, trailing.into_iter().map(index_of).collect::<Vec<_>>());
         // Every combination of closed folders (and a stale key for the missing parent), with
         // and without the listed sketches shown.
-        let keys: Vec<String> = groups.iter().map(|group| group.id).chain([4242]).map(|id| format!("timeline_group:{id}")).collect();
+        let keys: Vec<String> =
+            groups.iter().map(|group| group.id).chain([ObjectId::numbered(4242)]).map(|id| format!("timeline_group:{id}")).collect();
         let hosts: Vec<String> = table.rows.rows.iter().filter(|row| !row.listed.is_empty()).map(|row| sketches_key(row.feature)).collect();
         let kept = (h.app.tree.history_folds.clone(), h.app.tree.expanded.clone());
         for closed in 0..(1u32 << keys.len()) {
@@ -2883,7 +2903,7 @@ mod tests {
                 let mut next = doc.next_id.max(1_000_000);
                 let mut previous = None;
                 for (k, chunk) in ids.chunks(20).take(120).enumerate() {
-                    let id = next;
+                    let id = ObjectId::numbered(next);
                     next += 1;
                     let parent = if k % 4 == 3 { previous } else { None };
                     doc.timeline_groups.push(solidcraft_engine::doc::TimelineGroup {

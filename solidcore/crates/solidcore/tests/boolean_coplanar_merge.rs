@@ -117,15 +117,18 @@ fn interleaved_grids_union(n: u32) -> (u64, [usize; 3]) {
 
 /// Joining two woven grids whose bottoms are each one face imprints every crossing of a
 /// strip of one with a strip of the other in both bottoms; each imprint splits a bottom
-/// face and classifies what is still to be imprinted there on its two parts: 61 and 288
-/// points for 4 x 4 and 8 x 8 strips, about four times for four times the crossings.
+/// face and classifies what is still to be imprinted there on its two parts: 61 and 286
+/// points for 4 x 4 and 8 x 8 strips, about four times for four times the crossings. (288
+/// before an edge definition lying along the edge that splits a bottom followed its imprinted
+/// end vertices to the new part, tangency-labs/solidcore#3700: the 8 x 8 join then classifies
+/// two points fewer on its later splits, with the same faces, edges and vertices.)
 /// Upstream's `UpdateFaces` also classified every coincident proto edge of every proto face
 /// on the split face, all of them on the one bottom: 226 and 8265 points, 37 times for four
 /// times the crossings. A woven panel of 144 strips spent most of its joins' time there.
 #[test]
 fn interleaved_grids_on_one_plane_classify_no_coincident_edges_at_face_splits() {
     let counts = [4, 8].map(interleaved_grids_union);
-    assert_eq!(counts.map(|c| c.0), [61, 288]);
+    assert_eq!(counts.map(|c| c.0), [61, 286]);
     assert_eq!(counts.map(|c| c.1), [[66, 219, 146], [226, 819, 546]]);
 }
 
@@ -308,5 +311,84 @@ fn shifted_shelf_join_succeeds_across_coincidence_tolerance_window() {
                 "d={d:e}: vertex {p:?} is {dist:e} off operand planes (max {max_v_dist:e})"
             );
         }
+    }
+}
+
+/// A `2 n` x `2 n` x 1 plate less one tool of `n` x `n` separate cylinders of radius 0.5, 2
+/// apart, whose ends lie on the plate's faces, and with `ball` a ball of radius 0.7 between
+/// four of them, centred halfway up the plate: checked valid at Level 2 and of the exact
+/// volume. The definitions the imprint looked at after the splits of the plate's two faces
+/// ([`solidcore::kernel::WorkCounters::split_face_definitions`]), and the pairs of faces the
+/// check for hairline strips compared
+/// ([`solidcore::kernel::WorkCounters::strip_face_pairs`]).
+fn holed_plate_work(n: u32, ball: bool) -> (u64, u64) {
+    use solidcore::boolean::api_brep::{boolean_difference, combine_disjoint_breps};
+    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere};
+
+    let mut k = Kernel::default();
+    let side = 2.0 * f64::from(n);
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), side, side, 1.0).unwrap();
+    let mut pins = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let at = Point3::new(1.0 + 2.0 * f64::from(i), 1.0 + 2.0 * f64::from(j), 0.0);
+            pins.push(create_cylinder(&mut k, at, 0.5, 1.0).unwrap());
+        }
+    }
+    if ball {
+        pins.push(create_sphere(&mut k, Point3::new(2.0, 2.0, 0.5), 0.7).unwrap());
+    }
+    let tool = combine_disjoint_breps(&mut k, pins).unwrap();
+    k.work_counters.reset();
+    let mut cut = boolean_difference(&mut k, plate, tool).unwrap();
+    let looked_at = k.work_counters.split_face_definitions();
+    let compared = k.work_counters.strip_face_pairs();
+    let lines = check_brep(&mut k, &mut cut, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{n} x {n}: {lines:?}");
+    let faces = 6 + (n * n) as usize + usize::from(ball);
+    assert_eq!(get_faces(&cut).unwrap().len(), faces);
+    let volume = brep_volume_default(&k, &mut cut, 1e-9).unwrap();
+    let mut exact = side * side - f64::from(n * n) * std::f64::consts::FRAC_PI_4;
+    if ball {
+        // the ball between two planes 0.5 either side of its centre
+        exact -= std::f64::consts::PI * (0.7 * 0.7 - 1.0 / 12.0);
+    }
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "{n} x {n}: volume {volume}, exact {exact}"
+    );
+    println!(
+        "{n} x {n} holes: {looked_at} definitions looked at after face splits, {compared} \
+         pairs of faces compared for strips"
+    );
+    (looked_at, compared)
+}
+
+/// tangency-labs/solidcraft#35333: each rim of a hole splits a face of the plate, and no
+/// split can move another hole's definitions, so a split looks at its own hole's vertex
+/// definition and at no other. With N holes there are 2 N splits; every split looked at all
+/// 2 N definitions but the edge it imprints, 2 N (2 N - 1) in all.
+#[test]
+fn a_rim_looks_only_at_the_definitions_its_split_can_move() {
+    let looked_at = [4, 8].map(|n| holed_plate_work(n, false).0);
+    assert_eq!(looked_at, [2 * 16, 2 * 64]);
+}
+
+/// tangency-labs/solidcraft#35333: no face of a square plate can be a hairline strip of a wall
+/// of a pin that stands square on it, nor the other way round, which the kinds and directions of
+/// the surfaces tell. Each face that was classified compared itself with every face of the other
+/// body, so the pairs grew with the square of the holes.
+#[test]
+fn pins_square_to_a_plate_are_not_compared_with_it_for_strips() {
+    let compared = [4, 8].map(|n| holed_plate_work(n, false).1);
+    assert_eq!(compared, [0, 0]);
+    // the control: with a ball among the pins, which no kind or direction rules out against
+    // the plate, each piece the rims cut from the plate's two faces is compared with the ball
+    for n in [4, 8] {
+        let (_, compared) = holed_plate_work(n, true);
+        let pieces = u64::from(2 * n * n);
+        assert!(compared >= pieces, "{n} x {n}: {compared} pairs compared");
     }
 }

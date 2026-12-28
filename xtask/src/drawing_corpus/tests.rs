@@ -60,14 +60,15 @@ fn generator_reproduces_drawing_l0_manifest_deterministically() {
     let tier = root.join(DEFAULT_MANIFEST);
     let out = unique_temp_dir("l0-regen");
 
-    let output = match std::process::Command::new("python3").arg(&script).arg(&out).arg("--tier").arg(&tier).output() {
+    // The same Python lookup as the icon tools: on Windows `python3` is often missing.
+    let Some((program, prefix)) = crate::icons::python().ok().and_then(|python| python.split_first()) else {
+        eprintln!("SKIP generator_reproduces_drawing_l0_manifest_deterministically: no Python 3.11+ found");
+        let _ = std::fs::remove_dir_all(&out);
+        return;
+    };
+    let output = match std::process::Command::new(program).args(prefix).arg(&script).arg(&out).arg("--tier").arg(&tier).output() {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("SKIP generator_reproduces_drawing_l0_manifest_deterministically: python3 not found");
-            let _ = std::fs::remove_dir_all(&out);
-            return;
-        }
-        Err(e) => panic!("failed to invoke python3: {e}"),
+        Err(e) => panic!("failed to invoke {program}: {e}"),
     };
     assert!(
         output.status.success(),
