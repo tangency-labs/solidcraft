@@ -199,7 +199,7 @@ fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64, ren
 }
 
 /// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
-fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
+pub(super) fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
     doc.feature(maker).is_some()
         && doc.feature(b.feature).is_some_and(
             |f| matches!(&f.kind, FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. } if *body == b.name),
@@ -653,12 +653,12 @@ pub(super) struct Words {
     pub gone: &'static str,
 }
 
-const MARKUP: Words = Words { renamed: true, on_it: " it was on", done: "marked", gone: "was deleted or replaced" };
+pub(super) const MARKUP: Words = Words { renamed: true, on_it: " it was on", done: "marked", gone: "was deleted or replaced" };
 
 /// Why a face, edge or body that is not in the model is hidden rather than gone: the features
 /// that make it are all still in the design, and the history marker, a suppression or another
 /// configuration leaves one of them out. `None`: it is gone.
-fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str, words: &Words) -> Option<String> {
+pub(super) fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str, words: &Words) -> Option<String> {
     let doc = &s.doc;
     let mut out = None;
     for id in features.iter().filter(|id| **id != 0) {
