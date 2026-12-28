@@ -46,11 +46,26 @@ fn action_link(kind: &str) -> bool {
     matches!(kind, "SERIAL_ACTION_METHOD" | "CONCURRENT_ACTION_METHOD" | "ACTION_METHOD_RELATIONSHIP")
 }
 
+/// A complex instance can start with ACTION_METHOD or ACTION_METHOD_RELATIONSHIP.
+/// Find the task constituent even then, but never decode its partial parameter list.
+fn task_kind(entity: &Entity) -> &str {
+    if !entity.is_complex() {
+        return entity.name();
+    }
+    entity
+        .records
+        .iter()
+        .map(|record| record.name.as_str())
+        .filter(|kind| method(kind) || link(kind))
+        .min_by_key(|kind| *kind == "TASK_ELEMENT")
+        .unwrap_or_else(|| entity.name())
+}
+
 /// One end must be a task. These generic action relationships also occur in files
 /// without work instructions. Do not copy their conditions or documents into the report.
 fn joins_task(ex: &Exchange, entity: &Entity) -> bool {
     action_link(entity.name())
-        && entity.params().iter().skip(2).take(2).filter_map(Param::as_ref_id).filter_map(|id| ex.get(id)).any(|e| method(e.name()))
+        && entity.params().iter().skip(2).take(2).filter_map(Param::as_ref_id).filter_map(|id| ex.get(id)).any(|e| method(task_kind(e)))
 }
 
 #[derive(Default)]
@@ -62,7 +77,7 @@ pub(super) struct Index {
 impl Index {
     /// Called in the structural index pass. Other files need no additional scan.
     pub(super) fn observe(&mut self, id: u64, entity: &Entity) {
-        let kind = entity.name();
+        let kind = task_kind(entity);
         if method(kind) || link(kind) {
             self.found = true;
         } else if !matches!(
@@ -95,10 +110,14 @@ impl Index {
         let mut wanted = BTreeSet::new();
         for id in self.ids {
             let Some(entity) = ex.get(id) else { continue };
-            let kind = entity.name();
+            let kind = task_kind(entity);
             let p = entity.params();
-            let task =
-                |param: &Param| param.as_ref_id().and_then(|i| ex.get(i)).is_some_and(|e| method(e.name()) || link(e.name()) || joins_task(ex, e));
+            let task = |param: &Param| {
+                param.as_ref_id().and_then(|i| ex.get(i)).is_some_and(|e| {
+                    let kind = task_kind(e);
+                    method(kind) || link(kind) || joins_task(ex, e)
+                })
+            };
             let relevant = match kind {
                 "APPLIED_ACTION_METHOD_ASSIGNMENT" => p.first().is_some_and(task),
                 "RELATIONSHIP_CONDITION" | "APPLIED_DOCUMENT_REFERENCE" => {
@@ -129,7 +148,7 @@ impl Index {
             if duplicates.contains(&id) {
                 return Err("a task or a referenced record has a duplicate entity number");
             }
-            let mut row = StepTaskRecord { id, kind: e.name().to_owned(), ..Default::default() };
+            let mut row = StepTaskRecord { id, kind: task_kind(e).to_owned(), ..Default::default() };
             if e.is_complex() {
                 row.issues.push("complex task record not interpreted".into());
             } else {
@@ -138,7 +157,7 @@ impl Index {
             for (&target, field) in row.references.iter().flat_map(|(key, ids)| ids.iter().map(move |id| (id, key.as_str()))) {
                 match ex.get(target) {
                     None => row.issues.push(format!("missing {field} #{target}")),
-                    Some(item) if accepts(&row.kind, field, item.name()) => {
+                    Some(item) if accepts(&row.kind, field, task_kind(item)) => {
                         if !rows.contains_key(&target) {
                             wanted.insert(target);
                         }

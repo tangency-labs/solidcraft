@@ -147,6 +147,12 @@ entity type (`kind`), literal attributes (`text`), named links (`references`) an
 `issues`. Links contain one number or the members of a set in number order. The numbers
 belong to the source file, including when you split an assembly into separate designs.
 
+For a STEP XML assembly, each selected STEP text file contributes its records once,
+even when several parts use it. Each record includes `source_file`, the path relative to
+the assembly. Look up a reference by that same path and the referenced number. For example,
+record 42 in `left/part.stp` is separate from record 42 in `right/part.stp`. A standalone
+STEP file omits `source_file`.
+
 Follow `relating_method` and `related_method` to see which steps a relationship joins.
 A condition names the relationships it applies to. For example, two checks can share
 a predecessor and a successor. Listing check A first adds no dependency on A to check B.

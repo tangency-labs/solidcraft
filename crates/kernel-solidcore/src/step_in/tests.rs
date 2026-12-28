@@ -4795,6 +4795,26 @@ fn step_tasks_report_cycles_broken_branches_and_older_editions_without_losing_th
 }
 
 #[test]
+fn step_tasks_diagnose_a_task_after_the_first_record_of_a_complex_instance() {
+    let records = "#90001=(ACTION_METHOD('Check',$,'','')TASK_ELEMENT()TASK_STEP());";
+    let imp = step_import(&task_file(records)).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.step_tasks.len(), 1);
+    let task = &imp.step_tasks[0];
+    assert_eq!((task.id, task.kind.as_str()), (90001, "TASK_STEP"));
+    assert_eq!(task.issues, ["complex task record not interpreted"]);
+    assert!(task.text.is_empty() && task.references.is_empty());
+    assert!(imp.warnings.iter().any(|w| w.contains("work instructions")));
+
+    // A reference can still identify the task without interpreting the instruction.
+    let linked = format!("{records}\n#90002=ACTION_METHOD_ROLE('target',$);\n#90003=APPLIED_ACTION_METHOD_ASSIGNMENT(#90001,#90002,(#50));");
+    let imp = step_import(&task_file(&linked)).unwrap();
+    let assignment = imp.step_tasks.iter().find(|r| r.id == 90003).unwrap();
+    assert_eq!(assignment.references["assigned_action_method"], [90001]);
+    assert!(assignment.issues.is_empty());
+}
+
+#[test]
 fn step_tasks_omit_an_ambiguous_or_excessive_graph_without_losing_geometry() {
     let repeated = format!("{INSPECTION}\n#90102=TASK_STEP('Other',$,'','');");
     let excessive = format!("#801=TASK_STEP('Check',$,'','{}');", "x".repeat((1 << 20) + 1));

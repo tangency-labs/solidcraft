@@ -38,7 +38,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
+use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, StepTask, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
     PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
@@ -1056,19 +1056,7 @@ fn add_read_step(
         split_files: None,
         surface_bodies,
         representations: sf.import.representations.iter().map(Into::into).collect(),
-        step_tasks: sf
-            .import
-            .step_tasks
-            .iter()
-            .map(|record| crate::schema::insert_step::StepTask {
-                id: record.id,
-                kind: record.kind.clone(),
-                text: record.text.clone(),
-                references: record.references.clone(),
-                cycle: record.cycle.clone(),
-                issues: record.issues.clone(),
-            })
-            .collect(),
+        step_tasks: sf.import.step_tasks.iter().map(|record| StepTask::from_record(record, None)).collect(),
         step_import: matches!(options.reader, solidcraft_io::StepReader::SolidCraft).then(|| StepImportHeader {
             file_name: sf.import.file_name.clone(),
             time_stamp: sf.import.time_stamp.clone(),
@@ -3521,7 +3509,7 @@ struct ImportedFile {
     #[serde(default)]
     representations: Vec<crate::schema::insert_step::StepRepresentation>,
     #[serde(default)]
-    step_tasks: Vec<crate::schema::insert_step::StepTask>,
+    step_tasks: Vec<StepTask>,
     #[serde(default)]
     pmi: Option<crate::schema::insert_step::PmiRead>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
@@ -8429,6 +8417,7 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(out["bodies"].as_array().unwrap().len(), 1);
             let tasks = out["step_tasks"].as_array().unwrap();
             assert_eq!(tasks.len(), 4);
+            assert!(tasks.iter().all(|task| task.get("source_file").is_none()));
             assert_eq!(tasks[2]["references"]["related_method"], json!([90002]));
             assert_eq!(tasks[3]["references"]["applicable_relationships"], json!([90003]));
             assert_eq!(tasks[3]["text"]["condition_description"], "solid.box");

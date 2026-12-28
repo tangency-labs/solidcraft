@@ -487,6 +487,9 @@ pub struct StepInserted {
 /// A supplied task, relationship, condition or target. References never denote design objects.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StepTask {
+    /// For STEP XML, the selected part file relative to the assembly. All references stay in that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
     /// Part 21 entity number within this file.
     pub id: u64,
     /// STEP entity type, including the distinction between concurrent and simultaneous groups.
@@ -500,6 +503,20 @@ pub struct StepTask {
     pub cycle: Option<String>,
     /// Missing and unsupported references or invalid records. Conditions are never evaluated.
     pub issues: Vec<String>,
+}
+
+impl StepTask {
+    pub(crate) fn from_record(record: &solidcraft_kernel::api::import::StepTaskRecord, source_file: Option<&str>) -> Self {
+        Self {
+            source_file: source_file.map(str::to_owned),
+            id: record.id,
+            kind: record.kind.clone(),
+            text: record.text.clone(),
+            references: record.references.clone(),
+            cycle: record.cycle.clone(),
+            issues: record.issues.clone(),
+        }
+    }
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
