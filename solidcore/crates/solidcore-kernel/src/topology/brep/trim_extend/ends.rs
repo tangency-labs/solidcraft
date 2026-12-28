@@ -131,7 +131,7 @@ fn out_at(k: &Kernel, u: &Use, at_end: bool, normal: Vec3) -> Result<Vec3> {
 }
 
 /// The B-spline a curve is, or a conic's.
-fn spline_of(c: &Curve) -> Result<&NurbCurve> {
+pub(super) fn spline_of(c: &Curve) -> Result<&NurbCurve> {
     c.b_spline_base()
         .ok_or_else(|| unsupported("an edge that is no line, conic or spline"))?
         .nurb_ref()

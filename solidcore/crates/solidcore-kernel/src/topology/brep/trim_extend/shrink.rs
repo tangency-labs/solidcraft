@@ -91,9 +91,11 @@ use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 
 mod crossings;
+mod heights;
 mod one_curve;
 
-use crossings::{crosses_nothing, folds_from, no_corner, pieces_of, MovedLoop};
+use crossings::{crosses_nothing, folds_from, no_corner, MovedLoop};
+use heights::{comes_back, rises_past, swings_away};
 use one_curve::parts_a_curve;
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
@@ -538,8 +540,29 @@ impl Met {
 /// they share, bends between there and its parameter `to`: `Some(true)` the way the picked edge
 /// moves, `step`, `Some(false)` away from it. The first of a few points of it, nearest `v` first,
 /// off the line across `step` by more than the tolerance says; where none is (the start of a
-/// round, split off short), the way it runs at `to`. `None` for one that runs straight on.
+/// round, split off short), the way it runs at `to`. One that these say goes the edge's way, but
+/// that swings away between them first, bends away ([`swings_away`]; `along` is the cosine of the
+/// angle between `step` and the way it leaves `v`). `None` for one that runs straight on.
 fn bends_along(
+    k: &Kernel,
+    nb: &Use,
+    before: bool,
+    to: f64,
+    (v, step): (Point3, Vec3),
+    along: f64,
+    tol: f64,
+) -> Result<Option<bool>> {
+    let way = way_along(k, nb, before, to, (v, step), tol)?;
+    if way != Some(true) || is_straight(&nb.curve, tol)? {
+        return Ok(way);
+    }
+    let from = shared_end(nb, before);
+    let away = swings_away(k, &nb.curve, [from, to], (v, step), along, tol)?;
+    Ok(Some(!away))
+}
+
+/// [`bends_along`] by the points read alone.
+fn way_along(
     k: &Kernel,
     nb: &Use,
     before: bool,
@@ -598,17 +621,27 @@ fn way_to(
 
 /// Whether the edge `u`, passed by the moved edge without meeting it, turns back on its way to its
 /// far end `w`, where the edge moves along `step`: part of it lies farther that way than `w` (a
-/// round groove). Read at its ends and knots and between them ([`pieces_of`]).
+/// round groove). Enclosed ([`rises_past`]).
 fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bool> {
-    if is_straight(&u.curve, tol)? {
-        return Ok(false);
-    }
-    for t in pieces_of(k, &u.curve, &u.interval)? {
-        if (u.curve.evaluate_point(k, t)? - w).dot(step) > tol {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &u.interval, (w, step), tol)?)
+}
+
+/// Whether the edge `u` dips on the way from the corner the walk reaches it at to its parameter
+/// `to` ([`comes_back`]): it goes the way a straight edge on a plane moves, `step`, from the picked
+/// edge's vertex `v`, and comes back. The moved edge meets the dip on its way, and what lies past
+/// it would go with the strip, though the edge meets the moved one again farther on. `later`: not
+/// the first edge walked.
+fn dips(
+    k: &Kernel,
+    u: &Use,
+    before: bool,
+    to: f64,
+    from: (Point3, Vec3),
+    later: bool,
+    tol: f64,
+) -> Result<bool> {
+    let start = shared_end(u, before);
+    Ok(!is_straight(&u.curve, tol)? && comes_back(k, &u.curve, [start, to], from, later, tol)?)
 }
 
 /// What the moved edge `moved`, whose end `end` (its parameter `end_t`) the picked edge's vertex
@@ -619,7 +652,8 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// inner corner's; one the moved edge meets is cut there; one passed (shorter than the distance:
 /// a chamfer, a round at the corner, a groove's side) goes. `None` where it
 /// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
-/// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
+/// which the edge can be pulled back up to), or, for a `straight` one on a plane, one that
+/// [`dips`] before the moved edge meets it. `carry` makes the piece the moved edge is carried on
 /// by, of a length of `reaches` ([`cut`]) of the length walked, the neighbour's with it: no point
 /// of the neighbour lies farther along the surface from the moved edge's end than that and the
 /// distance the end moved. A corner past a short edge is read by the chord to the moved edge
@@ -629,7 +663,7 @@ fn side_met(
     round: &[Use],
     before: bool,
     (v, step): (Point3, Vec3),
-    moved: &Curve,
+    (moved, straight): (&Curve, bool),
     (end, end_t): (Point3, f64),
     carry: impl Fn(f64) -> Result<Curve>,
     reaches: impl Fn(f64) -> Vec<f64>,
@@ -670,16 +704,19 @@ fn side_met(
             &reaches(walked),
             tol,
         )?;
+        let far = shared_end(u, !before);
+        let to = found.as_ref().map_or(far, |c| c.on_neighbour);
         // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
         // bends the way the edge moves: up to the cut, or all of it
         if passed == 0 && along <= SMOOTH {
-            let far = shared_end(u, !before);
-            let to = found.as_ref().map_or(far, |c| c.on_neighbour);
-            if bends_along(k, u, before, to, (v, step), tol)? != Some(true) {
+            if bends_along(k, u, before, to, (v, step), along, tol)? != Some(true) {
                 return Err(unsupported(
                     "it runs on smoothly into the edge next to it, which never meets the moved edge",
                 ));
             }
+        }
+        if straight && dips(k, u, before, to, (v, step), passed > 0, tol)? {
+            return Ok(None);
         }
         if let Some(c) = found {
             return Ok(Some(Met::Cut(i, Box::new(c))));
@@ -1194,7 +1231,7 @@ fn once(
             &round,
             true,
             (v0, inward(v0, false)?),
-            &moved,
+            (&moved, straight),
             (m0, mt0),
             |reach| carry(m0, away0, reach),
             long,
@@ -1205,7 +1242,7 @@ fn once(
             &round,
             false,
             (v1, inward(v1, true)?),
-            &moved,
+            (&moved, straight),
             (m1, mt1),
             |reach| carry(m1, away1, reach),
             long,

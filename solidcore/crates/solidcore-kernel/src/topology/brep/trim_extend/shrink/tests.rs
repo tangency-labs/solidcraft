@@ -1313,3 +1313,134 @@ fn a_ruling_pulled_back_past_half_a_turn_is_cut_by_its_arcs() {
     let a = area(&k, &mut out.brep, out.face);
     assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
 }
+
+/// A sheet with the corners (0, 0), (20, 0), (20, 10) and (10, 10), the cubic x = 10 - 10t,
+/// y = 10 + `y`[0] t + `y`[1] t^2 + `y`[2] t^3 on from there to x = 0, and the side x = 0; or its mirror
+/// image in x = 0, where the edge y = 10 is reached from the other side.
+fn beside_a_cubic(k: &mut Kernel, [a, b, c]: [f64; 3], mirrored: bool) -> (Brep, FaceId) {
+    let side = if mirrored { -1.0 } else { 1.0 };
+    let line = |p: [f64; 2], q: [f64; 2]| flat([side * p[0], p[1]], [side * q[0], q[1]]);
+    let end = 10.0 + a + b + c;
+    // its Bezier points from its coefficients
+    let points = [
+        [10.0, 10.0],
+        [20.0 / 3.0, 10.0 + a / 3.0],
+        [10.0 / 3.0, 10.0 + 2.0 * a / 3.0 + b / 3.0],
+        [0.0, end],
+    ]
+    .map(|q| Point3::new(side * q[0], q[1], 0.0));
+    let outline = vec![
+        line([0.0, 0.0], [20.0, 0.0]),
+        line([20.0, 0.0], [20.0, 10.0]),
+        line([20.0, 10.0], [10.0, 10.0]),
+        Curve::from(crate::primitive::api_curves::create_curve(&points).unwrap()),
+        line([0.0, end], [0.0, 0.0]),
+    ];
+    sheet_of(k, &outline)
+}
+
+/// The next edge dips and comes back up, a lobe of the sheet under it past the dip: the edge
+/// y = 10 can be pulled back to the dip, not past it, where the lobe would go with the strip.
+/// y = 10 - 11.2t + 61t^2 - 50t^3 is least at t = (122 - sqrt(8164)) / 300 = 0.105484, 0.561367 down,
+/// between two quarters of its span, where it is read nowhere below its end, 9.8. y = 10 - 5.4t +
+/// 31.5t^2 - 30t^3 is 0.255 down at t = 0.1, 1.62 up at 0.6, and ends at 6.1: pulled back 1 the edge
+/// meets it again beyond the lobe. Pulled back 0.1 each is cut before its dip: the area is the
+/// integral's.
+#[test]
+fn an_edge_is_pulled_back_to_the_dip_of_the_next_one_not_past_it() {
+    let mut k = Kernel::default();
+    for (y, dip, left) in [
+        ([-11.2, 61.0, -50.0], 0.561_367, 221.328_713_581_5),
+        ([-5.4, 31.5, -30.0], 0.255, 201.989_949_125_6),
+    ] {
+        for mirrored in [false, true] {
+            let s = beside_a_cubic(&mut k, y, mirrored);
+            let at = [if mirrored { -15.0 } else { 15.0 }, 10.0];
+            let a = left_by(&mut k, &s, at, 0.1);
+            assert!((a - left).abs() < 1e-6, "{y:?} {mirrored}: {a} not {left}");
+            let e = edge_at(&k, &s.0, [at[0], at[1], 0.0]);
+            // (within the sheet's tolerance of the dip the two still meet)
+            let tol = s.0.tolerance();
+            match shrink_trim(&mut k, &s.0, s.1, &[e], 1.0) {
+                Err(SolidError::ExtendRefused {
+                    refusal: ExtendRefusal::PastFarSide,
+                    distance: Some(l),
+                    ..
+                }) => assert!(
+                    l < dip + 2.0 * tol && dip - l < 1e-6 + short_of(tol, 1.0),
+                    "{y:?} {mirrored}: {l}"
+                ),
+                other => panic!("{y:?} {mirrored}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+}
+
+/// The next edge starts along the edge y = 10 and swings up before it goes down: y = 10 + 0.42t^2 -
+/// 8.4t^3 is 1.56e-4 up at t = 1/30, fifteen of the sheet's tolerances. Pulled back 5 the edge meets it
+/// at t = 0.858, and at a sixteenth of the way there, the first point it is read at, it is down. What lies under it above y = 10 would go with the strip: refused, as an
+/// edge that runs on smoothly into one that bends away is.
+#[test]
+fn a_smooth_neighbour_that_first_swings_away_is_refused() {
+    let mut k = Kernel::default();
+    for mirrored in [false, true] {
+        let s = beside_a_cubic(&mut k, [0.0, 0.42, -8.4], mirrored);
+        let at = [if mirrored { -15.0 } else { 15.0 }, 10.0];
+        let why = unsupported_at(&mut k, &s, at, 5.0);
+        assert!(why.contains("smoothly"), "{why}");
+    }
+}
+
+/// A round that leans away from the side it follows by an angle of 0.008, as one drawn a little off
+/// does, and so rises 6.4e-5 over the side's line before it falls: it is the corner, not a lobe. The
+/// side from (20.144, 0) to (20, 18) pulled back 5 passes it: x = 20.144 - 0.008y - 5 sqrt(1.000064) for
+/// y from 0 to 20 is left, 401.28 - 100 sqrt(1.000064).
+#[test]
+fn a_round_a_little_off_its_side_is_passed() {
+    let mut k = Kernel::default();
+    let outline = vec![
+        flat([0.0, 0.0], [20.144, 0.0]),
+        flat([20.144, 0.0], [20.0, 18.0]),
+        arc(18.0, 18.0, 2.0, 0.0, 90.0),
+        flat([18.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let s = sheet_of(&mut k, &outline);
+    let a = left_by(&mut k, &s, [20.072, 9.0], 5.0);
+    let want = 401.28 - 100.0 * 1.000_064_f64.sqrt();
+    assert!((a - want).abs() < 1e-8, "{a} not {want}");
+}
+
+/// Heights along y of the cubic with y at 0, -11.2 / 3, 38.6 / 3, -0.2 (the dip of
+/// [`an_edge_is_pulled_back_to_the_dip_of_the_next_one_not_past_it`]), least at -0.561367: told to a
+/// quarter of the tolerance either side of that, and run either way.
+#[test]
+fn a_dip_between_the_points_read_is_told() {
+    let k = Kernel::default();
+    let points = [0.0, -11.2 / 3.0, 38.6 / 3.0, -0.2]
+        .iter()
+        .zip([0.0, 1.0, 2.0, 3.0])
+        .map(|(y, x)| Point3::new(x, *y, 0.0))
+        .collect::<Vec<_>>();
+    let c = Curve::from(crate::primitive::api_curves::create_curve(&points).unwrap());
+    let ivl = c.natural_interval();
+    let down = |y: f64| (Point3::new(0.0, y, 0.0), -Vec3::Y);
+    for (from, past) in [(-0.561, true), (-0.562, false), (-0.2, true)] {
+        let got = heights::rises_past(&k, &c, &ivl, down(from), 1e-5).unwrap();
+        assert_eq!(got, past, "{from}");
+    }
+    let (lo, hi) = (ivl.min(), ivl.max());
+    let at = |s: f64| lo + (hi - lo) * s;
+    // to before the dip, and past it; from the far end the lobe comes first, then the dip
+    for (over, from, later, back) in [
+        ([lo, at(0.1)], 0.0, false, false),
+        ([lo, at(0.12)], 0.0, false, true),
+        ([hi, at(0.12)], -0.2, false, false),
+        ([hi, lo], -0.2, false, true),
+        ([at(0.3), at(0.7)], 0.0, false, false),
+        ([at(0.3), at(0.7)], 0.0, true, true),
+    ] {
+        let got = heights::comes_back(&k, &c, over, down(from), later, 1e-5).unwrap();
+        assert_eq!(got, back, "{over:?} {later}");
+    }
+}
