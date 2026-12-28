@@ -2532,7 +2532,7 @@ fn far_points(body: &Body, long: &Body, grown: &GrownPast) -> Result<Vec<FarPoin
     let mut had = BTreeSet::new();
     for w in &body.record().vertices {
         let (v, p) = solidcore_ops::datum::nearest_vertex(r, w.point).map_err(|e| failed("far edge", e.to_string()))?;
-        if (Vec3::new(p[0], p[1], p[2]) - Vec3::new(w.point[0], w.point[1], w.point[2])).len() <= tol {
+        if solidcore_ops::measure::point_distance(p, w.point).map_err(|e| crate::body::ops_failure("far edge", e))?.value <= tol {
             had.insert(v);
         }
     }
