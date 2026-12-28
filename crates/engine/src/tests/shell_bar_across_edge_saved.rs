@@ -83,20 +83,31 @@ fn an_offset_face_after_the_shell_of_a_flush_boss_finds_its_wall_again() {
     opens_as_saved_and_rebuilds("shell-flush-boss-over-pocket-edge-then-offset-face-0.75.0.sc", "B", 12_352.739_816, 12_349.598_224);
 }
 
-/// #43175: the part of the issue, and the same with the boss over the pocket's corner. Both are
-/// hollow, with the volume by hand as above.
+/// #43175: the part of the issue, the same with the boss over the pocket's corner, and others beside
+/// it. Each is hollow, with the volume by hand as above.
 #[test]
 fn a_flush_boss_over_a_pocket_is_shelled_hollow() {
     let pi = std::f64::consts::PI;
-    for at in [[30, 23, 20], [39, 24, 20]] {
+    for (x, y, r, h, t) in [
+        (30.0, 23.0, 2.5, 4.0, 1.5),
+        (39.0, 24.0, 2.5, 4.0, 1.5),
+        (30.0, 24.0, 2.5, 8.0, 1.5),
+        (30.0, 25.0, 2.0, 6.0, 1.2),
+        (22.0, 20.0, 3.2, 8.0, 1.3),
+    ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
         run(&mut s, "solid.box", json!({"corner": [20, 15, 8], "length": 20, "width": 10, "height": 22, "operation": "cut", "targets": ["B"]}));
-        run(&mut s, "solid.cylinder", json!({"base": at, "axis": [0, 0, 1], "radius": 2.5, "height": 4, "operation": "join", "targets": ["B"]}));
-        run(&mut s, "solid.shell", json!({"body": "B", "faces": [[30, 0, 10]], "thickness": 1.5}));
-        let right = 45_600.0 + pi * 25.0 - (57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0) - pi;
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [x, y, 20], "axis": [0, 0, 1], "radius": r, "height": h, "operation": "join", "targets": ["B"]}),
+        );
+        run(&mut s, "solid.shell", json!({"body": "B", "faces": [[3, 0, 10]], "thickness": t}));
+        let hollow = (60.0 - 2.0 * t) * (40.0 - t) * (20.0 - 2.0 * t) - (20.0 + 2.0 * t) * (10.0 + 2.0 * t) * 12.0;
+        let right = 45_600.0 + pi * r * r * h - hollow - pi * (r - t) * (r - t) * (h - 2.0 * t);
         let got = volume(&mut s);
-        assert!((got - right).abs() < 1e-5, "boss at {at:?}: {got}, want {right}");
+        assert!((got - right).abs() < 1e-5, "boss at {x}, {y}, radius {r}, height {h}, wall {t}: {got}, want {right}");
     }
 }
 

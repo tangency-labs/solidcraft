@@ -17408,6 +17408,27 @@ fn shell_hollows_a_flush_boss_whichever_way_the_part_is_turned() {
     }
 }
 
+/// The first part of [`shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge`] as the app
+/// hands it over (`data/issue_43175_flush_boss_over_a_pocket_from_the_app.record.json`): the pocket's
+/// edge below the boss is a piece of the longer line it was cut from. By hand: 45600 + π·2.5²·4 of
+/// block and boss, less the block's hollow, 33718.5, and the boss's own, π·1²·1.
+#[test]
+fn shell_hollows_a_flush_boss_over_a_pocket_on_the_apps_body() {
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_43175_flush_boss_over_a_pocket_from_the_app.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let open = through(&b, &o, [3.0, 0.0, 10.0]);
+    shell(&b, &o, &[open], -1.5).unwrap();
+    let want = 45_600.0 + 25.0 * PI - 33_718.5 - PI;
+    let v = volume(&b);
+    assert!(rel(v, want) < 1e-9, "{v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// Where the hollow of a flush boss comes in behind the pocket's wall by more than a wall, the
 /// block's hollow runs up into it: the part of its circle past y = 26.5, from z = 18.5 to 21.5. Where
 /// only a sliver of it does, the shell may be refused, but the sliver is not left out in silence.

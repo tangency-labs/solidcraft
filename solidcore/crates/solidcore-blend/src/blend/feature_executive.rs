@@ -77,6 +77,8 @@
 //!   closed patches intersect. Their joint reconstruction checks the trimmed
 //!   intersection intervals on both faces and rejects isolated contacts with
 //!   retained faces away from the original rims.
+//! - **Planar caps.** Upstream bounds a planar cap by the loop edges' whole curves; the port
+//!   by the part of each on its edge (`cap_curves`, solidcraft#43175).
 //! - **Open base.** Upstream's `DoDefeature` returns success when a feature's base patch
 //!   could not be built, with the feature's faces cut out of the base and the hole open
 //!   (WR-656), for the caller to put back with `RestoreFeatures`.
@@ -2373,6 +2375,25 @@ fn edge_curves(b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
     Ok(out)
 }
 
+/// The curves of `edges` that bound a planar cap, each no longer than its edge.
+///
+/// Not upstream (solidcraft#43175): upstream takes the edges' curves whole. An edge cut by a
+/// boolean keeps the curve it was cut from, and a straight one's curve is a line without ends,
+/// so the curves did not join up and no cap was made. A closed edge's curve is taken as it is.
+fn cap_curves(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
+    let mut out = edge_curves(b, edges)?;
+    for (&e, (curve, interval)) in edges.iter().zip(&mut out) {
+        if curve.natural_interval() == *interval || edge::is_closed(b, e)? {
+            continue;
+        }
+        if let Some(cut) = edge::create_trimmed_nurbs_curve(k, b, e)? {
+            *interval = cut.natural_interval();
+            *curve = cut;
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the mid point of `e`'s curve lies on one of the loop curves
 /// (`DropPoint(.., SM_SO_INTERSECT)` within `tol`).
 fn on_loop_curve(k: &Kernel, b: &Brep, e: EdgeId, curves: &[LoopCurve], tol: f64) -> Result<bool> {
@@ -2553,7 +2574,7 @@ fn rebuild_brep(
     };
     match rebuild_type {
         RebuildBrepType::PlanarCap => {
-            let curves = edge_curves(source, loop_edges)?;
+            let curves = cap_curves(k, source, loop_edges)?;
             // not upstream (#3218): a cap no plane takes is the loop's limit
             planar_cap_rebuild(k, patch, &curves).map_err(|e| {
                 if e.is_unported_or_cancelled() {
@@ -2572,7 +2593,7 @@ fn rebuild_brep(
 }
 
 /// `SmFeatureExecutive::PlanarCapRebuild`: a planar face for each chain of the loop
-/// curves.
+/// curves ([`cap_curves`]).
 fn planar_cap_rebuild(k: &mut Kernel, patch: &mut Brep, loop_curves: &[LoopCurve]) -> Result<()> {
     let tol = patch.tolerance();
     crate::topology::brep::p2::set_tolerance(k, patch, tol, true, true)?;
