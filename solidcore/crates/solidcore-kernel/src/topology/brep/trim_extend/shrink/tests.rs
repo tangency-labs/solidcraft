@@ -1193,7 +1193,7 @@ fn the_first_crossing_of_a_dip_is_cut_or_refused() {
             let has = |t: f64| found.iter().any(|m| (m.0.x - x(t)).abs() < 1e-6);
             assert!(has(second), "{a} {mirrored}: {found:?}");
             assert!(has(a) || a < 0.1, "{a} {mirrored}: {found:?}");
-            let gone = 10.0 * d + 10.0 * (d * a - 2.0 * a.powi(3) / 3.0 + 2.5 * a.powi(4));
+            let gone = 10.0 * d + 10.0 * (d * a - 2.0 * a * a * a / 3.0 + 2.5 * a * a * a * a);
             match shrink_trim(&mut k, &s.0, s.1, &[e], d) {
                 Ok(mut out) => {
                     let left = area(&k, &mut out.brep, out.face);
