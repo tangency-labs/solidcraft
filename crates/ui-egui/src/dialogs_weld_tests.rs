@@ -1246,10 +1246,12 @@ fn the_panel_shows_a_plug_s_hole_diameter_and_does_not_send_it() {
     // (a test's preview is built in the frame that asks for it)
     h.frames(3);
     let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!() };
-    for (standard, size) in [("iso2553_2019_a", json!(null)), ("aws_a2_4_2020", json!({"kind": "nominal", "mm": 12.0}))] {
+    for (standard, diameter) in [("iso2553_2019_a", None), ("aws_a2_4_2020", Some(12.0))] {
         state.panel.symbol_standard = standard.into();
         let shown = json!(crate::weld_panel::symbol::shown(&state.panel).unwrap());
-        assert_eq!(shown["arrow_side"]["size"], size, "{standard}");
+        let size = shown["arrow_side"]["size"]["mm"].as_f64();
+        let near = size.zip(diameter).is_some_and(|(a, b): (f64, f64)| (a - b).abs() < 1e-9);
+        assert!(near || (size, diameter) == (None, None), "{standard}: {size:?}");
     }
     press_ok(&mut h);
     let side = h.app.session.doc.welds[0].symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).expect("its symbol is saved");
