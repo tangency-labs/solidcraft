@@ -2465,11 +2465,23 @@ fn solve_line_root(
             )
         }))
     };
-    // an offset's meeting from the line's foot's own parameters on the net ([`Net::foot`]),
-    // the grid's point nearest the line may lie a turn away on a thread's flank
+    // Start at the line's foot on the net when the line crosses it there. Minimising
+    // distance to the whole line can instead select a remote tangent contact, even
+    // when the crossing beside the vertex is regular. A tangent foot cannot seed
+    // Newton: in that case keep the grid's start near the line. This chooses a start,
+    // not a meeting; the new line still needs its full Krawczyk certificate below.
+    // Offsets keep their base-foot start (their parameters follow the base's, not
+    // the grid's nearest turn on a thread's flank).
     let first = |net: &Net| -> Result<Option<[f64; 3]>> {
-        if net.offset.is_some() {
-            if let Some([u, v]) = net.foot(mx0, None)? {
+        if let Some([u, v]) = net.foot(mx0, None)? {
+            let use_foot = net.offset.is_some()
+                || net
+                    .jet_near(Ivl::from(u), Ivl::from(v), mx0)?
+                    .is_some_and(|jet| {
+                        let det = dot(cross(jet.su, jet.sv), point(mu));
+                        det.lo > 0.0 || det.hi < 0.0
+                    });
+            if use_foot {
                 return Ok(net.at(u, v)?.map(|(p, _, _)| [u, v, (p - mx0).dot(mu)]));
             }
         }
@@ -2533,10 +2545,10 @@ fn solve_line_root(
 /// parameters; `mid` the same at the piece's middle, as numbers) meeting the net: the
 /// enclosure of `τ` at a meeting proved for every parameter of the piece, by Krawczyk's
 /// test on `G(u, v) − x0 − τ u = 0` (module docs), or `None`. `guess` carries the last root
-/// found from one call to the next (Newton's start; else the grid point nearest the line). The
-/// start only steers Newton to a root for Krawczyk's box: a carried start from another piece
-/// that leads nowhere is replaced by the grid's once, and what is proved is decided by the box
-/// alone.
+/// found from one call to the next (Newton's start; else the transverse foot or the grid
+/// point nearest the line, [`solve_line_root`]). The start only steers Newton to a root for
+/// Krawczyk's box: a carried start from another piece that leads nowhere is replaced by
+/// the foot/grid start once, and what is proved is decided by the box alone.
 ///
 /// # Errors
 ///
@@ -4341,6 +4353,110 @@ mod tests {
             tau.lo <= 2.0 && 2.0 <= tau.hi && tau.hi - tau.lo < 1e-9,
             "{tau:?}"
         );
+    }
+
+    /// The exact cubic x = 3t, y = 36(t - 1/3)(t - 1/2)^2, extruded over 0 <= z <= 2.
+    /// Its Bernstein controls are (0, -3), (1, 4), (2, -5), (3, 6). A line at y = 0
+    /// crosses at x = 1 and touches at x = 3/2. The grid's closest point to the whole
+    /// line is t = 1/2, so the old seed either refuses there or bounds the wrong root.
+    /// The transverse crossing at the foot must give tau = 0, including on the extension
+    /// at z = 2.1. A reflection/turn and exchanging u/v change neither criterion.
+    #[test]
+    fn a_line_uses_its_near_crossing_instead_of_a_remote_tangent_contact() {
+        assert_tangent_foot_keeps_the_transverse_line_seed();
+        let k = Kernel::default();
+        for turned in [false, true] {
+            let placed = |p: Vec3| {
+                if turned {
+                    Vec3::new(-p.x, p.z, p.y)
+                } else {
+                    p
+                }
+            };
+            for swapped in [false, true] {
+                let controls = [(0.0, -3.0), (1.0, 4.0), (2.0, -5.0), (3.0, 6.0)];
+                let cp = |x, y, z| {
+                    let p = placed(Vec3::new(x, y, z));
+                    CPoint::new(p.x, p.y, p.z, 1.0)
+                };
+                let cubic = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+                let linear = vec![0.0, 0.0, 2.0, 2.0];
+                let patch = if swapped {
+                    Patch::new(
+                        [0.0, 2.0]
+                            .into_iter()
+                            .map(|z| controls.iter().map(|&(x, y)| cp(x, y, z)).collect())
+                            .collect(),
+                        1,
+                        3,
+                        linear,
+                        cubic,
+                    )
+                } else {
+                    Patch::new(
+                        controls
+                            .into_iter()
+                            .map(|(x, y)| vec![cp(x, y, 0.0), cp(x, y, 2.0)])
+                            .collect(),
+                        3,
+                        1,
+                        cubic,
+                        linear,
+                    )
+                }
+                .unwrap();
+                let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+                let (x0, u) = (placed(Vec3::new(1.0, 0.0, 2.1)), placed(Vec3::X));
+                let guess = Cell::new(None);
+                let tau = line_meets(&n, (point(x0), point(u)), (x0, u), &guess)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    tau.lo <= 0.0 && tau.hi >= 0.0 && tau.mag() < 1e-8,
+                    "{tau:?}"
+                );
+                let root = guess.get().unwrap();
+                let t = if swapped { root[1] } else { root[0] };
+                assert!((t - 1.0 / 3.0).abs() < 1e-8, "{root:?}");
+            }
+        }
+    }
+
+    /// S(t, z) = (2t - 1, (2t - 1)^2, z). At y = 1/4 the x line crosses at
+    /// x = +/-1/2 although its foot on the net is the old tangent point x = y = 0.
+    /// Newton must start away from that singular foot, and Krawczyk must certify the new
+    /// transversal root. At y = 0 it only touches; a family spanning negative and positive
+    /// heights contains both no roots and two roots, and must remain uncertified.
+    fn assert_tangent_foot_keeps_the_transverse_line_seed() {
+        let k = Kernel::default();
+        let row = |x, y| vec![CPoint::new(x, y, 0.0, 1.0), CPoint::new(x, y, 2.0, 1.0)];
+        let patch = Patch::new(
+            vec![row(-1.0, 1.0), row(0.0, -1.0), row(1.0, 1.0)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 2.0, 2.0],
+        )
+        .unwrap();
+        let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+        let u = Vec3::X;
+        let x0 = Vec3::new(0.0, 0.25, 1.0);
+        let tau = line_meets(&n, (point(x0), point(u)), (x0, u), &Cell::new(None))
+            .unwrap()
+            .unwrap();
+        assert!((tau.mid().abs() - 0.5).abs() < 1e-9, "{tau:?}");
+        assert!(tau.hi - tau.lo < 1e-8, "{tau:?}");
+        let x0 = Vec3::new(0.0, 0.0, 1.0);
+        for height in [Ivl::from(0.0), Ivl::new(-0.01, 0.01)] {
+            assert!(line_meets(
+                &n,
+                ([Ivl::from(0.0), height, Ivl::from(1.0)], point(u)),
+                (x0, u),
+                &Cell::new(None),
+            )
+            .unwrap()
+            .is_none());
+        }
     }
 
     /// A bump 10 × 10 over the square, biquadratic, whose rows end in different weight

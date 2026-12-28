@@ -37,6 +37,196 @@ fn volume(b: &Body) -> f64 {
     b.volume(1e-8).unwrap()
 }
 
+/// The reported quintic plate, cut through its full height by a bar at local y = `flat`.
+/// The frame is applied before the record round-trip, so the side reaches the local
+/// operation as a bare net, just as it does through the application's adapter.
+fn quintic_plate_cut_by_a_bar(flat: f64, turned: bool) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let profile = [
+        [0.0, -0.5853627360728892],
+        [11.513771650267596, 0.4634715346327294],
+        [21.361432709772604, -0.18034600908882004],
+        [33.076274585415085, -0.25308635212933606],
+        [41.43525542617076, 0.8254469729949452],
+        [55.90412206216744, -1.5248958966211985],
+    ];
+    let (length, height) = (55.90412206216744, 7.714417687347537);
+    let (c, s) = (0.9993176430410898, 0.03693573211405131);
+    let placed = |curves: &[Curve], height, z| {
+        let body = extrude(
+            curves,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        body.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [2.9358981042010512, 43.665756700660936, z, 1.0],
+        ])
+        .unwrap();
+        if turned {
+            // (x, y, z) -> (z, x, y), a proper rotation that also turns the cap.
+            body.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        }
+        Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let lines = |corners: &[[f64; 3]]| {
+        corners
+            .iter()
+            .zip(corners.iter().skip(1).chain(corners.first()))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect::<Vec<_>>()
+    };
+    let mut outline = vec![Curve::Nurbs {
+        degree: 5,
+        points: profile.into_iter().map(|[x, y]| [x, y, 0.0, 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    }];
+    outline.extend(
+        lines(&[
+            [length, profile[5][1], 0.0],
+            [length, 6.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, profile[0][1], 0.0],
+        ])
+        .into_iter()
+        .take(3),
+    );
+    let plate = placed(&outline, height, -40.73266382333798);
+    let bar = placed(
+        &lines(&[
+            [-1.0, flat - 9.0, 0.0],
+            [length + 1.0, flat - 9.0, 0.0],
+            [length + 1.0, flat, 0.0],
+            [-1.0, flat, 0.0],
+        ]),
+        height + 2.0,
+        -41.73266382333798,
+    );
+    crate::boolean::boolean(plate, bar, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Independent integral of the section of [`quintic_plate_cut_by_a_bar`]. Expanding its
+/// Bernstein controls gives `x = sum b_j t^j` and `y = sum a_i t^i` below. Since x' > 0,
+/// the cut keeps max(y, flat) <= v <= 6. Its area is
+/// (6 - flat)L - [J(r1) - J(r0)], where
+/// `J(t) = sum a_i j b_j t^(i+j)/(i+j)`, with `a_0` decreased by flat.
+/// For flat = 0 the proper crossings lie in (.3, .325) and (.51, .525); the near-double
+/// contact between them cancels in this integral. On (.4978, .4979), Taylor expansion
+/// about .49785 bounds y below by -1e-9, and x' <= 5 max(delta x) < 72.345, so any
+/// rounding-sized negative pocket changes the integral by less than 7.3e-12 mm².
+/// For flat = .002 the positive hump's crossings lie in (.3, .35) and (.35, .45).
+/// Bisection locates only these analytically isolated roots, independently of the kernel.
+fn quintic_cut_area(flat: f64) -> f64 {
+    let a = [
+        -0.5853627360728892 - flat,
+        5.244171353528093,
+        -16.92651814427168,
+        22.637290151082015,
+        -8.417662738122188,
+        -3.4768137827645485,
+    ];
+    let b = [
+        0.0,
+        57.56885825133798,
+        -16.66110590762588,
+        35.33291406900061,
+        -43.7816662896217,
+        23.44512193907643,
+    ];
+    let y = |t: f64| a.iter().rev().fold(0.0, |v, &c| v * t + c);
+    let root = |mut lo: f64, mut hi: f64| {
+        let positive = y(lo) > 0.0;
+        assert_ne!(positive, y(hi) > 0.0);
+        for _ in 0..64 {
+            let middle = 0.5 * (lo + hi);
+            if (y(middle) > 0.0) == positive {
+                lo = middle;
+            } else {
+                hi = middle;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let integral = |t: f64| {
+        let mut sum = 0.0;
+        let mut ti = 1.0;
+        for (i, &ai) in a.iter().enumerate() {
+            let mut power = ti;
+            for (j, &bj) in b.iter().enumerate().skip(1) {
+                power *= t;
+                sum += ai * j as f64 * bj * power / (i + j) as f64;
+            }
+            ti *= t;
+        }
+        sum
+    };
+    let (left, right) = if flat < 0.001 {
+        (root(0.3, 0.325), root(0.51, 0.525))
+    } else {
+        (root(0.3, 0.35), root(0.35, 0.45))
+    };
+    (6.0 - flat) * 55.90412206216744 - (integral(right) - integral(left))
+}
+
+/// #40415: moving the top of the cut plate by .1 adds .1 times its section's area:
+/// `V_before = H A`, `V_after = (H + .1) A`, A derived in [`quintic_cut_area`]. The added
+/// volume is about 33.5412 mm³ at contact and 33.531 mm³ for the working neighbour
+/// with the bar .002 higher. Both the whole volume and the increment must agree.
+/// Without the fix the contact case's reach follows the distant tangent, then refuses.
+fn assert_quintic_cut_cap_moves(turned: bool) {
+    all_fixes();
+    for flat in [0.002, 0.0] {
+        let body = quintic_plate_cut_by_a_bar(flat, turned);
+        let area = quintic_cut_area(flat);
+        let before = volume(&body);
+        assert!((before - 7.714417687347537 * area).abs() < 0.001);
+        let o = order(&body);
+        let p = [30.977463233298913, 47.73805635314231, -33.01824613599045];
+        let pick = if turned { [p[2], p[0], p[1]] } else { p };
+        let cap = through(&body, &o, pick);
+        offset_faces_with(&body, &o, &[cap], 0.1, Contract::Closed)
+            .unwrap_or_else(|e| panic!("flat {flat}, turned {turned}: {e:?}"));
+        let after = volume(&body);
+        assert!((after - (7.714417687347537 + 0.1) * area).abs() < 0.001);
+        assert!((after - before - 0.1 * area).abs() < 0.001);
+        assert!(body.is_manifold_solid().unwrap());
+        body.check_solid().unwrap();
+    }
+}
+
+/// The supplied part: `V = H A`, and raising its cap .1 adds `.1 A`, with the area
+/// derived from the quintic's controls in [`quintic_cut_area`]. Includes the working
+/// neighbour with its bar .002 higher, checked against its own clipped-area integral.
+#[test]
+fn a_quintic_plate_cut_at_its_spline_contact_moves_its_top() {
+    assert_quintic_cut_cap_moves(false);
+}
+
+/// A cyclic world-axis rotation preserves [`quintic_cut_area`] and hence `V = H A`
+/// and the increment `.1 A`. It turns both the cap and its plane/net corner; the same
+/// wrong seed refused this case. The shifted-bar neighbour must also keep its integral.
+#[test]
+fn a_turned_quintic_plate_cut_at_its_spline_contact_moves_its_top() {
+    assert_quintic_cut_cap_moves(true);
+}
+
 /// The record order of `b`: record face `i` is the kernel face `order.faces[i]`.
 fn order(b: &Body) -> Order {
     b.to_record().unwrap().1
