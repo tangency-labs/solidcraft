@@ -607,7 +607,88 @@ impl Default for Camera {
     }
 }
 
+/// Returns the largest absolute component of `v` (avoids squaring overflow on huge coordinates).
+pub fn max_abs(v: Vec3) -> f64 {
+    v.x.abs().max(v.y.abs()).max(v.z.abs())
+}
+
+/// Shift a plane's signed offset `d` (for `normal · p = d`) into coordinates shifted by `origin`
+/// (`p' = p - origin`, giving `normal · p' = d - normal · origin`) in `f64`.
+pub fn shift_plane_offset(normal: Vec3, d: f64, origin: Vec3) -> f64 {
+    if origin == Vec3::ZERO { d } else { d - cad_geom::vector::dot([normal.x, normal.y, normal.z], [origin.x, origin.y, origin.z]) }
+}
+
+/// Keep world positions near the origin before narrowing them to `f32` for GPU drawing.
+///
+/// Returns `current` while `cam.target` stays within `64` half-heights of it (returning
+/// [`Vec3::ZERO`] near the world origin, with hysteresis so small moves do not rebuild the
+/// scene), otherwise `cam.target`. At `64` half-heights, `f32` coordinate spacing at the
+/// target stays under `2^-17` of half-height (below 0.01 px even on high-DPI views).
+pub fn render_origin(current: Vec3, cam: &Camera) -> Vec3 {
+    const KEEP_SPAN: f64 = 64.0;
+    let hh = cam.half_height();
+    if !cam.target.is_finite() || !hh.is_finite() {
+        return Vec3::ZERO;
+    }
+    let keep = KEEP_SPAN * hh.max(1e-3);
+    if !keep.is_finite() {
+        return Vec3::ZERO;
+    }
+    let current = if current.is_finite() { current } else { Vec3::ZERO };
+    let home = if current == Vec3::ZERO { keep } else { keep * 0.5 };
+    if max_abs(cam.target) <= home {
+        return Vec3::ZERO;
+    }
+    if current != Vec3::ZERO && max_abs(cam.target - current) <= keep {
+        return current;
+    }
+    cam.target
+}
+
+/// Express a column-major affine transform `m` (`p -> R p + t`) in coordinates shifted by
+/// `origin` (`p' = p - origin`, giving `p' -> R p' + (R origin + t - origin)`), computed in
+/// `f64` so rotations around a pivot far from the world origin keep full precision.
+pub fn shift_affine(mut m: [[f64; 4]; 4], origin: Vec3) -> [[f64; 4]; 4] {
+    if origin == Vec3::ZERO || !origin.is_finite() {
+        return m;
+    }
+    let o = [origin.x, origin.y, origin.z];
+    for r in 0..3 {
+        let moved = (0..3).map(|c| m[c][r] * o[c]).sum::<f64>() + m[3][r] - o[r];
+        if moved.is_finite() {
+            m[3][r] = moved;
+        }
+    }
+    m
+}
+
+/// Shift a local-to-world placement transform `m` (`p_local -> R p_local + t`) so its output lies
+/// in coordinates shifted by `origin` (`p_local -> R p_local + (t - origin)`).
+///
+/// Unlike [`shift_affine`], the input vertices are unshifted part-local coordinates, so the
+/// translation is subtracted directly without conjugating by `R`.
+pub fn shift_placement(mut m: [[f64; 4]; 4], origin: Vec3) -> [[f64; 4]; 4] {
+    if origin == Vec3::ZERO || !origin.is_finite() {
+        return m;
+    }
+    let o = [origin.x, origin.y, origin.z];
+    for r in 0..3 {
+        let moved = m[3][r] - o[r];
+        if moved.is_finite() {
+            m[3][r] = moved;
+        }
+    }
+    m
+}
+
 impl Camera {
+    /// This camera with its target expressed relative to `origin` in `f64`.
+    pub fn shifted(self, origin: Vec3) -> Camera {
+        if origin == Vec3::ZERO || !origin.is_finite() {
+            return self;
+        }
+        Camera { target: self.target - origin, ..self }
+    }
     /// Direction from the target toward the eye.
     pub fn back(&self) -> Vec3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
@@ -2321,5 +2402,75 @@ mod tests {
         assert!((cam.eye().dist(Vec3::ZERO) - 100.0).abs() < 1e-6);
         let ratio = cam.half_height() / cam.half_height_at(Vec3::ZERO);
         assert!((ratio - 100.0).abs() < 1e-6, "{ratio}");
+    }
+
+    #[test]
+    fn render_origin_stays_zero_near_origin_and_rebases_far_views() {
+        let near = Camera { target: Vec3::new(0.3, 0.2, 0.125), distance: 1.6, ..Default::default() };
+        assert_eq!(render_origin(Vec3::ZERO, &near), Vec3::ZERO);
+
+        let far = Camera { target: Vec3::new(100_000.3, -200_000.2, 50_000.125), distance: 1.6, ..Default::default() };
+        let origin = render_origin(Vec3::ZERO, &far);
+        assert_eq!(origin, far.target);
+
+        // Small pans and zooms near the rebased target keep the same origin.
+        let panned = Camera { target: far.target + Vec3::new(5.0, -3.0, 2.0), distance: 1.6, ..far };
+        assert_eq!(render_origin(origin, &panned), origin);
+
+        // Moving past the keep window rebases to the new target.
+        let jumped = Camera { target: far.target + Vec3::new(100.0, 0.0, 0.0), distance: 1.6, ..far };
+        assert_eq!(render_origin(origin, &jumped), jumped.target);
+
+        // Zooming out far enough brings the target back inside the home window around zero.
+        let zoomed_out = Camera { distance: 100_000.0, ..far };
+        assert_eq!(render_origin(origin, &zoomed_out), Vec3::ZERO);
+
+        // Non-finite inputs never propagate NaN or infinity.
+        let bad = Camera { target: Vec3::new(f64::NAN, 0.0, 0.0), distance: 1.6, ..Default::default() };
+        assert_eq!(render_origin(origin, &bad), Vec3::ZERO);
+        assert_eq!(render_origin(Vec3::new(f64::INFINITY, 0.0, 0.0), &far), far.target);
+        assert_eq!(far.shifted(origin).target, Vec3::ZERO);
+    }
+
+    #[test]
+    fn shift_affine_preserves_rotation_about_a_far_pivot() {
+        let pivot = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        // 90° rotation about Z through `pivot`: (x, y) -> (px - (y - py), py + (x - px)).
+        let t = [pivot.x + pivot.y, pivot.y - pivot.x, 0.0, 1.0];
+        let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], t];
+        let origin = pivot + Vec3::new(0.3, 0.2, 0.125);
+        let shifted = shift_affine(m, origin);
+        let p = pivot + Vec3::new(0.6, 0.4, 0.25);
+        let want = Mat4(m).apply(p);
+        let got = Mat4(shifted).apply(p - origin);
+        let shifted_back = [got[0] + origin.x, got[1] + origin.y, got[2] + origin.z, got[3]];
+        for (a, b) in shifted_back.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-9, "{shifted_back:?} vs {want:?}");
+        }
+        // In shifted coordinates the translation is tiny, keeping full f32 precision.
+        assert!(shifted[3][0].abs() < 1.0 && shifted[3][1].abs() < 1.0 && shifted[3][2].abs() < 1.0);
+        assert_eq!(shift_affine(m, Vec3::ZERO), m);
+    }
+
+    #[test]
+    fn shift_placement_subtracts_origin_without_conjugating() {
+        let origin = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        // 90° rotation about Z placing a part's local origin at `origin + (0.2, 0.3, 0.1)`.
+        let t = [origin.x + 0.2, origin.y + 0.3, origin.z + 0.1, 1.0];
+        let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], t];
+        let shifted = shift_placement(m, origin);
+        let local = Vec3::new(0.125, -0.25, 0.5);
+        let want = Mat4(m).apply(local);
+        let got = Mat4(shifted).apply(local);
+        let shifted_back = [got[0] + origin.x, got[1] + origin.y, got[2] + origin.z, got[3]];
+        for (a, b) in shifted_back.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-9, "{shifted_back:?} vs {want:?}");
+        }
+        assert!((shifted[3][0] - 0.2).abs() < 1e-9 && (shifted[3][1] - 0.3).abs() < 1e-9 && (shifted[3][2] - 0.1).abs() < 1e-9);
+        assert_eq!(shift_placement(m, Vec3::ZERO), m);
+        // Identity placement at `origin` maps local (0.125, 0, 0) to (0.125, 0, 0), not `origin`.
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [origin.x, origin.y, origin.z, 1.0]];
+        let id_shifted = shift_placement(id, origin);
+        assert_eq!(Mat4(id_shifted).apply(Vec3::new(0.125, 0.0, 0.0)), [0.125, 0.0, 0.0, 1.0]);
     }
 }
