@@ -1453,6 +1453,9 @@ fn collect_for_type(d: &mut Dialog) {
             WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack => FACES | EDGES | SKETCHED,
             WeldType::Seam => FACES | EDGES,
         };
+        // (Angle from armed: a plane or an axis too)
+        let from = state.size_from.is_some() && state.panel.angle_from_offered();
+        let accept = if from { accept | crate::selection::PLANES | crate::selection::AXES } else { accept };
         // Size up to armed: the weld may reach an edge, a face or a corner
         if state.size_from.is_some() { accept | EDGES | FACES | VERTICES | POINTS } else { accept }
     };
@@ -2437,6 +2440,80 @@ fn list_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
     state.panel.left_out = state.mixed.left.iter().map(|&(i, why)| format!("{}: {why}", named(&[i]))).collect();
 }
 
+/// The edge picked for a surfacing layer's rows to run along, where [`WeldDialog::start`] is one.
+fn rows_edge(state: &WeldDialog) -> Option<&Value> {
+    state.start.as_ref()?.get(0).filter(|pick| pick["edge"].is_array())
+}
+
+/// The pick made since the box Rows along was clicked: a straight edge is the one the rows run along, anything else is
+/// refused. Either way it is no pick of the weld's place.
+fn rows_run_along(app: &SolveApp, d: &mut Dialog, target: &Sel) {
+    let world = app.session.world_state().unwrap_or_default();
+    let straight = |body: &str, index: usize| {
+        world.body(body).is_some_and(|part| solidcraft_feature_weld::weld_surfacing::straight_edge(&part.body, index).is_some())
+    };
+    let along = match target {
+        Sel::Edge { body, index, .. } if straight(body, *index) => pick_of(target),
+        _ => None,
+    };
+    let Some(pick) = along else {
+        d.refuse(app, tr!("ui.weld.rows_along.straight").into());
+        return;
+    };
+    if let Kind::Weld(state) = &mut d.kind {
+        state.start = Some(json!([pick]));
+    }
+}
+
+/// Takes the plane or the direction clicked for a floating weld's angle out of `input`: what is no curve or contour of the
+/// sketch the weld runs in, with the edges it brought by Tangent Chain. None: a curve more for the weld.
+fn take_reference(input: &mut crate::selection::SelInput) -> Option<Sel> {
+    let sketch = input.items.first().and_then(sketched)?;
+    let own = |sel: &Sel| sketched(sel) == Some(sketch);
+    // (the seeds are what was clicked)
+    let clicked = input.chain_seeds.iter().map(|(sel, _)| sel).rev().chain(input.items.iter().rev()).find(|sel| !own(sel)).cloned()?;
+    input.items.retain(own);
+    input.chain_seeds.retain(|(sel, _)| own(sel));
+    input.chain_written = input.items.clone();
+    Some(clicked)
+}
+
+/// The pick made since the box Angle from was clicked: the angle weld.create reads from it (`angle_from`) goes in the
+/// angle's box, once; the pick is none of the weld's. What gives no angle is refused, and the angle stays.
+fn read_angle(app: &SolveApp, d: &mut Dialog) {
+    if let Kind::Weld(state) = &mut d.kind {
+        (state.size_from, state.panel.size_target_active) = (None, false);
+    }
+    let Some(clicked) = d.inputs.first_mut().and_then(take_reference) else { return };
+    let from = match &clicked {
+        Sel::Face { .. } | Sel::Plane { .. } => crate::dialogs::plane_value(&app.session, Some(&clicked)).map(|plane| json!({ "plane": plane })),
+        _ => crate::dialogs::axis_param(app, &clicked).ok().and_then(|axis| match axis.get("dir") {
+            Some(dir) => Some(json!({"direction": {"vector": dir}})),
+            None => axis.is_string().then(|| json!({ "direction": axis })),
+        }),
+    };
+    let read = from.ok_or_else(|| tr!("ui.weld.angle_from.refused").to_string()).and_then(|from| {
+        let mut weld = request(d)?;
+        if let Some(raw) = weld.as_object_mut() {
+            for key in ["replace", "fuse", "symbol", "angle"] {
+                raw.remove(key);
+            }
+            raw.insert("angle_from".into(), from);
+        }
+        app.session.weld_settings(&weld)
+    });
+    match read {
+        Ok(settings) => {
+            if let (Kind::Weld(state), Some(angle)) = (&mut d.kind, settings.angle) {
+                state.panel.float_angle = angle.to_string();
+            }
+            d.error = None;
+        }
+        Err(why) => d.refuse(app, why),
+    }
+    chips(d, false);
+}
+
 /// Size up to's box clicked: the next pick in the view is what the weld reaches (a click on the
 /// box again lets go). The joint must be picked first.
 fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
@@ -2469,6 +2546,10 @@ fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
 /// again, measured or not. A refusal is shown in the builder's words. Nothing is measured when
 /// the box was not armed or a pick was taken out instead: the box just lets go.
 fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
+    if matches!(&d.kind, Kind::Weld(state) if state.size_from.is_some() && state.panel.angle_from_offered()) {
+        read_angle(app, d);
+        return;
+    }
     let Kind::Weld(state) = &mut d.kind else { return };
     state.panel.size_target_active = false;
     let armed = state.size_from.take();

@@ -810,8 +810,13 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if let Some(path) = raw.get_mut("path").and_then(Value::as_object_mut) {
         contours_by_curves(s, cmd, path)?;
     }
+    let angle_from = raw.remove("angle_from");
     let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
     settings.validate().map_err(|e| bad(cmd, e))?;
+    if let Some(from) = angle_from {
+        settings.angle = Some(picked_angle(s, cmd, &settings, &from)?);
+        settings.validate().map_err(|e| bad(cmd, e))?;
+    }
     // the default look saves nothing
     settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
     // The form may contain expressions it cannot evaluate locally. Build the same supported

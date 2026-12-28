@@ -56,6 +56,8 @@ pub mod helix;
 pub mod interval;
 pub mod lean_geom;
 pub mod lean_seam;
+pub mod leg_angle;
+pub mod line_turn;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;

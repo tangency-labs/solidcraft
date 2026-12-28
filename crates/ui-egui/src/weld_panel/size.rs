@@ -497,10 +497,12 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             let hint = match state.weld_type {
                 WeldType::Fillet => {
                     render(sink, [Field::text("float_angle", "Angle between the legs, °", &mut state.float_angle, "90")]);
+                    angle_from(sink, state, event);
                     return;
                 }
                 WeldType::Butt => {
                     groove_sizes(sink, state);
+                    angle_from(sink, state, event);
                     return;
                 }
                 WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",

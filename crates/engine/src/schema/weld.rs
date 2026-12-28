@@ -157,6 +157,7 @@ mod tests {
                 "add_fillet",
                 "all_around",
                 "angle",
+                "angle_from",
                 "bead_colour",
                 "blend_toes",
                 "both_sides",
@@ -1336,6 +1337,10 @@ pub struct WeldCreateParams {
     /// 9692-1 Table 1's for a groove.
     #[serde(default)]
     pub angle: Option<f64>,
+    /// With path, in place of angle: the plane or direction the fillet's second leg or the groove's
+    /// flank lies on. The angle is read from it once, at the path's start, and saved as angle.
+    #[serde(default)]
+    pub angle_from: Option<WeldAngleFromParams>,
     /// With path: a groove's root face c, and the radius R at a U's or J's root (mm). Omitted: ISO
     /// 9692-1's.
     #[serde(default)]
@@ -1658,6 +1663,20 @@ pub struct WeldCornerAtParams {
     pub at: [f64; 3],
     /// mitred, rounded or wrapped.
     pub corners: String,
+}
+
+/// What a floating weld's angle is read from: one of the two.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldAngleFromParams {
+    /// A plane: XY, XZ, YZ, a construction plane's name or id, {"face": [x,y,z]} (a point on a flat
+    /// face) or {"origin": [x,y,z], "normal": [x,y,z]}.
+    #[serde(default)]
+    pub plane: Option<serde_json::Value>,
+    /// A direction: X, -X, Y, -Y, Z, -Z, a construction axis's name or id, {"edge": [x,y,z]} (a point
+    /// on a straight edge), {"vector": [x,y,z]} or {"from": [x,y,z], "to": [x,y,z]}.
+    #[serde(default)]
+    pub direction: Option<serde_json::Value>,
 }
 
 /// A floating weld's path: the sketch (its feature id) and its curves' ids, chained end to end

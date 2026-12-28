@@ -611,6 +611,61 @@ pub fn angle_for_width(groove: &str, depth: f64, asked: &GrooveAsked, width: f64
     Ok((low + high) / 2.0)
 }
 
+/// What a floating weld's angle is read from ([`angle_along`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnglePick {
+    /// A plane by its normal: the second leg, or the groove's flank, lies parallel to it.
+    Plane([f64; 3]),
+    /// A direction the second leg or the flank follows, seen along the path.
+    Direction([f64; 3]),
+}
+
+/// The angle (degrees, [`crate::weld::WeldSettings::angle`]) at which the weld `s` along `path` has its
+/// second leg, or its groove's flank, on `pick` (Q183): read at the start of the first path, as the
+/// angle is one for the whole weld.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a weld or groove with no angle, a pick square to the path (a
+/// direction along it), one that leaves the weld flat or shut; as [`start_up`]'s.
+pub fn angle_along(s: &crate::weld::WeldSettings, path: &FloatPath, pick: AnglePick) -> Result<f64> {
+    use cad_geom::leg_angle::{crossing, flank_angle, in_section, leg_angle};
+    let groove = s.weld_type == "butt";
+    if !groove && s.weld_type != "fillet" {
+        return Err(FloatRefusal::Invalid("only a fillet weld and a groove have an angle to read from a plane or direction"));
+    }
+    if groove && (s.groove == "square" || crate::weld::FLARE_GROOVES.contains(&s.groove.as_str())) {
+        return Err(FloatRefusal::Invalid("this groove has no angle: its gap or its rounds set its width"));
+    }
+    let first = path.paths.first().ok_or(FloatRefusal::Invalid("a weld with no path has no angle to read"))?;
+    let up = start_up(first, path.up)?;
+    let (_, along) = station(&exact_path(first)?, 0.0)?;
+    let along = affine::directed_unit(along.into()).ok_or(FloatRefusal::Invalid("a path that starts with no length"))?;
+    let way = match pick {
+        AnglePick::Direction(way) => Some(way),
+        AnglePick::Plane(normal) => affine::directed_unit(normal).and_then(|normal| crossing(along, normal)),
+    };
+    let seen = way.and_then(|way| in_section(along, up, way)).ok_or(FloatRefusal::Invalid(
+        "the plane picked for the angle is square to the start of the path, or the direction runs along it: pick one the weld's side can lie on",
+    ))?;
+    let radians = if groove {
+        // (a V's, Y's or X's α is both flanks together, the β of the rest one: [`GrooveAsked::angle`])
+        flank_angle(seen) * if matches!(s.groove.as_str(), "v" | "y" | "x") { 2.0 } else { 1.0 }
+    } else {
+        leg_angle(seen, if s.side == "other" { -1.0 } else { 1.0 }, if s.flip_up { -1.0 } else { 1.0 })
+    };
+    // (60 typed and 60 picked are one number: the last digits of the sines go)
+    let degrees: f64 = (radians.to_degrees() * 1e9).round() / 1e9;
+    let most = if groove && !matches!(s.groove.as_str(), "v" | "y" | "x") { 90.0 } else { 180.0 };
+    if !(degrees > 0.0 && degrees < most) {
+        return Err(FloatRefusal::Invalid(if groove {
+            "the plane or direction picked for the angle is level with the sketch or square to it: that opens no groove"
+        } else {
+            "the plane or direction picked for the angle lies in the sketch's plane: that leaves no room between the weld's legs"
+        }));
+    }
+    Ok(degrees)
+}
+
 /// The preparation of `groove` in plates `depth` thick, as `asked` where it says and ISO 9692-1's
 /// where not (the table at [`groove_sections`]), checked.
 fn preparation(groove: &str, depth: f64, asked: &GrooveAsked) -> Result<Preparation> {

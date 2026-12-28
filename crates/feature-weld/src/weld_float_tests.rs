@@ -218,6 +218,34 @@ fn a_groove_hangs_under_the_sketch_only_when_asked_groovebelow() {
     }
 }
 
+/// An angle read from a plane 60 degrees off the sketch, through a line along x (left is y): a fillet's
+/// legs 60 apart, 120 with the first leg on the other side; a V's flank 30 from square, so its α 60, a
+/// bevel's β 30. The sketch's own plane and one square to the line give none, nor has a square groove any.
+#[test]
+fn a_weld_s_angle_is_read_from_a_plane_w890() {
+    let path = FloatPath { paths: vec![lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)])], regions: Vec::new(), up: UP };
+    let sin: f64 = 60f64.to_radians().det_sin();
+    let tilted = AnglePick::Plane([0.0, -sin, 0.5]);
+    let weld = |kind: &str, groove: &str, side: &str| crate::weld::WeldSettings {
+        weld_type: kind.into(),
+        groove: groove.into(),
+        side: side.into(),
+        ..Default::default()
+    };
+    for (s, angle) in [
+        (weld("fillet", "v", "arrow"), 60.0),
+        (weld("fillet", "v", "other"), 120.0),
+        (weld("butt", "v", "arrow"), 60.0),
+        (weld("butt", "bevel", "arrow"), 30.0),
+    ] {
+        assert_eq!(angle_along(&s, &path, tilted).unwrap(), angle, "{} {} {}", s.weld_type, s.groove, s.side);
+        for none in [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] {
+            assert!(angle_along(&s, &path, AnglePick::Plane(none)).is_err(), "{} {none:?}", s.weld_type);
+        }
+    }
+    assert!(angle_along(&weld("butt", "square", "arrow"), &path, tilted).is_err());
+}
+
 /// A groove's dimensions with what is not asked filled in, the whole angle its symbol writes (a
 /// U's both flanks), its width at the top, and the angle back from that width; a root face and a
 /// radius of one's own. Every groove of the list builds at the depth it opens with. A flare's and a
