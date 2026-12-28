@@ -2108,6 +2108,19 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
         let names = face_names(b);
         hits.into_iter().map(|h| h.and_then(|i| names.get(i).cloned()).unwrap_or_default()).collect()
     };
+    // By the number the import names each face by.
+    let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
+        let names = carry(read);
+        let Some(numbers) = read.face_numbers.as_ref().filter(|n| n.len() == names.len()) else { return names };
+        // (a face the import left out leaves its number unused)
+        let mut listed = vec![String::new(); numbers.iter().max().map_or(0, |last| last.saturating_add(1))];
+        for (name, &number) in names.into_iter().zip(numbers) {
+            if let Some(slot) = listed.get_mut(number) {
+                *slot = name;
+            }
+        }
+        listed
+    };
     if imported.len() <= 1 {
         return imported.iter().map(carry).collect();
     }
@@ -2779,6 +2792,21 @@ mod tests {
         assert_eq!(carried[0], *face_names(&st.bodies[0]));
         assert_eq!(carried[1], *face_names(&st.bodies[1]));
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()), "exact-record matching must not trigger reference meshing");
+    }
+
+    /// #42564: the names stand at the faces' numbers in the file, also where the import left one out.
+    #[test]
+    fn carried_names_stand_at_the_numbers_of_the_file() {
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
+        let mut plate = ModelBody::new("Plate".into(), a.clone(), 1);
+        plate.names = NameCell::known(Arc::new((0..6).map(|k| format!("F1:face:{k}")).collect()));
+        let st = ModelState::default().with_bodies(vec![plate]);
+        let inputs = [solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() }];
+        let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
+        let mut bodies = imp.bodies.to_vec();
+        bodies[0].face_numbers = Some(vec![4, 5, 7, 0, 1, 2]);
+        let carried = carried_face_names(&st, &bodies);
+        assert_eq!(carried[0], ["F1:face:3", "F1:face:4", "F1:face:5", "", "F1:face:0", "F1:face:1", "", "F1:face:2"]);
     }
 
     fn naive_edge_names(b: &ModelBody) -> Vec<String> {

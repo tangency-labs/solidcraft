@@ -10,39 +10,6 @@ use core::cmp::Ordering;
 
 use super::try_vec;
 
-/// A Bernstein cubic above a lower bound, including exact contact.
-/// With x = t/(1-t), its difference from the bound has the sign of
-/// a + 3bx + 3cx² + dx³ on x >= 0. For a,d positive and a negative
-/// inner coefficient it dips below zero iff it has three distinct real
-/// roots: their product is negative, but three negative roots would
-/// give all positive coefficients. Check the discriminant without
-/// rounding. A double root just touches. With a zero end and positive
-/// neighbour the same test reduces to the remaining quadratic.
-pub(crate) fn cubic_at_least([a, b, c, d]: [f64; 4], bound: f64) -> bool {
-    if !(a >= bound && d >= bound) {
-        return false;
-    }
-    if b >= bound && c >= bound {
-        return true;
-    }
-    // An end on the limit with a negative first nonzero coefficient.
-    if (a == bound && b <= bound) || (d == bound && c <= bound) {
-        return false;
-    }
-    let check = || {
-        let limit = ExactRat::from_f64(bound)?;
-        let diff = |x| ExactRat::from_f64(x)?.sub(&limit);
-        let (a, b, c, d) = (diff(a)?, diff(b)?, diff(c)?, diff(d)?);
-        // Minus the discriminant divided by 27.
-        let mid = a.mul(&d)?.sub(&b.mul(&c)?)?;
-        let left = a.mul(&c)?.sub(&b.mul(&b)?)?;
-        let right = b.mul(&d)?.sub(&c.mul(&c)?)?;
-        let rhs = left.mul(&right)?.mul(&ExactRat::from_u128(4))?;
-        Some(mid.mul(&mid)?.sub(&rhs)?.signum() >= 0)
-    };
-    check() == Some(true)
-}
-
 /// Maximum `u32` limbs per `BigUint` (`512 * 32 = 16,384` bits).
 const MAX_LIMBS: usize = 512;
 
@@ -780,23 +747,6 @@ fn scale_by_pow2(mut x: f64, mut exp: i64) -> f64 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bernstein_contact_includes_a_zero_endpoint_and_resists_rescaling() {
-        // With the bound subtracted the numerator is 3x(x-1)².
-        // Moving the negative coefficient one representable step crosses it.
-        for power in [-600, 0, 600] {
-            let scale = crate::math::det::powi(2., power);
-            let below = f64::from_bits((-scale).to_bits() + 1);
-            for (middle, inside) in [(-scale, true), (below, false)] {
-                let (a, b, c, d) = (scale, 2. * scale, middle, 4. * scale);
-                assert_eq!(cubic_at_least([a, b, c, d], scale), inside);
-                assert_eq!(cubic_at_least([d, c, b, a], scale), inside);
-            }
-        }
-        assert!(!cubic_at_least([0., 0., -1., 1.], 0.));
-        assert!(!cubic_at_least([1., -1., 0., 0.], 0.));
-    }
 
     #[test]
     fn exact_rat_handles_extreme_gauges_and_tiny_shifts() {
