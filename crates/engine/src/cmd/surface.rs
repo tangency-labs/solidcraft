@@ -15741,6 +15741,276 @@ mod tests {
         }
     }
 
+    fn patch_tube(profile: &str, params: Value, plane: Value, rim: Value, continuity: &str, height: f64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "A"}));
+        run(&mut s, profile, params);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "A", "distance": height, "body_name": "S"}));
+        run(&mut s, "surface.patch", json!({"body": "S", "edges": [rim], "continuity": continuity, "body_name": "P1"}));
+        s
+    }
+
+    fn checked_wall_volume(s: &Session, name: &str) -> f64 {
+        let state = s.world_state().unwrap();
+        let body = &state.body(name).unwrap().body;
+        assert!(body.is_manifold_solid().unwrap());
+        let validity = solidcraft_kernel::validity(body);
+        assert!(validity.ok(), "{validity:?}");
+        volume(s, name)
+    }
+
+    /// A smooth patch thickened on its own has four free rim arcs. Moving a
+    /// good trim onto a nearby knot can introduce a kink or cusp in the wall.
+    #[test]
+    fn thicken_a_smooth_patch_without_the_tube() {
+        for (r, height, g, symmetric, thicknesses) in [
+            (20, 30.0, "g1", false, &[-1.5, -1.6, -1.7, -2.0][..]),
+            (10, 30.0, "g2", true, &[1.99, 2.0]),
+            (12, 18.0, "g1", false, &[-1.0]),
+            (5, 7.5, "g1", true, &[1.5, 1.9]),
+            (5, 7.5, "g2", false, &[-1.0]),
+        ] {
+            for &t in thicknesses {
+                let mut s =
+                    patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": r}), json!("XY"), json!([-r, 0, height]), g, height);
+                run(&mut s, "surface.thicken", json!({"bodies": ["P1"], "thickness": t, "symmetric": symmetric, "body_name": "Wall"}));
+                let got = checked_wall_volume(&s, "Wall");
+                // Scale the dome integrals below by radius squared, radius and one.
+                let (area, mean, gauss) = if g == "g1" { (1732.272699, 107.486883, 6.283205) } else { (1872.540305, 111.459083, 6.283188) };
+                let scale = f64::from(r) / 20.0;
+                let swept = |d: f64| d * (area * scale * scale + d * (mean * scale + d * gauss / 3.0));
+                let start = if symmetric { -0.5 * t } else { 0.0 };
+                let want = (swept(start + t) - swept(start)).abs();
+                assert!((got - want).abs() < 0.01, "r{r} {g} {t}: {got} vs {want}");
+            }
+        }
+    }
+
+    /// A closed sheet uses a different wall builder. Both caps contribute
+    /// their dome volume to the cylindrical wall.
+    #[test]
+    fn thicken_a_tube_with_two_smooth_caps() {
+        for (g, area, mean, gauss) in DOMES {
+            for (t, symmetric) in [(1.0, false), (-1.0, false), (5.0, false), (1.0, true)] {
+                let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 20}), json!("XY"), json!([-20, 0, 30]), g, 30.0);
+                run(&mut s, "surface.patch", json!({"body": "S", "edges": [[-20, 0, 0]], "continuity": g, "body_name": "P2"}));
+                run(&mut s, "surface.stitch", json!({"bodies": ["S", "P1", "P2"], "stays_surface": true}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["S"], "thickness": t, "symmetric": symmetric, "body_name": "Wall"}));
+                let got = checked_wall_volume(&s, "Wall");
+                let swept = |d: f64| 30.0 * std::f64::consts::PI * d * (40.0 + d) + 2.0 * d * (area + d * (mean + d * gauss / 3.0));
+                let start = if symmetric { -0.5 * t } else { 0.0 };
+                let want = (swept(start + t) - swept(start)).abs();
+                assert!((got - want).abs() < 0.01, "two caps {g} {t}: {got} vs {want}");
+            }
+        }
+    }
+
+    /// Keep the input decimals of the placement sweep. At placement 15 the
+    /// projected ends of a G2 join otherwise leave the symmetric wall open.
+    mod thicken_a_capped_tube_symmetrically_in_different_frames {
+        use super::*;
+
+        fn check(i: usize, frame: &str) {
+            let (plane, rim): (Value, Value) = serde_json::from_str(frame).unwrap();
+            for (g, area, _, gauss) in DOMES {
+                let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 20}), plane.clone(), rim.clone(), g, 30.0);
+                run(&mut s, "surface.stitch", json!({"bodies": ["S", "P1"], "allow_open": true}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["S"], "thickness": 2, "symmetric": true, "body_name": "Wall"}));
+                let got = checked_wall_volume(&s, "Wall");
+                // The mean curvature terms cancel between the two skins.
+                let want = 2.0 * (30.0 * std::f64::consts::PI * 40.0 + area + gauss / 3.0);
+                assert!((got - want).abs() < 0.01, "placement {i} {g}: {got} vs {want}");
+            }
+        }
+
+        #[test]
+        fn at_the_origin() {
+            check(0, r#"["XY",[-20.0,0.0,30.0]]"#);
+        }
+
+        #[test]
+        fn translated() {
+            check(
+                1,
+                r#"[{"origin":[-4.10655211931255,-5.487999051466208,-4.895013229821341],
+                    "x_dir":[1.0,0.0,0.0],
+                    "y_dir":[0.0,1.0,0.0]},
+                   [-24.10655211931255,-5.487999051466208,25.10498677017866]]"#,
+            );
+        }
+
+        #[test]
+        fn translated_and_rotated() {
+            check(
+                9,
+                r#"[{"origin":[-3.8221689938312453,-1.2899839624570109,0.9181306396669542],
+                    "x_dir":[-0.6943717653114376,0.4128057397415111,-0.5894397957168668],
+                    "y_dir":[-0.7171872522323316,-0.4642258847265377,0.5197468356664628]},
+                   [8.292904301874858,13.96298830001243,31.259057392157672]]"#,
+            );
+        }
+
+        #[test]
+        fn placement_15() {
+            check(
+                15,
+                r#"[{"origin":[-896.1572294644388,870.7725848835046,-994.2512826901037],
+                    "x_dir":[0.6964367089478769,0.02368140691442961,-0.7172273707802872],
+                    "y_dir":[0.22739770487566457,-0.9552322265783068,0.18926615419437912]},
+                   [-930.5050619296189,861.451724079262,-1000.0260518466895]]"#,
+            );
+        }
+    }
+
+    /// A spline cut across the dome leaves a multi-span free rim. The
+    /// side walls follow the individual spans of that rim.
+    #[test]
+    fn thicken_a_spline_trimmed_g2_patch() {
+        let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 10}), json!("XY"), json!([-10, 0, 15]), "g2", 15.0);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 35], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+        let points: Value = serde_json::from_str(
+            r#"[
+                [-13.0, -6.928599821106196], [-7.8, -7.413575173423703],
+                [-2.5999999999999996, -0.13209507974091572], [2.5999999999999996, -7.163839573175225],
+                [7.800000000000001, -6.307106952157086], [13.0, -6.193610448025558]
+            ]"#,
+        )
+        .unwrap();
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "P1", "curves": {"sketch": "K"}, "keep": [[0, 9.3, 15.5]]}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["P1"], "thickness": -2, "body_name": "Wall"}));
+        let got = checked_wall_volume(&s, "Wall");
+        assert!((got - 575.24).abs() < 0.005, "{got}");
+    }
+
+    /// An imported seam can carry a repeated-control-point warning. Opening
+    /// the flat base must leave that warning alone and introduce no others.
+    #[test]
+    fn shell_a_smooth_dome_with_an_inherited_curve_warning() {
+        use solidcraft_kernel::api::{eval::CurveEval as _, record::brep::Curve};
+        use solidcraft_kernel::{Body, Checked, Validation, failing_check};
+
+        let plane = serde_json::from_str(
+            r#"{"origin":[0.0,-0.0,-0.0],
+                "x_dir":[-0.8985276718525887,-0.12529898013363402,0.42065209911830664],
+                "y_dir":[0.02898538829634618,-0.9732338527109204,-0.22798183086107626]}"#,
+        )
+        .unwrap();
+        let top = serde_json::from_str("[31.109316056203888,-3.273676975657608,17.930239640737213]").unwrap();
+        let base: Value = serde_json::from_str("[17.970553437051777,2.5059796026726806,-8.413041982366133]").unwrap();
+        let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 20}), plane, top, "g2", 30.0);
+        run(&mut s, "surface.patch", json!({"body": "S", "edges": [base], "continuity": "g0", "body_name": "P2"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["S", "P1", "P2"]}));
+        let state = s.world_state().unwrap();
+        let mut record = solidcraft_kernel::brep_record(&state.body("S").unwrap().body).unwrap();
+        // Store the same straight line with two knots only 1e-7 mm apart.
+        let seam = record.edges.iter_mut().find(|e| matches!(e.curve, Curve::Line { .. })).unwrap();
+        let line = solidcraft_kernel::record_curve(&seam.curve).unwrap();
+        let [a, b] = seam.interval;
+        let mid = a.midpoint(b);
+        let near = mid + 1e-7 / line.derivs(mid).unwrap().1.length();
+        let points = [a, mid, near, b].map(|t| {
+            let p = line.point(t).unwrap();
+            [p.x, p.y, p.z]
+        });
+        seam.curve = Curve::Spline { knots: vec![a, a, mid, near, b, b], points: points.to_vec() };
+        let dome = Body::from_record(record).unwrap();
+        let warning = failing_check(&dome).unwrap();
+        assert!(matches!(&warning, Checked::Failed(f) if f.failures == 1 && f.tests[0].number == Some(15)), "{warning:?}");
+        let (wall, _) = solidcraft_kernel::validating(Validation::EachStep, || solidcraft_kernel::shell(&dome, &[cad_values::Vec3::ZERO], 1.0));
+        let wall = wall.unwrap();
+        assert!(wall.is_manifold_solid().unwrap());
+        assert_eq!(failing_check(&wall).unwrap(), warning);
+        // Inward unit wall of the cylinder and the G2 dome, as below.
+        let (_, area, mean, gauss) = DOMES[1];
+        let want = -swept_tube(area, mean, gauss)(-1.0);
+        let got = solidcraft_kernel::measure(&wall).unwrap().volume;
+        assert!((got - want).abs() < 0.01, "{got} vs {want}");
+    }
+
+    /// The smooth patch splits the top rim into arcs. The tube's seam meets their
+    /// junction at one end and an open rim at the other. Only the latter needs a wall.
+    fn stitch_tube(mut s: Session) -> Session {
+        run(&mut s, "surface.stitch", json!({"bodies": ["S", "P1"], "allow_open": true}));
+        s
+    }
+
+    fn wall(mut s: Session, t: f64, symmetric: bool) -> f64 {
+        run(&mut s, "surface.thicken", json!({"bodies": ["S"], "thickness": t, "symmetric": symmetric, "body_name": "Wall"}));
+        checked_wall_volume(&s, "Wall")
+    }
+
+    // At distance d the dome's integrated normal volume is A d + H d² + K d³/3.
+    // A, H and K integrate area, mean and Gaussian curvature over the five original
+    // spline faces (16 and 32 point Gauss per knot span agree to the digits shown).
+    const DOMES: [(&str, f64, f64, f64); 2] = [("g1", 1732.272699, 107.486883, 6.283205), ("g2", 1872.540305, 111.459083, 6.283188)];
+
+    fn swept_tube(area: f64, mean: f64, gauss: f64) -> impl Fn(f64) -> f64 {
+        move |d| 30.0 * std::f64::consts::PI * d * (40.0 + d) + d * (area + d * (mean + d * gauss / 3.0))
+    }
+
+    #[test]
+    fn thicken_a_tube_stitched_to_a_smooth_patch() {
+        use std::f64::consts::PI;
+
+        let capped = |profile, params, radius: i32, g| stitch_tube(patch_tube(profile, params, json!("XY"), json!([-radius, 0, 30]), g, 30.0));
+        let circle = |r, g| capped("sketch.circle.center", json!({"center": [0, 0], "radius": r}), r, g);
+        for (g, area, mean, gauss) in DOMES {
+            let swept = swept_tube(area, mean, gauss);
+            for (t, symmetric) in [(1.0, false), (-1.0, false), (0.1, false), (5.0, false), (1.0, true), (2.0, true)] {
+                let got = wall(circle(20, g), t, symmetric);
+                let start = if symmetric { -0.5 * t } else { 0.0 };
+                let want = (swept(start + t) - swept(start)).abs();
+                assert!((got - want).abs() < 0.01, "{g} {t} symmetric={symmetric}: {got} vs {want}");
+            }
+            // The dome folds before the tube collapses (least inward radii about 3.90 and 4.32 mm).
+            let mut s = circle(20, g);
+            let error = s.execute("surface.thicken", &json!({"bodies": ["S"], "thickness": -5})).unwrap_err().to_string();
+            assert!(error.contains("fold"), "{error}");
+        }
+        assert!(wall(circle(10, "g1"), 1.0, false) > 30.0 * PI * 21.0);
+        let ellipse = capped("sketch.ellipse", json!({"center": [0, 0], "major": [19, 0], "minor_radius": 16}), 19, "g1");
+        assert!(wall(ellipse, 1.0, false) > 30.0 * PI * 33.0);
+    }
+
+    #[test]
+    fn thicken_a_moved_tube_stitched_to_a_smooth_patch() {
+        let moved = |g| {
+            let plane = json!({"origin": [-76.57031888734596, -35.63558122814332, 43.8651573744826], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            let rim = json!([-96.57031888734596, -35.63558122814332, 73.8651573744826]);
+            stitch_tube(patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 20}), plane, rim, g, 30.0))
+        };
+        for (g, area, mean, gauss) in DOMES {
+            let swept = swept_tube(area, mean, gauss);
+            for (t, symmetric) in [(-1.0, false), (2.0, true)] {
+                let got = wall(moved(g), t, symmetric);
+                let want = swept(if symmetric { 1.0 } else { 0.0 }) - swept(-1.0);
+                assert!((got - want).abs() < 0.01, "moved {g} {t}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_a_tube_stitched_to_a_smooth_patch() {
+        for (g, area, mean, gauss) in DOMES {
+            let swept = swept_tube(area, mean, gauss);
+            // Opening a closed dome at its flat base gives the same wall as
+            // thickening inward. The longer inward offset also tests the trim
+            // where the three fitted faces' offset corners are farther apart.
+            for t in [1.0, 3.0] {
+                let mut s = patch_tube("sketch.circle.center", json!({"center": [0, 0], "radius": 20}), json!("XY"), json!([-20, 0, 30]), g, 30.0);
+                run(&mut s, "surface.patch", json!({"body": "S", "edges": [[-20, 0, 0]], "continuity": "g0", "body_name": "P2"}));
+                run(&mut s, "surface.stitch", json!({"bodies": ["S", "P1", "P2"]}));
+                run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": t}));
+                let got = checked_wall_volume(&s, "S");
+                let want = -swept(-t);
+                assert!((got - want).abs() < 0.01, "shell {g} {t}: {got} vs {want}");
+            }
+        }
+    }
+
     /// Thicken of a part turn of a cone that reaches its tip, the tip on the sheet's rim
     /// (#36969). The tip's normals sweep out an arc, and one face ruled from that arc to the tip
     /// closes the wall there. By Pappus, a slant `L` thickened by 1 and turned through `a` about

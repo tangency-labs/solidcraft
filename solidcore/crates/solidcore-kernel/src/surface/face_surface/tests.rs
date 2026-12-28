@@ -1544,3 +1544,36 @@ fn a_spline_whose_crease_has_a_second_knot_beside_it_is_kept_whole() {
         "{start:?}"
     );
 }
+
+#[test]
+fn surface_record_omits_only_rows_and_columns_with_empty_support() {
+    let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+    let grid = Record::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        points: (0..3)
+            .map(|i| (0..3).map(|j| [f64::from(i), f64::from(j), 0.0]).collect())
+            .collect(),
+    };
+    let made = face_surface(&k(), &grid, None, [[0.0, 1.0], [0.0, 1.0]], &[]).unwrap();
+    let SurfaceKind::BSpline(net) = made.surface.kind() else {
+        panic!("not a B-spline")
+    };
+    assert_eq!(spline_record(net).unwrap(), grid);
+    // Collapse the first U span and the last V span as a fitted wall can.
+    let mut nurb = net.gw_nurb().unwrap().clone();
+    nurb.u_knots_mut()[2] = 0.0;
+    nurb.v_knots_mut()[2] = 1.0;
+    let stored = spline_record(&BSplineSurface::from_nurb(nurb, true)).unwrap();
+    assert_eq!(
+        stored,
+        Record::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+                vec![[2.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+            ],
+        }
+    );
+}

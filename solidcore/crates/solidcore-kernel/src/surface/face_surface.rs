@@ -1957,29 +1957,45 @@ pub fn wound_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Result<
 ///
 /// `InvalidInput` for a B-spline surface without its NURB.
 pub fn spline_record(s: &BSplineSurface) -> Result<Record> {
+    use crate::eval::pcurve::drop_unsupported_knots;
     use crate::nurbs::math::NOW;
     let nurb = s
         .gw_nurb()
         .ok_or_else(|| SolidError::invalid_input(OP_BACK, "a B-spline without its NURB"))?;
-    let (u_knots, v_knots) = (nurb.u_knots().to_vec(), nurb.v_knots().to_vec());
+    // An offset can leave a knot repeated past the order. Its basis
+    // has empty support, so deleting the corresponding row or column
+    // preserves every surface point, as for a curve's empty basis.
+    let (mut u_knots, mut v_knots) = (nurb.u_knots().to_vec(), nurb.v_knots().to_vec());
+    let mut rows: Vec<_> = nurb.rows().collect();
+    let mut columns: Vec<_> = (0..nurb.m().saturating_add(1)).collect();
+    drop_unsupported_knots(nurb.p(), &mut u_knots, &mut rows);
+    drop_unsupported_knots(nurb.q(), &mut v_knots, &mut columns);
     let polynomial = nurb.rows().flatten().all(|p| p.w == NOW || p.w == 1.0);
     Ok(if polynomial {
         Record::Spline {
             u_knots,
             v_knots,
-            points: nurb
-                .rows()
-                .map(|r| r.iter().map(|p| [p.x, p.y, p.z]).collect())
+            points: rows
+                .iter()
+                .map(|r| {
+                    columns
+                        .iter()
+                        .filter_map(|&i| r.get(i))
+                        .map(|p| [p.x, p.y, p.z])
+                        .collect()
+                })
                 .collect(),
         }
     } else {
         Record::RationalSpline {
             u_knots,
             v_knots,
-            homogeneous: nurb
-                .rows()
+            homogeneous: rows
+                .iter()
                 .map(|r| {
-                    r.iter()
+                    columns
+                        .iter()
+                        .filter_map(|&i| r.get(i))
                         .map(|p| [p.x, p.y, p.z, if p.w == NOW { 1.0 } else { p.w }])
                         .collect()
                 })
