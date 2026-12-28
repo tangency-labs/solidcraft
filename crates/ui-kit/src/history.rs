@@ -48,7 +48,7 @@ impl HistoryStyle {
         match self {
             Self::Bottom => t.control_height,
             Self::Icons => t.control_height + t.space_10,
-            Self::Names => TREE_ROW_HEIGHT,
+            Self::Names => t.control_height,
         }
     }
 }
@@ -78,10 +78,16 @@ pub struct HistoryChip<'a> {
 }
 
 impl HistoryChip<'_> {
+    /// The side of the icon in a row with names, in proportion to the transport buttons above it.
+    pub fn names_icon() -> f32 {
+        let t = Tokens::get();
+        t.space_16 + t.space_2
+    }
+
     /// Where the name starts in a chip drawn across `rect` with names ([`HistoryStyle::Names`]).
     pub fn name_left(rect: Rect) -> f32 {
         let t = Tokens::get();
-        rect.left() + t.space_8 + t.space_14 + 1.0 + t.space_6 + 1.0
+        rect.left() + t.space_8 + Self::names_icon() + t.space_6
     }
 
     /// All strip variants use this painter; no connections are drawn between features.
@@ -134,7 +140,7 @@ impl HistoryChip<'_> {
         }
         let names = style == HistoryStyle::Names;
         let side = if names {
-            t.space_14 + 1.0
+            Self::names_icon()
         } else if style == HistoryStyle::Icons {
             t.space_16 + t.space_3
         } else {
@@ -154,7 +160,7 @@ impl HistoryChip<'_> {
             } else {
                 t.text
             };
-            let font = if lit { crate::type_face::semibold(t.font_body) } else { egui::FontId::proportional(t.font_body) };
+            let font = if lit { crate::type_face::semibold(t.font_button) } else { egui::FontId::proportional(t.font_button) };
             let text_rect = Rect::from_min_max(
                 pos2(Self::name_left(rect), rect.top()),
                 pos2(rect.right() - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
