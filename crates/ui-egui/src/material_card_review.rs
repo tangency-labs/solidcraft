@@ -182,16 +182,18 @@ fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
     }
     rows.push(Report::line("properties", tr!("ui.material_review.properties")));
     // Every value of a kind, repeats included. A schema 1 kind the card lacks shows as unknown.
+    let labelled: Vec<(&Property, String)> = card.properties.iter().zip(card.labels()).collect();
     for &kind in KINDS {
-        let mut given = card.properties.iter().filter(|p| p.data.kind() == kind).peekable();
+        let mut given = labelled.iter().filter(|(p, _)| p.data.kind() == kind).peekable();
         if given.peek().is_none() {
             let label = format!("ui.material_review.{kind}");
             rows.push(Report::line(kind, format!("{}: {}", tr_by_id(&label), tr!("ui.material_review.unknown"))));
         }
-        rows.extend(given.map(|property| property_section(card, property)));
+        rows.extend(given.map(|(property, label)| property_section(card, property, label)));
     }
-    // A schema 2 kind shows only when the card gives it.
-    rows.extend(card.properties.iter().filter(|p| !KINDS.contains(&p.data.kind())).map(|property| property_section(card, property)));
+    // A later schema's kind shows only when the card gives it.
+    let later = labelled.iter().filter(|(p, _)| !KINDS.contains(&p.data.kind()));
+    rows.extend(later.map(|(property, label)| property_section(card, property, label)));
     if let Some(moduli) = report.get("validation").and_then(|v| v.get("isotropic_moduli")).filter(|v| v.is_object()) {
         rows.push(Report::line("derived", tr!("ui.material_review.derived")));
         for field in ["shear_pa", "bulk_pa"] {
@@ -204,8 +206,7 @@ fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
 
 /// One property in its own section, titled with its kind and what tells its repeats apart, such
 /// as "Tensile strength (z, typical)".
-fn property_section(card: &MaterialCard, property: &Property) -> Report {
-    let label = property.label();
+fn property_section(card: &MaterialCard, property: &Property, label: &str) -> Report {
     let id = format!("ui.material_review.{}", property.data.kind());
     let name = tr_by_id(&id);
     let qualifiers: Vec<&str> = label.split(':').skip(1).collect();
@@ -224,6 +225,9 @@ fn property_section(card: &MaterialCard, property: &Property) -> Report {
     rows.push(Report::line("conditions", tr!("ui.material_review.conditions")));
     let c = &property.conditions;
     value(&mut rows, "temperature_k", c.temperature_k.map(|v| v.to_string()), "K");
+    if let Some(max) = c.temperature_max_k {
+        value(&mut rows, "temperature_max_k", Some(max.to_string()), "K");
+    }
     value(&mut rows, "state", c.state.clone(), "");
     if card.family == Family::Wood || c.moisture_dry_basis_kg_kg.is_some() {
         value(&mut rows, "moisture_dry_basis_kg_kg", c.moisture_dry_basis_kg_kg.map(|v| v.to_string()), tr!("ui.material_review.moisture_unit"));
@@ -244,6 +248,20 @@ fn property_section(card: &MaterialCard, property: &Property) -> Report {
         value(&mut rows, "thickness_min_m", c.thickness_min_m.map(|v| v.to_string()), "m");
         value(&mut rows, "thickness_max_m", c.thickness_max_m.map(|v| v.to_string()), "m");
     }
+    if c.diameter_min_m.is_some() || c.diameter_max_m.is_some() {
+        value(&mut rows, "diameter_min_m", c.diameter_min_m.map(|v| v.to_string()), "m");
+        value(&mut rows, "diameter_max_m", c.diameter_max_m.map(|v| v.to_string()), "m");
+    }
+    if c.area_min_m2.is_some() || c.area_max_m2.is_some() {
+        value(&mut rows, "area_min_m2", c.area_min_m2.map(|v| v.to_string()), "m²");
+        value(&mut rows, "area_max_m2", c.area_max_m2.map(|v| v.to_string()), "m²");
+    }
+    if let Some(class) = &c.casting_class {
+        value(&mut rows, "casting_class", Some(class.clone()), "");
+    }
+    if let Some(location) = c.casting_location {
+        value(&mut rows, "casting_location", Some(schema_id(&location)), "");
+    }
     rows.push(Report::line("source", tr!("ui.material_review.source")));
     if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
         rows.push(Report::line("source_title", &source.title));
@@ -252,7 +270,7 @@ fn property_section(card: &MaterialCard, property: &Property) -> Report {
         value(&mut rows, "license", source.license.clone(), "");
         value(&mut rows, "reference", source.reference.clone(), "");
     }
-    Report::Section { id: label.clone(), label: title, expanded: true, rows }
+    Report::Section { id: label.to_string(), label: title, expanded: true, rows }
 }
 
 fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
@@ -284,6 +302,9 @@ fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
             numbers(rows, "E", &[*pa], "Pa");
         }
         PropertyData::ShearModulus { pa } => numbers(rows, "G", &[*pa], "Pa"),
+        PropertyData::SecondaryModulus { pa } | PropertyData::SecondaryCompressionModulus { pa } => numbers(rows, "E", &[*pa], "Pa"),
+        PropertyData::ReductionOfArea { ratio } => numbers(rows, "Z", &[*ratio], "1"),
+        PropertyData::PoissonRatio { ratio } => numbers(rows, "ν", &[*ratio], ""),
         PropertyData::BearingUltimateStrength { pa, edge_distance_ratio } | PropertyData::BearingYieldStrength { pa, edge_distance_ratio } => {
             numbers(rows, "σ", &[*pa], "Pa");
             value(rows, "e/D", Some(edge_distance_ratio.to_string()), "");

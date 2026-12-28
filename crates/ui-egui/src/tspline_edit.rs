@@ -2281,6 +2281,29 @@ mod tests {
         let m = marks(&h);
         assert!(m.len() == 1 && near(m[0].0, -r, r), "the mark dragged along the rim: {m:?}, {:?}", h.app.status);
         assert_eq!(picked(&h), 1, "a drag picks nothing");
+        // The rim cleared takes its marks with it: picked again, it has none.
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 0);
+        h.settle();
+        assert!(picked(&h) == 0 && marks(&h).is_empty(), "no rim, no marks: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        // Its last mark just taken off, the preview yet to answer, and the rim cleared: that mark
+        // is forgotten too, and can't come back on the next rim.
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Kind::Tspline(k) = &mut d.kind {
+            k.dropped = Some(vec![(Vec3::new(r, r, 10.0), true)]);
+        }
+        crate::dialogs::clear_input(d, 0);
+        h.frame();
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Tspline(k)) if k.dropped.is_none()), "no mark kept to put back");
+        h.settle();
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the next rim starts unmarked: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
+        h.settle();
+        assert_eq!(marks(&h).len(), 1, "and can be marked again");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "the fill is made: {:?}", h.app.status);

@@ -77,6 +77,11 @@ pub struct EquationCurve {
     /// Whether plain angles in the formulas use the old radians convention (#19630).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub radians_trig: bool,
+    /// The length unit the curve's plain numbers are in ("in", "mm"), when it is not the
+    /// design's: set on a curve brought from a design in another unit, so that it keeps its size.
+    /// `None`: the design's unit, whatever that is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
 }
 
 /// The sketch's saved list contains the original flat records for radians curves and tagged
@@ -120,6 +125,13 @@ impl EquationCurve {
     /// The name the formulas use for the curve's variable.
     pub fn variable(&self) -> &'static str {
         if self.x.is_some() { "t" } else { "x" }
+    }
+
+    /// Whether `name` in the formula [`EquationCurve::list`] calls `what` is the curve's variable,
+    /// not a parameter. The start and end of the range are read without the variable, so a
+    /// parameter of its name is what they refer to.
+    pub fn hides(&self, what: &str, name: &str) -> bool {
+        name == self.variable() && !matches!(what, "Curve Start" | "Curve End")
     }
 
     /// Whether the curve leaves the sketch plane (it has a `z` formula, #12662).
@@ -337,14 +349,16 @@ impl Sketch {
         Ok(())
     }
 
-    /// The equation curves' formulas, each with the curve's variable: a parameter of that name
-    /// is hidden from the formulas by it, so a rename of it must not touch them.
+    /// The equation curves' formulas, each with the name hidden from it: the curve's variable for
+    /// x, y and z (a rename of a parameter of that name must not touch them), and none for the
+    /// range's start and end, which are read without it.
     pub fn equation_exprs_mut(&mut self) -> Vec<(&'static str, &mut String)> {
         self.equations
             .iter_mut()
             .flat_map(|e| {
                 let variable = e.variable();
-                e.list_mut().into_iter().map(move |s| (variable, s))
+                let formulas = e.x.iter_mut().chain([&mut e.y]).chain(e.z.iter_mut()).map(move |s| (variable, s));
+                formulas.chain([&mut e.start, &mut e.end].map(|s| ("", s)))
             })
             .collect()
     }
