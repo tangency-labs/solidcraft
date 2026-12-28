@@ -1,0 +1,1 @@
+blend: a smooth variable fillet that comes out off its own edges when it is split at the knots of its fitted radius law is built in one piece, where it was refused (#39228)
