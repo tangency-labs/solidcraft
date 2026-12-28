@@ -6058,7 +6058,7 @@ fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
 /// so do the selection and whether it is hidden (#42755). A rename `body.rename` refuses is left to
 /// the redefinition as before. Several bodies, a frame's members and a pattern's copies take the
 /// names the edit gives them on a copy of the design rolled back to the feature. Returns the bodies
-/// left out, as the edit doesn't tell which of its bodies is which.
+/// left out, as the edit doesn't tell which of its bodies is which or the new name is in use.
 fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
     let cmd = "timeline.redefine";
     // What is wrong with the edit is the redefinition's to say.
@@ -6226,7 +6226,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if !left.is_empty() {
         let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
         let left = format!(
-            "the edit doesn't tell which of its bodies {names} became, so what was set on them (material, colour) and what names them stay with those names"
+            "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, or its new name is in use"
         );
         let note = reply.get("note").and_then(Value::as_str).map_or_else(|| left.clone(), |note| format!("{note}. {left}"));
         reply["note"] = json!(note);

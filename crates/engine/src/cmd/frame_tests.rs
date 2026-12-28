@@ -11867,14 +11867,30 @@ fn a_reused_name_in_the_same_frame_feature_does_not_steal_a_plate() {
     run(&mut s, "sketch.line", json!({"points":[[400,0],[400,"-PostHeight"]]}));
     run(&mut s, "sketch.finish", json!({}));
     let new = sketch_lines(&s, "PostPath").into_iter().find(|line| line.0 != old).unwrap().0;
-    let names = serde_json::Map::from_iter([(old, json!("Other")), (new, json!("Post"))]);
-    run(
-        &mut s,
-        "timeline.redefine",
-        json!({"feature":source,"command":"frame.member","params":{"sketch":"PostPath","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3,"outer_radius":0},"body_name":"Post","names":names}}),
-    );
-    assert!(s.model.result(plate).unwrap().error.is_some(), "the original line lost its body name; do not attach to the other line");
-    assert!(s.model.state().body("EndPlate").is_none());
+    let redefine = |more: Value| {
+        let mut params =
+            json!({"sketch":"PostPath","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3,"outer_radius":0},"body_name":"Post"});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("timeline.redefine", json!({"feature":source,"command":"frame.member","params":params}))
+    };
+    // The name goes to the other line: the plate's own line is no longer a member, or has another
+    // name that the plate was not told of.
+    let traded = json!({&old: "Other", &new: "Post"});
+    for (command, params) in
+        [redefine(json!({"lines":[&new],"names":{&new: "Post"}})), ("timeline.edit", json!({"feature":source,"set":{"names":&traded}}))]
+    {
+        run(&mut s, command, params);
+        assert!(s.model.result(plate).unwrap().error.is_some(), "{command}: the original line lost its body name; do not attach to the other line");
+        assert!(s.model.state().body("EndPlate").is_none(), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body("EndPlate").is_some(), "{command}");
+    }
+    // An edit that renames the plate's member takes the plate along, on its own line (#42755).
+    let (command, params) = redefine(json!({"names":&traded}));
+    run(&mut s, command, params);
+    let at =
+        |name: &str| s.model.state().body(name).map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min.x.round() as i64, b.max.x.round() as i64));
+    assert_eq!((at("Other"), at("Post"), at("EndPlate")), (Some((180, 220)), Some((380, 420)), Some((150, 250))));
 }
 
 #[test]
