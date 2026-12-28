@@ -712,6 +712,26 @@ fn halves_and_wall(far: Option<f64>) -> [Body; 3] {
     [sheet(&near), sheet(&other), sheet(&wall)]
 }
 
+/// The halves of [`halves_and_wall`] sewn to each other, and its wall, with a slot from x = `near[0]` to
+/// `near[1]` in the near half and one from `far[0]` to `far[1]` in the other.
+fn slotted(near: [f64; 2], far: [f64; 2]) -> (Body, Body) {
+    let half = |[x0, x1]: [f64; 2], side: f64, slot: f64| {
+        sheet(&[
+            [0.0, side, 0.0],
+            [0.0, 30.0, 0.0],
+            [x0, 30.0, 0.0],
+            [x0, slot, 0.0],
+            [x1, slot, 0.0],
+            [x1, 30.0, 0.0],
+            [90.0, 30.0, 0.0],
+            [90.0, side, 0.0],
+        ])
+    };
+    let halves = [half(near, 0.0, 20.0), half(far, 90.0, 40.0)];
+    let [_, _, wall] = halves_and_wall(None);
+    (sew(&[&halves[0], &halves[1]], 1e-6).unwrap().body, wall)
+}
+
 /// The halves joined where both end on the line, the wall ends there with the far one over the near
 /// one's slot and with the near one over the far one's: joined at both, the three turn over, which a
 /// stitch refuses. Kept two-sided, the wall is joined at one of the two slots: of the 5 pieces of the
@@ -746,6 +766,40 @@ fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
             let (as_ever, _) = stitch(sewn_first(None, wall_first), 1e-6).unwrap();
             assert_eq!(b.counts().unwrap(), [3, 23, 16], "{what}");
             assert_eq!(as_ever.counts().unwrap(), [3, 23, 16], "{what}");
+        }
+    }
+    // The joint kept is the longer one, wherever it is and whichever sheet comes first: the edges left
+    // on each other are the shorter slot's, two of 6 or of 10.
+    for (near, far, open) in [
+        ([10.0, 20.0], [50.0, 56.0], 6.0),
+        ([10.0, 16.0], [50.0, 60.0], 6.0),
+    ] {
+        for order in [[0, 1], [1, 0]] {
+            let (halves, wall) = slotted(near, far);
+            let sheets = [&halves, &wall];
+            let (b, _) =
+                stitch_two_sided(gather(&order.map(|i| sheets[i])).unwrap(), 1e-6, false).unwrap();
+            let record = b.to_record().unwrap();
+            let ends = |e: usize| {
+                record.edges[e]
+                    .vertices
+                    .map(|v| record.vertices[v as usize].point)
+            };
+            let mut found: Vec<f64> = Vec::new();
+            let edges = open_edges(&b).unwrap();
+            for (i, &e) in edges.iter().enumerate() {
+                for &o in &edges[i + 1..] {
+                    let ([a, z], [c, d]) = (ends(e), ends(o));
+                    if (a, z) == (c, d) || (a, z) == (d, c) {
+                        found.push((a[0] - z[0]).abs());
+                    }
+                }
+            }
+            assert_eq!(found.len(), 1, "{near:?} {far:?} {order:?}: {found:?}");
+            assert!(
+                (found[0] - open).abs() < 1e-9,
+                "{near:?} {far:?} {order:?}: {found:?}"
+            );
         }
     }
     // Sewn all at once, in every order the three come in: never refused.

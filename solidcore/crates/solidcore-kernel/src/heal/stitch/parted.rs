@@ -27,6 +27,7 @@
 //! the edge the new sewing gives them, from their exact surfaces
 //! ([`tangent_all_along`]), so curved sheets are covered as flat ones are.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use super::p2::RadialGlue;
@@ -171,6 +172,64 @@ impl Hanging {
         }
     }
 
+    /// Joins the faces of `b` that two lamina edges lying on each other and on no third would join,
+    /// before any edge is glued: of the joints that cannot all be made the longest are kept, whatever
+    /// order the faces and edges come in. A joint is all the edges at which two faces meet the same way
+    /// up; of two as long the one that comes first in space goes first.
+    pub(super) fn join_longest(&mut self, k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<()> {
+        struct Joint {
+            hinge: Hinge,
+            length: f64,
+            first: [f64; 3],
+        }
+        // in steps of the tolerance, so that rounding does not decide
+        let steps = |x: f64| (x / tolerance).round();
+        let before = |a: &[f64; 3], b: &[f64; 3]| {
+            let order = a.iter().zip(b).map(|(x, y)| x.total_cmp(y));
+            order.fold(Ordering::Equal, Ordering::then)
+        };
+        let mut joints: BTreeMap<([FaceId; 2], bool), Joint> = BTreeMap::new();
+        for (e, other, at) in lone_pairs(k, b, tolerance)? {
+            let interval = edge::interval(b, e)?;
+            let here = curve_of(b, e)?.evaluate(k, interval.mid(), 1, true, true)?;
+            let there = curve_of(b, other)?.evaluate(k, at, 1, true, true)?;
+            let (Some(p), Some(d), Some(o)) = (here.first(), here.get(1), there.get(1)) else {
+                continue;
+            };
+            let orientation = if d.dot(*o) < 0.0 {
+                OrientType::Opposite
+            } else {
+                OrientType::Same
+            };
+            let Some(hinge) = Self::hinge(b, e, other, orientation)? else {
+                continue;
+            };
+            let (length, _) = curve_of(b, e)?.approximate_length(k, &interval, 20, false)?;
+            let place = [p.x, p.y, p.z].map(steps);
+            let joint = joints
+                .entry((face_pair(hinge.0[0], hinge.0[1]), hinge.1))
+                .or_insert(Joint {
+                    hinge,
+                    length: 0.0,
+                    first: place,
+                });
+            joint.length += length;
+            if before(&place, &joint.first) == Ordering::Less {
+                joint.first = place;
+            }
+        }
+        let mut joints: Vec<Joint> = joints.into_values().collect();
+        joints.sort_by(|a, b| {
+            let longer = steps(b.length).total_cmp(&steps(a.length));
+            longer.then(before(&a.first, &b.first))
+        });
+        for joint in joints {
+            // (one that would turn over changes nothing)
+            self.join(joint.hinge);
+        }
+        Ok(())
+    }
+
     /// The hinge the lamina edges `e` and `other` would make glued, `other`'s curve running the
     /// way of `e`'s or against it (`orientation`); `None` where either is not the edge of one face.
     /// Two faces agree across an edge they run along opposite ways.
@@ -186,6 +245,43 @@ impl Hanging {
         let curves_agree = orientation == OrientType::Same;
         Ok(Some(([x, y], (along_x == along_y) != curves_agree)))
     }
+}
+
+/// Every two lamina edges of `b` between the same vertices that lie on each other at `e`'s middle, to
+/// `tolerance` or their own tolerances, with no third there: the first, the second, and the
+/// parameter of the second at that middle.
+fn lone_pairs(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<(EdgeId, EdgeId, f64)>> {
+    let mut between: BTreeMap<[VertexId; 2], Vec<EdgeId>> = BTreeMap::new();
+    for e in bp1::edges(b, None)? {
+        if !edge::is_lamina(b, e)? {
+            continue;
+        }
+        if let (Some(v), Some(w)) = edge::start_end_vertices(b, e)? {
+            let ends = if w < v { [w, v] } else { [v, w] };
+            between.entry(ends).or_default().push(e);
+        }
+    }
+    let mut pairs = Vec::new();
+    for edges in between.into_values() {
+        for (i, &e) in edges.iter().enumerate() {
+            let middle = curve_of(b, e)?.evaluate_point(k, edge::interval(b, e)?.mid())?;
+            let mut on = Vec::new();
+            for (j, &other) in edges.iter().enumerate() {
+                if j != i {
+                    if let Some(t) = parameter_at(k, b, other, middle, tolerance)? {
+                        on.push((j, other, t));
+                    }
+                }
+            }
+            // each pair is met from both its edges
+            if let [(j, other, t)] = on[..] {
+                if i < j {
+                    pairs.push((e, other, t));
+                }
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 /// The one face a lamina edge bounds, and whether its top runs along the edge the curve's way;

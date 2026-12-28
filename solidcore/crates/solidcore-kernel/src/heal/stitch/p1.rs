@@ -1073,7 +1073,8 @@ pub struct Stitch<'c> {
     /// Not upstream: two lamina edges are not glued where the faces they bound hang together
     /// already the other way up, by the edges faces share ([`super::parted::Hanging`]): the glue
     /// would close a ring of sheets that turns over, which no orientation of the faces fits. The
-    /// two edges stay lamina, one on the other. Default `FALSE`.
+    /// two edges stay lamina, one on the other. Of the joints that cannot all be made the longest
+    /// are, whatever order the faces come in. Default `FALSE`.
     pub keep_two_sided: bool,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,

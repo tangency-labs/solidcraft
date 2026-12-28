@@ -1298,7 +1298,9 @@ impl Stitch<'_> {
             // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
             // reads the B-rep as the one before left it, and the run ends whatever they return
             let mut hanging = if self.keep_two_sided {
-                Some(Hanging::of(b)?)
+                let mut hanging = Hanging::of(b)?;
+                hanging.join_longest(k, b, self.stitch_tol_3d())?;
+                Some(hanging)
             } else {
                 None
             };

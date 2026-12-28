@@ -2246,15 +2246,28 @@ fn a_slot_through_the_plate_and_the_foot_of_its_wall_is_joined_beside_it() {
     assert_joined_in_every_turn(|| part(&[40.0], 70.0), "stopping on the plate", 7_900.0 + 1_600.0 - 20.0 + 2.0 * 60.0);
 }
 
+/// The middles of the open edges of `Mid` that lie on another open one, each once, along x, then y, then
+/// z, and the length of them all.
+fn doubled(s: &Session) -> (Vec<Vec3>, f64) {
+    let (ends, _) = sheet_ends(s, "Mid");
+    let on = |a: &[Vec3], b: &[Vec3]| a[4].dist(b[4]) < 1e-6 && a[0].dist(b[0]).min(a[0].dist(b[8])) < 1e-6;
+    let mut found: Vec<&Vec<Vec3>> = ends.iter().enumerate().filter(|(i, e)| ends[..*i].iter().any(|o| on(e, o))).map(|(_, e)| e).collect();
+    let key = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * 1e4).round());
+    found.sort_by(|a, b| key(a[4]).partial_cmp(&key(b[4])).unwrap());
+    (found.iter().map(|e| e[4]).collect(), found.iter().map(|e| e[0].dist(e[8])).sum())
+}
+
 /// `part` as [`assert_joined_whole`] has it, its sheets facing one way or not, and one joint made in part:
 /// the wall's sheet and the plate's lie on one line at a slot on either side of the wall, and are sewn at
-/// those on one side.
-fn assert_joined_on_one_side(part: impl Fn() -> Session, what: &str, want: f64) {
+/// those on one side, the longer in all; at the others, `open` long, they lie on each other.
+fn assert_joined_on_one_side(part: impl Fn() -> Session, what: &str, want: f64, open: f64) {
     for one_way in [true, false] {
         let extra = json!({"min_aspect": 3, "faces_one_way": one_way});
         let mut s = part();
         let (_, warning) = midsurface_area(&mut s, "Part", extra.clone());
         assert_eq!(warning.matches("was made in part").count(), 1, "{what}, one way {one_way}: {warning}");
+        let (_, length) = doubled(&s);
+        assert!((length - open).abs() < 1e-6, "{what}, one way {one_way}: {length} open, not {open}");
         assert_joined_whole(&mut part(), &format!("{what}, one way {one_way}"), extra, want);
     }
 }
@@ -2264,7 +2277,7 @@ fn assert_joined_on_one_side(part: impl Fn() -> Session, what: &str, want: f64) 
 /// plate everywhere, so the sheet is the plate less its slots, the wall's length by 20 and 2 more along
 /// the plate. The wall ends on the plate's sheet with one half of it alone at each slot, and joined to
 /// the near half at some and to the far half at others, the sheets would turn over: the build was
-/// refused. It's joined to the plate on one side and says so. Past both ends of the plate, where the
+/// refused. It's joined to the plate on one side, the one with more slot in all, and says so. Past both ends of the plate, where the
 /// plate's sheet is in two halves, stopping on it, where it is one with holes, and with a slot at either
 /// end, where the halves meet in one piece; each as it is and turned.
 #[test]
@@ -2272,37 +2285,90 @@ fn a_wall_with_slots_to_its_middle_from_both_sides_is_joined_to_the_plate_on_one
     // A slot to y = `y` from the near side (`deep` below 0) or the far one.
     let slot = |x: f64, long: f64, y: f64, deep: f64| -> Block { ([x, y + f64::min(deep, 0.0), -1.0], [long, f64::abs(deep), 6.0]) };
     let wall = |x0: f64, x1: f64, y: f64| -> Block { ([x0, y - 2.0, 4.0], [x1 - x0, 4.0, 20.0]) };
-    let cases: [(&str, Vec<Block>, Block, f64); 5] = [
-        ("stopping on the plate", vec![slot(21.0, 9.0, 28.0, -13.0), slot(8.0, 6.0, 28.0, 13.0)], wall(-10.0, 87.0, 28.0), 9_919.0 + 100.0),
+    let cases: [(&str, Vec<Block>, Block, f64, f64); 5] = [
+        ("stopping on the plate", vec![slot(21.0, 9.0, 28.0, -13.0), slot(8.0, 6.0, 28.0, 13.0)], wall(-10.0, 87.0, 28.0), 9_919.0 + 100.0, 6.0),
         (
             "past both ends",
             vec![slot(34.0, 9.0, 57.0, -13.0), slot(21.0, 9.0, 57.0, 13.0), slot(47.0, 7.0, 57.0, 13.0)],
             wall(-10.0, 95.0, 57.0),
             8_100.0 - 25.0 * 13.0 + 105.0 * 20.0 + 90.0 * 2.0,
+            9.0,
         ),
         (
             "two on one side",
             vec![slot(8.0, 4.0, 55.0, -13.0), slot(21.0, 7.0, 55.0, -13.0), slot(73.0, 8.0, 55.0, 13.0)],
             wall(-1.0, 87.0, 55.0),
             8_100.0 - 19.0 * 13.0 + 88.0 * 20.0 + 87.0 * 2.0,
+            8.0,
         ),
         (
             "a slot at either end",
             vec![slot(-1.0, 11.0, 30.0, -10.0), slot(80.0, 11.0, 30.0, 10.0)],
             wall(-10.0, 100.0, 30.0),
             8_100.0 - 200.0 + 110.0 * 20.0 + 90.0 * 2.0,
+            10.0,
         ),
         (
             "three on each side",
             (0..6).map(|i| slot(5.0 + 14.0 * f64::from(i), 6.0, 45.0, if i % 2 == 0 { -10.0 } else { 10.0 })).collect(),
             wall(-10.0, 100.0, 45.0),
             8_100.0 - 360.0 + 110.0 * 20.0 + 90.0 * 2.0,
+            18.0,
         ),
     ];
-    for (what, slots, wall, want) in cases {
+    for (what, slots, wall, want, open) in cases {
         let part = || plate_with_walls([90.0, 90.0], &slots, &[wall]);
-        assert_joined_on_one_side(part, what, want);
-        assert_joined_in_every_turn(part, what, want);
+        assert_joined_on_one_side(part, what, want, open);
+        for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+            assert_joined_on_one_side(|| turned(part(), axis, angle), &format!("{what}, turned {angle} about {axis:?}"), want, open);
+        }
+        // Seen in a mirror (x to 90 - x, then y to 90 - y), and turned upside down.
+        let across = |k: usize| {
+            move |(corner, size): &Block| -> Block { (std::array::from_fn(|i| if i == k { 90.0 - corner[i] - size[i] } else { corner[i] }), *size) }
+        };
+        for k in [0, 1] {
+            let slots: Vec<Block> = slots.iter().map(across(k)).collect();
+            assert_joined_on_one_side(|| plate_with_walls([90.0, 90.0], &slots, &[across(k)(&wall)]), &format!("{what}, mirrored {k}"), want, open);
+        }
+        assert_joined_on_one_side(|| turned(part(), [1, 0, 0], 180), &format!("{what}, upside down"), want, open);
+        // The faces in other orders (the slots cut the other way round, the wall standing before them) and
+        // the walls picked in both: the same places stay open.
+        let mut s = part();
+        midsurface_area(&mut s, "Part", json!({"min_aspect": 3}));
+        let (places, _) = doubled(&s);
+        let slots_back: Vec<Block> = slots.iter().rev().copied().collect();
+        let wall_first = || {
+            let mut s = plate_with_walls([90.0, 90.0], &[], &[wall]);
+            for (corner, [l, w, _]) in &slots {
+                let slot = json!({"corner": corner, "length": l, "width": w, "height": 5, "operation": "cut", "targets": ["Part"]});
+                s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+            }
+            s
+        };
+        for (order, made) in
+            [&part as &dyn Fn() -> Session, &|| plate_with_walls([90.0, 90.0], &slots_back, &[wall]), &wall_first].into_iter().enumerate()
+        {
+            let analysis = made()
+                .execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm", "min_aspect": 3}))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let pairs = analysis.get("pairs").and_then(Value::as_array).cloned().unwrap_or_default();
+            let sure = |p: &&Value| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 4.0).abs() < 1e-9);
+            let mut points: Vec<Value> = pairs.iter().filter(sure).filter_map(|p| p.get("points").cloned()).collect();
+            assert_eq!(points.len(), 2, "{what}: {analysis}");
+            let picked = points.clone();
+            points.reverse();
+            for extra in [json!({"min_aspect": 3}), json!({"min_aspect": 3, "pairs": picked}), json!({"min_aspect": 3, "pairs": points})] {
+                let mut s = made();
+                let (area, warning) = midsurface_area(&mut s, "Part", extra.clone());
+                let (now, length) = doubled(&s);
+                assert!((area - want).abs() < 1e-6 && (length - open).abs() < 1e-6, "{what}, order {order}, {extra}: {area}, {length} open");
+                assert!(
+                    now.len() == places.len() && now.iter().zip(&places).all(|(a, b)| a.dist(*b) < 1e-6),
+                    "{what}, order {order}, {extra}: {now:?}, not {places:?}"
+                );
+                assert_eq!(warning.matches("was made in part").count(), 1, "{what}, order {order}, {extra}: {warning}");
+            }
+        }
         // All the slots from one side: joined at each of them.
         let near: Vec<Block> = slots.iter().copied().filter(|([_, y, _], _)| *y < wall.0[1]).collect();
         let gone: f64 = slots.iter().filter(|b| !near.contains(b)).map(|(_, [l, w, _])| if *l > 10.0 { (l - 1.0) * w } else { l * w }).sum();
@@ -2317,28 +2383,30 @@ fn a_wall_with_slots_to_its_middle_from_both_sides_is_joined_to_the_plate_on_one
 /// x = -14 to 87 on y = 45 over two up to it, 6 and 7 x 13, and one from it, 7 x 13, each turned.
 #[test]
 fn two_turned_plates_with_slots_to_the_middle_of_a_wall_are_built() {
-    type Part = (Vec<Block>, Block, (Value, i32, Value), f64);
+    type Part = (Vec<Block>, Block, (Value, i32, Value), f64, f64);
     let parts: [Part; 2] = [
         (
             vec![([8.0, 15.0, -1.0], [5.0, 13.0, 6.0]), ([21.0, 28.0, -1.0], [8.0, 13.0, 6.0])],
             ([-11.0, 26.0, 4.0], [97.0, 4.0, 20.0]),
             (json!([3, -3, -1]), 153, json!([-14, 25, 46])),
             8_100.0 - 65.0 - 104.0 + 1_940.0 + 172.0,
+            5.0,
         ),
         (
             vec![([8.0, 32.0, -1.0], [6.0, 13.0, 6.0]), ([47.0, 32.0, -1.0], [7.0, 13.0, 6.0]), ([73.0, 45.0, -1.0], [7.0, 13.0, 6.0])],
             ([-14.0, 43.0, 4.0], [101.0, 4.0, 20.0]),
             (json!([2, 3, 2]), 176, json!([16, 38, 16])),
             8_100.0 - 78.0 - 91.0 - 91.0 + 2_020.0 + 174.0,
+            7.0,
         ),
     ];
-    for (i, (slots, wall, (axis, angle, origin), want)) in parts.into_iter().enumerate() {
+    for (i, (slots, wall, (axis, angle, origin), want, open)) in parts.into_iter().enumerate() {
         let part = || {
             let mut s = plate_with_walls([90.0, 90.0], &slots, &[wall]);
             s.execute("solid.move", &json!({"bodies": ["Part"], "axis": axis, "angle": angle, "origin": origin})).unwrap_or_else(|e| panic!("{e}"));
             s
         };
-        assert_joined_on_one_side(part, &format!("part {i}"), want);
+        assert_joined_on_one_side(part, &format!("part {i}"), want, open);
     }
 }
 
