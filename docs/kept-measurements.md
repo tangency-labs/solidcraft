@@ -40,7 +40,7 @@ The numbers are those of `inspect.measure`.
 | `area` | one face | `mm2` |
 | `volume` | one closed body | `mm3` |
 
-`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces or the distance from a face to a whole body: such a number is only about right. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
+`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces: such a number is only about right. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
 
 ## Where it stands now
 
