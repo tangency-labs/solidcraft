@@ -603,11 +603,20 @@ fn run_of(c: &[HPoint], rounding: f64) -> Run {
             ),
         )
     };
+    // What a rounding could turn is zero for the root too: its sign would make another one.
+    let slope: Vec<f64> = slope
+        .iter()
+        .zip(&off)
+        .map(|(x, off)| {
+            if x.abs() <= 3.0 * rounding * off {
+                0.0
+            } else {
+                *x
+            }
+        })
+        .collect();
     let (mut first, mut last, mut turns) = (None::<bool>, None::<bool>, 0_usize);
-    for (x, off) in slope.iter().zip(&off) {
-        if x.abs() <= 3.0 * rounding * off {
-            continue;
-        }
+    for x in slope.iter().filter(|x| **x != 0.0) {
         let rises = *x > 0.0;
         if last.is_some_and(|l| l != rises) {
             turns += 1;
@@ -626,7 +635,8 @@ fn run_of(c: &[HPoint], rounding: f64) -> Run {
 }
 
 /// Where the polynomial with these Bernstein coefficients, which has one root between 0 and 1 and is
-/// negative before it, has that root.
+/// negative before it, has that root. One nearer to 1 than numbers go is the last number before 1:
+/// next to no weight at the end takes the curve a long way from there to its end.
 fn turn_of(coefficients: &[f64]) -> f64 {
     let value = |x: f64| {
         let mut row = coefficients.to_vec();
@@ -647,7 +657,10 @@ fn turn_of(coefficients: &[f64]) -> f64 {
     let (mut a, mut b) = (0.0, 1.0);
     loop {
         let middle = 0.5 * (a + b);
-        if !(a < middle && middle < b) || b - a <= f64::EPSILON * 0.25 {
+        if !(a < middle && middle < b) {
+            return a;
+        }
+        if b - a <= f64::EPSILON * 0.25 {
             return middle;
         }
         let at = value(middle);
@@ -892,11 +905,14 @@ impl CurveSpans {
         let mut dips = Dips::default();
         let mut left = MOST_PARTS.saturating_mul(spans.len());
         for (span, ((_, c), box_off)) in spans.iter().zip(&boxes).enumerate() {
-            if *box_off > best + within {
-                continue;
-            }
             // A few roundings for each blend that made a coordinate, and the way from `q`.
             let rounding = 16.0 * c.len() as f64 * f64::EPSILON * reach;
+            // The nearest place can be a corner of its box, such as an end of the curve, and the
+            // box's distance is rounded on its own: it may come out a little greater.
+            let farthest = |best: f64| best + within + rounding;
+            if *box_off > farthest(best) {
+                continue;
+            }
             // With weights as shares of the greatest, whatever the curve's are.
             let seen: Vec<HPoint> = c
                 .iter()
@@ -911,7 +927,7 @@ impl CurveSpans {
                     );
                 };
                 left = rest;
-                if !box_distance(&c, Vec3::ZERO).is_some_and(|off| off <= best + within) {
+                if !box_distance(&c, Vec3::ZERO).is_some_and(|off| off <= farthest(best)) {
                     continue;
                 }
                 let near = |share: f64, h: Option<HPoint>| {
@@ -935,7 +951,15 @@ impl CurveSpans {
                     continue;
                 }
                 let dip = if let Run::Dips(x) = run {
-                    Some(near(a + (b - a) * x, Some(bezier_point(&c, x))))
+                    let turn = near(a + (b - a) * x, Some(bezier_point(&c, x)));
+                    // Beside an end of next to no weight, the turn can be nearer to that end than
+                    // the numbers there are: the end is the place then.
+                    let nearer = if end.off < start.off { end } else { start };
+                    Some(if nearer.off + rounding < turn.off {
+                        nearer
+                    } else {
+                        turn
+                    })
                 } else {
                     None
                 };
@@ -995,7 +1019,7 @@ mod tests {
     }
 
     fn at(p: usize, k: &[f64], c: &[HPoint], u: f64) -> Vec3 {
-        let Some(span) = super::super::find_span(k, p, c.len(), u) else {
+        let Some(span) = find_span(k, p, c.len(), u) else {
             panic!("in the domain")
         };
         let mut row: Vec<HPoint> = c[span - p..=span].to_vec();
@@ -1545,6 +1569,68 @@ mod tests {
                 places.as_ref().is_ok_and(|p| p.len() == 1),
                 "{s}: {places:?}"
             );
+        }
+    }
+
+    /// A point of weight 1e-30 at an end takes the curve there within the last 1e-30 of the span, nearer
+    /// to the end than numbers go. First a parabola that is at (10, 0) up to there, its middle point,
+    /// and leaps to (10, 20): from (11, −1) and from (10, 3) the nearest place there is a number for is
+    /// (10, 0), √2 and 3 away. Then two lines from (0, 0) to (20, 0) that meet in such a point at
+    /// (10, 0): from (9, 3) and (11, 3) it is that point, √10 away.
+    #[test]
+    fn a_leap_to_an_end_of_no_weight_loses_no_place() {
+        let near = |k: &[f64], c: &[HPoint], p: usize, [x, y]: [f64; 2], want: f64| {
+            let Ok(curve) = CurveSpans::of(p, k, c) else {
+                panic!("clamped")
+            };
+            let (from, to) = (k[0], k[k.len() - 1]);
+            let found = curve.nearest_of_part(Vec3::new(x, y, 0.0), from, to);
+            assert!(
+                found.as_ref().is_ok_and(|(_, d)| (d - want).abs() < 1e-9),
+                "{x}, {y}: {found:?}, not {want}"
+            );
+        };
+        let leap = vec![h(0.0, 0.0, 1.0), h(10.0, 0.0, 1.0), h(10.0, 20.0, 1e-30)];
+        let back: Vec<HPoint> = leap.iter().rev().copied().collect();
+        for parabola in [leap, back] {
+            let (k, c) = in_a_row(2, &[parabola]);
+            near(&k, &c, 2, [11.0, -1.0], 2.0_f64.sqrt());
+            near(&k, &c, 2, [10.0, 3.0], 3.0);
+        }
+        let k = [0.0, 0.0, 1.0, 2.0, 2.0];
+        let c = [h(0.0, 0.0, 1.0), h(10.0, 0.0, 1e-30), h(20.0, 0.0, 1.0)];
+        near(&k, &c, 1, [9.0, 3.0], 10.0_f64.sqrt());
+        near(&k, &c, 1, [11.0, 3.0], 10.0_f64.sqrt());
+    }
+
+    /// The end of a part is on the curve, so it is its own nearest place, at no distance: with weights
+    /// whose shares of the greatest round, and curves from a millionth across to a million.
+    #[test]
+    fn the_end_of_a_part_is_its_own_nearest_place() {
+        let (k, cubic) = cubic();
+        for size in [1e-6, 1.0, 1e6] {
+            let c: Vec<HPoint> = cubic
+                .iter()
+                .map(|q| HPoint {
+                    x: q.x * size,
+                    y: q.y * size,
+                    z: 0.0,
+                    w: q.w,
+                })
+                .collect();
+            let Ok(curve) = CurveSpans::of(3, &k, &c) else {
+                panic!("clamped")
+            };
+            for (from, to) in (0..20).flat_map(|i| (i + 1..=20).map(move |j| (i, j))) {
+                let (from, to) = (f64::from(from) / 20.0, f64::from(to) / 20.0);
+                for end in [from, to] {
+                    let found = curve.nearest_of_part(at(3, &k, &c, end), from, to);
+                    assert!(
+                        found.as_ref().is_ok_and(|(_, d)| *d < 1e-12 * 30.0 * size),
+                        "{size}, {from} to {to}: {found:?}"
+                    );
+                }
+            }
         }
     }
 

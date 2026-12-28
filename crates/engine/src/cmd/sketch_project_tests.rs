@@ -10338,7 +10338,8 @@ fn a_motion_trace_counts_no_freedoms_beside_a_piece_that_is_put_back() {
     run(&mut s, "sketch.edit", json!({"sketch": rails}));
     run(&mut s, "sketch.move", json!({"entities": ["l1"], "translate": [22, 0]}));
     run(&mut s, "sketch.finish", json!({}));
-    assert!(said(&s).iter().any(|w| w.contains("met on the projected curve")), "{:?}", said(&s));
+    // The design has no motion study, so what the sketch says is that its trace can't be made again.
+    assert!(!s.model.state().sketch(target).unwrap().report.met.is_empty(), "{:?}", said(&s));
     run(&mut s, "sketch.edit", json!({"sketch": target}));
     let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 50], [10, 20, 55]]}));
     let free = r["sketch"]["dof"].as_u64().unwrap() - r["sketch"]["planar_dof"].as_u64().unwrap();
