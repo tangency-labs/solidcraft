@@ -43,6 +43,8 @@
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
 //! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
+//! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
+//! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
@@ -81,6 +83,7 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::contact_crossings::RolledFace;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
@@ -243,12 +246,7 @@ pub fn sphere_seam_turns_off_corners(
             continue;
         }
         let turned = turned_by(k, &was, &position, gap + 0.5 * width - seam_at)?;
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
@@ -381,17 +379,208 @@ pub fn sphere_seam_turns_onto_pole_edges(
             continue;
         }
         let turned = turned_by(k, &was, &position, onto - seam_at)?;
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
     }
     Ok(turns)
+}
+
+/// (solidcraft#41240) The turns that the faces beyond a chain's own take where a round's ball
+/// rolls on across a smooth edge and on over the face's seam: each cylinder, cone, sphere, torus or
+/// other surface of revolution of `rolled` whose seam meridian lies within the ball's reach of the
+/// contacts on it, turned about its axis so that its seam lies in the middle of the widest gap the
+/// contacts leave there. The roll-over reads a contact in the chart continued past the seam, where
+/// it classifies one period off the face, so the round is not rolled over and is refused as leaving
+/// its face. A face with an edge of the chain `chain`, or whose seam ends on it, takes no turn (the
+/// chain's own faces' seams are [`crate::blend::seam_pieces`]'s, [`seam_turns_off_chain`]'s and
+/// [`seam_turns_off_rolled_joins`]'s).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn seam_turns_off_contacts(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    rolled: &[RolledFace],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = Vec::new();
+    for on in rolled {
+        let edges = face4::edges(b, on.face, None, false, None)?;
+        if edges.iter().any(|e| chain.contains(e)) {
+            continue;
+        }
+        let Some(seam) = revolved_seam(k, b, on.face)? else {
+            continue;
+        };
+        let mut on_chain = false;
+        for &v in &seam.ends {
+            on_chain |= vertex::edges(b, v, None)?.iter().any(|e| chain.contains(e));
+        }
+        if on_chain {
+            continue;
+        }
+        let Some(turned) = seam_off_contacts(k, &seam, &on.contacts, on.reach, on.reach)? else {
+            continue;
+        };
+        if !placement_taken(b, on.face, &turned, &turns)? {
+            let was = seam.surface;
+            turns.push((on.face, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// (solidcraft#41240) The turns that the chain's own faces take whose seam ends on the chain at a
+/// section where the ball has rolled off the chain's faces: each cylinder, cone or other surface of
+/// revolution of `beside` whose seam lies in the stretches there or within the ball's reach of
+/// them, turned about its axis so that its
+/// seam lies in the middle of the widest gap they leave: there both the ball's contacts lie on the
+/// chain's own faces, or the seam is off the chain. Two pieces that meet at a contact on a face
+/// neither of them has are not joined, so the round was refused. The turn joins the two pieces at
+/// the old seam and splits the edges it crosses, so a seam that ends at another edge's vertex on
+/// the chain is left.
+///
+/// # Errors
+/// As [`seam_turns_off_contacts`].
+pub fn seam_turns_off_rolled_joins(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    beside: &[RolledFace],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = Vec::new();
+    for on in beside {
+        let Some(seam) = revolved_seam(k, b, on.face)? else {
+            continue;
+        };
+        // the seam's ends: on the chain, two of its pieces (or the two ends of one) and the seam
+        // alone, or off it
+        let mut joins = false;
+        let mut mixed = false;
+        for &v in &seam.ends {
+            let at = vertex::edges(b, v, None)?;
+            let others: Vec<EdgeId> = at.into_iter().filter(|e| !seam.edges.contains(e)).collect();
+            let picked = others.iter().filter(|e| chain.contains(e)).count();
+            joins |= picked > 0;
+            let two = match others.as_slice() {
+                [_, _] => true,
+                [e] => edge::is_closed(b, *e)?,
+                _ => false,
+            };
+            mixed |= picked > 0 && (picked != others.len() || !two);
+        }
+        if !joins || mixed {
+            continue;
+        }
+        let Some(turned) = seam_off_contacts(k, &seam, &on.contacts, on.reach, 0.0)? else {
+            continue;
+        };
+        if !placement_taken(b, on.face, &turned, &turns)? {
+            let was = seam.surface;
+            turns.push((on.face, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// The seam of a face on a surface of revolution.
+struct RevolvedSeam {
+    surface: Surface,
+    position: Axis2Placement,
+    /// The seam's angle about the axis.
+    at: f64,
+    edges: Vec<EdgeId>,
+    ends: Vec<VertexId>,
+}
+
+/// The seam of face `f`, `None` where it is no cylinder, cone, sphere, torus or other surface of
+/// revolution, or has no seam edge along a meridian.
+///
+/// # Errors
+/// Those of the topology walk, the seam test and the edges' evaluations.
+fn revolved_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<RevolvedSeam>> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    let position = match surface.kind() {
+        SurfaceKind::Cone(c) => *c.rev().position(),
+        SurfaceKind::Sphere(s) => *s.base().position(),
+        SurfaceKind::Torus(t) => *t.base().position(),
+        SurfaceKind::SurfOfRevolution(r) => *r.position(),
+        _ => return Ok(None),
+    };
+    let mut at = None;
+    let mut edges = Vec::new();
+    let mut ends = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        if edge::faces(b, e, None)?.as_slice() != [f] || !edge::is_seam(k, b, e)? {
+            continue;
+        }
+        let Some(angle) = meridian_angle(k, b, &position, e)? else {
+            continue;
+        };
+        at = Some(angle);
+        edges.push(e);
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        ends.extend([s, z].into_iter().flatten());
+    }
+    Ok(at.map(|at| RevolvedSeam {
+        surface,
+        position,
+        at,
+        edges,
+        ends,
+    }))
+}
+
+/// The surface of `seam` turned about its axis so that its seam lies in the middle of the widest
+/// gap that the arcs between each two contacts of `contacts` leave, each arc wider by `clear` at
+/// both ends. `None` where the seam lies nowhere within `reach` of an arc, or they leave no gap.
+///
+/// # Errors
+/// Those of the placement.
+fn seam_off_contacts(
+    k: &Kernel,
+    seam: &RevolvedSeam,
+    contacts: &[[Point3; 2]],
+    reach: f64,
+    clear: f64,
+) -> Result<Option<Surface>> {
+    let turn = core::f64::consts::TAU;
+    let within = k.tolerances.ang_tol_deg.to_radians();
+    let position = &seam.position;
+    let off = |p: Point3| {
+        let d = p - position.origin();
+        det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()))
+    };
+    let mut windows = Vec::new();
+    let mut near = false;
+    for &[p, q] in contacts {
+        let (Some(a), Some(z)) = (angle_about(position, p), angle_about(position, q)) else {
+            continue;
+        };
+        let ahead = (z - a).rem_euclid(turn);
+        let (start, width) = if ahead <= core::f64::consts::PI {
+            (a, ahead)
+        } else {
+            (z, turn - ahead)
+        };
+        let least = off(p).min(off(q));
+        // the seam may lie at an arc's very end, where two pieces of the chain meet
+        let by = det::atan2(reach, least) + within;
+        near |= (seam.at - start + by).rem_euclid(turn) <= width + 2.0 * by;
+        let by = det::atan2(clear, least);
+        windows.push(((start - by).rem_euclid(turn), width + 2.0 * by));
+    }
+    if !near {
+        return Ok(None);
+    }
+    let Some((gap, width)) = widest_gap(&mut windows) else {
+        return Ok(None);
+    };
+    turned_by(k, &seam.surface, position, gap + 0.5 * width - seam.at).map(Some)
 }
 
 /// The angle about `position`'s axis that edge `e` lies at, where it is a meridian: its points a
@@ -672,12 +861,7 @@ fn chain_seam_turns(
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
@@ -747,12 +931,7 @@ pub fn seam_turns_out_of_band(
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != w && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if !taken {
+        if !placement_taken(b, w, &turned, &turns)? {
             turns.push((w, TurnedSeam { was, turned }));
         }
     }
@@ -878,11 +1057,14 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
     Ok(())
 }
 
-/// Whether a cylinder's U and V are exchanged, which reverses its normal; `None` for any other
-/// surface.
-fn uv_exchanged(s: &Surface) -> Option<bool> {
+/// Whether the U and V of a surface of revolution are exchanged, which reverses its normal;
+/// `None` for any other surface.
+pub(super) fn uv_exchanged(s: &Surface) -> Option<bool> {
     match s.kind() {
-        SurfaceKind::Cone(c) if c.is_cylinder() => Some(c.rev().swap_uv()),
+        SurfaceKind::Cone(c) => Some(c.rev().swap_uv()),
+        SurfaceKind::Torus(t) => Some(t.base().swap_uv()),
+        SurfaceKind::Sphere(s) => Some(s.base().swap_uv()),
+        SurfaceKind::SurfOfRevolution(r) => Some(r.swap_uv()),
         _ => None,
     }
 }
@@ -894,6 +1076,26 @@ fn turned_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
         SurfaceKind::Sphere(sphere) => Some((*sphere.base().position(), sphere.radius().to_bits())),
         _ => cylinder_placed(s),
     }
+}
+
+/// Whether another face of `b`, or a face of `turns` once turned, lies on the surface `turned`
+/// that face `f` would be given ([`turned_placed`]).
+fn placement_taken(
+    b: &Brep,
+    f: FaceId,
+    turned: &Surface,
+    turns: &[(FaceId, TurnedSeam)],
+) -> Result<bool> {
+    let Some(key) = turned_placed(turned) else {
+        return Ok(false);
+    };
+    let mut taken = turns
+        .iter()
+        .any(|(_, t)| turned_placed(&t.turned) == Some(key));
+    for &g in b.face_list() {
+        taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == Some(key);
+    }
+    Ok(taken)
 }
 
 /// A cylinder's placement and radius, the key [`seams_back`] finds a turned cylinder's faces by.
