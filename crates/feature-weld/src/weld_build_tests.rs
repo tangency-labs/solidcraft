@@ -41247,6 +41247,49 @@ fn studs_and_plugs_in_an_even_row_have_one_symbol_w639() {
     }
 }
 
+/// W207: two square nuts 10 across on a plate, 30 apart, each a body of its four spots: one row of two for the symbol, and
+/// all of their metal is the parts' own, 8 x pi / 6 x 2² x 1 = 16.755161 mm3. A nut with its side against the other's (10
+/// apart, the circles round their corners, 14.14, over one another) stands beside it; one laid 2 off the first is over it.
+#[test]
+fn weld_nuts_stand_in_a_row_side_by_side_and_not_in_each_other_w909() {
+    use crate::weld::{MeltedSpots, OnPart, OnPartWhat, Outside, Under};
+    let plate = block([-20.0, -20.0, -4.0], [60.0, 20.0, 0.0]);
+    let nut = |x: f64| block([x - 5.0, -5.0, 0.0], [x + 5.0, 5.0, 6.0]);
+    let foot = |name: &str, nut: &Body, x: f64| {
+        let index = nut.edges(0.01).unwrap().iter().find(|e| e.mid.z.abs() < 1e-6 && (e.mid.y + 5.0).abs() < 1e-6).unwrap().index;
+        edge_pick(name, index, [x, -5.0, 0.0])
+    };
+    let laid = |apart: f64| {
+        let (one, two) = (nut(0.0), nut(apart));
+        let click = |x: f64| face("plate", face_at(&plate, UP, [x, -8.0, 0.0]), [x, -8.0, 0.0]);
+        let picks = vec![("ring", vec![foot("one", &one, 0.0), foot("two", &two, apart)]), ("area", vec![click(0.0), click(apart)])];
+        let s = saved("stud", &[("d", 10.0)], picks, |s| {
+            let under = Some(Under::Spots(MeltedSpots { count: 4, circle: 9.0, size: [2.0, 1.0] }));
+            s.on_part = Some(OnPart { what: OnPartWhat::Nut, name: "M6 DIN 928".into(), outside: Outside::None, under });
+            s.process = Some("23".into());
+        });
+        build_weld(&s, &[("plate", &plate), ("one", &one), ("two", &two)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    // w909b: refused whole, 2 from the plate's edge where it needs 5, it is a weld nut that stands there, not a stud
+    let (near, click) = (nut(-18.0), face("plate", face_at(&plate, UP, [0.0, -8.0, 0.0]), [0.0, -8.0, 0.0]));
+    let s = saved("stud", &[("d", 10.0)], vec![("ring", vec![foot("near", &near, -18.0)]), ("area", vec![click])], |s| {
+        s.on_part = Some(OnPart { what: OnPartWhat::Nut, name: "M6 DIN 928".into(), outside: Outside::Ring([0.5, 0.5]), under: None });
+        s.process = Some("23".into());
+    });
+    let why = build_weld(&s, &[("plate", &plate), ("near", &near)]).map(|b| b.bodies.len()).unwrap_err().to_string();
+    assert!(why.contains("the weld nut stands 2.00 mm") && !why.contains("stud") && !why.contains("collar"), "{why}");
+
+    let row = laid(30.0);
+    assert_eq!(row.bodies.len(), 2, "{:?}", row.notices);
+    let melted: f64 = row.notices.iter().map(WeldNotice::melted_under).sum();
+    assert!((melted - 16.755_161).abs() < 1e-5 && (volume_of(&row.bodies) - melted).abs() < 1e-4, "{melted}");
+    assert!(row.notices.iter().any(|n| matches!(n, WeldNotice::EvenRow { count: 2, pitch } if (pitch - 30.0).abs() < 1e-6)), "{:?}", row.notices);
+    assert_eq!(laid(10.0).bodies.len(), 2, "side by side");
+    let over = laid(2.0);
+    assert_eq!(over.bodies.len(), 1, "{:?}", over.notices);
+    assert!(over.notices.iter().any(|n| matches!(n, WeldNotice::StudLeftOut { stud: 2, .. })), "{:?}", over.notices);
+}
+
 /// Guide PL16, TS07: the plate's face picked near each of two holes builds a plug in each; a
 /// slot with a tab standing in it, 2 below its top, and nothing under it is filled round the tab
 /// and over it, one body (F12 ruling 19 Dec: was refused), flush or convex.

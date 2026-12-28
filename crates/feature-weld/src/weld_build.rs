@@ -770,6 +770,12 @@ impl WeldNotice {
         )
     }
 
+    /// How much of the weld's bodies (mm³) lies under a weld-on part's foot, where it tells of one: the parts' own metal,
+    /// melted, and no weld metal added.
+    pub fn melted_under(&self) -> f64 {
+        if let Self::Stud(StudNotice::Foot { melted, .. }) = self { *melted } else { 0.0 }
+    }
+
     /// Whether it tells that a face is laid lower, or less deep, than asked.
     pub(crate) fn of_face(&self) -> bool {
         matches!(self, Self::FaceHeightReduced { .. } | Self::FaceDepthReduced { .. })
@@ -1015,7 +1021,7 @@ impl WeldNotice {
             Self::Stud(StudNotice::Gap { by }) => Some(format!("The stud's foot stands {by:.2} mm off the face: the collar bridges the gap.")),
             Self::Stud(StudNotice::Sunk { by }) => Some(format!("The stud's foot is sunk {by:.2} mm into the face: the collar is built on the face.")),
             // (for the symbol to give: no words of its own)
-            Self::Stud(StudNotice::Size { .. }) => None,
+            Self::Stud(StudNotice::Size { .. } | StudNotice::Foot { .. }) => None,
             Self::Edge(EdgeNotice::Step { by, outside }) => Some(match outside {
                 Some(source) => format!("The plates' ends lie {by:.2} mm apart, past {source}: the cap stands on the lowest and fills the step."),
                 None => format!("The plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step."),
@@ -1282,7 +1288,7 @@ impl std::fmt::Display for WeldNotice {
                 }
                 StudNotice::Gap { by } => write!(f, "the stud's foot stands {by:.2} mm above the face: the collar bridges the gap"),
                 StudNotice::Sunk { by } => write!(f, "the stud's foot lies {by:.2} mm into the face: the collar is built round the stud's axis"),
-                StudNotice::Size { .. } => Ok(()),
+                StudNotice::Size { .. } | StudNotice::Foot { .. } => Ok(()),
             },
             Self::Surfacing(n) => match n {
                 SurfacingNotice::EdgesSquare { .. } => {
@@ -4059,7 +4065,7 @@ fn build_current(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld
         _ => return Err(WeldBuildRefusal::NotBuiltYet("a weld of an unknown type")),
     };
     if s.weld_type == "stud" {
-        built.notices.extend(in_a_row::studs(&built.bodies));
+        built.notices.extend(in_a_row::studs(&built));
     }
     if s.extent.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
         built.notices.push(WeldNotice::ExtentNotShown);
@@ -19254,13 +19260,22 @@ fn stud_on(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, ring: &[Pick
     // ISO 14555:2017 A.2.1.2 c), ST06)
     let process = match s.process.as_deref() {
         Some(p) if p.starts_with("784") || p.starts_with("785") => StudProcess::ShortCycle,
-        Some(p) if p.starts_with("786") => StudProcess::TipIgnition,
+        // (a weld-on part's projection weld, 23, leaves as little outside: W207)
+        Some(p) if p.starts_with("786") || (s.on_part.is_some() && p.starts_with('2')) => StudProcess::TipIgnition,
         _ => StudProcess::DrawnArc,
     };
     let plate = parts[base.part].1;
+    // (a tab's foot is never round: an arc of it rounds a corner)
+    let tab = s.on_part.as_ref().is_some_and(|part| part.what == crate::weld::OnPartWhat::Tab);
+    let straight = |r: &Picked| tab || matches!(parts[r.part].1.edge_curve_kind(r.index), EdgeCurveKind::Line);
+    // a refusal says "the weld nut", not "the stud"
+    let told = |why: StudRefusal| if s.on_part.is_some() { StudRefusal::OfPart(s.told_of_part(&why.to_string())) } else { why };
     let stud = match ring[..] {
-        [r] if r.edge => stud_site_from_edge(parts[r.part].1, r.index, plate, base.index, process, None, s, level)?,
-        [r] => stud_site_from_side(parts[r.part].1, r.index, plate, base.index, process, None, s, level)?,
+        [r] if s.on_part.is_some() && r.edge && straight(&r) => {
+            part_site_from_side(parts[r.part].1, r.index, plate, base.index, process, s, level).map_err(told)?
+        }
+        [r] if r.edge => stud_site_from_edge(parts[r.part].1, r.index, plate, base.index, process, None, s, level).map_err(told)?,
+        [r] => stud_site_from_side(parts[r.part].1, r.index, plate, base.index, process, None, s, level).map_err(told)?,
         [] => stud_site_at_point(plate, base.index, at(&base)?, size(s, "d")?, process, None, s, level)?,
         _ => return Err(WeldBuildRefusal::Picks("a stud weld takes one pick of its stud in `ring`")),
     };

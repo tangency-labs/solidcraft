@@ -9,24 +9,47 @@ use crate::weld_rolled::Round;
 use crate::weld_seam::{len, scale};
 use crate::weld_stud::StudNotice;
 
-/// A stud's foot: its middle on the face, its radius, and the unit way into the face.
+/// A stud's foot: its middle on the face, its radius, and the unit way into the face. One with straight sides, a tab's or a
+/// nut's, has the radius of the circle within it, so that two side by side do not count as one over the other.
 pub(super) struct Foot {
     at: [f64; 3],
     radius: f64,
+    /// How far it reaches at most: to its corners.
+    reach: f64,
     down: [f64; 3],
     /// On a round face, round which the studs beside it stand another way.
     round: bool,
 }
 
-/// The foot of the stud inside `collar`: the inner circle of its one flat face, the ring on the plate.
-pub(super) fn foot(collar: &Body) -> Option<Foot> {
-    let Some(ring) = (0..collar.face_count()).find(|&f| collar.planar_face(f).is_some()) else { return round_foot(collar) };
+/// The feet of the studs of `built`, one for each of its bodies in their order: a weld-on part's as told of it
+/// ([`StudNotice::Foot`]: a nut's melted spots do not show it), any other stud's read from its collar.
+pub(super) fn feet(built: &BuiltWeld) -> Vec<Option<Foot>> {
+    let told = built.notices.iter().filter_map(told_foot);
+    if told.clone().count() == built.bodies.len() { told.map(Some).collect() } else { built.bodies.iter().map(foot).collect() }
+}
+
+/// The foot `notice` tells of.
+fn told_foot(notice: &WeldNotice) -> Option<Foot> {
+    let WeldNotice::Stud(StudNotice::Foot { at, down, inner, outer, .. }) = *notice else { return None };
+    Some(Foot { at, radius: inner, reach: outer, down, round: false })
+}
+
+/// The foot of the stud inside `collar`: the inner circle of the ring on the plate, its one flat face, or the widest where
+/// a layer melted under the foot has flat faces too.
+fn foot(collar: &Body) -> Option<Foot> {
+    let circles = |f: usize| -> Vec<([f64; 3], f64)> {
+        let circle = |e: usize| match collar.edge_curve_kind(e) {
+            EdgeCurveKind::Circle { center, radius, .. } => Some((arr(center), radius)),
+            _ => None,
+        };
+        collar.rim_edges(&[f]).unwrap_or_default().into_iter().filter_map(circle).collect()
+    };
+    let flat = |f: usize| if collar.planar_face(f).is_some() { Some((f, circles(f))) } else { None };
+    let wide = |rims: &[([f64; 3], f64)]| rims.iter().map(|rim| rim.1).fold(0.0, f64::max);
+    let flats = (0..collar.face_count()).filter_map(flat);
+    let Some((ring, rims)) = flats.max_by(|a, b| wide(&a.1).total_cmp(&wide(&b.1))) else { return round_foot(collar) };
     let down = collar.face_plane_normal(ring).ok()??.value;
-    let circles = collar.rim_edges(&[ring]).ok()?.into_iter().filter_map(|e| match collar.edge_curve_kind(e) {
-        EdgeCurveKind::Circle { center, radius, .. } => Some((arr(center), radius)),
-        _ => None,
-    });
-    circles.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, radius)| Foot { at, radius, down, round: false })
+    rims.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, radius)| Foot { at, radius, reach: radius, down, round: false })
 }
 
 /// [`foot`] of a collar on a round face: its bore is its thinnest cylinder, the face under it the widest. The foot is
@@ -45,7 +68,7 @@ fn round_foot(collar: &Body) -> Option<Foot> {
     let points = rims.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, points)| points.iter().map(|p| dot(vsub(arr(*p), top), axis)));
     let down = scale(axis, points.max_by(|a, b| a.abs().total_cmp(&b.abs()))?.signum());
     let on = Round::at(collar, under, top, down, TOUCH).map(|face| vadd(face.centre, scale(face.way, face.radius)));
-    Some(Foot { at: on.unwrap_or(top), radius, down, round: true })
+    Some(Foot { at: on.unwrap_or(top), radius, reach: radius, down, round: true })
 }
 
 impl Foot {
@@ -61,6 +84,15 @@ impl Foot {
         let touch = profiles::zone_tolerance().unwrap_or_default();
         let same = if self.round && other.round { 0.0 } else { RUNS_ON };
         (dot(self.down, other.down) > same && by > touch).then_some(by)
+    }
+}
+
+impl Foot {
+    /// Whether a click at `p` is on this foot or on the stud standing on it, not below the face.
+    pub(super) fn holds(&self, p: [f64; 3]) -> bool {
+        let (off, reach) = (vsub(p, self.at), self.reach + TOUCH);
+        let below = dot(off, self.down);
+        below <= TOUCH && dot(off, off) - below * below <= reach * reach
     }
 }
 
@@ -84,7 +116,7 @@ pub(super) fn apart(built: BuiltWeld) -> BuiltWeld {
                 break;
             }
         }
-        let here = foot(&collar);
+        let here = own.iter().find_map(told_foot).or_else(|| foot(&collar));
         let there = here.as_ref().and_then(|foot| feet.iter().find_map(|(n, other)| Some((*n, foot.over(other)?))));
         if let Some((there, by)) = there {
             let why = format!("stud {there} is already here, and their feet would overlap by {by:.2} mm");

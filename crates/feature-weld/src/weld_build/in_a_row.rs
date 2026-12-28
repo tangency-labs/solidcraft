@@ -6,7 +6,7 @@ use solidcraft_kernel::{Body, affine};
 
 use super::lengths::RUNS_ON;
 use super::stack::PlugSite;
-use super::{TOUCH, WeldNotice, dot};
+use super::{BuiltWeld, TOUCH, WeldNotice, dot};
 use crate::weld_plug::round_mouth;
 
 /// One of a row: its middle on the face, the way out of the face, and its diameter.
@@ -21,13 +21,12 @@ fn row(places: &[Place]) -> Option<WeldNotice> {
     Some(WeldNotice::EvenRow { count, pitch })
 }
 
-/// The row of studs whose `collars` these are. Read from the collars, so one left out is in no row.
-pub(super) fn studs(collars: &[Body]) -> Option<WeldNotice> {
-    if collars.len() < 2 {
+/// The row of the studs `built` holds. Read from the ones laid, so one left out is in no row.
+pub(super) fn studs(built: &BuiltWeld) -> Option<WeldNotice> {
+    if built.bodies.len() < 2 {
         return None;
     }
-    let foot = |collar: &Body| super::studs_apart::foot(collar).map(|foot| foot.place());
-    row(&collars.iter().map(foot).collect::<Option<Vec<_>>>()?)
+    row(&super::studs_apart::feet(built).iter().map(|foot| foot.as_ref().map(|foot| foot.place())).collect::<Option<Vec<_>>>()?)
 }
 
 /// The row of the plugs in the holes of `sites`. None for a slot among them, whose length its symbol would need too (5.7).

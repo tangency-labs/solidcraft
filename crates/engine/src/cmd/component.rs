@@ -914,7 +914,11 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    // A weld-on part inside it that stays, placed elsewhere too, loses the feet that go.
+    let welded = super::weld_on::keep::welded(s);
+    let gone = delete_components(s, &[id], cmd)?;
+    super::weld_on::keep::refit(s, welded)?;
+    reply(gone)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -947,6 +951,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
+    let welds: Vec<u64> = s.doc.weld_parts.values().filter_map(|part| part.weld).collect();
     let mut removed = solidcraft_doc::RemovedTree::default();
     for &id in ids {
         // A parent removed before it took it along.
@@ -966,6 +971,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         removed.features.extend(tree.features);
         removed.deleted.extend(tree.deleted);
     }
+    let welds: Vec<u64> = welds.into_iter().filter(|id| !s.doc.welds.iter().any(|w| w.id == *id)).collect();
+    super::weld::forget_hidden(s, &welds);
     let d = s.doc_mut();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
     d.forget_input_marks(&gone_inputs);

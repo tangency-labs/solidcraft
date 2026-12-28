@@ -5,8 +5,8 @@
 use solidcraft_kernel::{Body, BoolOp};
 
 use super::{ALONG, Path, RUNS_ON, arr, dot, halves, off_bead, paths, row_of, runs_along, two_beads, whole, whole_of};
-use crate::weld::WeldSettings;
-use crate::weld_build::studs_apart::{Foot, foot};
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_build::studs_apart::{Foot, feet};
 use crate::weld_build::{Asking, BuiltWeld, WeldEdit, WeldNotice, boxes_cross};
 
 /// The runs a weld was laid along, a fillet's two sides each its own, with its beads; of a stud weld,
@@ -44,8 +44,8 @@ pub fn laid_runs(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) ->
     // (a stud left out has its number and no collar)
     let left_out = |n: &WeldNotice| if let WeldNotice::StudLeftOut { stud, .. } = n { Some(*stud) } else { None };
     let gone: Vec<u32> = built.notices.iter().filter_map(left_out).collect();
-    let collars = (1_u32..).filter(|n| !gone.contains(n)).zip(&built.bodies).filter(|_| s.weld_type == "stud");
-    let feet = collars.filter_map(|(n, collar)| Some((n, foot(collar)?))).collect();
+    let studs = if s.weld_type == "stud" { feet(&built) } else { Vec::new() };
+    let feet = (1_u32..).filter(|n| !gone.contains(n)).zip(studs).filter_map(|(n, foot)| Some((n, foot?))).collect();
     LaidRuns { runs, feet, beads: built.bodies }
 }
 
@@ -55,6 +55,18 @@ impl LaidRuns {
     pub fn studs_over(&self, other: &Self) -> Vec<(u32, u32, f64)> {
         let over = |(n, one): &(u32, Foot)| other.feet.iter().find_map(|(there, two)| Some((*n, *there, one.over(two)?)));
         self.feet.iter().filter_map(over).collect()
+    }
+
+    /// The stud weld `s`, laid as this one, without the clicks on the studs numbered `gone`.
+    pub fn without_studs(&self, s: &WeldSettings, gone: &[u32]) -> WeldSettings {
+        let clicked = |p: &WeldPick| {
+            let at = p.face.or(p.edge).or(p.point);
+            at.is_some_and(|at| self.feet.iter().any(|(n, foot)| gone.contains(n) && foot.holds(at)))
+        };
+        let mut left = s.clone();
+        left.picks.values_mut().for_each(|picks| picks.retain(|p| !clicked(p)));
+        left.picks.retain(|_, picks| !picks.is_empty());
+        left
     }
 
     /// Whether both welds lie along a stretch of one run: beads of one type, on the same joint and

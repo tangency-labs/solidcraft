@@ -1932,13 +1932,13 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
 /// The commands that place a part's copies and seat them. A copy and a joint place parts: the
 /// joint's solve moves them at once, and what they read of the evaluated model, where the picked
 /// holes are, no new copy changes.
-const SEATING: &[&str] = &["occurrence.copy", "joint.create"];
+pub(super) const SEATING: &[&str] = &["occurrence.copy", "joint.create"];
 /// What `placements` runs for each further pose, left to one evaluation at the end.
 const PLACING: &[&str] = &["occurrence.copy"];
 
 /// Run `f` with `commands` leaving the evaluation of their change to the next command that reads
 /// the model.
-fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'static str], f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+pub(super) fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'static str], f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     s.leaves_evaluation = commands;
     #[cfg(test)]
     if EACH_EVALUATES.get() {

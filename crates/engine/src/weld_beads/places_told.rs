@@ -4,7 +4,8 @@
 use solidcraft_doc::weld_build::WeldNotice;
 use solidcraft_doc::weld_edge::EdgeNotice;
 use solidcraft_doc::weld_fillet::FilletNotice;
-use solidcraft_doc::{Mat, apply_point};
+use solidcraft_doc::weld_stud::StudNotice;
+use solidcraft_doc::{Mat, apply_point, apply_vector};
 
 /// `told` with every place in it moved by `m`.
 pub(super) fn moved(told: &WeldNotice, m: &Mat) -> WeldNotice {
@@ -17,6 +18,10 @@ pub(super) fn moved(told: &WeldNotice, m: &Mat) -> WeldNotice {
         WeldNotice::Corner { at, .. }
         | WeldNotice::Edge(EdgeNotice::Corner { at, .. } | EdgeNotice::Sharp { at, .. })
         | WeldNotice::Fillet(FilletNotice::ThroatThinner { at, .. } | FilletNotice::ThroatAcrossGap { at, .. }) => go(at),
+        WeldNotice::Stud(StudNotice::Foot { at, down, .. }) => {
+            go(at);
+            *down = apply_vector(m, (*down).into()).into();
+        }
         // (each run's symbol is found from its picks)
         WeldNotice::RunSizes { runs } => runs.iter_mut().flat_map(|(picks, _)| picks).filter_map(|pick| pick.face.as_mut()).for_each(go),
         WeldNotice::SideSizes { arrow, other } => arrow.iter_mut().chain(other).for_each(|told| *told = moved(told, m)),
@@ -56,6 +61,21 @@ mod tests {
         assert!(told.contains("12"), "{told}");
         s.execute("solid.move", &json!({"bodies": ["Plate", "Under"], "translate": [-100, 0, 0]})).unwrap();
         assert_eq!(s.weld_symbol_told(id), Some(told));
+    }
+
+    /// A weld-on part's foot (W207) goes along and turns: a quarter turn about x takes (1, 2, 3) to (1, -3, 2), and the way
+    /// down, -z, to y.
+    #[test]
+    fn a_weld_on_foot_goes_with_its_parts_w909() {
+        let by = solidcraft_doc::rigid(Vec3::new(500.0, 0.0, 0.0), Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2);
+        let foot = WeldNotice::Stud(StudNotice::Foot { at: [1.0, 2.0, 3.0], down: [0.0, 0.0, -1.0], inner: 7.0, outer: 8.0, melted: 10.0 });
+        let now = moved(&foot, &by);
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+        let goes = |n: &WeldNotice| match n {
+            WeldNotice::Stud(StudNotice::Foot { at, down, .. }) => near(*at, [501.0, -3.0, 2.0]) && near(*down, [0.0, 1.0, 0.0]),
+            _ => false,
+        };
+        assert!(goes(&now) && now.melted_under() == 10.0, "{now:?}");
     }
 
     /// A quarter turn about z through the origin, then 500 along x: (x, y, z) goes to (500 - y, x, z). Lengths along the

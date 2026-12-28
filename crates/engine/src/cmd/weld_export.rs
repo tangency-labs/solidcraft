@@ -315,7 +315,10 @@ fn entry(
             return Some(0.0);
         }
         let volume = built.bodies.iter().map(|bead| bead.volume_at(1e-9)).sum::<Option<f64>>()?;
-        Some(volume * 1e-9 * density)
+        // (what is melted under a weld-on part is the parts' own metal: a nut on its projections adds none, W207)
+        let melted: f64 = built.notices.iter().map(WeldNotice::melted_under).sum();
+        let added = if volume - melted > 1e-6 * volume { volume - melted } else { 0.0 };
+        Some(added * 1e-9 * density)
     });
     Entry {
         id: record.id,

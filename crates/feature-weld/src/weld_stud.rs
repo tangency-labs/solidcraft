@@ -35,21 +35,25 @@
 //! it similar to the short-cycle process, for studs of 3 to 10 mm.
 
 use cad_geom::det::DetMath;
+use cad_geom::foot_outline::FootOutline;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, affine, boolean, face_surface};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, affine, boolean, edge_circle, face_surface};
 
-use crate::weld::WeldSettings;
+use crate::weld::{OnPart, OnPartWhat, Outside, Under, WeldSettings};
 use crate::weld_repeat;
 use crate::weld_rolled::{Round, dot};
 use crate::weld_seam::{add, len, scale, sub};
 use crate::weld_spot::positive;
 use crate::weld_surfacing::whole_face;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
+
+mod melted;
+use melted::{FootWeld, Shape};
 
 /// Why a stud weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -79,6 +83,18 @@ pub enum StudRefusal {
     /// The stud's foot lies outside the face it stands on.
     #[error("the stud's foot lies outside the face: pick the face it stands on")]
     FootOffFace,
+    /// The hole a weld-on part stands over reaches as far as its foot, or what is melted under it.
+    #[error("the hole under the part is {hole:.2} mm wide where its foot is {foot:.2} mm: too little of the foot stands on the sheet to weld")]
+    HoleTooWide { hole: f64, foot: f64 },
+    /// A weld-on part whose weld is built on flat faces only stands on a round one.
+    #[error("this part stands on a flat face only: move it to a flat face")]
+    NeedsFlat,
+    /// The outline of the part's foot is neither round nor closed by straight sides that turn one way.
+    #[error("the foot of the part is neither round nor of straight sides: pick another part, or weld it with a fillet weld")]
+    FootShape,
+    /// Another of these, told of a weld-on part in the words for it ([`WeldSettings::told_of_part`]).
+    #[error("{0}")]
+    OfPart(String),
     /// The stud's axis does not meet the face square, and its foot was given by its side face.
     #[error("the stud is not square to the face: pick its foot edge instead")]
     NotSquare,
@@ -173,6 +189,10 @@ pub enum StudNotice {
     Sunk { by: f64 },
     /// The stud's diameter at its foot, for its symbol: its own part's, or the one asked at a point.
     Size { diameter: f64 },
+    /// Where a weld-on part's foot stands (W207): its middle on the face, the unit way into the face, how far it reaches
+    /// from there on every side and at most (a round one: its radius twice), and how much of its weld (mm³) lies in the
+    /// parts' own metal and is no weld metal added.
+    Foot { at: [f64; 3], down: [f64; 3], inner: f64, outer: f64, melted: f64 },
 }
 
 /// A stud weld's collar, and what the user should know about it.
@@ -300,6 +320,18 @@ fn foot_on_round(stud: &Body, side: usize, base: &Body, face: usize, axis: [f64;
 /// drawn along the unit `u` square to it; its walls run on `deep` under `at`.
 fn collar_body(at: [f64; 3], [a, u]: [[f64; 3]; 2], [r, ro, h]: [f64; 3], deep: f64) -> Result<Body> {
     let p = |rho: f64, z: f64| add(add(at, scale(u, rho)), scale(a, z));
+    let mut profile = vec![line(p(r, -deep), p(ro, -deep))];
+    if deep > 0.0 {
+        profile.push(line(p(ro, -deep), p(ro, 0.0)));
+    }
+    profile.extend(collar_profile(p, [r, ro, h])?);
+    profile.push(line(p(r, h), p(r, -deep)));
+    Ok(profiles::revolve_curves(&profile, at, a, TAU, true, None)?)
+}
+
+/// The outside of a collar `h` high from the radius `r` out to `ro`, from its toe up, in the profile plane `p` places a
+/// radius and a height in.
+fn collar_profile(p: impl Fn(f64, f64) -> [f64; 3], [r, ro, h]: [f64; 3]) -> Result<Vec<Curve>> {
     // the arc's middle: the circle through the toe and the top, centred on the face (meeting it
     // square) where the collar is narrower than high, else on the stud's side line
     let w = ro - r;
@@ -313,13 +345,7 @@ fn collar_body(at: [f64; 3], [a, u]: [[f64; 3]; 2], [r, ro, h]: [f64; 3], deep: 
         (r + w / 2.0, k + (radius * radius - w * w / 4.0).sqrt())
     };
     let arc = curve::arc_through([p(ro, 0.0), p(mid.0, mid.1), p(r, h)])?;
-    let mut profile = vec![line(p(r, -deep), p(ro, -deep))];
-    if deep > 0.0 {
-        profile.push(line(p(ro, -deep), p(ro, 0.0)));
-    }
-    profile.extend(profiles::curve_pieces(&arc, [0.0, 1.0])?);
-    profile.push(line(p(r, h), p(r, -deep)));
-    Ok(profiles::revolve_curves(&profile, at, a, TAU, true, None)?)
+    Ok(profiles::curve_pieces(&arc, [0.0, 1.0])?)
 }
 
 /// The stud weld on the stud whose foot is circular edge `edge` of `stud`, standing on record face
@@ -348,7 +374,93 @@ pub fn stud_site_from_edge(
         return Err(StudRefusal::NotRound("edge"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
-    on_face(base, face, frame.origin, axis, 2.0 * radius, process, collar, settings, level)
+    // (a weld-on part with a hole up its middle has nothing melted there)
+    let bore = if settings.on_part.is_some() { bore(stud, edge, frame.origin, radius)? } else { 0.0 };
+    on_face(base, face, frame.origin, axis, Shape::Round { diameter: 2.0 * radius, bore }, process, collar, settings, level)
+}
+
+/// The width of the hole in the middle of a round foot, the flat face inside its rim `edge` of `radius` about `middle`; 0
+/// where it has none.
+fn bore(stud: &Body, edge: usize, middle: [f64; 3], radius: f64) -> Result<f64> {
+    let mut wide = 0.0_f64;
+    for face in beside(stud, edge) {
+        if stud.face_plane_normal(face)?.is_none() {
+            continue;
+        }
+        for (_, at, r) in circles(stud, &[face])? {
+            if len(sub(at, middle)) <= crate::weld_build::TOUCH && r < radius {
+                wide = wide.max(2.0 * r);
+            }
+        }
+    }
+    Ok(wide)
+}
+
+/// The faces of `body` beside `edge`.
+fn beside(body: &Body, edge: usize) -> Vec<usize> {
+    body.edge_faces_and_points().get(edge).map(|(faces, _)| faces.iter().map(|&f| f as usize).collect()).unwrap_or_default()
+}
+
+/// The round edges of `faces` of `body`: each with its middle and radius.
+fn circles(body: &Body, faces: &[usize]) -> Result<Vec<(usize, [f64; 3], f64)>> {
+    let circle = |e: usize| match body.edge_exact(e).map(|exact| exact.curve) {
+        Some(RecordCurve::Circle { frame, radius }) => Some((e, frame.origin, radius)),
+        _ => None,
+    };
+    Ok(body.rim_edges(faces)?.into_iter().filter_map(circle).collect())
+}
+
+/// The weld of the weld-on part `settings` tell of (W207) whose foot has straight sides, a tab's or a nut's, its corners
+/// sharp or rounded, `edge` of `part` a side or a rounding, standing on record face `face` of `base`; as
+/// [`stud_site_from_edge`] otherwise.
+///
+/// # Errors
+/// [`StudRefusal::NeedsFlat`] on a round face, [`StudRefusal::FootShape`] for a foot with other sides than straight ones,
+/// or that turns inwards; those of [`stud_site_from_edge`] otherwise.
+pub(crate) fn part_site_from_side(
+    part: &Body,
+    edge: usize,
+    base: &Body,
+    face: usize,
+    process: StudProcess,
+    settings: &WeldSettings,
+    level: Level,
+) -> Result<Stud> {
+    let n = base.face_plane_normal(face)?.ok_or(StudRefusal::NeedsFlat)?.value;
+    // its foot: of the flat faces beside the edge the one that looks at the base, not the wall that rises there
+    let mut foot: Option<(f64, usize, [f64; 3])> = None;
+    for f in beside(part, edge) {
+        if let Some(out) = part.face_plane_normal(f)? {
+            let looks = dot(out.value, n);
+            if looks < -FRAC_1_SQRT_2 && foot.is_none_or(|(least, ..)| looks < least) {
+                foot = Some((looks, f, out.value));
+            }
+        }
+    }
+    let (_, foot, down) = foot.ok_or(StudRefusal::FootShape)?;
+    let (mut sides, mut arcs, mut picked, mut on_arc) = (Vec::new(), Vec::new(), None, None);
+    for e in part.rim_edges(&[foot])? {
+        // (its other loops, a bore's rim, are no part of the outline)
+        if let Some(RecordCurve::Line { start, end }) = part.edge_exact(e).map(|exact| exact.curve) {
+            if e == edge {
+                picked = Some(sides.len());
+            }
+            sides.push([start, end]);
+        } else if let Some(arc) = edge_circle(part, e) {
+            let ends: [[f64; 3]; 2] = [arc.start.into(), arc.end.into()];
+            if e == edge {
+                on_arc = Some(ends[0]);
+            }
+            arcs.push((ends, arc.center.into()));
+        }
+    }
+    let axis = scale(down, -1.0);
+    let tol = profiles::zone_tolerance()?;
+    // (a rounding picked: the side it starts from)
+    let touches = |p: [f64; 3]| sides.iter().position(|side: &[[f64; 3]; 2]| side.iter().any(|q| len(sub(*q, p)) <= tol));
+    let first = picked.or_else(|| on_arc.and_then(touches)).ok_or(StudRefusal::FootShape)?;
+    let outline = FootOutline::rounded(&sides, &arcs, first, axis, tol).ok_or(StudRefusal::FootShape)?;
+    on_face(base, face, outline.middle, axis, Shape::Straight(&outline), process, None, settings, level)
 }
 
 /// The stud weld on the stud whose round side is record face `side` of `stud`, standing on record
@@ -374,7 +486,7 @@ pub fn stud_site_from_side(
     // (any other face told as by the foot edge, not to pick that edge: B26-14)
     if base.face_plane_normal(face)?.is_none() {
         let foot = foot_on_round(stud, side, base, face, axis)?;
-        return on_face(base, face, foot, axis, 2.0 * radius, process, collar, settings, level);
+        return on_face(base, face, foot, axis, Shape::Round { diameter: 2.0 * radius, bore: 0.0 }, process, collar, settings, level);
     }
     // the foot: the side face's round end nearest the face, where the stud really ends
     let mut foot: Option<(f64, [f64; 3])> = None;
@@ -392,7 +504,7 @@ pub fn stud_site_from_side(
     let Some((_, foot)) = foot else {
         return Err(StudRefusal::NotRound("side face"));
     };
-    on_face(base, face, foot, axis, 2.0 * radius, process, collar, settings, level)
+    on_face(base, face, foot, axis, Shape::Round { diameter: 2.0 * radius, bore: 0.0 }, process, collar, settings, level)
 }
 
 /// The stud weld of a stud of `diameter` at `point` on record face `face` of `base`, with no stud
@@ -414,28 +526,66 @@ pub fn stud_site_at_point(
         Some(n) => n.value,
         None => round_under(base, face, point)?.1,
     };
-    on_face(base, face, point, axis, diameter, process, collar, settings, level)
+    on_face(base, face, point, axis, Shape::Round { diameter, bore: 0.0 }, process, collar, settings, level)
 }
 
-/// The stud weld of a stud of `diameter` whose foot's middle is `at` and axis `axis`, on record face
-/// `face` of `base`.
+/// The hole of the flat face `face` of `base` that `middle` lies in, the smallest where several rims go round it (a
+/// washer's outer one does too): its edges, and how far it reaches from `middle`.
+fn hole_round(base: &Body, face: usize, middle: [f64; 3], tol: f64) -> Result<Option<(Vec<usize>, f64)>> {
+    let rims = circles(base, &[face])?;
+    let round = rims.iter().filter(|(_, at, r)| len(sub(middle, *at)) < *r).min_by(|a, b| a.2.total_cmp(&b.2));
+    let Some(&(_, centre, radius)) = round else { return Ok(None) };
+    let own = |(e, at, r): &(usize, [f64; 3], f64)| (len(sub(*at, centre)) <= tol && (r - radius).abs() <= tol).then_some(*e);
+    Ok(Some((rims.iter().filter_map(own).collect(), len(sub(middle, centre)) + radius)))
+}
+
+/// The way from `foot`, square to the unit axis `a`, to the place clicked beside it on the face it stands on (`area`), or
+/// any way where none is: where the first of the spots melted under a round foot lies.
+fn towards_click(settings: &WeldSettings, foot: [f64; 3], a: [f64; 3]) -> Result<[f64; 3]> {
+    let clicks = settings.picks.get("area").into_iter().flatten().filter_map(|pick| pick.face);
+    let near = clicks.map(|p| sub(p, foot)).min_by(|p, q| len(*p).total_cmp(&len(*q)));
+    if let Some(way) = near
+        && let Ok([_, u]) = affine::orthonormal_axes(a, way)
+    {
+        return Ok(u);
+    }
+    let [_, u] = affine::orthonormal_axes(a, [1.0, 0.0, 0.0]).or_else(|_| affine::orthonormal_axes(a, [0.0, 1.0, 0.0]))?;
+    Ok(u)
+}
+
+/// The stud weld of a stud whose foot of `shape` has its middle at `at` and axis `axis`, on record face
+/// `face` of `base`. A weld-on part's looks as its settings say ([`OnPart`]).
 fn on_face(
     base: &Body,
     face: usize,
     at: [f64; 3],
     axis: [f64; 3],
-    diameter: f64,
+    shape: Shape<'_>,
     process: StudProcess,
     collar: Option<StudCollar>,
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Stud> {
+    let diameter = shape.diameter();
     if !positive(diameter) {
         return bad("a stud diameter that is not finite and positive");
     }
     let tol = profiles::zone_tolerance()?;
-    let collar = collar.unwrap_or_else(|| proposed_collar(diameter, process));
-    let sizes = Sizes { t: diameter, reach: Some(collar.height), ..Sizes::default() };
+    let part: Option<&OnPart> = settings.on_part.as_ref();
+    let under = part.and_then(|part| part.under);
+    let collar = collar.or_else(|| match part.map_or(Outside::Usual, |part| part.outside) {
+        Outside::Usual => Some(proposed_collar(diameter, process)),
+        Outside::Collar([outer, height]) => Some(StudCollar { outer, height }),
+        Outside::Ring([wide, height]) => Some(StudCollar { outer: diameter + 2.0 * wide, height }),
+        Outside::None => None,
+    });
+    // how far the weld reaches up from the face: with nothing outside, what is melted there
+    let reach = match (collar, under) {
+        (Some(collar), _) => collar.height,
+        (None, Some(Under::Layer(thick) | Under::Spots(crate::weld::MeltedSpots { size: [_, thick], .. }))) => thick / 2.0,
+        (None, None) => return bad("a weld-on part's weld with nothing outside its foot and nothing melted under it"),
+    };
+    let sizes = Sizes { t: diameter, reach: Some(reach), ..Sizes::default() };
     let band = |d: Deviation| settings.tolerance(Joint::Stud, d, sizes, level);
     let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
     // the face lies `above` from the foot along its normal n: below it (negative) the foot stands off
@@ -451,8 +601,8 @@ fn on_face(
     };
     let mut notices = Vec::new();
     let gap = -above;
-    if gap >= collar.height {
-        return Err(StudRefusal::OffFace { gap, by: gap - collar.height + tol });
+    if gap >= reach {
+        return Err(StudRefusal::OffFace { gap, by: gap - reach + tol });
     }
     if gap > silent(Deviation::Gap) {
         notices.push(StudNotice::Gap { by: gap });
@@ -473,23 +623,70 @@ fn on_face(
     let foot = add(at, scale(n, above));
     // the foot within the face's outline: straight down onto it, the face is met first (a round one has its normal there)
     let over = add(foot, scale(n, 10.0 * tol));
-    if round.is_none() && base.face_hits_by_ray(over, scale(n, -1.0))?.first().is_none_or(|h| h.face != face) {
-        return Err(StudRefusal::FootOffFace);
+    let on_it = |p: [f64; 3]| -> Result<bool> { Ok(base.face_hits_by_ray(p, scale(n, -1.0))?.first().is_some_and(|h| h.face == face)) };
+    let mut hole: (Vec<usize>, f64) = (Vec::new(), 0.0);
+    if round.is_none() && !on_it(over)? {
+        // (a nut stands over the hole in its sheet, and so does a screw put through it)
+        let holed = part.is_some_and(|part| matches!(part.what, OnPartWhat::Nut | OnPartWhat::Screw));
+        let found = if holed { hole_round(base, face, foot, tol)? } else { None };
+        hole = found.ok_or(StudRefusal::FootOffFace)?;
+        if hole.1 + tol >= shape.inner() {
+            return Err(StudRefusal::HoleTooWide { hole: 2.0 * hole.1, foot: 2.0 * shape.inner() });
+        }
     }
-    let rim = match &round {
+    let mut rim = match &round {
         Some((_, faces)) => base.rim_edges(faces)?,
         None => base.rim_edges(&[face])?,
     };
-    if let Some(edge) = base.closest_to_point(&[], &rim, foot)?
-        && collar.outer / 2.0 > edge.distance + silent(Deviation::Toe)
-    {
-        return Err(StudRefusal::CollarPastEdge { fits: 2.0 * edge.distance });
-    }
-    let weld = StudWeld { at: foot, axis: a, diameter, collar };
-    let body = match &round {
-        Some((round, _)) => on_round(&weld, round, n)?,
-        None => stud_weld(&weld)?,
+    rim.retain(|e| !hole.0.contains(e));
+    // how far the weld stands out from the foot
+    let wide = collar.map_or(0.0, |collar| (collar.outer - diameter) / 2.0);
+    let slack = silent(Deviation::Toe);
+    let room = |p: [f64; 3], needs: f64| -> Result<()> {
+        match base.closest_to_point(&[], &rim, p)? {
+            Some(edge) if needs > edge.distance + slack => Err(StudRefusal::CollarPastEdge { fits: 2.0 * edge.distance }),
+            _ => Ok(()),
+        }
     };
+    // (a foot with straight sides, on the face)
+    let mut outline: Option<FootOutline> = None;
+    match shape {
+        Shape::Round { .. } => room(foot, collar.map_or(diameter, |collar| collar.outer) / 2.0)?,
+        Shape::Straight(there) => {
+            room(foot, there.inner + wide)?;
+            let corners: Vec<[f64; 3]> = there.corners.iter().map(|p| add(*p, scale(n, above))).collect();
+            let tips = there.tips().ok_or(StudRefusal::FootShape)?;
+            for corner in tips.iter().map(|p| add(*p, scale(n, above))) {
+                // (just inside the corner, which may lie on the very edge of the face)
+                if !on_it(add(add(corner, scale(sub(foot, corner), 1e-3)), scale(n, 10.0 * tol)))? {
+                    return Err(StudRefusal::FootOffFace);
+                }
+                room(corner, wide)?;
+            }
+            outline = Some(FootOutline { corners, up: a, middle: foot, ..there.clone() });
+        }
+    }
+    let shape = outline.as_ref().map_or(shape, Shape::Straight);
+    let (body, melted) = match (&round, collar) {
+        (Some((round, _)), Some(collar)) if outline.is_none() => (on_round(&StudWeld { at: foot, axis: a, diameter, collar }, round, n)?, 0.0),
+        (Some(_), _) => return Err(StudRefusal::NeedsFlat),
+        (None, Some(collar)) if outline.is_none() && under.is_none() => (stud_weld(&StudWeld { at: foot, axis: a, diameter, collar })?, 0.0),
+        (None, _) => {
+            if let Some(collar) = collar {
+                checked(&StudWeld { at: foot, axis: a, diameter, collar })?;
+            }
+            // the first spot under the first corner, or on the side clicked
+            let u = match outline.as_ref().and_then(|outline| outline.corners.first()) {
+                Some(corner) => affine::orthonormal_axes(a, sub(*corner, foot))?[1],
+                None => towards_click(settings, foot, a)?,
+            };
+            let v = affine::apply_point(&affine::rotation([0.0; 3], a, FRAC_PI_2)?, u);
+            FootWeld { at: foot, axes: [a, u, v], shape, collar, under, hole: hole.1 }.body()?
+        }
+    };
+    if part.is_some() && round.is_none() {
+        notices.push(StudNotice::Foot { at: foot, down: scale(n, -1.0), inner: shape.inner(), outer: diameter / 2.0, melted });
+    }
     Ok(Stud { body, diameter, notices })
 }
 

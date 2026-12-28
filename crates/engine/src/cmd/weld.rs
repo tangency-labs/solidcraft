@@ -341,8 +341,8 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     }
     if let Some(saved) = replace.and_then(|id| s.doc.welds.iter().find(|w| w.id == id)) {
         keep_unsaid(&mut settings, &saved.settings, |key| p.get(key).is_none());
-        // (the symbol was made before: its tail names what lies in the root)
-        if settings.root_insert.is_some() && p.get("symbol").is_none_or(Value::is_null) {
+        // (the symbol was made before: its tail names what lies in the root, and a weld-on part)
+        if (settings.root_insert.is_some() || settings.on_part.is_some()) && p.get("symbol").is_none_or(Value::is_null) {
             symbol = settings.symbol().ok();
         }
     }
@@ -444,7 +444,7 @@ fn fillet_at_sheet(s: &Session, p: &Value, settings: &mut WeldSettings) -> bool 
 /// `unsaid`: the settings the Weld panel has no box for, and those weld.create has no parameter
 /// for. A setting of one weld type stays only with that type, and the stretch and the run of its
 /// joint only with the picks they were read from.
-fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&str) -> bool) {
+pub(super) fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&str) -> bool) {
     new.all_around_kept_off = saved.all_around_kept_off;
     let picked = |s: &WeldSettings| -> Vec<(String, Option<String>, Option<usize>)> {
         let groups = s.picks.iter().filter(|(group, _)| group.as_str() != "start");
@@ -469,6 +469,8 @@ fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: impl Fn(&st
     if unsaid("symbol") {
         new.symbol_by_hand = saved.symbol_by_hand.clone();
     }
+    // the weld-on part a stud weld holds: weld.create has no parameter for it (W207)
+    new.on_part = saved.on_part.clone();
     // the shape of its projections, while it is a projection weld
     if unsaid("projection") && new.process.as_deref().is_some_and(|p| p.starts_with("23")) {
         new.projection = saved.projection;
@@ -1631,8 +1633,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.delete";
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let ids = named_welds(s, CMD, params.id.into_iter().chain(params.ids).collect())?;
-    s.doc_mut().welds.retain(|w| !ids.contains(&w.id));
-    // The deleted welds' ids leave the hidden lists, as a deleted joint's does.
+    remove(s, &ids);
+    let all = if ids.len() > 1 { ids.clone() } else { Vec::new() };
+    serde_json::to_value(WeldDeleted { deleted: ids[0], all, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// Takes the welds `ids` out of the design. A weld-on part keeps standing without its weld.
+pub(super) fn remove(s: &mut Session, ids: &[u64]) {
+    let doc = s.doc_mut();
+    doc.welds.retain(|w| !ids.contains(&w.id));
+    for part in doc.weld_parts.values_mut().filter(|part| part.weld.is_some_and(|w| ids.contains(&w))) {
+        part.weld = None;
+    }
+    forget_hidden(s, ids);
+}
+/// The deleted welds' ids leave the hidden lists, as a deleted joint's does.
+pub(super) fn forget_hidden(s: &mut Session, ids: &[u64]) {
     s.visibility.hidden_weld_symbols.retain(|h| !ids.contains(h));
     let beads: Vec<String> = ids.iter().map(|id| Session::weld_bead_key(*id)).collect();
     s.visibility.hidden_folders.retain(|k| !beads.contains(k));

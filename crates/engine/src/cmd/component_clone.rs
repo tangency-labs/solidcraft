@@ -332,8 +332,9 @@ enum Destination {
 /// names in the source.
 pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
-    /// What each feature and body of the source is in the copy.
+    /// What each feature, component and body of the source is in the copy.
     pub features: BTreeMap<u64, u64>,
+    pub components: BTreeMap<u64, u64>,
     pub bodies: BTreeMap<String, String>,
 }
 
@@ -529,6 +530,20 @@ fn copy_print_face(scratch: &mut Session, source: &Document, old: &str, new: &st
         certificate.remap_features(features);
     }
     scratch.doc_mut().print_faces.insert(new.to_string(), face);
+}
+
+/// What to say of the weld-on parts among `components` (each with its copy) that come without their weld: those that
+/// stand on a part that is not copied, and all of another design.
+fn welds_left(source: &Document, state: &solidcraft_doc::ModelState, components: &BTreeMap<u64, u64>, other_design: bool) -> Vec<String> {
+    let held = components.keys().filter_map(|c| source.weld_parts.get(c)?.weld);
+    let welds: Vec<_> = held.filter_map(|id| source.welds.iter().find(|w| w.id == id)).collect();
+    if welds.is_empty() {
+        return Vec::new();
+    }
+    let owners: BTreeMap<String, u64> = source.body_frames_with_source(state).into_iter().map(|(name, _, owner, ..)| (name, owner)).collect();
+    let copied = |body: &String| owners.get(body).is_some_and(|owner| components.contains_key(owner));
+    let left = welds.into_iter().filter(|w| other_design || !w.settings.picks.values().flatten().filter_map(|p| p.body.as_ref()).all(copied));
+    left.map(|w| format!("weld {} stays with the original: weld the copied part again with Weld-on Parts", w.name())).collect()
 }
 
 /// An independent copy of `component` (and what it holds), from the session's own design, into
@@ -1561,6 +1576,10 @@ fn build_to(
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
         }
+        // Without its weld: that comes along afterwards where what the part stands on is copied too.
+        if let Some(part) = source.weld_parts.get(old) {
+            scratch.doc_mut().weld_parts.insert(*new, solidcraft_doc::weld_on::WeldPart { weld: None, ..part.clone() });
+        }
         if let Some(gear) = source.gears.get(old) {
             scratch.doc_mut().gears.insert(*new, gear.clone());
         }
@@ -1711,6 +1730,10 @@ fn build_to(
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    }
+    // (Break Link brings the welds along itself: `weld_along::bring`)
+    if into.is_none() {
+        notices.extend(welds_left(source, &state, &components, origin.other_design));
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
@@ -2150,7 +2173,7 @@ fn build_to(
         param_warnings: Vec::new(),
     })?;
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters, features, bodies }))
+    Ok((scratch, out, Copied { parameters, features, components, bodies }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`
