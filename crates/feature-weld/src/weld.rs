@@ -657,18 +657,16 @@ impl WeldSettings {
     /// length-pitch, which has no count, says of it. None where it is, or the weld has no row.
     pub fn uneven_row(&self) -> Option<&'static str> {
         let row = self.spans.as_ref()?;
-        let near = |a: f64, b: f64| (a - b).abs() <= 1e-5;
-        let from = self.extent.map_or(0.0, |[from, _]| from);
-        let edited = |s: &WeldSection| {
-            let start = from + f64::from(s.number.saturating_sub(1)) * row.pitch_mm;
-            s.skip || s.start.is_some_and(|v| !near(v, start)) || s.length.is_some_and(|v| !near(v, row.length_mm))
-        };
+        // (an edit counts whatever it sets, also one of a length on a later run of the joint; one
+        // kept from an other side the weld no longer has does not)
+        let edited = |s: &WeldSection| (s.skip || s.start.is_some() || s.length.is_some()) && (self.both_sides || !s.other_side);
+        let deep = |kind: &str, size: &BTreeMap<String, f64>| kind == "fillet" && size.contains_key("s");
         let whole = f64::from(row.count.saturating_sub(1)) * row.pitch_mm + row.length_mm;
         if self.staggered && self.both_sides {
             Some("AWS length-pitch on both sides cannot say that the lengths are staggered")
-        } else if self.weld_type == "fillet" && self.size.contains_key("s") {
+        } else if deep(&self.weld_type, &self.size) || self.other_side.as_ref().is_some_and(|o| deep(&o.weld_type, &o.size)) {
             Some("the AWS callout of a fillet in lengths cannot say its deep penetration")
-        } else if self.sections.iter().any(|s| s.number <= row.count && edited(s)) {
+        } else if self.sections.iter().any(edited) {
             Some("AWS length-pitch cannot say that single lengths are skipped, moved or resized")
         } else if self.extent.is_some_and(|[_, length]| length < whole - 1e-5) {
             Some("AWS length-pitch cannot say that From/To cuts the row short")

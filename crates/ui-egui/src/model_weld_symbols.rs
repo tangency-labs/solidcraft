@@ -416,7 +416,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // (W3: Both redrew the panel's symbol, and this one only after Done)
     let live = match app.dialog.as_ref().map(|d| &d.kind) {
         Some(crate::dialogs::Kind::Weld(state)) => state.editing.map(|id| {
-            // while a box holds what the panel cannot read, the saved symbol stays, by the row the panel has
+            // while a box holds what the panel cannot read, the saved symbol stays, but for an AWS
+            // length and pitch: the panel's row may be another
             let symbol = crate::weld_panel::symbol::record(&state.panel).ok();
             // a colour still being typed shows the saved one
             let look = crate::weld_panel::symbol::look(&state.panel).unwrap_or_else(|_| state.panel.symbol_look.clone());
@@ -433,7 +434,9 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         let (symbol, uneven, convention, look) = match &live {
             Some((id, Some(symbol), uneven, convention, look)) if *id == w.id => (symbol, *uneven, *convention, look.clone().or(design.clone())),
-            Some((id, None, uneven, ..)) if *id == w.id => (&w.symbol, w.uneven.or(*uneven), w.convention, w.look.clone().or(design.clone())),
+            Some((id, None, uneven, ..)) if *id == w.id => {
+                (&w.symbol, uneven.or(Some("the panel holds a size it cannot read")), w.convention, w.look.clone().or(design.clone()))
+            }
             _ => (&w.symbol, w.uneven, w.convention, w.look.clone().or(design.clone())),
         };
         // W79: the font size scales the whole symbol; one line width for the arrow line, the

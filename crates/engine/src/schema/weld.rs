@@ -409,15 +409,19 @@ mod tests {
             let lengths: Vec<_> = drawn.text.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.text.as_str()).collect();
             assert_eq!(lengths, ["8-15"], "made in the AWS design: {made_there}");
         }
-        // a row that is not 8 every 15, all alike, has no AWS callout to switch to; one with a length
-        // set to what it was, or From/To round the whole row (2 × 15 + 8 = 38), has
+        // a row that is not 8 every 15, all alike, has no AWS callout to switch to, nor has one with a
+        // length edited at all; one with From/To round the whole row (2 × 15 + 8 = 38), or with an
+        // edit left from an other side it does not have, has
         let both = json!({"both_sides":true,"staggered":true});
         for (more, why) in [
             (json!({"sections":[{"number":2,"skip":true}]}), Some("skipped, moved or resized")),
             (json!({"extent":[0, 35]}), Some("From/To")),
             (both, Some("staggered")),
             (json!({"size":{"z1":4,"z2":5,"s":5}}), Some("deep penetration")),
-            (json!({"sections":[{"number":2,"start":15,"length":8}]}), None),
+            (json!({"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z1":4,"z2":5,"s":5}}}), Some("deep penetration")),
+            (json!({"sections":[{"number":2,"start":15,"length":8}]}), Some("skipped, moved or resized")),
+            (json!({"sections":[{"number":5,"skip":true}]}), Some("skipped, moved or resized")),
+            (json!({"sections":[{"number":2,"other_side":true,"skip":true}]}), None),
             (json!({"extent":[0, 38]}), None),
         ] {
             let mut s = Session::default();

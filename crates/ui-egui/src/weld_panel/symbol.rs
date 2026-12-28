@@ -11,11 +11,9 @@ fn spans(state: &WeldPanelState) -> Option<solidcraft_engine::doc::weld::WeldSpa
 }
 
 /// Why the panel's row of lengths is not one length every pitch
-/// ([`solidcraft_engine::doc::weld::WeldSettings::uneven_row`]), also while a size box holds no number.
+/// ([`solidcraft_engine::doc::weld::WeldSettings::uneven_row`]).
 pub(crate) fn uneven_row(state: &WeldPanelState) -> Option<&'static str> {
-    let mut settings = settings(state, true).or_else(|_| settings(state, false)).ok()?;
-    settings.spans = spans(state);
-    settings.uneven_row()
+    settings(state, true).ok()?.uneven_row()
 }
 
 /// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a

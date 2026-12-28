@@ -504,8 +504,10 @@ impl Weld {
         format_number: impl Fn(f64) -> Result<(String, f64)>,
         measure: impl FnMut(&str, f64) -> f64,
     ) -> Result<Drawing> {
-        let in_lengths = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.intermittent.is_some());
-        if let Some(why) = uneven.filter(|_| in_lengths && convention == Convention::AwsA2_4_2020) {
+        // (a symbol given with no count says what its author meant of the row)
+        let counted =
+            [&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.intermittent.as_ref().is_some_and(|i| i.count.is_some()));
+        if let Some(why) = uneven.filter(|_| counted && convention == Convention::AwsA2_4_2020) {
             return Err(Invalid(why));
         }
         self.draw(convention, style, format_number, measure)
