@@ -112,8 +112,8 @@ const FOLD_HALVINGS: usize = 64;
 /// plane's `normal`, or its right), folds: from the distance given on, at most `distance` and
 /// within [`FOLD_STEP`] of the radius of its tightest bend to that side, it turns somewhere on a
 /// radius within the distance ([`turns`]), where its offset runs against it. `None` where it is
-/// proved to turn on none within `distance`. A stretch within a thousandth of `tol` is no bend of
-/// its own.
+/// proved to turn on none within `distance`, but for stretches whose offset runs back by no more than
+/// `tol` ([`turns`]).
 ///
 /// # Errors
 ///
@@ -134,7 +134,7 @@ pub(super) fn folds_from(
     let nurb = spline.nurb_ref()?;
     let axis = if left { normal } else { -normal };
     let over = [ivl.min(), ivl.max()];
-    let folds = |d: f64| match turns(k, nurb, over, axis, d, 1.0e-3 * tol)? {
+    let folds = |d: f64| match turns(k, nurb, over, axis, d, tol)? {
         Turns::Within => Ok(true),
         Turns::Never => Ok(false),
         Turns::Untold => Err(SolidError::NotConverged {

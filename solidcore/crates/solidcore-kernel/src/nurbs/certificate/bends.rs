@@ -34,6 +34,8 @@ const MAX_HALVINGS: usize = 50;
 pub(crate) const MAX_PIECES: usize = 1 << 14;
 /// How near a radius a curve is told to turn on it, as a fraction of the radius ([`turns`]).
 const TOLD: f64 = 1.0e-8;
+/// The longest stretch that may be passed over, as a fraction of the tolerance ([`turns`]).
+const SHORT: f64 = 1.0e-3;
 
 /// A span an interval reaches into: `H` and `W` over the whole of it, and the stretch of its
 /// parameter, from 0 to 1, that the interval holds.
@@ -94,7 +96,7 @@ impl RailSpans {
 pub(crate) enum Turns {
     /// Somewhere on that radius, to within [`TOLD`] of it, or on less.
     Within,
-    /// Nowhere on that radius or less: proved.
+    /// Nowhere on that radius or less: proved, but for the stretches [`turns`] passes over.
     Never,
     /// Rounding, or [`MAX_PIECES`] and [`MAX_HALVINGS`], do not tell the two apart.
     Untold,
@@ -109,6 +111,8 @@ struct Stretch {
     dn: Bounded3,
     w: Bounded,
     width: f64,
+    /// Whether it starts at the span's (or the interval's) start, and ends at its end.
+    ends: [bool; 2],
     depth: usize,
 }
 
@@ -121,17 +125,73 @@ impl Stretch {
         let ((n0, n1), (dn0, dn1), (w0, w1)) =
             (halves(&self.n), halves(&self.dn), self.w.halves(true));
         let (width, depth) = (0.5 * self.width, self.depth + 1);
-        [(n0, dn0, w0), (n1, dn1, w1)].map(|(n, dn, w)| Self {
+        let [start, end] = self.ends;
+        [(n0, dn0, w0, [start, false]), (n1, dn1, w1, [false, end])].map(|(n, dn, w, ends)| Self {
             n,
             dn,
             w,
             width,
+            ends,
             depth,
         })
     }
 
+    /// The most its tangent, along `N`, turns counter-clockwise in all, in radians, `turn` the
+    /// largest value of `axis . (N x N')` and `slowest` the least of `|N|^2`; infinite where no
+    /// bound shows.
+    ///
+    /// It turns at `axis . (N x N') / |N|^2` in the span's parameter. Where `N` may come to 0 that
+    /// has no bound, and the cone its coefficients lie in is taken: `N` is in it all along. At an
+    /// end of the span the first coefficients may be 0 (within their rounding: two poles in one
+    /// place). Inside the span they may not: `N` could turn about there from one stretch to the
+    /// next (a cusp).
+    fn turning(&self, turn: f64, slowest: f64) -> f64 {
+        if slowest > 0.0 {
+            return widened([0.0, turn.max(0.0) / slowest * self.width])[1];
+        }
+        let [x, y, z] = &self.n;
+        let err = widened([0.0, Vec3::new(x.err, y.err, z.err).length()])[1];
+        let all: Vec<Vec3> =
+            x.f.coefficients()
+                .iter()
+                .zip(y.f.coefficients())
+                .zip(z.f.coefficients())
+                .map(|((x, y), z)| Vec3::new(*x, *y, *z))
+                .collect();
+        let still = |c: &&Vec3| c.length() <= 2.0 * err;
+        let [start, end] = self.ends;
+        let from = if start {
+            all.iter().take_while(still).count()
+        } else {
+            0
+        };
+        let past = if end {
+            all.iter().rev().take_while(still).count()
+        } else {
+            0
+        };
+        let moving = all.get(from..all.len() - past).unwrap_or_default();
+        let sum = moving.iter().fold(Vec3::ZERO, |sum, c| sum + *c);
+        let Some((_, along)) = sum.length_and_unit() else {
+            return f64::INFINITY;
+        };
+        let mut sine = 0.0_f64;
+        for c in moving {
+            if still(&c) || c.dot(along) <= err {
+                return f64::INFINITY;
+            }
+            sine = sine.max((c.cross(along).length() + err) / (c.length() - err));
+        }
+        // (twice the cone's half angle, and an angle of sine up to 1/2 is under 1.05 of it)
+        if sine <= 0.5 {
+            2.2 * sine
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// What this stretch shows of [`turns`] without halving it.
-    fn told(&self, axis: Vec3, radius: f64, short: f64, bi: &Binomials) -> Result<Turns> {
+    fn told(&self, axis: Vec3, radius: f64, tol: f64, bi: &Binomials) -> Result<Turns> {
         let turn = along(&cross_bounded(&self.n, &self.dn, bi)?, axis, bi)?;
         let speed = dot_bounded(&self.n, &self.n, bi)?;
         if !(turn.is_finite() && speed.is_finite()) {
@@ -175,7 +235,10 @@ impl Stretch {
             }
         }
         // (its length is at most its width times the largest `|N| / W^2`)
-        if w0 > 0.0 && widened([0.0, s1.max(0.0).sqrt() / w0 / w0 * self.width])[1] <= short {
+        if w0 > 0.0
+            && widened([0.0, s1.max(0.0).sqrt() / w0 / w0 * self.width])[1] <= SHORT * tol
+            && radius * self.turning(t1, s0) <= tol
+        {
             return Ok(Turns::Never);
         }
         Ok(Turns::Untold)
@@ -184,8 +247,13 @@ impl Stretch {
 
 /// Whether `nurb` over `interval`, a curve in a plane, anywhere turns counter-clockwise about
 /// `axis` (the plane's unit normal) on a radius of `radius` or less: its offset by `radius` to its
-/// left folds there. A stretch no longer than `short` that is still not told is passed over (the
-/// curve stands still in it, as at two poles in one place); with a `short` of 0 none is.
+/// left folds there.
+///
+/// A stretch still not told is passed over where it is no longer than [`SHORT`] of `tol` and turns
+/// so little that the offset runs back in it by no more than `tol` (`radius` times the angle its
+/// tangent turns counter-clockwise at most): the curve stands still in it without turning about,
+/// as at two poles in one place at its end. A corner rounded however small turns by its whole
+/// angle, and is not. With a `tol` of 0 none is passed over.
 ///
 /// With `N = H' W - H W'`, `C' = N / W^2` and `C' x C'' = N x N' / W^4`, so the curvature about
 /// `axis` is `axis . (N x N') W^2 / |N|^3`. `N` and `N'` are formed over each whole span, then
@@ -209,7 +277,7 @@ pub(crate) fn turns(
     interval: [f64; 2],
     axis: Vec3,
     radius: f64,
-    short: f64,
+    tol: f64,
 ) -> Result<Turns> {
     let bi = Binomials::new();
     let near = nurb
@@ -237,13 +305,14 @@ pub(crate) fn turns(
             dn: dn.map(|f| over_stretch(&f, stretch)),
             w: over_stretch(&w, stretch),
             width: to - from,
+            ends: [true, true],
             depth: 0,
         }];
         let mut taken = 0;
         while let Some(piece) = pieces.pop() {
             k.check_cancelled(OP)?;
             taken += 1;
-            match piece.told(axis, radius, short, &bi)? {
+            match piece.told(axis, radius, tol, &bi)? {
                 Turns::Never => {}
                 Turns::Within => return Ok(Turns::Within),
                 Turns::Untold if taken >= MAX_PIECES || piece.depth >= MAX_HALVINGS => {
@@ -471,7 +540,7 @@ mod tests {
     /// How [`bezier`]'s curve on `net`, its weights 1, turns about z on `radius`.
     fn told(net: &[[f64; 2]], axis: Vec3, radius: f64) -> Turns {
         let net: Vec<_> = net.iter().map(|&p| (p, 1.0)).collect();
-        turns(&Kernel::default(), &bezier(&net), WHOLE, axis, radius, 1e-9).expect("read")
+        turns(&Kernel::default(), &bezier(&net), WHOLE, axis, radius, 1e-6).expect("read")
     }
 
     /// `x = 10 t`, `y = 25000 t^4 - 7000 t^3 + 595 t^2 - 9.9 t` over [0, 1]. At t = 0.01 y' is 0.1 -
@@ -544,7 +613,7 @@ mod tests {
             (Vec3::Z, 10.0, Turns::Within),
             (-Vec3::Z, 1e6, Turns::Never),
         ] {
-            let got = turns(&Kernel::default(), &arc, WHOLE, axis, radius, 1e-9);
+            let got = turns(&Kernel::default(), &arc, WHOLE, axis, radius, 1e-6);
             assert_eq!(got.expect("read"), want, "{radius}");
         }
     }
@@ -556,6 +625,42 @@ mod tests {
         let net = [[0.0, 0.0], [0.0, 0.0], [3.0, 4.0], [6.0, 8.0]];
         for axis in [Vec3::Z, -Vec3::Z] {
             assert_eq!(told(&net, axis, 100.0), Turns::Never);
+        }
+    }
+
+    /// Two poles in one place at the start of a smooth curve, `N` there 0 and along x beside it:
+    /// `y = 4 t^4`, `x = 30 t^2 - 20 t^3 + 5 t^4`, which bends to its left on a radius over 1 and
+    /// to its right nowhere.
+    #[test]
+    fn a_smooth_start_with_two_poles_in_one_place_is_passed_over() {
+        let net = [[0.0, 0.0], [0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [15.0, 4.0]];
+        assert_eq!(told(&net, Vec3::Z, 1.0), Turns::Never);
+        assert_eq!(told(&net, -Vec3::Z, 100.0), Turns::Never);
+    }
+
+    /// A corner of a quarter turn to the left, rounded within 4e-10: a stretch shorter than a
+    /// thousandth of the tolerance, whose offset to the left by 2 runs back on itself by 3.
+    #[test]
+    fn a_corner_rounded_far_under_the_tolerance_is_a_bend() {
+        let l = 1e-10;
+        let net = [
+            [-2.0 * l, 0.0],
+            [-l, 0.0],
+            [0.0, 0.0],
+            [0.0, l],
+            [0.0, 2.0 * l],
+        ];
+        assert_eq!(told(&net, Vec3::Z, 2.0), Turns::Within);
+        assert_eq!(told(&net, -Vec3::Z, 2.0), Turns::Never);
+    }
+
+    /// A cusp turns about in a point halfway along: `N` is 0 there, inside the span. Its poles
+    /// cross over, (0, 0), (10, 10), (0, 10), (10, 0).
+    #[test]
+    fn a_cusp_is_not_passed_over() {
+        let net = [[0.0, 0.0], [10.0, 10.0], [0.0, 10.0], [10.0, 0.0]];
+        for axis in [Vec3::Z, -Vec3::Z] {
+            assert_ne!(told(&net, axis, 1.0), Turns::Never);
         }
     }
 
