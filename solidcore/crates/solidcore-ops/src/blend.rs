@@ -62,9 +62,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends, seams_back,
-    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
-    turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends,
+    seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back, sphere_seam_turns_off_chain,
+    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
@@ -73,7 +73,8 @@ use solidcore::blend::chamfer_side::{
 };
 use solidcore::blend::closed_rim::{turn_rim, RadiiLaw};
 use solidcore::blend::contact_crossings::{
-    may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
+    may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
+    SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -2319,7 +2320,8 @@ fn pass_turning_seams_sound(
 /// what it made, where it builds; otherwise `None`, with the body, the face log and the
 /// kernel error noted as this call found them. Where the pass split off the edges' junctions
 /// does not build, it is run once more split at the crossings there too
-/// ([`split_at_junction_crossings`], solidcraft#20018).
+/// ([`split_at_junction_crossings`], solidcraft#20018). Where neither builds, the pass runs last
+/// with the seams its contacts cross turned instead ([`pass_turning_rolled_seams`]).
 ///
 /// # Errors
 ///
@@ -2345,6 +2347,12 @@ fn split_from_before(
             Ok(_) | Err(_) => {}
         }
     }
+    k.blend_face_log = log_before.cloned();
+    match pass_turning_rolled_seams(k, b, p) {
+        Ok(Some(Ok(made))) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => {}
+    }
     b.restore(failed);
     k.blend_face_log = log_failed;
     crate::session::note_back(note);
@@ -2354,6 +2362,129 @@ fn split_from_before(
 /// How a split pass splits a body's edges for their radii: one of
 /// [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
 type SplitEdges = fn(&mut Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<Option<Split>>;
+
+/// The pass `p`, a constant round, with the seams its ball's contacts cross turned out of their way
+/// (solidcraft#41240): those of the faces beyond its own that the ball rolls on to
+/// ([`seam_turns_off_contacts`]), and, for a round of one size, those of its own faces that split
+/// its edges where the ball has rolled off them ([`seam_turns_off_rolled_joins`]). `None`, `b` as
+/// it came in, where no such seam is in the way.
+///
+/// # Errors
+/// Those of the walk along the edges, the turns and the pass.
+fn pass_turning_rolled_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
+    let Section::Round(radii) = p.section else {
+        return Ok(None);
+    };
+    if radii.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
+        return Ok(None);
+    }
+    let rolled = rolled_faces(k, b, p.edges, radii)?;
+    let turns = seam_turns_off_contacts(k, b, p.edges, &rolled.onto)?;
+    let one_size = radii.first().filter(|&r| radii.iter().all(|s| s == r));
+    let joins = match one_size {
+        Some(&size)
+            if p.edge_turns.is_empty() && !leaves_an_edge_between_its_faces(b, p.edges)? =>
+        {
+            Some((
+                size,
+                seam_turns_off_rolled_joins(k, b, p.edges, &rolled.beside)?,
+            ))
+        }
+        _ => None,
+    }
+    .filter(|(_, joins)| !joins.is_empty());
+    if turns.is_empty() && joins.is_none() {
+        return Ok(None);
+    }
+    crate::attempts::run_nested("ops.pass.turning_rolled_seams", || {
+        as_this_try_asks(k, |k| match joins {
+            Some((size, joins)) => pass_with_joins_moved(k, b, p, size, turns, joins),
+            None => pass_turning_seams(k, b, p.clone(), &mut Stopped::default(), turns),
+        })
+    })
+    .map(Some)
+}
+
+/// The faces of edge `e`, in order.
+///
+/// # Errors
+/// Those of the topology walk.
+fn faces_in_order(b: &Brep, e: EdgeId) -> solidcore::Result<Vec<FaceId>> {
+    let mut faces = edge::faces(b, e, None)?;
+    faces.sort();
+    Ok(faces)
+}
+
+/// Whether an edge of `b` that is not of `edges` lies between the two faces of one that is (the far
+/// rim of a bore through a cylinder's wall): after a turn of those faces' seams its pieces are not
+/// told from the pieces of `edges` by their faces.
+///
+/// # Errors
+/// Those of the topology walks.
+fn leaves_an_edge_between_its_faces(b: &Brep, edges: &[EdgeId]) -> solidcore::Result<bool> {
+    let mut pairs = Vec::with_capacity(edges.len());
+    for &e in edges {
+        pairs.push(faces_in_order(b, e)?);
+    }
+    for &e in b.edge_list() {
+        if !edges.contains(&e) && pairs.contains(&faces_in_order(b, e)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The pass `p`, a round of the one size `size`, on `b` with the seams `turns` and `joins` turned
+/// first. A seam of `joins` ends on the pass's edges: the pieces it split are one edge again and
+/// the seam splits them elsewhere, so the pass runs along the edges between the same faces, which
+/// are its own pieces only ([`leaves_an_edge_between_its_faces`]). Those seams are not put back:
+/// put back, they would split the round where the pieces did not join.
+///
+/// # Errors
+/// Those of the turns and the pass.
+fn pass_with_joins_moved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    size: f64,
+    turns: Vec<(FaceId, TurnedSeam)>,
+    joins: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let before = b.edge_list().to_vec();
+    let vertices = b.vertex_list().to_vec();
+    let names = Names {
+        edges: &before,
+        vertices: &vertices,
+    };
+    b.with_rollback(
+        |b| {
+            let mut pairs = Vec::with_capacity(p.edges.len());
+            for &e in p.edges {
+                pairs.push(faces_in_order(b, e)?);
+            }
+            turn_seams(k, b, joins)?;
+            let turned = turn_seams(k, b, turns)?;
+            let mut chain = Vec::new();
+            for &e in b.edge_list() {
+                if pairs.contains(&faces_in_order(b, e)?) {
+                    chain.push(e);
+                }
+            }
+            let sizes = vec![size; chain.len()];
+            let q = Pass {
+                edges: &chain,
+                section: Section::Round(&sizes),
+                ..p.clone()
+            };
+            pass_on(k, b, q, &mut Stopped::default(), &turned, Some(names))
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
 
 /// The pass `p`, a constant round, run again with each of its edges split where its ball's
 /// contact crosses a tangent seam of the faces it rolls on, as `split_edges` finds them
