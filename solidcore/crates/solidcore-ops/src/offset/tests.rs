@@ -9696,6 +9696,224 @@ fn a_cylinders_side_split_along_its_rulings_moves_out_as_one() {
     moved_to(&b, &all, 4.0, PI * 2916.0 * 100.0, [5, 9, 6]);
 }
 
+/// The 60 x 80 x 1 box on the disc of radius 50, 1 thick: its corners are on the rim.
+fn box_on_a_disc() -> Body {
+    let disc = make_cylinder([0.0; 3], 50.0, 1.0).unwrap();
+    let boss = make_box([-30.0, -40.0, 1.0], [60.0, 80.0, 1.0]).unwrap();
+    crate::boolean::boolean(disc, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A box's side moved in from corners that lie on the rim of the disc it stands on (#23150):
+/// the pieces of the disc's top beside that side and past each of its corners become one face,
+/// whose history names all three. The box is 60 by 80, so its corners are 50 from the axis, on
+/// the rim; the side moved in 4 leaves 56 by 80 of it, 1 high, on the disc's pi 50 50.
+#[test]
+fn a_top_joined_where_a_side_leaves_the_rim_is_merged_from_its_pieces() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    all_fixes();
+    let b = box_on_a_disc();
+    let o = order(&b);
+    let side = face(&b, &o, |bx| {
+        (bx.min().x - 30.0).abs() < 1e-6 && (bx.max().x - 30.0).abs() < 1e-6
+    });
+    let top = |bx: &Extent3d| (bx.min().z - 1.0).abs() < 1e-6 && (bx.max().z - 1.0).abs() < 1e-6;
+    let mut pieces = [
+        face(&b, &o, |bx| top(bx) && bx.min().x > 29.0),
+        face(&b, &o, |bx| top(bx) && bx.min().y > 39.0),
+        face(&b, &o, |bx| top(bx) && bx.max().y < -39.0),
+    ];
+    pieces.sort_unstable();
+    let history = recorded(&b, &o, Made::Local { moved: &[side] }, || {
+        offset_faces(&b, &o, &[side], -4.0)
+    })
+    .unwrap();
+    let merged: Vec<_> = history
+        .faces
+        .iter()
+        .filter(|f| f.change == Change::Merged)
+        .collect();
+    let [joined] = merged.as_slice() else {
+        panic!("{history:?}");
+    };
+    assert_eq!(
+        joined.origins,
+        pieces.map(FaceOrigin::Face).to_vec(),
+        "{history:?}"
+    );
+    let want = PI * 2500.0 + 56.0 * 80.0;
+    assert!(rel(volume(&b), want) < 1e-6, "{} {want}", volume(&b));
+}
+
+/// A polygon swept in a straight line; the closed path is supplied without its last point.
+fn crease_test_prism(points: &[[f64; 3]], direction: [f64; 3], distance: f64, row: &str) -> Body {
+    let curves: Vec<_> = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(&start, &end)| crate::sweep::Curve::Line { start, end })
+        .collect();
+    crate::sweep::extrude(
+        &curves,
+        direction,
+        distance,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{row}: prism: {e:?}"))
+}
+
+/// The issue's footprint clipped between the folded roof and floor, then cut from W.
+#[allow(clippy::disallowed_methods)] // closed-form test construction, not ops geometry
+fn pocket_with_kept_creases(floor: bool, roof: bool, row: &str) -> Body {
+    let mut pocket = crease_test_prism(
+        &[
+            [0.0, 0.0, -480.0],
+            [20.0, 0.0, -480.0],
+            [30.0, -25.0, -480.0],
+            [30.0, 45.0, -480.0],
+            [0.0, 45.0, -480.0],
+        ],
+        [0.0, 0.0, 1.0],
+        960.0,
+        row,
+    );
+    for (angle, profile) in [
+        (
+            30.0_f64.to_radians(),
+            [
+                [-90.0, if roof { 24.0 } else { 60.0 }],
+                [0.0, 60.0],
+                [90.0, if roof { 42.0 } else { 60.0 }],
+                [90.0, -500.0],
+                [-90.0, -500.0],
+            ],
+        ),
+        (
+            10.0_f64.to_radians(),
+            [
+                [-90.0, if floor { -27.0 } else { 0.0 }],
+                [0.0, 0.0],
+                [90.0, if floor { -27.0 } else { 0.0 }],
+                [90.0, 500.0],
+                [-90.0, 500.0],
+            ],
+        ),
+    ] {
+        let (s, c) = det::sin_cos(angle);
+        let points = profile.map(|[u, z]| [20.0 + c * u + 450.0 * s, s * u - 450.0 * c, z]);
+        let tool = crease_test_prism(&points, [-s, c, 0.0], 900.0, row);
+        pocket = crate::boolean::boolean(pocket, tool, crate::BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("{row}: clip: {e:?}"))
+            .unwrap_or_else(|| panic!("{row}: empty clip"));
+    }
+    let block = make_box([-20.0, -60.0, -200.0], [80.0, 105.0, 500.0])
+        .unwrap_or_else(|e| panic!("{row}: block: {e:?}"));
+    crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("{row}: pocket: {e:?}"))
+        .unwrap_or_else(|| panic!("{row}: empty block"))
+}
+
+/// Integrate the height over R = [0,30] x [0,45] and the triangle
+/// (20-q,0), (30,-25-2.5q), (30,0), q = d sqrt(725)/25.
+/// With `u_t = (x-20) cos(t) + y sin(t)`, height is
+/// `60 + roof * (0.1 u_30 - 0.3 |u_30|) + floor * 0.3 |u_10|`.
+/// Linear integrals are area times the centroid's value. The negative part of `u_10`
+/// in R integrates to c(9000-20250 tan(t)+15187.5 tan(t)^2); its triangle at
+/// (20-q,0) contributes 5 q^3 c^2 / (12(c-2.5s)). For `u_30` the negative
+/// triangle in R integrates to 2000, the positive one below y=0 to 250.
+/// These give W's volume minus the pocket, without reading any result geometry.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn kept_crease_volume(distance: f64, floor: bool, roof: bool) -> f64 {
+    let q = distance * 725.0_f64.sqrt() / 25.0;
+    let w = 10.0 + q;
+    let triangle = 1.25 * w * w;
+    let linear = |c: f64, s: f64| {
+        let rectangle = -6750.0 * c + 30375.0 * s;
+        let lower = triangle * ((10.0 - w / 3.0) * c - 5.0 * w * s / 6.0);
+        (rectangle, lower)
+    };
+    let mut pocket = 60.0 * (1350.0 + triangle);
+    if roof {
+        let (s, c) = det::sin_cos(PI / 6.0);
+        let (rectangle, lower) = linear(c, s);
+        pocket += 0.1 * (rectangle + lower) - 0.3 * (rectangle - lower + 4500.0);
+    }
+    if floor {
+        let (s, c) = det::sin_cos(PI / 18.0);
+        let t = s / c;
+        let negative_rectangle = c * (9000.0 - 20250.0 * t + 15187.5 * t * t);
+        let negative_lower = 5.0 * q * q * q * c * c / (12.0 * (c - 2.5 * s));
+        let (rectangle, lower) = linear(c, s);
+        pocket += 0.3 * (rectangle + lower + 2.0 * (negative_rectangle + negative_lower));
+    }
+    4_200_000.0 - pocket
+}
+
+/// #43007: both folds, reflected and turned too, must never return the extra 1.8565 mm^3.
+/// A refusal keeps the original body; success must have the hand integral's volume and
+/// pass the full check. The single-fold neighbours must continue to build.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn moving_a_pocket_wall_does_not_lose_a_kept_floor_or_roof_crease() {
+    all_fixes();
+    assert!((kept_crease_volume(1.5, true, true) - 4_108_770.3227).abs() < 0.0001);
+    // Continuing the old floor over the new negative-u triangle leaves 0.6 integral(-u).
+    let q = 1.5 * 725.0_f64.sqrt() / 25.0;
+    let (s, c) = det::sin_cos(PI / 18.0);
+    let excess = q * q * q * c / (4.0 - 10.0 * s / c);
+    assert!((excess - 1.8565).abs() < 0.0001);
+    for (floor, roof) in [(true, true), (true, false), (false, true), (false, false)] {
+        for orientation in [0, 1, 2] {
+            let row = format!("floor {floor}, roof {roof}, orientation {orientation}");
+            let b = pocket_with_kept_creases(floor, roof, &row);
+            let pick = [25.0, -12.5, 29.20301];
+            let pick = match orientation {
+                1 => {
+                    b.transform(&[
+                        [-1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ])
+                    .unwrap_or_else(|e| panic!("{row}: reflect: {e:?}"));
+                    [-pick[0], pick[1], pick[2]]
+                }
+                2 => {
+                    b.transform(&[
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, -1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ])
+                    .unwrap_or_else(|e| panic!("{row}: turn: {e:?}"));
+                    [pick[0], -pick[2], pick[1]]
+                }
+                _ => pick,
+            };
+            let o = order(&b);
+            let side = through(&b, &o, pick);
+            let want = match offset_faces(&b, &o, &[side], -1.5) {
+                Ok(()) => kept_crease_volume(1.5, floor, roof),
+                Err(Error::OffsetRefused { .. }) if floor && roof => {
+                    kept_crease_volume(0.0, floor, roof)
+                }
+                other => panic!("{row}: {other:?}"),
+            };
+            let got = b
+                .volume(1e-10)
+                .unwrap_or_else(|e| panic!("{row}: volume: {e:?}"));
+            assert!((got - want).abs() < 0.001, "{row}: {got} != {want}");
+            let report = b
+                .check(crate::CheckLevel::All)
+                .unwrap_or_else(|e| panic!("{row}: check: {e:?}"));
+            assert!(report.is_valid(), "{row}: {}", report.text);
+        }
+    }
+}
+
 /// Pieces of split cylinders and cones given surfaces a few roundings off the kept piece's
 /// axis or slope, or a real angle off it (#13722), and three cylinder faces at a corner.
 mod near_parallel {
