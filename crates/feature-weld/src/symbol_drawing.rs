@@ -228,7 +228,7 @@ pub enum Contour {
 /// Centre-to-centre pitch, never the clear gap between elements. A weld laid in lengths needs a
 /// `length_mm` at least 1e-6 mm shorter than the pitch; spots in series are a count and a pitch,
 /// with no length. On both sides the two match (chain), never a staggered arrangement. Not with
-/// `all_round`.
+/// `all_round`, nor for a stud, a surfacing weld, a backing run or a backing strip.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
