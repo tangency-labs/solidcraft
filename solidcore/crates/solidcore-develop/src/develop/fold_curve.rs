@@ -185,6 +185,11 @@ pub struct FoldedCurve {
     pub u: [f64; 2],
 }
 
+/// Whether a vector's three numbers are finite.
+fn finite(v: Vec3) -> bool {
+    v.to_array().iter().all(|x| x.is_finite())
+}
+
 /// `ivl` of a stored number.
 fn iv(x: f64) -> Ivl {
     Ivl::from(x)
@@ -257,13 +262,8 @@ impl FlatAnchor {
         angle: f64,
         flip: bool,
     ) -> Result<FlatAnchor> {
-        let finite = near.is_finite()
-            && on.is_finite()
-            && normal.is_finite()
-            && from.x.is_finite()
-            && from.y.is_finite()
-            && angle.is_finite();
-        if !finite {
+        let numbers = [from.x, from.y, angle];
+        if !([near, on, normal].into_iter().all(finite) && numbers.iter().all(|n| n.is_finite())) {
             return Err(fail(DevelopFailure::NotFinite));
         }
         Chart::of(surface, 0.0)?;
@@ -452,8 +452,8 @@ impl FlatAnchor {
             }
         };
         let ((p, p_rad), (d, d_rad)) = (mid_rad(p), mid_rad(d));
-        let finite = p.is_finite() && d.is_finite() && p_rad.is_finite() && d_rad.is_finite();
-        finite.then_some(Folded {
+        let whole = finite(p) && finite(d) && p_rad.is_finite() && d_rad.is_finite();
+        whole.then_some(Folded {
             p,
             p_rad,
             d,
