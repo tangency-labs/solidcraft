@@ -157,6 +157,257 @@ fn two_faces_picked_make_a_mate() {
     assert!(crate::dialogs_assembly::world_preview(&app.session, &cmds, COLORS).is_some(), "the constraint is previewed on the placed model");
 }
 
+#[test]
+fn quick_mates_move_on_click_and_flip_before_a_single_undoable_ok() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.preferences.constrain_quick_mates = true;
+    picked(&mut h.app);
+    let before = h.app.session.doc.clone();
+    let history = h.app.session.undo.len();
+    h.frames_after_preview(3);
+    assert!(!h.app.preview.active);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    let mate = format!("dialog:{}:{}", tr!("constrain.type"), label(Constraint::Mate));
+    h.step(&json!({"click": {"handle": mate}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.active && h.app.preview.error.is_none() && h.app.preview.placed.is_some());
+    assert_eq!(h.app.preview.replaced, ["Body2"]);
+    assert!((h.app.preview.bounds.max.z - 30.0).abs() < 1e-6);
+    assert!(crate::scenario::handle_at("dialog:Apply").is_none());
+    h.step(&json!({"click": {"handle": "dialog:quick_flip"}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.active && h.app.preview.error.is_none() && h.app.preview.placed.is_some());
+    assert!((h.app.preview.bounds.min.z + 10.0).abs() < 1e-6);
+    assert_eq!(h.app.session.doc, before);
+    assert_eq!(h.app.session.undo.len(), history);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    let [joint] = h.app.session.doc.assembly.joints.as_slice() else { panic!("expected one mate") };
+    assert_eq!((joint.constraint, joint.flip), (Some(Constraint::Mate), true));
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.assembly.joints.is_empty());
+    assert_eq!(h.app.session.undo.len(), history);
+}
+
+#[test]
+fn quick_mates_repick_requires_a_fresh_choice_and_cancel_keeps_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    picked(&mut h.app);
+    h.frames_after_preview(3);
+    let before = h.app.session.doc.clone();
+    let history = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"dialog:quick_mates"}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(!h.app.preview.active);
+    let mate = format!("dialog:{}:{}", tr!("constrain.type"), label(Constraint::Mate));
+    h.step(&json!({"click":{"handle":mate}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.placed.is_some());
+    let top = face(&h.app, Vec3::new(35.0, 45.0, 70.0));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![top];
+    h.frames_after_preview(3);
+    assert!(!h.app.preview.active);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    h.step(&json!({"click":{"handle":mate}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.placed.is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.dialog.is_none() && !h.app.preview.active);
+    assert_eq!(h.app.session.doc, before);
+    assert_eq!(h.app.session.undo.len(), history);
+}
+
+#[test]
+fn quick_mates_defaults_off_and_persists_independently_of_dialog_values() {
+    for saved in [json!({}), json!({"constrain_quick_mates":"yes"})] {
+        assert!(!crate::prefs::lenient(&saved).constrain_quick_mates);
+    }
+    let mut app = plate_and_block();
+    let mut restored = plate_and_block();
+    for on in [true, false] {
+        app.preferences.constrain_quick_mates = on;
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.constrain_quick_mates, on);
+        assert!(!restored.preferences.remember_dialog_values);
+    }
+}
+
+fn choose_button(h: &mut crate::scenario::Harness, rule: Constraint) {
+    let button = format!("dialog:{}:{}", tr!("constrain.type"), label(rule));
+    h.step(&json!({"click": {"handle": button}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(form(&mut h.app).rule, Some(rule));
+}
+
+/// The remembered angle comes from an accepted rule, not a preview, a failed edit or a
+/// cancelled one. A successful intervening Distance must not substitute its length.
+#[test]
+fn rule_buttons_remember_only_an_applied_angle() {
+    for remember in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.preferences.constrain_quick_mates = true;
+        h.app.preferences.remember_dialog_values = remember;
+        picked(&mut h.app);
+        h.frames(3);
+        choose_button(&mut h, Constraint::Angle);
+        assert_eq!(form(&mut h.app).angle, "90 deg");
+        form(&mut h.app).angle = "37.25 deg".into();
+        h.frames_after_preview(3);
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        h.settle();
+        let j = h.app.session.doc.assembly.joints.first().expect("the angle was accepted");
+        assert_eq!(j.constraint, Some(Constraint::Angle));
+        assert!((j.angle.to_degrees() - 37.25).abs() < 1e-7);
+        h.app.run("edit.undo", json!({})).unwrap();
+        picked(&mut h.app);
+        h.frames(3);
+        assert!(!h.app.preview.active);
+        choose_button(&mut h, Constraint::Angle);
+        let expected = if remember { "37.25 deg" } else { "90 deg" };
+        assert_eq!(form(&mut h.app).angle, expected);
+        form(&mut h.app).angle = "11 deg".into();
+        choose_button(&mut h, Constraint::Distance);
+        form(&mut h.app).offset = "3 mm".into();
+        h.frames_after_preview(3);
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.assembly.joints[0].constraint, Some(Constraint::Distance));
+        h.app.run("edit.undo", json!({})).unwrap();
+        picked(&mut h.app);
+        h.frames(3);
+        choose_button(&mut h, Constraint::Distance);
+        assert_eq!(form(&mut h.app).offset, if remember { "3 mm" } else { "0 mm" });
+        choose_button(&mut h, Constraint::Angle);
+        assert_eq!(form(&mut h.app).angle, expected);
+        form(&mut h.app).angle = "invalid(".into();
+        h.frames_after_preview(3);
+        assert!(h.app.preview.error.is_some() || !h.app.preview.active);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        picked(&mut h.app);
+        h.frames(3);
+        choose_button(&mut h, Constraint::Angle);
+        assert_eq!(form(&mut h.app).angle, expected);
+    }
+}
+
+/// Pick a centre offered by the face on either side of a plate. Use the same woken
+/// points, placement and outward normals as Joint, including a second, displaced part.
+#[test]
+fn rule_buttons_pick_hole_centres_on_either_side() {
+    use solidcraft_engine::geom::Vec3Geom as _;
+    for (z, normal) in [(0.0, -1.0), (10.0, 1.0)] {
+        let mut h = crate::scenario::Harness::new();
+        let mut s = solidcraft_engine_app::session();
+        for (name, x) in [("Base", 0), ("Slide", 60)] {
+            s.execute("component.create", &json!({"name":name})).unwrap();
+            s.execute("solid.box", &json!({"length":40, "width":40, "height":10, "corner":[x,0,0]})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius":4,"height":12,"base":[x+15,20,-1],"axis":[0,0,1],"operation":"cut"})).unwrap();
+            s.execute("component.activate", &json!({"component":"root"})).unwrap();
+        }
+        s.execute("occurrence.ground", &json!({"occurrence":"Base:1","grounded":true})).unwrap();
+        *h.app = SolveApp::new(s, Services::default());
+        h.app.preferences.constrain_quick_mates = true;
+        h.app.start("assembly.constraint.create");
+        for (side, x) in [0.0, 60.0].into_iter().enumerate() {
+            let app = &mut h.app;
+            let p = Vec3::new(x + 15.0, 20.0, z);
+            let flat = face(app, Vec3::new(x + 3.0, 3.0, z));
+            let Sel::Face { ref body, .. } = flat else { panic!("expected a face") };
+            let body = body.clone();
+            let points = solidcraft_engine::snap::snap_points(&app.session, &flat);
+            app.viewport.woken = crate::snap_wake::Woken { item: Some(flat), points, revision: app.session.revision, ..Default::default() };
+            app.dialog.as_mut().unwrap().active = side;
+            let centre = Sel::Vertex { body: body.clone(), point: p };
+            crate::viewport::dialog_pick(app, &crate::viewport::Hit::Vertex { body, point: p }, centre.clone());
+            let d = app.dialog.as_ref().unwrap();
+            let snap = snap_in(app, &d.inputs[side], &centre).unwrap();
+            assert_eq!(snap.kind, SnapKind::CircleCenter);
+            assert!((snap.z.z - normal).abs() < 1e-9 && snap.at.distance(p) < 1e-7);
+        }
+        h.frames(3);
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+        choose_button(&mut h, Constraint::Concentric);
+        let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let params = &cmds[0].1;
+        for side in ["a", "b"] {
+            assert!(params[side]["circle"].is_array(), "{params}");
+        }
+        assert_ne!(params["a"]["occurrence"], params["b"]["occurrence"]);
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.assembly.joints[0].constraint, Some(Constraint::Concentric));
+        let transform = joints::occurrence_world(&h.app.session.doc, occ(&h.app, "Slide:1"));
+        let p = solidcraft_engine::doc::apply_point(&transform, Vec3::new(75.0, 20.0, z));
+        assert!((p.x - 15.0).abs() < 1e-5 && (p.y - 20.0).abs() < 1e-5, "{p:?}");
+    }
+}
+
+/// Existing constraints retain their stored origins and use the normal edit path.
+#[test]
+fn rule_buttons_do_not_turn_an_edit_into_another_constraint() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.preferences.constrain_quick_mates = true;
+    picked(&mut h.app);
+    h.frames(3);
+    choose_button(&mut h, Constraint::Distance);
+    form(&mut h.app).offset = "6 mm".into();
+    h.frames_after_preview(3);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    let old = h.app.session.doc.assembly.joints[0].clone();
+    h.app.dialog = edit_constraint(&h.app, old.id);
+    h.frames_after_preview(3);
+    assert!(crate::scenario::handle_at("dialog:quick_mates").is_none());
+    assert_eq!(form(&mut h.app).rule, Some(Constraint::Distance));
+    form(&mut h.app).offset = "12 mm".into();
+    h.frames_after_preview(3);
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "assembly.constraint.edit");
+    assert_eq!(cmds[0].1["constraint"], old.id);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    let [edited] = h.app.session.doc.assembly.joints.as_slice() else { panic!("expected a single edited constraint") };
+    assert_eq!(edited.id, old.id);
+    assert_eq!((&edited.a, &edited.b), (&old.a, &old.b));
+    assert!((edited.offset - 12.0).abs() < 1e-8);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.joints[0], old);
+}
+
+/// A rule choice must be reachable on a small screen. On a new pair, opening the
+/// buttons must not leave the Type menu's automatic placement active.
+#[test]
+fn rule_buttons_are_reachable_in_a_small_window() {
+    for (width, height) in [(1280, 720), (900, 600)] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        picked(&mut h.app);
+        h.frames_after_preview(4);
+        h.step(&json!({"click":{"handle":"dialog:quick_mates"}})).unwrap();
+        h.frames_after_preview(4);
+        assert!(!h.app.preview.active);
+        choose_button(&mut h, Constraint::Angle);
+        form(&mut h.app).angle = "37.25 deg".into();
+        h.frames_after_preview(4);
+        let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1["angle"], "37.25 deg");
+        choose_button(&mut h, Constraint::Mate);
+        assert!(h.app.preview.placed.is_some());
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 1);
+    }
+}
+
 /// The Mate has its own centre-to-centre option: it is shown for a mate between two planar faces,
 /// off by default, and what it says goes to the command and stays on the mate; no other rule and
 /// no other reference has one (#14939).

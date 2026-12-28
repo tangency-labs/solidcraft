@@ -23,6 +23,8 @@ use crate::selection::{PLANAR_FACES, SelInput, same_item};
 pub struct ConstrainForm {
     /// The rule chosen, among those that fit the picks.
     pub rule: Option<Constraint>,
+    /// Only a button click on these exact origins starts a quick placement.
+    quick_picks: Option<[Value; 2]>,
     /// The Center mode: the first two references are the walls of one part, the third the
     /// part to center between them (`assembly.constraint.create`'s center rule).
     pub center: bool,
@@ -70,6 +72,8 @@ pub struct ConstrainForm {
 pub(crate) struct Recalled {
     rule: Constraint,
     offset: Option<RecalledOffset>,
+    // With rule buttons, another rule can follow Angle without replacing the last
+    // accepted angle with a value typed during a preview.
     angle: Option<String>,
 }
 
@@ -118,7 +122,13 @@ pub(crate) fn remember(app: &mut SolveApp, f: &ConstrainForm, inputs: &[SelInput
     let kept = Recalled {
         rule,
         offset: has_offset(rule).then(|| RecalledOffset::new(&app.session.doc, &f.offset)),
-        angle: (rule == Constraint::Angle).then(|| f.angle.clone()),
+        angle: if rule == Constraint::Angle {
+            Some(f.angle.clone())
+        } else if f.quick_picks.is_some() {
+            f.recalled.as_ref().and_then(|r| r.angle.clone())
+        } else {
+            None
+        },
     };
     let form = ConstrainForm { recalled: Some(kept.clone()), ..start_form(&app.session.doc) };
     crate::dialogs::keep_applied(app, Kind::Assembly(Asm::Constrain(Box::new(form))), Default::default());
@@ -133,14 +143,20 @@ fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
     if (f.rule.is_some() && !f.fallback) || !app.preferences.remember_dialog_values {
         return;
     }
-    let Some(r) = f.recalled.as_ref().filter(|r| fit.contains(&r.rule)) else { return };
+    let Some(r) = &f.recalled else { return };
+    if (r.rule == Constraint::Angle || app.preferences.constrain_quick_mates)
+        && fit.contains(&Constraint::Angle)
+        && let Some(angle) = &r.angle
+    {
+        f.angle.clone_from(angle);
+    }
+    if !fit.contains(&r.rule) {
+        return;
+    }
     f.rule = Some(r.rule);
     f.fallback = false;
     if let Some(offset) = &r.offset {
         f.offset = offset.shown(&app.session.doc);
-    }
-    if let Some(angle) = &r.angle {
-        f.angle.clone_from(angle);
     }
 }
 
@@ -237,6 +253,13 @@ struct Refs {
     faces: [bool; 2],
     parts: [u64; 2],
     params: Option<[Value; 2]>,
+}
+
+impl Refs {
+    /// Loaded rules keep their own origins and the usual Type menu.
+    fn quick_picks(&self, app: &SolveApp) -> Option<&[Value; 2]> {
+        self.params.as_ref().filter(|_| app.preferences.constrain_quick_mates && self.parts[0] != self.parts[1])
+    }
 }
 
 /// The references: the picks, or while a loaded constraint's picks are unchanged, its own saved
@@ -395,6 +418,7 @@ fn offset_text(doc: &Document, j: &joints::Joint) -> String {
 /// Load the stored origins as picks for highlighting; keep the saved references when unchanged.
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
+    f.quick_picks = None;
     f.rule = j.constraint;
     f.fallback = false;
     f.mode_inputs = Default::default();
@@ -494,22 +518,53 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
-    grounded_note(app, host, f, inputs);
+    // Keep the switch close to the references: the optional fields may extend below a short window.
+    let enabled = app.preferences.constrain_quick_mates;
+    if !f.center && editing(f, inputs).is_none() {
+        host.show([
+            Field::toggle("quick_mates", tr!("constrain.quick_mates"), &mut app.preferences.constrain_quick_mates).target("dialog:quick_mates")
+        ]);
+    }
+    let quick = now.as_ref().and_then(|r| r.quick_picks(app));
+    if quick != f.quick_picks.as_ref() || !f.rule.is_some_and(|c| fit.contains(&c)) {
+        f.quick_picks = None;
+    }
+    if quick.is_none() || f.quick_picks.is_some() {
+        grounded_note(app, host, f, inputs);
+    }
     if !fit.is_empty() {
         offer_recalled(app, f, &fit);
         let kept = f.rule.and_then(|r| fit.iter().position(|c| *c == r));
         let mut pos = kept.unwrap_or(0);
-        let options: Vec<(&str, &str)> = fit.iter().map(|c| (label(*c), rule_icon(*c))).collect();
-        host.show([Field::accessory("constrain_type", Accessory::IconChoice { label: tr!("constrain.type"), options, selected: &mut pos })]);
+        let mut chosen = None;
+        if quick.is_some() {
+            let selected = f.rule.filter(|_| f.quick_picks.is_some());
+            let states: Vec<_> = fit.iter().map(|&c| selected == Some(c)).collect();
+            let options = fit.iter().map(|&c| (label(c), rule_icon(c), label(c).into())).collect();
+            let caption = selected.map(label).unwrap_or_default();
+            host.show([Field::control(
+                "constrain_type",
+                Control::MixedIcons { label: tr!("constrain.type"), options, states: &states, caption, chosen: &mut chosen },
+            )]);
+        } else {
+            let options = fit.iter().map(|&c| (label(c), rule_icon(c))).collect();
+            host.show([Field::accessory("constrain_type", Accessory::IconChoice { label: tr!("constrain.type"), options, selected: &mut pos })]);
+        }
         // A rule chosen in the Type row stays; one the row fell back to may give way to the
         // recalled rule when the picks change.
-        if pos != kept.unwrap_or(0) {
+        if let (Some(picks), Some(i)) = (quick, chosen.filter(|&i| i < fit.len())) {
+            pos = i;
+            f.quick_picks = Some(picks.clone());
+            f.fallback = false;
+            f.error = None;
+            host.request_repaint();
+        } else if pos != kept.unwrap_or(0) {
             f.fallback = false;
         } else if kept.is_none() {
             f.fallback = true;
         }
         f.rule = fit.get(pos).copied();
-        match f.rule {
+        match f.rule.filter(|_| quick.is_none() || f.quick_picks.is_some()) {
             Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
             Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
                 enter |= host.show([Field::expr("f_offset", tr!("constrain.offset"), &mut f.offset, "")])
@@ -517,18 +572,30 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
             _ => {}
         }
     }
+    let flip = f.flip;
+    if f.quick_picks.is_some() {
+        host.show([Field::toggle("flip", tr!("constrain.flip"), &mut f.flip).target("dialog:quick_flip")]);
+    }
     let center = f.center;
     let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode").reveals(&[PART, PART_FACE_1])];
     if center {
         options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
-    } else if !fit.is_empty() {
-        options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+    } else if !fit.is_empty() && (quick.is_none() || f.quick_picks.is_some()) {
+        if quick.is_none() {
+            options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
+        }
         // The Mate's own option; only a mate between two planar faces has faces to centre.
         if f.rule == Some(Constraint::Mate) && now.as_ref().is_some_and(|r| r.faces == [true, true]) {
             options.push(Field::toggle("center_faces", tr!("constrain.center_faces"), &mut f.center_faces).target("dialog:center_faces"));
         }
     }
     host.show([Field::section("constrain_options", "Options", true, options)]);
+    if enabled != app.preferences.constrain_quick_mates || (f.quick_picks.is_some() && flip != f.flip) {
+        host.request_repaint();
+    }
+    if !app.preferences.constrain_quick_mates || f.center {
+        f.quick_picks = None;
+    }
     if was != (f.center, f.center_pair) {
         switch_inputs(app, f, inputs, active, was);
         f.editing = None;
@@ -536,6 +603,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
     }
     let (cmds, parts) = command_and_parts(app, f, inputs);
     match cmds {
+        // The normal live preview moves the part. Only OK commits the final orientation.
+        Ok(_) if f.quick_picks.is_some() => {}
         Ok(cmds) => {
             let apply_label = if editing(f, inputs).is_some() { tr!("constrain.change") } else { tr!("constrain.apply") };
             let mut apply = false;
@@ -564,7 +633,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
             }
         }
         Err(message) => {
-            let waiting = ["constrain.pick_hint", "constrain.center_hint", "constrain.center_part_hint"]
+            let waiting = ["constrain.pick_hint", "constrain.pick_rule", "constrain.center_hint", "constrain.center_part_hint"]
                 .into_iter()
                 .any(|id| message == solidcraft_ui_text::tr_by_id(id));
             host.show([if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
@@ -648,6 +717,10 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     let fit = Constraint::fitting(r.shapes[0], r.shapes[1]);
     let rule = f.rule.filter(|c| fit.contains(c)).or(fit.first().copied());
     let rule = rule.ok_or_else(|| tr!("constrain.none_fit").to_string())?;
+    // Preview and OK both ask here, including before the first frame with the new picks.
+    if r.quick_picks(app).is_some_and(|picks| f.quick_picks.as_ref() != Some(picks) || f.rule != Some(rule)) {
+        return Err(tr!("constrain.pick_rule").to_string());
+    }
     let mut p = match (editing(f, inputs), r.params) {
         // A changed rule names its type; an unchanged one doesn't, as a new type sets the facing
         // again from the rule (a flipped mate whose gap is edited stays flipped).
