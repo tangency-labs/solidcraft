@@ -573,22 +573,15 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
 
     // each face's offset point at the station's offsets: the ball's centre (both the same), or
-    // where no ball rolls (unequal offsets) each face's own. Save the solver's current offset
-    // distances rather than calling `reload_surface_offsets()` (`saved_offsets` defaults to
-    // `[0.0, 0.0]` before any `set_surfaces_to_zero_offset`, which would zero a constant-distance
-    // solver's offsets before `calc_rail_int_rail` reads them).
+    // where no ball rolls (unequal offsets) each face's own. For a constant chord the solver's
+    // current offset distances are saved here rather than reloaded (`saved_offsets` defaults to
+    // `[0.0, 0.0]` before any `set_surfaces_to_zero_offset`, which would zero them before
+    // `calc_rail_int_rail` reads them); every other solver reloads its own.
     let radius_changes = ops.offset_radii_can_change()?;
     let saved_offsets = if radius_changes {
-        let saved = [
-            ops.solver()
-                .surface(0)?
-                .map(|s| s.surface.offset_distance()),
-            ops.solver()
-                .surface(1)?
-                .map(|s| s.surface.offset_distance()),
-        ];
+        let saved = chord_offsets(ops)?;
         ops.setup_offset_values(pnt, None)?;
-        Some(saved)
+        saved
     } else {
         None
     };
@@ -604,13 +597,9 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         Ok(on)
     })();
     if let Some(saved) = saved_offsets {
-        for (rail, dist) in saved.into_iter().enumerate() {
-            if let Some(d) = dist {
-                if let Ok(Some(slot)) = ops.solver_mut().surface_mut(rail) {
-                    slot.surface.set_offset_distance(d);
-                }
-            }
-        }
+        put_offsets_back(ops, saved);
+    } else if radius_changes {
+        ops.solver_mut().reload_surface_offsets()?;
     }
     let on = on?;
     let c = on[0];
@@ -1080,18 +1069,11 @@ fn ball_section_solved(
     }
     // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
     // base across its seam, as a contact just past the seam lies on the same surface, where the
-    // domain extended past the seam is no longer it; the solver's own flag and offset distances
-    // (ConstantDistanceFs::load_function_and_jacobian zeroes rail offset distances to evaluate
-    // the base surfaces) go back after, whatever the solves did.
+    // domain extended past the seam is no longer it; the solver's own flag, and a constant
+    // chord's offset distances (ConstantDistanceFs::load_function_and_jacobian zeroes them to
+    // evaluate the base surfaces), go back after, whatever the solves did.
     let saved = ops.solver().seam_domain;
-    let saved_offsets = [
-        ops.solver()
-            .surface(0)?
-            .map(|s| s.surface.offset_distance()),
-        ops.solver()
-            .surface(1)?
-            .map(|s| s.surface.offset_distance()),
-    ];
+    let saved_offsets = chord_offsets(ops)?;
     ops.solver_mut().seam_domain = seam;
     let solved = solve_section(
         ops,
@@ -1103,14 +1085,39 @@ fn ball_section_solved(
         guess,
     );
     ops.solver_mut().seam_domain = saved;
-    for (rail, dist) in saved_offsets.into_iter().enumerate() {
-        if let Some(d) = dist {
-            if let Ok(Some(slot)) = ops.solver_mut().surface_mut(rail) {
-                slot.surface.set_offset_distance(d);
-            }
-        }
+    if let Some(saved) = saved_offsets {
+        put_offsets_back(ops, saved);
     }
     solved
+}
+
+/// The rails' offset distances of a constant-chord solver as they are now, for
+/// [`put_offsets_back`]; `None` for every other solver. A chamfer held at its size station by
+/// station has the same solver with a size for each station: it is no constant chord.
+///
+/// # Errors
+///
+/// Those of the solver's type and its rails' surfaces.
+fn chord_offsets(ops: &dyn FilletSolverOps) -> Result<Option<[Option<f64>; 2]>> {
+    let chord = ops.solver_type()? == crate::blend::fillet_solver::p1::FilletSolverType::ConstDist
+        && ops.solver().station_size().is_none();
+    if !chord {
+        return Ok(None);
+    }
+    let distance = |rail: usize| -> Result<Option<f64>> {
+        let slot = ops.solver().surface(rail)?;
+        Ok(slot.map(|s| s.surface.offset_distance()))
+    };
+    Ok(Some([distance(0)?, distance(1)?]))
+}
+
+/// Puts back what [`chord_offsets`] read.
+fn put_offsets_back(ops: &mut dyn FilletSolverOps, saved: [Option<f64>; 2]) {
+    for (rail, distance) in saved.into_iter().enumerate() {
+        if let (Some(d), Ok(Some(slot))) = (distance, ops.solver_mut().surface_mut(rail)) {
+            slot.surface.set_offset_distance(d);
+        }
+    }
 }
 
 /// The seeds of one scan of a solver's edge ([`ball_is_regular_scan`]): [`seed_guesses`]'s
