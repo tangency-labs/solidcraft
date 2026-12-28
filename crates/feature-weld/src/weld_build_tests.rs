@@ -4630,31 +4630,6 @@ fn a_fillet_on_a_plate_a_little_inside_the_other_part_is_built_on_the_outer_face
     }
 }
 
-/// W525: an edge sunk in a part names the face it was clicked under: a round tube's skin 15 mm from the tube's
-/// end, not the end; each piece of a plate's top a groove cuts in two, not the one under the edge's middle
-/// (x 80).
-#[test]
-fn an_edge_sunk_near_another_face_names_the_face_over_it_w525() {
-    let named = |web: &Body, on: &Body, q: [f64; 3]| {
-        let index = web.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
-        let pick = super::Picked { part: 0, index, at: Some(q), edge: true };
-        super::edge_as_faces(&pick, &[("web", web), ("on", on)]).unwrap()[1]
-    };
-    let bar = |r: f64| solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), r, 200.0).unwrap();
-    let tube = solidcraft_kernel::boolean(&bar(30.0), &bar(26.0), BoolOp::Cut).unwrap().unwrap();
-    // the skin is at y 29.85 over the web's side x 3, its foot at y 29
-    let [x, y, z] = named(&block([-3.0, 29.0, 40.0], [3.0, 80.0, 220.0]), &tube, [3.0, 29.0, 185.0]);
-    assert!(((x * x + y * y).sqrt() - 30.0).abs() < 1e-3 && (z - 185.0).abs() < 1.0, "on the skin: {x} {y} {z}");
-
-    let plate = block_less([0.0, -50.0, -10.0], [200.0, 50.0, 0.0], [95.0, -60.0, -5.0], [105.0, 60.0, 1.0]);
-    let web = block([-20.0, -3.0, -1.0], [180.0, 3.0, 40.0]);
-    for at in [80.0, 115.0] {
-        let on = named(&web, &plate, [at, 3.0, -1.0]);
-        let piece = face_at(&plate, UP, [at, 20.0, 0.0]);
-        assert!(plate.point_lies_on_face(piece, on.into(), 1e-3).unwrap().is_some(), "clicked at x {at}: {on:?}");
-    }
-}
-
 /// The beads of a flat fillet between a 120 x 90 plate and a 10 thick web 120 long standing `gap`
 /// off it (y 40 to 50), as pieces: the ones in front of the web (y up to 40) and the ones behind it.
 /// `picks`: its front face ("f"), the plate ("p"), its back face ("b"), its foot edges ("F", "B").

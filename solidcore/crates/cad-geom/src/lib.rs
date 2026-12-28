@@ -84,6 +84,7 @@ pub mod seam_bead;
 pub mod section_axes;
 pub mod section_path;
 pub mod section_points;
+pub mod sheet_side;
 pub mod simple_region;
 pub mod simplify;
 pub mod sketch;
