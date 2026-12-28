@@ -62,6 +62,7 @@ fn offset_cone_and_sphere_faces() {
 #[test]
 fn offset_face_clips_a_blind_floor_against_a_cone() {
     for (turned, distance, both, floor_only, want) in [
+        (false, -0.3, false, false, 24_065.565_7),
         (false, -1.0, false, false, 22_323.867_108_56),
         (true, -1.0, false, false, 22_323.867_108_56),
         (false, -1.0, true, false, 22_101.483_317_74),
@@ -88,6 +89,32 @@ fn offset_face_clips_a_blind_floor_against_a_cone() {
         run(&mut s, "solid.offset_face", json!({"body": "B", "faces": faces, "distance": distance}));
         let got = volume(&mut s);
         assert!((got - want).abs() < 2e-4, "turn={turned} d={distance} both={both} floor={floor_only}: {got} vs {want}");
+    }
+}
+
+/// The part above turned over: the cone widens upwards from 16 to 24 and the hole is drilled up from
+/// its narrow end to z = 14, so its section at z is the other one's at 20 - z, and the volumes are the same.
+#[test]
+fn offset_face_clips_a_blind_hole_from_below_against_a_cone() {
+    for (both, want) in [(false, 22_323.867_108_56), (true, 22_101.483_317_74)] {
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 16, "top_radius": 24, "height": 20, "operation": "new", "body_name": "B"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-17, 0, 0], "axis": [0, 0, 1], "radius": 4.5, "height": 14, "operation": "cut", "targets": ["B"]}),
+        );
+        let mut faces = vec![[20.0, 0.0, 10.0]];
+        if both {
+            faces.push([-12.5, 0.0, 10.0]);
+        }
+        run(&mut s, "solid.offset_face", json!({"body": "B", "faces": faces, "distance": -1}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 2e-4, "both={both}: {got} vs {want}");
     }
 }
 

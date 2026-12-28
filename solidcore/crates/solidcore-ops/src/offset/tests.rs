@@ -121,6 +121,66 @@ fn a_cone_inset_opens_a_blind_bores_floor() {
     }
 }
 
+/// The same integral for other radii and floor depths, for a bore already open through the
+/// cone's side, and for the part turned over (the hole drilled up from the narrow end, its
+/// floor `floor` above it): turned over, the section at `z` is the first part's at `20 - z`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cone_inset_clips_blind_bores_of_other_sizes_and_from_below() {
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    for (r, floor, below, both, distance) in [
+        (2.0, 6.0, false, false, -1.0),
+        (6.0, 6.0, false, false, -1.0),
+        (6.0, 6.0, false, true, -1.0),
+        (4.5, 1.0, false, true, -1.0),
+        (4.5, 12.0, false, false, -1.0),
+        (4.5, 12.0, false, true, -0.3),
+        (4.5, 18.0, false, true, -1.0),
+        (4.5, 14.0, true, false, -1.0),
+        (4.5, 14.0, true, true, -0.5),
+        (4.5, 14.0, true, true, -1.0),
+    ] {
+        let (cone, hole) = if below {
+            (
+                crate::make_cone([0.0; 3], 16.0, 24.0, 20.0).unwrap(),
+                make_cylinder([-17.0, 0.0, -16.0], r, 16.0 + floor).unwrap(),
+            )
+        } else {
+            (
+                crate::make_cone([0.0; 3], 24.0, 16.0, 20.0).unwrap(),
+                make_cylinder([-17.0, 0.0, floor], r, 30.0).unwrap(),
+            )
+        };
+        let body = crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = order(&body);
+        let picked: Vec<_> = {
+            let b = body.lock();
+            order
+                .faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| {
+                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(s.kind(), SurfaceKind::Cone(c) if !c.cylinder || both).then_some(i)
+                })
+                .collect()
+        };
+        offset_faces(&body, &order, &picked, distance).unwrap();
+        let shift = distance * 1.16_f64.sqrt();
+        let hole = if both { r - distance } else { r };
+        let depth = if below { 20.0 - floor } else { floor };
+        let want = bored_frustum_volume(24.0 + shift, 16.0 + shift, 20.0, hole, 17.0, depth);
+        let got = volume(&body);
+        assert!(
+            (got - want).abs() < 2e-4,
+            "r={r} floor={floor} below={below} both={both} d={distance}: {got} vs {want}"
+        );
+    }
+}
+
 /// Neighbours which already build: lowering the floor preserves the full radius-4.5
 /// disc, and enlarging an already open radius-6 bore clips its floor. In both cases
 /// the same sector integral above derives the volume independently of the operation.
