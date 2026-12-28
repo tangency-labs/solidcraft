@@ -114,6 +114,10 @@
 //!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
 //!   solid ground under it, so the piece of the round over it is told by the hole's own mouth
 //!   (`over_loop`).
+//! - **A concave round on two sharp far edges (solidcraft#42565).** Too large for both faces beside
+//!   its edge, the round rests on their far edges and covers them whole. Its rails name the faces
+//!   beyond, so the covered faces are taken as faces it rolls on too: a hole in a boss standing on
+//!   one goes on up through the round as it does under a smaller one.
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -1363,6 +1367,8 @@ impl FilletSession<'_> {
         let mut tangents: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
         // not the fork's: whether each solver makes a chamfer
         let mut chamfers: Vec<bool> = Vec::new();
+        // not the fork's: whether each round rests on two sharp far edges
+        let mut on_two_edges: Vec<bool> = Vec::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -1408,6 +1414,7 @@ impl FilletSession<'_> {
             }
             tangents.push((own.clone(), tangent_to));
             rounds.push((own, rolls_on));
+            on_two_edges.push(base.rolled_edges.iter().all(Option::is_some));
             chamfers.push(
                 base.fsg
                     .as_ref()
@@ -1431,6 +1438,24 @@ impl FilletSession<'_> {
                 }
                 Err(_) => false,
             };
+        }
+        // not the fork's: a concave round resting on the far edges of both faces beside its edge
+        // covers those faces whole, and its rails name the faces beyond. What stands on the
+        // covered faces is in its band all the same.
+        for (((_, rolls_on), &e), _) in rounds
+            .iter_mut()
+            .zip(&blended_edges)
+            .zip(concave.iter().zip(&on_two_edges))
+            .filter(|(_, (&adds, &on_both))| adds && on_both)
+        {
+            for f in edge::faces(self.objects.target, e, None)? {
+                if !supports.contains(&f) {
+                    supports.push(f);
+                }
+                if !rolls_on.contains(&f) {
+                    rolls_on.push(f);
+                }
+            }
         }
         let on_tol = 10.0 * tol;
         // A crease off a planar wall is exact; any other is fitted, within a tenth of the
