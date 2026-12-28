@@ -1157,12 +1157,22 @@ pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     numbered.then_some(whole)
 }
 
+/// The names of the faces edge name `name` separates, as they are written now: a name in the older
+/// form can hold the bar of an edge inside a face's name.
+fn sides_of_edge(name: &str) -> Vec<String> {
+    let bare = strip_edge_number(name);
+    match crate::persistent_name::EdgeName::parse(bare) {
+        Ok(edge) if crate::persistent_name::in_old_form(bare) => edge.faces.iter().map(|face| face.to_string()).collect(),
+        _ => split_top_level_bars(bare).into_iter().map(str::to_string).collect(),
+    }
+}
+
 /// Which part of edge name `name` faces `p` and `q` had as an earlier name, a side beside the edge
 /// having taken the place of others ([`crate::history_names::took_place_of`]): the face, and
 /// whether it alone took that place.
 fn earlier_side(faces: &Names, name: &str, pair: [usize; 2]) -> Option<(usize, bool)> {
-    let parts = split_top_level_bars(strip_edge_number(name));
-    let found = pair.into_iter().flat_map(|f| parts.iter().map(move |part| (f, *part)));
+    let parts = sides_of_edge(name);
+    let found = pair.into_iter().flat_map(|f| parts.iter().map(move |part| (f, part)));
     found.filter_map(|(f, part)| Some((f, crate::history_names::took_place_of(faces, f, part)?))).min_by_key(|(_, alone)| *alone)
 }
 
@@ -1171,9 +1181,9 @@ fn earlier_side(faces: &Names, name: &str, pair: [usize; 2]) -> Option<(usize, b
 /// model was meant, but not which of the pieces the sketch held it in.
 pub(crate) fn named_by_earlier_side(b: &ModelBody, name: &str) -> bool {
     let faces = naming::names(b);
-    split_top_level_bars(strip_edge_number(name))
-        .into_iter()
-        .any(|part| faces.info.iter().any(|i| i.earlier.contains_key(part)) && !faces.faces.iter().any(|f| f == part))
+    sides_of_edge(name).into_iter().any(|part| {
+        faces.info.iter().any(|i| i.earlier.contains_key(&part)) && !faces.faces.iter().any(|f| crate::persistent_name::written_now(f) == part)
+    })
 }
 
 /// The names now of the edges of `b` that `names` named before a side beside them took the place of
@@ -5894,6 +5904,31 @@ mod tests {
         let faces = vec![blend.into(), "F2:side:l1".into(), "F2:side:l2".into(), "F2:side:l3".into(), "F2:side:l4".into(), "F2:top".into()];
         body.names = NameCell::known(Arc::new(faces));
         body
+    }
+
+    /// A round that is one of several beside sides that took the place of one (#26530) is found by
+    /// the name it had as a part, never as the very face, in the older form of the name as in today's.
+    #[test]
+    fn a_name_in_the_older_form_finds_a_round_beside_a_side_laid_out_anew_as_a_part() {
+        use crate::history_names::FaceInfo;
+        let mut body = blend_named_box(false);
+        let faces = naming::face_names(&body).to_vec();
+        let mut info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; faces.len()];
+        info[0].earlier = [("F5:blend(F2:side:l9|F2:top)".to_string(), false)].into();
+        body.names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+        let now = "F5:blend(F2:side:l1|F2:top)";
+        let edges = edge_name_index(&body);
+        let (edge, edge_now) = edges.names.iter().enumerate().find(|(_, n)| n.contains(now)).unwrap();
+        let far = Vec3::new(100., 100., 100.);
+        for round in ["F5:blend(F2:side:l9|F2:top)", "F5:blend:F2:side:l9|F2:top"] {
+            let face = locate_in(std::iter::once((0, &body)), round, Some(far)).ok().unwrap();
+            assert_eq!((face.face, face.verified), (0, false), "{round}");
+            let name = edge_now.replace(now, round);
+            let hit = locate_edge(&body, &name, far).unwrap();
+            assert_eq!((hit.edge, hit.verified, hit.on_point), (edge, false, false), "{name}");
+            assert!(hit.note(&name).is_some(), "{name}");
+            assert!(named_by_earlier_side(&body, &name), "{name}");
+        }
     }
 
     #[test]

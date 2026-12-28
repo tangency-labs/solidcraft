@@ -1828,7 +1828,7 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
 /// Whether face `index` had the name `name` before its sketch laid out anew the curve it stands on
 /// ([`FaceInfo::earlier`]): `Some(true)` when it alone took the place of the face so named.
 pub(crate) fn took_place_of(names: &Names, index: usize, name: &str) -> Option<bool> {
-    names.info.get(index)?.earlier.get(name).copied()
+    names.info.get(index)?.earlier.get(crate::persistent_name::written_now(name).as_ref()).copied()
 }
 
 /// Whether face `index` was made by merging the face stored as `name` into another: it holds that
