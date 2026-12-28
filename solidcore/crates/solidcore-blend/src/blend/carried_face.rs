@@ -999,7 +999,8 @@ fn crosses_smooth_boundary(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<
             continue;
         };
         let nearest = first.min(last);
-        if nearest <= tol || nearest >= c.contact[0] - tol {
+        // (past it by less than a ledge that counts as none, the plane does)
+        if nearest <= tol || nearest >= c.contact[1] {
             continue;
         }
         let neighbors = edge::faces(b, e, None)?;

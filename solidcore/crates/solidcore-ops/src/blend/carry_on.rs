@@ -852,7 +852,8 @@ pub fn carry_on<O: CarryOnOps>(
         // across it and clipping back builds a different blend (a full-radius toe and a
         // strip on a low rounded wall), even when the result is a closed solid. Leave that
         // support in place for the other face's construction, or keep the caller's refusal.
-        if raised.crosses_smooth_boundary {
+        // Where that boundary runs along the edge, the blend rolls on past it below.
+        if raised.crosses_smooth_boundary && c.turn.is_none() {
             return Err(None);
         }
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
