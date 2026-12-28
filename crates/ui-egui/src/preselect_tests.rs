@@ -10029,6 +10029,7 @@ fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
 /// the triangle under the pointer.
 #[test]
 fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = crate::scenario::Harness::new();
     let path = h.dir.join("box.stl");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
