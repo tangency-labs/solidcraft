@@ -67,8 +67,10 @@
 //! root a series `sqrt(f0) sum binom(1/2, k) h^k`, `h = (f - f0) / f0` (exact in degree for
 //! a series with no constant term), where `f0` is proved positive over the cell, else the
 //! cell's range. A face's cells sum to its area times the winding of its loops as walked
-//! (+1 or -1 throughout), so each face's sum enters by its magnitude; the gaps between faces
-//! do not enter an area.
+//! (+1 or -1 throughout), so each face's sum enters by its magnitude. The area of a face on a
+//! plane is that inside its edges: how far the area inside its trims, which the cells sum, can
+//! be from it is bounded ([`flat_edges`]) and enters as a fixed term, as a volume's caps do. On
+//! any other surface the area is that inside the trims, and the gaps to the edges do not enter.
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
@@ -117,6 +119,8 @@ use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::face::p2 as face2;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
+
+mod flat_edges;
 
 const OP: &str = "mass::enclosure";
 
@@ -409,7 +413,8 @@ pub enum Quantity {
         /// The power of `Z`.
         z: u8,
     },
-    /// The total area of the body's faces.
+    /// The total area of the body's faces: of one on a plane the area inside its edges, of any
+    /// other the area inside its trims.
     Area,
 }
 
@@ -456,6 +461,11 @@ pub fn enclose_quantity(
 /// of faces has one; a face listed twice counts twice). A sheet's face, void on both sides,
 /// is measured from its upward use; its area, like any face's, is positive whichever of its
 /// uses is upward.
+///
+/// The area of a face on a plane is that inside its edges. Its trims run beside them within the
+/// edges' tolerances, so the enclosure is never narrower than twice the bound on the area
+/// between the two ([`VolumeEnclosure::least`]): a width below it is not reached
+/// ([`EnclosureStop::Floor`]). A face on any other surface is measured inside its trims.
 ///
 /// # Errors
 ///
@@ -3977,7 +3987,13 @@ impl<'a> Work<'a> {
             w.add_loops(face, lps, &mut sides, &mut open_length, &mut zcap)?;
         }
         if w.weight.is_area() {
-            // an area is the faces' alone: no strips or caps close a surface
+            // an area is the faces' alone: no strips or caps close a surface, but a flat
+            // face's edges are where it ends, and its trims run beside them
+            for face in 0..w.faces.len() {
+                let f = w.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?.id;
+                let gap = flat_edges::area_gap(k, b, f)?;
+                w.fixed = w.fixed + Ivl::new(-gap, gap);
+            }
             w.budget = w.refinement_budget();
             return Ok(w);
         }
