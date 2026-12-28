@@ -9365,6 +9365,26 @@ fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
     assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
 }
 
+#[test]
+fn dragging_a_mirrored_conic_reshapes_both_sides_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let source = sketch(&s).curves[0].id.clone();
+    let copy = run(&mut s, "sketch.mirror", json!({"entities": [source.clone()], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    let rho = |s: &Session, id: &str| match sketch(s).curves[sketch(s).curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => rho,
+        _ => panic!("{id} is not a conic"),
+    };
+    // At x = 20 the curve's middle is at height 20 * rho.
+    for (grabbed, x, to) in [(&source, 20.0, 14.0), (&copy, -20.0, 6.0)] {
+        let from = 20.0 * rho(&s, grabbed);
+        run(&mut s, "sketch.drag", json!({"entity": grabbed, "from": [x, from], "to": [x, to]}));
+        assert!((rho(&s, grabbed) - to / 20.0).abs() < 1e-6, "{grabbed}: {}", rho(&s, grabbed));
+        assert!((rho(&s, &source) - rho(&s, &copy)).abs() < 1e-9, "mirrored: {} {}", rho(&s, &source), rho(&s, &copy));
+    }
+}
+
 /// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
 /// copies came one per curve but were paired with the list by position, so with `e1` twice the
 /// circle's copy was made equal to the ellipse.
