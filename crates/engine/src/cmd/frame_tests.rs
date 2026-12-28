@@ -12837,6 +12837,33 @@ fn a_pasted_mirror_and_plane_on_a_face_follow_the_pasted_body() {
     paste(s);
 }
 
+/// A mirror across a face, and a plane on one, pasted with the body but without the feature that made
+/// the face stay on the original's face: the paste is not refused.
+#[test]
+fn a_mirror_and_plane_pasted_without_the_feature_that_made_their_face_stay() {
+    for command in ["solid.mirror", "construct.plane.offset"] {
+        let mut s = Session::default();
+        let block = run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        let boss = run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "radius": 4, "height": 6, "operation": "join"}));
+        let top = face_pick(&s, "Block", [20.0, 15.0, 16.0], [0.0, 0.0, 1.0]);
+        let p = match command {
+            "solid.mirror" => json!({"bodies": ["Block"], "plane": top}),
+            _ => json!({"base": top, "offset": 20}),
+        };
+        let on_face = run(&mut s, command, p)["feature"].as_u64().unwrap();
+        let plane = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Mirror { plane, .. } | solidcraft_doc::FeatureKind::ConstructionPlane { plane } => plane.clone(),
+            kind => panic!("{kind:?}"),
+        };
+        let kept = plane(&s, on_face);
+        assert_eq!(crate::cmd::sketch::face::anchor(&kept).unwrap().target.origin_feature, boss["feature"].as_u64().unwrap(), "{command}");
+        run(&mut s, "timeline.copy", json!({"features": [block["feature"], on_face]}));
+        let pasted = run(&mut s, "timeline.paste", json!({}));
+        assert!(pasted["errors"].as_array().unwrap().is_empty(), "{command}: {pasted}");
+        assert_eq!(plane(&s, s.doc.features.last().unwrap().id), kept, "{command}");
+    }
+}
+
 /// Pasted without its member and moved, an end plate would lie on the original's: it is refused, as
 /// a trim to a face left behind is. Pasted in place, it stays on that member.
 #[test]
